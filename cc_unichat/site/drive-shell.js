@@ -220,6 +220,7 @@ let switching = null;
 let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
+let awaitingFreshView = false;
 let focusId = null;
 let switcherFilter = '';
 let reloadPending = false;
@@ -248,8 +249,50 @@ const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
+const activeProbes = new Set();
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
+const controlsLocked = () => awaitingFreshView || document.hidden;
+
+function closePreviewStreams() {
+  stream?.close();
+  stream = null;
+  for (const abort of [...activeProbes]) abort();
+}
+
+function suspendPreview() {
+  awaitingFreshView = true;
+  switchSeq += 1;
+  closePreviewStreams();
+  stopSwitchTimer();
+  if (view) {
+    refreshing = true;
+    staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+  }
+  closeSwitcher(false);
+  hideCitation(true);
+  render();
+}
+
+function syncControlsLock() {
+  const root = $('.ds-shell');
+  if (!root) return;
+  const locked = controlsLocked();
+  root.inert = locked;
+  if (locked) {
+    for (const el of root.querySelectorAll('button, input, textarea, select')) {
+      if (!el.disabled) {
+        el.disabled = true;
+        el.dataset.dsLocked = '1';
+      }
+    }
+  } else {
+    for (const el of root.querySelectorAll('[data-ds-locked]')) {
+      delete el.dataset.dsLocked;
+      el.disabled = false;
+    }
+  }
+}
 
 function hasAskDraft() {
   if ([...askDrafts.values()].some((v) => String(v ?? '').trim())) return true;
@@ -270,7 +313,7 @@ function maybeReload() {
   if (reloading || hasUnresolved() || isEditing()) return false;
   if (reloadPending) {
     reloading = true;
-    stream?.close();
+    closePreviewStreams();
     location.reload();
     return true;
   }
@@ -655,6 +698,7 @@ function toggleCitation(trigger, id) {
 }
 
 function probeStreamSnapshot(params) {
+  if (controlsLocked() || reloading) return Promise.resolve(null);
   return new Promise((resolve) => {
     const qs = new URLSearchParams(params);
     const source = new EventSource(`/stream?${qs}`);
@@ -662,10 +706,13 @@ function probeStreamSnapshot(params) {
     const finish = (v) => {
       if (done) return;
       done = true;
+      activeProbes.delete(abort);
       clearTimeout(timer);
       source.close();
       resolve(v);
     };
+    const abort = () => finish(null);
+    activeProbes.add(abort);
     const timer = setTimeout(() => finish(null), 4000);
     source.addEventListener('message', (event) => {
       try {
@@ -679,7 +726,8 @@ function probeStreamSnapshot(params) {
 }
 
 async function resolveUnknownItem(id) {
-  if (!id) return null;
+  if (!id || controlsLocked() || reloading) return null;
+  const seqAtStart = switchSeq;
   const existingCite = citationOf(id);
   if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCitations.get(id)?.drive ?? view?.drive ?? null };
   const existingAlias = laneAliasBase(id);
@@ -695,6 +743,7 @@ async function resolveUnknownItem(id) {
   }
 
   const aboutView = await probeStreamSnapshot({ about: id });
+  if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
   if (aboutView) {
     const alias = laneAliasBaseFromView(aboutView, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
@@ -706,9 +755,11 @@ async function resolveUnknownItem(id) {
 
   const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
   for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
+    if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const snap = await probeStreamSnapshot({ drive: d.id });
+    if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
     if (!snap) continue;
     const alias = laneAliasBaseFromView(snap, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
@@ -750,8 +801,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
   }
   deferredClassic = null;
   reloading = true;
-  stream?.close();
-  stream = null;
+  closePreviewStreams();
   const target = classicViewUrl(hashHref);
   if (replace) location.replace(target);
   else location.assign(target);
@@ -901,6 +951,7 @@ function renderHeader() {
   }
   document.title = title;
   syncHeaderOffset();
+  syncControlsLock();
 }
 
 function renderNav(ctx) {
@@ -1132,7 +1183,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (decPage && !view?.pages?.[pageId]?.rows) {
+  if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -1424,9 +1475,9 @@ function renderKeysDialog() {
   host.innerHTML = `<dl class="shortcut-list">${rows.map(([k, d]) => `<div><dt><kbd>${esc(k)}</kbd></dt><dd>${esc(d)}</dd></div>`).join('')}</dl>`;
 }
 
-function render() {
+function renderBody() {
   const classicHref = laneAliasHref(route) || (isClassicChangeRoute(route) ? location.hash : null);
-  if (classicHref && openClassicRoute(classicHref, true)) return;
+  if (!reloading && classicHref && openClassicRoute(classicHref, true)) return;
   renderHeader();
   const main = $('#main');
   if (switching) {
@@ -1457,7 +1508,7 @@ function render() {
     return;
   }
   if (ctx?.loadingItem) {
-    if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
+    if (!controlsLocked() && fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
       fetchItem(ctx.loadingItem);
     }
     appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
@@ -1485,6 +1536,14 @@ function render() {
   markPaint('usableRowsMs');
   syncLiveCcPage();
   scheduleUndoExpiry();
+}
+
+function render() {
+  try {
+    renderBody();
+  } finally {
+    syncControlsLock();
+  }
 }
 
 function scheduleUndoExpiry() {
@@ -1643,7 +1702,7 @@ async function fetchItem(id, force = false) {
 
 async function recheckDecision(decId) {
   const rec = receipts.get(decId);
-  if (!rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
+  if (controlsLocked() || !rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
   rec.checking = true;
   rec.checkFailed = false;
   render();
@@ -1694,7 +1753,7 @@ async function postAct(key, body) {
 }
 
 async function submitAnswer(decId, label, head) {
-  if (!decId || !label) return false;
+  if (controlsLocked() || !decId || !label) return false;
   const dec = decisionOf(decId);
   if (isPending(decId)) return false;
   if (dec && !dec.open) return false;
@@ -1765,7 +1824,7 @@ function applyUndoConflict(decId, rec, payload) {
 }
 
 async function submitUndo(decId, capturedSeq) {
-  if (!decId || isPending(decId)) return;
+  if (controlsLocked() || !decId || isPending(decId)) return;
   const answerSeq = answerSeqOf(capturedSeq);
   const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true, answerSeq };
   receipts.set(decId, rec);
@@ -1817,7 +1876,7 @@ async function submitUndo(decId, capturedSeq) {
 
 async function submitAsk(decId, text) {
   const key = `ask:${decId}`;
-  if (isPending(key)) return false;
+  if (controlsLocked() || isPending(key)) return false;
   receipts.set(key, { phase: 'saving' });
   render();
   try {
@@ -1889,9 +1948,9 @@ function markStalePages(patch, isSnapshot) {
 
 function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (sourceSeq !== switchSeq) return;
-  if (!('history' in message) && !view) return;
+  const isSnapshot = 'history' in message && Boolean(message.view);
+  if (!isSnapshot && (!view || awaitingFreshView)) return;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
-  const isSnapshot = 'history' in message;
   const frameSeq = Number(message.seq ?? lastEventId) || 0;
   if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
   streamMsgGen += 1;
@@ -1905,6 +1964,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   }
   stopSwitchTimer();
   switching = null;
+  if (isSnapshot) awaitingFreshView = false;
   if (message.view) {
     refreshing = false;
     staleAsOf = null;
@@ -1985,8 +2045,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   if (view?.drives) knownDrives = view.drives;
 
   const prev = stream;
-  stream = null;
-  prev?.close();
+  closePreviewStreams();
   stopSwitchTimer();
   switchSeq += 1;
   lastStreamSeq = 0;
@@ -1997,6 +2056,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   resolvedLaneAliases.clear();
   hideCitation(true);
   streamDrive = drive;
+  if (document.hidden) awaitingFreshView = true;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
   const metric = startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
@@ -2021,18 +2081,20 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
       elapsedSec: 0,
     };
     render();
-    switchTimer = setInterval(() => {
-      if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
-      const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
-      if (nextSec !== switching.elapsedSec) {
-        switching.elapsedSec = nextSec;
-        render();
-      }
-    }, 250);
+    if (!document.hidden) {
+      switchTimer = setInterval(() => {
+        if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
+        const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
+        if (nextSec !== switching.elapsedSec) {
+          switching.elapsedSec = nextSec;
+          render();
+        }
+      }, 250);
+    }
   } else {
     render();
   }
-  if (reloading) return;
+  if (reloading || document.hidden) return;
 
   const onMessage = (message, lastEventId = '') => {
     if (mySeq !== switchSeq) return;
@@ -2146,22 +2208,39 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
+window.addEventListener('pagehide', () => {
+  suspendPreview();
+});
+
 window.addEventListener('pageshow', (event) => {
-  if (!event.persisted || !reloading) return;
+  if (!event.persisted || (!reloading && stream)) return;
   reloading = false;
+  awaitingFreshView = true;
   syncRoute();
   connectStream(streamDrive ?? undefined, routeAbout(), false);
 });
 
 window.addEventListener('message', (event) => {
+  if (controlsLocked()) return;
   appletPreview.handleAppletMessage(event, previewStore, () => render());
 });
 
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    suspendPreview();
+  } else if (!reloading && !stream) {
+    syncRoute();
+    connectStream(streamDrive ?? undefined, routeAbout(), false);
+  }
+});
+
 document.addEventListener('cc-open', (event) => {
+  if (controlsLocked()) return;
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
 document.addEventListener('pointerover', (event) => {
+  if (controlsLocked()) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -2171,6 +2250,7 @@ document.addEventListener('pointerout', (event) => {
 });
 
 document.addEventListener('focusin', (event) => {
+  if (controlsLocked()) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -2180,6 +2260,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 function switchDrive(targetDrive) {
+  if (controlsLocked()) return;
   deferredClassic = null;
   hideCitation(true);
   rememberDrive(targetDrive);
@@ -2197,6 +2278,10 @@ function switchDrive(targetDrive) {
 }
 
 document.addEventListener('click', (event) => {
+  if (controlsLocked()) {
+    if (event.target.closest('a[href], summary, button, input, textarea, select')) event.preventDefault();
+    return;
+  }
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2340,6 +2425,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  if (controlsLocked()) return;
   if (appletPreview.handleAppletInput(event, previewStore)) return;
   if (event.target.matches('.ds-switcher-filter')) {
     switcherFilter = event.target.value;
@@ -2377,6 +2463,7 @@ document.addEventListener('focusout', () => {
 });
 
 document.addEventListener('submit', async (event) => {
+  if (controlsLocked()) { event.preventDefault(); return; }
   const form = event.target.closest('[data-ds-ask]');
   if (!form) return;
   event.preventDefault();
@@ -2386,6 +2473,10 @@ document.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (controlsLocked()) {
+    if (event.key === 'Enter' || event.key === ' ') event.preventDefault();
+    return;
+  }
   const origin = event.composedPath?.()[0] ?? event.target;
   const inSwitcher = origin instanceof Element && origin.closest('.ds-switcher');
   if (inSwitcher && $('.ds-switcher')?.open) {
