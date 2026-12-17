@@ -9207,6 +9207,7 @@ async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
     daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
     d1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
     daemon.submit(
         "decide",
         d1,
