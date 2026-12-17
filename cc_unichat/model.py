@@ -196,6 +196,7 @@ class Undo(Subject):
 @dataclass(frozen=True, kw_only=True)
 class Hold(Subject):
     why: str
+    check: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

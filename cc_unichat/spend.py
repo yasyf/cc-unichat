@@ -477,7 +477,7 @@ def live(state: State, at: float) -> str:
         for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
     ]
     holds = [
-        f"  {h.id}  {h.why}, frees {clock(state, h.wait.deadline)}"
+        f"  {h.id}  {h.why}" + ("" if h.check == h.wait.deadline else f", frees {clock(state, h.wait.deadline)}")
         for h in sorted(state.live(model.Hold), key=lambda h: h.id)
         if h.wait.deadline is not None
     ]
