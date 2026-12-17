@@ -6259,6 +6259,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
             "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
             "const mergeMoments = () => [], humanizeMoments = (m) => m, queueSlots = () => view.queue;",
+            "const currentActionItem = () => null;",
             "class EventSource { constructor() {} close() {}",
             "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
             "const rawFetch = globalThis.fetch;",
@@ -6446,7 +6447,7 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
     assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
-    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Yes")
+    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Roll back? · Yes")
     assert imm["btns"] == [
         {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
         {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
@@ -7206,6 +7207,92 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
     assert got["loaded"]["drive"] == d2 and "Second drive" in got["loaded"]["head"]
     assert d2 in got["loaded"]["screen"] and "Loading…" not in got["loaded"]["screen"]
     assert "Connected" in got["loaded"]["conn"]
+
+
+@pytest.mark.anyio
+async def test_u_and_footer_on_another_decisions_view_never_undo_the_answer_saved_before(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    ids = {}
+    for name in ("B", "open", "closed"):
+        daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "title": f"Ship {name}?"}})
+        ids[name] = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Not needed."}]}, "withdraws": ids["closed"]}
+    )
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const ids = {json.dumps(ids)}, b = ids.B;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const until = async (pred) => {{ while (!pred()) await raf2(); }};
+      await window.__ccuReady();
+      const acts = [], statuses = [];
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {{
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        const res = await origFetch(...args);
+        if (String(args[0]) === "/act") statuses.push(res.status);
+        return res;
+      }};
+      const bState = async () => {{
+        const headers = {{ "X-Ccu-Token": document.querySelector("meta[name=ccu-token]").content }};
+        const d = await (await origFetch(`/api/item/${{b}}`, {{ headers }})).json();
+        return [d.open, d.answer];
+      }};
+      const visit = async (id) => {{
+        location.hash = `#/item/${{id}}`;
+        await until(() => document.querySelector(`[data-key="card-${{id}}"]`));
+        await raf2();
+        const footer = {{
+          text: document.querySelector("#receipt span")?.textContent ?? "",
+          undo: [...document.querySelectorAll("#receipt [data-undo]")].map((el) => el.dataset.undo),
+        }};
+        document.body.dispatchEvent(new KeyboardEvent("keydown", {{ key: "u", bubbles: true }}));
+        await until(() => statuses.length === acts.length);
+        return {{ footer, acts: [...acts], b: await bState() }};
+      }};
+      location.hash = `#/item/${{b}}`;
+      await until(() => document.querySelector(`[data-answer="${{b}}"][data-value="Yes"]`));
+      document.querySelector(`[data-answer="${{b}}"][data-value="Yes"]`).click();
+      await until(() => statuses.length === 1 && document.querySelector(`[data-key="card-${{b}}"] .answered`));
+      const seen = {{ closed: await visit(ids.closed), open: await visit(ids.open), B: await visit(b) }};
+      document.documentElement.dataset.probe = JSON.stringify({{ seen, statuses }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(base, tmp_path / "named-undo", size=(390, 844), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    named = {"text": "Ship B? · Yes", "undo": []}
+    assert got["seen"] == {
+        "closed": {"footer": named, "acts": [f"answer:{ids['B']}"], "b": [False, "Yes"]},
+        "open": {"footer": named, "acts": [f"answer:{ids['B']}"], "b": [False, "Yes"]},
+        "B": {
+            "footer": named | {"undo": [ids["B"]]},
+            "acts": [f"answer:{ids['B']}", f"key:{ids['B']}"],
+            "b": [True, None],
+        },
+    }
+    assert got["statuses"] == [200, 200]
+    assert daemon.state[ids["open"]].open is True and daemon.state[ids["closed"]].open is False
 
 
 @pytest.mark.anyio
@@ -8078,6 +8165,8 @@ async def test_retained_answered_slot_keeps_confirmed_state_when_omitted_from_pr
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                 )
             ),
             "const render = () => { focused(); renderReceipt(); };",
@@ -8292,6 +8381,8 @@ async def test_omitted_confirmation_fetches_authoritative_decision_and_settles_r
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -8490,6 +8581,8 @@ async def test_cached_undo_expires_on_schedule_without_user_interaction(tmp_path
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -8691,6 +8784,8 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -8895,6 +8990,8 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -9116,6 +9213,8 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
