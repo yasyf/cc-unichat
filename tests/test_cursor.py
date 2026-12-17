@@ -526,9 +526,8 @@ async def test_daemon_supervises_implement_run_into_web_projection_and_archives_
     assert runs[0].dollars == pytest.approx(0.0345)
     assert archived == ["/v1/agents/bc-e2e/archive"]
     snap = web.project(daemon.state, daemon.now())
-    assert not any(r["id"] == runs[0].id for r in snap["runs"])
-    row = web.item_row(daemon.state, runs[0].id, daemon.now())
-    assert row is not None and row["host"] == f"{CURSOR}:bc-e2e" and row["outcome"] == "ok"
+    row = next(r for r in snap["runs"] if r["id"] == runs[0].id)
+    assert row["host"] == f"{CURSOR}:bc-e2e" and row["outcome"] == "ok"
     assert spend.hosts(daemon.state, daemon.now())["released"] == 1
 
 
