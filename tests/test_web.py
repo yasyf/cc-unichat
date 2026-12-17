@@ -8971,3 +8971,338 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert expected in summary and did not in summary and did.capitalize() not in summary
         assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
+
+
+@pytest.mark.anyio
+async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_reconciles_slack_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for path in ("/drive-shell.js", "/drive-shell.css", "/drive-shell-fixture.json"):
+        assert web.served(path, "t")[0] == 200
+    fixture = json.loads((web.SITE / "drive-shell-fixture.json").read_text())
+    assert len(fixture["snapshots"]) >= 2
+    assert any(
+        len(d["options"]) == 11 for snap in fixture["snapshots"].values() for d in snap["view"]["decisions"].values()
+    )
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+
+    def make_drive(src: str, title: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": title})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", aid, {"brief": f"Hidden task {lane}", "needs": {"node": "work"}})
+        return aid
+
+    d1 = make_drive("web/d1", "Harbor sync", "lane-one")
+    opts11 = [f"Choice {i}" for i in range(1, 12)]
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Pick archive move?",
+                "blocks": [
+                    {"kind": "text", "text": "Deciding difference between move modes."},
+                    {"kind": "options", "recommended": "Choice 1", "options": [{"label": o} for o in opts11]},
+                ],
+            }
+        },
+    )
+    dec11 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec_race = f"dec-{daemon.state.seq}"
+    d2 = make_drive("web/d2", "Meridian billing", "lane-two")
+    daemon.submit("decide", d2, {"doc": QUESTION | {"title": "Retry invoices?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+
+    channel, release_d2 = web.Web(daemon), asyncio.Event()
+    orig_stream, orig_served = channel.stream, web.served
+
+    async def delayed_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        if f"drive={d2}" in query and not release_d2.is_set():
+            await release_d2.wait()
+        await orig_stream(reader, writer, after, query)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/release-d2":
+            release_d2.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/slack-win":
+            daemon.submit("decision.answered", dec_race, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(channel, "stream", delayed_stream)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_default = """(async () => {
+      await window.__ccuReady();
+      document.documentElement.dataset.probe = JSON.stringify({
+        shell: document.documentElement.dataset.shell ?? null,
+        hasLegacyNav: Boolean(document.querySelector('#navigation a')),
+        hasDriveShell: Boolean(document.querySelector('.ds-shell')),
+      });
+    })()"""
+
+    wait_shell = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec11 = {json.dumps(dec11)}, decRace = {json.dumps(dec_race)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await raf2();
+      const bodyText = document.body.innerText;
+      const swRect = document.querySelector('.ds-switcher .drive-trigger').getBoundingClientRect();
+      const initial = {{
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        switcherVisible: swRect.width > 0 && swRect.height >= 44,
+        navCount: document.querySelectorAll('.ds-nav-list a').length,
+        leaks: ['Hidden task', 'holds up', d1, dec11, decRace].filter((s) => bodyText.includes(s)),
+        kbds: [...document.querySelectorAll('.ds-card kbd')].map((k) => k.textContent.trim()),
+      }};
+      // 11-option digit guard: type 1,0 and 1,1 -> no answer or saved state
+      for (const k of ['1', '0', '1', '1']) {{
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true }}));
+      }}
+      await new Promise((r) => setTimeout(r, 40));
+      const afterDigits = document.querySelector(`[data-key="receipt-${{dec11}}"]`)?.textContent?.trim() ?? '';
+      // Deliberately pick 10th option ("Choice 10")
+      document.querySelector(`[data-toggle-all="${{dec11}}"]`).click();
+      await raf2();
+      document.querySelector(`[data-inspect-opt="${{dec11}}"][data-opt-label="Choice 10"]`).click();
+      await raf2();
+      document.querySelector(`[data-answer="${{dec11}}"][data-value="Choice 10"]`).click();
+      const recText = (id) => document.querySelector(`[data-key="receipt-${{id}}"]`)?.textContent?.trim() ?? '';
+      await waitFor(() => recText(dec11).includes('Saved'));
+      const afterPick10 = recText(dec11);
+
+      // Slack-race: Slack answers Keep single before web taps Allow overlap
+      document.querySelector(`.ds-nav-list a[href*="${{decRace}}"]`).click();
+      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decRace}}"]`)));
+      document.querySelector(`[data-inspect-opt="${{decRace}}"][data-opt-label="Allow overlap"]`).click();
+      await raf2();
+      await fetch('/test/slack-win');
+      document.querySelector(`[data-answer="${{decRace}}"][data-value="Allow overlap"]`).click();
+      await waitFor(() => recText(decRace).includes('Already answered'));
+      const afterRace = {{
+        receipt: recText(decRace),
+        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+      }};
+
+      // Delayed drive switch to d2 -> immediate named loading, zero stale rows/buttons
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      document.querySelector(`.drive-link[data-drive="${{d2}}"]`).click();
+      await raf2();
+      const duringSwitch = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        mainText: document.querySelector('#main')?.innerText?.trim(),
+        hasOldDecision: document.body.innerText.includes('Allow overlap'),
+        answerBtns: document.querySelectorAll('[data-answer]').length,
+      }};
+      await fetch('/test/release-d2');
+      await waitFor(() => document.body.innerText.includes('Retry invoices?'));
+      const afterD2 = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        question: document.querySelector('.ds-question')?.textContent?.trim(),
+      }};
+      // Cached switch back to d1
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      document.querySelector(`.drive-link[data-drive="${{d1}}"]`).click();
+      await raf2();
+      const backCached = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        lastMetric: window.__ccuShellMetrics.at(-1),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{
+        initial, afterDigits, afterPick10, afterRace, duringSwitch, afterD2, backCached,
+      }});
+    }})()"""
+
+    try:
+        dom_def, _ = await picture.capture(
+            f"{base}#/queue?drive={d1}", tmp_path / "def", size=(390, 844), wait=wait_default
+        )
+        dom_sh, _ = await picture.capture(
+            f"{base}?shell=drive#/queue?drive={d1}", tmp_path / "sh", size=(390, 844), wait=wait_shell
+        )
+    finally:
+        release_d2.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    def_got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_def)[1]))
+    assert def_got == {"shell": None, "hasLegacyNav": True, "hasDriveShell": False}
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_sh)[1]))
+    assert got["initial"] == {
+        "overflow": False,
+        "switcherVisible": True,
+        "navCount": 2,
+        "leaks": [],
+        "kbds": [],
+    }
+    assert got["afterDigits"] == ""
+    assert "✓ Saved · Choice 10" in got["afterPick10"]
+    assert daemon.state[dec11].answer == "Choice 10"
+    assert "Already answered: “Keep single”" in got["afterRace"]["receipt"]
+    assert "✓ Saved" not in got["afterRace"]["receipt"]
+    assert got["afterRace"]["recorded"] == ["Keep single"]
+    assert daemon.state[dec_race].answer == "Keep single"
+    assert got["duringSwitch"]["trigger"] == "Meridian billing"
+    assert "Opening Meridian billing…" in got["duringSwitch"]["mainText"]
+    assert got["duringSwitch"]["hasOldDecision"] is False and got["duringSwitch"]["answerBtns"] == 0
+    assert got["afterD2"] == {"trigger": "Meridian billing", "question": "Retry invoices?"}
+    assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
+    assert daemon.state[dec2].open is True
+
+
+@pytest.mark.anyio
+async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_100.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Store offline write batches?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Local journal file",
+                        "options": [{"label": "Local journal file"}, {"label": "Staging table"}],
+                    }
+                ],
+            }
+        },
+    )
+    dec_first = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    }
+                ],
+            }
+        },
+    )
+    dec_focused = f"dec-{daemon.state.seq}"
+
+    channel, orig_served = web.Web(daemon), web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/slack-first":
+            daemon.submit("decision.answered", dec_focused, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait = f"""(async () => {{
+      const decFirst = {json.dumps(dec_first)}, decFocused = {json.dumps(dec_focused)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decFocused}}"]`)));
+      document.querySelector(`[data-inspect-opt="${{decFocused}}"][data-opt-label="Allow overlap"]`).click();
+      await raf2();
+      await fetch('/test/slack-first');
+      await waitFor(() => document.querySelector('.ds-state')?.textContent?.includes('1 waiting on you'));
+      await raf2();
+      const afterSlack = {{
+        card: document.querySelector('.ds-card')?.dataset.key ?? null,
+        question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        receipt: document.querySelector(`[data-key="receipt-${{decFocused}}"]`)?.textContent?.trim() ?? '',
+        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        answerBtns: document.querySelectorAll('[data-answer]').length,
+      }};
+      document.querySelector('.ds-pick-btn')?.click();
+      await waitFor(() => document.querySelector('.ds-card')?.dataset.key === `card-${{decFirst}}`);
+      await new Promise((r) => setTimeout(r, 80));
+      document.documentElement.dataset.probe = JSON.stringify({{ afterSlack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive#/queue/{dec_focused}?drive={d1}", tmp_path / "slack_first", size=(390, 844), wait=wait
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))["afterSlack"]
+    assert got["card"] == f"card-{dec_focused}"
+    assert got["question"] == "Allow overlap?"
+    assert "Recorded · Keep single" in got["receipt"] and "Saved" not in got["receipt"]
+    assert got["recorded"] == ["Keep single"]
+    assert got["answerBtns"] == 0
+    assert daemon.state[dec_focused].answer == "Keep single"
+    assert daemon.state[dec_first].open is True and daemon.state[dec_first].answer is None
