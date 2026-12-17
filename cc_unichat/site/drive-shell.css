@@ -144,7 +144,8 @@ html[data-shell="drive"] .app-shell {
   white-space: nowrap;
 }
 
-.ds-switcher .drive-link > .ds-drive-badge.zero {
+.ds-switcher .drive-link > .ds-drive-badge.zero,
+.ds-switcher .drive-link > .ds-drive-badge.cached {
   background: #eff2ee;
   color: var(--muted);
   font-weight: 500;
