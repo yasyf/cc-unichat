@@ -7863,3 +7863,17 @@ async def test_owner_prompt_builds_once_off_loop_without_blocking_reads_or_scann
         if server.timer:
             server.timer.cancel()
         server.log.db.close()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_job_ends_everything_its_command_started_when_it_exits_or_is_stopped(stopped: bool) -> None:
+    command = "sleep 30 & echo $!" + "; wait" * stopped
+    job = subprocess.Popen([sys.executable, "-c", run.JOB_PY, command], stdout=subprocess.PIPE, text=True)
+    child = int(json.loads((job.stdout or io.StringIO()).readline())["text"])
+    if stopped:
+        job.terminate()
+    job.communicate(timeout=5)
+    deadline = time.monotonic() + 2
+    while run.living(child) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not run.living(child)
