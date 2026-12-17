@@ -29,12 +29,12 @@ CONFIG, PLUGIN = ".claude/unichat/config.toml", ".claude/unichat/plugin.py"
 PRE_PUSH = """#!/bin/sh
 export GIT_NO_REPLACE_OBJECTS=1
 shallow=$(git rev-parse --path-format=absolute --git-path shallow)
-[ -f "$shallow" ] || shallow=/dev/null
+[ -f "$shallow" ] && deep=--unshallow || shallow=/dev/null
 tips=$(while read -r _ sha _ _; do case $sha in (*[!0]*) echo "$sha" ;; esac; done)
 roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
 [ -n "$roots" ] || exit 0
-git fetch -q --no-tags --no-write-fetch-head "$2" "+HEAD:refs/ccu/push-check-$$" </dev/null 2>/dev/null || {
-  heads=$(git ls-remote --heads "$2" </dev/null) && [ -z "$heads" ] && exit 0
+git fetch -q --no-tags --no-write-fetch-head $deep "$2" "+HEAD:refs/ccu/push-check-$$" </dev/null 2>/dev/null || {
+  head=$(git ls-remote "$2" HEAD </dev/null) && [ -z "$head" ] && exit 0
   echo "ccu: refusing to push to $2: its default branch could not be fetched to check this push's history." >&2
   exit 1
 }
