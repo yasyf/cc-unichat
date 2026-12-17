@@ -3835,13 +3835,13 @@ document.addEventListener('keydown', (event) => {
   if (event.key === '/') { event.preventDefault(); openComposer(route.page === 'item' ? route.id : pageDec || item?.id || ''); return; }
   if (event.key === 'j' || event.key === 'k') { if (isQueuePage()) event.preventDefault(); step(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
+  if (/^[1-9au]$/.test(event.key) && event.composedPath?.().some((n) => n.matches?.('[data-cc-arch-key], dialog[open]'))) return;
   if (event.key === 'u') {
     const picked = [item?.id, lastAnswer?.id];
     const id = picked.find((x) => x && (canUndo(decisionOf(x)) || receipts.get(x)?.saved));
     if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true, answerSeq: undoSeq(id) }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
-  if (/^[1-9]$/.test(event.key) && event.composedPath?.().some((n) => n.matches?.('[data-cc-arch-key], dialog[open]'))) return;
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
