@@ -3309,7 +3309,7 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     site = (web.SITE / "app.js").read_text()
     assert "const canUndo = (decision) => decision?.undo_until != null" in site
     assert "const undoButton = canUndo(decision)" in site
-    assert "canUndo(decisionOf(x))" in site
+    assert "canUndo(decisionOf(id))" in site
 
     if daemon.timer:
         daemon.timer.cancel()
@@ -6261,6 +6261,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
             "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
             "const mergeMoments = () => [], humanizeMoments = (m) => m, queueSlots = () => view.queue;",
+            "const currentActionItem = () => null;",
             "class EventSource { constructor() {} close() {}",
             "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
             "const rawFetch = globalThis.fetch;",
@@ -6448,7 +6449,7 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
     assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
-    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Yes")
+    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Roll back? · Yes")
     assert imm["btns"] == [
         {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
         {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
@@ -7208,6 +7209,181 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
     assert got["loaded"]["drive"] == d2 and "Second drive" in got["loaded"]["head"]
     assert d2 in got["loaded"]["screen"] and "Loading…" not in got["loaded"]["screen"]
     assert "Connected" in got["loaded"]["conn"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [(390, 844), (1280, 720)], ids=["phone", "desktop"])
+@pytest.mark.parametrize("case", ["own", "conflict", "decision", "pr", "loading-item", "loading-page"])
+async def test_u_and_footer_undo_only_the_decision_the_view_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, size: tuple[int, int]
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "fix it", "needs": {"node": "work"}})
+    daemon.submit("change.reported", PR, {"run": f"run-{daemon.state.seq}", "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **READ})
+    daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+    ids = {}
+    for name in ("B", "open", "row-missing"):
+        daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "title": f"Ship {name}?"}})
+        ids[name] = f"dec-{daemon.state.seq}"
+    refused = {"kind": "publish", "error": "refused", "refused": {"post": f"post-{daemon.state.seq}"}}
+    daemon.submit("effect.failed", f"{daemon.state.seq}.0", refused)
+    b, gone = ids["B"], ids["row-missing"]
+    daemon.submit("page", gone, {"title": "Ship row-missing?", "blocks": [{"kind": "text", "text": "Archived."}]})
+    a, target, hold = {
+        "own": (ids["open"], f"#/item/{b}", []),
+        "conflict": (ids["open"], f"#/item/{b}", []),
+        "decision": (ids["open"], f"#/item/{ids['open']}", []),
+        "pr": (APPROVAL, f"#/item/{quote(PR, safe='')}", []),
+        "loading-item": (gone, f"#/item/{gone}", [gone]),
+        "loading-page": (gone, f"#/page/page-{gone}", [gone, f"page-{gone}"]),
+    }[case]
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    frames = """window.frames = 0;
+      window.EventSource = class extends EventSource {
+        constructor(...args) { super(...args); this.addEventListener("message", () => { window.frames += 1; }); }
+      };"""
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      window.find = (sel) => document.querySelector(sel)
+        ?? [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
+      window.until = async (sel) => { let el; while (!(el = find(sel))) await raf2(); return el; };
+      window.settled = async () => { await raf2(); while (statuses.length < acts.length) await raf2(); await raf2(); };
+      await window.__ccuReady();
+      window.acts = [];
+      window.statuses = [];
+      window.held = [];
+      const origFetch = window.fetch, hold = HOLD, rival = RIVAL;
+      const headers = () => ({ "X-Ccu-Token": document.querySelector("meta[name=ccu-token]").content });
+      window.fetch = async (...args) => {
+        const url = String(args[0]);
+        if (hold.includes(decodeURIComponent(url.split("?")[0]))) return held.push(url), new Promise(() => {});
+        if (url !== "/act") return origFetch(...args);
+        const body = JSON.parse(args[1].body);
+        acts.push(body.action);
+        if (rival && body.action === `undo:${rival}`)
+          for (const other of [body, { action: `answer:${rival}`, value: "No" }])
+            await origFetch("/act", { method: "POST", headers: headers(), body: JSON.stringify(other) });
+        const res = await origFetch(...args);
+        statuses.push(res.status);
+        return res;
+      };
+    })()"""
+    setup = setup.replace("HOLD", json.dumps([f"/api/item/{id}" for id in hold]))
+    setup = setup.replace("RIVAL", json.dumps(b if case == "conflict" else None))
+    seen = """(async () => {
+      await settled();
+      return {
+        footer: document.querySelector("#receipt span")?.textContent ?? "",
+        undo: [...document.querySelectorAll("#receipt [data-undo]")].map((el) => el.dataset.undo),
+        inline: [...document.querySelectorAll(".pr-card-undo [data-undo]")].map((el) => el.dataset.undo),
+      };
+    })()"""
+    point = """(async () => {
+      const el = await until(SEL);
+      el.scrollIntoView({ block: "center" });
+      await raf2();
+      const r = el.getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()"""
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+
+        async def click(sel: str) -> None:
+            x, y = await devtools.evaluate(point.replace("SEL", json.dumps(sel)), session)
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def look() -> dict[str, object]:
+            got = await devtools.evaluate(seen, session)
+            return got | {k: [daemon.state[v].open, daemon.state[v].answer] for k, v in (("A", a), ("B", b))}
+
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": size[0] < 600}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": frames}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        if case == "pr":
+            await devtools.evaluate(f'location.hash = "{target}"', session)
+            await click(f'[data-cc-answer="{APPROVAL}"][data-cc-label="Merge"]')
+            await devtools.evaluate("(async () => { await settled(); window.answeredAt = frames; })()", session)
+        await devtools.evaluate(f'location.hash = "#/item/{b}"', session)
+        await click(f'[data-answer="{b}"][data-value="Yes"]')
+        await devtools.evaluate(
+            f'(async () => {{ await settled(); await until("[data-key=card-{b}] .answered"); }})()', session
+        )
+        await devtools.evaluate(f'location.hash = "{target}"', session)
+        ready = {
+            "pr": "(async () => { while (frames <= answeredAt) await raf2(); })()",
+            "loading-item": "(async () => { while (!held.length) await raf2(); })()",
+            "loading-page": "(async () => { while (!held.length) await raf2(); })()",
+        }.get(case, f'until("[data-key=card-{a if case == "decision" else b}]")')
+        await devtools.evaluate(ready, session)
+        steps = {"view": await look()}
+        if case not in ("own", "conflict"):
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+            steps["u"] = await look()
+        await click(
+            await devtools.evaluate('find("#receipt [data-undo]") ? "#receipt [data-undo]" : "#receipt"', session)
+        )
+        steps["footer"] = await look()
+        return json.dumps(steps | {"acts": await devtools.evaluate("[acts, statuses]", session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(f"{base}#/item/{b}", tmp_path / "named-undo", size=size)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(probe)
+    saved, open_, yes = "Ship B? · Yes", [True, None], [False, "Yes"]
+    other = {"footer": saved, "undo": [], "inline": [], "A": open_, "B": yes}
+    first = [f"answer:{b}"]
+    expected = {
+        "own": {
+            "view": {**other, "undo": [b]},
+            "footer": {**other, "footer": "", "B": open_},
+            "acts": [[*first, f"undo:{b}"], [200, 200]],
+        },
+        "conflict": {
+            "view": {**other, "undo": [b]},
+            "footer": {**other, "footer": web.UNDONE, "B": [False, "No"]},
+            "acts": [[*first, f"undo:{b}"], [200, 409]],
+        },
+        "decision": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        "pr": {
+            "view": {**other, "inline": [APPROVAL], "A": [False, "Merge"]},
+            "u": {**other, "footer": ""},
+            "footer": {**other, "footer": ""},
+            "acts": [[f"review:{PR}", f"answer:{APPROVAL}", *first, f"key:{APPROVAL}"], [200, 200, 200, 200]],
+        },
+        "loading-item": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        "loading-page": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+    }
+    assert got == expected[case]
 
 
 @pytest.mark.anyio
@@ -8115,6 +8291,8 @@ async def test_retained_answered_slot_keeps_confirmed_state_when_omitted_from_pr
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                 )
             ),
             "const render = () => { focused(); renderReceipt(); };",
@@ -8329,6 +8507,8 @@ async def test_omitted_confirmation_fetches_authoritative_decision_and_settles_r
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -8527,6 +8707,8 @@ async def test_cached_undo_expires_on_schedule_without_user_interaction(tmp_path
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -8728,6 +8910,8 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -8932,6 +9116,8 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -9153,6 +9339,8 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
                     "actionReceipt",
                     "choices",
                     "renderReceipt",
+                    "isQueuePage",
+                    "currentActionItem",
                     "render",
                 )
             ),
@@ -14169,7 +14357,7 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "Date.now = () => now * 1000;",
             "let view = { drive: 'ask-1', queue: [], pages: {}, asks: {}, tasks: {}, runs: [], changes: {",
             "  'o/r#1': { id: 'o/r#1', title: 'Fix bug', head: 'h1', status: 'open',",
-            "    approval: 'dec-2', options: ['Hold', 'Merge'] },",
+            "    approval: null, approval_id: 'dec-2', options: ['Hold', 'Merge'] },",
             "}, decisions: {",
             "  'dec-1': { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10, answered_at: now - 5,",
             "    undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] },",
