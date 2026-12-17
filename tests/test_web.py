@@ -14858,6 +14858,145 @@ async def test_drive_shell_wrong_drive_queue_link_never_shows_another_decisions_
 
 
 @pytest.mark.anyio
+async def test_drive_shell_desktop_nav_clears_header_with_handoff_notice(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_290.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Replay snapshot benchmark", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d_a)
+    long_blocks = [
+        {"kind": "text", "text": f"Evidence: {{{task_id}|Replay benchmark}}"},
+        *[
+            {"kind": "text", "text": f"Retention detail {i}: " + ("weekly snapshot verification " * 14)}
+            for i in range(1, 16)
+        ],
+    ]
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {"kind": "text", "text": "Review archive retention before picking."},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {"page": f"page-{dec_a}", "title": "Keep weekly archive?", "blocks": long_blocks},
+    )
+    daemon.submit("decide", d_a, {"doc": QUESTION | {"title": "Prune cold snapshots?"}})
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decA = {json.dumps(dec_a)}, taskId = {json.dumps(task_id)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+      const measure = () => {{
+        const header = document.querySelector('#ds-header').getBoundingClientRect();
+        const nav = document.querySelector('#ds-nav').getBoundingClientRect();
+        const head = document.querySelector('.ds-nav-head').getBoundingClientRect();
+        const first = document.querySelector('.ds-nav-list .ds-nav-item');
+        const firstRect = first.getBoundingClientRect();
+        const cx = firstRect.left + firstRect.width / 2;
+        return {{
+          scrollY: Math.round(window.scrollY),
+          notice: Boolean(document.querySelector('[data-deferred-handoff]')),
+          headerHeight: Math.round(header.height),
+          headerBottom: Math.round(header.bottom),
+          navTop: Math.round(nav.top),
+          navBottom: Math.round(nav.bottom),
+          headTop: Math.round(head.top),
+          firstTop: Math.round(firstRect.top),
+          topHit: document.elementFromPoint(cx, firstRect.top + 4)?.closest('.ds-nav-item') === first,
+          midHit: document.elementFromPoint(cx, firstRect.top + firstRect.height / 2)?.closest('.ds-nav-item') === first,
+        }};
+      }};
+
+      await window.__ccuReady();
+      await waitFor(() => document.querySelector('.ds-detail-fold > summary') && document.querySelector('.ds-nav-list .ds-nav-item'), 'init');
+      document.querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => findCcLink(`#/item/${{taskId}}`) && document.documentElement.scrollHeight > window.innerHeight + 250, 'details');
+      window.scrollTo(0, 300);
+      await raf2();
+      const control = measure();
+
+      document.querySelector(`[data-toggle-ask="${{decA}}"]`).click();
+      await waitFor(() => document.querySelector('#ds-ask-input'), 'ask-open');
+      const box = document.querySelector('#ds-ask-input');
+      box.value = 'Check snapshot retention window';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      findCcLink(`#/item/${{taskId}}`).click();
+      await waitFor(() => document.querySelector('[data-deferred-handoff]'), 'handoff-notice');
+      window.scrollTo(0, 300);
+      await raf2();
+      const withNotice = measure();
+
+      document.querySelector('[data-dismiss-handoff]').click();
+      await waitFor(() => !document.querySelector('[data-deferred-handoff]'), 'dismiss-notice');
+      await raf2();
+      const afterDismiss = measure();
+
+      document.documentElement.dataset.probe = JSON.stringify({{ control, withNotice, afterDismiss }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "nav-offset",
+            size=(1280, 800),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    control, notice, dismissed = got["control"], got["withNotice"], got["afterDismiss"]
+    for snap in (control, notice, dismissed):
+        assert snap["scrollY"] >= 250
+        assert snap["navTop"] >= snap["headerBottom"] + 10
+        assert snap["headTop"] >= snap["headerBottom"]
+        assert snap["firstTop"] >= snap["headerBottom"]
+        assert snap["navBottom"] <= 800
+        assert snap["topHit"] is True and snap["midHit"] is True
+    assert control["notice"] is False and notice["notice"] is True and dismissed["notice"] is False
+    assert notice["headerHeight"] > control["headerHeight"]
+    assert notice["navTop"] > control["navTop"]
+    assert dismissed["headerHeight"] == control["headerHeight"]
+    assert dismissed["navTop"] == control["navTop"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}

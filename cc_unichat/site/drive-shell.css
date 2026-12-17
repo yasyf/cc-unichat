@@ -212,11 +212,11 @@ html[data-shell="drive"] .app-shell {
 
 .ds-nav {
   position: sticky;
-  top: 76px;
+  top: calc(var(--ds-header-height, 65px) + 11px);
   min-width: 0;
   display: grid;
   gap: 10px;
-  max-height: calc(100dvh - 96px);
+  max-height: calc(100dvh - var(--ds-header-height, 65px) - 31px);
   overflow-y: auto;
 }
 
