@@ -9286,7 +9286,7 @@ def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> 
             f"  origin: 'http://127.0.0.1:8765', hash: {json.dumps(hash42)} }};",
             "const previewStore = appletPreview.createPreviewStore(), acts = [];",
             "const Element = Object, $ = () => null, decisionOf = (id) => view.decisions[id] ?? null;",
-            "const pageOf = () => null, visibleQueueItems = () => view.queue, canUndo = () => true;",
+            "const pageOf = () => null, waitingQueueItems = () => view.queue, canUndo = () => true;",
             "const activeDecisionContext = () => ({ item: view.queue.find((q) => q.id === route.id) ?? view.queue[0] });",
             "const submitUndo = (id) => acts.push({ undo: id }), render = () => {};",
             "const stepDecision = () => {}, moveFocusedOption = () => {}, openSwitcher = () => {};",
