@@ -8480,3 +8480,82 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
         if restarted.timer is not None:
             restarted.timer.cancel()
         restarted.log.db.close()
+
+
+async def test_remote_claim_interrupted_before_reply_replays_same_step_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    claims: list[str] = []
+    allocated: dict[str, dict[str, str]] = {}
+    claim_entered, claim_release, claim_stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        assert argv[:3] == ("cc-remote", "pool", "claim")
+        claims.append(step := argv[3])
+        n = len(allocated) + 1
+        machine = allocated.setdefault(step, {"workspace": f"ws-{n}", "machine": f"bx_{n}"})
+        claim_entered.set()
+        try:
+            await claim_release.wait()
+        except asyncio.CancelledError:
+            claim_stopped.set()
+            raise
+        return 0, json.dumps(machine)
+
+    async def noop(*_: Any, **__: Any) -> Outcome:
+        return None
+
+    def fake_detach(_argv: list[str], _stream: Path, _stdin: bytes, gate: Path, *_: Any) -> int:
+        gate.write_text("42\n")
+        return 42
+
+    async def close(d: Daemon) -> None:
+        for t in (pending := list(d.running)):
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        d.timer and d.timer.cancel()
+        d.log.db.close()
+
+    patches = {"HOME": tmp_path, "REPOS": {}, "refresh_remote_config": noop, "spawned": fake_spawned, "keyed": noop}
+    for attr, val in (patches | {"detach": fake_detach}).items():
+        monkeypatch.setattr(run, attr, val)
+    execs = {"run.start": run.start, "run.follow": noop, "host.release": noop, "judge": noop, "title": noop}
+    db = tmp_path / "log.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 1797462000.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        item = {"id": "j1", "worker": "job", "command": "echo 1", "brief": "Box job"}
+        defn = {"deliverable": "Replay pre-answer remote claim across restart", "items": [item]}
+        daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        await claim_entered.wait()
+        [(id1, eff1)] = daemon.log.pending("run.start")
+        run1, step, header_path = eff1.data["run"], "ccu-" + id1.replace(".", "-"), tmp_path / "runs" / f"{id1}.jsonl"
+        assert not any(daemon.state.of(Hold)) and claims == [step] and list(allocated) == [step]
+        assert not header_path.exists() and not header_path.with_suffix(".pid").exists()
+        assert daemon.state[run1].stream is None and daemon.state[run1].workspace is None
+    finally:
+        await close(daemon)
+
+    assert claim_stopped.is_set()
+    claim_release.set()
+    restarted = Daemon(Log(db), execs, now=lambda: 1797462000.0)
+    try:
+        assert [i for i, _ in restarted.log.pending("run.start")] == [id1] and not header_path.exists()
+        restarted.started()
+        restarted.resume()
+        while restarted.running:
+            await asyncio.gather(*list(restarted.running))
+        r1 = (s := restarted.state)[run1]
+        head = {"type": "ccu.start", "driver": hosts.BOX, "host": "bx_1", "workspace": "ws-1", "step": step}
+        assert not any(s.of(Hold)) and claims == [step, step]
+        assert allocated == {step: {"workspace": "ws-1", "machine": "bx_1"}}
+        assert list((tmp_path / "runs").glob("*.jsonl")) == [header_path] and run.header(header_path)[0] == head
+        assert [json.loads(raw) for raw in header_path.read_text().splitlines()] == [head]
+        assert r1.open and r1.held is None and (r1.stream, r1.host, r1.workspace) == (str(header_path), "bx_1", "ws-1")
+        assert r1.attach == ["cc-remote", "attach", "ws-1"] and header_path.with_suffix(".pid").exists()
+        assert len(restarted.answer({"kind": "log", "subject": run1, "data": {"of": "run.started"}})["events"]) == 1
+        assert not (restarted.log.pending() or s.defects or dangling(s) or stalled(s))
+    finally:
+        await close(restarted)

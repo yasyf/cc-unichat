@@ -376,6 +376,19 @@ async def test_a_start_that_fails_after_its_checkout_leaves_no_checkout_behind(
     assert not (tmp_path / "home" / "checkouts" / "2.0").exists() and worktrees(clone) == 1
 
 
+async def test_checkout_exit_keeps_sibling_notes(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    tree = await run.checkout("notes", clone, "o/mono")
+    stream = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"")
+    body = b"# notes\r\nkeep \xc3\xa9 exact"
+    cmd = ["sh", "-c", 'cat > ../notes.md && printf "%s\\n" "$1"', "_", '{"type":"result","subtype":"success"}']
+    pid = run.detach(cmd, stream, body, stream.with_suffix(".pid"), trees=[tree])
+    running = Run(id="run-1", wait=OWNER, role="research", about="task-1", stream=str(stream), pid=pid)
+    _, _, data = await follow_ended("1.0", running, State())
+    assert data["outcome"] == "ok"
+    assert (tree.parent / "notes.md").read_bytes() == body
+
+
 async def test_a_checkout_rides_out_github_timeouts_on_its_fetch(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

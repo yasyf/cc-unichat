@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import functools
 import json
 import re
+import shutil
 import sqlite3
 import time
 import warnings
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -16,7 +17,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, clock, log, reduce, run, web
+from cc_unichat import cli, clock, effects, log, reduce, run, web
 from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
@@ -1597,49 +1598,9 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
 
 @pytest.mark.anyio
 async def test_cli_saved_subjects_survive_restart_under_changed_handler(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cli_daemon: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "config.toml").write_text('owner = "U1"\n')
-    monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "EXECUTORS", {})
-    monkeypatch.setattr(cli.changes, "REPOS", {})
-    monkeypatch.setattr(cli.cci, "drives", set)
-    monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
-    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
-    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
-
-    @contextlib.asynccontextmanager
-    async def served() -> AsyncIterator[None]:
-        ready = asyncio.Event()
-        live: list[Daemon] = []
-
-        async def on_webhook(daemon: Daemon, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
-            live.append(daemon)
-            ready.set()
-            return contextlib.nullcontext()
-
-        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
-        task = asyncio.create_task(cli.serve())
-        try:
-            await asyncio.wait_for(ready.wait(), 5.0)
-            yield
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            for d in live:
-                for t in (pending := list(d.running)):
-                    t.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                if d.timer:
-                    d.timer.cancel()
-                d.log.db.close()
-
-    async def ccu(*args: str) -> bytes:
-        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
-        assert res.exit_code == 0, res.output
-        return res.stdout_bytes
-
+    served, ccu = cli_daemon
     async with served():
         await ccu("lane", "lane-a", "--fresh")
         s1 = json.loads(await ccu("ruling", "lane-a", "first rule", "--source", "ask-1"))["seq"]
@@ -1659,3 +1620,87 @@ async def test_cli_saved_subjects_survive_restart_under_changed_handler(
         s3 = json.loads(await ccu("ruling", "lane-a", "after restart", "--source", "ask-3"))["seq"]
         assert json.loads(await ccu("show", f"ruling-{s3}", "--json"))["words"] == "v2:after restart"
         assert {id: await ccu("show", id, "--json") for id in ids} == before
+
+
+def differences(a: Any, b: Any, labels: Mapping[str, str]) -> dict[str, Any]:
+    def walk(x: Any, y: Any, path: str) -> list[str]:
+        if isinstance(x, Mapping) and isinstance(y, Mapping):
+            pairs = ((f"{path}.{k}" if path else str(k), k) for k in sorted(x.keys() | y.keys()))
+            return [p for c, k in pairs for p in ([c] if k not in x or k not in y else walk(x[k], y[k], c))]
+        if isinstance(x, list) and isinstance(y, list):
+            pairs = ((f"{path}.{i}" if path else str(i), i) for i in range(max(len(x), len(y))))
+            return [p for c, i in pairs for p in ([c] if i >= len(x) or i >= len(y) else walk(x[i], y[i], c))]
+        return [path] if type(x) is not type(y) or x != y else []
+
+    paths = walk(a, b, "")
+    buckets: dict[str, list[str]] = {"differs": []} | {label: [] for label in labels.values()}
+    for path in paths:
+        bucket = next((lbl for pre, lbl in labels.items() if path == pre or path.startswith(f"{pre}.")), "differs")
+        buckets[bucket].append(path)
+    return {"same": not paths} | buckets
+
+
+@pytest.mark.anyio
+async def test_cli_compare_two_builds_from_same_saved_state(
+    tmp_path: Path, cli_daemon: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, ccu = cli_daemon
+    monkeypatch.setattr(cli, "Daemon", functools.partial(Daemon, now=lambda: 1_700_000_000.0))
+    (shared := tmp_path / "shared").mkdir()
+    (shared / "config.toml").write_text('owner = "U1"\n')
+    monkeypatch.setattr(cli, "HOME", shared)
+
+    async def drain(daemon: Daemon) -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.wait(pending)
+
+    async with served() as daemon:
+        await ccu("lane", "lane-a", "--fresh")
+        seqs = [json.loads(await ccu("ruling", "lane-a", f"r{n}", "--source", f"ask-{n}"))["seq"] for n in (1, 2, 3)]
+        saved_seq, saved_ids = seqs[-1], ("lane-a", *(f"ruling-{s}" for s in seqs))
+        await drain(daemon)
+        saved_show = {id: await ccu("show", id, "--json") for id in saved_ids}
+
+    async def run_build(name: str, *, handler: Any = None) -> dict[str, Any]:
+        shutil.copytree(shared, copy := tmp_path / name, ignore=shutil.ignore_patterns("*.sock"))
+        recorded: list[tuple[str, str, Mapping[str, Any]]] = []
+
+        async def record(effect_id: str, effect: Any, _: State) -> None:
+            recorded.append((effect_id, effect.kind, effect.data))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cli, "HOME", copy)
+            mp.setattr(cli, "EXECUTORS", dict.fromkeys(effects.EXECUTORS, record))
+            mp.setattr(cli.intake, "subscriber", lambda *_: record)
+            if handler is not None:
+                mp.setitem(reduce.HANDLERS, "ruling", handler)
+            async with served() as daemon:
+                assert {id: await ccu("show", id, "--json") for id in saved_ids} == saved_show
+                r_reply = json.loads(await ccu("ruling", "lane-a", "after copy", "--source", "ask-4"))
+                a_reply = json.loads(await ccu("ask", "lane-a", "check saved state"))
+                await drain(daemon)
+                ids = (*saved_ids, f"ruling-{r_reply['seq']}", a_reply["id"])
+                show = {id: json.loads(await ccu("show", id, "--json")) for id in ids}
+                log_rows = [json.loads(ln) for ln in (await ccu("log", "--after", str(saved_seq))).splitlines()]
+        return {
+            "replies": [r_reply, a_reply],
+            "show": show,
+            "log": log_rows,
+            "effects": sorted(json.dumps(item, sort_keys=True) for item in recorded),
+        }
+
+    base_ruling = reduce.HANDLERS["ruling"]
+
+    def v2_ruling(state: State, event: Any) -> Any:
+        return base_ruling(state, replace(event, data=dict(event.data) | {"words": f"v2:{event.data['words']}"}))
+
+    a, a2, b = await run_build("a"), await run_build("a2"), await run_build("b", handler=v2_ruling)
+
+    assert differences(a, a2, {}) == {"same": True, "differs": []}
+    assert [r["kind"] for r in a["log"]] == "daemon.started budget.configured transport.start ruling lane.asked".split()
+    assert a["effects"] and all(int(json.loads(e)[0].split(".", 1)[0]) > saved_seq for e in a["effects"])
+    new_ruling, expected = (nr := f"ruling-{a['replies'][0]['seq']}"), f"show.{nr}.words"
+    assert a["show"][new_ruling]["words"] == "after copy" and b["show"][new_ruling]["words"] == "v2:after copy"
+    assert a["log"][3]["data"]["words"] == "after copy"
+    want = {"same": False, "differs": [], "intended:ruling-handler": [expected]}
+    assert differences(a, b, {expected: "intended:ruling-handler"}) == want
