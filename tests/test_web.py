@@ -8128,6 +8128,133 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
 
 
 @pytest.mark.anyio
+async def test_u_pressed_with_a_citation_open_undoes_nothing_until_it_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.finish(daemon.state.put(Ruling(id="ruling-8", wait=None, words="Keep it small.", scope="size", at=5.0)))
+    daemon.submit("owner.said", "web/1", {"text": "Roll back?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    cited = {"kind": "text", "text": "Per {ruling-8|your size rule}."}
+    decs = {}
+    for name in ("touch390", "pointer1280"):
+        daemon.submit("decide", "ask-1", {"doc": QUESTION | {"blocks": [cited, *QUESTION["blocks"]]}})
+        decs[name] = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      window.find = (sel) => document.querySelector(sel)
+        ?? [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
+      window.until = async (sel) => { let el; while (!(el = find(sel))) await raf2(); return el; };
+      await window.__ccuReady();
+      window.acts = [];
+      window.statuses = [];
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {
+        if (String(args[0]) !== "/act") return origFetch(...args);
+        acts.push(JSON.parse(args[1].body).action);
+        const res = await origFetch(...args);
+        statuses.push(res.status);
+        return res;
+      };
+    })()"""
+    point = """(async () => {
+      const el = await until(SEL);
+      el.scrollIntoView({ block: "center" });
+      await raf2();
+      const r = el.getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()"""
+    look = """(async () => {
+      await raf2();
+      while (statuses.length < acts.length) await raf2();
+      await raf2();
+      let at = document.activeElement;
+      while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+      const shown = (el) => (r => el.checkVisibility() && r.bottom > 0 && r.top < innerHeight && r.right > 0
+        && r.left < innerWidth)(el.getBoundingClientRect());
+      return {
+        acts,
+        statuses,
+        popover: document.querySelector("#cite-popover")?.hidden === false,
+        focused: at?.matches(".cc-cite-link") ?? false,
+        undo: [...document.querySelectorAll("[data-undo]:not([disabled])")].some(shown),
+      };
+    })()"""
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+
+        async def tap(sel: str, touch: bool) -> None:
+            x, y = await devtools.evaluate(point.replace("SEL", json.dumps(sel)), session)
+            if touch:
+                for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+                    await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+            else:
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def press(key: dict[str, object]) -> dict[str, object]:
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            return await devtools.evaluate(look, session)
+
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        u = {"key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
+        escape = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+        seen = {}
+        for (name, dec), (width, height, touch) in zip(
+            decs.items(), ((390, 844, True), (1280, 720, False)), strict=True
+        ):
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            for at in ("about:blank", f"{base}#/item/{dec}"):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": at}, session))["loaderId"])
+            await devtools.evaluate(setup, session)
+            await tap(f'[data-answer="{dec}"][data-value="Yes"]', touch)
+            await devtools.evaluate(f'until("[data-key=card-{dec}] .answered")', session)
+            await tap(".cc-cite-link", touch)
+            await devtools.evaluate('(async () => (await until(".cc-cite-link")).focus())()', session)
+            opened = await devtools.evaluate(look, session) | {"open": daemon.state[dec].open}
+            pressed = await press(u) | {"open": daemon.state[dec].open}
+            closed = await press(escape)
+            seen[name] = [opened, pressed, closed, await press(u) | {"open": daemon.state[dec].open}]
+        return json.dumps(seen), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(base, tmp_path / "cite-undo", size=(1280, 720))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    for name, (opened, pressed, closed, after) in json.loads(probe).items():
+        dec = decs[name]
+        shown = {"acts": [f"answer:{dec}"], "statuses": [200], "popover": True, "focused": True, "undo": True}
+        assert opened == pressed == shown | {"open": False}, name
+        assert closed["popover"] is False and closed["acts"] == [f"answer:{dec}"], name
+        assert after["acts"] == [f"answer:{dec}", f"key:{dec}"] and after["statuses"] == [200, 200], name
+        assert after["open"] is True, name
+
+
+@pytest.mark.anyio
 async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
