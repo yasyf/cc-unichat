@@ -15,6 +15,8 @@ SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, at real not null, kind text not null,
     subject text not null, data text not null);
+create index if not exists events_kind on events (kind);
+create index if not exists events_subject on events (subject);
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
 create table if not exists state (key text primary key, value text not null);
@@ -165,8 +167,11 @@ class Log:
         rows = self.db.execute(f"select seq, at, kind, subject, data from events {where} order by seq", params)
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
 
-    def page(self, where: str, after: int, before: int, limit: int, params: Sequence[str] = ()) -> list[Event]:
-        query = f"select seq, at, kind, subject, data from events where seq > ? and seq < ? and ({where})"
+    def page(
+        self, where: str, after: int, before: int, limit: int, params: Sequence[str] = (), *, index: str = ""
+    ) -> list[Event]:
+        source = f"events indexed by {index}" if index else "events"
+        query = f"select seq, at, kind, subject, data from {source} where seq > ? and seq < ? and ({where})"
         rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 

@@ -705,7 +705,7 @@ class Web:
         floor = max(after, seq(drive) - 1) if drive else after
         rows: dict[str | int, dict[str, Any]] = {}
         for _ in range(SCAN):
-            if len(rows) >= PAGE or not (chunk := self.daemon.log.page(MOMENTS, floor, cursor, PAGE)):
+            if len(rows) >= PAGE or not (chunk := self.daemon.log.page(MOMENTS, floor, cursor, PAGE, index="moments")):
                 break
             cursor, full = chunk[0].seq, len(chunk) == PAGE
             for e in reversed(chunk):
@@ -716,7 +716,7 @@ class Web:
         hist = sorted(rows.values(), key=lambda m: m["seq"])
         extra = len(hist) > PAGE
         hist = hist[-PAGE:]
-        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, floor, cursor, 1)))
+        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, floor, cursor, 1, index="moments")))
         more = (hist[0]["seq"] if extra else cursor) if has_older else None
         span = {
             "from": hist[0]["at"] if hist else None,

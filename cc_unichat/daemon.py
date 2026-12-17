@@ -395,7 +395,8 @@ class Daemon:
             return spend.summary(self.state, self.now())
         if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does
             of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or self.state.seq + 1
-            where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
+            clauses = [("kind = ?", of), ("subject = ?", subject), ("instr(data, ?) > 0", text)]
+            where, terms = " and ".join(c for c, v in clauses if v) or "1", tuple(v for _, v in clauses if v)
             got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
             return {"events": [asdict(e) for e in got]}
         check = kind == "drive.check"
