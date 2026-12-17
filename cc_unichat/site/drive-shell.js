@@ -1217,7 +1217,6 @@ function openFixtureStream(drive, about, onMessage, delayMs) {
   let closed = false;
   let timer = null;
   let slackTimer = null;
-  const listeners = new Set();
   const handle = {
     close() {
       closed = true;
@@ -1267,7 +1266,6 @@ function openFixtureStream(drive, about, onMessage, delayMs) {
     if (delayMs > 0) timer = setTimeout(deliver, delayMs);
     else deliver();
   });
-  void listeners;
   return handle;
 }
 
