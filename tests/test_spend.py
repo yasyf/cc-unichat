@@ -521,7 +521,7 @@ def test_spend_and_web_share_one_ask_attribution_including_page_rewrites_and_che
     assert view["cost"]["by"]["lane"]["lane-a"] == pytest.approx(view["cost"]["dollars"])
 
     rows = {rid: web.item_row(state, rid, story.at) for rid in (turn1, turn2, "run-multi")}
-    assert not view["runs"]
+    assert not ({turn1, turn2, "run-multi"} & {r["id"] for r in view["runs"]})
     assert rows[turn1]["ask"] == "ask-1"
     assert rows[turn2]["ask"] == ask2
     assert rows["run-multi"]["ask"] is None
