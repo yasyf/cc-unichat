@@ -530,7 +530,7 @@ def shown(
             return base | {"title": heading(s.title, s.brief), "brief": s.brief, "status": st} | extra
         case Decision():
             title = state[s.change].title if isinstance(s, Approval) else s.doc.get("title") or s.title or id
-            ans = {"answer": answer_label(s)} if s.answer else {}
+            ans = {"answer": answer_label(s), "answer_seq": s.answer_seq} if s.answer else {}
             live = s.open and not rejected(state, s, posts)
             times = {"answered_at": s.answered_at, "closed_at": s.closed_at, "undo_until": undo_until(state, s.id)}
             return base | {"open": live, "title": title, "status": "waiting on you" if live else "done"} | ans | times
@@ -803,7 +803,7 @@ def listed(
         d = s if isinstance(s, Decision) else None
         cl = closed_line(state, d, at, posts) if d else None
         meta = {"open": bool(s and s.open), "undo_until": undo_until(state, d.id) if d else None}
-        meta |= {f: getattr(d, f, None) for f in ("answered_at", "closed_at")}
+        meta |= {f: getattr(d, f, None) for f in ("answered_at", "answer_seq", "closed_at")}
         meta["answer"] = answer_label(d) if d and d.answer else None
         out.append(row | ({"closed": cl} if cl else {}) | meta)
     return out

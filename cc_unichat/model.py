@@ -117,6 +117,7 @@ class Decision(Subject):
     doc: Mapping[str, Any]
     answer: str | None = None
     answered_at: float | None = None
+    answer_seq: int | None = None
     picked: tuple[str, ...] = ()
     closed: str | None = None
     closed_at: float | None = None

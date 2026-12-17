@@ -228,8 +228,7 @@ def test_hotkeys_do_their_action() -> None:
     )
     with pytest.raises(web.WebError):
         web.pressed(state["dec-9"], "a", None)
-    with pytest.raises(web.WebError):
-        web.pressed(state["dec-9"], "u", None)
+    assert web.pressed(state["dec-9"], "u", None) == ("decision.undone", "dec-9", {"source": "web"})
 
 
 def test_a_question_on_an_item_reaches_that_items_lane_naming_it() -> None:
@@ -3215,10 +3214,14 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     view = web.project(daemon.state, now[0])
     assert view["decisions"]["dec-3"]["undo_until"] == 1_700_000_600.0
     assert view["decisions"][lane_dec]["undo_until"] == 1_700_000_600.0
-    assert web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
+    assert (
+        web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
+    )
     assert {p["id"]: p for p in view["listed"]}["page-dec-3"]["undo_until"] == 1_700_000_600.0
 
-    status, _ = await channel.act({"action": "undo:dec-3"}, allowed=True)
+    status, _ = await channel.act(
+        {"action": "undo:dec-3", "answer_seq": daemon.state["dec-3"].answer_seq}, allowed=True
+    )
     assert status == 200 and daemon.state["dec-3"].open
     assert web.project(daemon.state, now[0])["decisions"]["dec-3"]["undo_until"] is None
 
@@ -3318,6 +3321,46 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
     assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
     assert not daemon.state[second_dec].open and daemon.state[second_dec].answer == "No"
     assert daemon.state.defects == {}
+
+    if daemon.timer:
+        daemon.timer.cancel()
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3"})
+    channel = web.Web(daemon)
+
+    assert (await channel.act({"action": "answer:dec-3", "value": "Yes"}, allowed=True))[0] == 200
+    seen = web.project(daemon.state, daemon.now())["decisions"]["dec-3"]["answer_seq"]
+    assert seen == max(e.seq for e in daemon.log.events(after=0) if e.kind == "decision.answered")
+    assert (await channel.act({"action": "undo:dec-3", "answer_seq": seen}, allowed=True))[0] == 200
+    assert (await channel.act({"action": "answer:dec-3", "value": "Yes"}, allowed=True))[0] == 200
+    newer, before = daemon.state["dec-3"].answer_seq, daemon.state.seq
+    assert newer > seen
+
+    stale = [
+        {"action": "undo:dec-3", "answer_seq": seen},
+        {"action": "key:dec-3", "value": "u", "answer_seq": seen},
+        {"action": "undo:dec-3"},
+        {"action": "undo:dec-3", "answer_seq": newer},
+        {"action": "undo:dec-3", "answer_seq": newer},
+    ]
+    got = [
+        (status, json.loads(raw.partition(b"\r\n\r\n")[2]))
+        for status, raw in [await channel.act(body, allowed=True) for body in stale]
+    ]
+    won = {"error": web.UNDONE, "answer": "Yes", "answer_seq": newer}
+    none = {"error": web.UNDONE, "answer": None, "answer_seq": None}
+    assert got == [(409, won), (409, won), (409, won), (200, {"seq": daemon.state.seq}), (409, none)]
+    assert [e.kind for e in daemon.log.events(after=before) if e.kind.startswith("decision.")] == ["decision.undone"]
+    assert daemon.state["dec-3"].open
 
     if daemon.timer:
         daemon.timer.cancel()
@@ -3748,8 +3791,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         "const HISTORY_LABELS" + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
     )
     pr_cards = (
-        "const PR_VIDEO_LINE"
-        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+        "const PR_VIDEO_LINE" + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
     )
     script = "\n".join(
         [
@@ -4371,8 +4413,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     ) in got["prItemHeading"]
     assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly"
     assert (
-        '<cc-page headless class="doc-page pr-card-page" data-doc="pr-item-yasyf/daemonkit#76"'
-        in got["prItemScreen"]
+        '<cc-page headless class="doc-page pr-card-page" data-doc="pr-item-yasyf/daemonkit#76"' in got["prItemScreen"]
     )
     assert got["prItemDoc"]["blocks"][0]["kind"] == "change"
     assert got["prItemDoc"]["blocks"][0]["url"] == "https://github.com/yasyf/daemonkit/pull/76"
@@ -4837,7 +4878,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "      ],",
             "    },",
             "    'ask-same': {",
-            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      id: 'ask-same', title: \"A heartbeat tracks the run; it doesn't renew a host lease\",",
             "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
             "      posts: [",
             "        { id: 'post-same', at: 1030, doc: {",
@@ -4946,14 +4987,12 @@ def test_site_post_titles_and_progress_word_clip() -> None:
         {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
-        < got["askHtml"].index('data-doc="post-post-old"')
-    )
+    assert got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>') < got[
+        "askHtml"
+    ].index('data-doc="post-post-old"')
     assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
-        < got["askHtml"].index('data-doc="thread-post-thread"')
+    assert got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>') < got["askHtml"].index(
+        'data-doc="thread-post-thread"'
     )
     assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
     assert 'data-doc="post-post-same"' in got["sameHtml"]
@@ -5568,7 +5607,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "const renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
             "const icon = () => '', isQueuePage = () => false;",
             "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
-            "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
+            'const thread = (id) => `<thread data-id="${id}"></thread>`, subject = () => null;',
             "const filteredQueue = () => [], currentActionItem = () => null, queueHTML = () => '', filters = () => '';",
             "const nowHTML = () => '', scopeAsks = () => [], scopeHTML = () => '', agentsHTML = () => '';",
             "const historyHTML = () => '', historyRangeLabel = () => '', historyHref = () => '';",
@@ -5634,7 +5673,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"  const decListed = view.listed.find((p) => p.id === {json.dumps(f'page-{dec_new}')})?.title;",
             "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
             "  const hrefFor = (id, html = sidebar) => {",
-            "    const m = html.match(new RegExp(`href=\"(#/page/${id}[^\"]*)\"`));",
+            '    const m = html.match(new RegExp(`href="(#/page/${id}[^"]*)"`));',
             "    if (!m) throw new Error(`missing sidebar link for ${id}`);",
             "    return m[1].replaceAll('&amp;', '&');",
             "  };",
@@ -5648,7 +5687,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "  const laneRefetched = await open(hrefFor('page-lane-new'));",
             "  watchBlank = false;",
             "  const streamsBeforeSwitch = [...streamUrls];",
-            "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
+            '  const outSwitch = switcher.match(/href="(#\\/now\\?drive=)"/)[1];',
             "  location.hash = outSwitch; onHash();",
             "  view = applyView(null, outside);",
             "  const outSidebar = sidebarPagesHTML();",
@@ -5724,7 +5763,9 @@ def test_tasks_slice_omits_duplicate_keys_and_closed_run_defers_brief_to_item_ro
 
 
 @pytest.mark.anyio
-async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_pages_and_item_views(tmp_path: Path) -> None:
+async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_pages_and_item_views(
+    tmp_path: Path,
+) -> None:
     now = 1_700_000_100.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     daemon.submit("lane.configured", "lane-out", {"context": "o/docs:context/out-proj", "channel": "C1"})
@@ -6243,7 +6284,9 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
     assert "Sending…" in got["frames"][0]["receipt"] and "Sending…" in got["frames"][0]["footer"]
     assert got["commitUncertain"]["ok"] is False and got["commitUncertain"]["dupOk"] is False
     for text in (got["commitUncertain"]["receipt"], got["commitUncertain"]["footer"]):
-        assert "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text and "Saved" not in text
+        assert (
+            "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text and "Saved" not in text
+        )
     assert "Undo" not in got["commitUncertain"]["footer"] and ">Yes<" not in got["commitUncertain"]["footer"]
     assert got["commitUncertain"]["choices"].count(" disabled") == 2
     assert "chosen" not in got["commitUncertain"]["choices"]
@@ -6619,8 +6662,7 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
     lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
     humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
     pr_cards = (
-        "const PR_VIDEO_LINE"
-        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+        "const PR_VIDEO_LINE" + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
     )
 
     script = "\n".join(
@@ -8188,7 +8230,7 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
             "    focusId,",
             "    has1: answeredSlots.has(dec1), cached1: fetchedItems.has(dec1),",
             "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
-            "    dec2HasUndo: rendered.includes(`data-undo=\"${dec2}\"`),",
+            '    dec2HasUndo: rendered.includes(`data-undo="${dec2}"`),',
             "    nextAt: timers.size === 1 ? [...timers.values()][0].at : null,",
             "  };",
             "  const fired2 = fireNext();",
@@ -8197,7 +8239,7 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
             "    slots: queueSlots().map((q) => q.id),",
             "    focusId,",
             "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
-            "    dec2HasUndo: rendered.includes(`data-undo=\"${dec2}\"`),",
+            '    dec2HasUndo: rendered.includes(`data-undo="${dec2}"`),',
             "    footer: patched['#receipt'] ?? '',",
             "    timersLeft: timers.size,",
             "  };",
@@ -8678,8 +8720,7 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
 
     def btns(html_text: str) -> list[tuple[str, bool, bool]]:
         return [
-            (val, "chosen" in cls.split(), " disabled" in attrs)
-            for cls, val, attrs in re.findall(pattern, html_text)
+            (val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in re.findall(pattern, html_text)
         ]
 
     switched = got["afterSwitchUndo"]
@@ -8897,9 +8938,7 @@ async def test_selected_drive_scopes_history_spend_now_counts_and_links(
 def test_directly_linked_finished_drive_shows_manual_title() -> None:
     story = Story()
 
-    def make_drive(
-        src: str, words: str, lane: str, manual: str, *, close: bool = False, aid: str | None = None
-    ) -> str:
+    def make_drive(src: str, words: str, lane: str, manual: str, *, close: bool = False, aid: str | None = None) -> str:
         if aid:
             story("lane.configured", lane, channel=None)
             story.state = story.state.put(Ask(id=aid, wait=OWNER, words=words, source=aid, lane=lane))
