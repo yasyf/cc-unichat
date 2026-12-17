@@ -22456,8 +22456,10 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
     channel = web.Web(daemon)
     orig_stream = channel.stream
     orig_act = channel.act
+    orig_flush = channel.flush
     streams: list[asyncio.StreamWriter] = []
     writes: list[dict[str, Any]] = []
+    withhold_stream = False
 
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
@@ -22469,8 +22471,17 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
         writes.append(dict(body))
         return await orig_act(body, allowed)
 
+    def wrapped_flush() -> None:
+        if withhold_stream:
+            if channel.timer is not None:
+                channel.timer.cancel()
+                channel.timer = None
+            return
+        orig_flush()
+
     monkeypatch.setattr(channel, "stream", wrapped_stream)
     monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "flush", wrapped_flush)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
@@ -22478,6 +22489,7 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
     async def drive_phone_undo(
         devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object
     ) -> tuple[str, bytes]:
+        nonlocal withhold_stream
         tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=session)
@@ -22833,22 +22845,29 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
         await press(" ", "Space", " ", 32)
         await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "pick-seq6")
         seq6 = daemon.state[dec1].answer_seq
-        daemon.submit("decision.undone", dec1, {"source": "slack"})
-        daemon.submit("decision.answered", dec1, {"answer": "Nightly snap", "source": "slack"})
-        if channel.timer:
-            channel.timer.cancel()
-            channel.timer = None
-        seq7 = daemon.state[dec1].answer_seq
-        await devtools.evaluate(
-            f"""(async () => {{
-              const btn = document.querySelector({json.dumps(undo_sel)});
-              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
-              document.activeElement?.blur?.();
-              await {raf2};
-            }})()""",
-            session,
-        )
-        await press("u", "KeyU", "u", 85)
+        withhold_stream = True
+        try:
+            daemon.submit("decision.undone", dec1, {"source": "slack"})
+            daemon.submit("decision.answered", dec1, {"answer": "Nightly snap", "source": "slack"})
+            if channel.timer:
+                channel.timer.cancel()
+                channel.timer = None
+            seq7 = daemon.state[dec1].answer_seq
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const btn = document.querySelector({json.dumps(undo_sel)});
+                  btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                  document.activeElement?.blur?.();
+                  await {raf2};
+                }})()""",
+                session,
+            )
+            await press("u", "KeyU", "u", 85)
+        finally:
+            if channel.timer:
+                channel.timer.cancel()
+                channel.timer = None
+            withhold_stream = False
         await _cdp_poll(
             devtools,
             session,
