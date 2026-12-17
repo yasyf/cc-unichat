@@ -42,9 +42,8 @@ def is_pi_model(model: str | None) -> bool:
 
 
 def is_pi(role: str, profile: Mapping[str, Any], lane_model: str | None = None) -> bool:
-    if profile.get("driver") == DRIVER or is_pi_model(profile.get("model")):
-        return True
-    return role == "owner" and profile.get("host") == "local" and is_pi_model(lane_model)
+    owner = role == "owner" and profile.get("host") == "local" and is_pi_model(lane_model)
+    return owner or profile.get("driver") == DRIVER or is_pi_model(profile.get("model"))
 
 
 def is_resident(role: str, profile: Mapping[str, Any], lane_model: str | None = None) -> bool:
@@ -435,28 +434,29 @@ async def wait_registry(
 async def terminate_resident(
     reg: Mapping[str, Any] | None, meta: Mapping[str, Any] | None = None, *, timeout: float = 5.0
 ) -> None:
-    meta = meta or {}
-    started = reg.get("pid_started_ms") if isinstance(reg, Mapping) else None
-    pi_pid = reg.get("pid") if isinstance(reg, Mapping) and pid_alive(reg.get("pid"), started) else None
-    pgid = meta.get("pgid") if isinstance(meta.get("pgid"), int) and pid_alive(meta.get("pgid")) else None
+    reg, meta = reg or {}, meta or {}
+    started, pi_pid, pgid = reg.get("pid_started_ms"), reg.get("pid"), meta.get("pgid")
+    pi_pid, pgid = (pi_pid if pid_alive(pi_pid, started) else None), (pgid if pid_alive(pgid) else None)
     with suppress(ProcessLookupError, PermissionError):
-        if isinstance(pi_pid, int):
+        if pi_pid:
             os.kill(pi_pid, signal.SIGTERM)
-        elif isinstance(pgid, int):
+        elif pgid:
             os.killpg(pgid, signal.SIGTERM)
     deadline, step = asyncio.get_running_loop().time() + timeout, 0.02
-    while asyncio.get_running_loop().time() < deadline:
-        pi_up = isinstance(pi_pid, int) and pid_alive(pi_pid, started)
-        if not pi_up and not (isinstance(pgid, int) and pid_alive(pgid)):
-            break
+    while asyncio.get_running_loop().time() < deadline and (pid_alive(pi_pid, started) or pid_alive(pgid)):
         await effects.wait(step)
         step = min(step * 1.5, 0.1)
     for target, fn, st in ((pi_pid, os.kill, started), (pgid, os.killpg, None)):
-        if isinstance(target, int) and pid_alive(target, st):
+        if pid_alive(target, st):
             with suppress(ProcessLookupError, PermissionError):
                 fn(target, signal.SIGKILL)
-    if isinstance(sid := (reg.get("id") if isinstance(reg, Mapping) else None) or meta.get("session"), str) and sid:
+    if sid := reg.get("id") or meta.get("session"):
         remove_stale_registry(sid)
+
+
+async def terminate_residents(home: Path) -> None:
+    for path in (home / "pi").glob("*.json"):
+        await terminate_resident(read_registry((meta := parse_json(path.read_bytes())).get("session")), meta)
 
 
 def normalize_usage(u: Mapping[str, Any]) -> dict[str, Any]:
