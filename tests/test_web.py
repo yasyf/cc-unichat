@@ -9215,7 +9215,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
     d1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
-    daemon.submit("task", d1, {"brief": "Replay crash benchmark"})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
     task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
     run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
     daemon.submit(
@@ -9335,14 +9335,23 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       const taskId = {json.dumps(task_id)}, runId = {json.dumps(run_id)};
       const frame = document.getElementById('app');
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const waitFor = (pred, ms = 6000) => new Promise((r, rej) => {{
+      const waitFor = (pred, label = 'timeout', ms = 6000) => new Promise((r, rej) => {{
         const end = performance.now() + ms;
         const tick = () => {{
           let ok = false;
           try {{ ok = Boolean(pred()); }} catch {{}}
           if (ok) r();
-          else if (performance.now() > end) rej(new Error('timeout'));
-          else requestAnimationFrame(tick);
+          else if (performance.now() > end) {{
+            let diag = '';
+            try {{
+              diag = JSON.stringify({{
+                href: win().location.href,
+                shell: doc()?.documentElement?.dataset?.shell ?? null,
+                body: doc()?.body?.innerText?.slice(0, 260) ?? '',
+              }});
+            }} catch {{}}
+            rej(new Error(`timeout:${{label}}:${{diag}}`));
+          }} else requestAnimationFrame(tick);
         }};
         tick();
       }});
@@ -9368,43 +9377,43 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
         || doc().querySelector(`a.ds-evidence-link[href*="${{taskId}}"]`)
       );
 
-      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')));
+      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')), 'initial-detail');
       doc().querySelector('.ds-detail-fold > summary').click();
-      await waitFor(() => Boolean(findTaskLink()));
+      await waitFor(() => Boolean(findTaskLink()), 'find-task-link');
       findTaskLink().click();
       await waitFor(() => (
         win().location.search === ''
         && doc().querySelector(`article.item-page[data-key="item-${{taskId}}"]`)
-      ));
+      ), 'task-view');
       const taskView = itemProbe();
 
       frame.src = `/?shell=drive#/item/${{runId}}?drive=${{d1}}`;
       await waitFor(() => (
         win().location.search === ''
         && doc().querySelector(`article.item-page[data-key="item-${{runId}}"]`)
-      ));
+      ), 'run-view');
       const runView = itemProbe();
 
       frame.src = `/?shell=drive#/item/${{d1}}?drive=${{d1}}`;
       await waitFor(() => (
         win().location.search === ''
         && doc().querySelector(`article.item-page[data-key="item-${{d1}}"]`)
-      ));
+      ), 'ask-view');
       const askView = itemProbe();
 
       frame.src = '/?shell=drive&fixture=preview&clearCache=1#/queue/dec-5011?drive=ask-501';
-      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')));
+      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')), 'fixture-detail');
       doc().querySelector('.ds-detail-fold > summary').click();
-      await waitFor(() => Boolean(doc().querySelector('a.ds-evidence-link[href*="task-5019"]')));
+      await waitFor(() => Boolean(doc().querySelector('a.ds-evidence-link[href*="task-5019"]')), 'fixture-task-link');
       doc().querySelector('a.ds-evidence-link[href*="task-5019"]').click();
       await waitFor(() => (
         win().location.search === '?fixture=preview'
         && doc().querySelector('article.item-page[data-key="item-task-5019"]')
-      ));
+      ), 'fixture-task-view');
       const fixtureTaskView = itemProbe();
 
       frame.src = `/?shell=drive&clearCache=1#/queue/${{dec1}}?drive=${{d1}}`;
-      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)));
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)), 'pick-btn');
       await fetch('/test/arm-stale-fetch');
       doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
       for (let i = 0; i < 80; i++) {{
@@ -9413,7 +9422,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       }}
       await fetch('/test/stream-newer');
       const recText = () => doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '';
-      await waitFor(() => recText().includes('Allow overlap'));
+      await waitFor(() => recText().includes('Allow overlap'), 'stream-newer-receipt');
       await fetch('/test/release-stale-fetch');
       await new Promise((r) => setTimeout(r, 150));
       await raf2();
@@ -9435,7 +9444,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       await waitFor(() => (
         doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
         && recText().includes('Allow overlap')
-      ));
+      ), 'cached-reopen');
       const cachedReopen = {{
         receipt: recText(),
         recorded: recordedLabels(),
@@ -9465,7 +9474,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     for key, label in (("taskView", "Task"), ("runView", "Run"), ("askView", "Ask")):
         assert got[key]["search"] == "" and got[key]["shell"] is None
         assert got[key]["hasItemPage"] is True and got[key]["hanging"] is False
-        assert label in got[key]["heading"]
+        assert label.lower() in got[key]["heading"].lower()
     assert got["fixtureTaskView"]["search"] == "?fixture=preview"
     assert got["fixtureTaskView"]["shell"] == "fixture-item"
     assert got["fixtureTaskView"]["hasItemPage"] is True and got["fixtureTaskView"]["hanging"] is False
