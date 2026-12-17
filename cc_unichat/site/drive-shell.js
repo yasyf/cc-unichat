@@ -52,8 +52,8 @@ function withDrive(href, drive) {
   return `#${path}?${params}`;
 }
 
-function readRoute() {
-  const [path, query = ''] = (location.hash.slice(1) || '/queue').split('?');
+function readRoute(hash = location.hash) {
+  const [path, query = ''] = (hash.slice(1) || '/queue').split('?');
   const [, page = 'queue', ...rest] = path.split('/');
   return { page, id: decodeURIComponent(rest.join('/')), params: new URLSearchParams(query) };
 }
@@ -78,6 +78,8 @@ const isFixture = Boolean(fixtureName);
 const configuredDelay = searchParams.has('delay') ? Math.max(0, Number(searchParams.get('delay')) || 0) : null;
 const configuredInitialDelay = searchParams.has('initialDelay') ? Math.max(0, Number(searchParams.get('initialDelay')) || 0) : 0;
 const slackRaceTarget = searchParams.get('slackRace') || '';
+const staleFetchTarget = searchParams.get('staleFetch') || '';
+const shouldStaleFetch = (id) => staleFetchTarget === 'all' || staleFetchTarget === '1' || staleFetchTarget === id;
 const CACHE_PREFIX = `ccu:drive-shell:v1:${isFixture ? `fixture:${fixtureName}` : 'live'}:`;
 const DRIVE_KEY = isFixture ? `ccu:drive-shell:last:${fixtureName}` : 'ccu:drive';
 
@@ -212,9 +214,11 @@ let undoTimer = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
 let visualsModulePromise = null;
+let decisionGen = 0;
 
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
+const decisionSeenGen = new Map();
 const receipts = new Map();
 const answeredSlots = new Map();
 const decisionUi = new Map();
@@ -389,6 +393,27 @@ function itemDecisionHref(id) {
   return withDrive(`#/item/${encodeURIComponent(id)}`, drive);
 }
 
+const isUnsupportedRoute = (r) => r.page === 'item' && /^(?:task|run|ask)-/i.test(r.id);
+
+function classicViewUrl(hashHref) {
+  const drive = view?.drive ?? streamDrive ?? route.params.get('drive');
+  const hash = drive != null && !readRoute(hashHref).params.has('drive') ? withDrive(hashHref, drive) : hashHref;
+  return `${location.pathname}${hash}`;
+}
+
+function openClassicRoute(hashHref, replace = false) {
+  const target = classicViewUrl(hashHref);
+  if (replace) location.replace(target);
+  else location.assign(target);
+}
+
+function openEvidenceRoute(target) {
+  const href = view?.links?.[target] ?? target;
+  if (typeof href !== 'string' || !href.startsWith('#/')) return;
+  if (isUnsupportedRoute(readRoute(href))) openClassicRoute(href, false);
+  else location.hash = href;
+}
+
 function renderHeader() {
   const activeId = switching ? switching.drive : (view?.drive ?? streamDrive);
   const title = switching ? switching.title : driveLabel(activeId);
@@ -556,9 +581,23 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
+function renderInline(text) {
+  const tokens = [];
+  const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
+    const label = plainLabel(words);
+    const raw = view?.links?.[target] ?? (RAW_ID.test(target) ? `#/item/${encodeURIComponent(target)}` : '');
+    const html = raw.startsWith('#/')
+      ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(readRoute(raw)) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
+      : esc(label);
+    tokens.push(html);
+    return `\u0000${tokens.length - 1}\u0000`;
+  });
+  return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
+}
+
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && b.text) return `<p>${esc(plainLabel(b.text))}</p>`;
+    if (b.kind === 'text' && b.text) return `<p>${renderInline(b.text)}</p>`;
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
@@ -829,6 +868,10 @@ function renderKeysDialog() {
 }
 
 function render() {
+  if (isUnsupportedRoute(route)) {
+    openClassicRoute(location.hash, true);
+    return;
+  }
   renderHeader();
   const main = $('#main');
   if (switching) {
@@ -993,8 +1036,15 @@ function openFixtureStream(drive, about, onMessage, delayMs) {
 }
 
 const fixtureListeners = new Set();
+const pendingStaleFetches = new Map();
 
 async function fixtureFetchItem(id) {
+  if (pendingStaleFetches.has(id)) {
+    const entry = pendingStaleFetches.get(id);
+    pendingStaleFetches.delete(id);
+    await new Promise((r) => setTimeout(r, entry.delayMs));
+    return structuredClone(entry.row);
+  }
   const data = await loadFixtureData();
   if (data.items[id]) return structuredClone(data.items[id]);
   const found = findFixtureDecision(id);
@@ -1013,6 +1063,9 @@ async function fixtureAct(body) {
     const nowSec = Math.floor(Date.now() / 1000);
     const shouldRace = slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === id;
     if (dec.open) {
+      if (shouldStaleFetch(id)) {
+        pendingStaleFetches.set(id, { row: { kind: 'decision', ...structuredClone(dec) }, delayMs: 550 });
+      }
       let winner = body.value;
       if (shouldRace) {
         winner = (dec.options ?? []).find((o) => o !== body.value) ?? body.value;
@@ -1085,6 +1138,7 @@ async function fixtureAct(body) {
 async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
+  const genAtStart = decisionSeenGen.get(id) ?? 0;
   fetchedItems.set(id, null);
   try {
     let row = null;
@@ -1097,6 +1151,10 @@ async function fetchItem(id, force = false) {
       if (res.ok) row = await res.json();
     }
     if (switchSeq !== seqAtStart) return null;
+    if (row?.kind === 'decision' && (decisionSeenGen.get(id) ?? 0) > genAtStart) {
+      if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+      return null;
+    }
     if (!row) {
       fetchedItems.set(id, false);
     } else {
@@ -1291,6 +1349,11 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const isSnapshot = 'history' in message;
   const next = applyView(isSnapshot ? null : view, message.view);
+  if (message.view?.decisions) {
+    for (const [did, val] of Object.entries(message.view.decisions)) {
+      if (val != null) decisionSeenGen.set(did, ++decisionGen);
+    }
+  }
   stopSwitchTimer();
   switching = null;
   refreshing = false;
@@ -1465,6 +1528,8 @@ window.addEventListener('hashchange', () => {
   }
   render();
 });
+
+document.addEventListener('cc-open', (event) => openEvidenceRoute(event.detail?.route));
 
 document.addEventListener('click', (event) => {
   const driveLink = event.target.closest('.drive-link[data-drive]');
