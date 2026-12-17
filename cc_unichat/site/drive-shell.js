@@ -676,6 +676,7 @@ function scheduleHideCitation() {
 }
 
 function toggleCitation(trigger, id) {
+  if (cancelDeferredClassic()) renderHeader();
   const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
   if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
     hideCitation(true);
@@ -997,6 +998,7 @@ function cancelDeferredClassic() {
   if (prev?.returnHash && location.hash !== prev.returnHash) {
     history.replaceState(history.state, '', prev.returnHash);
   }
+  return Boolean(prev);
 }
 
 function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null) {
@@ -1715,7 +1717,6 @@ function wireCcPage(el) {
     if (!id) return;
     e.preventDefault();
     e.stopPropagation();
-    evidenceNavSeq += 1;
     toggleCitation(btn, id);
   }, true);
 }
@@ -2640,14 +2641,13 @@ document.addEventListener('click', (event) => {
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) {
     event.preventDefault();
-    evidenceNavSeq += 1;
     toggleCitation(cite, cite.dataset.citeId);
     return;
   }
   const leadCiteBtn = event.target.closest('[data-lead-cite]');
   if (leadCiteBtn) {
     event.preventDefault();
-    evidenceNavSeq += 1;
+    cancelDeferredClassic();
     const decId = leadCiteBtn.dataset.decId;
     const citeId = leadCiteBtn.dataset.leadCite;
     const dec = decisionOf(decId);
