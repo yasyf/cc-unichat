@@ -1,5 +1,16 @@
 const moneyFmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const intFmt = new Intl.NumberFormat('en-US');
+const REV_RE = /^(.*?)(\d+)$/;
+
+function isNewerVersion(next, current) {
+  if (typeof next === 'number' && typeof current === 'number') return next > current;
+  if (typeof next === 'string' && typeof current === 'string') {
+    const a = REV_RE.exec(next);
+    const b = REV_RE.exec(current);
+    if (a && b && a[1] === b[1]) return BigInt(a[2]) > BigInt(b[2]);
+  }
+  return false;
+}
 
 const formatMoney = (value) => moneyFmt.format(Number(value ?? 0));
 
@@ -121,12 +132,22 @@ export function createClosedAskPage({
   let summaryEl = null;
   let rowsEl = null;
   let footerEl = null;
+  let footerStatusEl = null;
+  let loadMoreBtn = null;
+  const loadMoreHandler = () => { void loadMore(); };
 
   if (container && doc) {
     rootEl = createEl(doc, 'section', 'closed-ask-page', null, { 'data-ask-id': id });
     summaryEl = createEl(doc, 'header', 'closed-ask-summary', null, { 'data-part': 'summary' });
     rowsEl = createEl(doc, 'ol', 'closed-ask-rows', null, { 'data-part': 'rows', role: 'list' });
     footerEl = createEl(doc, 'footer', 'closed-ask-footer', null, { 'data-part': 'footer' });
+    footerStatusEl = createEl(doc, 'span', 'closed-ask-footer-status', null, { 'data-part': 'footer-status' });
+    loadMoreBtn = createEl(doc, 'button', 'closed-ask-load-more', 'Load more', {
+      type: 'button',
+      'data-part': 'load-more',
+    });
+    loadMoreBtn.addEventListener('click', loadMoreHandler);
+    footerEl.appendChild(footerStatusEl);
     rootEl.appendChild(summaryEl);
     rootEl.appendChild(rowsEl);
     rootEl.appendChild(footerEl);
@@ -154,8 +175,12 @@ export function createClosedAskPage({
   function syncFooter() {
     if (!footerEl || !currentSummary) return;
     const total = currentSummary.task_count ?? rows.length;
-    const suffix = cursor !== null ? ' · scroll for more' : '';
-    footerEl.textContent = `Showing ${intFmt.format(rows.length)} of ${intFmt.format(total)} tasks${suffix}`;
+    footerStatusEl.textContent = `Showing ${intFmt.format(rows.length)} of ${intFmt.format(total)} tasks`;
+    if (cursor !== null) {
+      if (loadMoreBtn.parentNode !== footerEl) footerEl.appendChild(loadMoreBtn);
+    } else if (loadMoreBtn.parentNode === footerEl) {
+      footerEl.replaceChildren(footerStatusEl);
+    }
   }
 
   function replaceRowAt(idx, row) {
@@ -173,7 +198,7 @@ export function createClosedAskPage({
     for (const row of incoming) {
       const existingIdx = rowIndex.get(row.id);
       if (existingIdx !== undefined) {
-        if (row.version > rows[existingIdx].version) replaceRowAt(existingIdx, row);
+        if (isNewerVersion(row.version, rows[existingIdx].version)) replaceRowAt(existingIdx, row);
         continue;
       }
       const idx = rows.length;
@@ -275,7 +300,7 @@ export function createClosedAskPage({
     if (update.stale || mismatchedRev) return refresh();
 
     const nextSum = update.summary;
-    if (nextSum && nextSum.id === id && nextSum.version > currentSummary.version) {
+    if (nextSum && nextSum.id === id && isNewerVersion(nextSum.version, currentSummary.version)) {
       currentSummary = nextSum;
       if (summaryEl) {
         const node = renderSummaryNode(doc, nextSum);
@@ -288,7 +313,7 @@ export function createClosedAskPage({
     const nextRow = update.row;
     if (nextRow) {
       const idx = rowIndex.get(nextRow.id);
-      if (idx !== undefined && nextRow.version > rows[idx].version) {
+      if (idx !== undefined && isNewerVersion(nextRow.version, rows[idx].version)) {
         replaceRowAt(idx, nextRow);
       }
     }
@@ -309,6 +334,9 @@ export function createClosedAskPage({
     pendingRefresh = null;
     if (resolvedScrollTarget && typeof resolvedScrollTarget.removeEventListener === 'function') {
       resolvedScrollTarget.removeEventListener('scroll', scrollHandler);
+    }
+    if (loadMoreBtn && typeof loadMoreBtn.removeEventListener === 'function') {
+      loadMoreBtn.removeEventListener('click', loadMoreHandler);
     }
   }
 

@@ -7,13 +7,7 @@ import pytest
 
 from cc_unichat import web
 
-JS_HARNESS = r"""
-import { createClosedAskPage } from MODULE_URI;
-
-const N = TEST_N;
-const ASK_ID = 'ask-demo';
-const MAX_PAGE = 50;
-
+FAKE_DOM_JS = r"""
 class FakeNode {
   constructor(tag, doc) {
     this.tagName = tag;
@@ -107,6 +101,19 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+function statText(container, key) {
+  const el = container.find((x) => x.getAttribute('data-stat') === key);
+  return el?.children?.[1]?.textContent ?? null;
+}
+"""
+
+JS_HARNESS = r"""
+import { createClosedAskPage } from MODULE_URI;
+""" + FAKE_DOM_JS + r"""
+const N = TEST_N;
+const ASK_ID = 'ask-demo';
+const MAX_PAGE = 50;
+
 function buildDataset(n, rev, prefix = 'task') {
   const rows = [];
   for (let i = 1; i <= n; i += 1) {
@@ -176,11 +183,6 @@ function slicePage(allRows, rev, cursor) {
   const nextOffset = offset + slice.length;
   const next = nextOffset < allRows.length ? `opaque:${rev}:${nextOffset}` : null;
   return { ask: ASK_ID, list_rev: rev, rows: slice, next };
-}
-
-function statText(container, key) {
-  const el = container.find((x) => x.getAttribute('data-stat') === key);
-  return el?.children?.[1]?.textContent ?? null;
 }
 
 const doc = makeDoc();
@@ -471,13 +473,17 @@ console.log(JSON.stringify({
 """
 
 
+def _run_js(script: str) -> dict:
+    module_uri = (web.SITE / "closed-ask-page.js").resolve().as_uri()
+    rendered = script.replace("MODULE_URI", json.dumps(module_uri))
+    proc = subprocess.run(["bun", "-e", rendered], text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
 @pytest.mark.parametrize("n", [1, 1000])
 def test_closed_ask_page_adapter_bounds_reads_paginates_linearly_and_handles_late_or_stale(n: int) -> None:
-    module_uri = (web.SITE / "closed-ask-page.js").resolve().as_uri()
-    script = JS_HARNESS.replace("MODULE_URI", json.dumps(module_uri)).replace("TEST_N", str(n))
-    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True)
-    assert proc.returncode == 0, proc.stderr
-    got = json.loads(proc.stdout)
+    got = _run_js(JS_HARNESS.replace("TEST_N", str(n)))
 
     # Parallel opening reads: exactly 2 reads (summary + page(id, null)) regardless of n.
     assert got["callsBeforeResolve"] == [["summary", "ask-demo"], ["page", "ask-demo", None]]
@@ -554,3 +560,132 @@ def test_closed_ask_page_adapter_bounds_reads_paginates_linearly_and_handles_lat
         "allRev3": True,
         "loaded": min(50, n + 2),
     }
+
+
+SHORT_PAGE_ROLLOVER_JS = r"""
+import { createClosedAskPage } from MODULE_URI;
+""" + FAKE_DOM_JS + r"""
+const ASK_ID = 'ask-short';
+const REV = 'lr-1';
+const makeRow = (id, version, dollars) => ({
+  id, version, title: id, role: 'builder', status: 'done', outcome: 'ok', dollars, tokens: { 'opus/input': 10 },
+});
+const pages = new Map([
+  [null, { ask: ASK_ID, list_rev: REV, rows: [makeRow('task-4', 't4.9', 0.5)], next: 'cur-alpha' }],
+  ['cur-alpha', { ask: ASK_ID, list_rev: REV, rows: [makeRow('task-5', 't5.1', 0.25)], next: 'cur-beta' }],
+  ['cur-beta', { ask: ASK_ID, list_rev: REV, rows: [makeRow('task-6', 't6.1', 0.25)], next: null }],
+]);
+const sumS9 = {
+  id: ASK_ID, task_count: 3, attempt_count: 3,
+  totals: { dollars: 1.0, tokens: { 'opus/input': 30 } }, version: 's9', list_rev: REV,
+};
+
+const doc = makeDoc();
+const container = doc.createElement('div');
+container.clientHeight = 400;
+container.scrollHeight = 120;
+const calls = [];
+const page2Def = deferred();
+
+const adapter = createClosedAskPage({
+  id: ASK_ID,
+  container,
+  summary: async (id) => { calls.push(['summary', id]); return sumS9; },
+  page: async (id, cursor) => {
+    calls.push(['page', id, cursor]);
+    if (cursor === 'cur-alpha') return page2Def.promise;
+    return pages.get(cursor);
+  },
+});
+
+await adapter.open();
+container.scrollTop = 0;
+container.dispatchEvent('scroll');
+await Promise.resolve();
+const findBtn = () => container.find((x) => x.getAttribute('data-part') === 'load-more');
+const btn1 = findBtn();
+const openState = {
+  reads: calls.length,
+  loaded: adapter.rows.length,
+  btnTag: btn1?.tagName ?? null,
+  btnType: btn1?.getAttribute('type') ?? null,
+  btnText: btn1?.textContent ?? null,
+};
+
+const flush = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+
+btn1.dispatchEvent('click');
+btn1.dispatchEvent('click');
+const readsWhilePending = calls.length;
+page2Def.resolve(pages.get('cur-alpha'));
+await flush();
+const afterPage2 = {
+  reads: calls.length,
+  loaded: adapter.rows.length,
+  sameBtnNode: findBtn() === btn1,
+};
+
+btn1.dispatchEvent('click');
+await flush();
+const afterPage3 = {
+  reads: calls.length,
+  loaded: adapter.rows.length,
+  hasMore: adapter.hasMore,
+  btnRemoved: findBtn() === null,
+  cursors: calls.filter(([k]) => k === 'page').map(([, , c]) => c),
+};
+
+const sumS10 = { ...sumS9, version: 's10', totals: { dollars: 2.5, tokens: { 'opus/input': 60 } } };
+const rowT410 = makeRow('task-4', 't4.10', 1.75);
+await adapter.applyUsage({ summary: sumS10, row: rowT410 });
+const afterForward = {
+  summaryVer: adapter.summary.version,
+  dollars: statText(container, 'dollars'),
+  rowVer: adapter.getRow('task-4').version,
+  rowDollars: adapter.getRow('task-4').dollars,
+};
+
+await adapter.applyUsage({
+  summary: { ...sumS9, version: 's9', totals: { dollars: 999.0, tokens: { 'opus/input': 999 } } },
+  row: makeRow('task-4', 't4.9', 999.0),
+});
+await adapter.applyUsage({ row: makeRow('task-4', 't5.20', 888.0) });
+const afterStaleAndOtherPrefix = {
+  summaryVer: adapter.summary.version,
+  dollars: statText(container, 'dollars'),
+  rowVer: adapter.getRow('task-4').version,
+  rowDollars: adapter.getRow('task-4').dollars,
+};
+
+adapter.destroy();
+console.log(JSON.stringify({
+  openState, readsWhilePending, afterPage2, afterPage3, afterForward, afterStaleAndOtherPrefix,
+}));
+"""
+
+
+def test_closed_ask_page_short_page_load_more_and_revision_rollover() -> None:
+    got = _run_js(SHORT_PAGE_ROLLOVER_JS)
+    assert got["openState"] == {
+        "reads": 2,
+        "loaded": 1,
+        "btnTag": "button",
+        "btnType": "button",
+        "btnText": "Load more",
+    }
+    assert got["readsWhilePending"] == 3
+    assert got["afterPage2"] == {"reads": 3, "loaded": 2, "sameBtnNode": True}
+    assert got["afterPage3"] == {
+        "reads": 4,
+        "loaded": 3,
+        "hasMore": False,
+        "btnRemoved": True,
+        "cursors": [None, "cur-alpha", "cur-beta"],
+    }
+    assert got["afterForward"] == {
+        "summaryVer": "s10",
+        "dollars": "$2.50",
+        "rowVer": "t4.10",
+        "rowDollars": 1.75,
+    }
+    assert got["afterStaleAndOtherPrefix"] == got["afterForward"]
