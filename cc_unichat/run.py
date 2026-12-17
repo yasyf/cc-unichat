@@ -45,7 +45,7 @@ KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
-REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
+REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT, HOLD_CHECK_TIMEOUT = 300.0, 30.0, 10.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
@@ -674,6 +674,28 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
         await asyncio.to_thread(shutil.rmtree, made)
         for target in (r for r in REPOS.values() if r.clone):
             await output("git", "-C", str(target.clone), "worktree", "prune")
+
+
+def included_capacity(text: str) -> bool:
+    raw = parse_json(text)
+    cost = raw.get("nextStartDollars")
+    return raw.get("ok") is not False and raw.get("canStart") is True and type(cost) in (int, float) and cost == 0
+
+
+@executor("hold.check")
+async def hold_check(id: str, effect: Effect, state: State) -> Outcome | None:
+    h = state.subjects.get(hid := effect.data["hold"])
+    if not (isinstance(h, Hold) and h.open and h.wait.deadline == effect.data.get("deadline")):
+        return None
+    try:
+        code, said = await asyncio.wait_for(
+            spawned("boat", "limits", "--json", "--no-update", stdin=""), HOLD_CHECK_TIMEOUT
+        )
+    except (OSError, TimeoutError, UnicodeDecodeError):
+        return None
+    if code != 0 or not included_capacity(said):
+        return None
+    return "hold.released", hid, {"deadline": h.wait.deadline}
 
 
 def quota_hold(text: str) -> dict[str, Any]:

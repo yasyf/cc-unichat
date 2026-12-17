@@ -8299,3 +8299,190 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         if daemon.timer is not None:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_boat_start_window_hold_releases_early_only_for_confirmed_included_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1797462000.0]
+    frees_at, frees_iso = 1797465600.0, "2026-12-17T00:00:00Z"
+    frees_at2, frees_iso2 = 1797469200.0, "2026-12-17T01:00:00Z"
+    quota_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        "(limit 924, cause plan, freesAt {frees}); the provider returned no machine ID for ccu-1"
+    )
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "REPOS", {})
+    monkeypatch.setattr(run, "HOLD_CHECK_TIMEOUT", 0.02)
+    monkeypatch.setattr(run, "detach", lambda *_, **__: 42)
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+
+    for bad in (
+        "{}",
+        json.dumps({"ok": True, "canStart": True}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": None}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": "0"}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": False}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05}),
+        json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0}),
+        json.dumps({"ok": False, "canStart": True, "nextStartDollars": 0}),
+    ):
+        assert not run.included_capacity(bad), bad
+    assert run.included_capacity(json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0}))
+    assert run.included_capacity(json.dumps({"canStart": True, "nextStartDollars": 0.0}))
+
+    claims, checks = [], []
+    claim_blocked, claim_iso = [True], [frees_iso]
+    replies: list[Any] = [
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05})),
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": None})),
+        (1, "boat: unavailable"),
+        "timeout",
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0})),
+        (0, json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0})),
+    ]
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[:3] == ("cc-remote", "pool", "claim"):
+            claims.append(argv[3])
+            if claim_blocked[0]:
+                return 1, quota_err.format(frees=claim_iso[0])
+            return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        if argv == ("boat", "limits", "--json", "--no-update"):
+            checks.append(now[0])
+            reply = replies.pop(0)
+            if reply == "timeout":
+                await asyncio.get_running_loop().create_future()
+            return reply
+        return 0, ""
+
+    monkeypatch.setattr(run, "spawned", fake_spawned)
+
+    async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:
+        task = state.subjects.get(effect.data["about"])
+        if isinstance(task, Task) and hosts.boxed(task):
+            return await run.start(effect_id, effect, state)
+        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": "local"}
+        return "run.started", effect.data["run"], started
+
+    async def noop(*_: Any) -> Outcome:
+        return None
+
+    async def settle_running(d: Daemon) -> None:
+        while d.running:
+            await asyncio.gather(*list(d.running))
+
+    async def drain_owner(d: Daemon) -> None:
+        while owner_run := d.state["lane-a"].run:
+            d.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
+            await settle_running(d)
+
+    execs = {
+        "run.start": start_exec,
+        "run.follow": noop,
+        "host.release": noop,
+        "hold.check": run.hold_check,
+        "judge": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        ask = daemon.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"words": "Check early quota release"}})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+
+        # While not held, advancing time never invokes boat limits.
+        now[0] += 120.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert checks == []
+
+        # Box job hits 429 and sets hold-box; no read before 60s, and <= 1 read/min while held.
+        daemon.answer(
+            {
+                "kind": "task",
+                "subject": ask["id"],
+                "data": {"role": "job", "brief": "box1", "needs": {"command": "echo 1"}},
+            }
+        )
+        j1 = f"task-{daemon.state.seq}"
+        await settle_running(daemon)
+        hold = daemon.state[hosts.HOLD_BOX]
+        assert isinstance(hold, Hold) and hold.open and hold.wait.deadline == frees_at and len(claims) == 1
+        assert checks == []
+        now[0] += 30.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert checks == []
+
+        # Paid capacity, missing data, CLI error, and bounded timeout all keep the hold without defects or extra reads.
+        for expected in range(1, 5):
+            now[0] += 30.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == expected and daemon.state[hosts.HOLD_BOX].open and len(claims) == 1
+            assert not daemon.state.defects
+            now[0] += 30.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == expected
+        assert all(b - a >= 60.0 for a, b in zip(checks, checks[1:]))
+
+        # Confirmed included capacity (canStart=true, numeric nextStartDollars=0) releases early before freesAt.
+        claim_blocked[0] = False
+        now[0] += 30.0
+        assert now[0] < frees_at
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 5 and not daemon.state[hosts.HOLD_BOX].open and len(claims) == 2
+        assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
+        daemon.submit("run.ended", live_run(daemon.state, j1), {"outcome": "ok", "result": "j1 ok"})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+
+        # Once released, no further status reads occur.
+        now[0] += 180.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 5
+
+        # Timed deadline fallback still releases when boat limits never confirms included capacity.
+        claim_blocked[0], claim_iso[0] = True, frees_iso2
+        daemon.answer(
+            {
+                "kind": "task",
+                "subject": ask["id"],
+                "data": {"role": "job", "brief": "box2", "needs": {"command": "echo 2"}},
+            }
+        )
+        j2 = f"task-{daemon.state.seq}"
+        await settle_running(daemon)
+        assert daemon.state[hosts.HOLD_BOX].open and daemon.state[hosts.HOLD_BOX].wait.deadline == frees_at2
+        now[0] += 60.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 6 and daemon.state[hosts.HOLD_BOX].open
+        claim_blocked[0] = False
+        now[0] = frees_at2
+        daemon.drain()
+        await settle_running(daemon)
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 4 and len(checks) == 6
+        daemon.submit("run.ended", live_run(daemon.state, j2), {"outcome": "ok", "result": "j2 ok"})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+        assert not daemon.state[j1].open and daemon.state[j1].outcome == "ok"
+        assert not daemon.state[j2].open and daemon.state[j2].outcome == "ok"
+        assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()

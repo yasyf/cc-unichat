@@ -13,7 +13,7 @@ from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 
-JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_MAX = 20.0, 600.0, 60.0, 3, 86400.0
+JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_CHECK, HOLD_MAX = 20.0, 600.0, 60.0, 3, 60.0, 86400.0
 PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 3, 120.0, 3, 600.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
@@ -766,9 +766,11 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
     if holding:
         prev, cap = state.subjects.get(hosts.HOLD_BOX), min(until_at, event.at + HOLD_MAX)
-        due = max(cap, prev.wait.deadline) if isinstance(prev, Hold) and prev.open and prev.wait.deadline else cap
+        open_prev = isinstance(prev, Hold) and prev.open
+        due = max(cap, prev.wait.deadline) if open_prev and prev.wait.deadline else cap
+        chk = prev.check if open_prev and prev.check is not None else event.at + HOLD_CHECK
         why = str(hold.get("why") or "Box start limit")
-        state = state.put(Hold(id=hosts.HOLD_BOX, wait=Wait(deadline=due), why=why))
+        state = state.put(Hold(id=hosts.HOLD_BOX, wait=Wait(deadline=due), why=why, check=chk if chk < due else None))
     match run.role:
         case "side":
             ask = state[run.about]
@@ -842,10 +844,34 @@ def routed(state: State, event: Event) -> Result:
     return route(state, event, ask, event.data["lane"]) if ask.open and ask.lane is None else (state, [])
 
 
+def release_hold(state: State, event: Event, hold: Hold) -> Result:
+    freed = [replace(t, wait=OWNER) for t in state.live(Task) if hold.id in t.wait.until]
+    return schedule(state.put(replace(hold, wait=None, check=None), *freed), event)
+
+
+@on("hold.released")
+def hold_released(state: State, event: Event) -> Result:
+    h = state.subjects.get(event.subject)
+    if not (isinstance(h, Hold) and h.open and h.wait.deadline == event.data.get("deadline")):
+        return state, []
+    return release_hold(state, event, h)
+
+
 @on("deadline.fired")
 def fired(state: State, event: Event) -> Result:
     subject = state[event.subject]
-    if not subject.open or subject.wait.deadline != event.data["deadline"]:
+    if not subject.open:
+        return state, []
+    if isinstance(subject, Hold):
+        due = subject.wait.deadline
+        if event.data["deadline"] not in (due, subject.check):
+            return state, []
+        if due is not None and event.at < due and event.data["deadline"] == subject.check:
+            nxt = event.at + HOLD_CHECK
+            held = replace(subject, check=nxt if nxt < due else None)
+            return state.put(held), [Effect("hold.check", {"hold": subject.id, "deadline": due})]
+        return release_hold(state, event, subject)
+    if subject.wait.deadline != event.data["deadline"]:
         return state, []
     match subject:
         case Ask():
@@ -891,9 +917,6 @@ def fired(state: State, event: Event) -> Result:
         case Task():
             state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
             return settle(state, subject.lane, event)
-        case Hold():
-            freed = [replace(t, wait=OWNER) for t in state.live(Task) if subject.id in t.wait.until]
-            return schedule(state.put(replace(subject, wait=None), *freed), event)
         case _ if wake := next((WAKE[t] for t in type(subject).__mro__ if t in WAKE), None):
             return wake(state, event, subject)
     raise model.Stall(subject.id)
@@ -1490,7 +1513,7 @@ HANDLERS |= dict.fromkeys(
 @on("effect.failed")
 def effect_failed(state: State, event: Event) -> Result:
     kind, refused = event.data["kind"], event.data.get("refused")
-    state = state if kind in ("host.release", "run.check") else state.defect(f"effect.failed:{kind}")
+    state = state if kind in ("host.release", "run.check", "hold.check") else state.defect(f"effect.failed:{kind}")
     if kind == "publish" and refused is not None and state[refused["post"]].open:
         why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
         return returned(state, event, state[refused["post"]], [why])
