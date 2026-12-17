@@ -639,7 +639,7 @@ function citationHTML(cite) {
 
 function showCitation(trigger, id, pin = false) {
   const cite = citationOf(id);
-  if (!cite) return;
+  if (!cite) return false;
   clearTimeout(citeState.timer);
   const pop = citePopover();
   pop.innerHTML = citationHTML(cite);
@@ -657,6 +657,7 @@ function showCitation(trigger, id, pin = false) {
   citeState.trigger = anchor;
   citeState.id = id;
   citeState.pinned = pin || citeState.pinned;
+  return true;
 }
 
 function hideCitation(force = false) {
@@ -1697,14 +1698,14 @@ function wireCcPage(el) {
   const root = el.shadowRoot;
   root.addEventListener('pointerover', (e) => {
     const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
-    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+    if (btn && !citeState.pinned && showCitation(btn, btn.dataset.citeId, false)) evidenceNavSeq += 1;
   });
   root.addEventListener('pointerout', (e) => {
     if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
   });
   root.addEventListener('focusin', (e) => {
     const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
-    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+    if (btn && !citeState.pinned && showCitation(btn, btn.dataset.citeId, false)) evidenceNavSeq += 1;
   });
   root.addEventListener('focusout', (e) => {
     if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
