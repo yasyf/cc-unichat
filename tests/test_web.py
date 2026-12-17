@@ -7211,7 +7211,11 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("size", [(390, 844), (1280, 720)], ids=["phone", "desktop"])
-@pytest.mark.parametrize("case", ["own", "conflict", "decision", "pr", "loading-item", "loading-page"])
+@pytest.mark.parametrize(
+    "case",
+    ["own", "conflict", "decision", "pr", "loading-item", "loading-page", "alias-loading", "alias", "alias-card"]
+    + ["queue", "lane"],
+)
 async def test_u_and_footer_undo_only_the_decision_the_view_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, size: tuple[int, int]
 ) -> None:
@@ -7233,8 +7237,10 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         ids[name] = f"dec-{daemon.state.seq}"
     refused = {"kind": "publish", "error": "refused", "refused": {"post": f"post-{daemon.state.seq}"}}
     daemon.submit("effect.failed", f"{daemon.state.seq}.0", refused)
-    b, gone = ids["B"], ids["row-missing"]
+    b, gone, open_id = ids["B"], ids["row-missing"], ids["open"]
     daemon.submit("page", gone, {"title": "Ship row-missing?", "blocks": [{"kind": "text", "text": "Archived."}]})
+    if case in ("alias", "alias-card"):
+        daemon.submit("page", open_id, {"title": "Ship open?", "blocks": [{"kind": "text", "text": "Why now."}]})
     a, target, hold = {
         "own": (ids["open"], f"#/item/{b}", []),
         "conflict": (ids["open"], f"#/item/{b}", []),
@@ -7242,6 +7248,11 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         "pr": (APPROVAL, f"#/item/{quote(PR, safe='')}", []),
         "loading-item": (gone, f"#/item/{gone}", [gone]),
         "loading-page": (gone, f"#/page/page-{gone}", [gone, f"page-{gone}"]),
+        "alias-loading": (gone, f"#/item/page-{gone}", [gone, f"page-{gone}"]),
+        "alias": (open_id, f"#/item/page-{open_id}", []),
+        "alias-card": (open_id, f"#/item/page-{open_id}", []),
+        "queue": (open_id, f"#/queue/{open_id}", []),
+        "lane": (open_id, f"#/lane/{quote(MAIN, safe='')}?focus={open_id}", []),
     }[case]
 
     channel = web.Web(daemon)
@@ -7320,19 +7331,24 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             await devtools.evaluate(f'location.hash = "{target}"', session)
             await click(f'[data-cc-answer="{APPROVAL}"][data-cc-label="Merge"]')
             await devtools.evaluate("(async () => { await settled(); window.answeredAt = frames; })()", session)
-        await devtools.evaluate(f'location.hash = "#/item/{b}"', session)
-        await click(f'[data-answer="{b}"][data-value="Yes"]')
-        await devtools.evaluate(
-            f'(async () => {{ await settled(); await until("[data-key=card-{b}] .answered"); }})()', session
-        )
+        for answered in [a, b] if case in ("alias", "alias-card") else [b]:
+            await devtools.evaluate(f'location.hash = "#/item/{answered}"', session)
+            await click(f'[data-answer="{answered}"][data-value="Yes"]')
+            await devtools.evaluate(
+                f'(async () => {{ await settled(); await until("[data-key=card-{answered}] .answered"); }})()', session
+            )
         await devtools.evaluate(f'location.hash = "{target}"', session)
         ready = {
             "pr": "(async () => { while (frames <= answeredAt) await raf2(); })()",
             "loading-item": "(async () => { while (!held.length) await raf2(); })()",
             "loading-page": "(async () => { while (!held.length) await raf2(); })()",
-        }.get(case, f'until("[data-key=card-{a if case == "decision" else b}]")')
+            "alias-loading": "(async () => { while (!held.length) await raf2(); })()",
+        }.get(case, f'until("[data-key=card-{b if case in ("own", "conflict") else a}]")')
         await devtools.evaluate(ready, session)
         steps = {"view": await look()}
+        if case == "alias-card":
+            await click(f'.answered [data-undo="{a}"]')
+            steps["card"] = await look()
         if case not in ("own", "conflict"):
             for kind in ("keyDown", "keyUp"):
                 key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
@@ -7380,6 +7396,22 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         },
         "loading-item": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
         "loading-page": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        "alias-loading": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        "alias": {
+            "view": {**other, "A": yes},
+            "u": {**other, "footer": ""},
+            "footer": {**other, "footer": ""},
+            "acts": [[f"answer:{a}", *first, f"key:{a}"], [200, 200, 200]],
+        },
+        "alias-card": {
+            "view": {**other, "A": yes},
+            "card": {**other, "footer": ""},
+            "u": {**other, "footer": ""},
+            "footer": {**other, "footer": ""},
+            "acts": [[f"answer:{a}", *first, f"undo:{a}"], [200, 200, 200]],
+        },
+        "queue": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        "lane": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
     }
     assert got == expected[case]
 
