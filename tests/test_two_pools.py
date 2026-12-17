@@ -175,7 +175,7 @@ def test_repo_config_overrides_pool_caps_and_jobs_skip_the_advice_judge() -> Non
 def init_bare_repo(root: Path, name: str, branches: dict[str, dict[str, str]]) -> Path:
     bare, work = root / f"{name}.git", root / f"work-{name.replace('/', '_')}"
     bare.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", next(iter(branches)), str(bare)], check=True)
     subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
     env = os.environ | {
         "GIT_AUTHOR_NAME": "t",
@@ -183,7 +183,6 @@ def init_bare_repo(root: Path, name: str, branches: dict[str, dict[str, str]]) -
         "GIT_COMMITTER_NAME": "t",
         "GIT_COMMITTER_EMAIL": "t@t",
     }
-    first_branch = next(iter(branches))
     for i, (branch, files) in enumerate(branches.items()):
         flag = "-b" if i == 0 else "-B"
         subprocess.run(["git", "-C", str(work), "checkout", "-q", flag, branch], check=True)
@@ -193,7 +192,6 @@ def init_bare_repo(root: Path, name: str, branches: dict[str, dict[str, str]]) -
         subprocess.run(["git", "-C", str(work), "add", "."], check=True)
         subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", branch], env=env, check=True)
         subprocess.run(["git", "-C", str(work), "push", "-q", "origin", branch], check=True)
-    subprocess.run(["git", "-C", str(bare), "symbolic-ref", "HEAD", f"refs/heads/{first_branch}"], check=True)
     return bare
 
 

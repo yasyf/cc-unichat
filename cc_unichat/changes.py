@@ -34,7 +34,7 @@ tips=$(while read -r _ sha _ _; do case $sha in (*[!0]*) echo "$sha" ;; esac; do
 roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
 [ -n "$roots" ] || exit 0
 git fetch -q --no-tags --no-write-fetch-head $deep "$2" "+HEAD:refs/ccu/push-check-$$" </dev/null 2>/dev/null || {
-  head=$(git ls-remote "$2" HEAD </dev/null) && [ -z "$head" ] && exit 0
+  heads=$(git ls-remote --heads "$2" </dev/null) && [ -z "$heads" ] && exit 0
   echo "ccu: refusing to push to $2: its default branch could not be fetched to check this push's history." >&2
   exit 1
 }
