@@ -57,7 +57,7 @@ jobs:
           .wheel-smoke/bin/ccu --help
 
   macos:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/diag/macos-durations'
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -75,22 +75,6 @@ jobs:
         with:
           bun-version: '1.3.14'
 
-      - name: Diagnostic (temporary) time the name lookup, Chrome starts and the checkout test
-        run: |
-          uv run python -c "import socket, time; t = time.monotonic(); socket.getfqdn('127.0.0.1'); print(f'getfqdn 127.0.0.1: {time.monotonic() - t:.2f}s')"
-          uv run python -c "
-          import asyncio, tempfile, time
-          from pathlib import Path
-          from cc_unichat import picture
-          async def main():
-              for n in range(5):
-                  t = time.monotonic()
-                  await picture.capture('data:text/html,<p>x</p>', Path(tempfile.mkdtemp()))
-                  print(f'chrome capture {n}: {time.monotonic() - t:.2f}s')
-          asyncio.run(main())
-          "
-          uv run pytest --basetemp=/tmp/ccu-diag -p no:cacheprovider --durations=1 "tests/test_run.py::test_checkout_keeps_configured_clones_and_falls_back_to_isolated_public_https"
-
       - name: Test (pytest)
         timeout-minutes: 10
-        run: uv run pytest --basetemp=/tmp/ccu -vv --durations=25
+        run: uv run pytest --basetemp=/tmp/ccu --durations=25
