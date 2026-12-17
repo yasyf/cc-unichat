@@ -14858,6 +14858,52 @@ async def test_drive_shell_wrong_drive_queue_link_never_shows_another_decisions_
 
 
 @pytest.mark.anyio
+async def test_drive_shell_phone_packs_decision_card_below_nav(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_300.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait = """(async () => {
+      await window.__ccuReady();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const nav = document.querySelector('.ds-nav').getBoundingClientRect();
+      const card = document.querySelector('.ds-card').getBoundingClientRect();
+      document.documentElement.dataset.probe = JSON.stringify({
+        banner: Boolean(document.querySelector('[data-deferred-handoff], .ds-rec-banner, .ds-receipt:not(:empty)')),
+        gap: Math.round(card.top - nav.bottom),
+      });
+    })()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}", tmp_path / "phone-gap", size=(390, 844), wait=wait
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["banner"] is False
+    assert 0 <= got["gap"] <= 16
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
