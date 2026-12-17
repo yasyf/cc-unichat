@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import subprocess
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -3572,3 +3574,97 @@ async def test_context_write_confirms_pr_state_after_merge_error(
         assert data["pr"] == url
     else:
         assert err in data["error"]
+
+
+class DuplicatePut(AssertionError): ...
+
+
+@pytest.mark.anyio
+@pytest.mark.xfail(strict=True, raises=DuplicatePut, reason="defects-16: retry after cut reply duplicates put and PR")
+async def test_cli_context_put_retry_after_cut_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    for args in ("add .", "commit -qm init", "push -qu origin HEAD", "remote set-head origin -a"):
+        git(clone, *args.split())
+    prs, fake_gh = merge_gh(origin, git(origin, "symbolic-ref", "HEAD"), 10)
+    (tmp_path / "config.toml").write_text(f'owner = "U1"\n[repos]\n"o/docs" = {json.dumps(str(clone))}\n')
+    ops = {"channel.create": lambda *_: asyncio.sleep(0), "context.read": context.read, "context.write": context.write}
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(context, "gh", fake_gh)
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli, "EXECUTORS", ops)
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+
+    @contextlib.asynccontextmanager
+    async def run_daemon() -> AsyncIterator[Daemon]:
+        ready, live = asyncio.Event(), list[Daemon]()
+
+        async def on_webhook(d: Daemon, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            live.append(d)
+            ready.set()
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        try:
+            await asyncio.wait_for(ready.wait(), 5.0)
+            yield live[-1]
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            for d in live:
+                for t in (pending := list(d.running)):
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                if d.timer:
+                    d.timer.cancel()
+                d.log.db.close()
+
+    async def ccu(*args: str) -> Any:
+        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
+        assert res.exit_code == 0, res.output
+        return [json.loads(ln) for ln in res.stdout.splitlines()] if args[0] == "log" else json.loads(res.stdout)
+
+    cut: list[dict[str, Any]] = []
+
+    def cut_write(self: asyncio.StreamWriter, data: bytes) -> None:
+        cut.append(json.loads(data))
+        self.close()
+        raise ConnectionResetError("reply cut")
+
+    (rec := tmp_path / "note.md").write_text("---\nkind: chunk\nstatus: open\n---\n# Cut reply probe\n")
+    put_cmd = ("context", "put", str(rec), "--lane", "lane-store")
+    async with run_daemon() as daemon:
+        await ccu("lane", "lane-store", "--context", "o/docs:context/store-v2")
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert (await ccu("show", "lane-store", "--json"))["indexed"]
+        a, b = await ccu(*put_cmd), await ccu(*put_cmd)
+        assert a["id"] != b["id"] and a["pr"] != b["pr"] and list(prs) == [11, 12]
+        with monkeypatch.context() as mp:
+            mp.setattr(asyncio.StreamWriter, "write", cut_write)
+            dropped = await asyncio.to_thread(CliRunner().invoke, cli.main, list(put_cmd))
+        assert dropped.exit_code == 1 and "Error: daemon dropped the request" in dropped.output and len(cut) == 1
+
+    async with run_daemon():
+        first, url = cut[0], "https://github.com/o/docs/pull/13"
+        puts_before = [e["seq"] for e in await ccu("log", "--kind", "context.put")][2:]
+        assert puts_before == [first["seq"]] and [n for n in sorted(prs) if n > 12] == [13] and first["pr"] == url
+        shown = await ccu("show", first["id"], "--json")
+        assert (shown["id"], shown["path"], shown["pr"]) == (first["id"], first["path"], 13)
+        reply = await ccu(*put_cmd)
+        assert {"seq", "id", "path", "pr"} <= reply.keys()
+        assert (await ccu("show", reply["id"], "--json"))["id"] == reply["id"]
+        seqs = [e["seq"] for e in await ccu("log", "--kind", "context.put")][2:]
+        listed = await ccu("show", "lane-store", "--list")
+        recs = [k for k, v in listed.items() if v.startswith("Record ") and k not in {a["id"], b["id"]}]
+        prs_after = [f"https://github.com/o/docs/pull/{n}" for n in sorted(prs) if n > 12]
+        assert first["seq"] in seqs and first["id"] in recs and first["pr"] in prs_after
+        want, got = ([first["seq"]], [first["id"]], [first["pr"]], first), (seqs, recs, prs_after, reply)
+        if len(seqs) > 1 or len(recs) > 1 or len(prs_after) > 1:
+            raise DuplicatePut(f"defects-16: expected {want}, got {got}")
+        assert got == want
