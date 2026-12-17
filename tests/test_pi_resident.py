@@ -1006,7 +1006,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         assert r2.pid != pid1
         assert not pi.pid_alive(pid1)
         assert r2.session == sid1
-        assert "model=claude-sonnet-5-5" in (r2.result or "")
+        assert "model=us.anthropic.claude-sonnet-5-5" in (r2.result or "")
         assert "resumed=True" in (r2.result or "")
 
         pid2 = r2.pid
