@@ -19172,9 +19172,11 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
     got: dict[str, Any] = {}
 
-    def doc_with(options: list[dict[str, str]], recommended: str) -> dict[str, Any]:
+    def doc_with(
+        options: list[dict[str, str]], recommended: str, title: str = "Pick timber lot?"
+    ) -> dict[str, Any]:
         return {
-            "title": "Pick timber lot?",
+            "title": title,
             "blocks": [
                 {"kind": "text", "text": "Choose the timber lot for this bench."},
                 {"kind": "options", "recommended": recommended, "options": options},
@@ -19195,6 +19197,19 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
         {"doc": doc_with([{"label": "Alder"}, {"label": "Birch"}, {"label": "Cedar"}], "Alder")},
     )
     dec_id = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": doc_with(
+                [{"label": "Alder"}, {"label": "Birch"}, {"label": "Cedar"}],
+                "Alder",
+                title="Pick stain lot?",
+            )
+        },
+    )
+    dec_question = f"dec-{daemon.state.seq}"
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
         if path == "/test/preview-applet.html":
@@ -19233,37 +19248,41 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
         await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
         await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session)
 
-        blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
-        await devtools.loaded(blank["loaderId"])
-        loaded = await devtools.call("Page.navigate", {"url": url}, session)
-        await devtools.loaded(loaded["loaderId"])
-        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+        async def open_page(target_url: str) -> None:
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            await devtools.loaded(blank["loaderId"])
+            loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+            await devtools.loaded(loaded["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
 
+        async def alder_point() -> tuple[float, float]:
+            x, y = await devtools.evaluate(
+                f"""(async () => {{
+                  const el = document.querySelector('.preview-choice[data-value="Alder"]');
+                  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                  await {raf2};
+                  const r = el.getBoundingClientRect();
+                  return [r.left + r.width / 2, r.top + r.height / 2];
+                }})()""",
+                session,
+            )
+            return float(x), float(y)
+
+        def hit_choice(x: float, y: float, label: str) -> str:
+            return (
+                f"document.elementFromPoint({x}, {y})?.closest('button.preview-choice')?.dataset.value"
+                f" === {json.dumps(label)}"
+            )
+
+        await open_page(url)
         await _cdp_poll(
             devtools,
             session,
             'Boolean(document.querySelector(\'.preview-choice[data-value="Alder"]\'))',
             "touch-alder-open",
         )
-        ax, ay = await devtools.evaluate(
-            f"""(async () => {{
-              const el = document.querySelector('.preview-choice[data-value="Alder"]');
-              el.scrollIntoView({{ block: 'center', inline: 'center' }});
-              await {raf2};
-              const r = el.getBoundingClientRect();
-              return [r.left + r.width / 2, r.top + r.height / 2];
-            }})()""",
-            session,
-        )
-        ax, ay = float(ax), float(ay)
-
-        def hit_choice(label: str) -> str:
-            return (
-                f"document.elementFromPoint({ax}, {ay})?.closest('button.preview-choice')?.dataset.value"
-                f" === {json.dumps(label)}"
-            )
-
-        hit_before = await devtools.evaluate(hit_choice("Alder"), session)
+        ax, ay = await alder_point()
+        hit_before = await devtools.evaluate(hit_choice(ax, ay, "Alder"), session)
         await devtools.call(
             "Input.dispatchTouchEvent",
             {"type": "touchStart", "touchPoints": [{"x": ax, "y": ay, "id": 1}]},
@@ -19279,7 +19298,7 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
             },
         )
         channel.flush()
-        await _cdp_poll(devtools, session, hit_choice("Birch"), "touch-reordered-to-birch")
+        await _cdp_poll(devtools, session, hit_choice(ax, ay, "Birch"), "touch-reordered-to-birch")
         await devtools.evaluate(raf2, session)
 
         await devtools.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, session)
@@ -19300,6 +19319,63 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
         await asyncio.sleep(0.1)
         await devtools.evaluate(raf2, session)
 
+        q_url = f"{base}?shell=drive&clearCache=1#/queue/{dec_question}?drive={d1}&applet=/test/preview-applet.html"
+        await open_page(q_url)
+        await _cdp_poll(
+            devtools,
+            session,
+            'Boolean(document.querySelector(\'.preview-choice[data-value="Alder"]\'))'
+            ' && document.querySelector("h1.ds-question")?.textContent?.trim() === "Pick stain lot?"',
+            "touch-question-open",
+        )
+        qx, qy = await alder_point()
+        q_hit_before = await devtools.evaluate(hit_choice(qx, qy, "Alder"), session)
+        await devtools.call(
+            "Input.dispatchTouchEvent",
+            {"type": "touchStart", "touchPoints": [{"x": qx, "y": qy, "id": 1}]},
+            session,
+        )
+
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "replaces": dec_question,
+                "doc": doc_with(
+                    [{"label": "Alder"}, {"label": "Birch"}, {"label": "Cedar"}],
+                    "Alder",
+                    title="Pick varnish lot?",
+                ),
+            },
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            'document.querySelector("h1.ds-question")?.textContent?.trim() === "Pick varnish lot?"'
+            f" && {hit_choice(qx, qy, 'Alder')}",
+            "touch-question-changed",
+        )
+        await devtools.evaluate(raf2, session)
+
+        await devtools.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, session)
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        q_held_writes = len(writes)
+        q_held_open = daemon.state[dec_question].open
+        q_held_answer = daemon.state[dec_question].answer
+
+        for kind, pts in (("touchStart", [{"x": qx, "y": qy, "id": 1}]), ("touchEnd", [])):
+            await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts}, session)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'(document.querySelector(\'[data-key="receipt-{dec_question}"]\')?.textContent ?? "").includes("Saved")',
+            "touch-question-fresh-tap-saved",
+        )
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+
         got.update(
             {
                 "hitBefore": hit_before,
@@ -19308,6 +19384,12 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
                 "heldAnswer": held_answer,
                 "freshOpen": daemon.state[dec_id].open,
                 "freshAnswer": daemon.state[dec_id].answer,
+                "qHitBefore": q_hit_before,
+                "qHeldWrites": q_held_writes,
+                "qHeldOpen": q_held_open,
+                "qHeldAnswer": q_held_answer,
+                "qFreshOpen": daemon.state[dec_question].open,
+                "qFreshAnswer": daemon.state[dec_question].answer,
                 "writes": [(w["action"], w["value"]) for w in writes],
             }
         )
@@ -19338,4 +19420,10 @@ async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_f
     assert got["heldAnswer"] is None, got
     assert got["freshOpen"] is False, got
     assert got["freshAnswer"] == "Birch", got
-    assert got["writes"] == [(f"answer:{dec_id}", "Birch")], got
+    assert got["qHitBefore"] is True, got
+    assert got["qHeldWrites"] == 1, got
+    assert got["qHeldOpen"] is True, got
+    assert got["qHeldAnswer"] is None, got
+    assert got["qFreshOpen"] is False, got
+    assert got["qFreshAnswer"] == "Alder", got
+    assert got["writes"] == [(f"answer:{dec_id}", "Birch"), (f"answer:{dec_question}", "Alder")], got

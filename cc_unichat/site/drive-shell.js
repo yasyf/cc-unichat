@@ -1559,6 +1559,9 @@ function render() {
     appletPreview.patchDom(main, renderLoadingMain());
     return;
   }
+  if (previewPointer.touchId && previewQuestion(previewPointer.touchId) !== previewPointer.touchQuestion) {
+    clearPreviewTouch(true);
+  }
   const ctx = activeDecisionContext();
   const activeNavLink = document.activeElement?.closest?.('#ds-nav .ds-nav-list a.ds-nav-item') ?? null;
   const activeNavId = activeNavLink?.closest('li[data-key^="nav-"]')?.dataset.key?.slice(4) ?? null;
@@ -2308,10 +2311,25 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
-const previewPointer = { x: null, y: null, key: null, blocked: null, touchKey: undefined };
+const previewPointer = {
+  x: null, y: null, key: null, blocked: null, touchKey: undefined, touchId: null, touchQuestion: null,
+};
 const previewChoiceBtn = (target) => (
   (target instanceof Element ? target : target?.parentElement)?.closest?.('button.preview-choice[data-answer]') ?? null
 );
+const previewQuestion = (id) => {
+  if (!id) return '';
+  const dec = decisionOf(id);
+  const item = view?.queue?.find((q) => q.id === id) ?? answeredSlots.get(id)?.item;
+  const docTitle = String(dec?.doc?.title ?? '').trim();
+  const shown = String(dec?.title ?? '').trim() || String(item?.title ?? '').trim();
+  return docTitle && shown && docTitle !== shown ? `${docTitle}\n${shown}` : (docTitle || shown);
+};
+const clearPreviewTouch = (invalidate = false) => {
+  previewPointer.touchKey = invalidate ? null : undefined;
+  previewPointer.touchId = null;
+  previewPointer.touchQuestion = null;
+};
 
 document.addEventListener('pointerover', (event) => {
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
@@ -2330,10 +2348,15 @@ document.addEventListener('pointermove', (event) => {
 document.addEventListener('pointerdown', (event) => {
   previewPointer.blocked = null;
   if (event.pointerType === 'touch') {
-    if (event.isPrimary) previewPointer.touchKey = previewChoiceBtn(event.target)?.dataset.key || null;
+    if (event.isPrimary) {
+      const btn = previewChoiceBtn(event.target);
+      previewPointer.touchKey = btn?.dataset.key || null;
+      previewPointer.touchId = btn?.dataset.answer || null;
+      previewPointer.touchQuestion = btn ? previewQuestion(btn.dataset.answer) : null;
+    }
     return;
   }
-  previewPointer.touchKey = undefined;
+  clearPreviewTouch();
   if (event.button !== 0) return;
   const btn = previewChoiceBtn(event.target);
   if (!btn) return;
@@ -2351,7 +2374,7 @@ document.addEventListener('pointerup', (event) => {
 
 document.addEventListener('pointercancel', () => {
   previewPointer.blocked = null;
-  previewPointer.touchKey = undefined;
+  clearPreviewTouch();
 });
 
 document.addEventListener('pointerout', (event) => {
@@ -2394,7 +2417,8 @@ function switchDrive(targetDrive) {
 
 document.addEventListener('click', (event) => {
   const touchKey = previewPointer.touchKey;
-  previewPointer.touchKey = undefined;
+  const touchQuestion = previewPointer.touchQuestion;
+  clearPreviewTouch();
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2519,7 +2543,11 @@ document.addEventListener('click', (event) => {
     const previewBtn = previewChoiceBtn(pickBtn);
     const blocked = event.detail > 0 && (
       previewPointer.blocked === pickBtn
-      || (previewBtn && touchKey !== undefined && touchKey !== (previewBtn.dataset.key || null))
+      || (
+        previewBtn
+        && touchKey !== undefined
+        && (touchKey !== (previewBtn.dataset.key || null) || touchQuestion !== previewQuestion(previewBtn.dataset.answer))
+      )
     );
     previewPointer.blocked = null;
     if (blocked) return;
