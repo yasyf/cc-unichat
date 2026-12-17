@@ -16498,6 +16498,7 @@ async def test_drive_shell_supporting_citations_clear_answer_buttons_at_phone_an
     )
 
     cases: list[tuple[str, int, int, bool, list[tuple[str, str, str, str]]]] = []
+    approvals: list[str] = []
     for idx, (vp_name, width, height, touch, head) in enumerate(
         (("phone390", 390, 844, True, H1), ("desktop1280", 1280, 800, False, H2)), start=1
     ):
@@ -16535,13 +16536,7 @@ async def test_drive_shell_supporting_citations_clear_answer_buttons_at_phone_an
         daemon.submit("change.graded", pr_id, {"head": head, "read": head, "kind": None, "verdict": "green"})
         app_id = daemon.state[pr_id].approval
         assert app_id is not None
-        app = daemon.state[app_id]
-        app_blocks = [
-            {"kind": "text", "text": "Review key rotation before merging."},
-            {"kind": "text", "text": "Policy reference: {ruling-long|Weekly retention policy}."},
-            *app.doc["blocks"],
-        ]
-        daemon.finish(daemon.state.put(replace(app, doc=app.doc | {"blocks": app_blocks})))
+        approvals.append(app_id)
         cases.append(
             (
                 vp_name,
@@ -16554,6 +16549,15 @@ async def test_drive_shell_supporting_citations_clear_answer_buttons_at_phone_an
                 ],
             )
         )
+
+    for app_id in approvals:
+        app = daemon.state[app_id]
+        app_blocks = [
+            {"kind": "text", "text": "Review key rotation before merging."},
+            {"kind": "text", "text": "Policy reference: {ruling-long|Weekly retention policy}."},
+            *app.doc["blocks"],
+        ]
+        daemon.finish(daemon.state.put(replace(app, doc=app.doc | {"blocks": app_blocks})))
 
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
