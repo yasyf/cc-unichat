@@ -2216,11 +2216,16 @@ async function fetchItem(id, force = false, conflict = null) {
   if (!existing || typeof existing !== 'object') fetchedItems.set(id, null);
   try {
     let row = null;
-    const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
-      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
-    });
-    const httpError = !res.ok && res.status && res.status !== 404;
-    if (res.ok) row = await res.json();
+    let httpError = false;
+    try {
+      const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
+        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+      });
+      httpError = !res.ok && res.status && res.status !== 404;
+      if (res.ok) row = await res.json();
+    } catch {
+      httpError = true;
+    }
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
     const rowRev = conflict && row?.kind === 'decision'

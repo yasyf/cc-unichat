@@ -25670,7 +25670,11 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
     assert beta["hasFetched"] is False and beta["hasUndo"] is True and beta["undoSeq"] == "8", beta
 
 
-def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_return() -> None:
+def _run_drive_shell_item_recovery(
+    citations: dict[str, dict[str, str]],
+    initial_hash: str,
+    steps: list[str],
+) -> dict[str, Any]:
     site = (web.SITE / "drive-shell.js").read_text()
 
     def fn(name: str, *, async_: bool = False) -> str:
@@ -25709,18 +25713,7 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "const cedarSnap = { ...birchSnap, drive: 'ask-cedar', drive_title: 'Cedar index' };",
             "const mapleSnap = { drive: 'ask-maple', drive_title: 'Maple ledger', drives: knownDrives,",
             "  queue: [], decisions: {}, changes: {}, pages: {}, asks: {}, links: {}, lanes: [], priorities: [],",
-            "  citations: {",
-            "    'ruling-901': { id: 'ruling-901', kind: 'ruling', scope: 'archive',",
-            "      words: 'Keep backups encrypted at rest.' },",
-            "    'ruling-902': { id: 'ruling-902', kind: 'ruling', scope: 'ledger',",
-            "      words: 'Rotate ledger digests weekly.' },",
-            "    'ruling-903': { id: 'ruling-903', kind: 'ruling', scope: 'probe',",
-            "      words: 'Verify digest parity on return.' },",
-            "    'ruling-904': { id: 'ruling-904', kind: 'ruling', scope: 'fallback',",
-            "      words: 'Recover citation automatically from drive snapshot.' },",
-            "    'ruling-905': { id: 'ruling-905', kind: 'ruling', scope: 'retry',",
-            "      words: 'Retry loads item after transient server failure.' },",
-            "  } };",
+            f"  citations: {json.dumps(citations)} }};",
             "const mainEl = { html: '' };",
             "const appletPreview = { patchDom: (el, html) => { el.html = html; }, handleAppletClick: () => false };",
             "const document = { activeElement: null };",
@@ -25728,7 +25721,7 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "const $ = (s) => (s === '#main' ? mainEl",
             "  : s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
             "globalThis.location = {",
-            "  hash: '#/item/ruling-901?drive=ask-birch', pathname: '/', search: '?shell=drive',",
+            f"  hash: {json.dumps(initial_hash)}, pathname: '/', search: '?shell=drive',",
             "};",
             "const citationOf = (id) => (id",
             "  ? (view?.citations?.[id] ?? resolvedCitations.get(id)?.cite ?? null) : null);",
@@ -25824,10 +25817,57 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "  html: mainEl.html, count: fetchCounts[id] ?? 0, cached: fetchedItems.get(id),",
             "});",
             "(async () => {",
+            *steps,
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    return json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+
+def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_return() -> None:
+    citations = {
+        "ruling-901": {
+            "id": "ruling-901",
+            "kind": "ruling",
+            "scope": "archive",
+            "words": "Keep backups encrypted at rest.",
+        },
+        "ruling-902": {
+            "id": "ruling-902",
+            "kind": "ruling",
+            "scope": "ledger",
+            "words": "Rotate ledger digests weekly.",
+        },
+        "ruling-903": {
+            "id": "ruling-903",
+            "kind": "ruling",
+            "scope": "probe",
+            "words": "Verify digest parity on return.",
+        },
+        "ruling-904": {
+            "id": "ruling-904",
+            "kind": "ruling",
+            "scope": "fallback",
+            "words": "Recover citation automatically from drive snapshot.",
+        },
+        "ruling-905": {
+            "id": "ruling-905",
+            "kind": "ruling",
+            "scope": "retry",
+            "words": "Retry loads item after transient server failure.",
+        },
+    }
+    got = _run_drive_shell_item_recovery(
+        citations,
+        "#/item/ruling-901?drive=ask-birch",
+        [
             "  let failHeld;",
             "  fetchPlans['ruling-901'] = [",
             "    () => new Promise((_, rej) => { failHeld = () => rej(new TypeError('Failed to fetch')); }),",
             "  ];",
+            "  probePlans['/stream?about=ruling-901'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-maple'] = [() => ({ type: 'error' })];",
             "  render();",
             "  const delayedLoading = snap('ruling-901');",
             "  failHeld();",
@@ -25841,6 +25881,9 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "  await tick();",
             "  const delayedRecovered = snap('ruling-901');",
             "  fetchPlans['ruling-902'] = [() => Promise.reject(new TypeError('Failed to fetch'))];",
+            "  probePlans['/stream?about=ruling-902'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-maple'] = [() => ({ type: 'error' })];",
             "  nav('#/item/ruling-902?drive=ask-birch');",
             "  await tick();",
             "  const immediateFailed = snap('ruling-902');",
@@ -25931,10 +25974,8 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "    immediateFailed, immediateNoLoop, immediateRecovered, probeFailed, probeRecovered,",
             "    server500Recovered, server500Failed, server500Retried,",
             "    genuineMissing, genuineMissingReturn, staleHeld, staleDriveFresh, staleDriveReopened }));",
-            "})().catch((e) => { console.error(e); process.exit(1); });",
-        ]
+        ],
     )
-    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
     assert "Opening decision…" in got["delayedLoading"]["html"] and got["delayedLoading"]["count"] == 1
     assert 'data-failed-item="ruling-901"' in got["delayedFailed"]["html"]
     assert "Opening decision…" not in got["delayedFailed"]["html"]
@@ -25995,3 +26036,174 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
     assert 'data-citation-id="ruling-906"' in got["staleDriveReopened"]["html"]
     assert "Fresh wording from newer drive lookup." in got["staleDriveReopened"]["html"]
     assert "Stale wording from older drive probe." not in got["staleDriveReopened"]["html"]
+
+
+def test_drive_shell_fetch_item_read_failures_probe_drives_and_guard_stale_results() -> None:
+    citations = {
+        "ruling-911": {
+            "id": "ruling-911",
+            "kind": "ruling",
+            "scope": "drop",
+            "words": "Recover citation after connection drop.",
+        },
+        "ruling-912": {
+            "id": "ruling-912",
+            "kind": "ruling",
+            "scope": "truncated",
+            "words": "Recover citation after truncated reply.",
+        },
+        "ruling-913": {
+            "id": "ruling-913",
+            "kind": "ruling",
+            "scope": "retry",
+            "words": "Retry probes drives when item reply stays broken.",
+        },
+    }
+    got = _run_drive_shell_item_recovery(
+        citations,
+        "#/queue?drive=ask-birch",
+        [
+            "  const truncated200 = () => Promise.resolve(",
+            "    { ok: true, status: 200, json: async () => JSON.parse('{') },",
+            "  );",
+            "  const dropStart = probeUrls.length;",
+            "  fetchPlans['ruling-911'] = [() => Promise.reject(new TypeError('Failed to fetch'))];",
+            "  probePlans['/stream?about=ruling-911'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
+            "  nav('#/item/ruling-911?drive=ask-birch');",
+            "  await tick();",
+            "  const dropRecovered = { ...snap('ruling-911'), probes: probeUrls.slice(dropStart) };",
+            "  const truncStart = probeUrls.length;",
+            "  fetchPlans['ruling-912'] = [truncated200];",
+            "  probePlans['/stream?about=ruling-912'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
+            "  nav('#/item/ruling-912?drive=ask-birch');",
+            "  await tick();",
+            "  const truncatedRecovered = { ...snap('ruling-912'), probes: probeUrls.slice(truncStart) };",
+            "  const retryFailStart = probeUrls.length;",
+            "  fetchPlans['ruling-913'] = [() => Promise.reject(new TypeError('Failed to fetch')), truncated200];",
+            "  probePlans['/stream?about=ruling-913'] = [() => ({ type: 'error' }), () => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' }), () => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-maple'] = [() => ({ type: 'error' })];",
+            "  nav('#/item/ruling-913?drive=ask-birch');",
+            "  await tick();",
+            "  const retryFailed = { ...snap('ruling-913'), probes: probeUrls.slice(retryFailStart) };",
+            "  const retryRecoverStart = probeUrls.length;",
+            "  clickRetry('ruling-913');",
+            "  await tick();",
+            "  const retryRecovered = { ...snap('ruling-913'), probes: probeUrls.slice(retryRecoverStart) };",
+            "  fetchPlans['ruling-914'] = [truncated200];",
+            "  probePlans['/stream?about=ruling-914'] = [() => ({ type: 'message', view })];",
+            "  probePlans['/stream?drive=ask-maple'] = [",
+            "    () => ({ type: 'message', view: { ...mapleSnap, citations: {} } }),",
+            "  ];",
+            "  nav('#/item/ruling-914?drive=ask-birch');",
+            "  await tick();",
+            "  const truncatedNotMissing = snap('ruling-914');",
+            "  let rejectStaleDrop = null;",
+            "  const fresh915 = { id: 'ruling-915', kind: 'ruling', scope: 'guard',",
+            "    words: 'Fresh wording kept across stale drop.' };",
+            "  fetchPlans['ruling-915'] = [",
+            "    () => new Promise((_, rej) => { rejectStaleDrop = () => rej(new TypeError('Failed to fetch')); }),",
+            "  ];",
+            "  probePlans['/stream?about=ruling-915'] = [",
+            "    () => ({ type: 'message', view: { ...mapleSnap, citations: { 'ruling-915': fresh915 } } }),",
+            "  ];",
+            "  nav('#/item/ruling-915?drive=ask-birch');",
+            "  await tick();",
+            "  const staleDropHeld = Boolean(rejectStaleDrop);",
+            "  nav('#/item/ruling-915?drive=ask-cedar');",
+            "  await tick();",
+            "  const staleDropProbeStart = probeUrls.length;",
+            "  rejectStaleDrop();",
+            "  await tick();",
+            "  const staleDropAfter = { ...snap('ruling-915'), probes: probeUrls.slice(staleDropProbeStart) };",
+            "  let releaseStaleTruncated = null;",
+            "  const fresh916 = { id: 'ruling-916', kind: 'ruling', scope: 'ordered',",
+            "    words: 'Fresh wording kept across stale truncated probe.' };",
+            "  const stale916 = { id: 'ruling-916', kind: 'ruling', scope: 'ordered',",
+            "    words: 'Stale wording from older truncated probe.' };",
+            "  fetchPlans['ruling-916'] = [truncated200];",
+            "  probePlans['/stream?about=ruling-916'] = [",
+            "    () => ({ type: 'error' }),",
+            "    () => ({ type: 'message', view: { ...mapleSnap, citations: { 'ruling-916': fresh916 } } }),",
+            "  ];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-maple'] = [",
+            "    () => ({ defer: (emit) => { releaseStaleTruncated = () => emit({",
+            "      type: 'message', view: { ...mapleSnap, citations: { 'ruling-916': stale916 } },",
+            "    }); } }),",
+            "  ];",
+            "  nav('#/item/ruling-916?drive=ask-birch');",
+            "  await tick();",
+            "  const staleTruncatedHeld = Boolean(releaseStaleTruncated);",
+            "  nav('#/item/ruling-916?drive=ask-cedar');",
+            "  await tick();",
+            "  const staleTruncatedFresh = snap('ruling-916');",
+            "  releaseStaleTruncated();",
+            "  await tick();",
+            "  nav('#/queue?drive=ask-cedar');",
+            "  nav('#/item/ruling-916?drive=ask-cedar');",
+            "  await tick();",
+            "  const staleTruncatedReopened = snap('ruling-916');",
+            "  console.log(JSON.stringify({ dropRecovered, truncatedRecovered, retryFailed, retryRecovered,",
+            "    truncatedNotMissing, staleDropHeld, staleDropAfter,",
+            "    staleTruncatedHeld, staleTruncatedFresh, staleTruncatedReopened }));",
+        ],
+    )
+    assert 'data-citation-id="ruling-911"' in got["dropRecovered"]["html"]
+    assert "Recover citation after connection drop." in got["dropRecovered"]["html"]
+    assert "data-failed-item" not in got["dropRecovered"]["html"]
+    assert "data-missing-item" not in got["dropRecovered"]["html"]
+    assert got["dropRecovered"].get("cached") is None and got["dropRecovered"]["count"] == 1
+    assert got["dropRecovered"]["probes"] == [
+        "/stream?about=ruling-911",
+        "/stream?drive=ask-cedar",
+        "/stream?drive=ask-maple",
+    ]
+
+    assert 'data-citation-id="ruling-912"' in got["truncatedRecovered"]["html"]
+    assert "Recover citation after truncated reply." in got["truncatedRecovered"]["html"]
+    assert "data-failed-item" not in got["truncatedRecovered"]["html"]
+    assert "data-missing-item" not in got["truncatedRecovered"]["html"]
+    assert got["truncatedRecovered"].get("cached") is None and got["truncatedRecovered"]["count"] == 1
+    assert got["truncatedRecovered"]["probes"] == [
+        "/stream?about=ruling-912",
+        "/stream?drive=ask-cedar",
+        "/stream?drive=ask-maple",
+    ]
+
+    assert 'data-failed-item="ruling-913"' in got["retryFailed"]["html"]
+    assert 'data-retry-item="ruling-913"' in got["retryFailed"]["html"]
+    assert got["retryFailed"]["cached"] == "error" and got["retryFailed"]["count"] == 1
+    assert got["retryFailed"]["probes"] == [
+        "/stream?about=ruling-913",
+        "/stream?drive=ask-cedar",
+        "/stream?drive=ask-maple",
+    ]
+    assert 'data-citation-id="ruling-913"' in got["retryRecovered"]["html"]
+    assert "Retry probes drives when item reply stays broken." in got["retryRecovered"]["html"]
+    assert got["retryRecovered"].get("cached") is None and got["retryRecovered"]["count"] == 2
+    assert got["retryRecovered"]["probes"] == [
+        "/stream?about=ruling-913",
+        "/stream?drive=ask-cedar",
+        "/stream?drive=ask-maple",
+    ]
+
+    assert 'data-failed-item="ruling-914"' in got["truncatedNotMissing"]["html"]
+    assert "data-missing-item" not in got["truncatedNotMissing"]["html"]
+    assert got["truncatedNotMissing"]["cached"] == "error" and got["truncatedNotMissing"]["count"] == 1
+
+    assert got["staleDropHeld"] is True
+    assert got["staleDropAfter"]["probes"] == []
+    assert 'data-citation-id="ruling-915"' in got["staleDropAfter"]["html"]
+    assert "Fresh wording kept across stale drop." in got["staleDropAfter"]["html"]
+    assert "data-failed-item" not in got["staleDropAfter"]["html"]
+    assert got["staleDropAfter"].get("cached") is None
+
+    assert got["staleTruncatedHeld"] is True
+    assert 'data-citation-id="ruling-916"' in got["staleTruncatedFresh"]["html"]
+    assert "Fresh wording kept across stale truncated probe." in got["staleTruncatedFresh"]["html"]
+    assert 'data-citation-id="ruling-916"' in got["staleTruncatedReopened"]["html"]
+    assert "Fresh wording kept across stale truncated probe." in got["staleTruncatedReopened"]["html"]
+    assert "Stale wording from older truncated probe." not in got["staleTruncatedReopened"]["html"]
