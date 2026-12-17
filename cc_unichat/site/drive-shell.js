@@ -405,8 +405,24 @@ function visibleQueueItems() {
   return merged;
 }
 
+function openApprovalOf(ch) {
+  if (!ch?.approval || ['merged', 'closed'].includes(ch.status)) return null;
+  const app = decisionOf(ch.approval);
+  return app?.open ? app : null;
+}
+
+const needsApprovalFetch = (ch) => Boolean(
+  ch?.approval && !['merged', 'closed'].includes(ch.status) && !decisionOf(ch.approval) && fetchedItems.get(ch.approval) !== false
+);
+
+function isClassicChangeRoute(r) {
+  if (r?.page !== 'item' || !r.id || visibleQueueItems().some((q) => q.id === r.id || q.change === r.id)) return false;
+  const ch = changeOf(r.id);
+  return Boolean(ch && !openApprovalOf(ch) && !needsApprovalFetch(ch));
+}
+
 function activeDecisionContext() {
-  if (!view || isUnsupportedRoute(route) || laneAliasHref(route)) return null;
+  if (!view || isUnsupportedRoute(route) || laneAliasHref(route) || isClassicChangeRoute(route)) return null;
   const list = visibleQueueItems();
   if (route.page === 'item' && route.id) {
     const fromList = list.find((q) => q.id === route.id || q.change === route.id);
@@ -421,10 +437,13 @@ function activeDecisionContext() {
     }
     const ch = changeOf(route.id);
     if (ch) {
-      const decId = ch.approval || ch.id;
-      const app = ch.approval ? decisionOf(ch.approval) : null;
-      focusId = decId;
-      return { item: { id: decId, kind: 'change', title: ch.title, change: ch.id, options: app?.options ?? ['Merge', 'Hold'] }, index: -1, total: list.length, fromQueue: false };
+      const app = openApprovalOf(ch);
+      if (app) {
+        focusId = app.id;
+        return { item: { id: app.id, kind: 'change', title: ch.title, change: ch.id, options: app.options }, index: -1, total: list.length, fromQueue: false };
+      }
+      if (needsApprovalFetch(ch)) return { loadingItem: ch.approval };
+      return null;
     }
     const cite = citationOf(route.id);
     if (cite) return { citation: cite };
@@ -726,8 +745,20 @@ function openEvidenceRoute(href, trigger = null) {
     if (!openClassicRoute(alias)) render();
     return;
   }
-  if (isUnsupportedRoute(parsed)) {
+  if (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed)) {
     if (!openClassicRoute(href)) render();
+    return;
+  }
+  if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && /^[\w.-]+\/[\w.-]+#\d+/i.test(parsed.id)) {
+    const seqAtStart = switchSeq;
+    fetchItem(parsed.id).then(() => {
+      if (switchSeq !== seqAtStart) return;
+      if (isClassicChangeRoute(parsed)) {
+        if (!openClassicRoute(href)) render();
+      } else {
+        location.hash = href;
+      }
+    });
     return;
   }
   if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
@@ -951,8 +982,9 @@ function renderInline(text) {
       return `\u0000${tokens.length - 1}\u0000`;
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
-    const html = raw.startsWith('#/')
-      ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(readRoute(raw)) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
+    const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
+    const html = parsed
+      ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
       : esc(label);
     tokens.push(html);
     return `\u0000${tokens.length - 1}\u0000`;
@@ -1024,7 +1056,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const { item, index, total, expandPage } = ctx;
   const dec = decisionOf(item.id);
   const change = item.change ? changeOf(item.change) : null;
-  const options = item.options?.length ? item.options : (dec?.options ?? (change ? ['Merge', 'Hold'] : []));
+  const options = item.options?.length ? item.options : (dec?.options ?? []);
   const meta = extractOptionMeta(dec, options);
   const st = uiFor(item.id, options, meta.recommended);
   const rec = receiptFor(item.id, dec);
@@ -1344,8 +1376,8 @@ function renderKeysDialog() {
 }
 
 function render() {
-  const aliasHref = laneAliasHref(route);
-  if (aliasHref && openClassicRoute(aliasHref, true)) return;
+  const classicHref = laneAliasHref(route) || (isClassicChangeRoute(route) ? location.hash : null);
+  if (classicHref && openClassicRoute(classicHref, true)) return;
   renderHeader();
   const main = $('#main');
   if (switching) {
@@ -1964,7 +1996,7 @@ window.addEventListener('hashchange', () => {
     if (!openClassicRoute(aliasHref, true, deferredClassic?.returnHash || routeHash)) render();
     return;
   }
-  if (isUnsupportedRoute(nextRoute)) {
+  if (isUnsupportedRoute(nextRoute) || isClassicChangeRoute(nextRoute)) {
     if (!openClassicRoute(location.hash, true, deferredClassic?.returnHash || routeHash)) render();
     return;
   }
