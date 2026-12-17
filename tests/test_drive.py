@@ -8454,10 +8454,13 @@ async def test_boat_start_window_hold_wakes_early_on_verified_usable_capacity(
         d.answer({"kind": "task", "subject": ask_id, "data": task})
         return f"task-{d.state.seq}"
 
+    async def release_exec(_: str, effect: Effect, __: State) -> Outcome:
+        return "host.released", effect.data["release"], {}
+
     execs = {
         "run.start": start_exec,
         "run.follow": noop,
-        "host.release": noop,
+        "host.release": release_exec,
         "hold.check": run.hold_check,
         "judge": noop,
         "title": noop,
