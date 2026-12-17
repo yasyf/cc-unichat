@@ -7356,7 +7356,7 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
 
 
 @pytest.mark.anyio
-async def test_digit_pressed_in_an_image_lightbox_leaves_it_unanswered_until_closed(
+async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_until_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     try:
@@ -7371,6 +7371,11 @@ async def test_digit_pressed_in_an_image_lightbox_leaves_it_unanswered_until_clo
     daemon.submit("decide", "ask-1", {"doc": QUESTION})
     dec = f"dec-{daemon.state.seq}"
     daemon.submit("page", dec, {"title": "Roll back?", "blocks": [{"kind": "image", "src": pixel, "alt": "Errors"}]})
+    daemon.submit("task", "ask-1", {"brief": "fix it"})
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
+    body = "## Show me\n![Errors](https://127.0.0.1:9/errors.png)"
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"body": body})})
+    daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
 
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -7393,15 +7398,28 @@ async def test_digit_pressed_in_an_image_lightbox_leaves_it_unanswered_until_clo
       };
     })()"""
     close = 'until("dialog.cc-lightbox[open] .cc-lightbox-close")'
-    digit = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
-    escape = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
-    steps = {
-        "open": (f'(await until(".cc-image-trigger")).click(), {close}', digit),
-        "escape": (close, escape),
-        "closed": ('document.querySelector("[data-command=keys]")', digit),
+    lightbox = f'(await until(".cc-image-trigger")).click(), {close}'
+    keys = 'document.querySelector("[data-command=keys]")'
+    pr_item = f"#/item/{quote(PR, safe='')}"
+    change = f'(location.hash = "{pr_item}", await until(".cc-pr-images .cc-image-trigger")).click(), {close}'
+    press = {
+        k: {"key": k, "code": c, "text": k, "windowsVirtualKeyCode": v}
+        for k, c, v in (("1", "Digit1", 49), ("u", "KeyU", 85), ("a", "KeyA", 65))
     }
+    escape = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+    steps = [
+        (lightbox, press["1"]),
+        (close, escape),
+        (keys, press["1"]),
+        (lightbox, press["u"]),
+        (close, escape),
+        (keys, press["u"]),
+        (change, press["a"]),
+        (close, escape),
+        (keys, press["a"]),
+    ]
     focus = """(async () => {
-      const el = await (%s);
+      const el = await (FIND);
       el.focus();
       let at = document.activeElement;
       while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
@@ -7420,12 +7438,20 @@ async def test_digit_pressed_in_an_image_lightbox_leaves_it_unanswered_until_clo
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
         await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
         await devtools.evaluate(setup, session)
-        seen = {}
-        for name, (find, key) in steps.items():
-            focused = await devtools.evaluate(focus % find, session)
+        seen = []
+        for find, key in steps:
+            focused = await devtools.evaluate(focus.replace("FIND", find), session)
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
-            seen[name] = [focused, *await devtools.evaluate(after, session)]
+            seen.append(
+                [
+                    key["key"],
+                    focused,
+                    *await devtools.evaluate(after, session),
+                    daemon.state[dec].open,
+                    daemon.state[PR].approved,
+                ]
+            )
         return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -7441,9 +7467,18 @@ async def test_digit_pressed_in_an_image_lightbox_leaves_it_unanswered_until_clo
             task.cancel()
 
     got = json.loads(probe)
-    assert got["seen"] == {"open": [True, 0, True], "escape": [True, 0, False], "closed": [True, 1, False]}
-    assert got["acts"] == [f"key:{dec}"]
-    assert daemon.state[dec].open is False and daemon.state[dec].answer == "Yes"
+    assert got["seen"] == [
+        ["1", True, 0, True, True, None],
+        ["Escape", True, 0, False, True, None],
+        ["1", True, 1, False, False, None],
+        ["u", True, 1, True, False, None],
+        ["Escape", True, 1, False, False, None],
+        ["u", True, 2, False, True, None],
+        ["a", True, 2, True, True, None],
+        ["Escape", True, 2, False, True, None],
+        ["a", True, 3, False, True, H1],
+    ]
+    assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"key:{APPROVAL}"]
 
 
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
