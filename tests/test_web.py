@@ -9224,6 +9224,7 @@ async def test_drive_shell_ignores_fixture_query_knobs_and_omits_packaged_fixtur
     daemon.submit("owner.said", "web/live", {"text": "Live archive rollout"})
     d1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-live", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay benchmark", "needs": {"node": "work"}})
     daemon.submit(
         "decide",
         d1,
@@ -9256,23 +9257,23 @@ async def test_drive_shell_ignores_fixture_query_knobs_and_omits_packaged_fixtur
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     wait_js = f"""(async () => {{
       const dec1 = {json.dumps(dec1)};
-      const waitFor = (pred) => new Promise((r, rej) => {{
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
         const end = performance.now() + 4000;
         const tick = () => (
-          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
         );
         tick();
       }});
       await window.__ccuReady();
       const trigger = () => document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '';
-      await waitFor(() => trigger() === 'Live archive rollout');
-      await waitFor(() => Boolean(document.querySelector('.ds-detail-fold > summary')));
+      await waitFor(() => trigger() === 'Live archive rollout', 'trigger');
+      await waitFor(() => Boolean(document.querySelector('.ds-detail-fold > summary')), 'detail-fold');
       document.querySelector('.ds-detail-fold > summary').click();
       const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent?.trim() ?? '';
-      await waitFor(() => ccText().includes('Live cc-ui evidence paragraph.'));
+      await waitFor(() => ccText().includes('Live cc-ui evidence paragraph.'), 'cc-page');
       document.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
       const rec = () => document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '';
-      await waitFor(() => rec().includes('Saved'));
+      await waitFor(() => rec().includes('Saved'), 'saved');
       document.documentElement.dataset.probe = JSON.stringify({{
         trigger: trigger(), ccPageText: ccText(), receipt: rec(),
       }});
