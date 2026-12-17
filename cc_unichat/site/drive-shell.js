@@ -82,7 +82,7 @@ function normalizeShellUrl() {
   if (changed) {
     const hashPath = `#/${parsed.page}${parsed.id ? `/${encodeURIComponent(parsed.id)}` : ''}`;
     const nextHash = `${hashPath}${parsed.params.size ? `?${parsed.params}` : ''}`;
-    history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
+    history.replaceState(history.state, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
   }
 }
 
@@ -250,6 +250,8 @@ const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
+const RETURN_STATE_KEY = 'ccuReturnLink';
+let pendingReturn = null;
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
 
@@ -283,7 +285,7 @@ function maybeReload() {
     }
     const next = deferredClassic;
     deferredClassic = null;
-    return openClassicRoute(next.href, next.replace);
+    return openClassicRoute(next.href, next.replace, undefined, next.returnTarget);
   }
   return false;
 }
@@ -773,17 +775,81 @@ function cancelDeferredClassic() {
   const prev = deferredClassic;
   deferredClassic = null;
   if (prev?.returnHash && location.hash !== prev.returnHash) {
-    history.replaceState(null, '', prev.returnHash);
+    history.replaceState(history.state, '', prev.returnHash);
   }
 }
 
-function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null) {
+function captureReturnTarget(trigger) {
+  if (!(trigger instanceof Element)) return null;
+  const key = trigger.getAttribute('data-key');
+  const main = $('#main');
+  if (!key || !main?.contains(trigger)) return null;
+  const folds = [];
+  let innerFold = null;
+  for (let el = trigger.closest('details[data-key]'); el && main.contains(el); el = el.parentElement?.closest('details[data-key]')) {
+    if (el.open) {
+      if (!innerFold) innerFold = el;
+      folds.unshift(el.getAttribute('data-key'));
+    }
+  }
+  const scope = innerFold ?? main;
+  const index = [...scope.querySelectorAll(`[data-key="${CSS.escape(key)}"]`)].indexOf(trigger);
+  return { decId: activeDecisionContext()?.item?.id ?? null, folds, key, index: index < 0 ? 0 : index };
+}
+
+function saveReturnTarget(snap) {
+  if (!snap) return;
+  try {
+    const base = history.state && typeof history.state === 'object' ? history.state : {};
+    history.replaceState({ ...base, [RETURN_STATE_KEY]: snap }, '');
+  } catch {}
+}
+
+function takeReturnTarget() {
+  const saved = history.state?.[RETURN_STATE_KEY];
+  if (!saved || typeof saved !== 'object' || typeof saved.key !== 'string') return null;
+  try {
+    const rest = { ...history.state };
+    delete rest[RETURN_STATE_KEY];
+    history.replaceState(Object.keys(rest).length ? rest : null, '');
+  } catch {}
+  return saved;
+}
+
+function restoreReturnTarget(main, ctx) {
+  if (!pendingReturn || !main) return;
+  if (!ctx?.item || (pendingReturn.decId && ctx.item.id !== pendingReturn.decId)) {
+    if (!refreshing) pendingReturn = null;
+    return;
+  }
+  let scope = main;
+  for (const foldKey of pendingReturn.folds ?? []) {
+    const fold = $(`details[data-key="${CSS.escape(foldKey)}"]`, scope);
+    if (!fold) {
+      if (!refreshing) pendingReturn = null;
+      return;
+    }
+    fold.open = true;
+    scope = fold;
+  }
+  const matches = [...scope.querySelectorAll(`[data-key="${CSS.escape(pendingReturn.key)}"]`)];
+  const target = matches[pendingReturn.index] ?? matches[0] ?? null;
+  if (target) {
+    target.focus();
+    pendingReturn = null;
+  } else if (!refreshing) {
+    pendingReturn = null;
+  }
+}
+
+function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null, returnTarget = null) {
   if (!hashHref?.startsWith('#/')) return false;
   if (hasUnresolved() || hasAskDraft()) {
-    deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash };
+    deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash, returnTarget };
     return false;
   }
   deferredClassic = null;
+  if (!replace) saveReturnTarget(returnTarget);
   reloading = true;
   stream?.close();
   stream = null;
@@ -811,14 +877,15 @@ function openEvidenceRoute(href, trigger = null, allowPopover = true) {
     return;
   }
   hideCitation(true);
+  const returnTarget = captureReturnTarget(trigger);
   const parsed = readRoute(href);
   const alias = laneAliasHref(parsed);
   if (alias) {
-    if (!openClassicRoute(alias)) render();
+    if (!openClassicRoute(alias, false, undefined, returnTarget)) render();
     return;
   }
   if (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed)) {
-    if (!openClassicRoute(href)) render();
+    if (!openClassicRoute(href, false, undefined, returnTarget)) render();
     return;
   }
   if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !citationOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
@@ -827,15 +894,17 @@ function openEvidenceRoute(href, trigger = null, allowPopover = true) {
       if (switchSeq !== seqAtStart) return;
       if (resolved?.kind === 'lane') {
         const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
-        if (!openClassicRoute(target)) render();
+        if (!openClassicRoute(target, false, undefined, returnTarget)) render();
       } else if (allowPopover && resolved?.kind === 'citation') {
         toggleCitation(trigger, parsed.id);
       } else {
+        saveReturnTarget(returnTarget);
         location.hash = href;
       }
     });
     return;
   }
+  saveReturnTarget(returnTarget);
   location.hash = href;
 }
 
@@ -1068,11 +1137,18 @@ function leadCiteIds(text) {
 
 function renderInline(text, lead = null) {
   const tokens = [];
+  const counts = new Map();
+  const nextKey = (...parts) => {
+    const base = controlKey(...parts);
+    const n = counts.get(base) ?? 0;
+    counts.set(base, n + 1);
+    return controlKey(...parts, n);
+  };
   const marked = String(text ?? '').replace(INLINE_REF, (_, target, words) => {
     const label = plainLabel(words);
     if (!lead?.linkOnly && citationOf(target)) {
       const open = lead?.cite === target;
-      const key = lead ? controlKey('lead-cite-ref', lead.id, target) : controlKey('cite-ref', target);
+      const key = lead ? nextKey('lead-cite-ref', lead.id, target) : nextKey('cite-ref', target);
       const html = lead
         ? `<button type="button" class="cite-link" data-key="${esc(key)}" data-lead-cite="${esc(target)}" data-dec-id="${esc(lead.id)}" aria-expanded="${open}"${open ? ` aria-controls="ds-lead-cite-${esc(lead.id)}"` : ''}>${esc(label)}</button>`
         : `<button type="button" class="cite-link" data-key="${esc(key)}" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`;
@@ -1082,9 +1158,8 @@ function renderInline(text, lead = null) {
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) || citationOf(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
     const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : '';
-    const linkKey = lead ? controlKey('lead-link', lead.id, href) : controlKey('evidence-link', href);
     const html = parsed
-      ? `<a class="ds-evidence-link" data-key="${esc(linkKey)}" href="${esc(href)}">${esc(label)}</a>`
+      ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href) : nextKey('evidence-link', href))}" href="${esc(href)}">${esc(label)}</a>`
       : esc(label);
     tokens.push(html);
     return `\u0000${tokens.length - 1}\u0000`;
@@ -1220,7 +1295,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const preview = !skipPreview && !change ? activeAppletPreview(item.id, item) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${renderInline(leadLine, { id: item.id, linkOnly: true })}</p>` : ''}${evidenceHtml}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff" data-key="lead-diff-${esc(item.id)}">${renderInline(leadLine, { id: item.id, linkOnly: true })}</p>` : ''}${evidenceHtml}`;
     const footerHtml = `<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -1560,6 +1635,7 @@ function render() {
       || $(`[data-key="${CSS.escape(`card-${activeNavId}`)}"][tabindex="-1"], [data-key="${CSS.escape(`applet-preview-${view.drive}-${activeNavId}`)}"][tabindex="-1"]`, main);
     target?.focus({ preventScroll: true });
   }
+  restoreReturnTarget(main, ctx);
   const optList = $('.ds-opt-list', main);
   const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
   if (optList && focusedRow && optList.scrollHeight > optList.clientHeight) {
@@ -1941,7 +2017,7 @@ function stopSwitchTimer() {
 function syncDriveHash(drive) {
   if (drive == null || route.params.get('drive') === drive || deferredClassic?.returnHash) return;
   const next = withDrive(location.hash || '#/queue', drive);
-  history.replaceState(null, '', next);
+  history.replaceState(history.state, '', next);
   syncRoute();
 }
 
@@ -2224,6 +2300,7 @@ window.addEventListener('hashchange', () => {
   const prevRoute = route;
   deferredClassic = null;
   syncRoute();
+  pendingReturn = takeReturnTarget();
   if (
     route.page === 'queue'
     && !queueTargetId()
@@ -2255,6 +2332,8 @@ window.addEventListener('pageshow', (event) => {
   if (!event.persisted || !reloading) return;
   reloading = false;
   syncRoute();
+  pendingReturn = takeReturnTarget();
+  restoreReturnTarget($('#main'), activeDecisionContext());
   connectStream(streamDrive ?? undefined, routeAbout(), false);
 });
 
@@ -2650,7 +2729,8 @@ window.__ccuReady = async () => {
 
 mountShell();
 if (!location.hash || location.hash === '#main') {
-  history.replaceState(null, '', '#/queue');
+  history.replaceState(history.state, '', '#/queue');
   syncRoute();
 }
+pendingReturn = takeReturnTarget();
 if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();

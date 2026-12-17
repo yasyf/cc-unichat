@@ -18315,8 +18315,8 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
         )
     )
     lead = (
-        f"Per {{ruling-9|Standing ceiling}}, check {{{status_page}|Harbor status}} "
-        "and {not-a-route|plain note} before deciding."
+        f"Per {{ruling-9|Standing ceiling}} (see {{ruling-9|batch cap}}), "
+        f"check {{{status_page}|Harbor status}} and {{not-a-route|plain note}} before deciding."
     )
     daemon.submit(
         "decide",
@@ -18354,12 +18354,15 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
     start_url = f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d_a}&applet=/test/harbor-applet.html"
     cite_href, page_href = "#/item/ruling-9", f"/#/page/{status_page}"
     lead_link = ".preview-original-body .ds-diff a.ds-evidence-link"
-    cite_sel = f"document.querySelector({json.dumps(f'{lead_link}[href=\"{cite_href}\"]')})"
+    cite_all = f"document.querySelectorAll({json.dumps(f'{lead_link}[href=\"{cite_href}\"]')})"
+    cite_sel, cite_second_sel = f"{cite_all}[0]", f"{cite_all}[1]"
     page_sel = f"document.querySelector({json.dumps(f'{lead_link}[href=\"{page_href}\"]')})"
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
     results: dict[str, Any] = {}
+    q_idx = 0
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal q_idx
         tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=session)
@@ -18382,12 +18385,15 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
                     || hashPath !== {json.dumps(f"#/queue/{dec}")}
                     || !document.querySelector('iframe.applet-frame')
                     || !undo
-                    || links.length < 2
+                    || links.length < 3
                   ) return null;
                   return {{
                     shell: document.documentElement.dataset.shell ?? null,
                     hasUndo: Boolean(undo),
                     citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                    foldOpen: Boolean(document.querySelector('.preview-original')?.open),
+                    activeText: document.activeElement?.textContent?.trim() ?? null,
+                    activeKey: document.activeElement?.getAttribute?.('data-key') ?? null,
                   }};
                 }})()""",
                 label,
@@ -18399,7 +18405,8 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
             await _cdp_poll(
                 devtools,
                 session,
-                f"Boolean(document.querySelector('.preview-original')?.open) && Boolean({cite_sel}) && Boolean({page_sel})",
+                f"Boolean(document.querySelector('.preview-original')?.open)"
+                f" && Boolean({cite_sel}) && Boolean({cite_second_sel}) && Boolean({page_sel})",
                 f"{label}-open",
             )
 
@@ -18433,7 +18440,8 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
             lead_info = await devtools.evaluate(
                 """(() => {
                   const diffs = [...document.querySelectorAll('.preview-original-body .ds-diff')];
-                  const links = [...diffs[0].querySelectorAll('a.ds-evidence-link')].map((a) => ({
+                  const anchors = [...diffs[0].querySelectorAll('a.ds-evidence-link')];
+                  const links = anchors.map((a) => ({
                     text: a.textContent.trim(),
                     href: a.getAttribute('href'),
                   }));
@@ -18441,6 +18449,7 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
                     diffCount: diffs.length,
                     text: diffs[0].textContent.trim(),
                     links,
+                    keys: anchors.map((a) => a.getAttribute('data-key')),
                     cites: diffs[0].querySelectorAll('.cite-link').length,
                     citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
                   };
@@ -18460,24 +18469,46 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
             )
             await _cdp_hit(devtools, session, "document.querySelector('[data-undo]')", f"{name}-undo-clear")
             await devtools.evaluate(
-                f"(() => {{ const a = {cite_sel}; a.scrollIntoView({{ block: 'center' }}); a.focus(); }})()",
+                f"(() => {{ const a = {cite_sel}; a.scrollIntoView({{ block: 'center' }}); a.focus();"
+                " window.__firstCite = a; window.__firstCiteKey = a.getAttribute('data-key'); })()",
                 session,
             )
             await devtools.evaluate(raf2, session)
+            q_idx += 1
+            daemon.submit("owner.said", f"web/q-{q_idx}", {"text": f"Check replica window {q_idx}", "about": dec})
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-detail-fold > summary')?.textContent ?? '')"
+                f".includes('Questions on this decision ({q_idx})')",
+                f"{name}-stream-redraw",
+            )
+            await devtools.evaluate(raf2, session)
+            redraw_state = await devtools.evaluate(
+                f"""({{
+                  sameNode: window.__firstCite === {cite_sel},
+                  connected: Boolean(window.__firstCite?.isConnected),
+                  focused: document.activeElement === window.__firstCite && document.activeElement === {cite_sel},
+                  sameKey: ({cite_sel}?.getAttribute('data-key') ?? null) === window.__firstCiteKey,
+                  foldOpen: Boolean(document.querySelector('.preview-original')?.open),
+                  citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                }})""",
+                session,
+            )
             for kind in ("keyDown", "keyUp"):
                 key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
                 await devtools.call("Input.dispatchKeyEvent", key, session)
             cite_key = await wait_citation(f"{name}-cite-key")
             await devtools.evaluate("history.back()", session)
             back_key = await wait_applet(f"{name}-back-key")
+            back_key["exact"] = await devtools.evaluate(f"document.activeElement === {cite_sel}", session)
 
-            await open_fold(f"{name}-fold-2")
-            await click(cite_sel, f"{name}-cite-press")
+            await click(cite_second_sel, f"{name}-cite-press")
             cite_press = await wait_citation(f"{name}-cite-press-card")
             await devtools.evaluate("history.back()", session)
             back_press = await wait_applet(f"{name}-back-press")
+            back_press["exact"] = await devtools.evaluate(f"document.activeElement === {cite_second_sel}", session)
 
-            await open_fold(f"{name}-fold-3")
             await click(page_sel, f"{name}-page-press")
             classic = await _cdp_poll(
                 devtools,
@@ -18501,9 +18532,11 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
             )
             await devtools.evaluate("history.back()", session)
             back_page = await wait_applet(f"{name}-back-page")
+            back_page["exact"] = await devtools.evaluate(f"document.activeElement === {page_sel}", session)
             results[name] = {
                 "lead": lead_info,
                 "focused": focused_state,
+                "redraw": redraw_state,
                 "citeKey": cite_key,
                 "backKey": back_key,
                 "citePress": cite_press,
@@ -18528,19 +18561,30 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
 
     expected_lead = {
         "diffCount": 1,
-        "text": "Per Standing ceiling, check Harbor status and plain note before deciding.",
+        "text": "Per Standing ceiling (see batch cap), check Harbor status and plain note before deciding.",
         "links": [
             {"text": "Standing ceiling", "href": cite_href},
+            {"text": "batch cap", "href": cite_href},
             {"text": "Harbor status", "href": page_href},
         ],
         "cites": 0,
         "citeOpen": False,
     }
-    expected_back = {"shell": "drive", "hasUndo": True, "citeOpen": False}
+    expected_redraw = {
+        "sameNode": True,
+        "connected": True,
+        "focused": True,
+        "sameKey": True,
+        "foldOpen": True,
+        "citeOpen": False,
+    }
     for name in ("phone390", "desktop1280"):
         got = results[name]
+        keys = got["lead"].pop("keys")
+        assert len(keys) == 3 and all(keys) and keys[0] != keys[1], (name, keys)
         assert got["lead"] == expected_lead, name
         assert got["focused"] == {"focused": True, "citeOpen": False}, name
+        assert got["redraw"] == expected_redraw, name
         for key in ("citeKey", "citePress"):
             assert "shell=drive" in got[key]["search"] and got[key]["hashPath"] == cite_href, (name, key)
             assert got[key]["citeId"] == "ruling-9" and "Keep batch ceiling under 50." in got[key]["text"], (name, key)
@@ -18552,7 +18596,8 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
             "hasApplet": False,
             "citeOpen": False,
         }, name
-        assert got["backKey"] == expected_back
-        assert got["backPress"] == expected_back
-        assert got["backPage"] == expected_back
+        expected_base = {"shell": "drive", "hasUndo": True, "citeOpen": False, "foldOpen": True, "exact": True}
+        assert got["backKey"] == expected_base | {"activeText": "Standing ceiling", "activeKey": keys[0]}, name
+        assert got["backPress"] == expected_base | {"activeText": "batch cap", "activeKey": keys[1]}, name
+        assert got["backPage"] == expected_base | {"activeText": "Harbor status", "activeKey": keys[2]}, name
     assert act_posts == [] and daemon.state[dec].open is False and daemon.state[dec].answer == "Keep"
