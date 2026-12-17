@@ -502,6 +502,8 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             ceilings={"0": 100.0, "2": 50.0},
             meta=0.15,
             zone="UTC",
+            drive=200.0,
+            meta_base=25.0,
             caps={"2": 5},
         ),
         Raise(

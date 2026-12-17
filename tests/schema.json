@@ -164,6 +164,10 @@
       "default": true,
       "type": "bool"
     },
+    "drive": {
+      "default": true,
+      "type": "float | None"
+    },
     "front_pages": {
       "default": true,
       "type": "bool"
@@ -207,6 +211,10 @@
     "meta": {
       "default": false,
       "type": "float"
+    },
+    "meta_base": {
+      "default": true,
+      "type": "float | None"
     },
     "meta_raises": {
       "default": true,
