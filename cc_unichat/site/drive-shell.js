@@ -273,9 +273,25 @@ function isEditing() {
 
 const hasUnresolved = () => inFlight.size > 0 || [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
 const hasProblemReceipt = () => [...receipts.values()].some((r) => ['error', 'conflict', 'closed'].includes(r.phase) || Boolean(r.error));
+let handoffActivating = false;
+let handoffReleaseTimer = 0;
+const isHandoffNoticeNode = (el) => Boolean(el instanceof Element && el.closest('[data-deferred-handoff]'));
+const isHandoffNoticeActive = () => Boolean(
+  deferredClassic && (handoffActivating || isHandoffNoticeNode(document.activeElement))
+);
+
+function releaseHandoffActivation() {
+  if (!handoffActivating) return;
+  clearTimeout(handoffReleaseTimer);
+  handoffReleaseTimer = setTimeout(() => {
+    handoffReleaseTimer = 0;
+    handoffActivating = false;
+    maybeReload();
+  }, 0);
+}
 
 function maybeReload() {
-  if (reloading || hasUnresolved() || isEditing()) return false;
+  if (reloading || hasUnresolved() || isEditing() || isHandoffNoticeActive()) return false;
   if (reloadPending) {
     reloading = true;
     stream?.close();
@@ -2685,8 +2701,8 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (event.target.closest('[data-handoff-new-tab]')) {
-    evidenceNavSeq += 1;
-    setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
+    cancelDeferredClassic();
+    setTimeout(render, 0);
     return;
   }
   if (appletPreview.handleAppletClick(event, previewStore, () => { render(); savePreviewHandoffState(); }, (id) => {
@@ -2832,8 +2848,21 @@ document.addEventListener('input', (event) => {
   }
 });
 
-document.addEventListener('focusout', () => {
-  if (reloadPending || deferredClassic) queueMicrotask(maybeReload);
+for (const kind of ['pointerdown', 'mousedown']) {
+  document.addEventListener(kind, (event) => {
+    if (!deferredClassic || !isHandoffNoticeNode(event.target)) return;
+    clearTimeout(handoffReleaseTimer);
+    handoffReleaseTimer = 0;
+    handoffActivating = true;
+  }, true);
+}
+for (const kind of ['pointerup', 'pointercancel', 'mouseup']) {
+  window.addEventListener(kind, releaseHandoffActivation, true);
+}
+window.addEventListener('blur', releaseHandoffActivation);
+
+document.addEventListener('focusout', (event) => {
+  if ((reloadPending || deferredClassic) && !isHandoffNoticeNode(event.relatedTarget)) queueMicrotask(maybeReload);
 });
 
 document.addEventListener('submit', async (event) => {
