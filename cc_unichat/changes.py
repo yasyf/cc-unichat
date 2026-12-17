@@ -442,10 +442,9 @@ def offer(change: Change) -> dict[str, Any]:
 
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
     if reduce.lane_stopped(state, change.lane):
-        closed = change.status != "open"
-        out = replace(
-            change, wait=None if closed or not change.queued else change.wait, queued=None if closed else change.queued
-        )
+        dropped = change.status != "open" or any(e.kind == "enqueue" for e in effects)
+        queued = None if dropped else change.queued
+        out = replace(change, wait=change.wait if queued else None, queued=queued)
         return state.put(out), [e for e in effects if e.kind not in ("change.grade", "enqueue")]
     prior, updated = state.subjects.get(change.id), None
     bypass = state.subjects.get(change.bypass) if change.bypass else None

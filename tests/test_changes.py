@@ -494,6 +494,13 @@ def test_a_failed_landing_retries_once_then_wakes_the_lane_unqueued_and_ready_en
     assert enqueues(story("change.reported", PR, ready=True)) == [{"change": PR, "head": H1}]
 
 
+def test_a_failed_landing_in_a_stopped_lane_is_not_left_queued() -> None:
+    story = quiet(approved())
+    story.state = story.state.put(replace(story.state["lane-a"], stopped="the owner stopped it"))
+    assert story("change.landing", PR, head=H1, error="Base branch was modified") == []
+    assert (story.state[PR].queued, story.state[PR].failed) == (None, H1)
+
+
 def test_an_idle_ready_change_wakes_the_lane_once_then_rereads_hourly() -> None:
     story = quiet(approved(verdict="pending"))
     assert story.state[PR].wait.deadline == IDLE
