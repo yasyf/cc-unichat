@@ -839,15 +839,17 @@ function renderHeader() {
     const secs = switching.elapsedSec;
     stateHtml = `<span class="ds-state-refresh">${secs >= 1 ? `Still opening ${esc(switching.title)} · ${secs} s…` : `Opening ${esc(switching.title)}…`}</span>`;
   } else if (view) {
+    const live = !refreshing;
+    const waitCls = live ? 'ds-state-wait' : 'ds-state-wait cached';
     const qItems = openQueueItems();
     const decCount = qItems.filter((i) => i.kind !== 'change').length;
     const prCount = qItems.filter((i) => i.kind === 'change').length;
     const liveRuns = (view.runs ?? []).filter((r) => r.live).length;
     const dollars = view.cost?.dollars ?? 0;
     const parts = [];
-    if (decCount) parts.push(`<span class="ds-state-wait">${decCount} waiting on you</span>`);
-    else if (!prCount) parts.push('<span class="ds-state-wait">Nothing waits on you</span>');
-    if (prCount) parts.push(`<span class="ds-state-wait">${prCount} ${prCount === 1 ? 'PR' : 'PRs'} to approve</span>`);
+    if (decCount) parts.push(`<span class="${waitCls}">${waitingCountLabel(decCount, live)} on you</span>`);
+    else if (!prCount) parts.push(`<span class="${waitCls}">${live ? 'Nothing waits on you' : waitingCountLabel(0, false)}</span>`);
+    if (prCount) parts.push(`<span class="${waitCls}">${live ? '' : 'last seen '}${prCount} ${prCount === 1 ? 'PR' : 'PRs'} to approve</span>`);
     parts.push(`<span class="ds-state-runs">${liveRuns} running</span>`);
     if (dollars > 0) parts.push(`<span class="ds-state-cost">${esc(money(dollars))} today</span>`);
     if (refreshing && staleAsOf) parts.push(`<span class="ds-state-refresh">as of ${esc(clockMs(staleAsOf, view.zone))} · refreshing…</span>`);
@@ -1890,8 +1892,10 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   }
   stopSwitchTimer();
   switching = null;
-  refreshing = false;
-  staleAsOf = null;
+  if (message.view) {
+    refreshing = false;
+    staleAsOf = null;
+  }
   if (prevView && next && prevView.drive === next.drive) {
     const nextOpenIds = new Set((next.queue ?? []).map((q) => q.id));
     const targetId = queueTargetId() || focusId;
@@ -2037,8 +2041,14 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   if (about) qs.set('about', about);
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
   stream = source;
+  source.addEventListener('error', () => {
+    if (mySeq !== switchSeq || stream !== source || !view || refreshing) return;
+    refreshing = true;
+    staleAsOf = readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+    renderHeader();
+  });
   source.addEventListener('message', (event) => {
-    if (mySeq !== switchSeq) return;
+    if (mySeq !== switchSeq || stream !== source) return;
     onMessage(JSON.parse(event.data), event.lastEventId);
   });
 }

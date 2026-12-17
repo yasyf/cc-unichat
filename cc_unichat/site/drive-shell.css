@@ -180,6 +180,11 @@ html[data-shell="drive"] .app-shell {
   font-weight: 600;
 }
 
+.ds-state-wait.cached {
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .ds-state-refresh {
   color: var(--accent);
 }
