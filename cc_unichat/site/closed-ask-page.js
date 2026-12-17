@@ -173,6 +173,7 @@ export function createClosedAskPage({
     loadMoreBtn = createEl(doc, 'button', 'closed-ask-load-more', 'Load more', {
       type: 'button',
       'data-part': 'load-more',
+      style: 'box-sizing: border-box; min-width: 44px; min-height: 44px; padding: 10px 16px; touch-action: manipulation;',
     });
     loadMoreBtn.addEventListener('click', loadMoreHandler);
     footerEl.appendChild(footerStatusEl);
@@ -223,6 +224,7 @@ export function createClosedAskPage({
 
   function appendRows(incoming) {
     const frag = rowsEl ? doc.createDocumentFragment() : null;
+    let firstAdded = null;
     for (const row of incoming) {
       const effectiveRow = rememberRow(listRev, row);
       const existingIdx = rowIndex.get(effectiveRow.id);
@@ -236,10 +238,12 @@ export function createClosedAskPage({
       if (frag) {
         const node = renderRowNode(doc, effectiveRow);
         rowNodes.set(effectiveRow.id, node);
+        if (!firstAdded) firstAdded = node;
         frag.appendChild(node);
       }
     }
     if (rowsEl && frag) rowsEl.appendChild(frag);
+    return firstAdded;
   }
 
   function commitFresh(sum, pg) {
@@ -314,8 +318,13 @@ export function createClosedAskPage({
       if (myEpoch !== epoch) return snapshot();
       if (pg?.ask !== id) throw new Error(`Page ask mismatch: expected ${id}, got ${pg?.ask}`);
       if (pg.stale || pg.list_rev !== rev) return refresh();
-      appendRows(pg.rows ?? []);
+      const firstAdded = appendRows(pg.rows ?? []);
       cursor = pg.next ?? null;
+      const moveFocus = cursor === null && loadMoreBtn && doc?.activeElement === loadMoreBtn;
+      if (moveFocus && firstAdded) {
+        firstAdded.setAttribute('tabindex', '-1');
+        firstAdded.focus?.();
+      }
       syncFooter();
       return snapshot();
     }, (err) => {

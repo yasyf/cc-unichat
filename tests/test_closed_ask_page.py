@@ -42,6 +42,21 @@ class FakeNode {
     for (const c of this.children) c.parentNode = null;
     this.children = [];
     for (const n of nodes) this.appendChild(n);
+    if (this.ownerDocument.activeElement && !this.ownerDocument.activeElement.isConnected()) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+  isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  focus() {
+    const focusable = this.tagName === 'button' || this.getAttribute('tabindex') !== null;
+    if (focusable && this.isConnected()) this.ownerDocument.activeElement = this;
   }
   replaceWith(next) {
     const parent = this.parentNode;
@@ -81,6 +96,8 @@ function makeDoc() {
   const created = { rowLi: 0 };
   const doc = {
     created,
+    body: null,
+    activeElement: null,
     createElement(tag) {
       const node = new FakeNode(tag, doc);
       const origSet = node.setAttribute.bind(node);
@@ -92,6 +109,8 @@ function makeDoc() {
     },
     createDocumentFragment() { return new FakeNode('#fragment', doc); },
   };
+  doc.body = new FakeNode('body', doc);
+  doc.activeElement = doc.body;
   return doc;
 }
 
@@ -825,4 +844,75 @@ def test_closed_ask_page_delayed_read_races() -> None:
         "dollars": "$10.00",
         "rowVer": 1,
         "rowDollars": 0.0,
+    }
+
+
+FINAL_LOAD_MORE_FOCUS_JS = r"""
+import { createClosedAskPage } from MODULE_URI;
+""" + FAKE_DOM_JS + r"""
+const ASK_ID = 'ask-focus';
+const makeRow = (id) => ({
+  id, version: 1, title: id, role: 'builder', status: 'done', outcome: 'ok', dollars: 0.25, tokens: { 'opus/input': 10 },
+});
+const pages = new Map([
+  [null, { ask: ASK_ID, list_rev: 'rev-1', rows: [makeRow('task-1')], next: 'cur-2' }],
+  ['cur-2', { ask: ASK_ID, list_rev: 'rev-1', rows: [makeRow('task-2')], next: 'cur-3' }],
+  ['cur-3', { ask: ASK_ID, list_rev: 'rev-1', rows: [makeRow('task-3'), makeRow('task-4')], next: null }],
+]);
+const sum = {
+  id: ASK_ID, task_count: 4, attempt_count: 4,
+  totals: { dollars: 1.0, tokens: { 'opus/input': 40 } }, version: 1, list_rev: 'rev-1',
+};
+
+const doc = makeDoc();
+const container = doc.createElement('div');
+doc.body.appendChild(container);
+const adapter = createClosedAskPage({
+  id: ASK_ID,
+  container,
+  summary: async () => sum,
+  page: async (_id, cursor) => pages.get(cursor),
+});
+
+const flush = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+const findBtn = () => container.find((x) => x.getAttribute('data-part') === 'load-more');
+
+await adapter.open();
+const btn = findBtn();
+const btnStyle = btn.getAttribute('style') ?? '';
+
+btn.focus();
+btn.dispatchEvent('click');
+await flush();
+const afterIntermediate = {
+  btnPresent: findBtn() === btn,
+  focusStayedOnBtn: doc.activeElement === btn,
+};
+
+btn.dispatchEvent('click');
+await flush();
+const afterFinal = {
+  btnRemoved: findBtn() === null,
+  focusDroppedToBody: doc.activeElement === doc.body,
+  activeRowId: doc.activeElement?.getAttribute('data-row-id') ?? null,
+  activeTabindex: doc.activeElement?.getAttribute('tabindex') ?? null,
+};
+
+adapter.destroy();
+console.log(JSON.stringify({ btnStyle, afterIntermediate, afterFinal }));
+"""
+
+
+def test_closed_ask_page_final_load_more_moves_focus_and_sizes_touch_target() -> None:
+    got = _run_js(FINAL_LOAD_MORE_FOCUS_JS)
+    assert "min-width: 44px" in got["btnStyle"]
+    assert "min-height: 44px" in got["btnStyle"]
+    assert "padding: 10px 16px" in got["btnStyle"]
+    assert "touch-action: manipulation" in got["btnStyle"]
+    assert got["afterIntermediate"] == {"btnPresent": True, "focusStayedOnBtn": True}
+    assert got["afterFinal"] == {
+        "btnRemoved": True,
+        "focusDroppedToBody": False,
+        "activeRowId": "task-3",
+        "activeTabindex": "-1",
     }
