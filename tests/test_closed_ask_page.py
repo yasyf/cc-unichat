@@ -32,7 +32,7 @@ class FakeNode {
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   appendChild(child) {
     if (child.tagName === '#fragment') {
-      for (const grand of child.children) this.appendChild(grand);
+      for (const grand of [...child.children]) this.appendChild(grand);
       child.children = [];
       return child;
     }
@@ -356,6 +356,7 @@ const finalRowIds = adapter.rows.map((r) => r.id);
 const retryRow = adapter.getRow(`task-${N + 2}`);
 const lostRow = adapter.getRow(`task-${N + 3}`);
 const retryNodeText = rowsListEl.children[N].textDeep();
+const domRowCount = rowsListEl.children.length;
 const rowLiCreationsThroughFullScroll = doc.created.rowLi;
 
 // Stale response and mismatched list_rev refresh both without mixing.
@@ -460,6 +461,7 @@ console.log(JSON.stringify({
   lastThree: finalRowIds.slice(-3),
   retryAttempts: retryRow.attempts,
   retryNodeText,
+  domRowCount,
   lostRow: { dollars: lostRow.dollars, tokens: lostRow.tokens, version: lostRow.version },
   rowLiCreationsThroughFullScroll,
   staleScrollResult,
@@ -473,7 +475,8 @@ console.log(JSON.stringify({
 def test_closed_ask_page_adapter_bounds_reads_paginates_linearly_and_handles_late_or_stale(n: int) -> None:
     module_uri = (web.SITE / "closed-ask-page.js").resolve().as_uri()
     script = JS_HARNESS.replace("MODULE_URI", json.dumps(module_uri)).replace("TEST_N", str(n))
-    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
     got = json.loads(proc.stdout)
 
     # Parallel opening reads: exactly 2 reads (summary + page(id, null)) regardless of n.
@@ -518,6 +521,7 @@ def test_closed_ask_page_adapter_bounds_reads_paginates_linearly_and_handles_lat
     assert got["earlierNodeReplacements"] == 0
     assert got["readsAfterEndScroll"] == got["readsAtEnd"]
     assert got["totalRows"] == n + 2
+    assert got["domRowCount"] == n + 2
     assert got["lastThree"][-2:] == [f"task-{n + 2}", f"task-{n + 3}"]
     assert got["retryAttempts"] == [
         {"id": f"task-{n + 1}", "role": "Builder", "status": "failed", "reason": "failed: timeout"}
