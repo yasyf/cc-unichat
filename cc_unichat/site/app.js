@@ -79,7 +79,6 @@ const mapStates = new Map();
 const lastRunProgress = new Map();
 const lastTaskProgress = new Map();
 const drafts = new Map();
-const choiceNotices = new Map();
 const composers = new Set();
 const expandedWords = new Set();
 const expandedUpdates = new Set();
@@ -93,6 +92,7 @@ const askOf = (id) => view?.asks?.[id] ?? fetchedOf(id, 'ask');
 const taskOf = (id) => { const t = view?.tasks?.[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
 const changeOf = (id) => view?.changes?.[id] ?? fetchedOf(id, 'change');
 const answeredSlots = new Map();
+const choiceNotices = new Map();
 let undoTimer = null;
 const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
@@ -1748,8 +1748,8 @@ function reconcile(parent, template) {
 function patch(selector, html) {
   const host = typeof selector === 'string' ? $(selector) : selector;
   if (host._html === html && (!html || host.childNodes.length > 0)) return;
-  const active = document.activeElement;
-  const oldChoices = active instanceof Element && host.contains(active) ? active.closest('.choices[data-key]') : null;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const oldChoices = active && typeof Element !== 'undefined' && active instanceof Element && host.contains?.(active) ? (active.closest?.('.choices[data-key]') ?? null) : null;
   const oldSection = oldChoices?.closest('.decision-actions[data-key]');
   const oldSectionKey = oldSection?.getAttribute('data-key');
   const oldChoicesKey = oldChoices?.getAttribute('data-key');
@@ -1970,8 +1970,9 @@ function choices(item) {
     h2 = Math.imul(h2 ^ (c + i), 2246822519);
   }
   const choicesKey = `choices-list-${item.id}-${raw.length}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
-  const activeChoices = document.activeElement instanceof Element ? document.activeElement.closest('.choices[data-key]') : null;
-  const activeSection = activeChoices?.closest('.decision-actions[data-key]');
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const activeChoices = active && typeof Element !== 'undefined' && active instanceof Element ? (active.closest?.('.choices[data-key]') ?? null) : null;
+  const activeSection = activeChoices?.closest?.('.decision-actions[data-key]');
   if (closed || pending) choiceNotices.delete(item.id);
   else if (activeSection?.getAttribute('data-key') === `choices-${item.id}` && activeChoices.getAttribute('data-key') !== choicesKey) choiceNotices.set(item.id, choicesKey);
   else if (choiceNotices.has(item.id) && choiceNotices.get(item.id) !== choicesKey) choiceNotices.delete(item.id);
