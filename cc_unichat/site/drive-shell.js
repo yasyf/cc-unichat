@@ -1370,7 +1370,7 @@ function renderNav(ctx) {
     else if (rec?.phase === 'confirming') { meta = 'Confirming…'; }
     else if (rec?.phase === 'uncertain') { meta = rec.checking ? 'Checking status…' : 'Status uncertain'; }
     else if (rec?.phase === 'undoing') { meta = 'Undoing…'; }
-    else if (rec?.phase === 'conflict') { meta = `Recorded: ${rec.recorded}`; metaCls = 'answered'; }
+    else if (rec?.phase === 'conflict') { meta = rec.recorded ? `Recorded: ${rec.recorded}` : 'Undo not applied'; metaCls = rec.recorded ? 'answered' : ''; }
     else if (dec && !dec.open && dec.answer) { meta = `Answered: ${dec.answer}`; metaCls = 'answered'; }
     const href = decisionHref(q.id);
     return `<li data-key="nav-${esc(q.id)}"><a href="${esc(href)}" class="ds-nav-item ${selected ? 'selected' : ''}" data-key="${esc(controlKey('nav-link', q.id, href))}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta ${metaCls}">${esc(meta)}</span></a></li>`;
@@ -1463,6 +1463,10 @@ function receiptHtml(decId, decision) {
       return `<div class="ds-receipt error" data-key="receipt-${esc(decId)}" role="status"><span>Not saved: ${esc(rec.error)}</span></div>`;
     }
     if (rec.phase === 'conflict') {
+      if (!rec.recorded) {
+        const detail = rec.error ? (/undo/i.test(rec.error) ? rec.error : `${rec.error} — Undo was not applied`) : 'Undo was not applied';
+        return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${esc(detail)}</span></div>`;
+      }
       const when = rec.answeredAt ? ` · ${esc(clock(rec.answeredAt, view?.zone))}` : '';
       const detail = rec.undo
         ? `Already answered: “${esc(rec.recorded)}”${when} — Undo was not applied`
@@ -2115,6 +2119,10 @@ function isStaleReceipt(rec, dec) {
   const sameSeq = rec.answerSeq == null || decSeq == null || decSeq === rec.answerSeq;
   if (rec.phase === 'saved') return Boolean(dec.open) || dec.answer !== rec.label || !sameSeq;
   if (rec.phase === 'conflict') {
+    if (!rec.recorded) {
+      if (dec.open || (!dec.answer && dec.closed)) return true;
+      return Boolean(dec.answer && decSeq != null && (rec.staleSeq == null || decSeq > rec.staleSeq));
+    }
     const behind = rec.undo && rec.answerSeq != null && (
       (decSeq != null && decSeq < rec.answerSeq)
       || (dec === view?.decisions?.[dec.id] && lastStreamSeq < rec.answerSeq)
@@ -2197,14 +2205,15 @@ function reconcileDecisionReceipt(decId, dec) {
   return false;
 }
 
-function streamAtOrPast(rev, streamSeq, streamDec) {
+function streamAtOrPast(rev, streamSeq, streamDec, open = false) {
   if (!rev) return true;
   if (streamSeq > 0 && streamSeq < rev) return false;
   const decSeq = answerSeqOf(streamDec?.answer_seq);
-  return !(streamDec && !streamDec.open && decSeq != null && decSeq < rev);
+  if (open && streamDec && !streamDec.open && decSeq != null && decSeq < rev) return false;
+  return streamSeq > 0 || Boolean(streamDec && !streamDec.open && decSeq != null && decSeq >= rev);
 }
 
-async function fetchItem(id, force = false, conflict = null) {
+async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
@@ -2222,15 +2231,13 @@ async function fetchItem(id, force = false, conflict = null) {
     const httpError = !res.ok && res.status && res.status !== 404;
     if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
-    const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
-    const rowRev = conflict && row?.kind === 'decision'
-      ? (!row.open && row.answer && rowSeq != null && rowSeq >= conflict.minSeq
-        ? rowSeq
-        : (row.open || (!row.answer && rowSeq == null)) ? conflict.reopenSeq : 0)
-      : 0;
+    const rowRev = row?.kind === 'decision' ? (answerSeqOf(row.seq) ?? 0) : 0;
     const staleDecision = row?.kind === 'decision' && (
       rowRev
-        ? Boolean(view?.decisions && id in view.decisions) && streamAtOrPast(rowRev, lastStreamSeq, view.decisions[id])
+        ? Boolean(view?.decisions && id in view.decisions) && (
+          lastStreamSeq > rowRev
+          || (streamMsgGen > msgGenAtStart && streamAtOrPast(rowRev, lastStreamSeq, view.decisions[id], Boolean(row.open)))
+        )
         : (
           (decisionSeenGen.get(id) ?? 0) > genAtStart
           || (view?.decisions && id in view.decisions && (
@@ -2244,7 +2251,7 @@ async function fetchItem(id, force = false, conflict = null) {
       return null;
     }
     if (!row) {
-      const resolved = await resolveUnknownItem(id);
+      const resolved = httpError && view?.decisions && id in view.decisions ? null : await resolveUnknownItem(id);
       if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
       if (resolved?.kind === 'error' || (!resolved && httpError)) {
         const cur = fetchedItems.get(id);
@@ -2390,8 +2397,18 @@ function applyUndoConflict(decId, rec, payload) {
   const currentSeq = answerSeqOf(payload.answer_seq);
   const existingSeq = answerSeqOf(existing?.answer_seq);
   if (!currentAnswer) {
-    receipts.delete(decId);
-    return !existing?.open;
+    if (existing?.open) {
+      receipts.delete(decId);
+      return false;
+    }
+    const staleSeq = rec.answerSeq ?? existingSeq;
+    rec.phase = 'conflict';
+    rec.recorded = null;
+    rec.error = payload.error || 'Undo was not applied';
+    rec.answerSeq = null;
+    rec.staleSeq = staleSeq;
+    if (staleSeq != null) rec.actSeq = staleSeq + 1;
+    return true;
   }
   const useExisting = Boolean(
     existing && !existing.open && existing.answer
@@ -2417,13 +2434,7 @@ async function submitUndo(decId, capturedSeq) {
       const needsFetch = applyUndoConflict(decId, rec, payload);
       if (!maybeReload()) {
         render();
-        if (needsFetch) {
-          const currentSeq = answerSeqOf(payload.answer_seq);
-          const conflict = currentSeq != null
-            ? { minSeq: currentSeq, reopenSeq: currentSeq + 1 }
-            : (answerSeq != null ? { minSeq: answerSeq + 1, reopenSeq: answerSeq + 1 } : null);
-          fetchItem(decId, true, conflict);
-        }
+        if (needsFetch) fetchItem(decId, true);
       }
       return;
     }
@@ -2568,15 +2579,16 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   const isCaughtUp = (id) => {
     const rec = receipts.get(id);
     if (rec?.actSeq && frameSeq && frameSeq < rec.actSeq) return false;
-    return streamAtOrPast(fetchedItems.get(id)?._rev, frameSeq, view.decisions?.[id]);
+    const item = fetchedItems.get(id);
+    return streamAtOrPast(item?._rev, frameSeq, view.decisions?.[id], Boolean(item?.open));
   };
   const isDroppedDecision = (id) => (
     message.view?.decisions?.[id] === null
     || (isSnapshot && !(view.decisions && id in view.decisions))
   );
   for (const [id, item] of [...fetchedItems]) {
-    if (item?.kind !== 'decision') continue;
-    if (((view.decisions && id in view.decisions) || isDroppedDecision(id)) && isCaughtUp(id)) {
+    if (item?.kind !== 'decision' && item !== 'error') continue;
+    if (((view.decisions && id in view.decisions) || (item !== 'error' && isDroppedDecision(id))) && isCaughtUp(id)) {
       fetchedItems.delete(id);
     }
   }
@@ -2590,8 +2602,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   const toRecheck = [];
   for (const [id, rec] of receipts) {
     const dec = view.decisions?.[id];
-    const caughtUp = !rec.actSeq || !frameSeq || frameSeq >= rec.actSeq;
-    if (dec && caughtUp) {
+    if (dec && isCaughtUp(id)) {
       if (reconcileDecisionReceipt(id, dec)) continue;
       if (rec.actSeq && rec.phase === 'confirming' && !inFlight.has(id)) {
         receipts.delete(id);
@@ -3448,7 +3459,8 @@ document.addEventListener('keydown', (event) => {
       onRefused: ({ kind, reason }) => showKbdFeedback(refusalMessage(kind, reason)),
       allowDigitPractice: false,
     })) return;
-    if (ctx?.item && canUndo(dec)) {
+    const rec = ctx?.item ? receiptFor(ctx.item.id, dec) : null;
+    if (ctx?.item && canUndo(dec) && !(rec?.phase === 'conflict' && !rec.recorded)) {
       if (typeof document === 'undefined') {
         event.preventDefault();
         submitUndo(ctx.item.id, dec?.answer_seq);
