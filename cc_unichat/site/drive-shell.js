@@ -81,7 +81,7 @@ function normalizeShellUrl() {
   if (changed) {
     const hashPath = `#/${parsed.page}${parsed.id ? `/${encodeURIComponent(parsed.id)}` : ''}`;
     const nextHash = `${hashPath}${parsed.params.size ? `?${parsed.params}` : ''}`;
-    history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
+    history.replaceState(history.state, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
   }
 }
 
@@ -248,6 +248,8 @@ const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
+const PREVIEW_HANDOFF_KEY = 'ccuPreviewHandoff';
+let pendingPreviewRestore = null;
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
 
@@ -734,11 +736,144 @@ function syncRoute(hash = location.hash) {
   routeHash = hash || '#/queue';
 }
 
+function routeDecisionId(r) {
+  if (!r?.id) return r?.page === 'queue' ? (r.params?.get('focus') || null) : null;
+  if ((r.page === 'page' || r.page === 'item') && r.id.startsWith('page-')) return r.id.slice(5);
+  return r.id;
+}
+
+function previewHandoffSnapshot() {
+  if (!route.params.has('applet')) return null;
+  const ctx = activeDecisionContext();
+  const decId = ctx?.item?.id;
+  if (!decId) return null;
+  const preview = activeAppletPreview(decId);
+  if (!preview || preview.error) return null;
+  const pick = previewStore.practicePicks.get(decId) ?? null;
+  const frame = $('iframe.applet-frame');
+  const frameKey = frame?.dataset?.key || null;
+  const height = frameKey ? (previewStore.heights.get(frameKey) ?? null) : null;
+  const pending = pendingPreviewRestore?.decId === decId ? pendingPreviewRestore : null;
+  return {
+    decId,
+    drive: view?.drive ?? route.params.get('drive') ?? null,
+    applet: route.params.get('applet'),
+    practiceMode: appletPreview.isPracticeMode(previewStore, decId, route),
+    practicePick: pick ? { label: pick.label, source: pick.source === 'applet' ? 'applet' : 'host' } : null,
+    originalOpen: Boolean(pending?.originalOpen || $('.preview-original')?.open),
+    drawerOpen: Boolean(pending?.drawerOpen || $('.preview-option-drawer')?.open),
+    frameKey,
+    height,
+    scrollY: pending && !pending.userScrolled && pending.scrollY > 0
+      ? pending.scrollY
+      : Math.max(0, Math.round(window.scrollY || 0)),
+  };
+}
+
+function savePreviewHandoffState() {
+  const snap = previewHandoffSnapshot();
+  if (!snap) return;
+  try {
+    const base = history.state && typeof history.state === 'object' ? history.state : {};
+    history.replaceState({ ...base, [PREVIEW_HANDOFF_KEY]: snap }, '');
+  } catch {}
+}
+
+function restorePreviewHandoffState() {
+  const saved = history.state?.[PREVIEW_HANDOFF_KEY];
+  if (!saved || typeof saved !== 'object' || typeof saved.decId !== 'string' || !saved.decId) return;
+  if (!route.params.has('applet') || saved.applet !== route.params.get('applet')) return;
+  const explicitId = routeDecisionId(route);
+  if (explicitId && explicitId !== saved.decId) return;
+  const routeDrive = route.params.get('drive');
+  if (routeDrive != null && saved.drive != null && routeDrive !== saved.drive) return;
+  if (typeof saved.practiceMode === 'boolean') {
+    appletPreview.setPracticeMode(previewStore, saved.decId, saved.practiceMode);
+  }
+  if (saved.practicePick && typeof saved.practicePick.label === 'string' && saved.practicePick.label.trim()) {
+    const source = saved.practicePick.source === 'applet' ? 'applet' : 'host';
+    appletPreview.recordPracticePick(previewStore, saved.decId, saved.practicePick.label, source);
+  }
+  if (typeof saved.frameKey === 'string' && Number.isFinite(saved.height) && saved.height >= 280) {
+    previewStore.heights.set(saved.frameKey, Math.min(2400, Math.max(280, Math.round(saved.height))));
+  }
+  if (route.page === 'queue' && !route.id && !route.params.get('focus')) focusId = saved.decId;
+  const scrollY = Number.isFinite(saved.scrollY) && saved.scrollY > 0 ? Math.round(saved.scrollY) : 0;
+  if (saved.originalOpen || saved.drawerOpen || scrollY > 0) {
+    pendingPreviewRestore = {
+      decId: saved.decId,
+      originalOpen: Boolean(saved.originalOpen),
+      drawerOpen: Boolean(saved.drawerOpen),
+      scrollY,
+      userScrolled: false,
+      finishing: false,
+    };
+  }
+}
+
+function isPreviewRestoreSettled(ctx) {
+  if (!ctx?.item || refreshing || document.readyState !== 'complete') return false;
+  const pageId = `page-${ctx.item.id}`;
+  const decPage = pageOf(pageId);
+  if (decPage && !view?.pages?.[pageId]?.rows && (!fetchedItems.has(pageId) || fetchedItems.get(pageId) === null)) {
+    return false;
+  }
+  const ccPage = $('#ds-cc-page');
+  if (ccPage && ccPage.dataset.pageId === pageId && !ccPage._docKey) return false;
+  return true;
+}
+
+function restorePreviewScroll(ctx = activeDecisionContext()) {
+  const pending = pendingPreviewRestore;
+  if (!pending || pending.userScrolled || !pending.scrollY) return;
+  if (!ctx?.item || ctx.item.id !== pending.decId || !activeAppletPreview(ctx.item.id)) return;
+  window.scrollTo(0, pending.scrollY);
+  if (!isPreviewRestoreSettled(ctx) || pending.finishing) return;
+  pending.finishing = true;
+  const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  const done = () => {
+    if (pendingPreviewRestore !== pending || pending.userScrolled) return;
+    window.scrollTo(0, pending.scrollY);
+    pending.scrollY = 0;
+    if (!pending.originalOpen && !pending.drawerOpen) pendingPreviewRestore = null;
+  };
+  if (Math.abs(window.scrollY - pending.scrollY) <= 2 || maxScroll >= pending.scrollY) {
+    requestAnimationFrame(done);
+  } else {
+    requestAnimationFrame(() => requestAnimationFrame(done));
+  }
+}
+
+function applyPendingPreviewRestore(ctx) {
+  const pending = pendingPreviewRestore;
+  if (!pending || !ctx?.item || ctx.item.id !== pending.decId || !activeAppletPreview(ctx.item.id)) return;
+  const main = $('#main');
+  if (pending.originalOpen) {
+    const orig = $('.preview-original', main);
+    if (orig) {
+      orig.open = true;
+      pending.originalOpen = false;
+    }
+  }
+  if (pending.drawerOpen) {
+    const drawer = $('.preview-option-drawer', main);
+    if (drawer) {
+      drawer.open = true;
+      pending.drawerOpen = false;
+    }
+  }
+  if (!pending.scrollY || pending.userScrolled) {
+    if (!pending.originalOpen && !pending.drawerOpen) pendingPreviewRestore = null;
+    return;
+  }
+  restorePreviewScroll(ctx);
+}
+
 function cancelDeferredClassic() {
   const prev = deferredClassic;
   deferredClassic = null;
   if (prev?.returnHash && location.hash !== prev.returnHash) {
-    history.replaceState(null, '', prev.returnHash);
+    history.replaceState(history.state, '', prev.returnHash);
   }
 }
 
@@ -748,6 +883,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
     deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash };
     return false;
   }
+  if (!replace) savePreviewHandoffState();
   deferredClassic = null;
   reloading = true;
   stream?.close();
@@ -1396,6 +1532,7 @@ async function syncLiveCcPage() {
       const frame = document.createElement('div');
       await draw(frame, kind, source);
       fig.replaceChildren(frame);
+      restorePreviewScroll();
     };
     const doc = { title: cleanLabel(latest.title, 'Decision'), ...(latest.summary ? { summary: latest.summary } : {}), blocks };
     const docKey = JSON.stringify([pageId, doc]);
@@ -1406,6 +1543,7 @@ async function syncLiveCcPage() {
     }
     el.updateRows(latest.rows);
     decorateCitations(el);
+    requestAnimationFrame(() => restorePreviewScroll());
   } catch {}
 }
 
@@ -1466,6 +1604,7 @@ function render() {
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
   appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
+  applyPendingPreviewRestore(ctx);
   if (activeFilter) {
     const inp = $(`.ds-option-filter[data-opt-filter="${CSS.escape(activeFilter)}"]`, main);
     if (inp) {
@@ -1854,7 +1993,7 @@ function stopSwitchTimer() {
 function syncDriveHash(drive) {
   if (drive == null || route.params.get('drive') === drive || deferredClassic?.returnHash) return;
   const next = withDrive(location.hash || '#/queue', drive);
-  history.replaceState(null, '', next);
+  history.replaceState(history.state, '', next);
   syncRoute();
 }
 
@@ -2118,6 +2257,7 @@ function mountShell() {
 }
 
 window.addEventListener('hashchange', () => {
+  pendingPreviewRestore = null;
   closeSwitcher(false);
   hideCitation(true);
   const nextRoute = readRoute();
@@ -2154,8 +2294,33 @@ window.addEventListener('pageshow', (event) => {
 });
 
 window.addEventListener('message', (event) => {
-  appletPreview.handleAppletMessage(event, previewStore, () => render());
+  if (appletPreview.handleAppletMessage(event, previewStore, () => { render(); savePreviewHandoffState(); })) {
+    if (event?.data?.type === 'ccu:applet-height') {
+      savePreviewHandoffState();
+      restorePreviewScroll();
+    }
+  }
 });
+
+const cancelPendingPreviewScroll = () => {
+  if (!pendingPreviewRestore) return;
+  pendingPreviewRestore.userScrolled = true;
+  pendingPreviewRestore.scrollY = 0;
+  if (!pendingPreviewRestore.originalOpen && !pendingPreviewRestore.drawerOpen) pendingPreviewRestore = null;
+};
+window.addEventListener('wheel', cancelPendingPreviewScroll, { passive: true });
+window.addEventListener('touchstart', cancelPendingPreviewScroll, { passive: true });
+window.addEventListener('pointerdown', cancelPendingPreviewScroll, { passive: true });
+window.addEventListener('keydown', (event) => {
+  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+    cancelPendingPreviewScroll();
+  }
+});
+window.addEventListener('load', () => restorePreviewScroll());
+
+document.addEventListener('toggle', (event) => {
+  if (event.target?.matches?.('.preview-original, .preview-option-drawer')) savePreviewHandoffState();
+}, true);
 
 document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
@@ -2197,6 +2362,11 @@ function switchDrive(targetDrive) {
 }
 
 document.addEventListener('click', (event) => {
+  const navLink = event.composedPath?.().find((n) => n instanceof Element && n.matches?.('a[href]'))
+    ?? event.target?.closest?.('a[href]');
+  if (navLink && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0 && navLink.target !== '_blank') {
+    savePreviewHandoffState();
+  }
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2232,7 +2402,7 @@ document.addEventListener('click', (event) => {
     setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
-  if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
+  if (appletPreview.handleAppletClick(event, previewStore, () => { render(); savePreviewHandoffState(); })) return;
 
   const inspect = event.target.closest('[data-inspect-opt]');
   if (inspect) {
@@ -2515,4 +2685,5 @@ if (!location.hash || location.hash === '#main') {
   history.replaceState(null, '', '#/queue');
   syncRoute();
 }
+restorePreviewHandoffState();
 if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();
