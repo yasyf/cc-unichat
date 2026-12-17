@@ -246,6 +246,7 @@ let lastStreamSeq = 0;
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
 const itemFetchSeq = new Map();
+const itemFetchControllers = new Map();
 const stalePages = new Set();
 const resolvedCitations = new Map();
 const resolvedLaneAliases = new Map();
@@ -269,6 +270,10 @@ function closePreviewStreams() {
   stream?.close();
   stream = null;
   for (const abort of [...activeProbes]) abort();
+  for (const [id, controller] of [...itemFetchControllers]) {
+    itemFetchControllers.delete(id);
+    controller.abort();
+  }
 }
 
 function retryStream() {
@@ -278,8 +283,8 @@ function retryStream() {
 
 function isRestorableFocus(el, root) {
   if (!(el instanceof Element) || !root.contains(el) || el.matches('[data-retry-stream]')) return false;
-  if (el.tagName === 'TEXTAREA' || el.tagName === 'BUTTON') return true;
-  return el.matches('input.ds-option-filter, input.preview-filter');
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'BUTTON' || el.tagName === 'SUMMARY') return true;
+  return el.matches('a[href], input.ds-option-filter, input.preview-filter');
 }
 
 function focusSignature(el) {
@@ -289,12 +294,13 @@ function focusSignature(el) {
     .sort()
     .join('\0');
   const scope = el.closest('[data-ds-ask]')?.dataset.dsAsk
-    ?? el.closest('.ds-card, .applet-preview')?.getAttribute('data-key')
+    ?? el.closest('.ds-card, .applet-preview, details[data-key], li[data-key]')?.getAttribute('data-key')
     ?? '';
   const question = el.tagName === 'BUTTON'
     ? (el.closest('.ds-card, .applet-preview')?.querySelector('.ds-question')?.textContent?.trim() ?? '')
     : '';
-  return `${el.tagName}\0${scope}\0${question}\0${attrs}\0${el.tagName === 'BUTTON' ? el.textContent.trim() : ''}`;
+  const label = el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'SUMMARY' ? el.textContent.trim() : '';
+  return `${el.tagName}\0${scope}\0${question}\0${attrs}\0${label}`;
 }
 
 function captureFocusForLock() {
@@ -318,7 +324,10 @@ function restoreFocusAfterUnlock() {
   const { el, sig, start, end, dir } = pending;
   const cur = document.activeElement;
   if (cur && cur !== document.body && cur !== document.documentElement && cur.isConnected && !cur.matches?.('[data-retry-stream]')) return;
-  if (!el.isConnected || el.disabled || el.closest('[inert], [hidden], details:not([open])')) return;
+  const closedAncestor = el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS'
+    ? el.parentElement.parentElement?.closest('details:not([open])')
+    : el.closest('details:not([open])');
+  if (!el.isConnected || el.disabled || el.closest('[inert], [hidden]') || closedAncestor) return;
   if (focusSignature(el) !== sig) return;
   el.focus({ preventScroll: true });
   if (start != null && end != null && typeof el.setSelectionRange === 'function') {
@@ -2012,10 +2021,14 @@ function renderBody() {
   const optList = $('.ds-opt-list', main);
   const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
   if (optList && focusedRow && optList.scrollHeight > optList.clientHeight) {
-    const top = focusedRow.offsetTop;
-    const bottom = top + focusedRow.offsetHeight;
-    if (top < optList.scrollTop) optList.scrollTop = top;
-    else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+    const optScrollKey = `${focusedRow.classList.contains('recorded') ? 'r' : 'f'}\0${focusedRow.dataset.key ?? ''}`;
+    if (optList._lastScrollKey !== optScrollKey) {
+      optList._lastScrollKey = optScrollKey;
+      const top = focusedRow.offsetTop;
+      const bottom = top + focusedRow.offsetHeight;
+      if (top < optList.scrollTop) optList.scrollTop = top;
+      else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+    }
   }
   markPaint('namedFeedbackMs');
   markPaint('usableRowsMs');
@@ -2134,18 +2147,22 @@ function reconcileDecisionReceipt(decId, dec) {
 }
 
 async function fetchItem(id, force = false) {
-  if (!id || (!force && fetchedItems.has(id))) return null;
+  if (!id || controlsLocked() || reloading || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
   const msgGenAtStart = streamMsgGen;
   const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
+  itemFetchControllers.get(id)?.abort();
+  const controller = new AbortController();
+  itemFetchControllers.set(id, controller);
   itemFetchSeq.set(id, myFetch);
   if (!fetchedItems.get(id)) fetchedItems.set(id, null);
   try {
     let row = null;
     const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+      signal: controller.signal,
     });
     if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
@@ -2188,6 +2205,7 @@ async function fetchItem(id, force = false) {
     }
     return null;
   } finally {
+    if (itemFetchControllers.get(id) === controller) itemFetchControllers.delete(id);
     if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
   }
 }
@@ -2543,9 +2561,9 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const sameDriveReturn = !isSwitch && Boolean(view) && (drive == null || drive === view.drive);
   if (view?.drives) knownDrives = view.drives;
 
+  switchSeq += 1;
   closePreviewStreams();
   stopSwitchTimer();
-  switchSeq += 1;
   lastStreamSeq = 0;
   const mySeq = switchSeq;
   if (sameDriveReturn) {
@@ -2564,7 +2582,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   if (document.hidden) awaitingFreshView = true;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
-  const metric = startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
+  const metric = sameDriveReturn ? null : startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
 
   if (sameDriveReturn) {
     switching = null;

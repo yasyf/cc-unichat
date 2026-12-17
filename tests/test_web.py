@@ -24040,10 +24040,10 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.evaluate(raf2, phone)
         result["f2Button"] = await devtools.evaluate("document.activeElement === window.__pickBtn", phone)
 
-        # F2 non-restorable link must not restore focus
+        # F2 unchanged link restores focus by identity
         await devtools.evaluate(
             "(() => { const a = document.querySelector('a.ds-nav-item');"
-            " a.focus({ preventScroll: true }); return document.activeElement === a; })()",
+            " a.focus({ preventScroll: true }); window.__navLink = a; return document.activeElement === a; })()",
             phone,
         )
         closes_before = await devtools.evaluate("window.__es.closes", phone)
@@ -24056,7 +24056,10 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.call("Target.activateTarget", {"targetId": phone_target})
         await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-link-unlocked")
         await devtools.evaluate(raf2, phone)
-        result["f2LinkTag"] = await devtools.evaluate("document.activeElement?.tagName ?? null", phone)
+        result["f2Link"] = await devtools.evaluate(
+            "({ tag: document.activeElement?.tagName ?? null, same: document.activeElement === window.__navLink })",
+            phone,
+        )
 
         # F4 one-shot practice and height iframe messages while hidden/locked are preserved with zero real actions
         await devtools.evaluate(
@@ -24212,7 +24215,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["f2TextareaAndF3"]["value"] == "Keep draft text" and result["f2TextareaAndF3"]["sel"] == [4, 4]
     assert result["f2Filter"] == {"sameFilter": True, "value": "Tier", "sel": [2, 2]}
     assert result["f2Button"] is True
-    assert result["f2LinkTag"] == "BODY"
+    assert result["f2Link"] == {"tag": "A", "same": True}
 
     assert result["f4WhileLocked"]["mainInert"] is True and result["f4WhileLocked"]["realDisabled"] is True
     assert result["f4WhileLocked"]["height"] == "612px" and "Tier Beta" in result["f4WhileLocked"]["banner"]
@@ -24560,3 +24563,352 @@ async def test_drive_shell_same_drive_reconnect_recovers_alias_and_refreshes_ext
     assert "Old birch token note" not in result["f2Reopened"]["popText"]
     assert result["f2Reopened"]["ghHref"] == "https://github.com/o/docs/blob/bbb222/context/lane-birch/N1.md"
     assert result["f2Reopened"]["samePageNode"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_reading_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_320.0)
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar relay"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d1, {"brief": "Check cedar batch", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose batch cadence?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": f"Choice {i}", "summary": f"Synthetic option summary {i} for batch cadence."}
+                            for i in range(1, 11)
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec,
+        {
+            "page": f"page-{dec}",
+            "title": "Choose batch cadence?",
+            "blocks": [{"kind": "text", "text": "Synthetic cedar cadence comparison detail."}],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep cedar logs?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Drop"}]}],
+            }
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    hold_evidence = True
+    hold_act = False
+    open_reads = 0
+    peak_reads = 0
+    total_reads = 0
+    read_started = asyncio.Event()
+    release_evidence = asyncio.Event()
+    act_started = asyncio.Event()
+    release_act = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        if hold_act:
+            act_started.set()
+            await release_act.wait()
+        return await orig_act(body, allowed)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal open_reads, peak_reads, total_reads
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "GET" and path == f"/api/item/page-{dec}":
+            if hold_evidence:
+                open_reads += 1
+                total_reads += 1
+                peak_reads = max(peak_reads, open_reads)
+                read_started.set()
+                eof = asyncio.create_task(reader.read(1))
+                rel = asyncio.create_task(release_evidence.wait())
+                done_wait = asyncio.create_task(finish.wait())
+                try:
+                    done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                    if eof in done or done_wait in done:
+                        writer.close()
+                        return
+                finally:
+                    open_reads -= 1
+                    for task in (eof, rel, done_wait):
+                        task.cancel()
+                    if eof.done() and not eof.cancelled():
+                        eof.exception()
+            out = web.item_row(daemon.state, f"page-{dec}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { opens: 0, closes: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };
+      window.__fetches = { itemAborts: 0, actAborts: 0, actCompleted: 0 };
+      const NativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        const isItem = url.includes('/api/item/');
+        const isAct = url.includes('/act');
+        if (init?.signal) {
+          init.signal.addEventListener('abort', () => {
+            if (isItem) window.__fetches.itemAborts += 1;
+            if (isAct) window.__fetches.actAborts += 1;
+          });
+        }
+        return NativeFetch(input, init).then((res) => {
+          if (isAct) window.__fetches.actCompleted += 1;
+          return res;
+        }, (err) => {
+          if (isAct && err?.name === 'AbortError') window.__fetches.actAborts += 1;
+          throw err;
+        });
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_evidence, hold_act
+
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def wait_reads(target_count: int, label: str, timeout: float = 6.0) -> None:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if open_reads == target_count:
+                    return
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timeout:{label}:open_reads={open_reads}")
+
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab = (await devtools.call("Target.attachToTarget", {"targetId": tab_target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=tab)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=tab)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session=tab,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=tab)
+
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}"}, session=tab
+        )
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(read_started.wait(), timeout=6.0)
+        await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))", "initial")
+        result["metricsInitial"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+
+        for idx in range(8):
+            closes_before = await devtools.evaluate("window.__es.closes", tab)
+            await devtools.call("Target.activateTarget", {"targetId": away_target})
+            await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", f"hide-{idx}")
+            await wait_reads(0, f"reads-aborted-{idx}")
+            read_started.clear()
+            await devtools.call("Target.activateTarget", {"targetId": tab_target})
+            await wait_js(
+                tab,
+                f"!document.hidden && !document.querySelector('#main')?.inert"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))",
+                f"show-{idx}",
+            )
+            await asyncio.wait_for(read_started.wait(), timeout=6.0)
+
+        result["peakReads"] = peak_reads
+        result["totalReads"] = total_reads
+        result["metricsAfterCycles"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+        result["fetchesAfterCycles"] = await devtools.evaluate("({...window.__fetches})", tab)
+
+        hold_evidence = False
+        release_evidence.set()
+        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", tab)
+        await wait_js(
+            tab,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Synthetic cedar cadence comparison detail.')",
+            "evidence-loaded",
+        )
+
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(
+            tab,
+            "(() => { const l = document.querySelector('.ds-opt-list');"
+            " return Boolean(l && l.querySelectorAll('.ds-opt-row').length === 10"
+            " && l.scrollHeight > l.clientHeight); })()",
+            "opt-list-expanded",
+        )
+        scroll_before = await devtools.evaluate(
+            """(() => {
+              const l = document.querySelector('.ds-opt-list');
+              l.scrollTop = Math.min(180, l.scrollHeight - l.clientHeight);
+              const s = document.querySelector('.ds-detail-fold > summary');
+              s.focus({ preventScroll: true });
+              window.__foldSummary = s;
+              return Math.round(l.scrollTop);
+            })()""",
+            tab,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "scroll-hide")
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(tab, "!document.hidden && !document.querySelector('#main')?.inert", "scroll-show")
+        await devtools.evaluate(raf2, tab)
+        result["afterOpenSummaryReturn"] = await devtools.evaluate(
+            f"""(() => ({{
+              scrollBefore: {scroll_before},
+              scrollAfter: Math.round(document.querySelector('.ds-opt-list')?.scrollTop ?? -1),
+              sameSummary: document.activeElement === window.__foldSummary,
+              activeTag: document.activeElement?.tagName ?? null,
+            }}))()""",
+            tab,
+        )
+
+        await devtools.evaluate(
+            "(() => { const s = window.__foldSummary; s.click(); s.focus({ preventScroll: true }); return true; })()",
+            tab,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "closed-summary-hide")
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(tab, "!document.hidden && !document.querySelector('#main')?.inert", "closed-summary-show")
+        await devtools.evaluate(raf2, tab)
+        result["afterClosedSummaryReturn"] = await devtools.evaluate(
+            "({ detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),"
+            " sameSummary: document.activeElement === window.__foldSummary,"
+            " activeTag: document.activeElement?.tagName ?? null })",
+            tab,
+        )
+
+        hold_act = True
+        act_started.clear()
+        release_act.clear()
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec}\"]')?.click(); true", tab)
+        await asyncio.wait_for(act_started.wait(), timeout=6.0)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "act-hide")
+        release_act.set()
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(
+            tab,
+            "!document.hidden && !document.querySelector('#main')?.inert && window.__fetches.actCompleted === 1",
+            "act-show",
+        )
+        result["afterActReturn"] = await devtools.evaluate(
+            "({ fetches: {...window.__fetches}, metricsLen: window.__ccuShellMetrics.length })",
+            tab,
+        )
+        result["answer"] = daemon.state[dec].answer
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}",
+            tmp_path / "abort-obsolete-item-reads",
+            size=(1280, 720),
+        )
+    finally:
+        finish.set()
+        release_evidence.set()
+        release_act.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["peakReads"] <= 2
+    assert result["totalReads"] == 9
+    assert result["fetchesAfterCycles"]["itemAborts"] >= 8
+    assert result["metricsAfterCycles"] == result["metricsInitial"]
+    assert result["afterOpenSummaryReturn"]["scrollBefore"] > 0
+    assert result["afterOpenSummaryReturn"]["scrollAfter"] == result["afterOpenSummaryReturn"]["scrollBefore"]
+    assert result["afterOpenSummaryReturn"]["sameSummary"] is True
+    assert result["afterOpenSummaryReturn"]["activeTag"] == "SUMMARY"
+    assert result["afterClosedSummaryReturn"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
+    assert result["afterActReturn"]["fetches"]["actAborts"] == 0
+    assert result["afterActReturn"]["fetches"]["actCompleted"] == 1
+    assert result["afterActReturn"]["metricsLen"] == result["metricsInitial"]
+    assert result["answer"] == "Choice 1"
