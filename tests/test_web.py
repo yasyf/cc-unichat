@@ -16015,3 +16015,241 @@ async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_r
         assert "last seen" not in got["fresh"]["state"] and "refreshing…" not in got["fresh"]["state"]
         assert got["fresh"]["es"]["messages"] == 2
 
+
+@pytest.mark.anyio
+async def test_drive_shell_preview_rebuilt_back_restores_practice_details_and_scroll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_900.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure compaction pause", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "Compaction notes", "blocks": [{"kind": "text", "text": "Measured compaction pauses by window."}]},
+    )
+    support_page = f"page-{daemon.state.seq}"
+    options = ["01:00 UTC", "03:00 UTC", "05:00 UTC"]
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose nightly compaction window?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": options[0],
+                        "options": [{"label": label, "detail": f"Run window at {label}."} for label in options],
+                    }
+                ],
+            }
+        },
+    )
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec,
+        {
+            "page": f"page-{dec}",
+            "title": "Choose nightly compaction window?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Note {i}: replica catch-up timing and snapshot overhead during maintenance windows.",
+                }
+                for i in range(1, 15)
+            ]
+            + [{"kind": "text", "text": f"Supporting page: {{{support_page}|Compaction notes}}"}],
+        },
+    )
+
+    applet_html = (
+        b"<!doctype html><meta charset=utf-8><body style='margin:0;padding:12px;font:14px sans-serif'>"
+        b"<h1>Window explorer</h1><button type=button data-try='01:00 UTC'>Try 01:00 UTC</button>"
+        b"<script>document.querySelector('[data-try]').addEventListener('click', (e) => {"
+        b"parent.postMessage({ type: 'ccu:applet-practice', label: e.target.dataset.try }, '*');});"
+        b"</script></body>"
+    )
+    orig_served = web.served
+    acts: list[tuple[str, str]] = []
+    orig_action = web.action
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/preview-applet.html":
+            return 200, picture.response(200, applet_html, "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            code, raw = orig_served(path, token, accept)
+            return code, raw.replace(b"Cache-Control: no-cache\r\n", b"Cache-Control: no-store\r\n", 1)
+        return orig_served(path, token, accept)
+
+    def wrapped_action(state: Any, name: str, value: Any, head: Any = None, answer_seq: Any = None) -> Any:
+        acts.append((name, str(value)))
+        return orig_action(state, name, value, head, answer_seq)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "action", wrapped_action)
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__sawRealAnswer = false;
+      window.__persisted = [];
+      window.addEventListener('pageshow', (e) => window.__persisted.push(Boolean(e.persisted)));
+      new MutationObserver(() => {
+        if (document.querySelector('[data-answer]')) window.__sawRealAnswer = true;
+      }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-answer'] });"""
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        link_expr = (
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            f"?.querySelector('button.cc-link[data-cc-open=\"#/page/{support_page}\"]')"
+        )
+
+        for name, width, height, mobile, query in (
+            ("phone390", 390, 844, True, "shell=drive"),
+            ("desktop1280", 1280, 720, False, "shell=drive&clearCache=1"),
+        ):
+            page_url = f"{base}?{query}#/queue/{dec}?drive={d1}&applet=/test/preview-applet.html"
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": page_url}, session))["loaderId"])
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search.includes('shell=drive') && !document.querySelector('.ds-state-refresh')"
+                " && Boolean(document.querySelector('[data-preview-mode=\"practice\"]'))",
+                f"{name}-init",
+            )
+            await devtools.evaluate("window.__inst = 1; true", session)
+            await devtools.evaluate("document.querySelector('[data-preview-mode=\"practice\"]').click(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-practice-pick="{dec}"][data-value="01:00 UTC"]\'))',
+                f"{name}-practice-on",
+            )
+            await devtools.evaluate(
+                f'document.querySelector(\'[data-practice-pick="{dec}"][data-value="01:00 UTC"]\').click(); true',
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            await devtools.evaluate(
+                f'document.querySelector(\'[data-practice-pick="{dec}"][data-value="05:00 UTC"]\').click(); true',
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            await devtools.evaluate("document.querySelector('details.preview-original > summary').click(); true", session)
+            await _cdp_poll(devtools, session, f"Boolean({link_expr})", f"{name}-support-link")
+            before_scroll = await devtools.evaluate(
+                f"(async () => {{ {link_expr}.scrollIntoView({{ block: 'center' }});"
+                f" if (window.scrollY < 180) window.scrollTo(0, 260); await {raf2}; return Math.round(window.scrollY); }})()",
+                session,
+            )
+            await devtools.evaluate(f"{link_expr}.click(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search === '' && document.body.innerText.includes('Compaction notes')",
+                f"{name}-support-loaded",
+            )
+            await devtools.evaluate("history.back(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.search.includes('shell=drive') && document.readyState === 'complete'"
+                f" && !document.querySelector('.ds-state-refresh')"
+                f" && Boolean(document.querySelector('.applet-preview')) && Boolean({link_expr})",
+                f"{name}-back-rebuilt",
+            )
+            await devtools.evaluate("window.__ccuReady()", session)
+            await devtools.evaluate(raf2, session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Math.abs(window.scrollY - {before_scroll}) <= 12",
+                f"{name}-scroll-restored",
+            )
+            after_back = await devtools.evaluate(
+                """(() => ({
+                  inst: window.__inst ?? null,
+                  persisted: window.__persisted,
+                  sawRealAnswer: window.__sawRealAnswer,
+                  practicePressed: document.querySelector('[data-preview-mode="practice"]')?.getAttribute('aria-pressed') ?? null,
+                  realButtons: document.querySelectorAll('[data-answer]').length,
+                  practiceButtons: document.querySelectorAll('[data-practice-pick]').length,
+                  banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+                  chosenLabel: document.querySelector('.preview-choice.practice-chosen .choice-label')?.textContent?.trim() ?? '',
+                  originalOpen: Boolean(document.querySelector('details.preview-original')?.open),
+                  scrollY: Math.round(window.scrollY),
+                  sessionKeys: Object.keys(sessionStorage),
+                  previewLocalKeys: Object.keys(localStorage).filter((k) => /practice|preview|handoff/i.test(k)),
+                }))()""",
+                session,
+            )
+            await devtools.evaluate(
+                f'document.querySelector(\'[data-practice-pick="{dec}"][data-value="03:00 UTC"]\').click(); true',
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            after_post_back_pick = await devtools.evaluate(
+                "document.querySelector('.practice-banner')?.textContent?.trim() ?? ''",
+                session,
+            )
+            results[name] = {
+                "beforeScroll": before_scroll,
+                "afterBack": after_back,
+                "afterPostBackPick": after_post_back_pick,
+            }
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}&applet=/test/preview-applet.html",
+            tmp_path / "preview-back",
+            size=(390, 844),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert acts == [] and daemon.state[dec].open is True
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        after = got["afterBack"]
+        assert got["beforeScroll"] > 150
+        assert after["inst"] is None and True not in after["persisted"]
+        assert after["sawRealAnswer"] is False
+        assert after["practicePressed"] == "true"
+        assert after["realButtons"] == 0 and after["practiceButtons"] == 3
+        assert "05:00 UTC" in after["banner"] and "never sent to ccu" in after["banner"]
+        assert after["chosenLabel"] == "05:00 UTC"
+        assert after["originalOpen"] is True
+        assert abs(after["scrollY"] - got["beforeScroll"]) <= 12
+        assert after["sessionKeys"] == [] and after["previewLocalKeys"] == []
+        assert "03:00 UTC" in got["afterPostBackPick"]
+
+
