@@ -211,6 +211,7 @@ function applyView(current, patch) {
 
 let view = null;
 let route = readRoute();
+let routeHash = location.hash || '#/queue';
 let stream = null;
 let streamDrive = null;
 let knownDrives = [];
@@ -264,9 +265,13 @@ function maybeReload() {
     return true;
   }
   if (deferredClassic) {
+    if (hasProblemReceipt()) {
+      cancelDeferredClassic();
+      return false;
+    }
     const next = deferredClassic;
     deferredClassic = null;
-    if (!hasProblemReceipt()) return openClassicRoute(next.href, next.replace);
+    return openClassicRoute(next.href, next.replace);
   }
   return false;
 }
@@ -497,10 +502,23 @@ const isUnsupportedRoute = (r) => (
 
 const classicViewUrl = (hashHref) => `${location.pathname}${hashHref}`;
 
-function openClassicRoute(hashHref, replace = false) {
+function syncRoute(hash = location.hash) {
+  route = readRoute(hash);
+  routeHash = hash || '#/queue';
+}
+
+function cancelDeferredClassic() {
+  const prev = deferredClassic;
+  deferredClassic = null;
+  if (prev?.returnHash && location.hash !== prev.returnHash) {
+    history.replaceState(null, '', prev.returnHash);
+  }
+}
+
+function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null) {
   if (!hashHref?.startsWith('#/')) return false;
   if (hasUnresolved() || hasAskDraft()) {
-    deferredClassic = { href: hashHref, replace };
+    deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash };
     return false;
   }
   deferredClassic = null;
@@ -1036,7 +1054,6 @@ function renderKeysDialog() {
 }
 
 function render() {
-  if (isUnsupportedRoute(route) && openClassicRoute(location.hash, true)) return;
   renderHeader();
   const main = $('#main');
   if (switching) {
@@ -1594,10 +1611,10 @@ function stopSwitchTimer() {
 }
 
 function syncDriveHash(drive) {
-  if (drive == null || route.params.get('drive') === drive) return;
+  if (drive == null || route.params.get('drive') === drive || deferredClassic?.returnHash) return;
   const next = withDrive(location.hash || '#/queue', drive);
   history.replaceState(null, '', next);
-  route = readRoute();
+  syncRoute();
 }
 
 function routeAbout() {
@@ -1809,7 +1826,13 @@ function mountShell() {
 
 window.addEventListener('hashchange', () => {
   closeSwitcher(false);
-  route = readRoute();
+  const nextRoute = readRoute();
+  if (isUnsupportedRoute(nextRoute)) {
+    if (!openClassicRoute(location.hash, true, deferredClassic?.returnHash || routeHash)) render();
+    return;
+  }
+  deferredClassic = null;
+  syncRoute();
   if (route.params.has('drive')) {
     const nextDrive = route.params.get('drive');
     if (nextDrive !== streamDrive) {
@@ -1837,7 +1860,7 @@ function switchDrive(targetDrive) {
   closeSwitcher(false);
   const nextHash = withDrive('#/queue', targetDrive);
   if (location.hash !== nextHash) location.hash = nextHash;
-  route = readRoute();
+  syncRoute();
   if (targetDrive !== streamDrive) {
     focusId = null;
     connectStream(targetDrive, '', true);
@@ -1867,12 +1890,12 @@ document.addEventListener('click', (event) => {
     }
   }
   if (event.target.closest('[data-dismiss-handoff]')) {
-    deferredClassic = null;
+    cancelDeferredClassic();
     render();
     return;
   }
   if (event.target.closest('[data-handoff-new-tab]')) {
-    setTimeout(() => { deferredClassic = null; render(); }, 0);
+    setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
   if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
@@ -2150,6 +2173,6 @@ window.__ccuReady = async () => {
 mountShell();
 if (!location.hash || location.hash === '#main') {
   history.replaceState(null, '', '#/queue');
-  route = readRoute();
+  syncRoute();
 }
 if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();
