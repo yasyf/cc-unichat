@@ -2,7 +2,9 @@
 // Never contacts any running daemon.
 (() => {
   const pageParams = new URLSearchParams(location.search);
-  const confirmDelayMs = Math.max(0, Number(pageParams.get('delay') ?? 320));
+  const confirmDelayMs = Math.max(0, Number(pageParams.get('delay') ?? 260));
+  const switchDelayMs = Math.max(0, Number(pageParams.get('switchDelay') ?? pageParams.get('delay') ?? 320));
+  const initialDelayMs = Math.max(0, Number(pageParams.get('initialDelay') ?? 0));
   const proveOnAct = pageParams.get('prove') === '1';
   const origFetch = window.fetch.bind(window);
   const dataReady = origFetch('./stream.json').then((r) => r.json());
@@ -11,15 +13,25 @@
   window.__fixtureWrites = writes;
 
   let seq = 100;
-  let state = null;
+  let snapshots = null;
+  let defaultDrive = 'ask-1';
   let slackWinners = {};
+  let firstConnect = true;
+  const activeOnlyDrives = new Set();
 
   const initState = async () => {
-    if (state) return state;
+    if (snapshots) return snapshots;
     const raw = await dataReady;
     slackWinners = structuredClone(raw.slackWinners ?? {});
-    state = structuredClone(raw.view);
-    return state;
+    if (raw.snapshots) {
+      snapshots = structuredClone(raw.snapshots);
+      defaultDrive = raw.defaultDrive ?? Object.keys(snapshots)[0];
+    } else {
+      const id = raw.view?.drive ?? 'ask-1';
+      snapshots = { [id]: structuredClone(raw.view) };
+      defaultDrive = id;
+    }
+    return snapshots;
   };
 
   const jsonResponse = (status, body) => new Response(JSON.stringify(body), {
@@ -27,10 +39,104 @@
     headers: { 'Content-Type': 'application/json' },
   });
 
-  const emitDelta = (delta) => {
+  const driveForDecision = (id) => {
+    for (const [did, v] of Object.entries(snapshots ?? {})) {
+      if (v.decisions && id in v.decisions) return { driveId: did, state: v };
+    }
+    return null;
+  };
+
+  const driveForAbout = (about) => {
+    if (!about) return null;
+    const bare = about.replace(/^page-/, '');
+    for (const [did, v] of Object.entries(snapshots ?? {})) {
+      if (v.decisions?.[bare] || v.pages?.[about] || v.asks?.[bare]) return did;
+    }
+    return null;
+  };
+
+  const snapshotFor = (driveId) => {
+    const base = structuredClone(snapshots[driveId] ?? snapshots[defaultDrive]);
+    if (activeOnlyDrives.has(base.drive)) {
+      base.runs = (base.runs ?? []).filter((r) => r && r.live);
+    }
+    return base;
+  };
+
+  const emitDelta = (driveId, delta) => {
     seq += 1;
     const frame = JSON.stringify({ seq, view: delta, news: [], moments: [] });
-    for (const es of streams) es._emit('message', { data: frame });
+    for (const es of streams) {
+      if (es.drive === driveId) es._emit('message', { data: frame });
+    }
+  };
+
+  const emitSnapshot = (driveId) => {
+    const snap = snapshotFor(driveId);
+    const frame = JSON.stringify({
+      view: snap,
+      assets: 'fixture',
+      history: [],
+      more: null,
+      since: 0,
+      range: { from: null, to: null, complete: true },
+    });
+    for (const es of streams) {
+      if (es.drive === driveId) es._emit('message', { data: frame });
+    }
+  };
+
+  window.__fixtureControl = {
+    async finishLastRun(driveId = defaultDrive, finalRunDollars = 19.5) {
+      await initState();
+      const st = snapshots[driveId];
+      if (!st) return null;
+      const liveRuns = (st.runs ?? []).filter((r) => r && r.live);
+      const target = liveRuns.at(-1);
+      if (!target) return { running: 0, dollars: st.cost?.dollars ?? 0 };
+      const deltaDollars = Math.max(0, Number(finalRunDollars) - (Number(target.dollars) || 0));
+      target.live = false;
+      target.status = 'done';
+      target.outcome = 'ok';
+      target.finished = Math.floor(Date.now() / 1000);
+      target.dollars = Number(finalRunDollars);
+      const total = Math.round(((st.cost?.dollars ?? 0) + deltaDollars) * 100) / 100;
+      st.cost = {
+        ...(st.cost ?? { day: '2026-12-16', by: { lane: {}, ask: {}, role: {}, model: {}, class: {} } }),
+        dollars: total,
+        by: {
+          ...(st.cost?.by ?? {}),
+          lane: { ...(st.cost?.by?.lane ?? {}), ...(target.lane ? { [target.lane]: total } : {}) },
+          ask: { ...(st.cost?.by?.ask ?? {}), [driveId]: total },
+        },
+      };
+      for (const ln of st.lanes ?? []) {
+        if (!target.lane || ln.id === target.lane) ln.dollars = total;
+      }
+      emitDelta(driveId, {
+        runs: { [target.id]: structuredClone(target) },
+        cost: structuredClone(st.cost),
+        lanes: structuredClone(st.lanes),
+      });
+      return {
+        running: (st.runs ?? []).filter((r) => r && r.live).length,
+        dollars: total,
+        loadedRuns: (st.runs ?? []).length,
+      };
+    },
+    async reconnectActiveOnly(driveId = defaultDrive) {
+      await initState();
+      const st = snapshots[driveId];
+      if (!st) return null;
+      activeOnlyDrives.add(driveId);
+      emitSnapshot(driveId);
+      const snap = snapshotFor(driveId);
+      return {
+        running: (snap.runs ?? []).filter((r) => r && r.live).length,
+        dollars: snap.cost?.dollars ?? 0,
+        loadedRuns: (snap.runs ?? []).length,
+      };
+    },
   };
 
   class FixtureEventSource {
@@ -38,23 +144,35 @@
       this.url = String(url);
       this._listeners = new Map();
       this._closed = false;
+      this._timer = null;
+      this.drive = null;
+      const isInitial = firstConnect;
+      firstConnect = false;
       streams.add(this);
-      initState().then((view) => {
+      initState().then((snaps) => {
         if (this._closed) return;
-        this._emit('open', {});
-        const snapshot = structuredClone(view);
         const q = new URL(this.url, location.href).searchParams;
-        if (q.has('drive')) snapshot.drive = q.get('drive');
-        this._emit('message', {
-          data: JSON.stringify({
-            view: snapshot,
-            assets: 'fixture',
-            history: [],
-            more: null,
-            since: 0,
-            range: { from: null, to: null, complete: true },
-          }),
-        });
+        let target = q.has('drive') ? q.get('drive') : driveForAbout(q.get('about'));
+        if (!target || !snaps[target]) target = defaultDrive;
+        this.drive = target;
+        const deliver = () => {
+          if (this._closed) return;
+          this._emit('open', {});
+          const snap = snapshotFor(target);
+          this._emit('message', {
+            data: JSON.stringify({
+              view: snap,
+              assets: 'fixture',
+              history: [],
+              more: null,
+              since: 0,
+              range: { from: null, to: null, complete: true },
+            }),
+          });
+        };
+        const delay = isInitial ? initialDelayMs : switchDelayMs;
+        if (delay > 0) this._timer = setTimeout(deliver, delay);
+        else deliver();
       });
     }
 
@@ -74,6 +192,7 @@
 
     close() {
       this._closed = true;
+      if (this._timer != null) clearTimeout(this._timer);
       streams.delete(this);
     }
   }
@@ -81,8 +200,10 @@
   window.EventSource = FixtureEventSource;
 
   const authoritativeDecision = (id) => {
+    const found = driveForDecision(id);
+    if (!found) return null;
+    const { state } = found;
     const dec = state.decisions[id];
-    if (!dec) return null;
     if (slackWinners[id] && dec.open) {
       const win = slackWinners[id];
       const closed = {
@@ -118,8 +239,10 @@
       const now = Date.now() / 1000;
 
       if (verb === 'answer' || (verb === 'key' && body.value !== 'u')) {
+        const found = driveForDecision(rest);
+        if (!found) return jsonResponse(400, { error: `unknown decision: ${rest}` });
+        const { driveId, state } = found;
         const dec = state.decisions[rest];
-        if (!dec) return jsonResponse(400, { error: `unknown decision: ${rest}` });
         let chosen = String(body.value ?? '');
         if (verb === 'key') {
           if (dec.options.length > 9 || !/^[1-9]$/.test(chosen)) {
@@ -150,7 +273,7 @@
         }
         seq += 1;
         setTimeout(() => {
-          emitDelta({
+          emitDelta(driveId, {
             decisions: { [rest]: structuredClone(finalDec) },
             queue: structuredClone(state.queue),
             band: structuredClone(state.band),
@@ -163,6 +286,9 @@
       }
 
       if (verb === 'undo' || (verb === 'key' && body.value === 'u')) {
+        const found = driveForDecision(rest);
+        if (!found) return jsonResponse(400, { error: `unknown decision: ${rest}` });
+        const { driveId, state } = found;
         const dec = state.decisions[rest];
         if (!dec || dec.open) return jsonResponse(409, { error: 'Cannot undo an open decision.' });
         delete slackWinners[rest];
@@ -187,19 +313,20 @@
             runs: [],
             answering: false,
             since: now,
-            project: 'Edge Cache',
+            project: state.projects?.[0]?.name ?? 'Drive',
             change: null,
             priorities: [],
             blocks: 0,
             unlocks: [],
             options: reopened.options,
+            ...(reopened.applet ? { applet: reopened.applet } : {}),
             why: 'holds nothing else up',
           });
           state.band.decisions = state.queue.filter((q) => q.kind === 'decision').length;
         }
         seq += 1;
         setTimeout(() => {
-          emitDelta({
+          emitDelta(driveId, {
             decisions: { [rest]: structuredClone(reopened) },
             queue: structuredClone(state.queue),
             band: structuredClone(state.band),
@@ -218,15 +345,18 @@
     if (url.pathname.startsWith('/api/item/')) {
       await initState();
       const id = decodeURIComponent(url.pathname.slice('/api/item/'.length));
-      if (id in state.decisions) {
+      const foundDec = driveForDecision(id);
+      if (foundDec) {
         if (confirmDelayMs > 0) await new Promise((r) => setTimeout(r, confirmDelayMs));
-        return jsonResponse(200, { kind: 'decision', ...structuredClone(state.decisions[id]) });
+        return jsonResponse(200, { kind: 'decision', ...structuredClone(foundDec.state.decisions[id]) });
       }
-      if (id in state.pages) {
-        return jsonResponse(200, { kind: 'page', ...structuredClone(state.pages[id]) });
-      }
-      if (id in state.asks) {
-        return jsonResponse(200, { kind: 'ask', ...structuredClone(state.asks[id]) });
+      for (const state of Object.values(snapshots)) {
+        if (id in (state.pages ?? {})) {
+          return jsonResponse(200, { kind: 'page', ...structuredClone(state.pages[id]) });
+        }
+        if (id in (state.asks ?? {})) {
+          return jsonResponse(200, { kind: 'ask', ...structuredClone(state.asks[id]) });
+        }
       }
       return jsonResponse(404, {});
     }

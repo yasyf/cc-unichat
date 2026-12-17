@@ -1,365 +1,796 @@
 {
+  "defaultDrive": "ask-1",
   "slackWinners": {
     "dec-44": {
       "answer": "04:00 UTC rolling snapshot",
       "answered_at": 1797450000
     }
   },
-  "view": {
-    "nav": [
-      { "id": "queue", "label": "Queue", "href": "#/queue" },
-      { "id": "now", "label": "Now", "href": "#/now" },
-      { "id": "agents", "label": "Agents", "href": "#/agents" },
-      { "id": "history", "label": "History", "href": "#/history" }
-    ],
-    "keys": {
-      "a": "Approve the PR in focus",
-      "u": "Undo your answer",
-      "1-9": "Pick that option, nine or fewer",
-      "j": "Next item",
-      "k": "Previous item",
-      "o": "Open its full view",
-      "/": "Ask about it",
-      "g": "Go to a screen: q queue, n now, a agents, h history"
-    },
-    "drive": "ask-1",
-    "drive_title": "Session cache and retention rollout",
-    "drives": [
-      { "id": "ask-1", "title": "Session cache and retention rollout" },
-      { "id": "", "title": "Outside drives" }
-    ],
-    "band": {
-      "decisions": 3,
-      "changes": 0,
-      "incidents": []
-    },
-    "queue": [
-      {
-        "id": "dec-42",
-        "kind": "decision",
-        "lane": "lane-cache",
-        "rank": 2,
-        "title": "Choose session cache eviction policy",
-        "ask": "ask-1",
-        "runs": [],
-        "answering": false,
-        "since": 1797448800,
-        "project": "Edge Cache",
-        "change": null,
-        "priorities": [],
-        "blocks": 0,
-        "unlocks": [],
-        "options": [
-          "Sliding TTL with LRU",
-          "Fixed TTL window",
-          "Adaptive frequency cap"
-        ],
-        "why": "holds nothing else up"
+  "snapshots": {
+    "ask-1": {
+      "nav": [
+        { "id": "queue", "label": "Queue", "href": "#/queue" },
+        { "id": "now", "label": "Now", "href": "#/now" },
+        { "id": "agents", "label": "Agents", "href": "#/agents" },
+        { "id": "history", "label": "History", "href": "#/history" }
+      ],
+      "keys": {
+        "a": "Approve the PR in focus",
+        "u": "Undo your answer",
+        "1-9": "Pick that option, nine or fewer",
+        "j": "Next item",
+        "k": "Previous item",
+        "o": "Open its full view",
+        "/": "Ask about it",
+        "g": "Go to a screen: q queue, n now, a agents, h history"
       },
-      {
-        "id": "dec-43",
-        "kind": "decision",
-        "lane": "lane-cache",
-        "rank": 2,
-        "title": "Pick default log retention schedule",
-        "ask": "ask-1",
-        "runs": [],
-        "answering": false,
-        "since": 1797449100,
-        "project": "Edge Cache",
-        "change": null,
-        "priorities": [],
-        "blocks": 0,
-        "unlocks": [],
-        "options": [
-          "3 days hot",
-          "7 days hot",
-          "14 days hot",
-          "21 days hot",
-          "30 days hot",
-          "45 days warm",
-          "60 days warm",
-          "90 days warm",
-          "120 days cold",
-          "180 days cold archive",
-          "365 days cold archive"
-        ],
-        "why": "holds nothing else up"
+      "drive": "ask-1",
+      "drive_title": "Session cache and retention rollout",
+      "drives": [
+        { "id": "ask-1", "title": "Session cache and retention rollout" },
+        { "id": "ask-2", "title": "Meridian billing" },
+        { "id": "ask-3", "title": "Canopy alerts" },
+        { "id": "", "title": "Outside drives" }
+      ],
+      "band": {
+        "decisions": 3,
+        "changes": 0,
+        "incidents": []
       },
-      {
-        "id": "dec-44",
-        "kind": "decision",
-        "lane": "lane-cache",
-        "rank": 2,
-        "title": "Select nightly backup window",
-        "ask": "ask-1",
-        "runs": [],
-        "answering": false,
-        "since": 1797449400,
-        "project": "Edge Cache",
-        "change": null,
-        "priorities": [],
-        "blocks": 0,
-        "unlocks": [],
-        "options": [
-          "02:00 UTC maintenance window",
-          "04:00 UTC rolling snapshot",
-          "Continuous incremental"
-        ],
-        "why": "holds nothing else up"
-      }
-    ],
-    "projects": [
-      {
-        "name": "Edge Cache",
-        "key": "Edge Cache",
-        "lanes": [{ "id": "lane-cache", "asks": ["ask-1"] }]
-      }
-    ],
-    "priorities": [],
-    "lanes": [
-      {
-        "id": "lane-cache",
-        "name": "Edge Cache",
-        "rank": 2,
-        "run": null,
-        "at": 1797449400,
-        "kind": "project",
-        "asks": ["ask-1"],
-        "title": "Edge Cache",
-        "headline": null,
-        "summary": "Session cache policy, retention defaults, and backup timing",
-        "page": null,
-        "tasks": { "done": 2, "failed": 0, "working": 0, "stopped": 0, "total": 2 },
-        "dollars": 0
-      }
-    ],
-    "asks": {
-      "ask-1": {
-        "id": "ask-1",
-        "lane": "lane-cache",
-        "about": null,
-        "words": "Finalize session cache eviction, log retention schedule, and nightly backup timing.",
-        "open": true,
-        "progress": null,
-        "pages": [{ "id": "page-dec-42", "title": "Choose session cache eviction policy" }],
-        "has_work": false,
-        "his": true,
-        "title": "Session cache and retention rollout",
-        "status": "waiting on you",
-        "reason": null,
-        "blocks": 0,
-        "project": "Edge Cache",
-        "rank": 2,
-        "priorities": [],
-        "posts": [],
-        "on": ["dec-42", "dec-43", "dec-44"],
-        "tasks": [],
-        "changes": [],
-        "decisions": ["dec-42", "dec-43", "dec-44"]
-      }
-    },
-    "tasks": {},
-    "runs": [],
-    "changes": {},
-    "repos": [],
-    "decisions": {
-      "dec-42": {
-        "id": "dec-42",
-        "answered_at": null,
-        "closed_at": null,
-        "picked": [],
-        "ask": "ask-1",
-        "lane": "lane-cache",
-        "answer": null,
-        "open": true,
-        "title": "Choose session cache eviction policy",
-        "change": null,
-        "undo_until": null,
-        "status": "waiting on you",
-        "options": [
-          "Sliding TTL with LRU",
-          "Fixed TTL window",
-          "Adaptive frequency cap"
-        ],
-        "doc": {
+      "queue": [
+        {
+          "id": "dec-42",
+          "kind": "decision",
+          "lane": "lane-cache",
+          "rank": 2,
           "title": "Choose session cache eviction policy",
-          "blocks": [
-            {
-              "kind": "text",
-              "text": "Lunch traffic spikes doubled session memory pressure on edge nodes. Pick the eviction policy that keeps active users warm inside the 8 GB ceiling."
-            },
-            {
-              "kind": "options",
-              "recommended": "Sliding TTL with LRU",
-              "reason": "Keeps active sessions hot while capping worst-case memory under burst crawls.",
-              "options": [
-                {
-                  "label": "Sliding TTL with LRU",
-                  "detail": "Refreshes expiry on read and evicts least recently used keys at the memory ceiling.",
-                  "cost": "Minimal CPU overhead (~1% lookup latency)"
-                },
-                {
-                  "label": "Fixed TTL window",
-                  "detail": "Expires every session 30 minutes after creation regardless of activity.",
-                  "cost": "Active users see periodic re-auth spikes"
-                },
-                {
-                  "label": "Adaptive frequency cap",
-                  "detail": "Tracks sketch counts to shield frequent sessions during bot bursts.",
-                  "cost": "Extra sketch memory (~180 MB) and tuning surface"
-                }
-              ]
-            }
-          ]
-        }
-      },
-      "dec-43": {
-        "id": "dec-43",
-        "answered_at": null,
-        "closed_at": null,
-        "picked": [],
-        "ask": "ask-1",
-        "lane": "lane-cache",
-        "answer": null,
-        "open": true,
-        "title": "Pick default log retention schedule",
-        "ask_title": "Session cache and retention rollout",
-        "change": null,
-        "undo_until": null,
-        "status": "waiting on you",
-        "options": [
-          "3 days hot",
-          "7 days hot",
-          "14 days hot",
-          "21 days hot",
-          "30 days hot",
-          "45 days warm",
-          "60 days warm",
-          "90 days warm",
-          "120 days cold",
-          "180 days cold archive",
-          "365 days cold archive"
-        ],
-        "doc": {
+          "ask": "ask-1",
+          "runs": [],
+          "answering": false,
+          "since": 1797448800,
+          "project": "Edge Cache",
+          "change": null,
+          "priorities": [],
+          "blocks": 0,
+          "unlocks": [],
+          "applet": "./cache-policy-applet.html",
+          "options": [
+            "Sliding TTL with LRU",
+            "Fixed TTL window",
+            "Adaptive frequency cap"
+          ],
+          "why": "holds nothing else up"
+        },
+        {
+          "id": "dec-43",
+          "kind": "decision",
+          "lane": "lane-cache",
+          "rank": 2,
           "title": "Pick default log retention schedule",
-          "blocks": [
-            {
-              "kind": "text",
-              "text": "Eleven retention tiers are available across hot SSD, warm object cache, and cold archive storage."
-            },
-            {
-              "kind": "options",
-              "recommended": "90 days warm",
-              "reason": "Meets standard audit lookback while staying within the monthly storage budget.",
-              "options": [
-                { "label": "3 days hot", "cost": "$18/mo" },
-                { "label": "7 days hot", "cost": "$38/mo" },
-                { "label": "14 days hot", "cost": "$72/mo" },
-                { "label": "21 days hot", "cost": "$105/mo" },
-                { "label": "30 days hot", "cost": "$148/mo" },
-                { "label": "45 days warm", "cost": "$124/mo" },
-                { "label": "60 days warm", "cost": "$142/mo" },
-                { "label": "90 days warm", "cost": "$176/mo" },
-                { "label": "120 days cold", "cost": "$194/mo" },
-                { "label": "180 days cold archive", "cost": "$228/mo" },
-                { "label": "365 days cold archive", "cost": "$310/mo" }
-              ]
-            }
-          ]
+          "ask": "ask-1",
+          "runs": [],
+          "answering": false,
+          "since": 1797449100,
+          "project": "Edge Cache",
+          "change": null,
+          "priorities": [],
+          "blocks": 0,
+          "unlocks": [],
+          "applet": "./retention-applet.html",
+          "options": [
+            "3 days hot",
+            "7 days hot",
+            "14 days hot",
+            "21 days hot",
+            "30 days hot",
+            "45 days warm",
+            "60 days warm",
+            "90 days warm",
+            "120 days cold",
+            "180 days cold archive",
+            "365 days cold archive"
+          ],
+          "why": "holds nothing else up"
+        },
+        {
+          "id": "dec-44",
+          "kind": "decision",
+          "lane": "lane-cache",
+          "rank": 2,
+          "title": "Select nightly backup window",
+          "ask": "ask-1",
+          "runs": [],
+          "answering": false,
+          "since": 1797449400,
+          "project": "Edge Cache",
+          "change": null,
+          "priorities": [],
+          "blocks": 0,
+          "unlocks": [],
+          "applet": "./backup-window-applet.html",
+          "options": [
+            "02:00 UTC maintenance window",
+            "04:00 UTC rolling snapshot",
+            "Continuous incremental"
+          ],
+          "why": "holds nothing else up"
+        }
+      ],
+      "projects": [
+        {
+          "name": "Edge Cache",
+          "key": "Edge Cache",
+          "lanes": [{ "id": "lane-cache", "asks": ["ask-1"] }]
+        }
+      ],
+      "priorities": [],
+      "lanes": [
+        {
+          "id": "lane-cache",
+          "name": "Edge Cache",
+          "rank": 2,
+          "run": null,
+          "at": 1797449400,
+          "kind": "project",
+          "asks": ["ask-1"],
+          "title": "Edge Cache",
+          "headline": null,
+          "summary": "Session cache policy, retention defaults, and backup timing",
+          "page": null,
+          "tasks": { "done": 2, "failed": 0, "working": 1, "stopped": 0, "total": 3 },
+          "dollars": 42.75
+        }
+      ],
+      "asks": {
+        "ask-1": {
+          "id": "ask-1",
+          "lane": "lane-cache",
+          "about": null,
+          "words": "Finalize session cache eviction, log retention schedule, and nightly backup timing.",
+          "open": true,
+          "progress": "Benchmarking warm retention index",
+          "pages": [{ "id": "page-dec-42", "title": "Choose session cache eviction policy" }],
+          "has_work": true,
+          "his": true,
+          "title": "Session cache and retention rollout",
+          "status": "waiting on you",
+          "reason": null,
+          "blocks": 0,
+          "project": "Edge Cache",
+          "rank": 2,
+          "priorities": [],
+          "posts": [],
+          "on": ["dec-42", "dec-43", "dec-44"],
+          "tasks": [],
+          "changes": [],
+          "decisions": ["dec-42", "dec-43", "dec-44"]
         }
       },
-      "dec-44": {
-        "id": "dec-44",
-        "answered_at": null,
-        "closed_at": null,
-        "picked": [],
-        "ask": "ask-1",
-        "lane": "lane-cache",
-        "answer": null,
-        "open": true,
-        "title": "Select nightly backup window",
-        "change": null,
-        "undo_until": null,
-        "status": "waiting on you",
-        "options": [
-          "02:00 UTC maintenance window",
-          "04:00 UTC rolling snapshot",
-          "Continuous incremental"
-        ],
-        "doc": {
+      "tasks": {},
+      "runs": [
+        {
+          "id": "run-100",
+          "role": "research",
+          "about": "ask-1",
+          "host": "local",
+          "attach": null,
+          "outcome": "ok",
+          "dollars": 28.5,
+          "started": 1797442000,
+          "finished": 1797446000,
+          "produced": [],
+          "model": "sonnet",
+          "lane": "lane-cache",
+          "label": "Researcher",
+          "progress": null,
+          "has_steps": false,
+          "summary": "Eviction hit-rate sweep",
+          "tokens": {},
+          "live": false,
+          "held": null,
+          "status": "done",
+          "reason": null,
+          "ask": "ask-1",
+          "for_title": "Session cache and retention rollout"
+        },
+        {
+          "id": "run-101",
+          "role": "implement",
+          "about": "ask-1",
+          "host": "local",
+          "attach": null,
+          "outcome": null,
+          "dollars": 14.25,
+          "started": 1797448900,
+          "finished": null,
+          "produced": [],
+          "model": "sonnet",
+          "lane": "lane-cache",
+          "label": "Implementer",
+          "progress": "Benchmarking warm retention index",
+          "has_steps": false,
+          "summary": "Warm retention benchmark",
+          "tokens": {},
+          "live": true,
+          "held": null,
+          "status": "working",
+          "reason": null,
+          "ask": "ask-1",
+          "for_title": "Session cache and retention rollout"
+        }
+      ],
+      "changes": {},
+      "repos": [],
+      "decisions": {
+        "dec-42": {
+          "id": "dec-42",
+          "answered_at": null,
+          "closed_at": null,
+          "picked": [],
+          "ask": "ask-1",
+          "lane": "lane-cache",
+          "answer": null,
+          "open": true,
+          "title": "Choose session cache eviction policy",
+          "change": null,
+          "undo_until": null,
+          "status": "waiting on you",
+          "applet": "./cache-policy-applet.html",
+          "options": [
+            "Sliding TTL with LRU",
+            "Fixed TTL window",
+            "Adaptive frequency cap"
+          ],
+          "doc": {
+            "title": "Choose session cache eviction policy",
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "Lunch traffic spikes doubled session memory pressure on edge nodes. Pick the eviction policy that keeps active users warm inside the 8 GB ceiling."
+              },
+              {
+                "kind": "options",
+                "recommended": "Sliding TTL with LRU",
+                "reason": "Keeps active sessions hot while capping worst-case memory under burst crawls.",
+                "options": [
+                  {
+                    "label": "Sliding TTL with LRU",
+                    "detail": "Refreshes expiry on read and evicts least recently used keys at the memory ceiling.",
+                    "cost": "Minimal CPU overhead (~1% lookup latency)"
+                  },
+                  {
+                    "label": "Fixed TTL window",
+                    "detail": "Expires every session 30 minutes after creation regardless of activity.",
+                    "cost": "Active users see periodic re-auth spikes"
+                  },
+                  {
+                    "label": "Adaptive frequency cap",
+                    "detail": "Tracks sketch counts to shield frequent sessions during bot bursts.",
+                    "cost": "Extra sketch memory (~180 MB) and tuning surface"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "dec-43": {
+          "id": "dec-43",
+          "answered_at": null,
+          "closed_at": null,
+          "picked": [],
+          "ask": "ask-1",
+          "lane": "lane-cache",
+          "answer": null,
+          "open": true,
+          "title": "Pick default log retention schedule",
+          "ask_title": "Session cache and retention rollout",
+          "change": null,
+          "undo_until": null,
+          "status": "waiting on you",
+          "applet": "./retention-applet.html",
+          "options": [
+            "3 days hot",
+            "7 days hot",
+            "14 days hot",
+            "21 days hot",
+            "30 days hot",
+            "45 days warm",
+            "60 days warm",
+            "90 days warm",
+            "120 days cold",
+            "180 days cold archive",
+            "365 days cold archive"
+          ],
+          "doc": {
+            "title": "Pick default log retention schedule",
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "Eleven retention tiers are available across hot SSD, warm object cache, and cold archive storage."
+              },
+              {
+                "kind": "options",
+                "recommended": "90 days warm",
+                "reason": "Meets standard audit lookback while staying within the monthly storage budget.",
+                "options": [
+                  { "label": "3 days hot", "cost": "$18/mo" },
+                  { "label": "7 days hot", "cost": "$38/mo" },
+                  { "label": "14 days hot", "cost": "$72/mo" },
+                  { "label": "21 days hot", "cost": "$105/mo" },
+                  { "label": "30 days hot", "cost": "$148/mo" },
+                  { "label": "45 days warm", "cost": "$124/mo" },
+                  { "label": "60 days warm", "cost": "$142/mo" },
+                  { "label": "90 days warm", "cost": "$176/mo" },
+                  { "label": "120 days cold", "cost": "$194/mo" },
+                  { "label": "180 days cold archive", "cost": "$228/mo" },
+                  { "label": "365 days cold archive", "cost": "$310/mo" }
+                ]
+              }
+            ]
+          }
+        },
+        "dec-44": {
+          "id": "dec-44",
+          "answered_at": null,
+          "closed_at": null,
+          "picked": [],
+          "ask": "ask-1",
+          "lane": "lane-cache",
+          "answer": null,
+          "open": true,
           "title": "Select nightly backup window",
+          "change": null,
+          "undo_until": null,
+          "status": "waiting on you",
+          "applet": "./backup-window-applet.html",
+          "options": [
+            "02:00 UTC maintenance window",
+            "04:00 UTC rolling snapshot",
+            "Continuous incremental"
+          ],
+          "doc": {
+            "title": "Select nightly backup window",
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "Pick when nightly snapshot compaction runs across regional replicas. (Fixture simulates a prior Slack answer winning before a web tap.)"
+              },
+              {
+                "kind": "options",
+                "recommended": "02:00 UTC maintenance window",
+                "reason": "Lowest combined traffic across US and EU regions.",
+                "options": [
+                  {
+                    "label": "02:00 UTC maintenance window",
+                    "detail": "Runs full compaction during the shortest cross-region trough.",
+                    "cost": "6-minute read pause on standby"
+                  },
+                  {
+                    "label": "04:00 UTC rolling snapshot",
+                    "detail": "Rotates one replica at a time with zero read pause.",
+                    "cost": "Takes 28 minutes end to end"
+                  },
+                  {
+                    "label": "Continuous incremental",
+                    "detail": "Streams WAL segments continuously to object storage.",
+                    "cost": "+14% steady write I/O"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "cost": {
+        "dollars": 42.75,
+        "day": "2026-12-16",
+        "by": {
+          "lane": { "lane-cache": 42.75 },
+          "ask": { "ask-1": 42.75 },
+          "role": {},
+          "model": {},
+          "class": { "product": 42.75, "meta": 0 }
+        },
+        "ceilings": {},
+        "meta_share": 0,
+        "per_merged_change": null,
+        "per_answered_ask": null
+      },
+      "listed": [
+        {
+          "id": "page-dec-42",
+          "title": "Choose session cache eviction policy",
+          "open": true,
+          "answer": null,
+          "answered_at": null,
+          "closed": null,
+          "closed_at": null,
+          "lane": "lane-cache"
+        }
+      ],
+      "zone": "America/Los_Angeles",
+      "pages": {
+        "page-dec-42": {
+          "id": "page-dec-42",
+          "about": "dec-42",
+          "title": "Choose session cache eviction policy",
+          "summary": "Compare eviction policies under burst traffic before locking the edge config.",
           "blocks": [
             {
+              "id": "b0",
               "kind": "text",
-              "text": "Pick when nightly snapshot compaction runs across regional replicas. (Fixture simulates a prior Slack answer winning before a web tap.)"
-            },
-            {
-              "kind": "options",
-              "recommended": "02:00 UTC maintenance window",
-              "reason": "Lowest combined traffic across US and EU regions.",
-              "options": [
-                {
-                  "label": "02:00 UTC maintenance window",
-                  "detail": "Runs full compaction during the shortest cross-region trough.",
-                  "cost": "6-minute read pause on standby"
-                },
-                {
-                  "label": "04:00 UTC rolling snapshot",
-                  "detail": "Rotates one replica at a time with zero read pause.",
-                  "cost": "Takes 28 minutes end to end"
-                },
-                {
-                  "label": "Continuous incremental",
-                  "detail": "Streams WAL segments continuously to object storage.",
-                  "cost": "+14% steady write I/O"
-                }
-              ]
+              "text": "Sliding TTL with LRU keeps active sessions warm while capping worst-case memory during crawler bursts."
             }
-          ]
+          ],
+          "rows": { "b0": {} }
         }
-      }
+      },
+      "citations": {},
+      "links": {}
     },
-    "cost": {
-      "dollars": 0,
-      "day": "2026-12-16",
-      "by": { "lane": {}, "ask": {}, "role": {}, "model": {}, "class": { "product": 0, "meta": 0 } },
-      "ceilings": {},
-      "meta_share": 0,
-      "per_merged_change": null,
-      "per_answered_ask": null
-    },
-    "listed": [
-      {
-        "id": "page-dec-42",
-        "title": "Choose session cache eviction policy",
-        "open": true,
-        "answer": null,
-        "answered_at": null,
-        "closed": null,
-        "closed_at": null,
-        "lane": "lane-cache"
-      }
-    ],
-    "zone": "America/Los_Angeles",
-    "pages": {
-      "page-dec-42": {
-        "id": "page-dec-42",
-        "about": "dec-42",
-        "title": "Choose session cache eviction policy",
-        "summary": "Compare eviction policies under burst traffic before locking the edge config.",
-        "blocks": [
-          {
-            "id": "b0",
-            "kind": "text",
-            "text": "Sliding TTL with LRU keeps active sessions warm while capping worst-case memory during crawler bursts."
+    "ask-2": {
+      "nav": [
+        { "id": "queue", "label": "Queue", "href": "#/queue" },
+        { "id": "now", "label": "Now", "href": "#/now" },
+        { "id": "agents", "label": "Agents", "href": "#/agents" },
+        { "id": "history", "label": "History", "href": "#/history" }
+      ],
+      "keys": {
+        "j": "Next item",
+        "k": "Previous item",
+        "s": "Switch drive",
+        "u": "Undo answer"
+      },
+      "drive": "ask-2",
+      "drive_title": "Meridian billing",
+      "drives": [
+        { "id": "ask-1", "title": "Session cache and retention rollout" },
+        { "id": "ask-2", "title": "Meridian billing" },
+        { "id": "ask-3", "title": "Canopy alerts" },
+        { "id": "", "title": "Outside drives" }
+      ],
+      "band": { "decisions": 2, "changes": 0, "incidents": [] },
+      "queue": [
+        {
+          "id": "dec-51",
+          "kind": "decision",
+          "lane": "lane-meridian",
+          "rank": 1,
+          "title": "When should Meridian billing retry expired card charges?",
+          "ask": "ask-2",
+          "runs": [],
+          "answering": false,
+          "since": 1797450000,
+          "project": "Meridian",
+          "change": null,
+          "priorities": [],
+          "blocks": 2,
+          "unlocks": [],
+          "options": [
+            "Exponential backoff over 7 days",
+            "Fixed daily retry for 5 days",
+            "Single retry after 48 hours"
+          ],
+          "why": "holds nothing else up"
+        },
+        {
+          "id": "dec-52",
+          "kind": "decision",
+          "lane": "lane-meridian",
+          "rank": 2,
+          "title": "Should invoice PDFs render on close or on first download?",
+          "ask": "ask-2",
+          "runs": [],
+          "answering": false,
+          "since": 1797454000,
+          "project": "Meridian",
+          "change": null,
+          "priorities": [],
+          "blocks": 0,
+          "unlocks": [],
+          "options": [
+            "Render on invoice close",
+            "Render on first download"
+          ],
+          "why": "holds nothing else up"
+        }
+      ],
+      "projects": [
+        {
+          "name": "Meridian",
+          "key": "Meridian",
+          "lanes": [{ "id": "lane-meridian", "asks": ["ask-2"] }]
+        }
+      ],
+      "priorities": [],
+      "lanes": [
+        {
+          "id": "lane-meridian",
+          "name": "Meridian",
+          "rank": 1,
+          "run": null,
+          "at": 1797454000,
+          "kind": "project",
+          "asks": ["ask-2"],
+          "title": "Meridian billing",
+          "headline": null,
+          "summary": "Dunning retry backoff and invoice PDF generation",
+          "page": null,
+          "tasks": { "done": 4, "failed": 0, "working": 1, "stopped": 0, "total": 5 },
+          "dollars": 18.4
+        }
+      ],
+      "asks": {
+        "ask-2": {
+          "id": "ask-2",
+          "lane": "lane-meridian",
+          "about": null,
+          "words": "Modernize dunning retries and immutable invoice PDFs without breaking tax exports.",
+          "open": true,
+          "progress": "Validating tax export fixtures",
+          "pages": [],
+          "has_work": true,
+          "his": true,
+          "title": "Meridian billing",
+          "status": "waiting on you",
+          "reason": null,
+          "blocks": 2,
+          "project": "Meridian",
+          "rank": 1,
+          "priorities": [],
+          "posts": [],
+          "on": ["dec-51", "dec-52"],
+          "tasks": [],
+          "changes": [],
+          "decisions": ["dec-51", "dec-52"]
+        }
+      },
+      "tasks": {},
+      "runs": [
+        {
+          "id": "run-201",
+          "role": "implement",
+          "about": "ask-2",
+          "host": "local",
+          "attach": null,
+          "outcome": null,
+          "dollars": 18.4,
+          "started": 1797453000,
+          "finished": null,
+          "produced": [],
+          "model": "sonnet",
+          "lane": "lane-meridian",
+          "label": "Implementer",
+          "progress": "Validating tax export fixtures",
+          "has_steps": false,
+          "summary": "Tax export validation",
+          "tokens": {},
+          "live": true,
+          "held": null,
+          "status": "working",
+          "reason": null,
+          "ask": "ask-2",
+          "for_title": "Meridian billing"
+        }
+      ],
+      "changes": {},
+      "repos": [],
+      "decisions": {
+        "dec-51": {
+          "id": "dec-51",
+          "answered_at": null,
+          "closed_at": null,
+          "picked": [],
+          "ask": "ask-2",
+          "lane": "lane-meridian",
+          "answer": null,
+          "open": true,
+          "title": "When should Meridian billing retry expired card charges?",
+          "change": null,
+          "undo_until": null,
+          "status": "waiting on you",
+          "options": [
+            "Exponential backoff over 7 days",
+            "Fixed daily retry for 5 days",
+            "Single retry after 48 hours"
+          ],
+          "doc": {
+            "title": "When should Meridian billing retry expired card charges?",
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "Card networks flag more than 4 retries in 5 days as elevated decline spam. Backoff recovers 68% of soft declines."
+              },
+              {
+                "kind": "options",
+                "recommended": "Exponential backoff over 7 days",
+                "reason": "Recovers the most renewals while staying under card network retry caps.",
+                "options": [
+                  {
+                    "label": "Exponential backoff over 7 days",
+                    "detail": "Retry at 12 h, 36 h, and 120 h after an expired-card decline.",
+                    "cost": "Extends grace period to 7 days before pausing access."
+                  },
+                  {
+                    "label": "Fixed daily retry for 5 days",
+                    "detail": "Attempt billing once every 24 hours for five days.",
+                    "cost": "Risks excessive-retry fees on hard declines."
+                  },
+                  {
+                    "label": "Single retry after 48 hours",
+                    "detail": "Send an update link immediately and retry once two days later.",
+                    "cost": "Misses ~27% of customers who update cards later in the week."
+                  }
+                ]
+              }
+            ]
           }
-        ],
-        "rows": { "b0": {} }
-      }
+        },
+        "dec-52": {
+          "id": "dec-52",
+          "answered_at": null,
+          "closed_at": null,
+          "picked": [],
+          "ask": "ask-2",
+          "lane": "lane-meridian",
+          "answer": null,
+          "open": true,
+          "title": "Should invoice PDFs render on close or on first download?",
+          "change": null,
+          "undo_until": null,
+          "status": "waiting on you",
+          "options": [
+            "Render on invoice close",
+            "Render on first download"
+          ],
+          "doc": {
+            "title": "Should invoice PDFs render on close or on first download?",
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "Only 19% of monthly invoices are ever downloaded, but finance audits expect immutable PDF hashes."
+              },
+              {
+                "kind": "options",
+                "recommended": "Render on invoice close",
+                "reason": "Seals the exact PDF bytes at invoice close for $11/month difference.",
+                "options": [
+                  {
+                    "label": "Render on invoice close",
+                    "detail": "Generate and store the signed PDF as soon as the billing cycle closes.",
+                    "cost": "$14/month in render compute and archive storage."
+                  },
+                  {
+                    "label": "Render on first download",
+                    "detail": "Generate the PDF lazily from the immutable invoice JSON on first click.",
+                    "cost": "Adds ~650 ms delay on first download."
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "cost": {
+        "dollars": 18.4,
+        "day": "2026-12-16",
+        "by": {
+          "lane": { "lane-meridian": 18.4 },
+          "ask": { "ask-2": 18.4 },
+          "role": {},
+          "model": {},
+          "class": { "product": 18.4, "meta": 0 }
+        },
+        "ceilings": {},
+        "meta_share": 0,
+        "per_merged_change": null,
+        "per_answered_ask": null
+      },
+      "listed": [],
+      "zone": "America/Los_Angeles",
+      "pages": {},
+      "citations": {},
+      "links": {}
     },
-    "citations": {},
-    "links": {}
+    "ask-3": {
+      "nav": [
+        { "id": "queue", "label": "Queue", "href": "#/queue" },
+        { "id": "now", "label": "Now", "href": "#/now" },
+        { "id": "agents", "label": "Agents", "href": "#/agents" },
+        { "id": "history", "label": "History", "href": "#/history" }
+      ],
+      "keys": {
+        "j": "Next item",
+        "k": "Previous item",
+        "s": "Switch drive",
+        "u": "Undo answer"
+      },
+      "drive": "ask-3",
+      "drive_title": "Canopy alerts",
+      "drives": [
+        { "id": "ask-1", "title": "Session cache and retention rollout" },
+        { "id": "ask-2", "title": "Meridian billing" },
+        { "id": "ask-3", "title": "Canopy alerts" },
+        { "id": "", "title": "Outside drives" }
+      ],
+      "band": { "decisions": 0, "changes": 0, "incidents": [] },
+      "queue": [],
+      "projects": [
+        {
+          "name": "Canopy",
+          "key": "Canopy",
+          "lanes": [{ "id": "lane-canopy", "asks": ["ask-3"] }]
+        }
+      ],
+      "priorities": [],
+      "lanes": [
+        {
+          "id": "lane-canopy",
+          "name": "Canopy",
+          "rank": 2,
+          "run": null,
+          "at": 1797458800,
+          "kind": "project",
+          "asks": ["ask-3"],
+          "title": "Canopy alerts",
+          "headline": null,
+          "summary": "Quiet overnight webhook noise and morning digest",
+          "page": null,
+          "tasks": { "done": 3, "failed": 0, "working": 0, "stopped": 0, "total": 3 },
+          "dollars": 6.2
+        }
+      ],
+      "asks": {
+        "ask-3": {
+          "id": "ask-3",
+          "lane": "lane-canopy",
+          "about": null,
+          "words": "Quiet overnight webhook noise and batch low-severity alerts into a morning digest.",
+          "open": true,
+          "progress": null,
+          "pages": [],
+          "has_work": false,
+          "his": true,
+          "title": "Canopy alerts",
+          "status": "done",
+          "reason": null,
+          "blocks": 0,
+          "project": "Canopy",
+          "rank": 2,
+          "priorities": [],
+          "posts": [],
+          "on": [],
+          "tasks": [],
+          "changes": [],
+          "decisions": []
+        }
+      },
+      "tasks": {},
+      "runs": [],
+      "changes": {},
+      "repos": [],
+      "decisions": {},
+      "cost": {
+        "dollars": 6.2,
+        "day": "2026-12-16",
+        "by": {
+          "lane": { "lane-canopy": 6.2 },
+          "ask": { "ask-3": 6.2 },
+          "role": {},
+          "model": {},
+          "class": { "product": 6.2, "meta": 0 }
+        },
+        "ceilings": {},
+        "meta_share": 0,
+        "per_merged_change": null,
+        "per_answered_ask": null
+      },
+      "listed": [],
+      "zone": "America/Los_Angeles",
+      "pages": {},
+      "citations": {},
+      "links": {}
+    }
   },
   "history": []
 }

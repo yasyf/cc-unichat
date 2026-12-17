@@ -1155,3 +1155,25 @@ html[data-shell="drive"] .app-shell {
     display: none;
   }
 }
+
+.ds-preview-head {
+  display: grid;
+  gap: 4px;
+  padding: 2px 2px 0;
+}
+
+.ds-preview-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ds-main .applet-preview {
+  min-width: 0;
+}
+
+.ds-main .applet-answer-card .ds-receipt {
+  margin-top: 10px;
+}
+

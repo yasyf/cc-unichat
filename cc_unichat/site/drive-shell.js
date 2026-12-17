@@ -1,3 +1,5 @@
+import * as appletPreview from './applet-preview.js';
+
 const $ = (selector, host = document) => host.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -61,12 +63,23 @@ function readRoute() {
 function normalizeShellUrl() {
   const search = new URLSearchParams(location.search);
   const parsed = readRoute();
+  let changed = false;
   if (search.get('shell') !== 'drive' && parsed.params.get('shell') === 'drive') {
     search.set('shell', 'drive');
     parsed.params.delete('shell');
+    changed = true;
+  }
+  for (const key of ['applet', 'practice']) {
+    if (search.has(key)) {
+      if (!parsed.params.has(key)) parsed.params.set(key, search.get(key));
+      search.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) {
     const hashPath = `#/${parsed.page}${parsed.id ? `/${encodeURIComponent(parsed.id)}` : ''}`;
     const nextHash = `${hashPath}${parsed.params.size ? `?${parsed.params}` : ''}`;
-    history.replaceState(null, '', `${location.pathname}?${search}${nextHash}`);
+    history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
   }
 }
 
@@ -97,6 +110,13 @@ const rememberDrive = (drive) => {
   } catch {}
 };
 
+function reportedDriveCost(v) {
+  if (!v) return 0;
+  if (Number.isFinite(v.cost?.dollars)) return v.cost.dollars;
+  if (v.drive && Number.isFinite(v.cost?.by?.ask?.[v.drive])) return v.cost.by.ask[v.drive];
+  return (v.lanes ?? []).reduce((sum, ln) => sum + (Number.isFinite(ln?.dollars) ? ln.dollars : 0), 0);
+}
+
 function slimView(v) {
   if (!v) return null;
   const slimAsks = {};
@@ -114,7 +134,8 @@ function slimView(v) {
     changes: v.changes ?? {},
     asks: slimAsks,
     runs: (v.runs ?? []).filter((r) => r && (r.live || r.status === 'held')).map((r) => ({ id: r.id, live: Boolean(r.live), status: r.status })),
-    cost: v.cost ? { day: v.cost.day, dollars: v.cost.dollars } : { dollars: 0 },
+    lanes: (v.lanes ?? []).map((ln) => ({ id: ln.id, title: ln.title, dollars: ln.dollars })),
+    cost: v.cost ? { day: v.cost.day, dollars: v.cost.dollars, ...(v.cost.by ? { by: v.cost.by } : {}) } : { dollars: 0 },
     pages: Object.fromEntries(Object.entries(v.pages ?? {}).map(([id, p]) => [id, p ? { id: p.id, title: p.title, summary: p.summary, has_blocks: p.has_blocks } : p])),
     citations: v.citations ?? {},
     links: v.links ?? {},
@@ -219,6 +240,7 @@ const receipts = new Map();
 const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
+const previewStore = appletPreview.createPreviewStore();
 
 const metrics = [];
 window.__ccuShellMetrics = metrics;
@@ -379,14 +401,40 @@ function activeDecisionContext() {
   return { item: picked, index: list.indexOf(picked), total: list.length, fromQueue: true };
 }
 
+function previewParamsFor(id, baseParams) {
+  const rawApplet = route.params.get('applet');
+  if (!rawApplet) return baseParams;
+  const dec = decisionOf(id);
+  const q = view?.queue?.find((item) => item.id === id);
+  const ownApplet = dec?.applet || q?.applet || null;
+  if (rawApplet === 'auto') baseParams.set('applet', 'auto');
+  else if (ownApplet) baseParams.set('applet', ownApplet);
+  else if (route.id === id) baseParams.set('applet', rawApplet);
+  const practice = route.params.get('practice');
+  if (baseParams.has('applet') && (practice === '1' || practice === 'true')) baseParams.set('practice', practice);
+  return baseParams;
+}
+
 function decisionHref(id) {
   const drive = view?.drive ?? streamDrive ?? '';
-  return withDrive(`#/queue/${encodeURIComponent(id)}`, drive);
+  const params = previewParamsFor(id, new URLSearchParams({ drive }));
+  return `#/queue/${encodeURIComponent(id)}?${params}`;
 }
 
 function itemDecisionHref(id) {
   const drive = view?.drive ?? streamDrive ?? '';
-  return withDrive(`#/item/${encodeURIComponent(id)}`, drive);
+  const params = previewParamsFor(id, new URLSearchParams({ drive }));
+  return `#/item/${encodeURIComponent(id)}?${params}`;
+}
+
+function activeAppletPreview(id) {
+  if (!id) return null;
+  return appletPreview.appletPreviewFor(id, route, {
+    decisionOf,
+    pageOf,
+    queue: visibleQueueItems(),
+    activeId: id,
+  });
 }
 
 function renderHeader() {
@@ -414,14 +462,14 @@ function renderHeader() {
     const qItems = view.queue ?? [];
     const decCount = qItems.filter((i) => i.kind !== 'change').length;
     const prCount = qItems.filter((i) => i.kind === 'change').length;
-    const liveRuns = (view.runs ?? []).filter((r) => r.live).length;
-    const dollars = view.cost?.dollars ?? 0;
+    const liveRuns = (view.runs ?? []).filter((r) => r && r.live).length;
+    const dollars = reportedDriveCost(view);
     const parts = [];
     if (decCount) parts.push(`<span class="ds-state-wait">${decCount} waiting on you</span>`);
     else if (!prCount) parts.push('<span class="ds-state-wait">Nothing waits on you</span>');
     if (prCount) parts.push(`<span class="ds-state-wait">${prCount} ${prCount === 1 ? 'PR' : 'PRs'} to approve</span>`);
-    if (liveRuns) parts.push(`<span>${liveRuns} working</span>`);
-    if (dollars > 0) parts.push(`<span>${esc(money(dollars))} today</span>`);
+    parts.push(`<span class="ds-state-runs">${liveRuns} running</span>`);
+    if (dollars > 0) parts.push(`<span class="ds-state-cost">${esc(money(dollars))} today</span>`);
     if (refreshing && staleAsOf) parts.push(`<span class="ds-state-refresh">as of ${esc(clockMs(staleAsOf, view.zone))} · refreshing…</span>`);
     stateHtml = parts.join('<span class="ds-sep" aria-hidden="true">·</span>');
   } else {
@@ -614,7 +662,7 @@ function renderComparisonPane(options, st, meta, recordedAnswer) {
   </aside>`;
 }
 
-function renderDecisionCard(ctx) {
+function renderDecisionCard(ctx, skipPreview = false) {
   const { item, index, total, expandPage } = ctx;
   const dec = decisionOf(item.id);
   const change = item.change ? changeOf(item.change) : null;
@@ -632,6 +680,51 @@ function renderDecisionCard(ctx) {
   else posParts.push(`<span class="ds-meta-pos">${closed ? 'Answered decision' : (change ? 'PR approval' : 'Decision')}</span>`);
   if (options.length) posParts.push(`<span>${options.length} ${options.length === 1 ? 'option' : 'options'}</span>`);
   if (item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
+
+  const headAttr = change?.head ? ` data-head="${esc(change.head)}"` : '';
+  const openQueue = view?.queue ?? [];
+  const nextWaiting = openQueue.find((qItem) => qItem.id !== item.id);
+  const leadLine = change?.sections?.summary || meta.leadText;
+  const askReceipt = receipts.get(`ask:${item.id}`);
+  const askFormHtml = st.askOpen
+    ? `<div class="ds-ask-fold"><form class="ask-form" data-ds-ask="${esc(item.id)}"><label class="sr-only" for="ds-ask-input">Ask about this decision</label><textarea id="ds-ask-input" name="question" rows="2" placeholder="Ask a question without closing this decision…" required>${esc(askDrafts.get(item.id) ?? '')}</textarea><div class="composer-bottom"><span>Keeps this decision open</span><button type="submit" class="send-button"${askReceipt?.phase === 'saving' ? ' disabled' : ''}>${askReceipt?.phase === 'saving' ? 'Sending…' : 'Send question'}</button></div>${askReceipt?.error ? `<div class="form-receipt action-error" role="status">${esc(askReceipt.error)}</div>` : askReceipt?.sent ? '<div class="form-receipt" role="status">✓ Question sent</div>' : ''}</form></div>`
+    : '';
+  const pageId = `page-${item.id}`;
+  const decPage = pageOf(pageId);
+  if (decPage && !decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
+    fetchItem(pageId);
+  }
+  const relatedQuestions = Object.values(view?.asks ?? {}).filter((a) => a && a.about === item.id);
+  const questionsHtml = relatedQuestions.length
+    ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
+    : '';
+
+  const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
+  if (preview) {
+    const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
+    return appletPreview.renderAppletPreview({
+      item,
+      decision: dec,
+      preview,
+      store: previewStore,
+      route,
+      busy,
+      closed,
+      recordedAnswer,
+      picked: closed ? dec?.picked : null,
+      superseded: rec?.phase === 'conflict' ? { attempted: rec.label, recorded: rec.recorded } : null,
+      receiptHtml: receiptHtml(item.id, dec),
+      allowDigitHints: false,
+      headAttr,
+      headerHtml,
+      fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',
+      originalHtml: originalBody,
+      footerHtml,
+      driveKey: view?.drive ?? '',
+    });
+  }
 
   const q = st.filter.trim().toLowerCase();
   const isLarge = options.length > 4;
@@ -685,9 +778,6 @@ function renderDecisionCard(ctx) {
     : `<p class="ds-loading-note">No options match “${esc(st.filter)}”. <button type="button" class="text-button" data-clear-filter="${esc(item.id)}">Show all ${options.length} options</button></p>`;
 
   const focusedLabel = st.focused || options[0] || '';
-  const headAttr = change?.head ? ` data-head="${esc(change.head)}"` : '';
-  const openQueue = view?.queue ?? [];
-  const nextWaiting = openQueue.find((qItem) => qItem.id !== item.id);
 
   let pickControlsHtml = '';
   if (closed) {
@@ -700,29 +790,13 @@ function renderDecisionCard(ctx) {
     ? `<div class="ds-pr-checks">${change.verdict ? `<span class="ds-pr-badge ${change.verdict === 'green' ? 'pass' : change.verdict === 'red' ? 'fail' : ''}">${esc(change.verdict === 'green' ? 'Checks passing' : change.verdict === 'red' ? 'Checks failing' : 'Checks pending')}</span>` : ''}${change.url ? `<a class="text-button" href="${esc(change.url)}" target="_blank" rel="noopener noreferrer">View PR ↗</a>` : ''}</div>`
     : '';
 
-  const leadLine = change?.sections?.summary || meta.leadText;
   const recBanner = meta.recommended
     ? `<div class="ds-rec-banner"><strong>Recommended:</strong> ${esc(meta.recommended)}${meta.reason ? ` — ${esc(plainLabel(meta.reason))}` : ''}</div>`
     : '';
 
-  const askReceipt = receipts.get(`ask:${item.id}`);
-  const askFormHtml = st.askOpen
-    ? `<div class="ds-ask-fold"><form class="ask-form" data-ds-ask="${esc(item.id)}"><label class="sr-only" for="ds-ask-input">Ask about this decision</label><textarea id="ds-ask-input" name="question" rows="2" placeholder="Ask a question without closing this decision…" required>${esc(askDrafts.get(item.id) ?? '')}</textarea><div class="composer-bottom"><span>Keeps this decision open</span><button type="submit" class="send-button"${askReceipt?.phase === 'saving' ? ' disabled' : ''}>${askReceipt?.phase === 'saving' ? 'Sending…' : 'Send question'}</button></div>${askReceipt?.error ? `<div class="form-receipt action-error" role="status">${esc(askReceipt.error)}</div>` : askReceipt?.sent ? '<div class="form-receipt" role="status">✓ Question sent</div>' : ''}</form></div>`
-    : '';
-
-  const pageId = `page-${item.id}`;
-  const decPage = pageOf(pageId);
-  if (decPage && !decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
-    fetchItem(pageId);
-  }
   const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
   const detailsHtml = hasDetails
     ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
-    : '';
-
-  const relatedQuestions = Object.values(view?.asks ?? {}).filter((a) => a && a.about === item.id);
-  const questionsHtml = relatedQuestions.length
-    ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
@@ -786,7 +860,7 @@ function renderEmptyDriveMain() {
     : '';
   return `<section class="ds-empty-card">
     <h1 class="ds-empty-title">Nothing waits on you in ${esc(title)}</h1>
-    <p class="ds-empty-note">${liveRuns ? `${liveRuns} active ${liveRuns === 1 ? 'agent is' : 'agents are'} working in this drive.` : 'No decisions or pull requests currently need your call in this drive.'}</p>
+    <p class="ds-empty-note">${liveRuns ? `${liveRuns} active ${liveRuns === 1 ? 'agent is' : 'agents are'} working in this drive.` : '0 running · No decisions or pull requests currently need your call in this drive.'}</p>
     <div class="ds-empty-actions">${jumpHtml}</div>
   </section>`;
 }
@@ -833,13 +907,13 @@ function render() {
   const main = $('#main');
   if (switching) {
     renderNav(null);
-    main.innerHTML = renderLoadingMain();
+    appletPreview.patchDom(main, renderLoadingMain());
     markPaint('namedFeedbackMs');
     return;
   }
   if (!view) {
     renderNav(null);
-    main.innerHTML = renderLoadingMain();
+    appletPreview.patchDom(main, renderLoadingMain());
     return;
   }
   const ctx = activeDecisionContext();
@@ -848,12 +922,12 @@ function render() {
     if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
       fetchItem(ctx.loadingItem);
     }
-    main.innerHTML = '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>';
+    appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
     return;
   }
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
-  main.innerHTML = ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain();
+  appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
   if (activeFilter) {
     const inp = $(`.ds-option-filter[data-opt-filter="${CSS.escape(activeFilter)}"]`, main);
     if (inp) {
@@ -1466,6 +1540,10 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
+window.addEventListener('message', (event) => {
+  appletPreview.handleAppletMessage(event, previewStore, () => render());
+});
+
 document.addEventListener('click', (event) => {
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
@@ -1482,6 +1560,7 @@ document.addEventListener('click', (event) => {
   }
   if (!event.target.closest('.ds-switcher')) closeSwitcher(false);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
+  if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
 
   const inspect = event.target.closest('[data-inspect-opt]');
   if (inspect) {
@@ -1583,6 +1662,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  if (appletPreview.handleAppletInput(event, previewStore)) return;
   if (event.target.matches('.ds-switcher-filter')) {
     switcherFilter = event.target.value;
     renderHeader();
@@ -1707,6 +1787,8 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key === 'u') {
     const ctx = activeDecisionContext();
+    const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
+    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
     if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id); }
   }

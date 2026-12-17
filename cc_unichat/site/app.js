@@ -1,6 +1,7 @@
 import { mount, validate } from './node_modules/cc-ui/dist/arch-map.js';
 import './node_modules/cc-ui/dist/cc-page.js';
 import { diagram, hosted, isDrive } from './kinds.js';
+import * as appletPreview from './applet-preview.js';
 
 let visualsLoaded;
 const loadVisuals = () => (visualsLoaded ??= import('./visuals.js').catch((error) => { visualsLoaded = undefined; throw error; }));
@@ -148,67 +149,14 @@ const openPageId = () => {
   return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
 };
 const decisionState = (d) => (d ? JSON.stringify([Boolean(d.open), d.answer ?? null, d.answered_at ?? null, d.closed ?? null, d.closed_at ?? null]) : null);
-const practicePicks = new Map();
-const practiceModes = new Map();
 const supersededAnswers = new Map();
-const appletHeights = new Map();
-const appletFilters = new Map();
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const parseAppletUrl = (raw) => {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return null;
-  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return { error: 'Applet URL contains invalid characters.' };
-  const loc = typeof location !== 'undefined' ? location : null;
-  const baseHref = loc?.href && loc.href !== 'about:blank' ? loc.href : 'http://127.0.0.1/';
-  let url;
-  try { url = new URL(trimmed, baseHref); } catch { return { error: 'Applet URL could not be parsed.' }; }
-  if (url.username || url.password) return { error: 'Applet URL may not include credentials.' };
-  const okScheme = url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
-  if (!okScheme) return { error: 'Applet URL must use https:// (or http:// on localhost).' };
-  const pageOrigin = loc?.origin && loc.origin !== 'null' ? loc.origin : new URL(baseHref).origin;
-  const sameOrigin = url.origin === pageOrigin;
-  const sandbox = sameOrigin ? 'allow-scripts' : 'allow-scripts allow-same-origin allow-forms';
-  return { url: url.href, origin: url.origin, host: url.host, sameOrigin, sandbox };
-};
-const appletRouteDecisionId = () => {
-  if (typeof route === 'undefined' || !route?.params?.has?.('applet')) return null;
-  if (route.page === 'item' && route.id) {
-    const dec = decisionOf(route.id);
-    if (dec && !dec.change) return dec.id || route.id;
-    if (route.id.startsWith('dec-') && pageOf(`page-${route.id}`)) return route.id;
-    return null;
-  }
-  if (route.page === 'page' && route.id?.startsWith('page-')) {
-    const decId = route.id.slice(5);
-    const dec = decisionOf(decId);
-    if (dec && !dec.change) return dec.id || decId;
-    return null;
-  }
-  if (route.page === 'queue' && route.id) {
-    const queued = view?.queue?.find((q) => q.id === route.id && q.kind !== 'change');
-    const dec = decisionOf(route.id);
-    if (queued || (dec && !dec.change)) return dec?.id || route.id;
-  }
-  return null;
-};
-const appletPreviewFor = (id) => {
-  if (!id || typeof route === 'undefined' || !route?.params?.has?.('applet')) return null;
-  const target = appletRouteDecisionId();
-  if (!target || target !== id) return null;
-  return parseAppletUrl(route.params.get('applet'));
-};
-const isPracticeMode = (id) => {
-  if (!id) return false;
-  if (practiceModes.has(id)) return practiceModes.get(id);
-  const param = typeof route !== 'undefined' ? route?.params?.get?.('practice') : null;
-  return param === '1' || param === 'true';
-};
-const setPracticeMode = (id, on) => { if (id) practiceModes.set(id, Boolean(on)); };
-const recordPracticePick = (id, label, source = 'host') => {
-  const clean = String(label ?? '').trim().slice(0, 200);
-  if (id && clean) practicePicks.set(id, { label: clean, source });
-};
-const clearPracticePick = (id) => { if (id) practicePicks.delete(id); };
+const previewStore = typeof appletPreview !== 'undefined' ? appletPreview.createPreviewStore() : null;
+const appletRouteDecisionId = () => (typeof appletPreview !== 'undefined'
+  ? appletPreview.resolveAppletDecisionId(typeof route !== 'undefined' ? route : null, { decisionOf, pageOf, queue: view?.queue })
+  : null);
+const appletPreviewFor = (id) => (typeof appletPreview !== 'undefined'
+  ? appletPreview.appletPreviewFor(id, typeof route !== 'undefined' ? route : null, { decisionOf, pageOf, queue: view?.queue })
+  : null);
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
   if (!receipt || receipt.pending || receipt.error || !d) return false;
@@ -1466,7 +1414,7 @@ async function fetchItem(id, force = false) {
       if (row.kind === 'decision') {
         reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
         const key = row.id ?? id;
-        if (view?.decisions && key in view.decisions && (reconciled || decisionState(view.decisions[key]) !== decisionState(row))) {
+        if (reconciled && view?.decisions && key in view.decisions) {
           view.decisions[key] = row;
         }
       }
@@ -1717,27 +1665,9 @@ function answer(card, label, head) {
 // A custom block's frame runs code we did not write, so its taps are dropped; the frames drawing the
 // drive's own kinds run kinds.js, so a tap from one of them answers as a tap on the card would.
 addEventListener('message', (e) => {
+  if (appletPreview.handleAppletMessage(e, previewStore, () => renderPage())) return;
   const msg = e.data;
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.type === 'ccu:applet-height' || msg.type === 'ccu:applet-practice') {
-    const frame = document.querySelector('iframe.applet-frame');
-    if (!frame || frame.contentWindow !== e.source) return;
-    const decId = frame.dataset.appletFrame;
-    if (!decId) return;
-    if (msg.type === 'ccu:applet-height') {
-      const h = Math.round(Number(msg.height));
-      if (Number.isFinite(h) && h >= 280) {
-        const clamped = Math.min(2400, Math.max(280, h));
-        appletHeights.set(frame.dataset.key, clamped);
-        frame.style.height = `${clamped}px`;
-      }
-    } else if (typeof msg.label === 'string' && msg.label.trim()) {
-      recordPracticePick(decId, msg.label, 'applet');
-      renderPage();
-    }
-    return;
-  }
-  if (msg.type !== 'cc-ui:answer' || typeof msg.id !== 'string') return;
+  if (msg?.type !== 'cc-ui:answer' || typeof msg.id !== 'string') return;
   const page = [...document.querySelectorAll('cc-page')].find((el) => el.shadowRoot?.querySelector(`iframe[data-cc-frame="${CSS.escape(msg.id)}"]`)?.contentWindow === e.source);
   if (page?.doc?.blocks?.some((b) => b.id === msg.id && isDrive(b))) answer(msg.card, msg.label);
 });
@@ -2013,100 +1943,52 @@ function choices(item) {
   }).join('')}</div>${actionReceipt(item.id)}${outcome}${supersededNote}</section>`;
 }
 
-function exitPreviewHref() {
-  const [path, query = ''] = (location.hash.slice(1) || '/queue').split('?');
-  const params = new URLSearchParams(query);
-  params.delete('applet');
-  params.delete('practice');
-  return `#${path}${params.size ? `?${params}` : ''}`;
-}
-
 function decisionPreviewHTML(item, preview, { story = '', showThread = true } = {}) {
   const decId = item.id;
   if (preview.error) {
-    const fallback = focusCard(item, false, true);
-    return `<section class="applet-refused" data-key="applet-refused-${esc(decId)}" role="alert"><div><strong>Applet preview blocked</strong><p>${esc(preview.error)}</p></div><a class="subtle-button" href="${esc(exitPreviewHref())}">Exit preview</a></section>${fallback}${story}`;
+    return appletPreview.renderAppletPreview({
+      item,
+      preview,
+      store: previewStore,
+      route,
+      fallbackHtml: `${focusCard(item, false, true)}${story}`,
+      driveKey: view?.drive ?? '',
+    });
   }
   const decision = decisionOf(decId);
-  const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
-  const options = item.options ?? decision?.options ?? [];
-  const recommended = block?.recommended ?? null;
-  const practiceOn = isPracticeMode(decId);
-  const practicePick = practicePicks.get(decId) ?? null;
   const receipt = receipts.get(decId);
   const reopened = Boolean(receipt?.undone);
   const busy = Boolean(receipt && !receipt.error && !reopened);
-  const closed = !reopened && decision && !decision.open;
-  const superseded = closed ? supersededAnswers.get(decId) : null;
-  const frameKey = `applet-${token(`${decId}|${preview.url}`)}`;
-  const customHeight = appletHeights.get(frameKey);
-  const showKbd = options.length <= 9;
-  const choiceButton = (label, i) => {
-    const detail = block?.options?.find((o) => o.label === label);
-    const rec = label === recommended;
-    const realChosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    const isPracticePicked = practicePick?.label === label;
-    const explored = !practiceOn && practicePick?.source === 'applet' && practicePick.label === label && !closed;
-    const actionAttr = practiceOn
-      ? `data-practice-pick="${esc(decId)}" data-value="${esc(label)}"`
-      : `data-answer="${esc(decId)}" data-value="${esc(label)}" data-confirm="1"${busy || closed ? ' disabled' : ''}`;
-    const cls = [
-      'choice',
-      'preview-choice',
-      rec ? 'recommended' : '',
-      !practiceOn && realChosen ? 'chosen' : '',
-      practiceOn && isPracticePicked ? 'practice-chosen' : '',
-      explored ? 'explored' : '',
-    ].filter(Boolean).join(' ');
-    const badge = practiceOn && isPracticePicked
-      ? '<span class="practice-tag">Practice pick · not sent</span>'
-      : practiceOn && realChosen
-        ? '<span class="recorded-tag">Real recorded answer</span>'
-        : explored
-          ? '<span class="explored-tag">Practice pick in applet</span>'
-          : '';
-    return `<button type="button" class="${cls}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
-  };
-  const filterQuery = (appletFilters.get(decId) ?? '').trim().toLowerCase();
-  let controlsHTML = '';
-  if (options.length <= 5) {
-    controlsHTML = `<div class="preview-choices">${options.map((label, i) => choiceButton(label, i)).join('')}</div>`;
-  } else {
-    const spotlight = [];
-    const addSpot = (label) => { if (label && options.includes(label) && !spotlight.includes(label)) spotlight.push(label); };
-    if (closed && decision?.answer) addSpot(decision.answer);
-    if (practicePick?.label) addSpot(practicePick.label);
-    if (recommended) addSpot(recommended);
-    if (!spotlight.length && options.length) addSpot(options[0]);
-    const allButtons = options.map((label, i) => {
-      const hidden = filterQuery && !label.toLowerCase().includes(filterQuery) ? ' hidden' : '';
-      return `<div class="preview-drawer-item" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i)}</div>`;
-    }).join('');
-    controlsHTML = `<div class="preview-spotlight">${spotlight.map((label) => choiceButton(label, options.indexOf(label))).join('')}</div><details class="preview-option-drawer" data-key="preview-drawer-${esc(decId)}"><summary class="preview-drawer-toggle">Choose from all ${options.length} options</summary><div class="preview-drawer-body"><div class="preview-filter-wrap"><label class="sr-only" for="filter-${token(decId)}">Filter options</label><input id="filter-${token(decId)}" class="preview-filter" type="search" placeholder="Filter ${options.length} options…" data-preview-filter="${esc(decId)}" value="${esc(appletFilters.get(decId) ?? '')}"></div><div class="preview-choices preview-drawer-list">${allButtons}</div></div></details>`;
-  }
+  const closed = Boolean(!reopened && decision && !decision.open);
+  const recordedAnswer = closed ? (decision?.answer ?? null) : (receipt?.saved ? receipt.label : null);
+  const practiceOn = appletPreview.isPracticeMode(previewStore, decId, route);
   const undoButton = canUndo(decision) ? ` <button type="button" class="text-button" data-undo="${esc(decId)}"${busy ? ' disabled' : ''}>Undo <kbd>u</kbd></button>` : '';
-  const outcome = closed && decision.answer
+  const outcomeHtml = closed && decision.answer
     ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${practiceOn ? ' <span class="muted">(real recorded answer)</span>' : undoButton}</p>`
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  const supersededNote = !practiceOn && superseded && decision?.answer === superseded.recorded
-    ? `<p class="superseded-note" role="status">Recorded choice is <strong>${esc(superseded.recorded)}</strong> (answered earlier; your tap “${esc(superseded.attempted)}” did not overwrite it).</p>`
-    : '';
-  const practiceBanner = practicePick
-    ? `<div class="practice-banner" role="status"><strong>Practice pick · ${esc(practicePick.label)}</strong> — ${practicePick.source === 'applet' ? 'selected inside applet, ' : 'local only, '}never sent to ccu. <button type="button" class="text-button" data-practice-clear="${esc(decId)}">Clear practice pick</button></div>`
-    : '';
   const doc = decision?.doc ? { ...decision.doc, blocks: (decision.doc.blocks ?? []).filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${decId}|`))) } : null;
   const docHtml = docPage(doc, `story-${decId}`, { choices: false });
-  const original = docHtml || story
-    ? `<details class="preview-original" data-key="preview-orig-${esc(decId)}"><summary>Original card details</summary><div class="preview-original-body">${docHtml ? `<div class="card-story">${docHtml}</div>` : ''}${story}</div></details>`
-    : '';
-  const modeNote = practiceOn
-    ? 'Local only — picks below are marked Practice and never sent to ccu'
-    : closed
-      ? 'Recorded decision'
-      : 'Sends to ccu · waits for confirmation';
-  return `<div class="applet-preview" data-key="applet-preview-${esc(decId)}"><div class="applet-bar"><div class="applet-bar-id"><span class="applet-badge">Applet preview</span><span class="applet-origin" title="${esc(preview.url)}">${esc(preview.host)} · sandboxed</span></div><div class="applet-bar-actions"><div class="applet-mode-switch" role="group" aria-label="Answer mode"><button type="button" class="mode-pill ${!practiceOn ? 'active' : ''}" data-preview-mode="real" data-preview-id="${esc(decId)}" aria-pressed="${!practiceOn}">Real answer</button><button type="button" class="mode-pill practice ${practiceOn ? 'active' : ''}" data-preview-mode="practice" data-preview-id="${esc(decId)}" aria-pressed="${practiceOn}">Practice picks</button></div><a class="applet-link" href="${esc(preview.url)}" target="_blank" rel="noopener noreferrer">Open applet ↗</a><a class="applet-link" href="${esc(exitPreviewHref())}">Exit preview</a></div></div><section class="applet-stage" aria-label="Sandboxed decision applet"><div class="applet-stage-head"><span class="applet-badge practice">Practice frame</span><span class="applet-stage-note">Isolated · clicks here never write to ccu</span></div><iframe class="applet-frame" data-key="${esc(frameKey)}" data-applet-frame="${esc(decId)}" data-preserve src="${esc(preview.url)}" sandbox="${esc(preview.sandbox)}" referrerpolicy="no-referrer" title="${esc(`Decision applet preview: ${item.title || 'Decision'}`)}"${customHeight ? ` style="height:${customHeight}px"` : ''}></iframe></section><section class="applet-answer-card ${practiceOn ? 'practice-mode' : 'live-mode'}" data-key="choices-${esc(decId)}" aria-label="${practiceOn ? 'Practice picks' : 'Your call'}"><div class="applet-answer-head"><span class="applet-badge ${practiceOn ? 'practice' : 'live'}">${practiceOn ? 'Practice picks · not sent' : 'Your call · Real answer'}</span><span class="applet-answer-note">${esc(modeNote)}</span></div>${controlsHTML}${practiceBanner}${practiceOn ? '' : actionReceipt(decId)}${outcome}${supersededNote}</section>${original}${showThread ? thread(decId, item.title || '') : ''}</div>`;
+  return appletPreview.renderAppletPreview({
+    item,
+    decision,
+    preview,
+    store: previewStore,
+    route,
+    busy,
+    closed,
+    recordedAnswer,
+    picked: closed ? decision?.picked : null,
+    superseded: closed ? supersededAnswers.get(decId) : null,
+    receiptHtml: actionReceipt(decId),
+    outcomeHtml,
+    allowDigitHints: true,
+    inline,
+    originalHtml: `${docHtml ? `<div class="card-story">${docHtml}</div>` : ''}${story}`,
+    footerHtml: showThread ? thread(decId, item.title || '') : '',
+    driveKey: view?.drive ?? '',
+  });
 }
 
 function composer(id, general = false) {
@@ -3922,12 +3804,7 @@ document.addEventListener('click', (event) => {
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
-  const previewMode = event.target.closest('[data-preview-mode]');
-  if (previewMode) { setPracticeMode(previewMode.dataset.previewId, previewMode.dataset.previewMode === 'practice'); renderPage(); return; }
-  const practicePickBtn = event.target.closest('[data-practice-pick]');
-  if (practicePickBtn) { recordPracticePick(practicePickBtn.dataset.practicePick, practicePickBtn.dataset.value, 'host'); renderPage(); return; }
-  const practiceClear = event.target.closest('[data-practice-clear]');
-  if (practiceClear) { clearPracticePick(practiceClear.dataset.practiceClear); renderPage(); return; }
+  if (appletPreview.handleAppletClick(event, previewStore, () => renderPage())) return;
   const answer = event.target.closest('[data-answer]');
   if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head, confirm: answer.dataset.confirm === '1' }); return; }
   const undo = event.target.closest('[data-undo]');
@@ -3994,20 +3871,7 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('input', (event) => {
-  const filter = event.target.closest('[data-preview-filter]');
-  if (filter) {
-    const id = filter.dataset.previewFilter;
-    const raw = filter.value;
-    appletFilters.set(id, raw);
-    const q = raw.trim().toLowerCase();
-    const drawer = filter.closest('.preview-option-drawer');
-    if (drawer) {
-      for (const row of drawer.querySelectorAll('.preview-drawer-item')) {
-        row.hidden = Boolean(q && !(row.dataset.optionLabel ?? '').includes(q));
-      }
-    }
-    return;
-  }
+  if (appletPreview.handleAppletInput(event, previewStore)) return;
   const form = event.target.closest('[data-ask]');
   if (form) {
     drafts.set(form.dataset.ask || 'general', event.target.value);
@@ -4063,25 +3927,15 @@ document.addEventListener('keydown', (event) => {
   if (event.key === '/') { event.preventDefault(); openComposer(route.page === 'item' ? route.id : pageDec || item?.id || ''); return; }
   if (event.key === 'j' || event.key === 'k') { if (isQueuePage()) event.preventDefault(); step(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
+  const preview = item ? appletPreviewFor(item.id) : null;
+  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletKeydown(event, { item, preview, store: previewStore, route, onUpdate: () => { if (typeof renderPage === 'function') renderPage(); }, allowDigitPractice: true })) return;
   if (event.key === 'u') {
-    if (item && appletPreviewFor(item.id)?.url && isPracticeMode(item.id)) {
-      if (practicePicks.has(item.id)) { event.preventDefault(); clearPracticePick(item.id); if (typeof renderPage === 'function') renderPage(); }
-      return;
-    }
     const picked = [item?.id, lastAnswer?.id];
     const id = picked.find((x) => x && (canUndo(decisionOf(x)) || receipts.get(x)?.saved));
     if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
-  const previewing = Boolean(item && appletPreviewFor(item.id)?.url);
-  if (previewing && isPracticeMode(item.id)) {
-    if (/^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
-      event.preventDefault();
-      recordPracticePick(item.id, item.options[Number(event.key) - 1], 'host');
-      if (typeof renderPage === 'function') renderPage();
-    }
-    return;
-  }
+  const previewing = Boolean(preview?.url);
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
