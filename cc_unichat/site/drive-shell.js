@@ -254,14 +254,13 @@ const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const decisionCardSigs = new Map();
-const decisionOptionSigs = new Map();
 const programmaticOpen = new WeakMap();
 const previewStore = appletPreview.createPreviewStore();
 const PREVIEW_HANDOFF_KEY = 'ccuPreviewHandoff';
 const RETURN_STATE_KEY = 'ccuReturnLink';
 let pendingPreviewRestore = null;
 let pendingReturn = null;
-let boundBareApplet = null;
+let pinnedBarePreview = null;
 let savedScrollRestoration = null;
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
@@ -831,6 +830,12 @@ function releasePreviewScrollRestoration() {
   savedScrollRestoration = null;
 }
 
+function decisionTitle(item, dec = item ? decisionOf(item.id) : null) {
+  if (!item?.id) return null;
+  const change = item.change ? changeOf(item.change) : null;
+  return String(change ? (change.title || item.title) : (dec?.title ?? item.title ?? '')).trim();
+}
+
 function decisionOptionsSignature(item, dec = item ? decisionOf(item.id) : null) {
   if (!item?.id) return null;
   const options = (item.options?.length ? item.options : (dec?.options ?? [])).map((o) => String(o ?? ''));
@@ -839,9 +844,7 @@ function decisionOptionsSignature(item, dec = item ? decisionOf(item.id) : null)
 
 function decisionCardSignature(item, dec = item ? decisionOf(item.id) : null) {
   if (!item?.id) return null;
-  const change = item.change ? changeOf(item.change) : null;
-  const title = String(change ? (change.title || item.title) : (dec?.title ?? item.title ?? '')).trim();
-  return JSON.stringify([title, decisionOptionsSignature(item, dec)]);
+  return JSON.stringify([decisionTitle(item, dec), decisionOptionsSignature(item, dec)]);
 }
 
 function setDetailsOpen(el, open) {
@@ -861,27 +864,28 @@ function pinnedPreviewDecisionId() {
   if (route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) return null;
   const routeApplet = route.params.get('applet');
   const routeDrive = route.params.get('drive');
-  const saved = history.state?.[PREVIEW_HANDOFF_KEY];
   if (
-    saved
-    && typeof saved === 'object'
-    && typeof saved.decId === 'string'
-    && saved.decId
-    && saved.applet === routeApplet
-    && (routeDrive == null || saved.drive == null || routeDrive === saved.drive)
-    && (!view || saved.drive == null || view.drive === saved.drive)
+    pinnedBarePreview
+    && pinnedBarePreview.applet === routeApplet
+    && (routeDrive == null || pinnedBarePreview.drive == null || routeDrive === pinnedBarePreview.drive)
+    && (!view || pinnedBarePreview.drive == null || view.drive === pinnedBarePreview.drive)
   ) {
-    return saved.decId;
-  }
-  if (
-    boundBareApplet
-    && boundBareApplet.applet === routeApplet
-    && (routeDrive == null || boundBareApplet.drive == null || routeDrive === boundBareApplet.drive)
-    && (!view || boundBareApplet.drive == null || view.drive === boundBareApplet.drive)
-  ) {
-    return boundBareApplet.decId;
+    return pinnedBarePreview.decId;
   }
   return null;
+}
+
+function pinBareHistoryState(decId) {
+  if (!decId || route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) return;
+  try {
+    const base = history.state && typeof history.state === 'object' ? { ...history.state } : {};
+    base[PREVIEW_HANDOFF_KEY] = {
+      decId,
+      drive: view?.drive ?? route.params.get('drive') ?? null,
+      applet: route.params.get('applet'),
+    };
+    history.replaceState(base, '');
+  } catch {}
 }
 
 function clearSavedCardState(decId, keepBarePin = false) {
@@ -904,12 +908,16 @@ function clearSavedCardState(decId, keepBarePin = false) {
   } catch {}
 }
 
-function invalidateDecisionCardState(decId, { clearReturn = false } = {}) {
+function invalidateDecisionCardState(decId, { clearReturn = false, keepFocused = false } = {}) {
   if (!decId) return;
   previewStore.practiceModes.delete(decId);
   previewStore.practicePicks.delete(decId);
   previewStore.filters.delete(decId);
+  const focused = keepFocused ? decisionUi.get(decId)?.focused ?? null : null;
   decisionUi.delete(decId);
+  if (focused) {
+    decisionUi.set(decId, { focused, filter: '', showAll: false, compared: new Set(), askOpen: false, leadCite: null });
+  }
   askDrafts.delete(decId);
   if (pendingPreviewRestore?.decId === decId) clearPendingPreviewRestore(pendingPreviewRestore, true);
   if (clearReturn && pendingReturn?.decId === decId) clearPendingReturn();
@@ -930,16 +938,17 @@ function syncDecisionCardIdentity(ctx) {
   if (!ctx?.item?.id) return;
   const decId = ctx.item.id;
   const dec = decisionOf(decId);
-  const sig = decisionCardSignature(ctx.item, dec);
-  const optSig = decisionOptionsSignature(ctx.item, dec);
-  if (!sig) return;
-  const prevSig = decisionCardSigs.get(decId);
-  const prevOptSig = decisionOptionSigs.get(decId);
-  if (prevSig && prevSig !== sig) {
-    invalidateDecisionCardState(decId, { clearReturn: Boolean(prevOptSig && prevOptSig !== optSig) });
+  const title = decisionTitle(ctx.item, dec);
+  const options = decisionOptionsSignature(ctx.item, dec);
+  const sig = JSON.stringify([title, options]);
+  const prev = decisionCardSigs.get(decId);
+  if (prev && prev.sig !== sig) {
+    invalidateDecisionCardState(decId, {
+      clearReturn: Boolean(prev.options && prev.options !== options),
+      keepFocused: prev.title === title,
+    });
   }
-  decisionCardSigs.set(decId, sig);
-  decisionOptionSigs.set(decId, optSig);
+  decisionCardSigs.set(decId, { sig, title, options });
 }
 
 function clearPendingPreviewRestore(pending = pendingPreviewRestore, force = false) {
@@ -1053,18 +1062,29 @@ function restorePreviewHandoffState(fromHistory = false) {
   const routeDrive = route.params.get('drive');
   if (routeDrive != null && saved.drive != null && routeDrive !== saved.drive) return;
   if (view && saved.drive != null && view.drive !== saved.drive) return;
+  const isTraversal = fromHistory || isHistoryTraversal();
+  if (isTraversal && route.page === 'queue' && !queueTargetId() && routeApplet != null) {
+    pinnedBarePreview = { decId: saved.decId, drive: saved.drive ?? null, applet: routeApplet };
+  }
   const liveDec = view && !refreshing ? decisionOf(saved.decId) : null;
   const liveItem = liveDec ? { id: liveDec.id, title: liveDec.title, options: liveDec.options, change: liveDec.change } : null;
-  const liveSig = liveItem ? decisionCardSignature(liveItem, liveDec) : null;
+  const liveTitle = liveItem ? decisionTitle(liveItem, liveDec) : null;
   const liveOptSig = liveItem ? decisionOptionsSignature(liveItem, liveDec) : null;
+  const liveSig = liveItem ? JSON.stringify([liveTitle, liveOptSig]) : null;
   if (saved.cardSig && liveSig && saved.cardSig !== liveSig) {
     invalidateDecisionCardState(saved.decId, { clearReturn: Boolean(saved.optionsSig && liveOptSig && saved.optionsSig !== liveOptSig) });
-    decisionCardSigs.set(saved.decId, liveSig);
-    decisionOptionSigs.set(saved.decId, liveOptSig);
+    decisionCardSigs.set(saved.decId, { sig: liveSig, title: liveTitle, options: liveOptSig });
     return;
   }
-  if (typeof saved.cardSig === 'string' && saved.cardSig) decisionCardSigs.set(saved.decId, saved.cardSig);
-  if (typeof saved.optionsSig === 'string' && saved.optionsSig) decisionOptionSigs.set(saved.decId, saved.optionsSig);
+  if (typeof saved.cardSig === 'string' && saved.cardSig) {
+    let savedTitle = null;
+    try { savedTitle = JSON.parse(saved.cardSig)[0]; } catch {}
+    decisionCardSigs.set(saved.decId, {
+      sig: saved.cardSig,
+      title: typeof savedTitle === 'string' ? savedTitle : null,
+      options: typeof saved.optionsSig === 'string' && saved.optionsSig ? saved.optionsSig : null,
+    });
+  }
   if (routeApplet != null) {
     if (typeof saved.practiceMode === 'boolean') {
       appletPreview.setPracticeMode(previewStore, saved.decId, saved.practiceMode);
@@ -1078,7 +1098,6 @@ function restorePreviewHandoffState(fromHistory = false) {
     }
   }
   if (route.page === 'queue' && !route.id && !route.params.get('focus')) focusId = saved.decId;
-  const isTraversal = fromHistory || isHistoryTraversal();
   const scrollY = isTraversal && Number.isFinite(saved.scrollY) && saved.scrollY > 0
     ? Math.round(saved.scrollY)
     : 0;
@@ -2287,10 +2306,13 @@ function render() {
   }
   applyPendingPreviewRestore(ctx);
   if (ctx?.item?.id && route.page === 'queue' && !queueTargetId() && route.params.has('applet')) {
-    boundBareApplet = { decId: ctx.item.id, drive: view.drive, applet: route.params.get('applet') };
-    if (!refreshing && !history.state?.[PREVIEW_HANDOFF_KEY]) savePreviewHandoffState();
+    if (!refreshing) {
+      if (ctx.fromQueue && decisionOf(ctx.item.id)?.open !== false) pinnedBarePreview = null;
+      const saved = history.state?.[PREVIEW_HANDOFF_KEY];
+      if (!saved || (saved.decId && saved.decId !== ctx.item.id)) pinBareHistoryState(ctx.item.id);
+    }
   } else if (route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) {
-    boundBareApplet = null;
+    pinnedBarePreview = null;
   }
   syncBoundUndo(ctx, main);
   if (activeFilter) {
@@ -3020,6 +3042,7 @@ window.addEventListener('hashchange', () => {
   for (const [id, item] of fetchedItems) {
     if (item === 'error') fetchedItems.delete(id);
   }
+  pinnedBarePreview = null;
   restorePreviewHandoffState(true);
   if (
     route.page === 'queue'
@@ -3137,7 +3160,7 @@ document.addEventListener('focusout', (event) => {
 function switchDrive(targetDrive) {
   evidenceNavSeq += 1;
   clearPendingReturn();
-  boundBareApplet = null;
+  pinnedBarePreview = null;
   deferredClassic = null;
   hideCitation(true);
   clearKbdFeedback();

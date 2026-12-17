@@ -26217,6 +26217,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
             fx = fixtures[name]
             is_mobile = mobile
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Page.bringToFront", {}, session)
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
             await devtools.call(
                 "Emulation.setTouchEmulationEnabled",
@@ -26540,7 +26541,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
             )
 
             # Verify draft does not leak into another tab opened on the same URL.
-            tab2 = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            tab2 = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
             sess2 = (await devtools.call("Target.attachToTarget", {"targetId": tab2, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=sess2)
             await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, sess2)
