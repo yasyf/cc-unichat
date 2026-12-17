@@ -3714,6 +3714,7 @@ window.addEventListener('hashchange', () => {
   hideCitation(true);
   $('#mobile-sheet').close();
   for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
+  choicePointer.pos = choicePointer.stale = choicePointer.press = null;
   scrolls.set(lastHash, window.scrollY);
   route = readRoute();
   lastHash = location.hash;
