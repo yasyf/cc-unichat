@@ -1058,7 +1058,46 @@ html[data-shell="drive"] .app-shell {
   }
 
   .ds-answered-fold {
-    display: none;
+    min-width: 0;
+    margin-top: 0;
+    padding-top: 4px;
+  }
+
+  .ds-answered-fold > summary {
+    min-height: 44px;
+    padding: 8px 6px;
+  }
+
+  .ds-answered-list .ds-nav-item {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    border-radius: 10px;
+    padding: 8px 12px;
+  }
+
+  .ds-answered-list .ds-nav-title {
+    max-width: none;
+  }
+
+  .ds-answered-list .ds-nav-meta {
+    margin: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ds-receipt {
+    padding: 6px 12px;
+    gap: 4px 8px;
+  }
+
+  .ds-receipt-actions .text-button {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0;
+    font-size: 13px;
+    font-weight: 600;
   }
 
   .ds-card {

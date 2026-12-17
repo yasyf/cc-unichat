@@ -235,7 +235,6 @@ const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
 const decisionSeenGen = new Map();
 const receipts = new Map();
-const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
@@ -367,28 +366,17 @@ function queueTargetId() {
   return route.page === 'queue' ? (route.id || route.params.get('focus')) : route.params.get('focus');
 }
 
-function pinClosedSlot(id, prevList, drive) {
-  if (!id || answeredSlots.has(id)) return;
-  const idx = prevList.findIndex((q) => q.id === id);
-  if (idx >= 0) answeredSlots.set(id, { item: prevList[idx], index: idx, drive });
-}
-
-function visibleQueueItems() {
+function waitingQueueItems() {
   if (!view) return [];
-  const open = view.queue ?? [];
-  const openIds = new Set(open.map((q) => q.id));
-  const merged = [...open];
-  const activeId = queueTargetId() || focusId;
-  const kept = [...answeredSlots.entries()]
-    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id)))
-    .sort(([, a], [, b]) => a.index - b.index);
-  for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
-  return merged;
+  return (view.queue ?? []).filter((q) => {
+    const dec = decisionOf(q.id);
+    return !dec || dec.open;
+  });
 }
 
 function activeDecisionContext() {
   if (!view) return null;
-  const list = visibleQueueItems();
+  const list = waitingQueueItems();
   if (route.page === 'item' && route.id) {
     const fromList = list.find((q) => q.id === route.id || q.change === route.id);
     if (fromList) {
@@ -436,13 +424,22 @@ function activeDecisionContext() {
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
     }
   }
-  const picked = list.find((q) => q.id === focusId) ?? list[0] ?? null;
-  if (!picked) {
+  const picked = list.find((q) => q.id === focusId) ?? null;
+  if (picked) {
+    focusId = picked.id;
+    return { item: picked, index: list.indexOf(picked), total: list.length, fromQueue: true };
+  }
+  const focusedDec = focusId ? view.decisions?.[focusId] : null;
+  if (focusedDec) {
+    return { item: { id: focusedDec.id, kind: focusedDec.change ? 'change' : 'decision', title: focusedDec.title, options: focusedDec.options, change: focusedDec.change }, index: -1, total: list.length, fromQueue: false };
+  }
+  const first = list[0] ?? null;
+  if (!first) {
     focusId = null;
     return null;
   }
-  focusId = picked.id;
-  return { item: picked, index: list.indexOf(picked), total: list.length, fromQueue: true };
+  focusId = first.id;
+  return { item: first, index: 0, total: list.length, fromQueue: true };
 }
 
 function previewParamsFor(id, baseParams) {
@@ -476,7 +473,7 @@ function activeAppletPreview(id) {
   return appletPreview.appletPreviewFor(id, route, {
     decisionOf,
     pageOf,
-    queue: visibleQueueItems(),
+    queue: waitingQueueItems(),
     activeId: id,
   });
 }
@@ -522,7 +519,7 @@ function renderHeader() {
     const secs = switching.elapsedSec;
     stateHtml = `<span class="ds-state-refresh">${secs >= 1 ? `Still opening ${esc(switching.title)} · ${secs} s…` : `Opening ${esc(switching.title)}…`}</span>`;
   } else if (view) {
-    const qItems = view.queue ?? [];
+    const qItems = waitingQueueItems();
     const decCount = qItems.filter((i) => i.kind !== 'change').length;
     const prCount = qItems.filter((i) => i.kind === 'change').length;
     const liveRuns = (view.runs ?? []).filter((r) => r.live).length;
@@ -580,8 +577,8 @@ function renderNav(ctx) {
     body.classList.add('ds-body-single');
     return;
   }
-  const list = visibleQueueItems();
-  const answered = Object.values(view.decisions ?? {}).filter((d) => d && !d.open && d.answer && !list.some((q) => q.id === d.id));
+  const list = waitingQueueItems();
+  const answered = Object.values(view.decisions ?? {}).filter((d) => d && !d.open && d.answer);
   if (!list.length && !answered.length) {
     nav.hidden = true;
     nav.innerHTML = '';
@@ -590,32 +587,33 @@ function renderNav(ctx) {
   }
   nav.hidden = false;
   body.classList.remove('ds-body-single');
+  const answeredOpen = $('.ds-answered-fold', nav)?.open ?? false;
   const rowsHtml = list.map((q) => {
     const dec = decisionOf(q.id);
     const rec = receipts.get(q.id);
     const selected = ctx?.item?.id === q.id;
     const title = q.kind === 'change' ? formatPrTitle(q.title) : cleanLabel(q.title, 'Decision');
     const optCount = (q.options ?? dec?.options ?? []).length;
-    let meta = q.kind === 'change' ? 'PR approval' : `${optCount} ${optCount === 1 ? 'option' : 'options'}`;
-    let metaCls = '';
-    if (rec?.phase === 'saving') { meta = 'Saving…'; }
-    else if (rec?.phase === 'confirming') { meta = 'Confirming…'; }
-    else if (rec?.phase === 'uncertain') { meta = rec.checking ? 'Checking status…' : 'Status uncertain'; }
-    else if (rec?.phase === 'undoing') { meta = 'Undoing…'; }
-    else if (rec?.phase === 'conflict') { meta = `Recorded: ${rec.recorded}`; metaCls = 'answered'; }
-    else if (dec && !dec.open && dec.answer) { meta = `Answered: ${dec.answer}`; metaCls = 'answered'; }
-    return `<li data-key="nav-${esc(q.id)}"><a href="${esc(decisionHref(q.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta ${metaCls}">${esc(meta)}</span></a></li>`;
+    const meta = rec?.phase === 'saving'
+      ? 'Saving…'
+      : rec?.phase === 'confirming'
+        ? 'Confirming…'
+        : rec?.phase === 'uncertain'
+          ? (rec.checking ? 'Checking status…' : 'Status uncertain')
+          : rec?.phase === 'undoing'
+            ? 'Undoing…'
+            : (q.kind === 'change' ? 'PR approval' : `${optCount} ${optCount === 1 ? 'option' : 'options'}`);
+    return `<li data-key="nav-${esc(q.id)}"><a href="${esc(decisionHref(q.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta">${esc(meta)}</span></a></li>`;
   }).join('');
 
   const answeredHtml = answered.length
-    ? `<details class="ds-answered-fold" data-key="ds-answered"><summary><span>Answered</span><span>${answered.length}</span></summary><div class="ds-answered-list">${answered.map((d) => {
+    ? `<details class="ds-answered-fold" data-key="ds-answered"${answeredOpen ? ' open' : ''}><summary><span>Answered</span><span>${answered.length}</span></summary><div class="ds-answered-list">${answered.map((d) => {
       const selected = ctx?.item?.id === d.id;
       return `<a href="${esc(itemDecisionHref(d.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(cleanLabel(d.title, 'Decision'))}</span><span class="ds-nav-meta answered">${esc(d.answer)}</span></a>`;
     }).join('')}</div></details>`
     : '';
 
-  const openCount = (view.queue ?? []).length;
-  nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
+  nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${list.length}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
   const navList = $('.ds-nav-list', nav);
   const selectedChip = navList && $('.ds-nav-item.selected', navList);
   if (selectedChip && window.innerWidth <= 720 && navList.scrollWidth > navList.clientWidth) {
@@ -774,7 +772,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   if (index >= 0 && total > 0) posParts.push(`<span class="ds-meta-pos">${change ? 'PR' : 'Decision'} ${index + 1} of ${total}</span>`);
   else posParts.push(`<span class="ds-meta-pos">${closed ? 'Answered decision' : (change ? 'PR approval' : 'Decision')}</span>`);
   if (options.length) posParts.push(`<span>${options.length} ${options.length === 1 ? 'option' : 'options'}</span>`);
-  if (item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
+  if (!closed && item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
 
   const headAttr = change?.head ? ` data-head="${esc(change.head)}"` : '';
   const openQueue = view?.queue ?? [];
@@ -1363,10 +1361,7 @@ async function fetchItem(id, force = false) {
       fetchedItems.set(id, row);
       if (row.kind === 'decision') {
         if (view?.decisions && id in view.decisions) {
-          if (!row.open && view.queue) {
-            if (id === (queueTargetId() || focusId)) pinClosedSlot(id, visibleQueueItems(), view.drive);
-            view.queue = view.queue.filter((q) => q.id !== id);
-          }
+          if (!row.open && view.queue) view.queue = view.queue.filter((q) => q.id !== id);
           view.decisions[id] = { ...view.decisions[id], ...row };
         }
         reconcileDecisionReceipt(id, row);
@@ -1426,7 +1421,6 @@ async function submitAnswer(decId, label, head) {
   const dec = decisionOf(decId);
   if (dec && !dec.open && prior?.phase !== 'undone') return false;
 
-  pinClosedSlot(decId, visibleQueueItems(), view?.drive);
   const rec = { phase: 'saving', label, decision: true };
   pendingFocus = { decId, kind: 'answer', value: label };
   receipts.set(decId, rec);
@@ -1608,8 +1602,6 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (!('history' in message) && !view) return;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const isSnapshot = 'history' in message;
-  const prevView = view;
-  const prevList = prevView ? visibleQueueItems() : [];
   const next = applyView(isSnapshot ? null : view, message.view);
   if (message.view?.decisions) {
     for (const [did, val] of Object.entries(message.view.decisions)) {
@@ -1620,21 +1612,7 @@ function handleStreamMessage(sourceSeq, message, metric) {
   switching = null;
   refreshing = false;
   staleAsOf = null;
-  if (prevView && next && prevView.drive === next.drive) {
-    const nextOpenIds = new Set((next.queue ?? []).map((q) => q.id));
-    const targetId = queueTargetId() || focusId;
-    if (targetId && !nextOpenIds.has(targetId)) {
-      const dec = next.decisions?.[targetId] ?? fetchedItems.get(targetId);
-      if (dec && !dec.open) pinClosedSlot(targetId, prevList, next.drive);
-    }
-  }
   view = next;
-  for (const q of view?.queue ?? []) {
-    const r = receipts.get(q.id);
-    if (!r || !UNRESOLVED_PHASES.has(r.phase)) {
-      answeredSlots.delete(q.id);
-    }
-  }
   if (metric && !metric.to) metric.to = view.drive;
   if (view.drives) knownDrives = view.drives;
   streamDrive = view.drive;
@@ -1747,7 +1725,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
 }
 
 function stepDecision(delta) {
-  const list = visibleQueueItems();
+  const list = waitingQueueItems();
   if (list.length < 2) return;
   const idx = list.findIndex((q) => q.id === focusId);
   const next = list[Math.max(0, Math.min(list.length - 1, (idx === -1 ? 0 : idx) + delta))];
