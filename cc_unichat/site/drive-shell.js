@@ -1606,7 +1606,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows) {
+  if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows && !itemFetchSeq.has(pageId)) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -2462,7 +2462,9 @@ function markStalePages(patch, isSnapshot) {
   if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
   for (const [pid, item] of fetchedItems) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
-    if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+    if ((item === null && isSnapshot) || (item?.kind === 'page' && (isSnapshot || hasBoundRows(item)))) {
+      stalePages.add(pid);
+    }
   }
 }
 
