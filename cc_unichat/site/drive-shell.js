@@ -768,6 +768,36 @@ function clearPendingPreviewRestore(pending = pendingPreviewRestore, force = fal
   if (force || (!pending.originalOpen && !pending.drawerOpen)) pendingPreviewRestore = null;
 }
 
+function isHistoryTraversal() {
+  const nav = typeof performance !== 'undefined' ? performance.getEntriesByType?.('navigation')?.[0] : null;
+  if (nav?.type) return nav.type === 'back_forward';
+  return typeof performance !== 'undefined' && performance.navigation?.type === 2;
+}
+
+function pendingPreviewTargetStatus(pending, ctx = activeDecisionContext()) {
+  if (!pending) return 'mismatch';
+  if (!route.params.has('applet') || route.params.get('applet') !== pending.applet) return 'mismatch';
+  const routeDrive = route.params.get('drive');
+  if (routeDrive != null && pending.drive != null && routeDrive !== pending.drive) return 'mismatch';
+  if (switching) return pending.drive != null && switching.drive !== pending.drive ? 'mismatch' : 'waiting';
+  if (!view) return 'waiting';
+  if (pending.drive != null && view.drive !== pending.drive) return 'mismatch';
+  if (ctx?.loadingItem === pending.decId) return 'waiting';
+  if (!ctx?.item || ctx.item.id !== pending.decId) return refreshing ? 'waiting' : 'mismatch';
+  const preview = activeAppletPreview(ctx.item.id);
+  if (!preview || preview.error) return refreshing ? 'waiting' : 'mismatch';
+  if (pending.frameKey && $('iframe.applet-frame')?.dataset?.key !== pending.frameKey) {
+    return refreshing ? 'waiting' : 'mismatch';
+  }
+  return 'match';
+}
+
+function retireMismatchedPreviewRestore(pending = pendingPreviewRestore, ctx = activeDecisionContext()) {
+  const status = pendingPreviewTargetStatus(pending, ctx);
+  if (status === 'mismatch') clearPendingPreviewRestore(pending, true);
+  return status;
+}
+
 function previewHandoffSnapshot() {
   if (!route.params.has('applet')) return null;
   const ctx = activeDecisionContext();
@@ -779,7 +809,9 @@ function previewHandoffSnapshot() {
   const frame = $('iframe.applet-frame');
   const frameKey = frame?.dataset?.key || null;
   const height = frameKey ? (previewStore.heights.get(frameKey) ?? null) : null;
-  const pending = pendingPreviewRestore?.decId === decId ? pendingPreviewRestore : null;
+  const pending = pendingPreviewRestore && pendingPreviewTargetStatus(pendingPreviewRestore, ctx) === 'match'
+    ? pendingPreviewRestore
+    : null;
   return {
     decId,
     drive: view?.drive ?? route.params.get('drive') ?? null,
@@ -824,7 +856,9 @@ function restorePreviewHandoffState() {
     previewStore.heights.set(saved.frameKey, Math.min(2400, Math.max(280, Math.round(saved.height))));
   }
   if (route.page === 'queue' && !route.id && !route.params.get('focus')) focusId = saved.decId;
-  const scrollY = Number.isFinite(saved.scrollY) && saved.scrollY > 0 ? Math.round(saved.scrollY) : 0;
+  const scrollY = isHistoryTraversal() && Number.isFinite(saved.scrollY) && saved.scrollY > 0
+    ? Math.round(saved.scrollY)
+    : 0;
   if (saved.originalOpen || saved.drawerOpen || scrollY > 0) {
     if (scrollY > 0 && 'scrollRestoration' in history) {
       try {
@@ -834,6 +868,9 @@ function restorePreviewHandoffState() {
     }
     pendingPreviewRestore = {
       decId: saved.decId,
+      drive: saved.drive ?? null,
+      applet: saved.applet ?? null,
+      frameKey: typeof saved.frameKey === 'string' && saved.frameKey ? saved.frameKey : null,
       originalOpen: Boolean(saved.originalOpen),
       drawerOpen: Boolean(saved.drawerOpen),
       scrollY,
@@ -863,8 +900,9 @@ function isPreviewRestoreSettled(ctx) {
 
 function restorePreviewScroll(ctx = activeDecisionContext()) {
   const pending = pendingPreviewRestore;
-  if (!pending || pending.userScrolled || !pending.scrollY) return;
-  if (!ctx?.item || ctx.item.id !== pending.decId || !activeAppletPreview(ctx.item.id)) return;
+  if (!pending) return;
+  if (retireMismatchedPreviewRestore(pending, ctx) !== 'match') return;
+  if (pending.userScrolled || !pending.scrollY) return;
   const target = Math.min(pending.scrollY, previewMaxScroll());
   window.scrollTo(0, target);
   if (!isPreviewRestoreSettled(ctx) || pending.finishing) return;
@@ -872,6 +910,10 @@ function restorePreviewScroll(ctx = activeDecisionContext()) {
   const settle = (remaining, prevMax, stable) => {
     if (pendingPreviewRestore !== pending || pending.userScrolled) return;
     const latestCtx = activeDecisionContext();
+    if (retireMismatchedPreviewRestore(pending, latestCtx) !== 'match') {
+      pending.finishing = false;
+      return;
+    }
     if (!isPreviewRestoreSettled(latestCtx)) {
       pending.finishing = false;
       return;
@@ -892,7 +934,7 @@ function restorePreviewScroll(ctx = activeDecisionContext()) {
 
 function applyPendingPreviewRestore(ctx) {
   const pending = pendingPreviewRestore;
-  if (!pending || !ctx?.item || ctx.item.id !== pending.decId || !activeAppletPreview(ctx.item.id)) return;
+  if (!pending || retireMismatchedPreviewRestore(pending, ctx) !== 'match') return;
   const main = $('#main');
   if (pending.originalOpen) {
     const orig = $('.preview-original', main);
@@ -1624,6 +1666,7 @@ function render() {
   renderHeader();
   const main = $('#main');
   if (switching) {
+    if (pendingPreviewRestore) retireMismatchedPreviewRestore(pendingPreviewRestore, null);
     renderNav(null);
     appletPreview.patchDom(main, renderLoadingMain());
     markPaint('namedFeedbackMs');
@@ -1636,6 +1679,9 @@ function render() {
   }
   const ctx = activeDecisionContext();
   renderNav(ctx);
+  if (pendingPreviewRestore && (ctx?.citation || ctx?.missingItem || ctx?.loadingItem)) {
+    retireMismatchedPreviewRestore(pendingPreviewRestore, ctx);
+  }
   if (ctx?.citation) {
     appletPreview.patchDom(main, renderCitationCard(ctx.citation));
     markPaint('namedFeedbackMs');
@@ -2377,10 +2423,11 @@ window.addEventListener('wheel', cancelPendingPreviewScroll, { passive: true });
 window.addEventListener('touchstart', cancelPendingPreviewScroll, { passive: true });
 window.addEventListener('pointerdown', cancelPendingPreviewScroll, { passive: true });
 window.addEventListener('keydown', (event) => {
-  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
-    cancelPendingPreviewScroll();
-  }
-});
+  const cancelKey = event.key === 'Tab'
+    ? (!event.metaKey && !event.ctrlKey && !event.altKey)
+    : ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key);
+  if (cancelKey) cancelPendingPreviewScroll();
+}, true);
 window.addEventListener('load', () => restorePreviewScroll());
 document.fonts?.ready?.then(() => restorePreviewScroll());
 

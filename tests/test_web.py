@@ -17012,3 +17012,532 @@ async def test_drive_shell_preview_rebuilt_back_restores_practice_details_and_sc
         assert abs(after["scrollY"] - got["beforeScroll"]) <= 12
         assert after["sessionKeys"] == [] and after["previewLocalKeys"] == []
         assert "03:00 UTC" in got["afterPostBackPick"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_001_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure compaction pause", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "Compaction notes", "blocks": [{"kind": "text", "text": "Measured compaction pauses by window."}]},
+    )
+    support_page = f"page-{daemon.state.seq}"
+
+    daemon.submit("lane.asked", "lane-harbor", {"text": "Select compaction window", "parent": d1})
+    child1 = f"ask-{daemon.state.seq}"
+    options1 = ["01:00 UTC", "03:00 UTC", "05:00 UTC"]
+    daemon.submit(
+        "decide",
+        child1,
+        {
+            "doc": {
+                "title": "Choose nightly compaction window?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": options1[0],
+                        "options": [{"label": label, "detail": f"Run window at {label}."} for label in options1],
+                    }
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Choose nightly compaction window?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Window note {i}: replica catch-up timing and snapshot overhead during maintenance windows.",
+                }
+                for i in range(1, 75)
+            ]
+            + [{"kind": "text", "text": f"Supporting page: [Compaction notes](#/page/{support_page})"}],
+        },
+    )
+
+    daemon.submit("lane.asked", "lane-harbor", {"text": "Select snapshot cadence", "parent": d1})
+    child2 = f"ask-{daemon.state.seq}"
+    options2 = [f"Every {h}h" for h in range(1, 11)]
+    daemon.submit(
+        "decide",
+        child2,
+        {
+            "doc": {
+                "title": "Choose snapshot cadence?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": options2[0],
+                        "options": [
+                            {
+                                "label": label,
+                                "detail": (
+                                    f"Write full snapshot {label.lower()} with checksum verification, "
+                                    "cold archive rotation, replay index validation, bandwidth throttling, "
+                                    "retention pruning, and standby catch-up telemetry across storage nodes."
+                                ),
+                                "cost": f"{idx} GB/day extra object storage",
+                            }
+                            for idx, label in enumerate(options2, start=1)
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec2 = f"dec-{daemon.state.seq}"
+    assert [item["id"] for item in web.project(daemon.state, now, d1)["queue"]] == [dec1, dec2]
+
+    applet_html = (
+        b"<!doctype html><meta charset=utf-8><body style='margin:0;padding:12px;font:14px sans-serif'>"
+        b"<h1>Window explorer</h1><button type=button data-try='01:00 UTC'>Try 01:00 UTC</button>"
+        b"<script>document.querySelector('[data-try]').addEventListener('click', (e) => {"
+        b"parent.postMessage({ type: 'ccu:applet-practice', label: e.target.dataset.try }, '*');});"
+        b"</script></body>"
+    )
+    orig_served = web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/preview-applet.html":
+            return 200, picture.response(200, applet_html, "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            code, raw = orig_served(path, token, accept)
+            return code, raw.replace(b"Cache-Control: no-cache\r\n", b"Cache-Control: no-store\r\n", 1)
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    acts: list[dict[str, Any]] = []
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "act", wrapped_act)
+
+    hold_page, page_requested, release_page = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/page-{dec1} ") and hold_page.is_set() and not release_page.is_set():
+            page_requested.set()
+            await release_page.wait()
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__scrollCalls = [];
+      window.__heldSettleRafs = [];
+      window.__tabKeys = [];
+      window.__persisted = [];
+      window.addEventListener('pageshow', (e) => window.__persisted.push(Boolean(e.persisted)));
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') window.__tabKeys.push({ trusted: e.isTrusted, shift: e.shiftKey });
+      }, true);
+      const origScrollTo = window.scrollTo.bind(window);
+      window.__origScrollTo = origScrollTo;
+      window.scrollTo = function (...args) {
+        const y = typeof args[0] === 'object' && args[0] !== null ? (args[0].top ?? 0) : (args[1] ?? 0);
+        window.__scrollCalls.push(Math.round(Number(y) || 0));
+        if (window.__armSettleY != null && y >= window.__armSettleY) {
+          window.__armSettleY = null;
+          window.__captureNextRaf = true;
+        }
+        return origScrollTo(...args);
+      };
+      const origRaf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = function (cb) {
+        if (window.__captureNextRaf) {
+          window.__captureNextRaf = false;
+          window.__heldSettleRafs.push(cb);
+          return 0;
+        }
+        return origRaf(cb);
+      };"""
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+        metrics = {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        raf6 = (
+            "new Promise((r) => { let n = 6;"
+            " const step = () => (--n <= 0 ? r(true) : requestAnimationFrame(step));"
+            " requestAnimationFrame(step); })"
+        )
+        link_expr = (
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            f"?.querySelector('button.cc-link[data-cc-open=\"#/page/{support_page}\"]')"
+        )
+        queue_url = f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=/test/preview-applet.html"
+
+        async def open_dec1_and_expand(lock_name: str) -> None:
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": queue_url}, session))["loaderId"])
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search.includes('shell=drive') && !document.querySelector('.ds-state-refresh')"
+                " && Boolean(document.querySelector('[data-preview-mode=\"practice\"]'))",
+                f"{lock_name}-init",
+            )
+            await devtools.evaluate(
+                "window.__inst = 1;"
+                f" navigator.locks?.request({json.dumps(lock_name)},"
+                " () => new Promise(() => {})).catch(() => {}); true",
+                session,
+            )
+            await devtools.evaluate("document.querySelector('[data-preview-mode=\"practice\"]').click(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-practice-pick="{dec1}"][data-value="01:00 UTC"]\'))',
+                f"{lock_name}-practice",
+            )
+            await devtools.evaluate("document.querySelector('details.preview-original > summary').click(); true", session)
+            await _cdp_poll(devtools, session, f"Boolean({link_expr})", f"{lock_name}-link")
+            await devtools.evaluate("window.__ccuReady()", session)
+
+        # Reload after pick at 400 and scroll to 1500 must not replay stale offset 400.
+        await open_dec1_and_expand("preview-reload")
+        before_reload = await devtools.evaluate(
+            f"""(async () => {{
+              window.__origScrollTo(0, 400);
+              await {raf2};
+              document.querySelector('[data-practice-pick="{dec1}"][data-value="01:00 UTC"]').click();
+              await {raf2};
+              const savedScroll = history.state?.ccuPreviewHandoff?.scrollY ?? null;
+              window.__origScrollTo(0, 1500);
+              await {raf2};
+              return {{
+                savedScroll,
+                scrollY: Math.round(window.scrollY),
+                maxScroll: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)),
+              }};
+            }})()""",
+            session,
+        )
+        await devtools.evaluate("location.reload(); true", session)
+        await _cdp_poll(
+            devtools,
+            session,
+            "location.search.includes('shell=drive') && document.readyState === 'complete'"
+            " && window.__inst === undefined && !document.querySelector('.ds-state-refresh')"
+            f" && Boolean(document.querySelector('details.preview-original')?.open) && Boolean({link_expr})",
+            "reload-complete",
+        )
+        await devtools.evaluate("window.__ccuReady()", session)
+        await devtools.evaluate(raf6, session)
+        results["reload"] = before_reload | await devtools.evaluate(
+            """(() => ({
+              navType: performance.getEntriesByType('navigation')[0]?.type ?? null,
+              afterScrollY: Math.round(window.scrollY),
+              scrollCalls: window.__scrollCalls,
+              scrollRestoration: history.scrollRestoration,
+              practicePressed: document.querySelector('[data-preview-mode="practice"]')?.getAttribute('aria-pressed') ?? null,
+              originalOpen: Boolean(document.querySelector('details.preview-original')?.open),
+              chosenLabel: document.querySelector('.preview-choice.practice-chosen .choice-label')?.textContent?.trim() ?? '',
+            }))()""",
+            session,
+        )
+
+        # Real Tab and Shift+Tab during delayed rebuilt Back cancel pending scroll replay.
+        for key_name, shift in (("tab", False), ("shift_tab", True)):
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+            await open_dec1_and_expand(f"preview-{key_name}")
+            before_scroll = await devtools.evaluate(
+                f"(async () => {{ {link_expr}.scrollIntoView({{ block: 'center' }}); await {raf2};"
+                " return Math.round(window.scrollY); })()",
+                session,
+            )
+            await devtools.evaluate(f"{link_expr}.click(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search === '' && Boolean(document.querySelector('#cc-page-view'))"
+                " && (document.querySelector('#page-heading h1')?.textContent ?? '').includes('Compaction notes')",
+                f"{key_name}-support",
+            )
+            page_requested.clear()
+            release_page.clear()
+            hold_page.set()
+            await devtools.evaluate("history.back(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search.includes('shell=drive') && document.readyState === 'complete'"
+                " && window.__inst === undefined && !window.__persisted?.includes(true)"
+                " && !document.querySelector('.ds-state-refresh')"
+                " && Boolean(document.querySelector('details.preview-original')?.open)"
+                " && history.scrollRestoration === 'manual'",
+                f"{key_name}-back-held",
+            )
+            await asyncio.wait_for(page_requested.wait(), timeout=5.0)
+            await devtools.call("Page.bringToFront", {}, session)
+            if shift:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "rawKeyDown",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 8,
+                    },
+                    session,
+                )
+            for kind in ("rawKeyDown", "keyUp"):
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": kind,
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                        "modifiers": 8 if shift else 0,
+                    },
+                    session,
+                )
+            if shift:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 0,
+                    },
+                    session,
+                )
+            await devtools.evaluate(raf2, session)
+            after_key = await devtools.evaluate(
+                """(() => ({
+                  scrollY: Math.round(window.scrollY),
+                  callsLen: window.__scrollCalls.length,
+                  scrollRestoration: history.scrollRestoration,
+                  tabKeys: window.__tabKeys,
+                }))()""",
+                session,
+            )
+            hold_page.clear()
+            release_page.set()
+            await _cdp_poll(devtools, session, f"Boolean({link_expr})", f"{key_name}-delayed-arrived")
+            await devtools.evaluate("window.__ccuReady()", session)
+            await devtools.evaluate(raf6, session)
+            after_delay = await devtools.evaluate(
+                """(() => ({
+                  scrollY: Math.round(window.scrollY),
+                  callsLen: window.__scrollCalls.length,
+                  maxScroll: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)),
+                  scrollRestoration: history.scrollRestoration,
+                }))()""",
+                session,
+            )
+            results[key_name] = {"beforeScroll": before_scroll, "afterKey": after_key, "afterDelay": after_delay}
+
+        # Queue removal during settle retires target without scrolling next card and releases manual restoration.
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+        await open_dec1_and_expand("preview-queue-removal")
+        before_removal = await devtools.evaluate(
+            f"(async () => {{ {link_expr}.scrollIntoView({{ block: 'center' }}); await {raf2};"
+            " return Math.round(window.scrollY); })()",
+            session,
+        )
+        await devtools.evaluate(f"{link_expr}.click(); true", session)
+        await _cdp_poll(
+            devtools,
+            session,
+            "location.search === '' && Boolean(document.querySelector('#cc-page-view'))"
+            " && (document.querySelector('#page-heading h1')?.textContent ?? '').includes('Compaction notes')",
+            "removal-support",
+        )
+        page_requested.clear()
+        release_page.clear()
+        hold_page.set()
+        await devtools.evaluate("history.back(); true", session)
+        await _cdp_poll(
+            devtools,
+            session,
+            "location.search.includes('shell=drive') && document.readyState === 'complete'"
+            " && window.__inst === undefined && !window.__persisted?.includes(true)"
+            " && !document.querySelector('.ds-state-refresh')"
+            " && Boolean(document.querySelector('details.preview-original')?.open)"
+            " && history.scrollRestoration === 'manual'",
+            "removal-back-held",
+        )
+        await asyncio.wait_for(page_requested.wait(), timeout=5.0)
+        await devtools.evaluate("document.fonts.ready.then(() => true)", session)
+        await devtools.evaluate(
+            f"window.__heldSettleRafs = []; window.__armSettleY = {before_removal - 20}; true",
+            session,
+        )
+        hold_page.clear()
+        release_page.set()
+        await _cdp_poll(devtools, session, "window.__heldSettleRafs.length === 1", "removal-settle-paused")
+        restoration_mid_settle = await devtools.evaluate("history.scrollRestoration", session)
+
+        daemon.submit("decision.answered", dec1, {"answer": options1[0], "source": "slack"})
+        daemon.submit("say", child1, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+        daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/done-1", "drawn": "h"})
+        after_drop = web.project(daemon.state, now, d1)
+        assert dec1 not in after_drop["decisions"] and [i["id"] for i in after_drop["queue"]] == [dec2]
+        await _cdp_poll(
+            devtools,
+            session,
+            "(document.querySelector('.ds-question')?.textContent ?? '').includes('Choose snapshot cadence?')",
+            "removal-next-card",
+        )
+        results["queue_removal"] = await devtools.evaluate(
+            f"""(async () => {{
+              window.__origScrollTo(0, 0);
+              window.__scrollCalls = [];
+              await {raf2};
+              while (window.__heldSettleRafs.length) window.__heldSettleRafs.shift()(performance.now());
+              await {raf6};
+              return {{
+                restorationMidSettle: {json.dumps(restoration_mid_settle)},
+                heading: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                maxScroll: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)),
+                scrollY: Math.round(window.scrollY),
+                scrollCalls: window.__scrollCalls,
+                scrollRestoration: history.scrollRestoration,
+              }};
+            }})()""",
+            session,
+        )
+
+        # Missing target on rebuilt Back also retires immediately and releases manual restoration.
+        await devtools.evaluate(
+            "window.__inst = 2;"
+            " navigator.locks?.request('preview-missing-back', () => new Promise(() => {})).catch(() => {});"
+            " history.forward(); true",
+            session,
+        )
+        await _cdp_poll(
+            devtools,
+            session,
+            "location.search === '' && Boolean(document.querySelector('#cc-page-view'))"
+            " && (document.querySelector('#page-heading h1')?.textContent ?? '').includes('Compaction notes')",
+            "missing-forward",
+        )
+        await devtools.evaluate("history.back(); true", session)
+        await _cdp_poll(
+            devtools,
+            session,
+            "location.search.includes('shell=drive') && document.readyState === 'complete'"
+            " && window.__inst === undefined && !window.__persisted?.includes(true)"
+            " && !document.querySelector('.ds-state-refresh')"
+            " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Choose snapshot cadence?')",
+            "missing-back-rebuilt",
+        )
+        await devtools.evaluate("window.__ccuReady()", session)
+        await devtools.evaluate(raf6, session)
+        results["missing_target"] = await devtools.evaluate(
+            """(() => ({
+              heading: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+              maxScroll: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)),
+              scrollY: Math.round(window.scrollY),
+              scrollCalls: window.__scrollCalls,
+              scrollRestoration: history.scrollRestoration,
+            }))()""",
+            session,
+        )
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=/test/preview-applet.html",
+            tmp_path / "preview-scroll-guards",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert acts == []
+    rel = results["reload"]
+    assert rel["maxScroll"] >= 1600
+    assert abs(rel["savedScroll"] - 400) <= 12 and abs(rel["scrollY"] - 1500) <= 12
+    assert rel["navType"] == "reload"
+    assert rel["scrollRestoration"] == "auto"
+    assert rel["scrollCalls"] == []
+    assert abs(rel["afterScrollY"] - 400) > 100
+    assert rel["practicePressed"] == "true" and rel["originalOpen"] is True and rel["chosenLabel"] == "01:00 UTC"
+
+    for key_name, shift in (("tab", False), ("shift_tab", True)):
+        got = results[key_name]
+        assert got["beforeScroll"] > 500
+        assert got["afterKey"]["tabKeys"] == [{"trusted": True, "shift": shift}]
+        assert got["afterKey"]["scrollRestoration"] == "auto"
+        assert got["afterDelay"]["scrollRestoration"] == "auto"
+        assert got["afterDelay"]["callsLen"] == got["afterKey"]["callsLen"]
+        assert got["afterDelay"]["maxScroll"] >= got["beforeScroll"] - 12
+        assert abs(got["afterDelay"]["scrollY"] - got["afterKey"]["scrollY"]) <= 12
+        assert abs(got["afterDelay"]["scrollY"] - got["beforeScroll"]) > 300
+
+    rem = results["queue_removal"]
+    assert rem["restorationMidSettle"] == "manual"
+    assert "Choose snapshot cadence?" in rem["heading"] and rem["maxScroll"] >= 400
+    assert rem["scrollRestoration"] == "auto"
+    assert rem["scrollCalls"] == []
+    assert rem["scrollY"] <= 12
+
+    miss = results["missing_target"]
+    assert "Choose snapshot cadence?" in miss["heading"] and miss["maxScroll"] >= 400
+    assert miss["scrollRestoration"] == "auto"
+    assert miss["scrollCalls"] == []
+    assert miss["scrollY"] <= 12
