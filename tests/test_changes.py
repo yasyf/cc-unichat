@@ -2862,3 +2862,38 @@ def test_an_open_card_rereads_its_change_hourly_so_a_merge_outside_the_card_clea
     effects = read(story, state="merged")
     assert Effect("publish", {"post": CARD}) in effects and story.state.defects == {}
     assert not story.state[APPROVAL].open and not story.state[PR].open
+
+
+def test_explicit_same_head_report_on_pending_checks_rereads_and_regrades() -> None:
+    story = free_story()
+    opened = story("change.reported", FREE, run="run-4", head=H1)
+    assert [e for e in opened if e.kind == "change.read"] == [Effect("change.read", {"change": FREE, "head": H1})]
+    read(story, H1, FREE, checks={"ci": "queued", "build": "in_progress"})
+    grade(story, H1, kind="no approval", verdict="pending", pr=FREE)
+    assert story("change.reported", FREE, run="run-4", head=H1, ready=True) == [
+        Effect("change.read", {"change": FREE, "head": H1})
+    ]
+    assert read(story, H1, FREE, checks={"ci": "success", "build": "success"}) == [
+        Effect("change.grade", {"change": FREE, "head": H1})
+    ]
+    assert enqueues(grade(story, H1, kind="no approval", verdict="green", pr=FREE)) == [{"change": FREE, "head": H1}]
+    moved = story("change.reported", FREE, run="run-4", head=H2)
+    assert [e for e in moved if e.kind == "change.read"] == [Effect("change.read", {"change": FREE, "head": H2})]
+    assert "change.read" not in story.kinds(story("change.reported", FREE, run="run-4", head=H2, ready=True))
+
+    held = free_story()
+    held("change.reported", FREE, run="run-4", head=H1)
+    read(held, H1, FREE, checks={"ci": "in_progress"})
+    grade(held, H1, kind="no approval", verdict="pending", pr=FREE)
+    held("change.reported", FREE, run="run-4", ready=False, why="waiting on sibling")
+    assert held("change.reported", FREE, run="run-4", head=H1) == [Effect("change.read", {"change": FREE, "head": H1})]
+    assert read(held, H1, FREE, checks={"ci": "success"}) == [Effect("change.grade", {"change": FREE, "head": H1})]
+    assert enqueues(grade(held, H1, kind="no approval", verdict="green", pr=FREE)) == []
+    assert (held.state[FREE].ready, held.state[FREE].holder, held.state[FREE].verdict) == (False, "run-4", "green")
+
+    gated = built(verdict="pending")
+    recheck = gated("change.reported", PR, run="run-3", head=H1, ready=True)
+    assert recheck == [Effect("change.read", {"change": PR, "head": H1})]
+    assert read(gated, H1, PR, checks={"ci": "success"}) == [Effect("change.grade", {"change": PR, "head": H1})]
+    assert enqueues(grade(gated, H1, verdict="green", pr=PR)) == []
+    assert gated.state[PR].approved is None and gated.state[PR].verdict == "green"
