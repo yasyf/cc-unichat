@@ -65,6 +65,7 @@ PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
     "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
 ).split()
+EFFECT_ID, REAP_BATCH, REAP_GRACE, REAP_PACE = re.compile(r"\d+\.\d+"), 4, 60.0, 5.0
 Spool = tuple[Mapping[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -718,6 +719,132 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
+async def git_ro(*argv: str) -> tuple[int, str]:
+    env = os.environ | {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    return await spawned("git", *argv, stdin="", env=env)
+
+
+async def worktree_common(child: Path) -> Path | None:
+    if (dotgit := child / ".git").is_symlink() or not dotgit.is_file():
+        return None
+    try:
+        raw = dotgit.read_text().strip()
+        if not raw.startswith("gitdir:") or not (rel := raw.removeprefix("gitdir:").strip()):
+            return None
+        if (raw_admin := child / rel).is_symlink() or not raw_admin.is_dir():
+            return None
+        admin = raw_admin.resolve()
+        if admin.parent.name != "worktrees" or (admin / "locked").exists():
+            return None
+        if (back := admin / "gitdir").is_symlink() or not back.is_file():
+            return None
+        if (admin / back.read_text().strip()).resolve() != dotgit.resolve() or (cd := admin / "commondir").is_symlink():
+            return None
+        common = (admin / cd.read_text().strip()).resolve() if cd.is_file() else admin.parent.parent.resolve()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not (common / "HEAD").is_file():
+        return None
+    code, listed = await git_ro("--git-dir", str(common), "worktree", "list", "--porcelain")
+    target = child.resolve()
+    for block in () if code else listed.split("\n\n"):
+        lines = [ln for ln in block.splitlines() if ln]
+        if lines and lines[0].startswith("worktree ") and Path(lines[0].removeprefix("worktree ")).resolve() == target:
+            bad = any(ln == "bare" or ln.split(" ", 1)[0] in ("locked", "prunable") for ln in lines[1:])
+            return None if bad else common
+    return None
+
+
+async def disposable_child(child: Path) -> tuple[str, Path | None] | None:
+    if (dotgit := child / ".git").is_symlink() or not dotgit.exists():
+        return None
+    if dotgit.is_file():
+        if (common := await worktree_common(child)) is None:
+            return None
+        kind, extra = "worktree", ()
+    elif dotgit.is_dir() and (dotgit / "HEAD").is_file():
+        if await git_ro("-C", str(child), "stash", "list") != (0, ""):
+            return None
+        kind, common, extra = "clone", None, ("--branches",)
+    else:
+        return None
+    status = ("status", "--porcelain", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
+    if await git_ro("-C", str(child), *status) != (0, ""):
+        return None
+    if (await git_ro("-C", str(child), "rev-parse", "--verify", "HEAD"))[0]:
+        return None
+    code, ahead = await git_ro("-C", str(child), "rev-list", "--count", "HEAD", *extra, "--not", "--remotes")
+    return (kind, common) if not code and ahead.strip() == "0" else None
+
+
+async def reap_checkouts(
+    home: Path,
+    get_state: Callable[[], State],
+    pending_starts: Callable[[], set[str]],
+    now: Callable[[], float],
+    seen: dict[str, float],
+) -> tuple[bool, float | None]:
+    root = home / "checkouts"
+    if not root.is_dir():
+        return False, None
+
+    def dirs() -> list[Path]:
+        if not root.is_dir():
+            return []
+        return sorted(
+            (p for p in root.iterdir() if not p.is_symlink() and p.is_dir() and EFFECT_ID.fullmatch(p.name)),
+            key=lambda p: p.name,
+        )
+
+    async def owner_ready(eid: str) -> tuple[str, float]:
+        if eid in pending_starts():
+            return "skip", 0.0
+        stream = home / "runs" / f"{eid}.jsonl"
+        owners = [r for r in get_state().of(Run) if r.stream and Path(r.stream).name == stream.name]
+        if not owners or any(r.open or r.outcome is None or r.finished is None for r in owners):
+            return "skip", 0.0
+        ready_at = max(r.finished for r in owners if r.finished is not None) + REAP_GRACE
+        if now() < ready_at:
+            return "wait", ready_at
+        pids = {p for r in owners if (p := r.pid) is not None}
+        pids |= {p for g in stream.parent.glob(f"{eid}*.pid") if (p := read_pid(g)) is not None}
+        for pid in pids:
+            if await ours(pid, stream):
+                return "skip", 0.0
+        return "ready", 0.0
+
+    cur = now()
+    for entry in [p for p in dirs() if seen.get(p.name, 0.0) <= cur][:REAP_BATCH]:
+        status, ready_at = await owner_ready(entry.name)
+        if status == "wait":
+            seen[entry.name] = ready_at
+            continue
+        seen[entry.name] = math.inf
+        if status != "ready" or not entry.is_dir():
+            continue
+        try:
+            children = sorted(entry.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink() or not child.is_dir() or (found := await disposable_child(child)) is None:
+                continue
+            if (await owner_ready(entry.name))[0] != "ready":
+                break
+            if found[0] == "worktree" and found[1] is not None:
+                await git_ro("--git-dir", str(found[1]), "worktree", "remove", str(child))
+            elif found[0] == "clone":
+                with suppress(OSError):
+                    await asyncio.to_thread(shutil.rmtree, child)
+        if (await owner_ready(entry.name))[0] == "ready":
+            with suppress(OSError):
+                entry.rmdir()
+    cur, left = now(), dirs()
+    more = any(seen.get(p.name, 0.0) <= cur for p in left)
+    wait = min((t - cur for p in left if math.isfinite(t := seen.get(p.name, 0.0)) and t > cur), default=None)
+    return more, wait
+
+
 def quota_hold(text: str) -> dict[str, Any]:
     m = re.search(r"\bfreesAt\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", text)
     if "start_window_exhausted" not in text or not m:
@@ -852,9 +979,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
     if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
+        await cleanup_checkouts(id, gate)
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
+        await cleanup_checkouts(id, gate)
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if data["role"] == JOB:
@@ -1361,9 +1490,9 @@ class Host:
             return await appended(spool, run, offset, wake)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        if await ours(run.pid, stream):
+        if await ours(pid := run.pid or read_pid(stream.with_suffix(".pid")), stream) and pid is not None:
             with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGTERM)
+                os.killpg(pid, signal.SIGTERM)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
