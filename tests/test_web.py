@@ -25454,6 +25454,16 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
 
 
 def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -> None:
+    story = board()
+    story("decision.answered", "dec-9", answer="Yes", source="web")
+    answered_item = web.item_row(story.state, "dec-9", 0.0)
+    assert answered_item is not None and answered_item["seq"] == story.state.seq and answered_item["open"] is False
+    story("decision.undone", "dec-9", source="web")
+    reopened_item = web.item_row(story.state, "dec-9", 0.0)
+    assert reopened_item is not None and reopened_item["seq"] == story.state.seq and reopened_item["open"] is True
+    assert reopened_item["seq"] > answered_item["seq"]
+    assert "seq" not in web.project(story.state, 0.0)["decisions"]["dec-9"]
+
     site = (web.SITE / "drive-shell.js").read_text()
 
     def fn(name: str, async_: bool = False) -> str:
@@ -25516,7 +25526,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "  const next = u.startsWith('/api/item/') ? itemQueue.shift() : actQueue.shift();",
             "  return typeof next === 'function' ? await next() : next;",
             "};",
-            "const opts = ['Alpha', 'Beta', 'Gamma'];",
+            "const opts = ['Alpha', 'Beta', 'Gamma', 'Delta'];",
             "const qItem = { id: decId, kind: 'decision', title: 'Choose cache rollout mode', options: opts };",
             "const openRow = () => ({ id: decId, open: true, answer: null, answer_seq: null, answered_at: null,",
             "  undo_until: null, options: opts, title: qItem.title });",
@@ -25525,6 +25535,10 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "const alpha = () => ansRow('Alpha', 6, futureSec);",
             "const beta = () => ansRow('Beta', 8, futureSec);",
             "const gamma = () => ansRow('Gamma', 10, null);",
+            "const a21 = () => ansRow('Alpha', 21, futureSec);",
+            "const b23 = () => ansRow('Beta', 23, futureSec);",
+            "const c25 = () => ansRow('Gamma', 25, futureSec);",
+            "const d27 = () => ansRow('Delta', 27, futureSec);",
             "const reset = () => {",
             "  view = null; lastStreamSeq = 0; streamMsgGen = 0; decisionGen = 0; itemFetchGen = 0;",
             "  fetchedItems.clear(); itemFetchSeq.clear(); decisionSeenGen.clear();",
@@ -25534,6 +25548,10 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "    decisions: { [decId]: openRow() }, pages: {}, asks: {}, tasks: {}, changes: {},",
             "    citations: {}, links: {}, runs: [] } });",
             "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
+            "};",
+            "const resetAt = (seq, row) => {",
+            "  reset();",
+            "  handleStreamMessage(0, { seq, view: { queue: [], decisions: { [decId]: row } } });",
             "};",
             "const deferItem = (row) => {",
             "  let release, ready;",
@@ -25557,7 +25575,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "(async () => {",
             "  reset();",
             "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
-            "  let gate = deferItem({ kind: 'decision', ...openRow() });",
+            "  let gate = deferItem({ kind: 'decision', seq: 9, ...openRow() });",
             "  await submitUndo(decId, 6);",
             "  await gate.ready;",
             "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
@@ -25573,7 +25591,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "",
             "  reset();",
             "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
-            "  itemQueue.push(resp(200, { kind: 'decision', ...gamma() }));",
+            "  itemQueue.push(resp(200, { kind: 'decision', seq: 10, ...gamma() }));",
             "  await submitUndo(decId, 6);",
             "  await drainFetches();",
             "  const gammaAfterGet = snap();",
@@ -25586,7 +25604,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "",
             "  reset();",
             "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
-            "  gate = deferItem({ kind: 'decision', ...openRow() });",
+            "  gate = deferItem({ kind: 'decision', seq: 9, ...openRow() });",
             "  await submitUndo(decId, 6);",
             "  await gate.ready;",
             "  handleStreamMessage(0, { seq: 10, view: { queue: [], decisions: { [decId]: gamma() } } });",
@@ -25596,7 +25614,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "",
             "  reset();",
             "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
-            "  gate = deferItem({ kind: 'decision', ...gamma() });",
+            "  gate = deferItem({ kind: 'decision', seq: 10, ...gamma() });",
             "  await submitUndo(decId, 6);",
             "  await gate.ready;",
             "  handleStreamMessage(0, { seq: 11, view: { queue: [qItem], decisions: { [decId]: openRow() } } });",
@@ -25606,7 +25624,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "",
             "  reset();",
             "  actQueue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
-            "  gate = deferItem({ kind: 'decision', ...openRow() });",
+            "  gate = deferItem({ kind: 'decision', seq: 7, ...openRow() });",
             "  await submitUndo(decId, 6);",
             "  await gate.ready;",
             "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
@@ -25618,11 +25636,56 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "  handleStreamMessage(0, { seq: 8, view: { queue: [], decisions: { [decId]: beta() } } });",
             "  const open409ThenNewerBeta = snap();",
             "",
+            "  resetAt(21, a21());",
+            "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 23 }));",
+            "  gate = deferItem({ kind: 'decision', seq: 26, ...openRow() });",
+            "  await submitUndo(decId, 21);",
+            "  await gate.ready;",
+            "  handleStreamMessage(0, { seq: 25, view: { queue: [], decisions: { [decId]: c25() } } });",
+            "  gate.release();",
+            "  await drainFetches();",
+            "  const open26BeatStaleC25Before = snap();",
+            "  handleStreamMessage(0, { seq: 27, view: { queue: [], decisions: { [decId]: d27() } } });",
+            "  const open26ThenD27Before = snap();",
+            "",
+            "  resetAt(21, a21());",
+            "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 23 }));",
+            "  itemQueue.push(resp(200, { kind: 'decision', seq: 26, ...openRow() }));",
+            "  await submitUndo(decId, 21);",
+            "  await drainFetches();",
+            "  handleStreamMessage(0, { seq: 25, view: { queue: [], decisions: { [decId]: c25() } } });",
+            "  const open26RejectedStaleC25After = snap();",
+            "  handleStreamMessage(0, { seq: 27, view: { queue: [], decisions: { [decId]: d27() } } });",
+            "  const open26ThenD27After = snap();",
+            "",
+            "  resetAt(21, a21());",
+            "  actQueue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
+            "  itemQueue.push(() => Promise.reject(new Error('aborted')));",
+            "  await submitUndo(decId, 21);",
+            "  await drainFetches();",
+            "  const open409AfterAbort = snap();",
+            "  handleStreamMessage(0, { seq: 21, view: { queue: [], decisions: { [decId]: a21() } } });",
+            "  const open409AbortAfterStale21 = snap();",
+            "  handleStreamMessage(0, { seq: 22, view: { queue: [qItem], decisions: { [decId]: openRow() } } });",
+            "  const open409AbortThenFreshOpen = snap();",
+            "",
+            "  resetAt(21, a21());",
+            "  actQueue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
+            "  itemQueue.push(resp(500, { error: 'unavailable' }));",
+            "  await submitUndo(decId, 21);",
+            "  await drainFetches();",
+            "  const open409After500 = snap();",
+            "  handleStreamMessage(0, { seq: 23, view: { queue: [], decisions: { [decId]: b23() } } });",
+            "  const open409500ThenFreshB23 = snap();",
+            "",
             "  console.log(JSON.stringify({",
             "    reopenedAfterDelayedAlpha, reopenedAfterBufferedBeta, reopenedAfterUnrelatedSeq9,",
             "    reopenedThenNewerGamma, gammaAfterGet, gammaAfterBufferedBeta, gammaAfterBufferedReopen,",
             "    gammaThenNewerReopen, newerGammaBeatReopenedGet, newerReopenBeatGammaGet,",
             "    open409AfterDelayedAlpha, open409AfterSecondAlpha, open409ThenNewerBeta,",
+            "    open26BeatStaleC25Before, open26ThenD27Before, open26RejectedStaleC25After, open26ThenD27After,",
+            "    open409AfterAbort, open409AbortAfterStale21, open409AbortThenFreshOpen,",
+            "    open409After500, open409500ThenFreshB23,",
             "  }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
@@ -25635,6 +25698,8 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
         "reopenedAfterUnrelatedSeq9",
         "open409AfterDelayedAlpha",
         "open409AfterSecondAlpha",
+        "open26BeatStaleC25Before",
+        "open26RejectedStaleC25After",
     ):
         assert got[key] == {
             "open": True,
@@ -25660,14 +25725,26 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
         assert got[key]["hasFetched"] is True and got[key]["inVisibleQueue"] is True, (key, got[key])
         assert got[key]["hasUndo"] is False and "Recorded · Gamma" in got[key]["receiptText"], (key, got[key])
 
-    for key in ("gammaThenNewerReopen", "newerReopenBeatGammaGet"):
+    for key in ("gammaThenNewerReopen", "newerReopenBeatGammaGet", "open409AbortThenFreshOpen"):
         assert got[key]["open"] is True and got[key]["answer"] is None, (key, got[key])
         assert got[key]["hasFetched"] is False and got[key]["inOpenQueue"] is True, (key, got[key])
         assert got[key]["hasReceipt"] is False and got[key]["hasUndo"] is False, (key, got[key])
 
+    for key in ("open26ThenD27Before", "open26ThenD27After"):
+        assert got[key]["open"] is False and got[key]["answer"] == "Delta" and got[key]["answerSeq"] == 27, got[key]
+        assert got[key]["hasFetched"] is False and got[key]["hasUndo"] is True and got[key]["undoSeq"] == "27", got[key]
+
+    for key in ("open409AfterAbort", "open409AbortAfterStale21", "open409After500"):
+        assert got[key]["hasReceipt"] is True and got[key]["hasUndo"] is False and got[key]["undoSeq"] is None, got[key]
+        assert "Undo was not applied" in got[key]["receiptText"], (key, got[key])
+
     beta = got["open409ThenNewerBeta"]
     assert beta["open"] is False and beta["answer"] == "Beta" and beta["answerSeq"] == 8, beta
     assert beta["hasFetched"] is False and beta["hasUndo"] is True and beta["undoSeq"] == "8", beta
+    beta23 = got["open409500ThenFreshB23"]
+    assert beta23["open"] is False and beta23["answer"] == "Beta" and beta23["answerSeq"] == 23, beta23
+    assert beta23["hasReceipt"] is False and beta23["hasFetched"] is False, beta23
+    assert beta23["hasUndo"] is True and beta23["undoSeq"] == "23", beta23
 
 
 def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_return() -> None:
