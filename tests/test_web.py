@@ -9771,6 +9771,65 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
 
 
 @pytest.mark.anyio
+async def test_dropped_answer_warning_wraps_long_unbroken_question_and_pick_at_390(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    question, pick = "q" * 150, "p" * 30
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    doc = {"title": question, "blocks": [{"kind": "options", "options": [{"label": pick}, {"label": "No"}]}]}
+    daemon.submit("decide", "ask-1", {"doc": doc})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      await window.__ccuReady();
+      const origFetch = window.fetch;
+      window.fetch = (...args) =>
+        String(args[0]) === "/act" ? Promise.reject(new TypeError("Failed to fetch")) : origFetch(...args);
+      document.querySelector(`[data-answer={json.dumps(dec_id)}][data-value={json.dumps(pick)}]`).click();
+      const receipt = document.getElementById("receipt");
+      await new Promise((r) => {{
+        const done = () => receipt.textContent.includes("Connection dropped") && r();
+        new MutationObserver(done).observe(receipt, {{ childList: true, subtree: true, characterData: true }});
+        done();
+      }});
+      document.documentElement.dataset.probe = JSON.stringify({{
+        footer: receipt.textContent.trim(),
+        right: receipt.getBoundingClientRect().right,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}#/item/{dec_id}", tmp_path / "dropped-390", size=(390, 844), wait=wait_js
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    probed = json.loads(html.unescape(match[1]))
+    assert (
+        probed["footer"] == f"{question} · {pick}: Connection dropped before confirmation — waiting for daemon status."
+    )
+    assert probed["innerWidth"] == 390 and probed["scrollWidth"] <= 390 and probed["right"] <= 390
+
+
+@pytest.mark.anyio
 async def test_optimistic_undo_with_dropped_response_reconciles_against_confirmed_answer(tmp_path: Path) -> None:
     now = 1_700_000_100.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
