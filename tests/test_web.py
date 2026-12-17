@@ -23864,8 +23864,10 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.loaded(nav["loaderId"])
         await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
         await wait_js(phone, f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]'))", "phone-f1-cache-painted")
+        tab6_opens = await devtools.evaluate("window.__es.opens", tab6)
         await devtools.call("Target.activateTarget", {"targetId": tab6_target})
         await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-cache-hidden")
+        await wait_js(tab6, f"!document.hidden && window.__es.opens > {tab6_opens}", "phone-f1-cache-tab6-open")
         await wait_streams(1, "phone-f1-cache-tab6-only")
 
         fail_next_stream = 1
