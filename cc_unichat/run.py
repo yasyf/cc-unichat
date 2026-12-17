@@ -511,9 +511,10 @@ def prompt_body(
 
 JOB_PY = (
     "import contextlib, json, os, signal, subprocess, sys, tempfile\n"
-    "p, kw = None, dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')\n"
+    "p, launching, stopped = None, False, []\n"
+    "kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')\n"
     "def emit(c, **d): sys.exit(print(json.dumps({'type': 'result', 'exit': c, **d}), flush=True) or c)\n"
-    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+    "signal.signal(signal.SIGTERM, lambda *_: stopped.append(143) if launching else sys.exit(143))\n"
     "try:\n"
     "    env, cwd, sin = os.environ.copy(), None, None\n"
     "    if len(sys.argv) > 3:\n"
@@ -528,8 +529,11 @@ JOB_PY = (
     "        if f:\n"
     "            f.write(sys.stdin.buffer.read()); f.flush()\n"
     "            env['CCU_RESULT'], sin = f.name, subprocess.DEVNULL\n"
+    "        launching = True\n"
     "        p = subprocess.Popen(['bash', '-c', 'trap \"trap : TERM; kill -TERM 0\" EXIT; bash -lc \"$1\"', 'ccu-job',"
     " sys.argv[1]], stdin=sin, env=env, cwd=cwd, process_group=0, **kw)\n"
+    "        launching = False\n"
+    "        if stopped: sys.exit(143)\n"
     "        out = ''\n"
     "        for line in p.stdout or ():\n"
     "            out = (out + line)[-32000:]\n"
@@ -537,7 +541,7 @@ JOB_PY = (
     "        code = p.wait()\n"
     "    emit(code, subtype='success' if code == 0 else 'error', is_error=code != 0, result=out or f'exit {code}')\n"
     "finally:\n"
-    "    if p and p.poll() is None: os.killpg(p.pid, signal.SIGTERM)\n"
+    "    if p and p.poll() is None: p.terminate()\n"
 )
 
 
