@@ -4088,7 +4088,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!view || !s || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
+    if (!view || !s || [...fetchedItems.values()].includes(null) || [...receipts.values()].some((r) => r.pending) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;
