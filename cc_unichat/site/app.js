@@ -1941,7 +1941,15 @@ function choices(item) {
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
+  const raw = JSON.stringify([item.id, item.title ?? '', decision?.title ?? '', decision?.doc ?? null]);
+  let h1 = 2166136261, h2 = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619);
+    h2 = Math.imul(h2 ^ (c + i), 2246822519);
+  }
+  const choicesKey = `choices-list-${item.id}-${raw.length}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
+  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices" data-key="${esc(choicesKey)}">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);

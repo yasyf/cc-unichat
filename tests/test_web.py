@@ -19631,3 +19631,298 @@ async def test_drive_shell_drops_nav_focus_when_destination_changes(
         assert res["stillOnLink"] is False and res["oldConnected"] is False and res["activeTag"] == "BODY", (name, res)
         assert res["hashAfterEnter"] == res["hashAfterJ"] and expected_next in res["hashAfterEnter"], (name, res)
         assert res["cardAfterEnter"] == f"card-{expected_next}", (name, res)
+
+
+@pytest.mark.anyio
+async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unchanged_redraw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_710.0]
+
+    def doc_with(title: str, note: str) -> dict[str, Any]:
+        return {
+            "title": title,
+            "blocks": [
+                {"kind": "text", "text": note},
+                {
+                    "kind": "options",
+                    "recommended": "Yes",
+                    "options": [{"label": "Yes"}, {"label": "No"}],
+                },
+            ],
+        }
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+
+    def seed_drive(src: str, drive_text: str, lane: str, brief: str, title: str, note: str) -> tuple[str, str]:
+        daemon.submit("owner.said", src, {"text": drive_text})
+        drive_id = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", drive_id, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", drive_id, {"brief": brief, "needs": {"node": "work"}})
+        now[0] += 1.0
+        daemon.submit("decide", drive_id, {"doc": doc_with(title, note)})
+        return drive_id, f"dec-{daemon.state.seq}"
+
+    d390, dec390 = seed_drive(
+        "web/q390",
+        "Meadow schedule",
+        "lane-meadow",
+        "Meadow valve plan",
+        "Water north meadow at dawn?",
+        "Confirm the morning valve schedule.",
+    )
+    d1280, dec1280 = seed_drive(
+        "web/q1280",
+        "Orchard ledger",
+        "lane-orchard",
+        "Orchard pruning plan",
+        "Prune east orchard row today?",
+        "Confirm the morning pruning plan.",
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+    writes: list[dict[str, Any]] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_focus(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+
+        async def send_enter() -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def tab_to(sel: str, label: str, limit: int = 50) -> None:
+            match_js = f"Boolean(document.activeElement?.matches?.({json.dumps(sel)}))"
+            for _ in range(limit):
+                if await devtools.evaluate(match_js, session):
+                    return
+                for kind in ("rawKeyDown", "keyUp"):
+                    ev = {
+                        "type": kind,
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                    }
+                    await devtools.call("Input.dispatchKeyEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+            raise AssertionError(f"tab-missing:{label}:{sel}")
+
+        async def check_width(
+            width: int,
+            height: int,
+            mobile: bool,
+            drive_id: str,
+            dec_id: str,
+            first_q: str,
+            next_q: str,
+            extra_q: str,
+            note: str,
+        ) -> dict[str, Any]:
+            tag = f"w{width}"
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": mobile}, session)
+            for at in ("about:blank", f"{base}#/queue?drive={drive_id}"):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": at}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            yes_sel = f'[data-answer="{dec_id}"][data-value="Yes"]'
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f"Boolean(document.querySelector({json.dumps(yes_sel)})) "
+                    f"&& document.querySelector('[data-key=\"card-{dec_id}\"] .card-title')"
+                    f"?.textContent?.trim() === {json.dumps(first_q)}"
+                ),
+                f"{tag}-ready",
+            )
+
+            base_writes = len(writes)
+            await tab_to(yes_sel, f"{tag}-changed")
+            focused_before = await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector({json.dumps(yes_sel)});
+                  window.__oldYes = btn;
+                  return document.activeElement === btn;
+                }})()""",
+                session,
+            )
+
+            now[0] += 1.0
+            daemon.submit("decide", drive_id, {"replaces": dec_id, "doc": doc_with(next_q, note)})
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f"document.querySelector('[data-key=\"card-{dec_id}\"] .card-title')"
+                    f"?.textContent?.trim() === {json.dumps(next_q)}"
+                ),
+                f"{tag}-replaced",
+            )
+            after_replace = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const btn = document.querySelector({json.dumps(yes_sel)});
+                  return {{
+                    stillOnYes: document.activeElement === btn,
+                    oldConnected: Boolean(window.__oldYes?.isConnected),
+                    activeTag: document.activeElement?.tagName ?? null,
+                  }};
+                }})()""",
+                session,
+            )
+            await send_enter()
+            await asyncio.sleep(0.1)
+            await devtools.evaluate(raf2, session)
+            after_changed_enter = {
+                "writes": len(writes) - base_writes,
+                "open": daemon.state[dec_id].open,
+                "answer": daemon.state[dec_id].answer,
+            }
+
+            await devtools.evaluate("document.querySelector('#main').focus()", session)
+            await tab_to(yes_sel, f"{tag}-unchanged")
+            focused_positive = await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector({json.dumps(yes_sel)});
+                  window.__sameYes = btn;
+                  return document.activeElement === btn;
+                }})()""",
+                session,
+            )
+
+            now[0] += 1.0
+            daemon.submit("decide", drive_id, {"doc": doc_with(extra_q, note)})
+            extra_id = f"dec-{daemon.state.seq}"
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f"Boolean(document.querySelector('[data-key=\"rail-{extra_id}\"]')) "
+                    f"&& document.querySelector('[data-key=\"card-{dec_id}\"] .card-position')"
+                    "?.textContent?.replace(/\\s+/g, '') === '1/2'"
+                ),
+                f"{tag}-unchanged-redraw",
+            )
+            after_unchanged = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const btn = document.querySelector({json.dumps(yes_sel)});
+                  return {{
+                    stillOnYes: document.activeElement === btn,
+                    sameNode: btn === window.__sameYes && Boolean(window.__sameYes?.isConnected),
+                  }};
+                }})()""",
+                session,
+            )
+            await send_enter()
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f"Boolean(document.querySelector('[data-key=\"card-{dec_id}\"] .answered') "
+                    f'|| (document.querySelector(\'[data-key="receipt-{dec_id}"]\')?.textContent ?? "")'
+                    '.includes("Saved"))'
+                ),
+                f"{tag}-saved",
+            )
+            after_unchanged_enter = {
+                "writes": len(writes) - base_writes,
+                "open": daemon.state[dec_id].open,
+                "answer": pages.answer_label(daemon.state[dec_id]) if daemon.state[dec_id].answer else None,
+            }
+            return {
+                "focusedBefore": focused_before,
+                "afterReplace": after_replace,
+                "afterChangedEnter": after_changed_enter,
+                "focusedPositive": focused_positive,
+                "afterUnchanged": after_unchanged,
+                "afterUnchangedEnter": after_unchanged_enter,
+            }
+
+        w390 = await check_width(
+            390,
+            844,
+            True,
+            d390,
+            dec390,
+            "Water north meadow at dawn?",
+            "Drain north meadow cistern now?",
+            "Check south meadow gate?",
+            "Confirm the morning valve schedule.",
+        )
+        w1280 = await check_width(
+            1280,
+            720,
+            False,
+            d1280,
+            dec1280,
+            "Prune east orchard row today?",
+            "Clear east orchard brush today?",
+            "Check west orchard fence?",
+            "Confirm the morning pruning plan.",
+        )
+        return json.dumps({"w390": w390, "w1280": w1280}), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_focus)
+        probe, _ = await picture.capture(
+            f"{base}#/queue?drive={d390}", tmp_path / "classic-question-focus", size=(390, 844)
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for tag in ("w390", "w1280"):
+        res = got[tag]
+        assert res["focusedBefore"] is True, (tag, res)
+        assert res["afterReplace"] == {"stillOnYes": False, "oldConnected": False, "activeTag": "BODY"}, (tag, res)
+        assert res["afterChangedEnter"] == {"writes": 0, "open": True, "answer": None}, (tag, res)
+        assert res["focusedPositive"] is True, (tag, res)
+        assert res["afterUnchanged"] == {"stillOnYes": True, "sameNode": True}, (tag, res)
+        assert res["afterUnchangedEnter"] == {"writes": 1, "open": False, "answer": "Yes"}, (tag, res)
+    assert [(w["action"], w["value"]) for w in writes] == [
+        (f"answer:{dec390}", "Yes"),
+        (f"answer:{dec1280}", "Yes"),
+    ]
