@@ -9640,3 +9640,67 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
     assert "applet=" not in got["afterSwitch"]["hash"]
 
 
+@pytest.mark.anyio
+async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).resolve().parent.parent
+    server = await asyncio.start_server(picture.served(repo), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    url = (
+        f"{base}/tests/fixtures/applet-preview/index.html"
+        "?shell=drive&clearCache=1&delay=80"
+        "#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    )
+    wait = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      });
+      const receipt = () => document.querySelector('[data-key="receipt-dec-42"]')?.textContent ?? '';
+      const check = (sel) => {
+        const el = document.activeElement;
+        const r = el?.getBoundingClientRect();
+        const head = document.querySelector('.ds-header')?.getBoundingClientRect().bottom ?? 0;
+        return {
+          ok: Boolean(el?.matches(sel) && !el.disabled),
+          top: r ? Math.round(r.top) : -1,
+          bottom: r ? Math.round(r.bottom) : -1,
+          head: Math.round(head),
+          vh: window.innerHeight,
+        };
+      };
+      await window.__ccuReady();
+      const pickSel = 'button[data-answer="dec-42"][data-value="Fixed TTL window"]';
+      await waitFor(() => Boolean(document.querySelector(pickSel)));
+      await raf2();
+      const pick = document.querySelector(pickSel);
+      pick.focus();
+      pick.click();
+      await waitFor(() => receipt().includes('Saved'));
+      await new Promise((r) => setTimeout(r, 120));
+      await raf2();
+      const afterAnswer = check('button[data-undo="dec-42"]');
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true, cancelable: true }));
+      await waitFor(() => receipt().includes('Undone'));
+      await new Promise((r) => setTimeout(r, 120));
+      await raf2();
+      const afterUndo = check(pickSel);
+      document.documentElement.dataset.probe = JSON.stringify({ afterAnswer, afterUndo });
+    })()"""
+
+    try:
+        for name, size in (("phone", (390, 844)), ("desktop", (1200, 900))):
+            dom, _ = await picture.capture(url, tmp_path / name, size=size, wait=wait)
+            got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+            for step in (got["afterAnswer"], got["afterUndo"]):
+                assert step["ok"] and step["head"] <= step["top"] < step["bottom"] <= step["vh"], (name, got)
+    finally:
+        server.close()
