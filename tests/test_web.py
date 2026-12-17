@@ -19803,8 +19803,8 @@ async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_r
                 "reconnected": reconnected,
                 "fresh": fresh,
             }
-            gates["finish"].set()
             await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+            gates["finish"].set()
         return json.dumps(results), b""
 
     monkeypatch.setattr(picture, "drive", drive)
