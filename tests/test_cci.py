@@ -16,6 +16,7 @@ from cc_unichat.model import Ask, Effect, Post, State, Wait
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_changes import H1, H2, PR, built
 from tests.test_reduce import Story
+from tests.test_run import prompt
 from tests.test_webhook import Recorder
 
 
@@ -253,7 +254,7 @@ async def test_operator_records_steer_by_explicit_routing_and_provenance(
     started: list[tuple[str, dict[str, object]]] = []
 
     async def start_run(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, object]]:
-        started.append((effect.data["run"], json.loads(run.prompt(state, effect.data))))
+        started.append((effect.data["run"], json.loads(prompt(state, effect.data))))
         return "run.started", effect.data["run"], {"host": "local"}
 
     daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": start_run})
@@ -362,7 +363,7 @@ async def test_operator_steer_with_ledger_and_superseded_brief_preserves_provena
         current = run.projection(state, bound.id)
         changed = run.projection_diff(run.SENT[bound.id][1], current) if resumed else None
         run.SENT[bound.id] = (effect.data["run"], current)
-        payload = json.loads(run.prompt(state, effect.data, resumed=resumed, changed=changed))
+        payload = json.loads(prompt(state, effect.data, resumed=resumed, changed=changed))
         started.append((effect.data["run"], resumed, payload))
         return "run.started", effect.data["run"], {"host": "local"}
 

@@ -30,7 +30,7 @@ from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT, Budget
 from tests.test_cursor import SSEStream, configure, sse, task_state
 from tests.test_reduce import Story
-from tests.test_run import SPRITE, dead, fakes, judge, publish, react, settle, ticking, title, until_true
+from tests.test_run import SPRITE, dead, fakes, judge, prompt, publish, react, settle, ticking, title, until_true
 from tests.walk import CEILINGS, closed, moves, spending
 
 pytestmark = pytest.mark.anyio
@@ -957,7 +957,7 @@ def test_long_running_run_tells_lane_once_without_killing_and_uses_configured_ho
     state, effs = log.append(state, 3.0 + 2 * 3600.0, "run.alive", "run-4", {"progress": "still running"})
     assert state["run-4"].open and state["run-4"].warned is True
     [wake] = [e for _, e in effs if e.kind == "run.start" and e.data["role"] == "owner"]
-    payload = json.loads(run.prompt(state, wake.data))
+    payload = json.loads(prompt(state, wake.data))
     [alert] = [e for e in payload["events"] if e["kind"] == "run.alive"]
     assert alert["long_running"] == {"task": "task-4", "hours": 2.0, "host": "local"}
 
@@ -975,7 +975,7 @@ def test_long_running_run_tells_lane_once_without_killing_and_uses_configured_ho
     state, effs_c = log.append(state, 10.0 + 2 * 3600.0, "run.alive", cur_rid, {"progress": "RUNNING"})
     assert state[cur_rid].open and state[cur_rid].warned is True
     [wake_c] = [e for _, e in effs_c if e.kind == "run.start" and e.data["role"] == "owner"]
-    payload_c = json.loads(run.prompt(state, wake_c.data))
+    payload_c = json.loads(prompt(state, wake_c.data))
     [alert_c] = [e for e in payload_c["events"] if e["kind"] == "run.alive" and e["subject"] == cur_rid]
     assert alert_c["long_running"] == {"task": state[cur_rid].about, "hours": 2.0, "host": f"{CURSOR}:bc-stuck"}
     log.db.close()

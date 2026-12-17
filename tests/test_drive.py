@@ -17,6 +17,7 @@ from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
+from tests.test_run import prompt
 
 
 def refuse_start(state: State, subject: str, raw: dict[str, Any]) -> str | None:
@@ -548,7 +549,7 @@ async def test_unchecked_criterion_uses_ordinary_reviewer_with_criteria_and_dep_
     assert not any(e.kind == "run.start" and e.data["about"] == down_id for e in effs)
 
     rev_run = live_run(story.state, rev_id)
-    rev_prompt = json.loads(run.prompt(story.state, {"run": rev_run, "about": rev_id, "role": "review"}).decode())
+    rev_prompt = json.loads(prompt(story.state, {"run": rev_run, "about": rev_id, "role": "review"}).decode())
     proj = rev_prompt["projection"]
     assert "Includes measured p99 latency" in proj["subject"]["brief"]
     assert "earlier_runs" not in proj
@@ -661,7 +662,7 @@ def test_checked_criterion_grades_by_job_exit_and_prompts_show_criteria_and_chec
     )
 
     w_run0 = live_run(story.state, w)
-    first_prompt = json.loads(run.prompt(story.state, {"run": w_run0, "about": w, "role": "builder"}).decode())
+    first_prompt = json.loads(prompt(story.state, {"run": w_run0, "about": w, "role": "builder"}).decode())
     p0 = first_prompt["projection"]
     assert [c["text"] for c in p0["criteria"]] == ["Lint clean", "Unit tests pass", "Code stays concise"]
     assert p0["checks"] == [
@@ -683,7 +684,7 @@ def test_checked_criterion_grades_by_job_exit_and_prompts_show_criteria_and_chec
     assert [(e.data["about"], e.data["role"]) for e in eff1 if e.kind == "run.start"] == [(c1, hosts.JOB)]
     story("run.ended", live_run(story.state, c1), outcome="failed", result="E501 line too long")
     w_run1 = live_run(story.state, w)
-    rework_prompt = json.loads(run.prompt(story.state, {"run": w_run1, "about": w, "role": "builder"}).decode())
+    rework_prompt = json.loads(prompt(story.state, {"run": w_run1, "about": w, "role": "builder"}).decode())
     p1 = rework_prompt["projection"]
     assert [c["text"] for c in p1["criteria"]] == ["Lint clean", "Unit tests pass", "Code stays concise"]
     assert p1["checks"][0]["command"] == "ruff check cc_unichat"
@@ -919,7 +920,7 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
     assert [e.data["about"] for e in eff_done if e.kind == "run.start"] == [f"{r_run}.check.c2"]
     step(16.0, "run.ended", live_run(state, f"{r_run}.check.c2"), {"outcome": "failed", "result": "v2 check failed"})
     rw_run = live_run(state, r_run)
-    rw_prompt = json.loads(run.prompt(state, {"run": rw_run, "about": r_run, "role": "research"}).decode())[
+    rw_prompt = json.loads(prompt(state, {"run": rw_run, "about": r_run, "role": "research"}).decode())[
         "projection"
     ]
     assert rw_prompt["criteria"] == [{"id": "c1", "text": "V2 check pass", "check": "c2"}]
@@ -1248,11 +1249,11 @@ async def test_disposable_offline_store_cli_check_start_mid_run_revise_and_stop(
             r1_id = started_out["tasks"]["r1"]
             r1_run = live_run(daemon.state, r1_id)
 
-            p0 = json.loads(run.prompt(daemon.state, {"run": r1_run, "about": r1_id, "role": "research"}).decode())
+            p0 = json.loads(prompt(daemon.state, {"run": r1_run, "about": r1_id, "role": "research"}).decode())
             assert p0["projection"]["criteria"] == [{"id": "c1", "text": "Cite measured latency and memory"}]
             exp_id = started_out["tasks"]["exp1"]
             exp_run = live_run(daemon.state, exp_id)
-            p_exp = json.loads(run.prompt(daemon.state, {"run": exp_run, "about": exp_id, "role": "builder"}).decode())
+            p_exp = json.loads(prompt(daemon.state, {"run": exp_run, "about": exp_id, "role": "builder"}).decode())
             assert p_exp["projection"]["checks"] == [{"id": "bench", "command": "pytest -q tests/bench", "host": "box"}]
 
             rv = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "revise", "lane-drive", str(rev_file)])
@@ -2528,7 +2529,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
 
         # (a) draft sees work results from reviewed (round 1), checked, and plain upstreams in projection.evidence.
         r_draft0 = live_run(daemon.state, draft)
-        p_draft = json.loads(run.prompt(daemon.state, {"run": r_draft0, "about": draft, "role": "research"}).decode())
+        p_draft = json.loads(prompt(daemon.state, {"run": r_draft0, "about": draft, "role": "research"}).decode())
         ev_by_id = {e["id"]: e for e in p_draft["projection"]["evidence"]}
         assert set(ev_by_id) == {up_rev, up_chk, up_plain}
         assert ev_by_id[up_rev]["result"] == "UP_REV_ROUND1_GOOD: A=11ms/$40, B=24ms/$12"
@@ -2557,7 +2558,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         )
         r_draft_rev = live_run(daemon.state, f"{draft}.review")
         v_in = json.loads(
-            run.prompt(daemon.state, {"run": r_draft_rev, "about": f"{draft}.review", "role": "review"}).decode()
+            prompt(daemon.state, {"run": r_draft_rev, "about": f"{draft}.review", "role": "review"}).decode()
         )["projection"]
         assert v_in["evidence"][0]["result"] == json.dumps(doc)
         assert v_in["evidence"][0]["checks"] == [
@@ -2573,7 +2574,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         owner_run = daemon.state["lane-a"].run
         assert owner_run is not None and daemon.state[par_run].open
         owner_eff = next(e for _, e in daemon.log.pending() if e.kind == "run.start" and e.data["run"] == owner_run)
-        p_owner = json.loads(run.prompt(daemon.state, owner_eff.data, resumed=False).decode())
+        p_owner = json.loads(prompt(daemon.state, owner_eff.data, resumed=False).decode())
         rev_ev = next(e for e in p_owner["events"] if e["subject"] == r_draft_rev)
         assert rev_ev["work"] == {"task": draft, "run": r_draft1}
         assert "result" not in rev_ev["data"]
@@ -2637,7 +2638,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
             # Answer releases impl with decision answer and drafted card; undo fences impl; re-answer restarts fresh.
             daemon.submit("decision.answered", dec_id, {"answer": "Engine A"})
             r_impl1 = live_run(daemon.state, impl)
-            p_impl1 = json.loads(run.prompt(daemon.state, {"run": r_impl1, "about": impl, "role": "builder"}).decode())
+            p_impl1 = json.loads(prompt(daemon.state, {"run": r_impl1, "about": impl, "role": "builder"}).decode())
             ev1 = {e["id"]: e for e in p_impl1["projection"]["evidence"]}
             assert ev1[dec_id]["answer"] == "Engine A"
             assert ev1[draft]["result"] == json.dumps(doc) and ev1[draft]["gate"] == f"{draft}.review"
@@ -2647,7 +2648,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
             daemon.submit("run.ended", r_impl1, {"outcome": "stopped"})
             daemon.submit("decision.answered", dec_id, {"answer": "Engine B"})
             r_impl2 = live_run(daemon.state, impl)
-            p_impl2 = json.loads(run.prompt(daemon.state, {"run": r_impl2, "about": impl, "role": "builder"}).decode())
+            p_impl2 = json.loads(prompt(daemon.state, {"run": r_impl2, "about": impl, "role": "builder"}).decode())
             ev2 = {e["id"]: e for e in p_impl2["projection"]["evidence"]}
             assert ev2[dec_id]["answer"] == "Engine B" and ev2[draft]["result"] == json.dumps(doc)
             assert dangling(daemon.state) == [] and stalled(daemon.state) == []
@@ -2741,7 +2742,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         assert o2 is not None
         o2_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o2)
         for resumed in (False, True):
-            p_o2 = json.loads(run.prompt(d2.state, o2_eff.data, resumed=resumed).decode())
+            p_o2 = json.loads(prompt(d2.state, o2_eff.data, resumed=resumed).decode())
             assert p_o2["events"] == [e for e in p_o2["events"] if e["subject"] == r_rev_r1]
             assert p_o2["events"][0]["work"] == {"task": draft2, "run": r_draft2_r1}
             assert json.dumps(doc) not in json.dumps(p_o2) and d2.state[r_draft2_r1].result == json.dumps(doc)
@@ -2757,7 +2758,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         o3 = d2.state["lane-a"].run
         assert o3 is not None
         o3_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o3)
-        p_o3 = json.loads(run.prompt(d2.state, o3_eff.data, resumed=False).decode())
+        p_o3 = json.loads(prompt(d2.state, o3_eff.data, resumed=False).decode())
         assert p_o3["events"][0]["work"] == {"task": chk_d2, "run": r_chk_d2}
     finally:
         for t in list(d2.running):
@@ -3225,7 +3226,7 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     assert not any(r.about in (ship, td) for r in story.state.of(Run))
 
     w_r1 = live_run(story.state, w)
-    p_r1 = json.loads(run.prompt(story.state, {"run": w_r1, "about": w, "role": "builder"}).decode())["projection"]
+    p_r1 = json.loads(prompt(story.state, {"run": w_r1, "about": w, "role": "builder"}).decode())["projection"]
     assert p_r1["rework"]["round"] == 1 and p_r1["rework"]["max_rework"] == 2
     assert p_r1["rework"]["failures"] == [
         {"id": "review", "kind": "review", "status": "error", "detail": "review failed: provider 503"}
@@ -3240,7 +3241,7 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     eff_c2 = story("run.ended", live_run(story.state, c2), outcome="ok", result="unit v1 ok")
     assert [e.data["about"] for e in eff_c2 if e.kind == "run.start"] == [rev]
     v_in1 = json.loads(
-        run.prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
+        prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
     )["projection"]
     assert "Measured p99 reported" in v_in1["subject"]["brief"]
     assert v_in1["evidence"][0]["result"] == "artifact v1"
@@ -3254,7 +3255,7 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     assert story.state[w].open and story.state[w].needs["reworks"] == 2
     assert story.state[c1].open and story.state[c2].open and story.state[rev].open
     w_r2 = live_run(story.state, w)
-    p_r2 = json.loads(run.prompt(story.state, {"run": w_r2, "about": w, "role": "builder"}).decode())["projection"]
+    p_r2 = json.loads(prompt(story.state, {"run": w_r2, "about": w, "role": "builder"}).decode())["projection"]
     assert p_r2["rework"]["failures"][0]["status"] == "missing_evidence"
     assert "c3" in p_r2["rework"]["failures"][0]["detail"]
     assert "Looks good to me!" in p_r2["rework"]["failures"][0]["detail"]
@@ -3265,7 +3266,7 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     story("run.ended", live_run(story.state, c1), outcome="ok", result="lint v2 ok")
     story("run.ended", live_run(story.state, c2), outcome="ok", result="unit v2 ok")
     v_in2 = json.loads(
-        run.prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
+        prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
     )["projection"]
     assert v_in2["evidence"][0]["result"] == "artifact v2 p99=9ms"
     assert [c["result"] for c in v_in2["evidence"][0]["checks"]] == ["lint v2 ok", "unit v2 ok"]
@@ -3577,7 +3578,7 @@ def test_review_rework_exhaustion_and_explicit_advisory_semantics(
     assert s_adv.state[ac].outcome == "advised" and s_adv.state[ac].why == "E501 line length"
     assert [e.data["about"] for e in eff_ac1 if e.kind == "run.start"] == [ar]
     v_adv = json.loads(
-        run.prompt(s_adv.state, {"run": live_run(s_adv.state, ar), "about": ar, "role": "review"}).decode()
+        prompt(s_adv.state, {"run": live_run(s_adv.state, ar), "about": ar, "role": "review"}).decode()
     )["projection"]
     assert v_adv["evidence"][0]["checks"] == [{"id": "c1", "outcome": "advised", "result": "E501 line length"}]
 
@@ -4625,7 +4626,7 @@ def test_review_capacity_accounting_and_legacy_replay(tmp_path: Path, monkeypatc
         # Even if a pre-upgrade saved Task carries needs["isolated"]=True, prompt() still uses ordinary projection.
         legacy_state = st.put(replace(rev_task, needs={**rev_task.needs, "isolated": True}))
         p = json.loads(
-            run.prompt(legacy_state, {"run": live_run(st, rev_task.id), "about": rev_task.id, "role": "review"})
+            prompt(legacy_state, {"run": live_run(st, rev_task.id), "about": rev_task.id, "role": "review"})
         )
         assert "projection" in p and p["projection"]["evidence"][0]["result"] == "p99=7ms"
         st, _ = log.append(
@@ -4761,14 +4762,14 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         # Now dw's w2 check fails -> rework round 1 launches immediately with W2 criteria & checks in prompt!
         daemon.submit("run.ended", live_run(daemon.state, f"{dw}.check.c1"), {"outcome": "failed", "result": "w2 fail"})
         dw_r1 = live_run(daemon.state, dw)
-        dw_proj = json.loads(run.prompt(daemon.state, {"run": dw_r1, "about": dw, "role": "builder"}))["projection"]
+        dw_proj = json.loads(prompt(daemon.state, {"run": dw_r1, "about": dw, "role": "builder"}))["projection"]
         assert dw_proj["criteria"][1]["text"] == "W2 reviewer proof"
         assert dw_proj["checks"] == [{"id": "c1", "command": "echo w2", "host": "box"}]
         daemon.submit("run.ended", dw_r1, {"outcome": "ok", "result": "dw round 1"})
         daemon.submit("run.ended", live_run(daemon.state, f"{dw}.check.c1"), {"outcome": "ok", "result": "w2 ok"})
         dw_rev_run = live_run(daemon.state, f"{dw}.review")
         dw_rev_proj = json.loads(
-            run.prompt(daemon.state, {"run": dw_rev_run, "about": f"{dw}.review", "role": "review"})
+            prompt(daemon.state, {"run": dw_rev_run, "about": f"{dw}.review", "role": "review"})
         )["projection"]
         assert "W2 reviewer proof" in dw_rev_proj["subject"]["brief"]
         assert "V1 review criterion" not in dw_rev_proj["subject"]["brief"]
@@ -4840,7 +4841,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         )
         # pool_sib & queued_pool both run; queued_pool starts with V2 criteria & checks in its round-0 prompt!
         qp_r0 = live_run(daemon.state, qp)
-        qp_proj = json.loads(run.prompt(daemon.state, {"run": qp_r0, "about": qp, "role": "builder"}))["projection"]
+        qp_proj = json.loads(prompt(daemon.state, {"run": qp_r0, "about": qp, "role": "builder"}))["projection"]
         assert qp_proj["criteria"][1]["text"] == "V2 strict review"
         assert qp_proj["checks"] == [{"id": "c1", "command": "echo v2", "host": "box"}]
 
@@ -4854,7 +4855,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         daemon.submit("run.ended", dc_chk_r1, {"outcome": "ok", "result": "v2 fresh check pass"})
         dc_rev_r0 = live_run(daemon.state, f"{dc}.review")
         dc_rev_proj = json.loads(
-            run.prompt(daemon.state, {"run": dc_rev_r0, "about": f"{dc}.review", "role": "review"})
+            prompt(daemon.state, {"run": dc_rev_r0, "about": f"{dc}.review", "role": "review"})
         )["projection"]
         assert "V2 strict review" in dc_rev_proj["subject"]["brief"]
         assert dc_rev_proj["evidence"][0]["checks"] == [{"id": "c1", "outcome": "ok", "result": "v2 fresh check pass"}]
@@ -4873,7 +4874,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         dr_rev_r1 = live_run(daemon.state, f"{dr}.review")
         assert dr_rev_r1 != dr_rev_r0
         dr_rev_proj = json.loads(
-            run.prompt(daemon.state, {"run": dr_rev_r1, "about": f"{dr}.review", "role": "review"})
+            prompt(daemon.state, {"run": dr_rev_r1, "about": f"{dr}.review", "role": "review"})
         )["projection"]
         assert "V2 strict review" in dr_rev_proj["subject"]["brief"]
         assert "V1 review criterion" not in dr_rev_proj["subject"]["brief"]
@@ -4910,7 +4911,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         assert daemon.state[qn].needs["reworks"] == 1
         assert daemon.state[f"{qn}.check.c1"].needs["command"] == "echo v3"
         assert "V3 final review" in daemon.state[f"{qn}.review"].brief
-        qn_proj = json.loads(run.prompt(daemon.state, {"run": qn_w_r1, "about": qn, "role": "builder"}))["projection"]
+        qn_proj = json.loads(prompt(daemon.state, {"run": qn_w_r1, "about": qn, "role": "builder"}))["projection"]
         assert qn_proj["checks"] == [{"id": "c1", "command": "echo v3", "host": "box"}]
         assert qn_proj["criteria"][1]["text"] == "V3 final review"
 
@@ -4946,7 +4947,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         daemon.submit("run.ended", live_run(daemon.state, f"{qp}.check.c1"), {"outcome": "ok", "result": "v4 ok"})
         qp_rev_r1 = live_run(daemon.state, f"{qp}.review")
         qp_rev_proj = json.loads(
-            run.prompt(daemon.state, {"run": qp_rev_r1, "about": f"{qp}.review", "role": "review"})
+            prompt(daemon.state, {"run": qp_rev_r1, "about": f"{qp}.review", "role": "review"})
         )["projection"]
         assert "V4 rework review" in qp_rev_proj["subject"]["brief"]
         assert "V2 strict review" not in qp_rev_proj["subject"]["brief"]
@@ -5364,15 +5365,15 @@ async def test_drive_local_kinds_simultaneous_same_name_revision_overrides_promp
         # Prompt checks: criteria appear ONCE per drive prompt, zero cross-drive leakage, non-drive needs preserved.
         d1_r1, d1_over, d1_clear, d1_dep = (st1["tasks"][k] for k in ("r1", "r_over", "r_clear", "done_dep"))
         d2_r1, d2_shield, d2_wait = (st2["tasks"][k] for k in ("r1", "r_shield", "r_wait"))
-        p_d1 = run.prompt(
+        p_d1 = prompt(
             daemon.state, {"run": live_run(daemon.state, d1_r1), "about": d1_r1, "role": "research"}
         ).decode()
-        p_d1_over = run.prompt(
+        p_d1_over = prompt(
             daemon.state, {"run": live_run(daemon.state, d1_over), "about": d1_over, "role": "builder"}
         ).decode()
-        p_d2 = run.prompt(daemon.state, {"run": live_run(daemon.state, d2_r1), "about": d2_r1, "role": "find"}).decode()
+        p_d2 = prompt(daemon.state, {"run": live_run(daemon.state, d2_r1), "about": d2_r1, "role": "find"}).decode()
         p_ord = json.loads(
-            run.prompt(
+            prompt(
                 daemon.state, {"run": live_run(daemon.state, ordinary_task), "about": ordinary_task, "role": "builder"}
             ).decode()
         )
@@ -5390,7 +5391,7 @@ async def test_drive_local_kinds_simultaneous_same_name_revision_overrides_promp
         d1_chk_r0 = live_run(daemon.state, f"{d1_r1}.check.c1")
         daemon.submit("run.ended", live_run(daemon.state, d2_r1), {"outcome": "ok", "result": "d2 work ok"})
         d2_rev_r0 = live_run(daemon.state, f"{d2_r1}.review")
-        p_d2_rev = run.prompt(daemon.state, {"run": d2_rev_r0, "about": f"{d2_r1}.review", "role": "review"}).decode()
+        p_d2_rev = prompt(daemon.state, {"run": d2_rev_r0, "about": f"{d2_r1}.review", "role": "review"}).decode()
         assert p_d2_rev.count(d2_crit1) == 1 and d1_crit1 not in p_d2_rev and d1_over_crit not in p_d2_rev
         d2_rev_proj = json.loads(p_d2_rev)["projection"]
         assert "criteria" not in d2_rev_proj["subject"]["needs"]
@@ -5457,13 +5458,13 @@ async def test_drive_local_kinds_simultaneous_same_name_revision_overrides_promp
         assert "pending" not in daemon.state[d1_r1].needs
         daemon.submit("run.ended", live_run(daemon.state, f"{d1_r1}.check.c1"), {"outcome": "ok", "result": "v2 ok"})
         d1_rev_r0 = live_run(daemon.state, f"{d1_r1}.review")
-        p_d1_rev = run.prompt(daemon.state, {"run": d1_rev_r0, "about": f"{d1_r1}.review", "role": "review"}).decode()
+        p_d1_rev = prompt(daemon.state, {"run": d1_rev_r0, "about": f"{d1_r1}.review", "role": "review"}).decode()
         assert p_d1_rev.count(d1_crit2) == 1 and d1_crit1 not in p_d1_rev and d2_crit1 not in p_d1_rev
 
         # Rework fencing + prompt check: failing d1_rev_r0 reworks d1_r1 with d1_crit2 appearing ONCE!
         daemon.submit("run.ended", d1_rev_r0, {"outcome": "ok", "result": _verdict(False, "c2", "missing p99")})
         d1_r1_rw = live_run(daemon.state, d1_r1)
-        p_d1_rw = run.prompt(daemon.state, {"run": d1_r1_rw, "about": d1_r1, "role": "research"}).decode()
+        p_d1_rw = prompt(daemon.state, {"run": d1_r1_rw, "about": d1_r1, "role": "research"}).decode()
         assert p_d1_rw.count(d1_crit2) == 1 and d1_crit1 not in p_d1_rw and d2_crit1 not in p_d1_rw
         assert not (set(json.loads(p_d1_rw)["projection"]["subject"]["needs"]) & {"criteria", "spec", "pending"})
 

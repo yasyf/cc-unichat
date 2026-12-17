@@ -18,6 +18,7 @@ from cc_unichat.model import OWNER, Ask, Run, State
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
 from tests.test_reduce import Story
+from tests.test_run import prompt
 
 
 @pytest.mark.anyio
@@ -156,10 +157,10 @@ def test_lane_without_its_own_deliverable_takes_the_owners_words_from_repo_confi
     assert context.deliverable_of(story.state["ask-5"]) == ""
     assert context.deliverable_of(story.state["ask-6"]) == "Its own words"
     lead = {"run": next(r.id for r in story.state.of(Run) if r.role == "owner"), "role": "owner", "events": []}
-    payload = json.loads(run.prompt(story.state, lead | {"about": "lane-a"}))
+    payload = json.loads(prompt(story.state, lead | {"about": "lane-a"}))
     assert list(payload)[0] == "deliverables"
     assert [g["deliverable"] for g in payload["deliverables"]] == [words, "Its own words"]
-    assert "deliverables" not in json.loads(run.prompt(story.state, lead | {"about": "lane-b"}))
+    assert "deliverables" not in json.loads(prompt(story.state, lead | {"about": "lane-b"}))
     assert web.project(story.state, 0.0)["asks"]["ask-4"]["deliverable"] == words
     assert words in pages.view(story.state, "page-lane-a", 0.0)["blocks"][0]["text"]
     assert "(research): A task that names no pick" in payload["deliverables"][0]["left"][0]
