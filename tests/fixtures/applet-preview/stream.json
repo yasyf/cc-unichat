@@ -313,17 +313,17 @@
                 "recommended": "90 days warm",
                 "reason": "Meets standard audit lookback while staying within the monthly storage budget.",
                 "options": [
-                  { "label": "3 days hot", "cost": "$18/mo" },
-                  { "label": "7 days hot", "cost": "$38/mo" },
-                  { "label": "14 days hot", "cost": "$72/mo" },
-                  { "label": "21 days hot", "cost": "$105/mo" },
-                  { "label": "30 days hot", "cost": "$148/mo" },
-                  { "label": "45 days warm", "cost": "$124/mo" },
-                  { "label": "60 days warm", "cost": "$142/mo" },
-                  { "label": "90 days warm", "cost": "$176/mo" },
-                  { "label": "120 days cold", "cost": "$194/mo" },
-                  { "label": "180 days cold archive", "cost": "$228/mo" },
-                  { "label": "365 days cold archive", "cost": "$310/mo" }
+                  { "label": "3 days hot", "detail": "Hot SSD only for immediate incident triage.", "cost": "$18/mo" },
+                  { "label": "7 days hot", "detail": "One-week hot SSD window.", "cost": "$38/mo" },
+                  { "label": "14 days hot", "detail": "Two-week hot SSD window.", "cost": "$72/mo" },
+                  { "label": "21 days hot", "detail": "Three-week hot SSD window.", "cost": "$105/mo" },
+                  { "label": "30 days hot", "detail": "Full month on hot SSD.", "cost": "$148/mo" },
+                  { "label": "45 days warm", "detail": "Warm object tier for rolling releases.", "cost": "$124/mo" },
+                  { "label": "60 days warm", "detail": "Two-month warm object tier.", "cost": "$142/mo" },
+                  { "label": "90 days warm", "detail": "Quarterly audit lookback on warm storage.", "cost": "$176/mo" },
+                  { "label": "120 days cold", "detail": "Extended cold index for seasonal audits.", "cost": "$194/mo" },
+                  { "label": "180 days cold archive", "detail": "Half-year compliance archive.", "cost": "$228/mo" },
+                  { "label": "365 days cold archive", "detail": "Full-year compliance archive.", "cost": "$310/mo" }
                 ]
               }
             ]

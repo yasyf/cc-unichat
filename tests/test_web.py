@@ -9223,7 +9223,14 @@ def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> 
         "options": opts3,
         "doc": {
             "title": "Choose session cache eviction policy",
-            "blocks": [{"kind": "options", "recommended": opts3[0], "options": [{"label": o} for o in opts3]}],
+            "blocks": [
+                {
+                    "kind": "options",
+                    "recommended": opts3[0],
+                    "reason": "Keeps active sessions hot under bursts.",
+                    "options": [{"label": o, "detail": f"Detail for {o}", "cost": f"Cost of {o}"} for o in opts3],
+                }
+            ],
         },
     }
     dec43 = {
@@ -9325,6 +9332,8 @@ def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> 
         assert "error" in got["urls"][bad] and "url" not in got["urls"][bad]
     assert 'sandbox="allow-scripts"' in got["liveHtml"] and 'referrerpolicy="no-referrer"' in got["liveHtml"]
     assert 'data-confirm="1"' in got["liveHtml"]
+    assert "Recommended — Keeps active sessions hot under bursts." in got["liveHtml"]
+    assert "Detail for Sliding TTL with LRU" in got["liveHtml"] and "Detail for Fixed TTL window" in got["liveHtml"]
     assert "applet-refused" in got["refusedHtml"] and "<iframe" not in got["refusedHtml"]
     assert got["practicePick"] == {"label": "Fixed TTL window", "source": "host"}
     assert got["actsAfterPracticeKey"] == []
@@ -9531,6 +9540,8 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
         sandbox: frame0.getAttribute('sandbox'),
         header: document.querySelector('.ds-state')?.textContent?.trim(),
         navCount: document.querySelectorAll('.ds-nav-list a').length,
+        recReason: document.querySelector('.preview-choice.recommended .recommendation')?.textContent?.trim() ?? '',
+        optDetails: [...document.querySelectorAll('.preview-choice .choice-detail')].map((e) => e.textContent.trim()),
       };
       // Practice mode toggle + pick must NOT submit and must preserve iframe node
       document.querySelector('[data-preview-mode="practice"]').click();
@@ -9621,6 +9632,8 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
     assert got["initial"]["shell"] == "drive" and got["initial"]["overflow"] is False
     assert got["initial"]["src"].endswith("/cache-policy-applet.html")
     assert got["initial"]["sandbox"] == "allow-scripts"
+    assert "Keeps active sessions hot" in got["initial"]["recReason"]
+    assert len(got["initial"]["optDetails"]) == 3 and "Refreshes expiry on read" in got["initial"]["optDetails"][0]
     assert "1 running" in got["initial"]["header"] and "$42.75 today" in got["initial"]["header"]
     assert got["afterPractice"]["writes"] == 0 and got["afterPractice"]["sameFrame"] is True
     assert "Fixed TTL window" in got["afterPractice"]["banner"]
@@ -9752,6 +9765,52 @@ async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
     assert got["answerBtns"] == 0
     assert daemon.state[dec_focused].answer == "Keep single"
     assert daemon.state[dec_first].open is True and daemon.state[dec_first].answer is None
+
+
+def test_ordinary_card_omits_preview_superseded_note_after_slack_race() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    opts = ["Yes", "No"]
+    doc = {"title": "Ship fix?", "blocks": [{"kind": "options", "options": [{"label": o} for o in opts]}]}
+    script = "\n".join(
+        [
+            f"const openDec = {{ id: 'dec-1', open: true, options: {json.dumps(opts)}, doc: {json.dumps(doc)} }};",
+            "const closedDec = { ...openDec, open: false, answer: 'No', picked: ['No'] };",
+            "const item = { id: 'dec-1', kind: 'decision', options: openDec.options, title: openDec.doc.title };",
+            "let view = { drive: 'd1', queue: [item], decisions: { 'dec-1': openDec }, changes: {}, pages: {} };",
+            "let route = { page: 'item', id: 'dec-1', params: new URLSearchParams('drive=d1') };",
+            "let lastAnswer = null, focusId = 'dec-1', focusIndex = 0;",
+            "const receipts = new Map();",
+            "const $ = () => ({ content: 'tok' }), inline = (t) => esc(t), answeredText = (a) => a;",
+            "const queueSlots = () => view.queue, render = () => {}, fetchItem = () => {};",
+            "globalThis.fetch = async () => new Response(JSON.stringify({ seq: 1 }), { status: 200 });",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(fn(n) for n in ("actionReceipt", "choices")),
+            fn("act", async_=True),
+            "(async () => {",
+            "  await act('answer:dec-1', 'Yes', { receiptId: 'dec-1', label: 'Yes', answer: true });",
+            "  view.decisions['dec-1'] = closedDec;",
+            "  reconcileReceipt('dec-1', closedDec);",
+            "  const ordinary = { superseded: supersededAnswers.has('dec-1'), lastAnswer, html: choices(item) };",
+            "  view.decisions['dec-1'] = openDec;",
+            "  await act('answer:dec-1', 'Yes', { receiptId: 'dec-1', label: 'Yes', answer: true, confirm: true });",
+            "  view.decisions['dec-1'] = closedDec;",
+            "  reconcileReceipt('dec-1', closedDec);",
+            "  console.log(JSON.stringify({ ordinary, ordinaryAfterPreview: choices(item) }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["ordinary"]["superseded"] is False
+    assert got["ordinary"]["lastAnswer"] == {"id": "dec-1", "label": "Yes"}
+    assert "superseded-note" not in got["ordinary"]["html"]
+    assert "superseded-note" not in got["ordinaryAfterPreview"]
+
 
 
 

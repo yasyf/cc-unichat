@@ -162,12 +162,16 @@ const reconcileReceipt = (id, d) => {
   if (!receipt || receipt.pending || receipt.error || !d) return false;
   const transitioned = receipt.undo ? Boolean(d.open) : !d.open;
   if (!transitioned || (d === receipt.stale && !receipt.undone) || receipt.before === decisionState(d)) return false;
-  if (!receipt.undo && d.answer && receipt.label && d.answer !== receipt.label) {
-    supersededAnswers.set(id, { attempted: receipt.label, recorded: d.answer });
-  } else if (receipt.undo || d.answer === receipt.label) {
+  if (receipt.confirm) {
+    if (d.answer && receipt.label && d.answer !== receipt.label) {
+      supersededAnswers.set(id, { attempted: receipt.label, recorded: d.answer });
+    } else if (d.answer === receipt.label) {
+      supersededAnswers.delete(id);
+    }
+    if (typeof lastAnswer !== 'undefined' && lastAnswer?.id === id && d.answer) lastAnswer = { id, label: d.answer };
+  } else if (receipt.undo) {
     supersededAnswers.delete(id);
   }
-  if (typeof lastAnswer !== 'undefined' && lastAnswer?.id === id && d.answer) lastAnswer = { id, label: d.answer };
   receipts.delete(id);
   return true;
 };
@@ -179,7 +183,7 @@ const isEditing = () => {
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
   return Boolean(el?.matches?.('input, textarea, [contenteditable="true"]') || el?.isContentEditable);
 };
-const hasUnresolved = () => [...receipts.values()].some((r) => r.pending || r.confirming || r.uncertain || (r.decision && !r.error));
+const hasUnresolved = () => [...receipts.values()].some((r) => r.pending || r.uncertain || (r.decision && !r.error));
 function maybeReload() {
   if (!reloadPending || reloading || hasUnresolved() || isEditing()) return false;
   reloading = true;
@@ -1925,22 +1929,18 @@ function choices(item) {
   const reopened = Boolean(receipt?.undone);
   const pending = Boolean(receipt && !receipt.error && !reopened);
   const closed = !reopened && decision && !decision.open;
-  const superseded = closed ? supersededAnswers.get(item.id) : null;
   const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}"${pending ? ' disabled' : ''}>Undo <kbd>u</kbd></button>` : '';
   const outcome = closed && decision.answer
     ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${undoButton}</p>`
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  const supersededNote = superseded && decision.answer === superseded.recorded
-    ? `<p class="superseded-note" role="status">Recorded choice is <strong>${esc(superseded.recorded)}</strong> (answered earlier; your tap “${esc(superseded.attempted)}” did not overwrite it).</p>`
-    : '';
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
     return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
-  }).join('')}</div>${actionReceipt(item.id)}${outcome}${supersededNote}</section>`;
+  }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
 function decisionPreviewHTML(item, preview, { story = '', showThread = true } = {}) {
@@ -3561,6 +3561,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     pending: true,
     decision,
     undo: isUndo,
+    ...(confirm ? { confirm: true } : {}),
     before: staleOpen ? decisionState({ open: false, answer: prior.label }) : decisionState(current),
     ...(staleOpen ? { stale: current } : {}),
   };
@@ -3590,27 +3591,8 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     }
     receipt.pending = false;
     if (answer) {
-      if (confirm) {
-        const payload = await response.json?.().catch(() => null);
-        const replyDecision = payload?.decision && typeof payload.decision === 'object' ? payload.decision : null;
-        const proved = replyDecision?.answer ?? (typeof payload?.answer === 'string' && payload.answer ? payload.answer : null);
-        if (proved === label) {
-          receipt.saved = true;
-          supersededAnswers.delete(id);
-          if (replyDecision && view?.decisions && id in view.decisions) view.decisions[id] = replyDecision;
-        } else if (proved) {
-          supersededAnswers.set(id, { attempted: label, recorded: proved });
-          if (replyDecision) {
-            fetchedItems.set(id, { kind: 'decision', ...replyDecision });
-            if (view?.decisions && id in view.decisions) view.decisions[id] = replyDecision;
-          }
-          receipt.confirming = !replyDecision;
-        } else {
-          receipt.confirming = true;
-        }
-      } else {
-        receipt.saved = true;
-      }
+      if (confirm) receipt.confirming = true;
+      else receipt.saved = true;
     }
     if (isUndo) {
       receipt.undone = true;
