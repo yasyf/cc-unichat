@@ -198,11 +198,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
         for t in tasks
     ]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
-    holds = [
-        {"id": h.id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
-        for h in state.live(Hold)
-        if h.wait.deadline is not None
-    ]
+    holds = [spend.hold_row(state, h) for h in sorted(state.live(Hold), key=lambda h: h.id)]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}
     n = subject.needs if (is_task := isinstance(subject, Task)) else {}

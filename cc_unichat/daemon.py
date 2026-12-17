@@ -381,7 +381,9 @@ class Daemon:
                     runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
                     gen = hosts.generations(self.state).get(found.id, 0) if found.after else 0
                     blk = hosts.blocked_by(self.state, found) if found.open else {}
-                    return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
+                    hld = spend.task_hold(self.state, found)
+                    extra = ({"blocked_by": blk} if blk else {}) | ({"hold": hld} if hld else {})
+                    return asdict(found) | {"runs": runs, "generation": gen} | extra
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | ask_facts(self.state, found)

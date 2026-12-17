@@ -428,6 +428,22 @@ def summary(state: State, at: float, runs: list[Run] | None = None) -> dict[str,
     return out | {"meta_share": meta / total if total else 0.0, **hosts(state, at)}
 
 
+def hold_row(state: State, hold: model.Hold) -> dict[str, Any]:
+    due = hold.wait.deadline if hold.wait else None
+    return {"id": hold.id, "why": hold.why, "until": due, "frees": clock(state, due) if due is not None else "unknown"}
+
+
+def task_hold(state: State, task: Task) -> dict[str, Any] | None:
+    if not task.open:
+        return None
+    ids = set(task.wait.until)
+    for i in task.wait.until:
+        if isinstance(r := state.subjects.get(i), Run) and r.open and r.held is not None:
+            ids |= r.wait.until
+    h = next((s for i in sorted(ids) if isinstance(s := state.subjects.get(i), model.Hold) and s.open), None)
+    return hold_row(state, h) if h else None
+
+
 def hosts(state: State, at: float) -> dict[str, Any]:
     (start, end), runs = bounds(at, zone := budget(state).zone), spent(state, at, zone)
     loc = [
@@ -436,7 +452,12 @@ def hosts(state: State, at: float) -> dict[str, Any]:
         if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
     ]
     rel = sum(1 for r in runs if r.finished is not None and r.stream and host.holds(r))
-    return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
+    holds = [hold_row(state, h) for h in sorted(state.live(model.Hold), key=lambda h: h.id)]
+    hold_ids = {h["id"] for h in holds}
+    held_runs = [r.id for r in state.live(Run) if r.held is not None]
+    held_tasks = [t.id for t in state.live(Task) if t.wait.until & hold_ids]
+    out: dict[str, Any] = {"released": rel, "held": sorted([*held_runs, *held_tasks]), "local": loc}
+    return out | ({"holds": holds} if holds else {})
 
 
 def age(started: float | None, at: float) -> str:
@@ -477,9 +498,8 @@ def live(state: State, at: float) -> str:
         for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
     ]
     holds = [
-        f"  {h.id}  {h.why}, frees {clock(state, h.wait.deadline)}"
-        for h in sorted(state.live(model.Hold), key=lambda h: h.id)
-        if h.wait.deadline is not None
+        f"  {r['id']}  {r['why']}, frees {r['frees']}"
+        for r in (hold_row(state, h) for h in sorted(state.live(model.Hold), key=lambda h: h.id))
     ]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
