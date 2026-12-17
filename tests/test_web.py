@@ -14904,6 +14904,680 @@ async def test_drive_shell_phone_packs_decision_card_below_nav(tmp_path: Path) -
 
 
 @pytest.mark.anyio
+async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_exposed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/birch", {"text": "Birch sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify birch snapshots", "needs": {"node": "work"}})
+    task1 = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run1 = next(r.id for r in daemon.state.of(Run) if r.about == task1)
+
+    pr_id, h_merge = "acme/birch#19", "4" * 40
+    daemon.submit("change.reported", pr_id, {"run": run1, "head": h_merge})
+    daemon.submit(
+        "change.read",
+        pr_id,
+        {"asked": h_merge, "head": h_merge, **READ, "title": "feat: Rotate birch keys", "branch": "birch-keys"},
+    )
+    daemon.submit("change.graded", pr_id, {"head": h_merge, "read": h_merge, "kind": None, "verdict": "green"})
+    app_id = daemon.state[pr_id].approval
+    assert app_id is not None and daemon.state[app_id].open
+    for i in range(1, 20):
+        daemon.submit("owner.said", f"web/q-{i}", {"text": f"Synthetic approval check note {i}", "about": app_id})
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep nightly snapshot?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep nightly"}, {"label": "Drop nightly"}]},
+                    {"kind": "text", "text": "Choose whether to keep nightly snapshots."},
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_id,
+        {
+            "page": f"page-{dec_id}",
+            "title": "Keep nightly snapshot?",
+            "blocks": [
+                {"kind": "text", "text": "{ruling-7|Retention policy} governs nightly snapshots."},
+                {
+                    "kind": "table",
+                    "columns": ["Slot", "Status"],
+                    "rows": [[f"Window {i}", f"Synthetic retention row {i}"] for i in range(1, 25)],
+                },
+            ],
+        },
+    )
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-7",
+                wait=None,
+                words=(
+                    "Keep at least fourteen nightly snapshots before pruning cold archives, verify checksums after "
+                    "every compaction pass, retain one weekly checkpoint across month boundaries, keep audit metadata "
+                    "for two billing cycles, confirm restore drills pass before lowering retention, record replica "
+                    "lag before deleting any warm segment, keep rollback manifests aligned with storage tiers, and "
+                    "require a clean dry run before shortening any backup window."
+                ),
+                scope="birch-retention",
+                at=1_700_000_100.0,
+                source="note-7",
+            )
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    act_posts: list[tuple[str, str, str | None]] = []
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((body["action"], str(body.get("value", "")), body.get("head")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def drive_visibility(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.navigate", {"url": url}, session)
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        pick_sel = f'[data-answer="{dec_id}"][data-value="Keep nightly"]'
+        undo_sel = f'[data-undo="{dec_id}"]:not([disabled])'
+        merge_sel = f'[data-answer="{app_id}"][data-value="Merge"][data-head="{h_merge}"]'
+
+        async def press(key: str, code: str, text: str, vk: int) -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {"type": kind, "key": key, "code": code, "text": text, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def click_sel(selector: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(selector)})", label)
+            await _cdp_click(devtools, session, x, y)
+
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(pick_sel)})) && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "dec-ready",
+        )
+        await click_sel(".ds-detail-fold > summary", "open-dec-details")
+        cite_expr = "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector('.cc-cite-link[data-cite-id=\"ruling-7\"]')"
+        await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "cite-ready")
+
+        cite_x, cite_y = await devtools.evaluate(
+            f"""(async () => {{
+              const cite = {cite_expr};
+              const top = cite.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, top - (window.innerHeight - 44)));
+              await {raf2};
+              const r = cite.getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2];
+            }})()""",
+            session,
+        )
+        await _cdp_click(devtools, session, float(cite_x), float(cite_y))
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "cite-pop-open")
+        cite_cover = await devtools.evaluate(
+            f"""(async () => {{
+              const pick = document.querySelector({json.dumps(pick_sel)});
+              const pop = document.querySelector('#cite-popover');
+              pick.focus({{ preventScroll: true }});
+              await {raf2};
+              const pr = pick.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
+              return {{
+                role: pop.getAttribute('role'),
+                fullyCovered: cr.left <= pr.left && cr.right >= pr.right && cr.top <= pr.top && cr.bottom >= pr.bottom,
+                hitInPopover: Boolean(hit?.closest('#cite-popover')),
+                activeIsPick: document.activeElement === pick,
+              }};
+            }})()""",
+            session,
+        )
+        assert cite_cover == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
+        await press("Enter", "Enter", "\r", 13)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        after_covered_pick = {
+            "posts": len(act_posts),
+            "popStillOpen": await devtools.evaluate("Boolean(document.querySelector('#cite-popover:not([hidden])'))", session),
+        }
+
+        await press("Escape", "Escape", "", 27)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "cite-pop-closed")
+        exposed_pick = await devtools.evaluate(
+            f"""(() => {{
+              const pick = document.querySelector({json.dumps(pick_sel)});
+              const pr = pick.getBoundingClientRect();
+              const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
+              return {{ hitIsPick: Boolean(hit && pick.contains(hit)), activeIsPick: document.activeElement === pick }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "pick-saved")
+        after_exposed_pick = {"posts": len(act_posts)}
+
+        undo_cover = await devtools.evaluate(
+            f"""(async () => {{
+              const undo = document.querySelector({json.dumps(undo_sel)});
+              const docTop = undo.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, docTop - 10));
+              await {raf2};
+              const ur = undo.getBoundingClientRect();
+              const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              const hit = document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2);
+              document.activeElement?.blur?.();
+              return {{
+                underHeader: ur.top >= 0 && ur.bottom <= hr.bottom,
+                hitInHeader: Boolean(hit?.closest('#ds-header')),
+              }};
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await devtools.evaluate(f"document.querySelector({json.dumps(undo_sel)})?.focus({{ preventScroll: true }})", session)
+        await press("Enter", "Enter", "\r", 13)
+        await asyncio.sleep(0.12)
+        after_covered_undo = {"posts": len(act_posts)}
+
+        exposed_undo = await devtools.evaluate(
+            f"""(async () => {{
+              window.scrollTo(0, 0);
+              document.activeElement?.blur?.();
+              await {raf2};
+              const undo = document.querySelector({json.dumps(undo_sel)});
+              const ur = undo.getBoundingClientRect();
+              const hit = document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2);
+              return Boolean(hit && undo.contains(hit));
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "undo-reopened")
+        after_exposed_undo = {"posts": len(act_posts)}
+
+        await click_sel(f'.ds-nav-list a[href*="{quote(app_id, safe="")}"]', "nav-merge")
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(merge_sel)})) && document.documentElement.scrollHeight > window.innerHeight + 350",
+            "merge-ready",
+        )
+        merge_cover = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(merge_sel)});
+              const docTop = btn.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, docTop - 8));
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const br = btn.getBoundingClientRect();
+              const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return {{
+                underHeader: br.top >= 0 && br.bottom <= hr.bottom,
+                hitInHeader: Boolean(hit?.closest('#ds-header')),
+                activeIsMerge: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        after_covered_merge = {"posts": len(act_posts)}
+
+        exposed_merge = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(merge_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'center' }});
+              await {raf2};
+              const br = btn.getBoundingClientRect();
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return {{ hitIsMerge: Boolean(hit && btn.contains(hit)), activeIsMerge: document.activeElement === btn }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, f'Boolean(document.querySelector(\'[data-undo="{app_id}"]:not([disabled])\'))', "merge-saved")
+
+        return json.dumps(
+            {
+                "citeCover": cite_cover,
+                "afterCoveredPick": after_covered_pick,
+                "exposedPick": exposed_pick,
+                "afterExposedPick": after_exposed_pick,
+                "undoCover": undo_cover,
+                "afterCoveredUndo": after_covered_undo,
+                "exposedUndo": exposed_undo,
+                "afterExposedUndo": after_exposed_undo,
+                "mergeCover": merge_cover,
+                "afterCoveredMerge": after_covered_merge,
+                "exposedMerge": exposed_merge,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive_visibility)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+            tmp_path / "visibility",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["citeCover"] == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
+    assert got["afterCoveredPick"] == {"posts": 0, "popStillOpen": True}
+    assert got["exposedPick"] == {"hitIsPick": True, "activeIsPick": True}
+    assert got["afterExposedPick"] == {"posts": 1}
+    assert got["undoCover"] == {"underHeader": True, "hitInHeader": True}
+    assert got["afterCoveredUndo"] == {"posts": 1}
+    assert got["exposedUndo"] is True
+    assert got["afterExposedUndo"] == {"posts": 2}
+    assert got["mergeCover"] == {"underHeader": True, "hitInHeader": True, "activeIsMerge": True}
+    assert got["afterCoveredMerge"] == {"posts": 2}
+    assert got["exposedMerge"] == {"hitIsMerge": True, "activeIsMerge": True}
+    assert act_posts == [
+        (f"answer:{dec_id}", "Keep nightly", None),
+        (f"undo:{dec_id}", "", None),
+        (f"answer:{app_id}", "Merge", h_merge),
+    ]
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
+    assert daemon.state[app_id].open is False and daemon.state[app_id].answer == "Merge"
+    assert daemon.state[pr_id].approved == h_merge
+
+
+@pytest.mark.anyio
+async def test_drive_shell_partial_header_visible_space_and_offscreen_reveal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar backups"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify cedar archives", "needs": {"node": "work"}})
+    task1 = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run1 = next(r.id for r in daemon.state.of(Run) if r.about == task1)
+
+    pr_id, h_merge = "acme/cedar#23", "5" * 40
+    daemon.submit("change.reported", pr_id, {"run": run1, "head": h_merge})
+    daemon.submit(
+        "change.read",
+        pr_id,
+        {"asked": h_merge, "head": h_merge, **READ, "title": "feat: Compact cedar segments", "branch": "cedar-compact"},
+    )
+    daemon.submit("change.graded", pr_id, {"head": h_merge, "read": h_merge, "kind": None, "verdict": "green"})
+    app_id = daemon.state[pr_id].approval
+    assert app_id is not None and daemon.state[app_id].open
+    for i in range(1, 41):
+        daemon.submit("owner.said", f"web/c-{i}", {"text": f"Synthetic cedar check note {i}", "about": app_id})
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep cold archive?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep cold"}, {"label": "Prune cold"}]},
+                    {"kind": "text", "text": "Choose whether to keep cold archives."},
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_id,
+        {
+            "page": f"page-{dec_id}",
+            "title": "Keep cold archive?",
+            "blocks": [
+                {
+                    "kind": "table",
+                    "columns": ["Tier", "Status"],
+                    "rows": [[f"Tier {i}", f"Synthetic archive row {i}"] for i in range(1, 36)],
+                },
+            ],
+        },
+    )
+
+    orig_served = web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/practice-stub.html":
+            return 200, web.response(200, b"<!doctype html><p>stub</p>", "text/html; charset=utf-8", accept)
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    act_posts: list[tuple[str, str, str | None]] = []
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((body["action"], str(body.get("value", "")), body.get("head")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def drive_phone(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.navigate", {"url": url}, session)
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        pick_sel = f'[data-answer="{dec_id}"][data-value="Keep cold"]'
+        undo_sel = f'[data-undo="{dec_id}"]:not([disabled])'
+        merge_sel = f'[data-answer="{app_id}"][data-value="Merge"][data-head="{h_merge}"]'
+        practice_pick_sel = f'[data-practice-pick="{dec_id}"][data-value="Keep cold"]'
+        practice_clear_sel = f'[data-practice-clear="{dec_id}"]'
+
+        async def press(key: str, code: str, text: str, vk: int) -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {"type": kind, "key": key, "code": code, "text": text, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def click_sel(selector: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(selector)})", label)
+            await _cdp_click(devtools, session, x, y)
+
+        async def place_partial(selector: str, focus: bool) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  const el = document.querySelector({json.dumps(selector)});
+                  const hr = document.querySelector('#ds-header').getBoundingClientRect();
+                  for (let i = 0; i < 2; i++) {{
+                    const r = el.getBoundingClientRect();
+                    window.scrollBy(0, r.bottom - (hr.bottom + r.height * 0.3));
+                    await {raf2};
+                  }}
+                  if ({'true' if focus else 'false'}) el.focus({{ preventScroll: true }});
+                  else document.activeElement?.blur?.();
+                  await {raf2};
+                  const r = el.getBoundingClientRect();
+                  const h = document.querySelector('#ds-header').getBoundingClientRect();
+                  const cx = r.left + r.width / 2;
+                  const cHit = document.elementFromPoint(cx, r.top + r.height / 2);
+                  const bHit = document.elementFromPoint(cx, r.bottom - 1);
+                  return {{
+                    frac: Number(((r.bottom - h.bottom) / r.height).toFixed(2)),
+                    centerInHeader: Boolean(cHit?.closest('#ds-header')),
+                    bottomHitsControl: Boolean(bHit && el.contains(bHit)),
+                    activeIsEl: document.activeElement === el,
+                  }};
+                }})()""",
+                session,
+            )
+
+        async def place_offscreen(selector: str, focus: bool) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  const el = document.querySelector({json.dumps(selector)});
+                  window.scrollTo(0, document.documentElement.scrollHeight);
+                  await {raf2};
+                  if ({'true' if focus else 'false'}) el.focus({{ preventScroll: true }});
+                  else document.activeElement?.blur?.();
+                  await {raf2};
+                  const r = el.getBoundingClientRect();
+                  return {{ offscreen: r.bottom <= 0, activeIsEl: document.activeElement === el }};
+                }})()""",
+                session,
+            )
+
+        async def check_revealed(selector: str) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const el = document.querySelector({json.dumps(selector)});
+                  const r = el.getBoundingClientRect();
+                  const h = document.querySelector('#ds-header').getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  return {{
+                    exposed: r.top >= h.bottom && r.bottom <= window.innerHeight && Boolean(hit && el.contains(hit)),
+                    activeIsEl: document.activeElement === el,
+                  }};
+                }})()""",
+                session,
+            )
+
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(pick_sel)})) && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "phone-dec-ready",
+        )
+        await click_sel(".ds-detail-fold > summary", "phone-open-details")
+        await _cdp_poll(devtools, session, "document.documentElement.scrollHeight > window.innerHeight + 600", "phone-tall")
+
+        # 1. Partial-header Pick (~30% visible, center behind header) activates on Space
+        partial_pick = await place_partial(pick_sel, focus=True)
+        await press(" ", "Space", " ", 32)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "partial-pick-space")
+        posts_after_partial_pick = len(act_posts)
+
+        # 2. Partial-header Undo (~30% visible, center behind header) activates on u
+        partial_undo = await place_partial(undo_sel, focus=False)
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "partial-undo-u")
+        posts_after_partial_undo = len(act_posts)
+
+        # 3. Offscreen focused Pick: 1st Enter reveals without acting, 2nd Enter submits
+        offscreen_pick = await place_offscreen(pick_sel, focus=True)
+        await press("Enter", "Enter", "\r", 13)
+        await asyncio.sleep(0.12)
+        pick_after_first_enter = {"posts": len(act_posts), **(await check_revealed(pick_sel))}
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "revealed-pick-enter")
+        posts_after_second_enter = len(act_posts)
+
+        # 4. Offscreen Undo: u does nothing; focused Space reveals on 1st attempt and activates on 2nd
+        offscreen_undo_u = await place_offscreen(undo_sel, focus=False)
+        await press("u", "KeyU", "u", 85)
+        await asyncio.sleep(0.12)
+        undo_after_offscreen_u = {
+            "posts": len(act_posts),
+            "stillOffscreen": await devtools.evaluate(
+                f"document.querySelector({json.dumps(undo_sel)}).getBoundingClientRect().bottom <= 0", session
+            ),
+        }
+        await devtools.evaluate(f"document.querySelector({json.dumps(undo_sel)})?.focus({{ preventScroll: true }})", session)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        undo_after_first_space = {"posts": len(act_posts), **(await check_revealed(undo_sel))}
+        await press(" ", "Space", " ", 32)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "revealed-undo-space")
+        posts_after_second_space = len(act_posts)
+
+        # 5. Partial-header Merge (~30% visible, center behind header) activates on Enter
+        await devtools.evaluate("window.scrollTo(0, 0)", session)
+        await devtools.evaluate(raf2, session)
+        await click_sel(f'.ds-nav-list a[href*="{quote(app_id, safe="")}"]', "phone-nav-merge")
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(merge_sel)})) && document.documentElement.scrollHeight > window.innerHeight + 400",
+            "phone-merge-ready",
+        )
+        partial_merge = await place_partial(merge_sel, focus=True)
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, f'Boolean(document.querySelector(\'[data-undo="{app_id}"]:not([disabled])\'))', "partial-merge-enter")
+        posts_after_partial_merge = len(act_posts)
+
+        # 6. Practice Clear: partial-header responds to u, fully covered under header ignores u
+        await devtools.call(
+            "Page.navigate",
+            {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}&applet=/practice-stub.html&practice=1"},
+            session,
+        )
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(practice_pick_sel)})) && Boolean(document.querySelector('.preview-original > summary'))",
+            "practice-ready",
+        )
+        await click_sel(".preview-original > summary", "open-practice-original")
+        await _cdp_poll(devtools, session, "document.documentElement.scrollHeight > window.innerHeight + 600", "practice-tall")
+        await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(practice_pick_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+            }})()""",
+            session,
+        )
+        await press(" ", "Space", " ", 32)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(practice_clear_sel)}))", "practice-picked")
+        partial_clear = await place_partial(practice_clear_sel, focus=False)
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(devtools, session, f"!document.querySelector({json.dumps(practice_clear_sel)})", "partial-clear-u")
+
+        await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(practice_pick_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+            }})()""",
+            session,
+        )
+        await press(" ", "Space", " ", 32)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(practice_clear_sel)}))", "practice-repicked")
+        covered_clear = await devtools.evaluate(
+            f"""(async () => {{
+              const el = document.querySelector({json.dumps(practice_clear_sel)});
+              const docTop = el.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, docTop - 10));
+              document.activeElement?.blur?.();
+              await {raf2};
+              const r = el.getBoundingClientRect();
+              const h = document.querySelector('#ds-header').getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return {{ underHeader: r.top >= 0 && r.bottom <= h.bottom, hitInHeader: Boolean(hit?.closest('#ds-header')) }};
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await asyncio.sleep(0.12)
+        clear_still_present = await devtools.evaluate(f"Boolean(document.querySelector({json.dumps(practice_clear_sel)}))", session)
+
+        return json.dumps(
+            {
+                "partialPick": partial_pick,
+                "postsAfterPartialPick": posts_after_partial_pick,
+                "partialUndo": partial_undo,
+                "postsAfterPartialUndo": posts_after_partial_undo,
+                "offscreenPick": offscreen_pick,
+                "pickAfterFirstEnter": pick_after_first_enter,
+                "postsAfterSecondEnter": posts_after_second_enter,
+                "offscreenUndoU": offscreen_undo_u,
+                "undoAfterOffscreenU": undo_after_offscreen_u,
+                "undoAfterFirstSpace": undo_after_first_space,
+                "postsAfterSecondSpace": posts_after_second_space,
+                "partialMerge": partial_merge,
+                "postsAfterPartialMerge": posts_after_partial_merge,
+                "partialClear": partial_clear,
+                "coveredClear": covered_clear,
+                "clearStillPresent": clear_still_present,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive_phone)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+            tmp_path / "visibility-390",
+            size=(390, 844),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for key, want_active in (("partialPick", True), ("partialUndo", False), ("partialMerge", True), ("partialClear", False)):
+        assert 0.2 <= got[key]["frac"] <= 0.4, (key, got[key])
+        assert got[key]["centerInHeader"] is True and got[key]["bottomHitsControl"] is True
+        assert got[key]["activeIsEl"] is want_active
+    assert got["postsAfterPartialPick"] == 1
+    assert got["postsAfterPartialUndo"] == 2
+    assert got["offscreenPick"] == {"offscreen": True, "activeIsEl": True}
+    assert got["pickAfterFirstEnter"] == {"posts": 2, "exposed": True, "activeIsEl": True}
+    assert got["postsAfterSecondEnter"] == 3
+    assert got["offscreenUndoU"] == {"offscreen": True, "activeIsEl": False}
+    assert got["undoAfterOffscreenU"] == {"posts": 3, "stillOffscreen": True}
+    assert got["undoAfterFirstSpace"] == {"posts": 3, "exposed": True, "activeIsEl": True}
+    assert got["postsAfterSecondSpace"] == 4
+    assert got["postsAfterPartialMerge"] == 5
+    assert got["coveredClear"] == {"underHeader": True, "hitInHeader": True}
+    assert got["clearStillPresent"] is True
+    assert act_posts == [
+        (f"answer:{dec_id}", "Keep cold", None),
+        (f"undo:{dec_id}", "", None),
+        (f"answer:{dec_id}", "Keep cold", None),
+        (f"undo:{dec_id}", "", None),
+        (f"answer:{app_id}", "Merge", h_merge),
+    ]
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
+    assert daemon.state[app_id].open is False and daemon.state[app_id].answer == "Merge"
+    assert daemon.state[pr_id].approved == h_merge
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
