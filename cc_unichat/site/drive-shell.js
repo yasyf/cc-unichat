@@ -366,7 +366,8 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
-  const leadText = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim())?.text ?? '';
+  const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
+  const leadText = leadBlock?.text ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -383,7 +384,7 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && b.text !== leadText);
+  const extraBlocks = blocks.filter((b) => b !== optBlock && b !== leadBlock);
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
@@ -1028,13 +1029,25 @@ function renderInline(text) {
 
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && b.text) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
     if (b.kind === 'visual' && b.caption) return `<p class="muted">${esc(b.caption)}</p>`;
     return '';
   }).filter(Boolean).join('');
+}
+
+const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
+
+function renderEvidenceBody(meta, decPage, pageId) {
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks);
+  const summary = String(decPage?.summary ?? '').trim();
+  const detailBlocks = pageDetailBlocks(decPage);
+  const pageHtml = decPage?.rows
+    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
+    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+  return `${extraHtml}${pageHtml}`;
 }
 
 function renderComparisonPane(options, st, meta, recordedAnswer) {
@@ -1130,10 +1143,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
     : '';
 
+  const evidenceHtml = renderEvidenceBody(meta, decPage, pageId);
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${evidenceHtml}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -1230,16 +1244,15 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<div class="ds-rec-banner"><strong>Recommended:</strong> ${esc(meta.recommended)}${meta.reason ? ` — ${esc(plainLabel(meta.reason))}` : ''}</div>`
     : '';
 
-  const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
-  const detailsHtml = hasDetails
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+  const detailsHtml = evidenceHtml
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${evidenceHtml}</div></details></section>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
     <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
     <h1 class="ds-question">${esc(title)}</h1>
     <div class="ds-lead">
-      ${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}
+      ${leadLine ? `<p class="ds-diff">${renderInline(leadLine)}</p>` : ''}
       ${prInfoHtml}
       ${recBanner}
     </div>
@@ -1375,14 +1388,15 @@ async function syncLiveCcPage() {
     const latest = pageOf(pageId);
     if (!latest?.rows) return;
     wireCcPage(el);
-    const blocks = (latest.blocks ?? []).filter((b) => b.kind !== 'cards').map(hosted);
+    const blocks = pageDetailBlocks(latest).map(hosted);
     el.visualRenderer = async (fig, kind, source) => {
       const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
       const frame = document.createElement('div');
       await draw(frame, kind, source);
       fig.replaceChildren(frame);
     };
-    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(latest.summary ? { summary: latest.summary } : {}), blocks };
+    const summary = String(latest.summary ?? '').trim();
+    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(summary ? { summary: latest.summary } : {}), blocks };
     const docKey = JSON.stringify([pageId, doc]);
     el.now = Date.now();
     if (el._docKey !== docKey) {
