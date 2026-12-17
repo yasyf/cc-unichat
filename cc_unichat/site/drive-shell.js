@@ -274,9 +274,25 @@ function isEditing() {
 
 const hasUnresolved = () => inFlight.size > 0 || [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
 const hasProblemReceipt = () => [...receipts.values()].some((r) => ['error', 'conflict', 'closed'].includes(r.phase) || Boolean(r.error));
+let handoffActivating = false;
+let handoffReleaseTimer = 0;
+const isHandoffNoticeNode = (el) => Boolean(el instanceof Element && el.closest('[data-deferred-handoff]'));
+const isHandoffNoticeActive = () => Boolean(
+  deferredClassic && (handoffActivating || isHandoffNoticeNode(document.activeElement))
+);
+
+function releaseHandoffActivation() {
+  if (!handoffActivating) return;
+  clearTimeout(handoffReleaseTimer);
+  handoffReleaseTimer = setTimeout(() => {
+    handoffReleaseTimer = 0;
+    handoffActivating = false;
+    maybeReload();
+  }, 0);
+}
 
 function maybeReload() {
-  if (reloading || hasUnresolved() || isEditing()) return false;
+  if (reloading || hasUnresolved() || isEditing() || isHandoffNoticeActive()) return false;
   if (reloadPending) {
     reloading = true;
     stream?.close();
@@ -285,7 +301,7 @@ function maybeReload() {
   }
   if (deferredClassic) {
     if (hasProblemReceipt()) {
-      cancelDeferredClassic();
+      if (cancelDeferredClassic()) renderHeader();
       return false;
     }
     const next = deferredClassic;
@@ -679,8 +695,10 @@ function scheduleHideCitation() {
 function toggleCitation(trigger, id) {
   const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
   if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
+    evidenceNavSeq += 1;
     hideCitation(true);
   } else {
+    if (cancelDeferredClassic()) renderHeader();
     citeState.pinned = false;
     showCitation(anchor, id, true);
   }
@@ -998,6 +1016,7 @@ function cancelDeferredClassic() {
   if (prev?.returnHash && location.hash !== prev.returnHash) {
     history.replaceState(history.state, '', prev.returnHash);
   }
+  return Boolean(prev);
 }
 
 function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null) {
@@ -1719,7 +1738,6 @@ function wireCcPage(el) {
     if (!id) return;
     e.preventDefault();
     e.stopPropagation();
-    evidenceNavSeq += 1;
     toggleCitation(btn, id);
   }, true);
 }
@@ -2836,21 +2854,22 @@ document.addEventListener('click', (event) => {
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) {
     event.preventDefault();
-    evidenceNavSeq += 1;
     toggleCitation(cite, cite.dataset.citeId);
     return;
   }
   const leadCiteBtn = event.target.closest('[data-lead-cite]');
   if (leadCiteBtn) {
     event.preventDefault();
-    evidenceNavSeq += 1;
     const decId = leadCiteBtn.dataset.decId;
     const citeId = leadCiteBtn.dataset.leadCite;
     const dec = decisionOf(decId);
     const options = dec?.options ?? (view?.queue?.find((q) => q.id === decId)?.options ?? []);
     const st = uiFor(decId, options, extractOptionMeta(dec, options).recommended);
+    const closing = st.leadCite === citeId;
+    if (closing) evidenceNavSeq += 1;
+    else cancelDeferredClassic();
     hideCitation(true);
-    st.leadCite = st.leadCite === citeId ? null : citeId;
+    st.leadCite = closing ? null : citeId;
     render();
     return;
   }
@@ -2878,8 +2897,8 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (event.target.closest('[data-handoff-new-tab]')) {
-    evidenceNavSeq += 1;
-    setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
+    cancelDeferredClassic();
+    setTimeout(render, 0);
     return;
   }
   if (appletPreview.handleAppletClick(event, previewStore, () => { render(); savePreviewHandoffState(); }, (id) => {
@@ -3025,8 +3044,21 @@ document.addEventListener('input', (event) => {
   }
 });
 
-document.addEventListener('focusout', () => {
-  if (reloadPending || deferredClassic) queueMicrotask(maybeReload);
+for (const kind of ['pointerdown', 'mousedown']) {
+  document.addEventListener(kind, (event) => {
+    if (!deferredClassic || !isHandoffNoticeNode(event.target)) return;
+    clearTimeout(handoffReleaseTimer);
+    handoffReleaseTimer = 0;
+    handoffActivating = true;
+  }, true);
+}
+for (const kind of ['pointerup', 'pointercancel', 'mouseup']) {
+  window.addEventListener(kind, releaseHandoffActivation, true);
+}
+window.addEventListener('blur', releaseHandoffActivation);
+
+document.addEventListener('focusout', (event) => {
+  if ((reloadPending || deferredClassic) && !isHandoffNoticeNode(event.relatedTarget)) queueMicrotask(maybeReload);
 });
 
 document.addEventListener('submit', async (event) => {
