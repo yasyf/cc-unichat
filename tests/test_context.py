@@ -23,6 +23,7 @@ from cc_unichat.reduce import RULES, reduce
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_cci import record, served
 from tests.test_changes import H2
+from tests.test_run import prompt
 from tests.test_webhook import KEY, PULL, Recorder, headers
 
 DEC_DOC = {
@@ -529,7 +530,7 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
     assert state["store-v2/CH01"].status == "failed"
     assert state.defects == {}
     assert [e.kind for _, e in woke] == ["run.start"]
-    payload = json.loads(run.prompt(state, woke[0][1].data))
+    payload = json.loads(prompt(state, woke[0][1].data))
     assert payload["events"][0]["kind"] == "context.failed"
     assert payload["events"][0]["data"]["id"] == "store-v2/CH01"
     state, _ = log.append(state, 5.0, "run.ended", woke[0][1].data["run"], {"outcome": "ok"})
@@ -550,7 +551,7 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
     assert state["store-v2/CH02"].status == "failed"
     assert state.defects == {"effect.failed:context.write": 1}
     assert [e.kind for _, e in ef_woke] == ["run.start"]
-    ef_payload = json.loads(run.prompt(state, ef_woke[0][1].data))
+    ef_payload = json.loads(prompt(state, ef_woke[0][1].data))
     assert ef_payload["events"][0]["context"]["record"] == "store-v2/CH02"
     assert "blocked" in ef_payload["events"][0]["context"]["error"]
 
@@ -1219,7 +1220,7 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
     state, woke = log.append(state, 5.0, hk, hs, hd)
     assert (state["store-v2/CH01"].status, state["store-v2/CH01"].pr) == ("failed", None)
     assert [e.kind for _, e in woke] == ["run.start"]
-    payload = json.loads(run.prompt(state, woke[0][1].data))
+    payload = json.loads(prompt(state, woke[0][1].data))
     assert payload["events"][0]["kind"] == "context.failed"
     assert payload["events"][0]["data"]["id"] == "store-v2/CH01"
     assert payload["events"][0]["data"]["path"] == "context/store-v2/plans/CH01-lexer-core.md"

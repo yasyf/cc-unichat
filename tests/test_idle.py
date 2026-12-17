@@ -17,7 +17,7 @@ from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
 from tests.test_reduce import SAID, Story, refusal
-from tests.test_run import judge, publish, react, settle, title
+from tests.test_run import judge, prompt, publish, react, settle, title
 
 
 def open_deliverable_story(
@@ -80,7 +80,7 @@ def test_stranded_unfinished_ask_wakes_coordinator_once_without_looping_or_opera
         assert state[f"idle-{ask_id}"] == Idle(
             id=f"idle-{ask_id}", wait=None, target=ask_id, lane="lane-proj", reported=True
         )
-        payload = json.loads(run.prompt(state, starts[0].data))
+        payload = json.loads(prompt(state, starts[0].data))
         ev = next(e for e in payload["events"] if e["kind"] == "deadline.fired" and e["subject"] == f"idle-{ask_id}")
         assert ev["stranded"] == {
             "ask": ask_id,
@@ -390,7 +390,7 @@ def test_failed_ancestor_direct_transitive_and_withdrawn_decision_wakes_coordina
         state, woke = log.append(state, due, "deadline.fired", f"idle-{ask_id}", {"deadline": due})
         starts = [e for _, e in woke if e.kind == "run.start" and e.data["role"] == "owner"]
         assert len(starts) == 1 and not any(e.kind == "operator.tell" for _, e in woke)
-        payload = json.loads(run.prompt(state, starts[0].data))
+        payload = json.loads(prompt(state, starts[0].data))
         ev = next(e for e in payload["events"] if e["kind"] == "deadline.fired" and e["subject"] == f"idle-{ask_id}")
         assert any(f"{mid_id} ({up_id}: failed)" == r for r in ev["stranded"]["reasons"])
 

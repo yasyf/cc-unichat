@@ -509,17 +509,6 @@ def prompt_body(
     return json.dumps(head | tail, default=sorted).encode()
 
 
-def prompt(
-    state: State,
-    data: Mapping[str, Any],
-    resumed: bool = False,
-    *,
-    changed: Mapping[str, Any] | None = None,
-    notes: Mapping[str, str] | None = None,
-) -> bytes:
-    return prompt_body(state, data, *prompt_inputs(state, data, resumed), resumed, changed=changed, notes=notes)
-
-
 JOB_PY = (
     "import contextlib, json, os, signal, subprocess, sys, tempfile\n"
     "p, kw = None, dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')\n"

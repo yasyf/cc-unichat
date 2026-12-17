@@ -19,6 +19,7 @@ from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Post, Record, State
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
+from tests.test_run import prompt
 
 ROOT = Path(__file__).resolve().parent.parent
 HOLD_TEXT = (
@@ -61,7 +62,7 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
 
     async def start_run(id: str, effect: Effect, state: State) -> Outcome:
         rid, role = effect.data["run"], effect.data["role"]
-        started.append((rid, role, json.loads(run.prompt(state, effect.data))))
+        started.append((rid, role, json.loads(prompt(state, effect.data))))
         return "run.started", rid, {"host": "local"}
 
     async def tell_operator(id: str, effect: Effect, state: State) -> Outcome:
