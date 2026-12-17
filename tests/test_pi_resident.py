@@ -202,10 +202,9 @@ def handle_conn(conn):
                         if cur_idle:
                             idle = False
                             turn_q.put(req)
+                            write_reg("busy")
                         else:
                             mid_q.append(req)
-                if not dup and cur_idle:
-                    write_reg("busy")
                 record({"pid": os.getpid(), "sid": sid, "op": "deliver", "dup": dup, "idle": cur_idle, "subject_id": req.get("subject_id"), "seq": seq_no, "deliver_as": req.get("deliver_as"), "len": len(req.get("content", ""))})
                 resp = {"v": 1, "type": "message.ack", "id": req.get("id"), "ok": True, "session_id": sid, "idle": cur_idle, "delivered_as": req.get("deliver_as"), "duplicate": dup}
                 if "BIG_ACK" in req.get("content", ""):
@@ -353,7 +352,7 @@ while not stop_ev.is_set():
         emit({"type": "agent_settled", "aborted": False})
     with state_lock:
         idle = True
-    write_reg("idle")
+        write_reg("idle")
 """
 
 
