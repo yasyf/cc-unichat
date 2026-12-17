@@ -15617,3 +15617,120 @@ def test_drive_shell_labels_remembered_inactive_waiting_counts_as_last_seen() ->
     }
     assert got["jumpStale"] == {"drive": "ask-stale", "text": "Billing sync · last seen 1 waiting →"}
     assert got["jumpUnseen"] == {"drive": "ask-unseen", "text": "Metric export →"}
+
+
+@pytest.mark.anyio
+async def test_applet_preview_original_card_lead_page_link_opens_and_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_262.0)
+    daemon.submit("owner.said", "web/da", {"text": "Harbor replica sync"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Check replica lag", "needs": {"node": "work"}})
+    daemon.submit("page", d_a, {"title": "Harbor status", "blocks": [{"kind": "text", "text": "Replica lag is steady."}]})
+    status_page = f"page-{daemon.state.seq}"
+    lead = f"Check {{{status_page}|Harbor status}} and {{not-a-route|plain note}} before deciding."
+    for heading, opts in (("Keep nightly sync?", ("Keep", "Hourly")), ("Rotate harbor keys?", ("Rotate", "Hold"))):
+        daemon.submit(
+            "decide",
+            d_a,
+            {"doc": {"title": heading, "blocks": [{"kind": "text", "text": lead}, {"kind": "options", "options": [{"label": o} for o in opts]}]}},
+        )
+    dec_auto, dec_authored = f"dec-{daemon.state.seq - 1}", f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_authored,
+        {"page": f"page-{dec_authored}", "title": "Rotate harbor keys?", "summary": "Authored key notes.", "blocks": [{"kind": "text", "text": "Authored benchmark note."}]},
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/harbor-applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>Harbor applet</body></html>", "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decAuto = {json.dumps(dec_auto)}, decAuthored = {json.dumps(dec_authored)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const readLead = () => {{
+        const diffs = [...doc().querySelectorAll('.preview-original-body .ds-diff')];
+        return {{
+          diffCount: diffs.length,
+          text: diffs[0].textContent.trim(),
+          links: [...diffs[0].querySelectorAll('a.ds-evidence-link')].map((a) => ({{ text: a.textContent.trim(), href: a.getAttribute('href') }})),
+          cites: diffs[0].querySelectorAll('.cite-link').length,
+        }};
+      }};
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decAuto}}?drive=${{dA}}&applet=/test/harbor-applet.html&practice=1`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.preview-original > summary') && doc()?.querySelector('.preview-original-body .ds-diff a.ds-evidence-link') && win().performance.getEntriesByType('resource').some((e) => e.name.endsWith(`/api/item/page-${{decAuto}}`) && e.responseEnd > 0), 'auto-lead');
+      doc().querySelector('.preview-original > summary').click();
+      const auto = readLead();
+      doc().querySelector('.preview-original-body .ds-diff a.ds-evidence-link').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Harbor status'), 'classic-page');
+      const classic = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasApplet: Boolean(doc().querySelector('.applet-preview')),
+        citeOpen: Boolean(doc().querySelector('#cite-popover:not([hidden])')),
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('iframe.applet-frame') && doc()?.querySelector('.preview-original-body .ds-diff a.ds-evidence-link'), 'back-applet');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        practice: Boolean(doc().querySelector('.applet-answer-card.practice-mode')),
+        leadHref: doc().querySelector('.preview-original-body .ds-diff a.ds-evidence-link')?.getAttribute('href') ?? '',
+      }};
+      win().location.hash = `#/queue/${{decAuthored}}?drive=${{dA}}&applet=/test/harbor-applet.html&practice=1`;
+      await waitFor(() => doc()?.querySelector('.ds-question')?.textContent?.includes('Rotate harbor keys?') && (doc()?.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Authored benchmark note.') && doc()?.querySelector('.preview-original-body .ds-diff a.ds-evidence-link'), 'authored-lead');
+      if (!doc().querySelector('.preview-original').open) doc().querySelector('.preview-original > summary').click();
+      document.documentElement.dataset.probe = JSON.stringify({{ auto, classic, afterBack, authored: readLead() }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "applet-lead-link", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    expected_lead = {
+        "diffCount": 1,
+        "text": "Check Harbor status and plain note before deciding.",
+        "links": [{"text": "Harbor status", "href": f"/#/page/{status_page}"}],
+        "cites": 0,
+    }
+    assert got["auto"] == expected_lead and got["authored"] == expected_lead
+    assert got["classic"] == {"search": "", "hashPath": f"#/page/{status_page}", "heading": "Harbor status", "hasApplet": False, "citeOpen": False}
+    assert got["afterBack"] == {"shell": "drive", "practice": True, "leadHref": f"/#/page/{status_page}"}
