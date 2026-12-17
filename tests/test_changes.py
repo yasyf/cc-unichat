@@ -12,11 +12,11 @@ import pytest
 from click.testing import CliRunner
 from spawnllm import _core
 
-from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack
+from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack, webhook
 from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plugin, since
 from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
-from cc_unichat.effects import Outcome
+from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.intake import event_of
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Effect, Post, Run, State, Wait, until
@@ -2921,3 +2921,78 @@ async def test_a_merged_change_with_missed_closure_closes_once_and_ignores_late_
     ]
     post_reads = [c[-1] for c in calls[post_land:] if c[:2] == ("api", "graphql") and "mergeStateStatus" not in c[-1]]
     assert len(calls[post_land:]) == len(post_reads) == 1 and f'node(id: "{story.state[FREE].node}")' in post_reads[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("mode", "trigger"), [("hourly", "deadline.fired"), ("catchup", "github.missed")])
+async def test_a_held_pending_change_refreshes_checks_without_releasing_its_hold_or_enqueuing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, trigger: str
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    clock, reason, seen = [1_700_010_000.0], "wait for prerequisite PR", []
+    rollup, live = [{"name": "test", "status": "IN_PROGRESS"}], ("change.read", "change.grade", "enqueue")
+
+    async def fake_gh(*argv: str) -> str:
+        return pulled(argv[-1], "o/r", rollup=rollup, files=("a.py",))
+
+    async def run_effect(id: str, effect: Effect, state: State) -> Outcome | None:
+        seen.append((effect.kind, dict(effect.data)))
+        if (k := effect.kind) in live:
+            return await EXECUTORS[k](id, effect, state)
+        return ("post.published", effect.data["post"], {"ref": f"C1/{id}"}) if k == "publish" else None
+
+    async def drain(d: Daemon) -> None:
+        while tasks := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*tasks)
+
+    async def ccu(d: Daemon, *args: str) -> dict[str, object]:
+        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
+        assert res.exit_code == 0, res.output
+        await drain(d)
+        return json.loads(res.output)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    executors = dict.fromkeys((*live, "publish", "run.start", "title"), run_effect)
+    keys = ("head", "checks", "verdict", "fresh", "approved", "ready", "holder", "why", "queued")
+    db, sock = tmp_path / "log.db", tmp_path / "ccu.sock"
+    d = Daemon(Log(db), executors, now=lambda: clock[0])
+    d.submit("lane.asked", "lane-a", {"text": "fix it", "channel": "C1"})
+    d.submit("task", f"ask-{d.state.seq}", {"brief": "open PR", "role": "operator"})
+    await drain(d)
+    held = (H1, False, holder := next(r.id for r in d.state.of(Run) if r.role == "operator"), reason, None)
+    async with await d.listen(sock):
+        monkeypatch.setenv("CCU_RUN", holder)
+        await ccu(d, "change", PR, "--head", H1)
+        d.submit("decision.answered", APPROVAL, {"answer": "Merge", "head": H1, "source": "slack"})
+        await drain(d)
+        await ccu(d, "change", PR, "--hold", reason)
+        before = await ccu(d, "show", PR, "--json")
+        assert [before[k] for k in keys] == [H1, {"test": "in_progress"}, "pending", True, *held]
+        d.submit("run.ended", holder, {"outcome": "ok"})
+        while rid := d.state["lane-a"].run:
+            d.submit("inbox.read", rid, {"read": len(d.state[rid].inbox)})
+            d.submit("run.ended", rid, {"outcome": "ok"})
+        d.drift, clock[0] = d.drift + ((at := d.state[f"undo-{APPROVAL}"].wait.deadline) - clock[0]), at
+        d.fire()
+        await drain(d)
+        seen[:], mark, rollup[0] = [], d.state.seq, {"name": "test", "conclusion": "SUCCESS"}
+        if mode == "hourly":
+            d.drift, clock[0] = d.drift + ((due := d.state[PR].wait.deadline) - clock[0]), due
+            d.fire()
+        else:
+            async with await webhook.listen(d, webhook.secret(tmp_path), port=0):
+                pass
+        await drain(d)
+        want = [H1, {"test": "success"}, "green", True, *held]
+        assert seen == [("change.read", {"change": PR, "head": H1}), ("change.grade", {"change": PR, "head": H1})]
+        assert [e.kind for e in d.log.events() if e.seq > mark] == [trigger, "change.read", "change.graded"]
+        assert [(after := await ccu(d, "show", PR, "--json"))[k] for k in keys] == want
+        assert not d.state.defects and (mode != "hourly" or after["wait"]["deadline"] == clock[0] + IDLE)
+    d.timer and d.timer.cancel()
+    d.log.db.close()
+    d2 = Daemon(Log(db), executors, now=lambda: clock[0])
+    seen.clear()
+    async with await d2.listen(sock):
+        assert [(await ccu(d2, "show", PR, "--json"))[k] for k in keys] == want and not (seen or d2.state.defects)
+    d2.timer and d2.timer.cancel()
+    d2.log.db.close()
