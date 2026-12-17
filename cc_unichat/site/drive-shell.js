@@ -1715,6 +1715,7 @@ function wireCcPage(el) {
     if (!id) return;
     e.preventDefault();
     e.stopPropagation();
+    evidenceNavSeq += 1;
     toggleCitation(btn, id);
   }, true);
 }
