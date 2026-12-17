@@ -1413,7 +1413,9 @@ function receiptHtml(decId, decision) {
         ? `Confirmation uncertain for ${subject} — checking authoritative status…`
         : rec.checkedOpen
           ? `Confirmation uncertain for ${subject} — daemon still shows this decision ${rec.undo ? 'answered' : 'open'}${when}; no automatic retry sent.`
-          : `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`;
+          : rec.checkFailed
+            ? `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`
+            : `Confirmation uncertain for ${subject} — waiting for authoritative status…`;
       const recheckBtn = `<button type="button" class="text-button" data-key="${esc(recheckKey)}" data-recheck="${esc(decId)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking…' : 'Recheck status'}</button>`;
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>${esc(detail)}</span><span class="ds-receipt-actions">${recheckBtn}</span></div>`;
     }
@@ -2019,15 +2021,20 @@ function renderBody() {
     target?.focus({ preventScroll: true });
   }
   const optList = $('.ds-opt-list', main);
-  const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
-  if (optList && focusedRow && optList.scrollHeight > optList.clientHeight) {
-    const optScrollKey = `${focusedRow.classList.contains('recorded') ? 'r' : 'f'}\0${focusedRow.dataset.key ?? ''}`;
+  if (optList) {
+    const focusedRow = $('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList);
+    const listShape = [...optList.querySelectorAll(':scope > .ds-opt-row')].map((el) => el.dataset.key ?? '').join('\x1f');
+    const optScrollKey = focusedRow
+      ? `${focusedRow.classList.contains('recorded') ? 'r' : 'f'}\0${focusedRow.dataset.key ?? ''}\0${listShape}`
+      : `\0\0${listShape}`;
     if (optList._lastScrollKey !== optScrollKey) {
       optList._lastScrollKey = optScrollKey;
-      const top = focusedRow.offsetTop;
-      const bottom = top + focusedRow.offsetHeight;
-      if (top < optList.scrollTop) optList.scrollTop = top;
-      else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+      if (focusedRow && optList.scrollHeight > optList.clientHeight) {
+        const top = focusedRow.offsetTop;
+        const bottom = top + focusedRow.offsetHeight;
+        if (top < optList.scrollTop) optList.scrollTop = top;
+        else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+      }
     }
   }
   markPaint('namedFeedbackMs');
@@ -2216,6 +2223,7 @@ async function recheckDecision(decId) {
   rec.checking = true;
   rec.checkFailed = false;
   render();
+  const seqBefore = switchSeq;
   const genBefore = decisionSeenGen.get(decId) ?? 0;
   const msgGenBefore = streamMsgGen;
   const row = await fetchItem(decId, true);
@@ -2225,6 +2233,7 @@ async function recheckDecision(decId) {
     maybeReload();
     return row;
   }
+  const cancelled = switchSeq !== seqBefore || controlsLocked() || reloading || Boolean(itemFetchSeq.get(decId));
   if (row?.kind === 'decision') {
     rec.checkedOpen = true;
     rec.checkFailed = false;
@@ -2235,7 +2244,7 @@ async function recheckDecision(decId) {
       rec.checkFailed = false;
       rec.checkedAt = Date.now();
     }
-  } else {
+  } else if (!cancelled) {
     rec.checkFailed = true;
   }
   if (!maybeReload()) render();
@@ -2307,7 +2316,8 @@ async function submitAnswer(decId, label, head) {
     rec.checkedOpen = false;
     rec.checkFailed = false;
     rec.checkedAt = null;
-    recheckDecision(decId);
+    if (controlsLocked()) render();
+    else recheckDecision(decId);
     return false;
   }
 }
@@ -2380,7 +2390,8 @@ async function submitUndo(decId, capturedSeq) {
     rec.checkedOpen = false;
     rec.checkFailed = false;
     rec.checkedAt = null;
-    recheckDecision(decId);
+    if (controlsLocked()) render();
+    else recheckDecision(decId);
   }
 }
 
@@ -2582,7 +2593,11 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   if (document.hidden) awaitingFreshView = true;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
-  const metric = sameDriveReturn ? null : startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
+  const pendingMetric = !view && activeMetric && activeMetric.firstRefreshMs == null
+    && activeMetric.to === (drive ?? null) && (!isSwitch || activeMetric.kind === 'switch')
+    ? activeMetric
+    : null;
+  const metric = sameDriveReturn ? null : (pendingMetric ?? startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached)));
 
   if (sameDriveReturn) {
     switching = null;

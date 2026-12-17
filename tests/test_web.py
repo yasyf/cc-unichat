@@ -8315,11 +8315,11 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
                 "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
                 "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
-                "const resolvedCitations = new Map();",
+                "const resolvedCitations = new Map(), itemFetchControllers = new Map();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
                 "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
-                "let focusId = null, reloadPending = false;",
+                "let focusId = null, reloadPending = false, reloading = false;",
                 "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
                 "const pageAssets = '';",
                 "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
@@ -24591,7 +24591,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
                         "kind": "options",
                         "options": [
                             {"label": f"Choice {i}", "summary": f"Synthetic option summary {i} for batch cadence."}
-                            for i in range(1, 11)
+                            for i in range(1, 13)
                         ],
                     }
                 ],
@@ -24618,19 +24618,66 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             }
         },
     )
+    dec2 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Archive cedar index?",
+                "blocks": [{"kind": "options", "options": [{"label": "Archive"}, {"label": "Skip"}]}],
+            }
+        },
+    )
+    dec3 = f"dec-{daemon.state.seq}"
 
     channel = web.Web(daemon)
     orig_act = channel.act
+    orig_stream = channel.stream
+    hold_stream = True
     hold_evidence = True
     hold_act = False
+    drop_act = False
+    hold_dec2_status = False
+    fail_dec3_status = False
     open_reads = 0
     peak_reads = 0
     total_reads = 0
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
     read_started = asyncio.Event()
     release_evidence = asyncio.Event()
+    dec2_status_started = asyncio.Event()
+    release_dec2_status = asyncio.Event()
     act_started = asyncio.Event()
     release_act = asyncio.Event()
     finish = asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        if hold_stream:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n: open\n\n"
+            )
+            await writer.drain()
+            stream_started.set()
+            eof = asyncio.create_task(reader.read(1))
+            rel = asyncio.create_task(release_stream.wait())
+            done_wait = asyncio.create_task(finish.wait())
+            try:
+                done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                if rel in done and not eof.done() and not finish.is_set():
+                    writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                    await writer.drain()
+                    await asyncio.wait({eof, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (eof, rel, done_wait):
+                    task.cancel()
+                if eof.done() and not eof.cancelled():
+                    eof.exception()
+            return
+        await orig_stream(reader, writer, after, query)
 
     async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
         if hold_act:
@@ -24639,7 +24686,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
         return await orig_act(body, allowed)
 
     async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal open_reads, peak_reads, total_reads
+        nonlocal open_reads, peak_reads, total_reads, drop_act, fail_dec3_status
         try:
             raw = await reader.readuntil(b"\r\n\r\n")
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -24648,6 +24695,31 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
         head = raw.decode("latin-1").split("\r\n")
         method, target, _ = head[0].split(" ", 2)
         path, _, _ = target.partition("?")
+        if method == "POST" and path == "/act" and drop_act:
+            drop_act = False
+            headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
+            await reader.readexactly(int(headers.get("content-length", "0")))
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/{dec2}" and hold_dec2_status:
+            dec2_status_started.set()
+            eof = asyncio.create_task(reader.read(1))
+            rel = asyncio.create_task(release_dec2_status.wait())
+            done_wait = asyncio.create_task(finish.wait())
+            try:
+                done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                if eof in done or done_wait in done:
+                    writer.close()
+                    return
+            finally:
+                for task in (eof, rel, done_wait):
+                    task.cancel()
+                if eof.done() and not eof.cancelled():
+                    eof.exception()
+        if method == "GET" and path == f"/api/item/{dec3}" and fail_dec3_status:
+            fail_dec3_status = False
+            writer.close()
+            return
         if method == "GET" and path == f"/api/item/page-{dec}":
             if hold_evidence:
                 open_reads += 1
@@ -24694,15 +24766,17 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             await asyncio.gather(pumper, return_exceptions=True)
 
     monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
     monkeypatch.setattr(channel, "act", wrapped_act)
     server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-    spy = """window.__es = { opens: 0, closes: 0 };
+    spy = """window.__es = { opens: 0, closes: 0, messages: 0 };
       const NativeEventSource = window.EventSource;
       window.EventSource = class extends NativeEventSource {
         constructor(...args) {
           super(...args);
           this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
         }
         close() {
           window.__es.closes += 1;
@@ -24733,7 +24807,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
     result: dict[str, Any] = {}
 
     async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
-        nonlocal hold_evidence, hold_act
+        nonlocal hold_evidence, hold_act, hold_stream, drop_act, hold_dec2_status, fail_dec3_status
 
         async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
             end = time.monotonic() + timeout
@@ -24771,6 +24845,20 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}"}, session=tab
         )
         await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+        await wait_js(tab, "window.__ccuShellMetrics.length >= 1", "pre-snapshot-metric")
+        result["metricsBeforeSnapshotInitial"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+        for idx in range(4):
+            closes_before = await devtools.evaluate("window.__es.closes", tab)
+            stream_started.clear()
+            await devtools.call("Target.activateTarget", {"targetId": away_target})
+            await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", f"pre-hide-{idx}")
+            await devtools.call("Target.activateTarget", {"targetId": tab_target})
+            await wait_js(tab, "!document.hidden", f"pre-show-{idx}")
+            await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+        result["metricsBeforeSnapshotAfterReturns"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+        hold_stream = False
+        release_stream.set()
         await asyncio.wait_for(read_started.wait(), timeout=6.0)
         await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))", "initial")
         result["metricsInitial"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
@@ -24797,33 +24885,46 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
 
         hold_evidence = False
         release_evidence.set()
-        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", tab)
         await wait_js(
             tab,
-            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            "Boolean(document.querySelector('.ds-detail-fold > summary'))"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
             ".includes('Synthetic cedar cadence comparison detail.')",
             "evidence-loaded",
         )
+        await devtools.evaluate(
+            "(() => { const d = document.querySelector('.ds-detail-fold');"
+            " if (d && !d.open) d.querySelector(':scope > summary')?.click(); return true; })()",
+            tab,
+        )
+        await wait_js(tab, "document.querySelector('.ds-detail-fold')?.open === true", "detail-opened")
 
         await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
         await wait_js(
             tab,
             "(() => { const l = document.querySelector('.ds-opt-list');"
-            " return Boolean(l && l.querySelectorAll('.ds-opt-row').length === 10"
+            " return Boolean(l && l.querySelectorAll('.ds-opt-row').length === 12"
             " && l.scrollHeight > l.clientHeight); })()",
             "opt-list-expanded",
         )
-        scroll_before = await devtools.evaluate(
+        result["beforeOpenSummaryHide"] = await devtools.evaluate(
             """(() => {
               const l = document.querySelector('.ds-opt-list');
+              const d = document.querySelector('.ds-detail-fold');
+              const s = d?.querySelector(':scope > summary');
               l.scrollTop = Math.min(180, l.scrollHeight - l.clientHeight);
-              const s = document.querySelector('.ds-detail-fold > summary');
               s.focus({ preventScroll: true });
               window.__foldSummary = s;
-              return Math.round(l.scrollTop);
+              return {
+                scrollBefore: Math.round(l.scrollTop),
+                detailOpen: Boolean(d?.open),
+                sameSummary: document.activeElement === s,
+                activeTag: document.activeElement?.tagName ?? null,
+              };
             })()""",
             tab,
         )
+        scroll_before = result["beforeOpenSummaryHide"]["scrollBefore"]
         closes_before = await devtools.evaluate("window.__es.closes", tab)
         await devtools.call("Target.activateTarget", {"targetId": away_target})
         await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "scroll-hide")
@@ -24834,6 +24935,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             f"""(() => ({{
               scrollBefore: {scroll_before},
               scrollAfter: Math.round(document.querySelector('.ds-opt-list')?.scrollTop ?? -1),
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
               sameSummary: document.activeElement === window.__foldSummary,
               activeTag: document.activeElement?.tagName ?? null,
             }}))()""",
@@ -24841,7 +24943,20 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
         )
 
         await devtools.evaluate(
-            "(() => { const s = window.__foldSummary; s.click(); s.focus({ preventScroll: true }); return true; })()",
+            "(() => { const d = document.querySelector('.ds-detail-fold'), s = window.__foldSummary;"
+            " if (d?.open) s.click(); s.focus({ preventScroll: true }); return true; })()",
+            tab,
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-detail-fold')?.open === false"
+            " && document.activeElement === window.__foldSummary",
+            "detail-closed",
+        )
+        result["beforeClosedSummaryHide"] = await devtools.evaluate(
+            "({ detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),"
+            " sameSummary: document.activeElement === window.__foldSummary,"
+            " activeTag: document.activeElement?.tagName ?? null })",
             tab,
         )
         closes_before = await devtools.evaluate("window.__es.closes", tab)
@@ -24855,6 +24970,63 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             " sameSummary: document.activeElement === window.__foldSummary,"
             " activeTag: document.activeElement?.tagName ?? null })",
             tab,
+        )
+
+        opt_vis_js = """(() => {
+          const l = document.querySelector('.ds-opt-list');
+          const r = l?.querySelector('.ds-opt-row.focused');
+          const top = r?.offsetTop ?? -1;
+          const bottom = r ? top + r.offsetHeight : -1;
+          return {
+            label: r?.querySelector('.ds-opt-label')?.textContent?.trim() ?? null,
+            scrollTop: Math.round(l?.scrollTop ?? -1),
+            visible: Boolean(l && r && top >= l.scrollTop && bottom <= l.scrollTop + l.clientHeight),
+          };
+        })()"""
+        await devtools.evaluate(
+            "document.querySelector('.ds-opt-select[data-opt-label=\"Choice 10\"]')?.click(); true", tab
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() === 'Choice 10'",
+            "choice-10-focused",
+        )
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 3", "opt-list-collapsed")
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 12", "opt-list-reexpanded")
+        await devtools.evaluate(raf2, tab)
+        result["afterCollapseExpand"] = await devtools.evaluate(opt_vis_js, tab)
+
+        await devtools.evaluate(
+            "(() => { const inp = document.querySelector('.ds-option-filter');"
+            " inp.value = 'choice 10'; inp.dispatchEvent(new Event('input', { bubbles: true })); return true; })()",
+            tab,
+        )
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 1", "opt-list-filtered")
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 12", "opt-list-cleared")
+        await devtools.evaluate(raf2, tab)
+        result["afterFilterClear"] = await devtools.evaluate(opt_vis_js, tab)
+
+        msgs_before = await devtools.evaluate("window.__es.messages", tab)
+        await devtools.evaluate("document.querySelector('.ds-opt-list').scrollTop = 24; true", tab)
+        daemon.submit("task", d1, {"brief": "Check cedar follow-up", "needs": {"node": "work"}})
+        channel.flush()
+        await wait_js(tab, f"window.__es.messages > {msgs_before}", "stream-update-manual-scroll")
+        await devtools.evaluate(raf2, tab)
+        result["afterStreamManualScroll"] = await devtools.evaluate(
+            "({ label: document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() ?? null,"
+            " scrollTop: Math.round(document.querySelector('.ds-opt-list')?.scrollTop ?? -1) })",
+            tab,
+        )
+        await devtools.evaluate(
+            "document.querySelector('.ds-opt-select[data-opt-label=\"Choice 1\"]')?.click(); true", tab
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() === 'Choice 1'",
+            "choice-1-restored",
         )
 
         hold_act = True
@@ -24877,6 +25049,74 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             tab,
         )
         result["answer"] = daemon.state[dec].answer
+
+        await devtools.evaluate(f"location.hash = '#/queue/{dec2}?drive={d1}'; true", tab)
+        await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec2}\"]:not([disabled])'))", "dec2-ready")
+        drop_act = True
+        hold_dec2_status = True
+        dec2_status_started.clear()
+        release_dec2_status.clear()
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec2}\"]')?.click(); true", tab)
+        await asyncio.wait_for(dec2_status_started.wait(), timeout=6.0)
+        await wait_js(
+            tab,
+            f"(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            ".includes('checking authoritative status')",
+            "dec2-checking",
+        )
+        item_aborts_before = await devtools.evaluate("window.__fetches.itemAborts", tab)
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        hold_stream = True
+        release_stream.clear()
+        stream_started.clear()
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(
+            tab,
+            f"document.hidden === true && window.__es.closes > {closes_before}"
+            f" && window.__fetches.itemAborts > {item_aborts_before}"
+            f" && !(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            ".includes('checking authoritative status')",
+            "uncertain-hide",
+        )
+        result["uncertainOnHide"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent?.trim() ?? ''", tab
+        )
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(tab, "!document.hidden", "uncertain-show")
+        await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, tab)
+        result["uncertainBeforeSnapshot"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent?.trim() ?? ''", tab
+        )
+        hold_stream = False
+        hold_dec2_status = False
+        release_stream.set()
+        release_dec2_status.set()
+        await wait_js(
+            tab,
+            "!document.querySelector('#main')?.inert"
+            f" && (document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            ".includes('daemon still shows this decision open')",
+            "uncertain-after-snapshot",
+        )
+        result["uncertainAfterSnapshot"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent?.trim() ?? ''", tab
+        )
+
+        await devtools.evaluate(f"location.hash = '#/queue/{dec3}?drive={d1}'; true", tab)
+        await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))", "dec3-ready")
+        drop_act = True
+        fail_dec3_status = True
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec3}\"]')?.click(); true", tab)
+        await wait_js(
+            tab,
+            f"(document.querySelector('[data-key=\"receipt-{dec3}\"]')?.textContent ?? '')"
+            ".includes('could not reach daemon to verify')",
+            "dec3-real-failure",
+        )
+        result["uncertainOnRealFailure"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec3}\"]')?.textContent?.trim() ?? ''", tab
+        )
         return json.dumps(result), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -24888,7 +25128,9 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
         )
     finally:
         finish.set()
+        release_stream.set()
         release_evidence.set()
+        release_dec2_status.set()
         release_act.set()
         server.close()
         if channel.timer:
@@ -24899,16 +25141,37 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             task.cancel()
         daemon.log.db.close()
 
+    assert result["metricsBeforeSnapshotInitial"] == 1
+    assert result["metricsBeforeSnapshotAfterReturns"] == 1
     assert result["peakReads"] <= 2
     assert result["totalReads"] == 9
     assert result["fetchesAfterCycles"]["itemAborts"] >= 8
     assert result["metricsAfterCycles"] == result["metricsInitial"]
+    assert result["beforeOpenSummaryHide"]["detailOpen"] is True
+    assert result["beforeOpenSummaryHide"]["sameSummary"] is True
+    assert result["beforeOpenSummaryHide"]["activeTag"] == "SUMMARY"
     assert result["afterOpenSummaryReturn"]["scrollBefore"] > 0
     assert result["afterOpenSummaryReturn"]["scrollAfter"] == result["afterOpenSummaryReturn"]["scrollBefore"]
+    assert result["afterOpenSummaryReturn"]["detailOpen"] is True
     assert result["afterOpenSummaryReturn"]["sameSummary"] is True
     assert result["afterOpenSummaryReturn"]["activeTag"] == "SUMMARY"
+    assert result["beforeClosedSummaryHide"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
     assert result["afterClosedSummaryReturn"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
+    assert result["afterCollapseExpand"]["label"] == "Choice 10"
+    assert result["afterCollapseExpand"]["scrollTop"] > 0
+    assert result["afterCollapseExpand"]["visible"] is True
+    assert result["afterFilterClear"]["label"] == "Choice 10"
+    assert result["afterFilterClear"]["scrollTop"] > 0
+    assert result["afterFilterClear"]["visible"] is True
+    assert result["afterStreamManualScroll"] == {"label": "Choice 10", "scrollTop": 24}
     assert result["afterActReturn"]["fetches"]["actAborts"] == 0
     assert result["afterActReturn"]["fetches"]["actCompleted"] == 1
     assert result["afterActReturn"]["metricsLen"] == result["metricsInitial"]
     assert result["answer"] == "Choice 1"
+    assert "could not reach daemon" not in result["uncertainOnHide"].lower()
+    assert "waiting for authoritative status" in result["uncertainOnHide"].lower()
+    assert "could not reach daemon" not in result["uncertainBeforeSnapshot"].lower()
+    assert "waiting for authoritative status" in result["uncertainBeforeSnapshot"].lower()
+    assert "daemon still shows this decision open" in result["uncertainAfterSnapshot"].lower()
+    assert "could not reach daemon" not in result["uncertainAfterSnapshot"].lower()
+    assert "could not reach daemon to verify" in result["uncertainOnRealFailure"].lower()
