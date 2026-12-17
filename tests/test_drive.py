@@ -8301,7 +8301,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         daemon.log.db.close()
 
 
-def test_show_json_and_task_resolve_hold_box_waits_and_unknown_provider_time(tmp_path: Path) -> None:
+async def test_show_json_and_task_resolve_hold_box_waits_and_unknown_provider_time(tmp_path: Path) -> None:
     now, frees_at = 1797462000.0, 1797465600.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     try:
@@ -8348,4 +8348,6 @@ def test_show_json_and_task_resolve_hold_box_waits_and_unknown_provider_time(tmp
         assert bare_done["held"] == [] and "holds" not in bare_done
         assert "hold" not in daemon.answer({"kind": "show", "subject": "task-1"})
     finally:
+        if daemon.timer is not None:
+            daemon.timer.cancel()
         daemon.log.db.close()
