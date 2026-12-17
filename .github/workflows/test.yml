@@ -86,4 +86,4 @@ jobs:
 
       - name: Test (pytest)
         timeout-minutes: 10
-        run: uv run pytest ${{ matrix.paths }} --basetemp=/tmp/ccu --durations=25
+        run: uv run pytest ${{ matrix.paths }} --basetemp=/tmp/ccu --durations=25 --verbosity=1
