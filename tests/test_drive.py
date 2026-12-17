@@ -7819,6 +7819,20 @@ def test_unstarted_review_neither_passes_nor_reworks_and_revise_recovers() -> No
     assert dangling(story.state) == [] and stalled(story.state) == []
 
 
+def test_a_work_reply_opening_blocked_wakes_the_lane_without_review_or_rework() -> None:
+    story = setup_lane_story()
+    item = {"id": "w1", "worker": "builder", "brief": "Main work", "criteria": [{"text": "R1"}], "max_rework": 2}
+    story("drive.started", "lane-a", drive={"deliverable": "Blocked work", "items": [item]})
+    w1, rev = f"task-{story.state.seq}.w1", f"task-{story.state.seq}.w1.review"
+
+    blocked = "**Blocked:** the input it reads is not published."
+    assert story.state["lane-a"].run is None
+    story("run.ended", live_run(story.state, w1), outcome="ok", result=blocked)
+    assert story.state[w1].outcome == "failed" and story.state[w1].needs["reworks"] == 0
+    assert story.state[rev].outcome == "failed" and not any(r.about == rev for r in story.state.of(Run))
+    assert story.state["lane-a"].run is not None
+
+
 def test_no_start_review_lease_expiries_do_not_rework_completed_work() -> None:
     story = setup_lane_story()
     story(
