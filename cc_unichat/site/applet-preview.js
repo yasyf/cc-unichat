@@ -200,8 +200,9 @@ export function renderAppletPreview({
     const costText = detail?.cost ? plain(detail.cost, true) : '';
     const btn = `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${reasonText ? ` — ${esc(reasonText)}` : ''}</span>` : ''}${detailText ? `<span class="choice-detail">${esc(detailText)}</span>` : ''}${costText ? `<span class="choice-cost"><strong>Costs:</strong> ${esc(costText)}</span>` : ''}</button>`;
     const refsHtml = optionRefs ? optionRefs(rec ? block?.reason : '', detail?.detail, detail?.cost) : '';
-    if (!refsHtml) return btn;
-    const refs = `<div class="preview-choice-refs" data-key="${esc(controlKey('choice-refs', decId, label))}">${refsHtml}</div>`;
+    const refs = refsHtml
+      ? `<div class="preview-choice-refs" data-key="${esc(controlKey('choice-refs', decId, label))}">${refsHtml}</div>`
+      : '';
     return wrapped ? `${btn}${refs}` : `<div class="preview-choice-item" data-key="${esc(controlKey('choice-item', decId, label))}">${btn}${refs}</div>`;
   };
 
