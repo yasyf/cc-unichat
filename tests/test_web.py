@@ -26813,7 +26813,7 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         for width, height, mobile in ((390, 844, True), (1280, 720, False)):
             page_requested.clear()
             release_page.clear()
-            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
             session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=session)
             await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
@@ -28028,7 +28028,7 @@ async def test_drive_shell_preserves_equal_observations_across_neighboring_subje
     async def drive_observations(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         results: dict[str, Any] = {}
         for width, height, mobile in ((390, 844, True), (1280, 720, False)):
-            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
             session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=session)
             await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
