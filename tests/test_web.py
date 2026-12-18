@@ -15612,7 +15612,9 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
     assert got["authored"]["lightText"].count("Cold archives hold 90 days of hourly dumps.") == 1
     assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
     assert "Authored compression summary." not in got["authored"]["lightText"]
-    assert "Shared compression benchmark note." not in got["authored"]["lightText"]
+    light = got["authored"]["lightText"]
+    assert light.count("Shared compression benchmark note.") == 1
+    assert light.index("Extra card note on storage quota.") < light.index("Shared compression benchmark note.")
     assert got["authored"]["shadowText"].count("Authored compression summary.") == 1
     assert got["authored"]["shadowText"].count("Authored benchmark paragraph.") == 1
     assert got["authored"]["shadowText"].count("Shared compression benchmark note.") == 1
@@ -25995,3 +25997,1814 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
     assert 'data-citation-id="ruling-906"' in got["staleDriveReopened"]["html"]
     assert "Fresh wording from newer drive lookup." in got["staleDriveReopened"]["html"]
     assert "Stale wording from older drive probe." not in got["staleDriveReopened"]["html"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_multiline_lead_sources_once_without_losing_measurements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/botany", {"text": "Conservatory watering schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-botany", "channel": None})
+    daemon.submit("task", d1, {"brief": "Calibrate conservatory zones", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "Conservatory telemetry log", "blocks": [{"kind": "text", "text": "Zone sensors nominal."}]},
+    )
+    ref_page = f"page-{daemon.state.seq}"
+
+    opts = {"kind": "options", "options": [{"label": "Early mist"}, {"label": "Late mist"}]}
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose morning misting interval",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": "Choose morning misting interval.\n{ruling-m1|greenhouse humidity standard}",
+                    },
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_cite_only = f"dec-{daemon.state.seq}"
+
+    line2_emph = "Compare **{ruling-m2|frost guard threshold}** alongside {ruling-m3|night vent cap}."
+    line2_plain = "Compare {ruling-m2|frost guard threshold} alongside {ruling-m3|night vent cap}."
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Adjust winter vent schedule",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "Adjust winter vent schedule per {ruling-m1|greenhouse humidity standard}.\n"
+                            f"{line2_emph}\n"
+                            f"Review {{{ref_page}|conservatory telemetry log}} and "
+                            "{ruling-m4|frost guard threshold}."
+                        ),
+                    },
+                    {"kind": "text", "text": f"{line2_plain}\nDistinct glazing seal note after vent comparison."},
+                    {"kind": "text", "text": "{ruling-m5|night vent cap}"},
+                    {"kind": "text", "text": "## Warm cache"},
+                    {"kind": "text", "text": "4ms"},
+                    {"kind": "text", "text": "## Cold cache\n4ms\nSecond cold-cache observation on pump prime."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_three_lines = f"dec-{daemon.state.seq}"
+
+    shared_a = "Shared aeration target: {ruling-m2|frost guard threshold}."
+    shared_a_emph = "Shared aeration target: **{ruling-m2|frost guard threshold}**."
+    distinct_target_a = "Shared aeration target: {ruling-m4|frost guard threshold}."
+    summary_line1 = "Authored compost summary per {ruling-m6|compost core standard}."
+    summary_line1_emph = "Authored compost summary per **{ruling-m6|compost core standard}**."
+    full_overlap_lead = f"Pick compost turning cadence.\n{shared_a}\nDistinct tail note on soil moisture."
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Pick compost turning cadence",
+                "blocks": [
+                    {"kind": "text", "text": full_overlap_lead},
+                    {"kind": "text", "text": full_overlap_lead},
+                    {"kind": "text", "text": f"{shared_a_emph}\nDistinct following note on compost aeration."},
+                    {"kind": "text", "text": distinct_target_a},
+                    {"kind": "text", "text": summary_line1_emph},
+                    {
+                        "kind": "text",
+                        "text": "Distinct card note on bay temperature.\nSecond bay observation on airflow.",
+                    },
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_overlaps = f"dec-{daemon.state.seq}"
+    overlap_page = f"page-{dec_overlaps}"
+    daemon.submit(
+        "page",
+        dec_overlaps,
+        {
+            "page": overlap_page,
+            "title": "Pick compost turning cadence",
+            "summary": f"{summary_line1}\nSecond summary line on moisture retention.",
+            "blocks": [
+                {"kind": "text", "text": shared_a_emph},
+                {"kind": "text", "text": "Authored bay drainage report."},
+            ],
+        },
+    )
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Confirm cedar bench delivery",
+                "blocks": [
+                    {"kind": "text", "text": "Confirm cedar bench delivery window."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_single = f"dec-{daemon.state.seq}"
+
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-m1",
+                wait=None,
+                words="Keep misting relative humidity near 68 percent.",
+                scope="humidity",
+                at=1_700_000_201.0,
+                source="note-m1",
+            ),
+            Ruling(
+                id="ruling-m2",
+                wait=None,
+                words="Primary frost guard activates at 4 C.",
+                scope="frost-primary",
+                at=1_700_000_202.0,
+                source="note-m2",
+            ),
+            Ruling(
+                id="ruling-m3",
+                wait=None,
+                words="Limit night roof vents to 15 degrees.",
+                scope="vents-night",
+                at=1_700_000_203.0,
+                source="note-m3",
+            ),
+            Ruling(
+                id="ruling-m4",
+                wait=None,
+                words="Secondary frost guard backs up the south glazing at 2 C.",
+                scope="frost-secondary",
+                at=1_700_000_204.0,
+                source="note-m4",
+            ),
+            Ruling(
+                id="ruling-m5",
+                wait=None,
+                words="Manual roof latch cap overrides automated night vents.",
+                scope="vents-override",
+                at=1_700_000_205.0,
+                source="note-m5",
+            ),
+            Ruling(
+                id="ruling-m6",
+                wait=None,
+                words="Keep compost core near 55 C during active turning.",
+                scope="compost-core",
+                at=1_700_000_206.0,
+                source="note-m6",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    page_requested = asyncio.Event()
+    release_page = asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{overlap_page} ") and not release_page.is_set():
+            page_requested.set()
+            await release_page.wait()
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_multiline(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            page_requested.clear()
+            release_page.clear()
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def click_sel(sel: str, label: str) -> None:
+                x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+                await _cdp_click(devtools, session, x, y)
+
+            async def click_inline(sel: str, label: str) -> None:
+                expr = f"""(async () => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+                  if (r0.top < 72 || r0.bottom > window.innerHeight - 72) {{
+                    el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                    await {raf2};
+                  }}
+                  const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r || r.width <= 0 || r.height <= 0) return null;
+                  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  const hit = document.elementFromPoint(x, y);
+                  if (!hit || !el.contains(hit)) return null;
+                  return [x, y];
+                }})()"""
+                x, y = await _cdp_poll(devtools, session, expr, f"inline-hit:{label}")
+                await _cdp_click(devtools, session, float(x), float(y))
+
+            async def press_escape() -> None:
+                for kind in ("keyDown", "keyUp"):
+                    key = {"type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+                    await devtools.call("Input.dispatchKeyEvent", key, session)
+
+            async def go(dec_id: str) -> None:
+                target_url = f"{base}?shell=drive&clearCache=1&case={dec_id}#/queue/{dec_id}?drive={d1}"
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
+                    f"card-{width}-{dec_id}",
+                )
+                await devtools.evaluate(raf2, session)
+
+            await go(dec_cite_only)
+            await click_sel(".ds-detail-fold > summary", f"open-cite-only-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-open-cite-only-{width}",
+            )
+            await click_inline('.ds-detail-body button.cite-link[data-cite-id="ruling-m1"]', f"cite-m1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("68 percent")',
+                f"popover-m1-{width}",
+            )
+            cite_only = await devtools.evaluate(
+                """(() => ({
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  mainText: document.querySelector('#main')?.textContent ?? '',
+                  m1Count: document.querySelectorAll('.ds-detail-body button[data-cite-id="ruling-m1"]').length,
+                  popoverText: document.querySelector('#cite-popover')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            await go(dec_three_lines)
+            await click_sel(".ds-detail-fold > summary", f"open-three-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-open-three-{width}",
+            )
+            await click_inline('.ds-diff button[data-lead-cite="ruling-m1"]', f"lead-cite-m1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'.ds-lead-cite[data-lead-cite-id="ruling-m1"]\'))',
+                f"lead-cite-open-{width}",
+            )
+            await click_inline('.ds-detail-body button[data-cite-id="ruling-m2"]', f"cite-m2-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("at 4 C")',
+                f"popover-m2-{width}",
+            )
+            await press_escape()
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector("#cite-popover[hidden]"))',
+                f"popover-m2-closed-{width}",
+            )
+            await click_inline('.ds-detail-body button[data-cite-id="ruling-m4"]', f"cite-m4-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("at 2 C")',
+                f"popover-m4-{width}",
+            )
+            three_lines = await devtools.evaluate(
+                """(() => {
+                  const link = document.querySelector('.ds-detail-body a.ds-evidence-link');
+                  const leadCites = [...document.querySelectorAll('.ds-diff [data-lead-cite]')];
+                  const bodyCites = [...document.querySelectorAll('.ds-detail-body [data-cite-id]')];
+                  return {
+                    diffLeadCites: leadCites.map((e) => e.dataset.leadCite),
+                    bodyCites: bodyCites.map((e) => e.dataset.citeId),
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    leadCiteOpen: Boolean(document.querySelector('.ds-lead-cite[data-lead-cite-id="ruling-m1"]')),
+                    linkText: link?.textContent ?? '',
+                    linkHref: link?.getAttribute('href') ?? '',
+                    linkKey: link?.dataset?.key ?? '',
+                    m4Popover: document.querySelector('#cite-popover')?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_overlaps)
+            await asyncio.wait_for(page_requested.wait(), timeout=8.0)
+            await click_sel(".ds-detail-fold > summary", f"open-overlaps-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-open-overlaps-{width}",
+            )
+            await click_inline('.ds-detail-body button.cite-link[data-cite-id="ruling-m6"]', f"cite-m6-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("55 C")',
+                f"popover-m6-{width}",
+            )
+            before_rows = await devtools.evaluate(
+                """(() => {
+                  const cites = [...document.querySelectorAll('.ds-detail-body [data-cite-id]')];
+                  return {
+                    open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                    hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+                    mainText: document.querySelector('#main')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    bodyCites: cites.map((e) => e.dataset.citeId),
+                    summaryPopover: document.querySelector('#cite-popover')?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+            await press_escape()
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector("#cite-popover[hidden]"))',
+                f"popover-m6-closed-{width}",
+            )
+            release_page.set()
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#ds-cc-page")?.shadowRoot?.textContent ?? "")'
+                '.includes("Authored bay drainage report.")',
+                f"rows-arrived-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            after_rows = await devtools.evaluate(
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  const cites = [...document.querySelectorAll('.ds-detail-body [data-cite-id]')];
+                  const shadowCites = [...(root?.querySelectorAll('[data-cite-id]') ?? [])];
+                  return {
+                    open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                    mainText: document.querySelector('#main')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    bodyCites: cites.map((e) => e.dataset.citeId),
+                    shadowText: root?.textContent ?? '',
+                    shadowCites: shadowCites.map((e) => e.dataset.citeId),
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_single)
+            single = await devtools.evaluate(
+                """(() => ({
+                  hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            results[str(width)] = {
+                "citeOnly": cite_only,
+                "threeLines": three_lines,
+                "beforeRows": before_rows,
+                "afterRows": after_rows,
+                "single": single,
+            }
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_multiline)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_cite_only}?drive={d1}",
+            tmp_path / "multiline-lead",
+            size=(1280, 720),
+        )
+    finally:
+        release_page.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        w = got[width]
+
+        co = w["citeOnly"]
+        assert co["diffText"] == "Choose morning misting interval."
+        assert co["mainText"].count("Choose morning misting interval.") == 1
+        assert co["m1Count"] == 1
+        assert "68 percent" in co["popoverText"]
+        assert co["overflow"] <= 1
+
+        tl = w["threeLines"]
+        assert tl["diffLeadCites"] == ["ruling-m1"]
+        assert tl["leadCiteOpen"] is True
+        assert tl["bodyCites"] == ["ruling-m2", "ruling-m3", "ruling-m4", "ruling-m2", "ruling-m3", "ruling-m5"]
+        assert tl["bodyText"].count("Compare frost guard threshold alongside night vent cap.") == 2
+        assert tl["bodyText"].count("Distinct glazing seal note after vent comparison.") == 1
+        assert tl["bodyText"].count("Warm cache") == 1
+        assert tl["bodyText"].count("Cold cache") == 1
+        assert tl["bodyText"].count("4ms") == 2
+        assert tl["bodyText"].count("Second cold-cache observation on pump prime.") == 1
+        assert tl["linkText"] == "conservatory telemetry log"
+        assert ref_page in tl["linkHref"]
+        assert "evidence-link" in tl["linkKey"]
+        assert "at 2 C" in tl["m4Popover"]
+        assert tl["overflow"] <= 1
+
+        br = w["beforeRows"]
+        assert br["open"] is True and br["hasCcPage"] is False
+        assert br["mainText"].count("Pick compost turning cadence.") == 1
+        assert br["bodyCites"] == ["ruling-m2", "ruling-m2", "ruling-m4", "ruling-m6", "ruling-m6"]
+        assert "55 C" in br["summaryPopover"]
+        assert br["bodyText"].count("Shared aeration target: frost guard threshold.") == 3
+        assert br["bodyText"].count("Distinct tail note on soil moisture.") == 1
+        assert br["bodyText"].count("Distinct following note on compost aeration.") == 1
+        assert br["bodyText"].count("Distinct card note on bay temperature.") == 1
+        assert br["bodyText"].count("Second bay observation on airflow.") == 1
+        assert br["bodyText"].count("Authored compost summary per compost core standard.") == 2
+        assert br["bodyText"].count("Second summary line on moisture retention.") == 1
+        assert br["overflow"] <= 1
+
+        ar = w["afterRows"]
+        assert ar["open"] is True
+        assert ar["mainText"].count("Pick compost turning cadence.") == 1
+        assert ar["bodyCites"] == ["ruling-m2", "ruling-m2", "ruling-m4", "ruling-m6"]
+        assert ar["bodyText"].count("Shared aeration target: frost guard threshold.") == 3
+        assert ar["bodyText"].count("Distinct tail note on soil moisture.") == 1
+        assert ar["bodyText"].count("Distinct following note on compost aeration.") == 1
+        assert ar["bodyText"].count("Distinct card note on bay temperature.") == 1
+        assert ar["bodyText"].count("Second bay observation on airflow.") == 1
+        assert ar["bodyText"].count("Authored compost summary per compost core standard.") == 1
+        assert "Second summary line on moisture retention." not in ar["bodyText"]
+        assert ar["shadowText"].count("Authored compost summary per compost core standard.") == 1
+        assert ar["shadowText"].count("Second summary line on moisture retention.") == 1
+        assert ar["shadowText"].count("Authored bay drainage report.") == 1
+        assert ar["shadowText"].count("Shared aeration target: frost guard threshold.") == 1
+        assert ar["shadowCites"] == ["ruling-m6", "ruling-m2"]
+        assert ar["overflow"] <= 1
+
+        sg = w["single"]
+        assert sg["hasFold"] is False
+        assert sg["diffText"] == "Confirm cedar bench delivery window."
+        assert sg["overflow"] <= 1
+
+
+@pytest.mark.anyio
+async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/harbor", {"text": "Harbor beacon schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Calibrate harbor sensors", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "Harbor telemetry log", "blocks": [{"kind": "text", "text": "Beacon sensors steady."}]},
+    )
+    ref_page = f"page-{daemon.state.seq}"
+
+    opts = {
+        "kind": "options",
+        "options": [
+            {"label": "Keep warm path", "detail": "Reuse warm harbor cache"},
+            {"label": "Keep cold path", "detail": "Rebuild cold harbor cache"},
+            {"label": "Split schedule", "detail": "Alternate warm and cold windows"},
+            {"label": "Delay sweep", "detail": "Wait for low tide window"},
+            {"label": "Manual override", "detail": "Hold beacon pulse until cleared"},
+        ],
+    }
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compare harbor cache timings",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "## Warm cache\n"
+                            "**4ms**\n"
+                            "Compare [beacon log](https://example.invalid/warm-log)\n"
+                            "Verify {ruling-c1|frost\nthreshold} before opening roof vents."
+                        ),
+                    },
+                    {
+                        "kind": "text",
+                        "text": (
+                            "## Warm cache\n"
+                            "4ms\n"
+                            "Compare **[beacon log](https://example.invalid/warm-log)**\n"
+                            "Compare [beacon log](https://example.invalid/cold-log)"
+                        ),
+                    },
+                    {"kind": "text", "text": "## Cold cache\n4ms\nCold-cache pump note."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_headings = f"dec-{daemon.state.seq}"
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compare bare warm lead against cold section",
+                "blocks": [
+                    {"kind": "text", "text": "**4ms**"},
+                    {"kind": "text", "text": "## Cold cache\n4ms"},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_bare_lead = f"dec-{daemon.state.seq}"
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Review authored thermal cache",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "Check {ruling-c1|frost\nthreshold} and "
+                            f"{{{ref_page}|harbor\ntelemetry log}}.\n"
+                            "## Warm cache\n"
+                            "**4ms**"
+                        ),
+                    },
+                    {"kind": "text", "text": "## Cold cache"},
+                    {"kind": "text", "text": "4ms"},
+                    {"kind": "text", "text": "## Links"},
+                    {"kind": "text", "text": "Inspect [sensor report](https://example.invalid/cold-report)"},
+                    {"kind": "text", "text": "Inspect [sensor report](https://example.invalid/warm-report)"},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_authored = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_authored,
+        {
+            "page": f"page-{dec_authored}",
+            "title": "Review authored thermal cache",
+            "summary": "Authored thermal summary.",
+            "blocks": [
+                {"kind": "text", "text": "## Warm cache"},
+                {"kind": "text", "text": "4ms"},
+                {"kind": "text", "text": "## Links"},
+                {"kind": "text", "text": "Inspect [sensor report](https://example.invalid/warm-report)"},
+            ],
+        },
+    )
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compare literal cold profile facts",
+                "blocks": [
+                    {"kind": "text", "text": "Observe `_cold_` latency: 4 ms per {ruling-c1|frost threshold}."},
+                    {"kind": "text", "text": "Cold cache: 4 ms"},
+                    {"kind": "text", "text": "Observe **`_cold_`** latency: 4 ms per {ruling-c1|frost threshold}."},
+                    {"kind": "text", "text": "Observe cold latency: 4 ms per {ruling-c1|frost threshold}."},
+                    {"kind": "text", "text": "Observe `_cold_` latency: 6 ms per {ruling-c1|frost threshold}."},
+                    {"kind": "text", "text": "Observe `_cold_` latency: 4 ms per {ruling-c2|frost threshold}."},
+                    {
+                        "kind": "text",
+                        "text": "## Cold cache\nObserve `_cold_` latency: 4 ms per {ruling-c1|frost threshold}.",
+                    },
+                    {
+                        "kind": "table",
+                        "columns": ["Option", "Mode"],
+                        "rows": [["`_cold_`", "`__strict__`"], ["cold", "standard"]],
+                    },
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "`_cold_`", "detail": "Keep `_cold_` mode"},
+                            {"label": "cold", "detail": "Keep plain cold mode"},
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_literal = f"dec-{daemon.state.seq}"
+
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-c1",
+                wait=None,
+                words="Frost guard opens louvers above 3 C.",
+                scope="harbor-frost",
+                at=1_700_000_301.0,
+                source="note-c1",
+            ),
+            Ruling(
+                id="ruling-c2",
+                wait=None,
+                words="Backup frost guard opens louvers above 1 C.",
+                scope="harbor-frost-backup",
+                at=1_700_000_302.0,
+                source="note-c2",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_contextual(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def click_sel(sel: str, label: str) -> None:
+                x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+                await _cdp_click(devtools, session, x, y)
+
+            async def click_inline(sel: str, label: str) -> None:
+                expr = f"""(async () => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+                  if (r0.top < 72 || r0.bottom > window.innerHeight - 72) {{
+                    el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                    await {raf2};
+                  }}
+                  const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r || r.width <= 0 || r.height <= 0) return null;
+                  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  const hit = document.elementFromPoint(x, y);
+                  if (!hit || !el.contains(hit)) return null;
+                  return [x, y];
+                }})()"""
+                x, y = await _cdp_poll(devtools, session, expr, f"inline-hit:{label}")
+                await _cdp_click(devtools, session, float(x), float(y))
+
+            async def go(dec_id: str) -> None:
+                target_url = f"{base}?shell=drive&clearCache=1&case={dec_id}#/queue/{dec_id}?drive={d1}"
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
+                    f"card-{width}-{dec_id}",
+                )
+                await devtools.evaluate(raf2, session)
+
+            await go(dec_headings)
+            await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  inp.value = 'low tide';
+                  inp.dispatchEvent(new Event('input', { bubbles: true }));
+                })()""",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector(".ds-opt-row.focused .ds-opt-label")?.textContent ?? "") === "Delay sweep"',
+                f"filter-focus-{width}",
+            )
+            await click_sel(".ds-detail-fold > summary", f"open-headings-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-headings-{width}",
+            )
+            await click_inline('.ds-detail-body button.cite-link[data-cite-id="ruling-c1"]', f"cite-c1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("above 3 C")',
+                f"popover-c1-{width}",
+            )
+            headings = await devtools.evaluate(
+                """(() => {
+                  const cite = document.querySelector('.ds-detail-body button[data-cite-id="ruling-c1"]');
+                  return {
+                    diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    citeText: cite?.textContent ?? '',
+                    popoverText: document.querySelector('#cite-popover')?.textContent ?? '',
+                    focusedOpt: document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_bare_lead)
+            await click_sel(".ds-detail-fold > summary", f"open-bare-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-bare-{width}",
+            )
+            bare_lead = await devtools.evaluate(
+                """(() => ({
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            await go(dec_authored)
+            await click_sel(".ds-detail-fold > summary", f"open-authored-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open) && '
+                '(document.querySelector("#ds-cc-page")?.shadowRoot?.textContent ?? "")'
+                '.includes("Authored thermal summary.")',
+                f"authored-rows-{width}",
+            )
+            await click_inline('.ds-diff button[data-lead-cite="ruling-c1"]', f"lead-cite-c1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'.ds-lead-cite[data-lead-cite-id="ruling-c1"]\'))',
+                f"lead-cite-open-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            authored = await devtools.evaluate(
+                """(() => {
+                  const link = document.querySelector('.ds-diff a.ds-evidence-link');
+                  const leadCite = document.querySelector('.ds-diff button[data-lead-cite="ruling-c1"]');
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  return {
+                    diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                    leadCiteText: leadCite?.textContent ?? '',
+                    leadCiteOpen: Boolean(document.querySelector('.ds-lead-cite[data-lead-cite-id="ruling-c1"]')),
+                    leadLinkText: link?.textContent ?? '',
+                    leadLinkHref: link?.getAttribute('href') ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    shadowText: root?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_literal)
+            await click_sel(".ds-detail-fold > summary", f"open-literal-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-literal-{width}",
+            )
+            literal = await devtools.evaluate(
+                """(() => ({
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                  bodyCites: [...document.querySelectorAll('.ds-detail-body [data-cite-id]')].map(
+                    (e) => e.dataset.citeId,
+                  ),
+                  cards: [...document.querySelectorAll('.ds-compare-card')].map((card) => ({
+                    title: card.querySelector('.ds-compare-title')?.textContent ?? '',
+                    detail: card.querySelector('.ds-compare-detail')?.textContent ?? '',
+                    facts: [...card.querySelectorAll('.ds-compare-facts > div')].map((row) => [
+                      row.querySelector('dt')?.textContent ?? '',
+                      row.querySelector('dd')?.textContent ?? '',
+                    ]),
+                  })),
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            results[str(width)] = {
+                "headings": headings,
+                "bareLead": bare_lead,
+                "authored": authored,
+                "literal": literal,
+            }
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_contextual)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_headings}?drive={d1}",
+            tmp_path / "contextual-lead",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        w = got[width]
+
+        hd = w["headings"]
+        assert hd["diffText"] == "Warm cache"
+        assert hd["bodyText"].count("Warm cache") == 1
+        assert hd["bodyText"].count("4ms") == 3
+        assert hd["bodyText"].count("Compare beacon log") == 3
+        assert hd["bodyText"].count("Verify frost threshold before opening roof vents.") == 1
+        assert hd["bodyText"].count("Cold cache") == 1
+        assert hd["bodyText"].count("Cold-cache pump note.") == 1
+        assert "{" not in hd["bodyText"] and "}" not in hd["bodyText"]
+        assert hd["citeText"] == "frost threshold"
+        assert "above 3 C" in hd["popoverText"]
+        assert hd["focusedOpt"] == "Delay sweep"
+        assert hd["overflow"] <= 1
+
+        bl = w["bareLead"]
+        assert bl["diffText"] == "4ms"
+        assert bl["bodyText"].count("Cold cache") == 1
+        assert bl["bodyText"].count("4ms") == 1
+        assert bl["overflow"] <= 1
+
+        au = w["authored"]
+        assert au["diffText"] == "Check frost threshold and harbor telemetry log."
+        assert "{" not in au["diffText"] and "}" not in au["diffText"]
+        assert au["leadCiteText"] == "frost threshold"
+        assert au["leadCiteOpen"] is True
+        assert au["leadLinkText"] == "harbor telemetry log"
+        assert ref_page in au["leadLinkHref"]
+        assert au["bodyText"].count("Warm cache") == 1
+        assert au["bodyText"].count("Cold cache") == 1
+        assert au["bodyText"].count("4ms") == 2
+        assert au["bodyText"].count("Links") == 1
+        assert au["bodyText"].count("Inspect sensor report") == 2
+        assert (
+            au["bodyText"].index("Warm cache")
+            < au["bodyText"].index("Cold cache")
+            < au["bodyText"].index("Links")
+            < au["bodyText"].index("Inspect sensor report")
+        )
+        assert au["shadowText"].count("Authored thermal summary.") == 1
+        assert au["shadowText"].count("Warm cache") == 1
+        assert au["shadowText"].count("4ms") == 1
+        assert au["shadowText"].count("Inspect sensor report") == 1
+        assert au["overflow"] <= 1
+
+        lt = w["literal"]
+        assert lt["diffText"] == "Observe _cold_ latency: 4 ms per frost threshold."
+        assert lt["bodyText"].count("Cold cache: 4 ms") == 1
+        assert lt["bodyText"].count("Observe cold latency: 4 ms per frost threshold.") == 1
+        assert lt["bodyText"].count("Observe _cold_ latency: 6 ms per frost threshold.") == 1
+        assert lt["bodyText"].count("Observe _cold_ latency: 4 ms per frost threshold.") == 2
+        assert lt["bodyCites"] == ["ruling-c1", "ruling-c1", "ruling-c2", "ruling-c1"]
+        assert lt["cards"] == [
+            {"title": "`_cold_`", "detail": "Keep _cold_ mode", "facts": [["Mode", "__strict__"]]},
+            {"title": "cold", "detail": "Keep plain cold mode", "facts": [["Mode", "standard"]]},
+        ]
+        assert lt["overflow"] <= 1
+
+
+def test_drive_shell_literal_code_lead_dedup_and_linear_heading_restore() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const INLINE_REF = " + shell_js.split("const INLINE_REF = ", 1)[1].split("\nconst RAW_ID = ", 1)[0]
+    script = "\n".join(
+        [
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const view = null, citationOf = () => null, laneAliasBase = () => null;",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const readRoute = () => null, isUnsupportedRoute = () => false;",
+            "const isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
+            "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
+            helpers,
+            fn("extractOptionMeta"),
+            fn("renderInline"),
+            fn("renderFallbackBlocks"),
+            fn("renderEvidenceBody"),
+            """
+const opts = ['`_cold_`', 'cold'];
+const literalDec = {
+  doc: {
+    blocks: [
+      { kind: 'text', text: 'Observe `_cold_` latency: 4 ms per {ruling-1|frost threshold}.' },
+      { kind: 'text', text: 'Cold cache: 4 ms' },
+      { kind: 'text', text: 'Observe **`_cold_`** latency: 4 ms per {ruling-1|frost threshold}.' },
+      { kind: 'text', text: 'Observe cold latency: 4 ms per {ruling-1|frost threshold}.' },
+      { kind: 'text', text: 'Observe `_cold_` latency: 6 ms per {ruling-1|frost threshold}.' },
+      { kind: 'text', text: 'Observe `_cold_` latency: 4 ms per {ruling-2|frost threshold}.' },
+      { kind: 'text', text: '## Cold cache\\nObserve `_cold_` latency: 4 ms per {ruling-1|frost threshold}.' },
+      { kind: 'table', columns: ['Option', 'Mode'], rows: [['`_cold_`', '`__strict__`'], ['cold', 'standard']] },
+      { kind: 'options', options: opts.map((label) => ({ label })) },
+    ],
+  },
+};
+const literalMeta = extractOptionMeta(literalDec, opts);
+
+const restoreHeadingDec = {
+  doc: {
+    blocks: [
+      { kind: 'text', text: '## Warm cache\\n4 ms' },
+      { kind: 'text', text: '## Cold cache\\n8 ms' },
+      { kind: 'text', text: '## Warm cache' },
+      { kind: 'text', text: '4 ms' },
+      { kind: 'text', text: '## Cold cache\\n9 ms' },
+      { kind: 'text', text: '## Warm cache' },
+      { kind: 'text', text: '6 ms' },
+      { kind: 'options', options: [{ label: 'Warm' }, { label: 'Cold' }] },
+    ],
+  },
+};
+const restoreMeta = extractOptionMeta(restoreHeadingDec, ['Warm', 'Cold']);
+
+function runTimingPairs(pairCount, extraTail) {
+  const blocks = [{ kind: 'text', text: 'Compare repeated timing runs.' }];
+  const pageBlocks = [];
+  for (let i = 0; i < pairCount; i += 1) {
+    blocks.push({ kind: 'text', text: '## Timing' }, { kind: 'text', text: '4 ms' });
+    pageBlocks.push({ kind: 'text', text: '## Timing' }, { kind: 'text', text: '4 ms' });
+  }
+  if (extraTail) blocks.push({ kind: 'text', text: '6 ms' });
+  blocks.push({ kind: 'options', options: [{ label: 'A' }, { label: 'B' }] });
+  const meta = extractOptionMeta({ doc: { blocks } }, ['A', 'B']);
+  let visits = 0;
+  const tracked = new Proxy(meta.extraBlocks, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && /^\\d+$/.test(prop)) visits += 1;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const html = renderEvidenceBody(
+    { ...meta, extraBlocks: tracked },
+    { summary: '', blocks: pageBlocks, rows: [{ id: 'r1' }] },
+    'page-dec-timing',
+  );
+  return { count: meta.extraBlocks.length, visits, html };
+}
+
+const nestedDec = {
+  doc: {
+    blocks: [
+      { kind: 'text', text: 'Review nested timings.' },
+      { kind: 'text', text: '# Cache' },
+      { kind: 'text', text: '## Warm' },
+      { kind: 'text', text: '4 ms' },
+      { kind: 'text', text: '## Cold' },
+      { kind: 'text', text: '8 ms' },
+      { kind: 'text', text: '# Overview' },
+      { kind: 'text', text: '## Metrics' },
+      { kind: 'table', columns: ['Metric', 'Value'], rows: [['Latency', '8 ms']] },
+      { kind: 'options', options: [{ label: 'A' }, { label: 'B' }] },
+    ],
+  },
+};
+const nestedMeta = extractOptionMeta(nestedDec, ['A', 'B']);
+const nestedHtml = renderEvidenceBody(
+  nestedMeta,
+  {
+    summary: '',
+    blocks: [
+      { kind: 'text', text: '# Cache' },
+      { kind: 'text', text: '## Warm' },
+      { kind: 'text', text: '4 ms' },
+      { kind: 'text', text: '# Overview' },
+      { kind: 'text', text: '## Metrics' },
+    ],
+    rows: [{ id: 'r2' }],
+  },
+  'page-dec-nested',
+);
+
+console.log(JSON.stringify({
+  display: {
+    codeCold: plainInline('`_cold_`'),
+    emphCold: plainInline('_cold_'),
+    plainCold: plainInline('cold'),
+    codeBold: plainInline('`**4ms**`'),
+    plainBold: plainInline('**4ms**'),
+    codeLink: plainInline('`[log](https://example.invalid/a)`'),
+  },
+  identity: {
+    codeCold: lineIdentity('Observe `_cold_` latency'),
+    emphCodeCold: lineIdentity('Observe **`_cold_`** latency'),
+    plainCold: lineIdentity('Observe cold latency'),
+    codeLink: lineIdentity('Inspect `[log](https://example.invalid/a)`'),
+    realLink: lineIdentity('Inspect [log](https://example.invalid/a)'),
+  },
+  literalFacts: {
+    codeCold: literalMeta.tableFacts.get('`_cold_`') ?? [],
+    plainCold: literalMeta.tableFacts.get('cold') ?? [],
+  },
+  literalExtraTexts: literalMeta.extraBlocks.filter((b) => b.kind === 'text').map((b) => b.text),
+  restoreExtraTexts: restoreMeta.extraBlocks.map((b) => b.text),
+  timing40: runTimingPairs(40, false),
+  timing200: runTimingPairs(200, false),
+  timingTail: runTimingPairs(25, true),
+  nestedHtml,
+}));
+""",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    assert got["display"] == {
+        "codeCold": "_cold_",
+        "emphCold": "cold",
+        "plainCold": "cold",
+        "codeBold": "**4ms**",
+        "plainBold": "4ms",
+        "codeLink": "[log](https://example.invalid/a)",
+    }
+    assert got["identity"]["codeCold"] == got["identity"]["emphCodeCold"]
+    assert got["identity"]["codeCold"] != got["identity"]["plainCold"]
+    assert got["identity"]["codeLink"] != got["identity"]["realLink"]
+    assert got["literalFacts"] == {
+        "codeCold": [{"col": "Mode", "val": "__strict__"}],
+        "plainCold": [{"col": "Mode", "val": "standard"}],
+    }
+    assert got["literalExtraTexts"] == [
+        "Cold cache: 4 ms",
+        "Observe cold latency: 4 ms per {ruling-1|frost threshold}.",
+        "Observe `_cold_` latency: 6 ms per {ruling-1|frost threshold}.",
+        "Observe `_cold_` latency: 4 ms per {ruling-2|frost threshold}.",
+        "## Cold cache\nObserve `_cold_` latency: 4 ms per {ruling-1|frost threshold}.",
+    ]
+    assert got["restoreExtraTexts"] == [
+        "4 ms",
+        "## Cold cache\n8 ms",
+        "## Warm cache",
+        "4 ms",
+        "## Cold cache\n9 ms",
+        "## Warm cache",
+        "6 ms",
+    ]
+
+    t40, t200, tail = got["timing40"], got["timing200"], got["timingTail"]
+    cc_timing = '<cc-page id="ds-cc-page" headless data-page-id="page-dec-timing"></cc-page>'
+    assert t40["html"] == "<p>Timing</p><p>4 ms</p>" * 40 + cc_timing
+    assert t200["html"] == "<p>Timing</p><p>4 ms</p>" * 200 + cc_timing
+    assert t40["visits"] <= 4 * t40["count"]
+    assert t200["visits"] <= 4 * t200["count"]
+    assert t200["visits"] < 6 * t40["visits"]
+    assert tail["html"] == "<p>Timing</p><p>4 ms</p>" * 25 + "<p>6 ms</p>" + cc_timing
+    assert tail["visits"] <= 4 * tail["count"]
+
+    nh = got["nestedHtml"]
+    expected_nested_prefix = (
+        "<p>Cache</p><p>Warm</p><p>4 ms</p><p>Cold</p><p>8 ms</p>"
+        "<p>Overview</p><p>Metrics</p>"
+    )
+    assert nh.startswith(expected_nested_prefix)
+    assert nh.count("<p>Cache</p>") == 1
+    assert nh.count("<p>Warm</p>") == 1
+    assert nh.count("<p>4 ms</p>") == 1
+    assert nh.count("<p>Cold</p>") == 1
+    assert nh.count("<p>8 ms</p>") == 1
+    assert nh.count("<p>Overview</p>") == 1
+    assert nh.count("<p>Metrics</p>") == 1
+    assert "ds-table" in nh
+    assert nh.endswith('<cc-page id="ds-cc-page" headless data-page-id="page-dec-nested"></cc-page>')
+
+
+def test_drive_shell_preserves_bare_measurements_under_distinct_prose() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const INLINE_REF = " + shell_js.split("const INLINE_REF = ", 1)[1].split("\nconst RAW_ID = ", 1)[0]
+    script = "\n".join(
+        [
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const view = null, citationOf = () => null, laneAliasBase = () => null;",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const readRoute = () => null, isUnsupportedRoute = () => false;",
+            "const isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
+            "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
+            helpers,
+            fn("extractOptionMeta"),
+            fn("renderInline"),
+            fn("renderFallbackBlocks"),
+            fn("renderEvidenceBody"),
+            """
+const opts = ['Keep warm', 'Keep cold'];
+const cacheDec = {
+  doc: {
+    blocks: [
+      { kind: 'text', text: 'Warm cache, milliseconds\\n**4**' },
+      { kind: 'text', text: 'Cold cache, seconds' },
+      { kind: 'text', text: '4' },
+      { kind: 'options', options: opts.map((label) => ({ label })) },
+    ],
+  },
+};
+const meta = extractOptionMeta(cacheDec, opts);
+const plainHtml = renderEvidenceBody(meta, null, 'page-dec-cache');
+const authoredHtml = renderEvidenceBody(
+  meta,
+  {
+    summary: '',
+    blocks: [
+      { kind: 'text', text: 'Warm cache, milliseconds\\n4' },
+    ],
+    rows: [{ id: 'r1' }],
+  },
+  'page-dec-cache',
+);
+const repeatMeta = extractOptionMeta(
+  {
+    doc: {
+      blocks: [
+        { kind: 'text', text: 'Warm cache, milliseconds\\n**4**' },
+        { kind: 'text', text: 'Warm cache, milliseconds\\n4' },
+        { kind: 'text', text: 'Cold cache, seconds' },
+        { kind: 'text', text: '4' },
+        { kind: 'options', options: opts.map((label) => ({ label })) },
+      ],
+    },
+  },
+  opts,
+);
+const renderOriginal = (texts) => {
+  const m = extractOptionMeta(
+    {
+      doc: {
+        blocks: [
+          ...texts.map((text) => ({ kind: 'text', text })),
+          { kind: 'options', options: opts.map((label) => ({ label })) },
+        ],
+      },
+    },
+    opts,
+  );
+  const evidenceHtml = renderEvidenceBody(m, null, 'page-dec-case');
+  const originalHtml = `${m.leadText ? `<p class="ds-diff">${esc(plainLabel(m.leadText))}</p>` : ''}${evidenceHtml}`;
+  return { leadText: m.leadText, extraTexts: m.extraBlocks.map((b) => b.text), evidenceHtml, originalHtml };
+};
+const unitSplit = renderOriginal(['Warm cache\\n4\\nms', 'Cold cache\\n4\\nms']);
+const bulletPair = renderOriginal(['Warm cache\\n- 4', 'Cold cache\\n- 4']);
+const numberedPair = renderOriginal(['Warm cache\\n1. 4', 'Cold cache\\n1. 4']);
+const plusMinusPair = renderOriginal(['Warm cache\\n4 ± 1 ms', 'Cold cache\\n4 ± 1 ms']);
+const sciPair = renderOriginal(['Warm cache\\n4e3', 'Cold cache\\n4e3']);
+const headingNumPair = renderOriginal(['Warm cache\\n## 4', 'Cold cache\\n## 4']);
+const shorterUnit = renderOriginal(['Warm cache\\n4\\nmilliseconds', '4\\nmilliseconds']);
+const exactRepeat = renderOriginal([
+  'Warm cache\\n**4**\\nms\\nPer {ruling-1|latency budget} and [log](https://example.invalid/a)',
+  'Warm cache\\n4\\nms\\nPer {ruling-1|latency budget} and [log](https://example.invalid/a)',
+  'Warm cache\\n4\\nms\\nPer {ruling-2|latency budget} and [log](https://example.invalid/a)',
+  'Warm cache\\n4\\nms\\nPer {ruling-1|latency budget} and [log](https://example.invalid/b)',
+]);
+const deepIntern = makeHeadingIntern();
+let deepStack = [];
+for (let lvl = 1; lvl <= 6; lvl += 1) {
+  deepStack = describeBlock(`${'#'.repeat(lvl)} ${'heading '.repeat(12)}${lvl}`, deepStack, deepIntern).stack;
+}
+let maxLeafKeyLen = 0;
+for (let i = 0; i < 200; i += 1) {
+  const info = describeBlock(`Cold cache\\n${i}\\nms`, deepStack, deepIntern);
+  maxLeafKeyLen = Math.max(maxLeafKeyLen, info.blockKey.length);
+}
+console.log(JSON.stringify({
+  leadText: meta.leadText,
+  extraTexts: meta.extraBlocks.map((b) => b.text),
+  plainHtml,
+  authoredHtml,
+  repeatTexts: repeatMeta.extraBlocks.map((b) => b.text),
+  unitSplit,
+  bulletPair,
+  numberedPair,
+  plusMinusPair,
+  sciPair,
+  headingNumPair,
+  shorterUnit,
+  exactRepeat,
+  maxLeafKeyLen,
+}));
+""",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    assert got["leadText"] == "Warm cache, milliseconds"
+    assert got["extraTexts"] == ["**4**", "Cold cache, seconds", "4"]
+    assert got["plainHtml"] == "<p>4</p><p>Cold cache, seconds</p><p>4</p>"
+    assert got["authoredHtml"] == (
+        '<p>Cold cache, seconds</p><p>4</p><cc-page id="ds-cc-page" headless data-page-id="page-dec-cache"></cc-page>'
+    )
+    assert got["repeatTexts"] == ["**4**", "Cold cache, seconds", "4"]
+    assert got["unitSplit"]["evidenceHtml"] == "<p>4</p><p>ms</p><p>Cold cache</p><p>4</p><p>ms</p>"
+    assert got["unitSplit"]["originalHtml"] == (
+        '<p class="ds-diff">Warm cache</p><p>4</p><p>ms</p><p>Cold cache</p><p>4</p><p>ms</p>'
+    )
+    assert got["bulletPair"]["evidenceHtml"] == "<p>- 4</p><p>Cold cache</p><p>- 4</p>"
+    assert got["numberedPair"]["evidenceHtml"] == "<p>1. 4</p><p>Cold cache</p><p>1. 4</p>"
+    assert got["plusMinusPair"]["evidenceHtml"] == "<p>4 ± 1 ms</p><p>Cold cache</p><p>4 ± 1 ms</p>"
+    assert got["sciPair"]["evidenceHtml"] == "<p>4e3</p><p>Cold cache</p><p>4e3</p>"
+    assert got["headingNumPair"]["evidenceHtml"] == "<p>4</p><p>Cold cache</p><p>4</p>"
+    assert got["shorterUnit"]["evidenceHtml"] == "<p>4</p><p>milliseconds</p><p>4</p><p>milliseconds</p>"
+    assert len(got["exactRepeat"]["extraTexts"]) == 3
+    assert got["exactRepeat"]["evidenceHtml"].count("<p>Warm cache</p>") == 2
+    assert got["exactRepeat"]["evidenceHtml"].count("<p>4</p><p>ms</p>") == 3
+    assert got["maxLeafKeyLen"] < 64
+
+
+@pytest.mark.anyio
+async def test_drive_shell_preserves_equal_observations_across_neighboring_subjects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/cache-obs", {"text": "Cache benchmark schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cache-obs", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure cache latency observations", "needs": {"node": "work"}})
+
+    opts = {"kind": "options", "options": [{"label": "A"}, {"label": "B"}]}
+
+    def add_dec(blocks: list[dict[str, Any]]) -> str:
+        daemon.submit(
+            "decide",
+            d1,
+            {"doc": {"title": "Warm cache latency, milliseconds", "blocks": [*blocks, opts]}},
+        )
+        return f"dec-{daemon.state.seq}"
+
+    dec_two_plain = add_dec(
+        [
+            {"kind": "text", "text": "**4**"},
+            {"kind": "text", "text": "Cold cache, seconds"},
+            {"kind": "text", "text": "4"},
+        ]
+    )
+    dec_two_sourced = add_dec(
+        [
+            {"kind": "text", "text": "**4**"},
+            {"kind": "text", "text": "Cold cache, seconds per {ruling-obs-1|cold benchmark}"},
+            {"kind": "text", "text": "4"},
+        ]
+    )
+    three_blocks = [
+        {"kind": "text", "text": "**4**"},
+        {"kind": "text", "text": "Cold cache, seconds per {ruling-obs-2|cold benchmark}"},
+        {"kind": "text", "text": "4"},
+        {"kind": "text", "text": "Disk cache, seconds"},
+        {"kind": "text", "text": "4"},
+    ]
+    dec_three = add_dec(three_blocks)
+    dec_three_authored = add_dec(three_blocks)
+    daemon.submit(
+        "page",
+        dec_three_authored,
+        {
+            "page": f"page-{dec_three_authored}",
+            "title": "Warm cache latency, milliseconds",
+            "summary": "Warm cache latency, milliseconds",
+            "blocks": [{"kind": "text", "text": "4"}],
+        },
+    )
+
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-obs-1",
+                wait=None,
+                words="Cold benchmark stays below five seconds.",
+                scope="cache-cold-1",
+                at=1_700_000_401.0,
+                source="note-obs-1",
+            ),
+            Ruling(
+                id="ruling-obs-2",
+                wait=None,
+                words="Cold benchmark threshold is five seconds.",
+                scope="cache-cold-2",
+                at=1_700_000_402.0,
+                source="note-obs-2",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_observations(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def inspect_case(dec_id: str, label: str, authored: bool = False) -> dict[str, Any]:
+                target_url = f"{base}?shell=drive&clearCache=1&case={label}#/queue/{dec_id}?drive={d1}"
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
+                    f"card-{width}-{label}",
+                )
+                await devtools.evaluate(raf2, session)
+                x, y = await _cdp_hit(
+                    devtools,
+                    session,
+                    'document.querySelector(".ds-detail-fold > summary")',
+                    f"open-{width}-{label}",
+                )
+                await _cdp_click(devtools, session, x, y)
+                wait_expr = 'Boolean(document.querySelector(".ds-detail-fold")?.open)'
+                if authored:
+                    wait_expr += (
+                        ' && (document.querySelector("#ds-cc-page")?.shadowRoot?.textContent ?? "")'
+                        '.includes("Warm cache latency, milliseconds")'
+                    )
+                await _cdp_poll(devtools, session, wait_expr, f"fold-{width}-{label}")
+                await devtools.evaluate(raf2, session)
+                return await devtools.evaluate(
+                    """(() => ({
+                      diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                      paragraphs: [...document.querySelectorAll('.ds-detail-body > p')].map(
+                        (p) => p.textContent ?? '',
+                      ),
+                      bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                      bodyCites: [...document.querySelectorAll('.ds-detail-body [data-cite-id]')].map(
+                        (e) => e.dataset.citeId,
+                      ),
+                      shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+                      overflow: document.documentElement.scrollWidth - window.innerWidth,
+                    }))()""",
+                    session,
+                )
+
+            results[str(width)] = {
+                "twoPlain": await inspect_case(dec_two_plain, "two-plain"),
+                "twoSourced": await inspect_case(dec_two_sourced, "two-sourced"),
+                "three": await inspect_case(dec_three, "three"),
+                "threeAuthored": await inspect_case(dec_three_authored, "three-authored", authored=True),
+            }
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_observations)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_two_plain}?drive={d1}",
+            tmp_path / "equal-observations",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        w = got[width]
+
+        tp = w["twoPlain"]
+        assert tp["diffText"] == "4"
+        assert tp["paragraphs"] == ["Cold cache, seconds", "4"]
+        assert tp["bodyCites"] == []
+        assert tp["overflow"] <= 1
+
+        ts = w["twoSourced"]
+        assert ts["diffText"] == "4"
+        assert ts["paragraphs"] == ["Cold cache, seconds per cold benchmark", "4"]
+        assert ts["bodyCites"] == ["ruling-obs-1"]
+        assert "{" not in ts["bodyText"] and "}" not in ts["bodyText"]
+        assert ts["overflow"] <= 1
+
+        th = w["three"]
+        assert th["diffText"] == "4"
+        assert th["paragraphs"] == ["Cold cache, seconds per cold benchmark", "4", "Disk cache, seconds", "4"]
+        assert th["bodyCites"] == ["ruling-obs-2"]
+        assert "{" not in th["bodyText"] and "}" not in th["bodyText"]
+        assert th["overflow"] <= 1
+
+        ta = w["threeAuthored"]
+        assert ta["diffText"] == "4"
+        assert ta["paragraphs"] == ["Cold cache, seconds per cold benchmark", "4", "Disk cache, seconds", "4"]
+        assert ta["bodyCites"] == ["ruling-obs-2"]
+        assert "{" not in ta["bodyText"] and "}" not in ta["bodyText"]
+        assert "Warm cache latency, milliseconds" in ta["shadowText"]
+        assert "4" in ta["shadowText"]
+        assert ta["overflow"] <= 1
+
+
+def test_drive_shell_retains_card_measurements_across_generated_layouts() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const INLINE_REF = " + shell_js.split("const INLINE_REF = ", 1)[1].split("\nconst RAW_ID = ", 1)[0]
+    orig_line = next(
+        line.strip() for line in shell_js.splitlines() if line.strip().startswith("const originalBody = ")
+    )
+    script = "\n".join(
+        [
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const view = null, laneAliasBase = () => null;",
+            "const citationOf = (id) => (id.startsWith('ruling-') ? { id } : null);",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const isUnsupportedRoute = () => false;",
+            "const isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
+            "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
+            helpers,
+            fn("readRoute"),
+            fn("extractOptionMeta"),
+            fn("renderInline"),
+            fn("renderFallbackBlocks"),
+            fn("renderEvidenceBody"),
+            """
+const title = 'Warm cache latency, milliseconds';
+const opts = ['A', 'B'];
+const optBlock = { kind: 'options', options: opts.map((label) => ({ label })) };
+const ccTag = '<cc-page id="ds-cc-page" headless data-page-id="page-dec-gen"></cc-page>';
+const renderCase = (blocks, decPage = null) => {
+  const meta = extractOptionMeta({ doc: { title, blocks: [...blocks, optBlock] } }, opts);
+  const evidenceHtml = renderEvidenceBody(meta, decPage, 'page-dec-gen');
+  const leadHtml = meta.leadText ? `<p class="ds-diff">${renderInline(meta.leadText)}</p>` : '';
+  const expectedExtra = renderFallbackBlocks(blocks.slice(1));
+  const expectedEvidence = decPage ? `${expectedExtra}${ccTag}` : expectedExtra;
+  return {
+    leadText: meta.leadText,
+    evidenceHtml,
+    expectedEvidence,
+    fullHtml: `${leadHtml}${evidenceHtml}`,
+    expectedFull: `<p class="ds-diff">${renderInline(blocks[0].text)}</p>${expectedEvidence}`,
+  };
+};
+
+const subjects = [
+  ['plain', 'Cold cache, seconds'],
+  ['sourced', 'Cold cache, seconds per {ruling-2|cold benchmark}'],
+];
+const generated = [];
+for (const [tag, coldSubject] of subjects) {
+  const layouts = [
+    [
+      `value-before-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: coldSubject },
+      ],
+      2,
+    ],
+    [
+      `value-after-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+      ],
+      2,
+    ],
+    [
+      `adjacent-equals-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+      ],
+      3,
+    ],
+    [
+      `three-subjects-after-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: 'Disk cache, seconds' },
+        { kind: 'text', text: '4' },
+      ],
+      3,
+    ],
+    [
+      `three-subjects-before-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: 'Disk cache, seconds' },
+      ],
+      3,
+    ],
+    [
+      `table-rows-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+        {
+          kind: 'table',
+          columns: ['Tier', 'Latency'],
+          rows: [
+            ['Warm cache', '4'],
+            ['Cold cache', '4'],
+            ['Disk cache', '4'],
+          ],
+        },
+      ],
+      2,
+    ],
+  ];
+  const authoredPages = [
+    ['ordinary', null],
+    ['authored-bare', { summary: title, blocks: [{ kind: 'text', text: '4' }], rows: [{ id: 'r1' }] }],
+    [
+      'authored-disk',
+      {
+        summary: title,
+        blocks: [
+          { kind: 'text', text: 'Disk cache, seconds' },
+          { kind: 'text', text: '4' },
+        ],
+        rows: [{ id: 'r1' }],
+      },
+    ],
+    [
+      'authored-cold-alone',
+      {
+        summary: title,
+        blocks: [{ kind: 'text', text: coldSubject }],
+        rows: [{ id: 'r1' }],
+      },
+    ],
+  ];
+  for (const [name, blocks, pFourCount] of layouts) {
+    for (const [pageTag, decPage] of authoredPages) {
+      generated.push({
+        id: `${name}:${pageTag}`,
+        ...renderCase(blocks, decPage),
+        pFourCount,
+        hasTable: name.startsWith('table-rows-'),
+        hasCite: tag === 'sourced',
+      });
+    }
+  }
+}
+
+const posBlocks = [
+  { kind: 'text', text: 'Warm cache: 4 ms per {ruling-1|warm benchmark}' },
+  { kind: 'text', text: 'Cold cache: 6 ms' },
+  { kind: 'text', text: 'Warm cache: 4 ms per {ruling-1|warm benchmark}' },
+  { kind: 'text', text: '**Warm cache: 4 ms** per {ruling-1|warm benchmark}' },
+  { kind: 'text', text: 'Warm cache: 4 ms per {ruling-2|warm benchmark}' },
+  optBlock,
+];
+const posMeta = extractOptionMeta({ doc: { title, blocks: posBlocks } }, opts);
+const posOrdinaryHtml = renderEvidenceBody(posMeta, null, 'page-dec-pos');
+const posAuthoredHtml = renderEvidenceBody(
+  posMeta,
+  {
+    summary: title,
+    blocks: [{ kind: 'text', text: 'Warm cache: 4 ms per {ruling-1|warm benchmark}' }],
+    rows: [{ id: 'r1' }],
+  },
+  'page-dec-pos',
+);
+""",
+            "const posOriginalHtml = (() => {",
+            "  const item = { id: 'dec-pos' };",
+            "  const leadLine = posMeta.leadText;",
+            "  const evidenceHtml = posOrdinaryHtml;",
+            f"  {orig_line}",
+            "  return originalBody;",
+            "})();",
+            """
+console.log(JSON.stringify({
+  generated,
+  posLead: posMeta.leadText,
+  posExtraTexts: posMeta.extraBlocks.map((b) => b.text),
+  posOrdinaryHtml,
+  posAuthoredHtml,
+  posOriginalHtml,
+}));
+""",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    assert len(got["generated"]) == 48
+    by_id = {case["id"]: case for case in got["generated"]}
+    for case in got["generated"]:
+        cid = case["id"]
+        assert case["leadText"] == "**4**", cid
+        assert case["evidenceHtml"] == case["expectedEvidence"], cid
+        assert case["fullHtml"] == case["expectedFull"], cid
+        assert case["fullHtml"].count(">4</p>") == case["pFourCount"], cid
+        if case["hasTable"]:
+            assert case["evidenceHtml"].count("<td>4</td>") == 3, cid
+            assert case["evidenceHtml"].index("<p>4</p>") < case["evidenceHtml"].index("<td>4</td>"), cid
+        if case["hasCite"]:
+            assert 'data-cite-id="ruling-2"' in case["evidenceHtml"], cid
+            assert "{" not in case["evidenceHtml"] and "}" not in case["evidenceHtml"], cid
+
+    for page_tag in ("ordinary", "authored-bare", "authored-disk", "authored-cold-alone"):
+        vb = by_id[f"value-before-sourced:{page_tag}"]
+        assert vb["evidenceHtml"].index("<p>4</p>") < vb["evidenceHtml"].index("Cold cache, seconds per "), page_tag
+
+    for subj_tag in ("plain", "sourced"):
+        for page_tag in ("authored-disk", "authored-cold-alone"):
+            va = by_id[f"value-after-{subj_tag}:{page_tag}"]
+            assert (
+                va["evidenceHtml"].index("Cold cache, seconds")
+                < va["evidenceHtml"].index("<p>4</p>")
+                < va["evidenceHtml"].index("<cc-page")
+            ), (subj_tag, page_tag)
+
+    assert got["posLead"] == "Warm cache: 4 ms per {ruling-1|warm benchmark}"
+    assert got["posExtraTexts"] == [
+        "Cold cache: 6 ms",
+        "Warm cache: 4 ms per {ruling-2|warm benchmark}",
+    ]
+    expected_pos_html = (
+        "<p>Cold cache: 6 ms</p>"
+        '<p>Warm cache: 4 ms per <button type="button" class="cite-link" '
+        'data-key="cite-ref:ruling-2:warm benchmark:0" data-cite-id="ruling-2" aria-haspopup="dialog">'
+        "warm benchmark</button></p>"
+    )
+    assert got["posOrdinaryHtml"] == expected_pos_html
+    assert got["posAuthoredHtml"] == (
+        expected_pos_html + '<cc-page id="ds-cc-page" headless data-page-id="page-dec-pos"></cc-page>'
+    )
+    expected_pos_lead_html = (
+        '<p class="ds-diff" data-key="lead-diff-dec-pos">Warm cache: 4 ms per '
+        '<a class="ds-evidence-link" data-key="lead-link:dec-pos:#/item/ruling-1:warm benchmark:0" '
+        'href="#/item/ruling-1">warm benchmark</a></p>'
+    )
+    assert got["posOriginalHtml"] == expected_pos_lead_html + expected_pos_html
+    assert got["posOriginalHtml"].count('href="#/item/ruling-1"') == 1
+

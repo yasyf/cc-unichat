@@ -5,22 +5,128 @@ const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&
 const { controlKey } = appletPreview;
 const undoControlKey = (decId, answerSeq) => controlKey('undo', decId, answerSeq ?? '');
 
-function plainLabel(text) {
-  const first = String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
-  return first
-    .replace(/\{[^|{}]+\|([^{}]+)\}/g, '$1')
-    .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
+const MD_LINK = /(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
+const INLINE_TOKEN = /\{([^{}|\s]+)\|([^{}]+)\}|(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
+const CODE_SPAN = /`([^`]+)`/g;
+const HEADING_RE = /^\s*(#{1,6})\s+\S/;
+const SUBJECT_LINE = /^(?:\p{L}[\p{L}'-]*:\s+\S|\p{L}[\p{L}'-]*[,:;]?\s+\p{L}[\p{L}'-]*)/u;
+
+function maskCode(text, code = []) {
+  return String(text ?? '').replace(CODE_SPAN, (_, inner) => {
+    code.push(inner);
+    return `\u0005${code.length - 1}\u0005`;
+  });
+}
+
+function plainInline(text, code = null) {
+  const held = code ?? [];
+  const raw = String(text ?? '').replace(/[\r\n]+/g, ' ');
+  const masked = code ? raw : maskCode(raw, held);
+  return masked
+    .replace(INLINE_REF, (_, _target, words) => words)
+    .replace(MD_LINK, (_, _bang, label) => label)
     .replace(/^\s*#+\s*/, '')
     .replace(/(^|\s)#+\s+/g, '$1')
-    .replace(/`([^`]*)`/g, '$1')
     .replace(/`/g, '')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1$2')
     .replace(/\*\*/g, '')
+    .replace(/\u0005(\d+)\u0005/g, (_, n) => held[Number(n)] ?? '')
     .replace(/[\u00A0\u202F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function textLines(text) {
+  const held = [];
+  const masked = String(text ?? '').replace(INLINE_TOKEN, (all) => {
+    held.push(all);
+    return `\u0000${held.length - 1}\u0000`;
+  });
+  return masked
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\u0000(\d+)\u0000/g, (_, n) => held[Number(n)] ?? '').trim())
+    .filter((line) => plainInline(line));
+}
+
+function plainLabel(text) {
+  const raw = String(text ?? '');
+  if (!/[\r\n]/.test(raw)) return plainInline(raw);
+  return plainInline(textLines(raw)[0] ?? '');
+}
+
+function lineIdentity(line) {
+  const code = [];
+  const refs = [];
+  const marked = maskCode(String(line ?? '').replace(/[\r\n]+/g, ' '), code).replace(
+    INLINE_TOKEN,
+    (_, target, words, bang, label, dest) => {
+      refs.push(
+        target != null
+          ? `\u0001r\u0002${target}\u0002${plainInline(words, code)}\u0001`
+          : `\u0001m${bang}\u0002${String(dest ?? '').trim()}\u0002${plainInline(label, code)}\u0001`,
+      );
+      return `\u0000${refs.length - 1}\u0000`;
+    },
+  );
+  return plainInline(marked, code).replace(/\u0000(\d+)\u0000/g, (_, n) => refs[Number(n)] ?? '');
+}
+
+function makeHeadingIntern() {
+  const ids = new Map();
+  return (parentId, level, key) => {
+    const raw = `${parentId}\u0004${level}\u0004${key}`;
+    let id = ids.get(raw);
+    if (id == null) {
+      id = ids.size + 1;
+      ids.set(raw, id);
+    }
+    return id;
+  };
+}
+
+function describeBlock(text, startStack = [], intern = null) {
+  const lines = textLines(text);
+  if (!lines.length) return null;
+  let stack = startStack;
+  let entryHeading = stack.length ? stack[stack.length - 1].id : 0;
+  const parts = [];
+  let hasHeading = false;
+  let hasSubject = false;
+  let hasSource = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const key = lineIdentity(line);
+    if (key.includes('\u0001')) hasSource = true;
+    if (!hasSubject && SUBJECT_LINE.test(plainInline(line))) hasSubject = true;
+    const m = line.match(HEADING_RE);
+    const level = m ? m[1].length : 0;
+    if (level > 0) {
+      hasHeading = true;
+      stack = stack.filter((h) => h.level < level);
+      const parentId = stack.length ? stack[stack.length - 1].id : 0;
+      if (i === 0) entryHeading = parentId;
+      const id = intern ? intern(parentId, level, key) : 0;
+      stack = [...stack, { level, id }];
+      parts.push(`h${level}\u0002${key}`);
+    } else {
+      parts.push(`l\u0002${key}`);
+    }
+  }
+  const contentKey = parts.join('\n');
+  return {
+    lines,
+    stack,
+    entryHeading,
+    endHeading: stack.length ? stack[stack.length - 1].id : 0,
+    contentKey,
+    blockKey: `${entryHeading}\u0003${contentKey}`,
+    hasHeading,
+    hasSubjectOrSource: hasSource || hasSubject,
+  };
 }
 
 const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;
@@ -395,8 +501,10 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
-  const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
-  const leadText = leadBlock?.text ?? '';
+  const intern = makeHeadingIntern();
+  const leadBlock = blocks.find((b) => b.kind === 'text' && textLines(b.text).length) ?? null;
+  const leadInfo = leadBlock ? describeBlock(leadBlock.text, [], intern) : null;
+  const leadText = leadInfo?.lines[0] ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -413,8 +521,42 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && !(b.kind === 'text' && leadBlock && b.text === leadText));
-  return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
+  const extraBlocks = [];
+  let headingStack = [];
+  let sawNonLeadHeading = false;
+  for (const b of blocks) {
+    if (b === optBlock) continue;
+    if (b === leadBlock) {
+      if (leadInfo.lines.length > 1) {
+        extraBlocks.push({ kind: 'text', text: leadInfo.lines.slice(1).join('\n'), leadSource: leadBlock.text });
+      }
+      headingStack = leadInfo.stack;
+      continue;
+    }
+    if (b.kind === 'text') {
+      const info = describeBlock(b.text, headingStack, intern);
+      if (!info) continue;
+      const sameHeading = leadInfo && (
+        info.entryHeading === leadInfo.entryHeading
+        || (!sawNonLeadHeading && info.entryHeading === leadInfo.endHeading)
+      );
+      headingStack = info.stack;
+      if (leadInfo?.hasSubjectOrSource && sameHeading && info.contentKey === leadInfo.contentKey) continue;
+      if (info.hasHeading) sawNonLeadHeading = true;
+      extraBlocks.push({ kind: 'text', text: b.text });
+      continue;
+    }
+    extraBlocks.push(b);
+  }
+  return {
+    recommended,
+    reason,
+    leadText,
+    leadBlockText: leadBlock?.text ?? '',
+    byLabel,
+    tableFacts,
+    extraBlocks,
+  };
 }
 
 function queueTargetId() {
@@ -1496,8 +1638,6 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
-const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
-
 function leadCiteIds(text) {
   const ids = new Set();
   for (const [, target] of String(text ?? '').matchAll(INLINE_REF)) {
@@ -1516,7 +1656,7 @@ function renderInline(text, lead = null) {
     return controlKey(...parts, n);
   };
   const marked = String(text ?? '').replace(INLINE_REF, (_, target, words) => {
-    const label = plainLabel(words);
+    const label = plainInline(words);
     if (!lead?.linkOnly && citationOf(target)) {
       const open = lead?.cite === target;
       const key = lead ? nextKey('lead-cite-ref', lead.id, target, label) : nextKey('cite-ref', target, label);
@@ -1540,7 +1680,7 @@ function renderInline(text, lead = null) {
 
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'text') return textLines(b.text).map((line) => `<p>${renderInline(line)}</p>`).join('');
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
@@ -1552,14 +1692,38 @@ function renderFallbackBlocks(blocks) {
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const summary = String(decPage?.summary ?? '').trim();
+  const intern = makeHeadingIntern();
+  const summaryInfo = describeBlock(decPage?.summary, [], intern);
+  const summaryLines = summaryInfo?.lines ?? [];
   const detailBlocks = pageDetailBlocks(decPage);
-  const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
-  if (summary) pageTexts.add(summary);
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
+  const leadInfo = meta.leadBlockText ? describeBlock(meta.leadBlockText, [], intern) : null;
+  let leadRepeatedOnPage = false;
+  if (leadInfo?.hasSubjectOrSource && decPage) {
+    if (summaryInfo && summaryInfo.blockKey === leadInfo.blockKey) {
+      leadRepeatedOnPage = true;
+    } else {
+      let pageStack = [];
+      for (const b of detailBlocks) {
+        if (b.kind !== 'text') continue;
+        const info = describeBlock(b.text, pageStack, intern);
+        if (!info) continue;
+        pageStack = info.stack;
+        if (info.blockKey === leadInfo.blockKey) {
+          leadRepeatedOnPage = true;
+          break;
+        }
+      }
+    }
+  }
+  const extraBlocks = [];
+  for (const b of meta.extraBlocks) {
+    if (leadRepeatedOnPage && b.kind === 'text' && b.leadSource) continue;
+    extraBlocks.push(b);
+  }
+  const extraHtml = renderFallbackBlocks(extraBlocks);
   const pageHtml = decPage?.rows
-    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+    ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
+    : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;
   return `${extraHtml}${pageHtml}`;
 }
 
@@ -3271,12 +3435,13 @@ document.addEventListener('input', (event) => {
     const id = event.target.dataset.optFilter;
     const dec = decisionOf(id);
     const options = dec?.options ?? (view?.queue?.find((q) => q.id === id)?.options ?? []);
-    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    const meta = extractOptionMeta(dec, options);
+    const st = uiFor(id, options, meta.recommended);
     st.filter = event.target.value;
     if (st.filter.trim()) {
       const q = st.filter.trim().toLowerCase();
       const firstMatch = options.find((lbl) => {
-        const info = extractOptionMeta(dec, options).byLabel.get(lbl);
+        const info = meta.byLabel.get(lbl);
         return `${lbl} ${info?.detail ?? ''} ${info?.cost ?? ''}`.toLowerCase().includes(q);
       });
       if (firstMatch) st.focused = firstMatch;
