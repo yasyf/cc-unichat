@@ -12578,14 +12578,14 @@ async def test_drive_shell_decision_lead_page_link_opens_classic_and_returns_on_
             )
             await _cdp_click(devtools, session, float(hit_pt[0]), float(hit_pt[1]))
             pointer_classic = await wait_classic(f"{tag}-pointer")
-            await devtools.evaluate("history.back(); true", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await wait_drive(f"{tag}-after-pointer")
 
             await devtools.evaluate("document.querySelector('.ds-switcher .drive-trigger')?.focus(); true", session)
             await tab_to(link_sel, f"{tag}-tab-link")
             await press(enter_key)
             key_classic = await wait_classic(f"{tag}-key")
-            await devtools.evaluate("history.back(); true", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await wait_drive(f"{tag}-after-key")
 
             after_back = await devtools.evaluate(
@@ -13058,12 +13058,12 @@ async def test_drive_shell_phone_lead_third_line_link_and_citation_via_trusted_i
         await tab_to(link_sel, "tab-link", limit=5)
         await press(enter_key)
         key_link_classic = await wait_classic("key-link")
-        await devtools.evaluate("history.back(); true", session)
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
         await wait_drive_ready("after-key-back")
 
         await click_inline(link_sel, "pointer-link")
         pointer_link_classic = await wait_classic("pointer-link")
-        await devtools.evaluate("history.back(); true", session)
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
         await wait_drive_ready("after-pointer-back")
 
         after_back = await devtools.evaluate(
@@ -15740,7 +15740,7 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
             f" && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
             "classic-loaded",
         )
-        await devtools.evaluate("history.back(); true", session)
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
         result["restored"] = await poll(
             "location.search.includes('shell=drive') && window.__inst === 1 && window.__persisted?.includes(true)"
             " ? { instance: window.__inst, persisted: window.__persisted } : null",
@@ -16283,7 +16283,7 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
         await open_decision_links("open-pr")
         await click(cc_link(pr_open), "click-open-pr")
         open_click = await wait_classic_pr(pr_open, "Add cedar index", "open-pr-classic", True)
-        await devtools.evaluate("history.back(); true", session)
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
         after_back = await _cdp_poll(
             devtools,
             session,
@@ -21466,7 +21466,7 @@ async def test_drive_shell_preview_rebuilt_back_restores_practice_details_and_sc
                 " && (document.querySelector('#page-heading h1')?.textContent ?? '').includes('Compaction notes')",
                 f"{name}-support-loaded",
             )
-            await devtools.evaluate("history.back(); true", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await _cdp_poll(
                 devtools,
                 session,
@@ -21855,7 +21855,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
             page_requested.clear()
             release_page.clear()
             hold_page.set()
-            await devtools.evaluate("history.back(); true", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await _cdp_poll(
                 devtools,
                 session,
@@ -21952,7 +21952,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
         page_requested.clear()
         release_page.clear()
         hold_page.set()
-        await devtools.evaluate("history.back(); true", session)
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
         await _cdp_poll(
             devtools,
             session,
@@ -22018,7 +22018,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
             " && (document.querySelector('#page-heading h1')?.textContent ?? '').includes('Compaction notes')",
             "missing-forward",
         )
-        await devtools.evaluate("history.back(); true", session)
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
         await _cdp_poll(
             devtools,
             session,
@@ -24795,13 +24795,13 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
                     key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
                     await devtools.call("Input.dispatchKeyEvent", key, session)
             cite_key = await wait_citation(f"{name}-cite-key")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             back_key = await wait_applet(f"{name}-back-key")
             back_key["exact"] = await devtools.evaluate(f"document.activeElement === {cite_sel}", session)
 
             await press(cite_second_sel, f"{name}-cite-press")
             cite_press = await wait_citation(f"{name}-cite-press-card")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             back_press = await wait_applet(f"{name}-back-press")
             back_press["exact"] = await devtools.evaluate(f"document.activeElement === {cite_second_sel}", session)
 
@@ -24826,7 +24826,7 @@ async def test_applet_preview_original_card_lead_links_and_citations_navigate_wi
                 })()""",
                 f"{name}-classic-page",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             back_page = await wait_applet(f"{name}-back-page")
             back_page["exact"] = await devtools.evaluate(f"document.activeElement === {page_sel}", session)
             results[name] = {
@@ -25169,20 +25169,20 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
                     key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
                     await devtools.call("Input.dispatchKeyEvent", key, session)
             await wait_citation(f"{name}-bfb-cite-1")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bfb_cite_1 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-cite-back1", need_undo=True)
             await devtools.evaluate("history.forward()", session)
             await wait_citation(f"{name}-bfb-cite-fwd")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bfb_cite_2 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-cite-back2", need_undo=True)
 
             await press(page_sel, f"{name}-bfb-page-click")
             await wait_classic(f"{name}-bfb-page-1")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bfb_page_1 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-page-back1", need_undo=True)
             await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await wait_classic(f"{name}-bfb-page-fwd")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bfb_page_2 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-page-back2", need_undo=True)
 
             # 2. Delayed Back: restores untouched and across pending reload; skips completed/relinquished reloads.
@@ -25197,7 +25197,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             item_started.clear()
             release_item.clear()
             hold_item.set()
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await asyncio.wait_for(item_started.wait(), timeout=5.0)
             await _cdp_poll(
                 devtools, session, "Boolean(document.querySelector('.ds-loading-card'))", f"{name}-delay-ctl"
@@ -25217,7 +25217,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             item_started.clear()
             release_item.clear()
             hold_item.set()
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await asyncio.wait_for(item_started.wait(), timeout=5.0)
             await _cdp_poll(
                 devtools, session, "Boolean(document.querySelector('.ds-loading-card'))", f"{name}-delay-reload-wait"
@@ -25256,7 +25256,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             item_started.clear()
             release_item.clear()
             hold_item.set()
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await asyncio.wait_for(item_started.wait(), timeout=5.0)
             await _cdp_poll(
                 devtools,
@@ -25353,7 +25353,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await press(f"{cite_all}[0]", f"{name}-edit-click-a")
             await wait_citation(f"{name}-edit-cite-a")
             await replace_open(f"Edit A {name}", "Per {ruling-12|Backup cap} before syncing.", f"{name}-edit-apply-a")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             edit_removed = await wait_applet(f"#/queue/{dec_open}", f"{name}-edit-back-a")
 
             await replace_open(
@@ -25365,7 +25365,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await press(f"{cite_all}[0]", f"{name}-edit-click-b")
             await wait_citation(f"{name}-edit-cite-b")
             await replace_open(f"Edit B1 {name}", "Check {ruling-12|Batch cap} second.", f"{name}-edit-apply-b1")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             edit_ambiguous = await wait_applet(f"#/queue/{dec_open}", f"{name}-edit-back-b")
 
             await replace_open(
@@ -25377,7 +25377,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await press(f"{cite_all}[1]", f"{name}-edit-click-c")
             await wait_citation(f"{name}-edit-cite-c")
             await replace_open(f"Edit C1 {name}", "See {ruling-12|Backup cap} before syncing.", f"{name}-edit-apply-c1")
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             edit_unambiguous = await wait_applet(f"#/queue/{dec_open}", f"{name}-edit-back-c")
 
             results[name] = {
