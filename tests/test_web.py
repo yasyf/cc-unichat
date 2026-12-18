@@ -33310,6 +33310,12 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
                         || summary.checkVisibility({{ opacityProperty: true, visibilityProperty: true }}))
                       && sr && sr.width > 0 && sr.height > 0
                     ),
+                    summaryInViewport: Boolean(
+                      sr && fr && sr.width > 0 && sr.height > 0
+                      && sr.left >= 0 && sr.right <= window.innerWidth + 0.5
+                      && sr.top >= 0 && sr.bottom <= window.innerHeight + 0.5
+                      && sr.left >= fr.left - 0.5 && sr.right <= fr.right + 0.5
+                    ),
                     summaryInViewportX: Boolean(
                       sr && fr
                       && sr.left >= 0 && sr.right <= window.innerWidth + 0.5
@@ -33644,6 +33650,103 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         finally:
             await devtools.evaluate("window.__restoreTimers()", session)
 
+        blank_phone_app = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank_phone_app["loaderId"])
+        phone_app_nav = await devtools.call(
+            "Page.navigate",
+            {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec_app}?drive={d1}&applet=/test/applet.html"},
+            session,
+        )
+        await devtools.loaded(phone_app_nav["loaderId"])
+        await wait_js(
+            "!document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_app}\"]:not([disabled])'))"
+            " && Boolean(document.querySelector('iframe.applet-frame'))"
+            " && Boolean(document.querySelector('.preview-original > summary'))"
+            " && !document.querySelector('.preview-original')?.open"
+            " && !document.querySelector('.preview-original')?.classList.contains('stale')"
+            " && !document.querySelector('.ds-evidence-stale')"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Updated maple index note.')"
+            " && window.innerWidth === 390",
+            "phone-app-initial-closed",
+        )
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "phone-app-hidden")
+        daemon.submit(
+            "page",
+            dec_app,
+            {
+                "page": f"page-{dec_app}",
+                "title": "Keep maple index?",
+                "blocks": [{"kind": "text", "text": "Third maple index note."}],
+            },
+        )
+        hold_snap = True
+        snap_opened.clear()
+        release_snap.clear()
+        hold_app_get2 = True
+        app_get2_started.clear()
+        release_app_get2.clear()
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js("!document.hidden", "phone-app-shown")
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_app}\"]:not([disabled])'))",
+                "phone-app-unlocked",
+            )
+            await asyncio.wait_for(app_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(
+                "document.querySelector('.preview-original > summary')"
+                "?.scrollIntoView({ block: 'center', inline: 'nearest' }); true",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            result["phoneAppletClosedStale"] = {
+                **await inspect_fold(".preview-original", dec_app, "__appSum", "__appCc"),
+                **await inspect_phone_layout(".preview-original"),
+            }
+            await click_sel(".preview-original > summary", "phone-open-applet-stale-fold")
+            await wait_js(
+                "Boolean(document.querySelector('.preview-original')?.open)"
+                " && (document.querySelector('.preview-original .ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refreshing')",
+                "phone-app-open-refreshing",
+            )
+            await devtools.evaluate(
+                "document.querySelector('.preview-original .ds-evidence-stale')"
+                "?.scrollIntoView({ block: 'center', inline: 'nearest' }); true",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            result["phoneAppletOpenRefreshing"] = {
+                **await inspect_fold(".preview-original", dec_app, "__appSum", "__appCc"),
+                **await inspect_phone_layout(".preview-original"),
+            }
+            await devtools.evaluate("window.__advanceTimers(4000)", session)
+            await wait_js(
+                "(document.querySelector('.preview-original .ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refresh did not complete')",
+                "phone-app-open-failed",
+            )
+            await devtools.evaluate(
+                "document.querySelector('.preview-original .ds-evidence-stale')"
+                "?.scrollIntoView({ block: 'center', inline: 'nearest' }); true",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            result["phoneAppletOpenFailure"] = {
+                **await inspect_fold(".preview-original", dec_app, "__appSum", "__appCc"),
+                **await inspect_phone_layout(".preview-original"),
+            }
+        finally:
+            release_app_get2.set()
+            await devtools.evaluate("window.__restoreTimers()", session)
+
         # 7. Regular card, response-first (GET1 on this return): hold GET2 at unlock, then fail via network drop.
         blank_net = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
         await devtools.loaded(blank_net["loaderId"])
@@ -33891,6 +33994,35 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         assert p_open["noteWraps"] is True and p_open["noteFontSize"] >= 12 and p_open["noteLineHeight"] >= 15
         assert p_open["noteLineCount"] >= 1 and p_open["noteTextInside"] is True
         assert "Third birch ledger note." in p_open["shadowText"]
+
+    p_app = result["phoneAppletClosedStale"]
+    assert p_app["hasIframe"] is True
+    assert p_app["innerWidth"] == 390 and p_app["docOverflowX"] is False and p_app["bodyOverflowX"] is False
+    assert p_app["retryPresent"] is False and p_app["pickPresent"] is True and p_app["pickDisabled"] is False
+    assert p_app["foldOpen"] is False and p_app["foldState"] == "stale" and p_app["noteVisible"] is False
+    assert p_app["foldInViewportX"] is True and p_app["foldNoClip"] is True
+    assert p_app["summaryVisible"] is True and p_app["summaryInViewport"] is True
+    assert p_app["summaryInViewportX"] is True and p_app["summaryNoClip"] is True
+    assert p_app["badgeVisible"] is True and p_app["badgeContent"] == '"May be outdated"'
+    assert p_app["badgeFontSize"] >= 11 and p_app["badgeFitsSummary"] is True
+
+    for key, phrase in (
+        ("phoneAppletOpenRefreshing", "refreshing"),
+        ("phoneAppletOpenFailure", "refresh did not complete"),
+    ):
+        a_open = result[key]
+        assert a_open["hasIframe"] is True
+        assert a_open["innerWidth"] == 390 and a_open["docOverflowX"] is False and a_open["bodyOverflowX"] is False
+        assert a_open["retryPresent"] is False and a_open["pickPresent"] is True and a_open["pickDisabled"] is False
+        assert a_open["foldOpen"] is True and a_open["foldState"] == "stale"
+        assert a_open["foldInViewportX"] is True and a_open["foldNoClip"] is True
+        assert a_open["noteVisible"] is True and a_open["noteInViewport"] is True and a_open["noteState"] == "stale"
+        assert "may be outdated" in a_open["noteText"].lower() and phrase in a_open["noteText"].lower()
+        assert a_open["noteInViewportX"] is True and a_open["noteNoClip"] is True
+        assert a_open["noteWraps"] is True and a_open["noteFontSize"] >= 12 and a_open["noteLineHeight"] >= 15
+        assert a_open["noteLineCount"] >= 1 and a_open["noteTextInside"] is True
+        assert "Updated maple index note." in a_open["shadowText"]
+        assert "Third maple index note." not in a_open["shadowText"]
 
     assert reg_net_drops == 1
     n_locked = result["netLockedBeforeSnap"]
