@@ -33436,3 +33436,268 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
         assert got["costVisible"] is True, (label, got)
         assert got["pickVisible"] is True, (label, got)
         assert got["overflowX"] <= 1, (label, got)
+
+
+@pytest.mark.anyio
+async def test_drive_shell_phone_wraps_comparison_facts_and_sizes_compare_control(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    heading_token = (
+        "kilnthermocouplesoakprofilecalibrationchamber04"
+        "thermocoupledriftbudgetmonitoringsignaturewindowalpha"
+    )
+    value_token = (
+        "glazevitrificationannealingplateauverificationrecord04"
+        "ceramicbatchpyrometerreadingtolerancebandbravo"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_520.0)
+    daemon.submit("owner.said", "web/kiln", {"text": "Pottery kiln firing schedule"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-kiln", "channel": None})
+    daemon.submit("task", drive, {"brief": "Select kiln firing schedule", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Choose firing curve",
+                "blocks": [
+                    {
+                        "kind": "table",
+                        "columns": ["Option", heading_token, "Cooling window"],
+                        "rows": [
+                            ["Slow soak", "18 min", value_token],
+                            ["Brisk cool", "26 min", "6.5 hr"],
+                            ["Night ramp", "22 min", "8.0 hr"],
+                        ],
+                    },
+                    {
+                        "kind": "options",
+                        "recommended": "Slow soak",
+                        "options": [
+                            {
+                                "label": "Slow soak",
+                                "detail": (
+                                    "Holds stoneware glazes steady through a long cooling ramp across stacked shelves."
+                                ),
+                            },
+                            {
+                                "label": "Brisk cool",
+                                "detail": (
+                                    "Opens the damper early so mugs cool quickly for same-day studio unloading."
+                                ),
+                            },
+                            {
+                                "label": "Night ramp",
+                                "detail": (
+                                    "Shifts peak heater draw after midnight to keep studio breaker loads calm."
+                                ),
+                            },
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait = f"""(async () => {{
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await waitFor(
+        () => (
+          document.querySelectorAll('.ds-opt-compare').length === 3
+          && Boolean(document.querySelector('.ds-compare-card.focused .ds-compare-facts dd'))
+        ),
+        'comparison-facts',
+      );
+      await raf2();
+      const findRects = (root, needle) => {{
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node = null;
+        let idx = -1;
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {{
+          const pos = cur.nodeValue.indexOf(needle);
+          if (pos !== -1) {{
+            node = cur;
+            idx = pos;
+            break;
+          }}
+        }}
+        if (!node) return [];
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + needle.length);
+        return [...range.getClientRects()];
+      }};
+      const inBox = (r, box) => (
+        r.left >= box.left - 1 && r.right <= box.right + 1
+        && r.top >= box.top - 1 && r.bottom <= box.bottom + 1
+      );
+      const inView = (r, header) => (
+        r.width > 0 && r.height > 0
+        && r.left >= 0 && r.right <= window.innerWidth + 0.5
+        && r.top >= header.bottom - 0.5 && r.bottom <= window.innerHeight + 0.5
+      );
+      const optList = document.querySelector('.ds-opt-list');
+      const rows = [];
+      for (const row of [...document.querySelectorAll('.ds-opt-row')]) {{
+        let optListRect = optList ? optList.getBoundingClientRect() : null;
+        let rr = row.getBoundingClientRect();
+        if (optList && optListRect && rr.bottom > optListRect.bottom) {{
+          optList.scrollTop += rr.bottom - optListRect.bottom + 2;
+          await raf2();
+          optListRect = optList.getBoundingClientRect();
+          rr = row.getBoundingClientRect();
+        }}
+        const topHeader = document.querySelector('#ds-header').getBoundingClientRect();
+        const label = row.querySelector('.ds-opt-label')?.textContent?.trim() ?? '';
+        const sub = row.querySelector('.ds-opt-sub');
+        const compare = row.querySelector('.ds-opt-compare');
+        const subRect = sub ? sub.getBoundingClientRect() : null;
+        const cmpRect = compare ? compare.getBoundingClientRect() : null;
+        const subCs = sub ? getComputedStyle(sub) : null;
+        const cmpCs = compare ? getComputedStyle(compare) : null;
+        const text = sub?.textContent?.trim() ?? '';
+        const sample = text.split(' ').filter(Boolean).slice(0, 2).join(' ');
+        const sampleRects = sub && sample ? findRects(sub, sample) : [];
+        const first = sampleRects[0] ?? null;
+        const subHit = first
+          ? document.elementFromPoint(first.left + first.width / 2, first.top + first.height / 2)
+          : null;
+        const cmpHit = cmpRect
+          ? document.elementFromPoint(cmpRect.left + cmpRect.width / 2, cmpRect.top + cmpRect.height / 2)
+          : null;
+        const subLh = subCs ? parseFloat(subCs.lineHeight) : 0;
+        rows.push({{
+          label,
+          compareText: compare?.textContent?.trim() ?? '',
+          compareHeight: cmpRect ? cmpRect.height : 0,
+          compareMinHeight: cmpCs?.minHeight ?? '',
+          compareHit: Boolean(cmpHit && compare && compare.contains(cmpHit)),
+          subVisible: Boolean(
+            subRect && optListRect && subLh > 0
+            && subRect.height > 0 && subRect.height <= subLh * 1.5
+            && inView(subRect, topHeader) && inBox(subRect, rr) && inBox(subRect, optListRect)
+            && sampleRects.length > 0
+            && sampleRects.every((r) => inBox(r, subRect) && inBox(r, rr))
+            && subHit && sub.contains(subHit)
+          ),
+          noSubOverlap: Boolean(
+            subRect && cmpRect && optListRect
+            && subRect.right <= cmpRect.left + 0.5
+            && inBox(cmpRect, rr) && inBox(cmpRect, optListRect)
+            && row.scrollWidth <= row.clientWidth + 1
+          ),
+        }});
+      }}
+      const headingToken = {json.dumps(heading_token)};
+      const valueToken = {json.dumps(value_token)};
+      const grid = document.querySelector('.ds-compare-grid');
+      const card = document.querySelector('.ds-compare-card.focused');
+      const sibling = [...grid.querySelectorAll('.ds-compare-card')].find((el) => el !== card);
+      const facts = card.querySelector('.ds-compare-facts');
+      facts.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+      await raf2();
+      const hr = document.querySelector('#ds-header').getBoundingClientRect();
+      const gr = grid.getBoundingClientRect();
+      const cr = card.getBoundingClientRect();
+      const sr = sibling ? sibling.getBoundingClientRect() : null;
+      const fr = facts.getBoundingClientRect();
+      const dt0 = [...card.querySelectorAll('.ds-compare-facts dt')].find(
+        (el) => (el.textContent ?? '').includes(headingToken),
+      ) ?? null;
+      const dd1 = [...card.querySelectorAll('.ds-compare-facts dd')].find(
+        (el) => (el.textContent ?? '').includes(valueToken),
+      ) ?? null;
+      const dt0Rect = dt0 ? dt0.getBoundingClientRect() : null;
+      const dd1Rect = dd1 ? dd1.getBoundingClientRect() : null;
+      const dtRects = dt0 ? findRects(dt0, headingToken) : [];
+      const ddRects = dd1 ? findRects(dd1, valueToken) : [];
+      const dtFirst = dtRects[0] ?? null;
+      const ddFirst = ddRects[0] ?? null;
+      const dtHit = dtFirst
+        ? document.elementFromPoint(dtFirst.left + dtFirst.width / 2, dtFirst.top + dtFirst.height / 2)
+        : null;
+      const ddHit = ddFirst
+        ? document.elementFromPoint(ddFirst.left + ddFirst.width / 2, ddFirst.top + ddFirst.height / 2)
+        : null;
+      document.documentElement.dataset.probe = JSON.stringify({{
+        rows,
+        dtOverflowWrap: dt0 ? getComputedStyle(dt0).overflowWrap : '',
+        ddOverflowWrap: dd1 ? getComputedStyle(dd1).overflowWrap : '',
+        dtWrapped: Boolean(
+          dt0 && dt0Rect && dtRects.length >= 2
+          && dt0.scrollWidth <= dt0.clientWidth + 1 && inBox(dt0Rect, cr)
+          && dtRects.every((r) => r.width > 0 && r.height > 0 && inBox(r, dt0Rect) && inBox(r, cr))
+        ),
+        ddWrapped: Boolean(
+          dd1 && dd1Rect && ddRects.length >= 2
+          && dd1.scrollWidth <= dd1.clientWidth + 1 && inBox(dd1Rect, cr)
+          && ddRects.every((r) => r.width > 0 && r.height > 0 && inBox(r, dd1Rect) && inBox(r, cr))
+        ),
+        dtVisible: Boolean(dt0 && dt0Rect && inView(dt0Rect, hr) && dtHit && dt0.contains(dtHit)),
+        ddVisible: Boolean(dd1 && dd1Rect && inView(dd1Rect, hr) && ddHit && dd1.contains(ddHit)),
+        factsContained: facts.scrollWidth <= facts.clientWidth + 1 && inBox(fr, cr),
+        cardWidth: cr.width,
+        cardContained: Boolean(
+          sr
+          && card.scrollWidth <= card.clientWidth + 1
+          && sibling.scrollWidth <= sibling.clientWidth + 1
+          && cr.left >= gr.left - 1 && cr.right <= gr.right + 1
+          && sr.left >= gr.left - 1 && sr.right <= gr.right + 1
+          && gr.right <= window.innerWidth + 0.5
+          && Math.abs(cr.width - sr.width) <= 2
+        ),
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}",
+            tmp_path / "phone-comparison-facts",
+            size=(390, 844),
+            wait=wait,
+        )
+        got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert [row["label"] for row in got["rows"]] == ["Slow soak", "Brisk cool", "Night ramp"], got
+    for row in got["rows"]:
+        assert row["compareText"] == "Compare", row
+        assert row["compareHeight"] >= 44, row
+        assert row["compareMinHeight"] == "44px", row
+        assert row["compareHit"] is True, row
+        assert row["subVisible"] is True, row
+        assert row["noSubOverlap"] is True, row
+    assert got["dtOverflowWrap"] == "anywhere", got
+    assert got["ddOverflowWrap"] == "anywhere", got
+    assert got["dtWrapped"] is True, got
+    assert got["ddWrapped"] is True, got
+    assert got["dtVisible"] is True, got
+    assert got["ddVisible"] is True, got
+    assert got["factsContained"] is True, got
+    assert got["cardWidth"] <= 190, got
+    assert got["cardContained"] is True, got
+    assert got["overflowX"] <= 1, got

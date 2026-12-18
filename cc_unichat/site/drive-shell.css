@@ -737,6 +737,7 @@ html[data-shell="drive"] .app-shell {
 
 .ds-compare-facts dt {
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .ds-compare-facts dd {
@@ -744,7 +745,7 @@ html[data-shell="drive"] .app-shell {
   font-weight: 560;
   color: var(--ink);
   text-align: right;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 
 .ds-pick-bar {
@@ -1172,7 +1173,7 @@ html[data-shell="drive"] .app-shell {
   }
 
   .ds-opt-compare {
-    min-height: 36px;
+    min-height: 44px;
     padding: 6px 8px;
   }
 
