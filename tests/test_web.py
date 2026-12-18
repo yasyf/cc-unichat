@@ -15606,10 +15606,10 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
 
     got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
     assert f"page-{dec_auto}" in fetched and f"page-{dec_authored}" in fetched
-    assert got["auto"]["hasFold"] is False and got["auto"]["hasCcPage"] is False
-    assert got["auto"]["mainText"].count("Key rotation applies on the next nightly run.") == 1
+    assert got["auto"]["hasFold"] is True and got["auto"]["hasCcPage"] is False
+    assert got["auto"]["mainText"].count("Key rotation applies on the next nightly run.") == 2
     assert got["authored"]["open"] is True
-    assert got["authored"]["lightText"].count("Cold archives hold 90 days of hourly dumps.") == 1
+    assert got["authored"]["lightText"].count("Cold archives hold 90 days of hourly dumps.") == 2
     assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
     assert "Authored compression summary." not in got["authored"]["lightText"]
     light = got["authored"]["lightText"]
@@ -27324,9 +27324,10 @@ console.log(JSON.stringify({
     assert got["extraTexts"] == ["**4**", "Cold cache, seconds", "4"]
     assert got["plainHtml"] == "<p>4</p><p>Cold cache, seconds</p><p>4</p>"
     assert got["authoredHtml"] == (
-        '<p>Cold cache, seconds</p><p>4</p><cc-page id="ds-cc-page" headless data-page-id="page-dec-cache"></cc-page>'
+        "<p>4</p><p>Cold cache, seconds</p><p>4</p>"
+        '<cc-page id="ds-cc-page" headless data-page-id="page-dec-cache"></cc-page>'
     )
-    assert got["repeatTexts"] == ["**4**", "Cold cache, seconds", "4"]
+    assert got["repeatTexts"] == ["**4**", "Warm cache, milliseconds\n4", "Cold cache, seconds", "4"]
     assert got["unitSplit"]["evidenceHtml"] == "<p>4</p><p>ms</p><p>Cold cache</p><p>4</p><p>ms</p>"
     assert got["unitSplit"]["originalHtml"] == (
         '<p class="ds-diff">Warm cache</p><p>4</p><p>ms</p><p>Cold cache</p><p>4</p><p>ms</p>'
@@ -27604,116 +27605,151 @@ const renderCase = (blocks, decPage = null) => {
   };
 };
 
+const measurements = [
+  ['num', '4', '**4**'],
+  ['words', 'four milliseconds', '**four milliseconds**'],
+  ['colon', 'Latency: four ms', '**Latency: four ms**'],
+];
 const subjects = [
-  ['plain', 'Cold cache, seconds'],
-  ['sourced', 'Cold cache, seconds per {ruling-2|cold benchmark}'],
+  ['plain', 'Cold cache, seconds', 'Cold cache, seconds'],
+  ['sourced', 'Cold cache, seconds per {ruling-2|cold benchmark}', 'Cold cache, seconds per '],
+];
+const makeAuthoredPages = (val, coldSubject) => [
+  ['ordinary', null],
+  ['authored-bare', { summary: title, blocks: [{ kind: 'text', text: val }], rows: [{ id: 'r1' }] }],
+  [
+    'authored-disk',
+    {
+      summary: title,
+      blocks: [
+        { kind: 'text', text: 'Disk cache, seconds' },
+        { kind: 'text', text: val },
+      ],
+      rows: [{ id: 'r1' }],
+    },
+  ],
+  [
+    'authored-cold-alone',
+    {
+      summary: title,
+      blocks: [{ kind: 'text', text: coldSubject }],
+      rows: [{ id: 'r1' }],
+    },
+  ],
 ];
 const generated = [];
-for (const [tag, coldSubject] of subjects) {
-  const layouts = [
-    [
-      `value-before-${tag}`,
+for (const [valTag, val, boldVal] of measurements) {
+  const idPrefix = valTag === 'num' ? '' : `${valTag}-`;
+  for (const [tag, coldSubject, coldPrefix] of subjects) {
+    const layouts = [
       [
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: '4' },
-        { kind: 'text', text: coldSubject },
-      ],
-      2,
-    ],
-    [
-      `value-after-${tag}`,
-      [
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: coldSubject },
-        { kind: 'text', text: '4' },
-      ],
-      2,
-    ],
-    [
-      `adjacent-equals-${tag}`,
-      [
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: '4' },
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: coldSubject },
-      ],
-      3,
-    ],
-    [
-      `three-subjects-after-${tag}`,
-      [
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: coldSubject },
-        { kind: 'text', text: '4' },
-        { kind: 'text', text: 'Disk cache, seconds' },
-        { kind: 'text', text: '4' },
-      ],
-      3,
-    ],
-    [
-      `three-subjects-before-${tag}`,
-      [
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: '4' },
-        { kind: 'text', text: coldSubject },
-        { kind: 'text', text: '4' },
-        { kind: 'text', text: 'Disk cache, seconds' },
-      ],
-      3,
-    ],
-    [
-      `table-rows-${tag}`,
-      [
-        { kind: 'text', text: '**4**' },
-        { kind: 'text', text: coldSubject },
-        { kind: 'text', text: '4' },
-        {
-          kind: 'table',
-          columns: ['Tier', 'Latency'],
-          rows: [
-            ['Warm cache', '4'],
-            ['Cold cache', '4'],
-            ['Disk cache', '4'],
-          ],
-        },
-      ],
-      2,
-    ],
-  ];
-  const authoredPages = [
-    ['ordinary', null],
-    ['authored-bare', { summary: title, blocks: [{ kind: 'text', text: '4' }], rows: [{ id: 'r1' }] }],
-    [
-      'authored-disk',
-      {
-        summary: title,
-        blocks: [
-          { kind: 'text', text: 'Disk cache, seconds' },
-          { kind: 'text', text: '4' },
+        `value-before-${tag}`,
+        [
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: val },
+          { kind: 'text', text: coldSubject },
         ],
-        rows: [{ id: 'r1' }],
-      },
-    ],
-    [
-      'authored-cold-alone',
-      {
-        summary: title,
-        blocks: [{ kind: 'text', text: coldSubject }],
-        rows: [{ id: 'r1' }],
-      },
-    ],
-  ];
-  for (const [name, blocks, pFourCount] of layouts) {
-    for (const [pageTag, decPage] of authoredPages) {
-      generated.push({
-        id: `${name}:${pageTag}`,
-        ...renderCase(blocks, decPage),
-        pFourCount,
-        hasTable: name.startsWith('table-rows-'),
-        hasCite: tag === 'sourced',
-      });
+        2,
+      ],
+      [
+        `value-after-${tag}`,
+        [
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: coldSubject },
+          { kind: 'text', text: val },
+        ],
+        2,
+      ],
+      [
+        `adjacent-equals-${tag}`,
+        [
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: val },
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: coldSubject },
+        ],
+        3,
+      ],
+      [
+        `three-subjects-after-${tag}`,
+        [
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: coldSubject },
+          { kind: 'text', text: val },
+          { kind: 'text', text: 'Disk cache, seconds' },
+          { kind: 'text', text: val },
+        ],
+        3,
+      ],
+      [
+        `three-subjects-before-${tag}`,
+        [
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: val },
+          { kind: 'text', text: coldSubject },
+          { kind: 'text', text: val },
+          { kind: 'text', text: 'Disk cache, seconds' },
+        ],
+        3,
+      ],
+      [
+        `table-rows-${tag}`,
+        [
+          { kind: 'text', text: boldVal },
+          { kind: 'text', text: coldSubject },
+          { kind: 'text', text: val },
+          {
+            kind: 'table',
+            columns: ['Tier', 'Latency'],
+            rows: [
+              ['Warm cache', val],
+              ['Cold cache', val],
+              ['Disk cache', val],
+            ],
+          },
+        ],
+        2,
+      ],
+    ];
+    const authoredPages = makeAuthoredPages(val, coldSubject);
+    for (const [name, blocks, valueCount] of layouts) {
+      for (const [pageTag, decPage] of authoredPages) {
+        generated.push({
+          id: `${idPrefix}${name}:${pageTag}`,
+          ...renderCase(blocks, decPage),
+          leadRaw: boldVal,
+          value: val,
+          valueCount,
+          coldPrefix,
+          hasDisk: name.startsWith('three-subjects-'),
+          hasTable: name.startsWith('table-rows-'),
+          hasCite: tag === 'sourced',
+        });
+      }
     }
   }
+}
+const exactFailureBlocks = [
+  { kind: 'text', text: '**four milliseconds**' },
+  { kind: 'text', text: 'four milliseconds' },
+  { kind: 'text', text: 'Cold cache latency' },
+];
+const exactFailurePages = [
+  ...makeAuthoredPages('four milliseconds', 'Cold cache latency'),
+  ['authored-summary', { summary: 'four milliseconds', blocks: [], rows: [{ id: 'r1' }] }],
+];
+for (const [pageTag, decPage] of exactFailurePages) {
+  generated.push({
+    id: `exact-failure-words:${pageTag}`,
+    ...renderCase(exactFailureBlocks, decPage),
+    leadRaw: '**four milliseconds**',
+    value: 'four milliseconds',
+    valueCount: 2,
+    coldPrefix: 'Cold cache latency',
+    hasDisk: false,
+    hasTable: false,
+    hasCite: false,
+  });
 }
 
 const posBlocks = [
@@ -27757,33 +27793,52 @@ console.log(JSON.stringify({
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
 
-    assert len(got["generated"]) == 48
+    assert len(got["generated"]) == 149
     by_id = {case["id"]: case for case in got["generated"]}
     for case in got["generated"]:
         cid = case["id"]
-        assert case["leadText"] == "**4**", cid
+        val = case["value"]
+        assert case["leadText"] == case["leadRaw"], cid
         assert case["evidenceHtml"] == case["expectedEvidence"], cid
         assert case["fullHtml"] == case["expectedFull"], cid
-        assert case["fullHtml"].count(">4</p>") == case["pFourCount"], cid
+        assert case["fullHtml"].count(f">{val}</p>") == case["valueCount"], cid
+        assert case["evidenceHtml"].count(f"<p>{val}</p>") == case["valueCount"] - 1, cid
+        assert case["evidenceHtml"].count(f"<p>{case['coldPrefix']}") == 1, cid
+        if case["hasDisk"]:
+            assert case["evidenceHtml"].count("<p>Disk cache, seconds</p>") == 1, cid
         if case["hasTable"]:
-            assert case["evidenceHtml"].count("<td>4</td>") == 3, cid
-            assert case["evidenceHtml"].index("<p>4</p>") < case["evidenceHtml"].index("<td>4</td>"), cid
+            assert case["evidenceHtml"].count(f"<td>{val}</td>") == 3, cid
+            assert case["evidenceHtml"].index(f"<p>{val}</p>") < case["evidenceHtml"].index(f"<td>{val}</td>"), cid
         if case["hasCite"]:
             assert 'data-cite-id="ruling-2"' in case["evidenceHtml"], cid
             assert "{" not in case["evidenceHtml"] and "}" not in case["evidenceHtml"], cid
 
-    for page_tag in ("ordinary", "authored-bare", "authored-disk", "authored-cold-alone"):
-        vb = by_id[f"value-before-sourced:{page_tag}"]
-        assert vb["evidenceHtml"].index("<p>4</p>") < vb["evidenceHtml"].index("Cold cache, seconds per "), page_tag
-
-    for subj_tag in ("plain", "sourced"):
-        for page_tag in ("authored-disk", "authored-cold-alone"):
-            va = by_id[f"value-after-{subj_tag}:{page_tag}"]
+    for val_prefix, val in (("", "4"), ("words-", "four milliseconds"), ("colon-", "Latency: four ms")):
+        for page_tag in ("ordinary", "authored-bare", "authored-disk", "authored-cold-alone"):
+            vb = by_id[f"{val_prefix}value-before-sourced:{page_tag}"]
             assert (
-                va["evidenceHtml"].index("Cold cache, seconds")
-                < va["evidenceHtml"].index("<p>4</p>")
-                < va["evidenceHtml"].index("<cc-page")
-            ), (subj_tag, page_tag)
+                vb["evidenceHtml"].index(f"<p>{val}</p>")
+                < vb["evidenceHtml"].index("Cold cache, seconds per ")
+            ), (val_prefix, page_tag)
+
+        for subj_tag in ("plain", "sourced"):
+            for page_tag in ("authored-disk", "authored-cold-alone"):
+                va = by_id[f"{val_prefix}value-after-{subj_tag}:{page_tag}"]
+                assert (
+                    va["evidenceHtml"].index("Cold cache, seconds")
+                    < va["evidenceHtml"].index(f"<p>{val}</p>")
+                    < va["evidenceHtml"].index("<cc-page")
+                ), (val_prefix, subj_tag, page_tag)
+
+    for page_tag in ("ordinary", "authored-bare", "authored-disk", "authored-cold-alone", "authored-summary"):
+        ef = by_id[f"exact-failure-words:{page_tag}"]
+        assert ef["leadText"] == "**four milliseconds**", page_tag
+        assert ef["fullHtml"].count(">four milliseconds</p>") == 2, page_tag
+        assert ef["evidenceHtml"].count("<p>four milliseconds</p>") == 1, page_tag
+        assert ef["evidenceHtml"].count("<p>Cold cache latency</p>") == 1, page_tag
+        assert ef["evidenceHtml"].index("<p>four milliseconds</p>") < ef["evidenceHtml"].index(
+            "<p>Cold cache latency</p>"
+        ), page_tag
 
     assert got["posLead"] == "Warm cache: 4 ms per {ruling-1|warm benchmark}"
     assert got["posExtraTexts"] == [

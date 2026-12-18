@@ -10,7 +10,6 @@ const MD_LINK = /(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const INLINE_TOKEN = /\{([^{}|\s]+)\|([^{}]+)\}|(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const CODE_SPAN = /`([^`]+)`/g;
 const HEADING_RE = /^\s*(#{1,6})\s+\S/;
-const SUBJECT_LINE = /^(?:\p{L}[\p{L}'-]*:\s+\S|\p{L}[\p{L}'-]*[,:;]?\s+\p{L}[\p{L}'-]*)/u;
 
 function maskCode(text, code = []) {
   return String(text ?? '').replace(CODE_SPAN, (_, inner) => {
@@ -95,13 +94,11 @@ function describeBlock(text, startStack = [], intern = null) {
   let entryHeading = stack.length ? stack[stack.length - 1].id : 0;
   const parts = [];
   let hasHeading = false;
-  let hasSubject = false;
   let hasSource = false;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const key = lineIdentity(line);
     if (key.includes('\u0001')) hasSource = true;
-    if (!hasSubject && SUBJECT_LINE.test(plainInline(line))) hasSubject = true;
     const m = line.match(HEADING_RE);
     const level = m ? m[1].length : 0;
     if (level > 0) {
@@ -125,7 +122,7 @@ function describeBlock(text, startStack = [], intern = null) {
     contentKey,
     blockKey: `${entryHeading}\u0003${contentKey}`,
     hasHeading,
-    hasSubjectOrSource: hasSource || hasSubject,
+    hasSource,
   };
 }
 
@@ -541,7 +538,7 @@ function extractOptionMeta(decision, options) {
         || (!sawNonLeadHeading && info.entryHeading === leadInfo.endHeading)
       );
       headingStack = info.stack;
-      if (leadInfo?.hasSubjectOrSource && sameHeading && info.contentKey === leadInfo.contentKey) continue;
+      if (leadInfo?.hasSource && sameHeading && info.contentKey === leadInfo.contentKey) continue;
       if (info.hasHeading) sawNonLeadHeading = true;
       extraBlocks.push({ kind: 'text', text: b.text });
       continue;
@@ -1698,7 +1695,7 @@ function renderEvidenceBody(meta, decPage, pageId) {
   const detailBlocks = pageDetailBlocks(decPage);
   const leadInfo = meta.leadBlockText ? describeBlock(meta.leadBlockText, [], intern) : null;
   let leadRepeatedOnPage = false;
-  if (leadInfo?.hasSubjectOrSource && decPage) {
+  if (leadInfo?.hasSource && decPage) {
     if (summaryInfo && summaryInfo.blockKey === leadInfo.blockKey) {
       leadRepeatedOnPage = true;
     } else {
