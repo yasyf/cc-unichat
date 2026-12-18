@@ -26793,6 +26793,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
 
     missing_from_proj_ids: set[str] = set()
     failing_item_ids: set[str] = set()
+    item_fetch_counts: dict[str, int] = {}
     ask_gate: dict[str, Any] = {"mode": "pass", "started": None, "release": None, "done": None}
     channel = web.Web(daemon)
     orig_project, orig_item_row, orig_served, orig_act = web.project, web.item_row, web.served, channel.act
@@ -26810,6 +26811,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
         return out
 
     def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        item_fetch_counts[id] = item_fetch_counts.get(id, 0) + 1
         if id in failing_item_ids:
             raise ConnectionError("simulated item GET failure")
         return orig_item_row(state, id, at, log)
@@ -26857,6 +26859,23 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
         async def press(finder: str, label: str) -> None:
             x, y = await _cdp_hit_inline(devtools, session, finder, label)
             await (_cdp_touch if is_mobile else _cdp_click)(devtools, session, x, y)
+
+        async def press_nav(sel: str, label: str) -> None:
+            await devtools.evaluate(
+                f"""(async () => {{
+                  window.scrollTo(0, 0);
+                  const el = document.querySelector({json.dumps(sel)});
+                  const row = el?.closest('.ds-nav-list');
+                  if (el && row && row.scrollWidth > row.clientWidth) {{
+                    const rr = row.getBoundingClientRect();
+                    const er = el.getBoundingClientRect();
+                    row.scrollLeft = Math.max(0, row.scrollLeft + (er.left - rr.left) - (rr.width - er.width) / 2);
+                  }}
+                  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                }})()""",
+                session,
+            )
+            await press(f"document.querySelector({json.dumps(sel)})", label)
 
         async def open_url(target_url: str) -> None:
             for dest in ("about:blank", target_url):
@@ -26950,6 +26969,29 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 }})()""",
                 f"{name}-1-failed",
             )
+            bare_failed["fetches"] = item_fetch_counts.get(fx["dec_retry_a"], 0)
+            await devtools.evaluate(
+                f"document.querySelector('[data-retry-item=\"{fx['dec_retry_a']}\"]').dataset.firstFail = '1'",
+                session,
+            )
+            await press(f"document.querySelector('[data-retry-item=\"{fx['dec_retry_a']}\"]')", f"{name}-1-retry-fail")
+            bare_failed_again = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const card = document.querySelector('[data-failed-item="{fx["dec_retry_a"]}"]');
+                  const btn = document.querySelector('[data-retry-item="{fx["dec_retry_a"]}"]');
+                  if (!card || !btn || btn.dataset.firstFail) return null;
+                  return {{
+                    failedId: card.dataset.failedItem ?? null,
+                    retryId: btn.dataset.retryItem ?? null,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_retry_b"]}"]').length,
+                  }};
+                }})()""",
+                f"{name}-1-failed-again",
+            )
+            bare_failed_again["fetches"] = item_fetch_counts.get(fx["dec_retry_a"], 0)
             failing_item_ids.discard(fx["dec_retry_a"])
             await press(f"document.querySelector('[data-retry-item=\"{fx['dec_retry_a']}\"]')", f"{name}-1-retry")
             bare_recovered = await _cdp_poll(
@@ -26969,6 +27011,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 }})()""",
                 f"{name}-1-recovered",
             )
+            bare_recovered["fetches"] = item_fetch_counts.get(fx["dec_retry_a"], 0)
             missing_from_proj_ids.discard(fx["dec_retry_a"])
 
             # 2a. Sent Ask A -> navigate B before 200 -> reload B -> Back rejects sent draft even in older entry.
@@ -27047,10 +27090,12 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                     || !q.includes('Pick ballast valve schedule')
                     || document.querySelector('.ds-state-refresh') || !box) return null;
                   const needle = {json.dumps(sent_text)};
+                  const empty = [...document.querySelectorAll('[data-ds-ask] textarea')].every((e) => !e.value);
+                  const revRaw = sessionStorage.getItem('ccu:drive-shell:ask-revs') ?? '';
                   return {{
                     draft: box.value,
-                    inLocalStorage: Object.values(localStorage).some((v) => String(v).includes(needle)),
-                    inSessionStorage: Object.values(sessionStorage).some((v) => String(v).includes(needle)),
+                    textareasEmpty: empty,
+                    sentInRevMeta: revRaw.includes(needle),
                   }};
                 }})()""",
                 f"{name}-2a-back-recent",
@@ -27073,7 +27118,8 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                   if (!location.hash.includes({json.dumps(fx["dec_ask_a"])})
                     || !q.includes('Pick ballast valve schedule')
                     || document.querySelector('.ds-state-refresh') || !box) return null;
-                  return {{ draft: box.value }};
+                  const empty = [...document.querySelectorAll('[data-ds-ask] textarea')].every((e) => !e.value);
+                  return {{ draft: box.value, textareasEmpty: empty }};
                 }})()""",
                 f"{name}-2a-back-older",
             )
@@ -27131,13 +27177,12 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                     || !q.includes('Pick ballast valve schedule')
                     || document.querySelector('.ds-state-refresh') || !box) return null;
                   const n1 = {json.dumps(sent_text_2)}, n2 = {json.dumps(newer_text)};
-                  const hasAny = (store) => Object.values(store).some(
-                    (v) => String(v).includes(n1) || String(v).includes(n2),
-                  );
+                  const revRaw = sessionStorage.getItem('ccu:drive-shell:ask-revs') ?? '';
                   return {{
                     draft: box.value,
-                    inLocalStorage: hasAny(localStorage),
-                    inSessionStorage: hasAny(sessionStorage),
+                    inRevMeta: revRaw.includes(n1) || revRaw.includes(n2),
+                    newerInLocalStorage: Object.values(localStorage).some((v) => String(v).includes(n2)),
+                    newerInSessionStorage: Object.values(sessionStorage).some((v) => String(v).includes(n2)),
                   }};
                 }})()""",
                 f"{name}-2b-back",
@@ -27512,7 +27557,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
             )
             await open_details(".preview-original", f"{name}-4b-orig")
             await set_ask_draft(fx["dec_inv"], "Confirm tide slack window", f"{name}-4b-draft")
-            await press(f"document.querySelector({json.dumps(nav_inv_other)})", f"{name}-4b-to-other")
+            await press_nav(nav_inv_other, f"{name}-4b-to-other")
             await _cdp_poll(
                 devtools,
                 session,
@@ -27684,6 +27729,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
 
             results[name] = {
                 "bareFailed": bare_failed,
+                "bareFailedAgain": bare_failed_again,
                 "bareRecovered": bare_recovered,
                 "sentBackRecent": sent_back_recent,
                 "sentBackOlder": sent_back_older,
@@ -27729,23 +27775,34 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
             "hasIframe": False,
             "liveBButtons": 0,
             "backHasApplet": False,
+            "fetches": 1,
         }, (name, got["bareFailed"])
+        assert got["bareFailedAgain"] == {
+            "failedId": fx["dec_retry_a"],
+            "retryId": fx["dec_retry_a"],
+            "hasIframe": False,
+            "liveBButtons": 0,
+            "fetches": 2,
+        }, (name, got["bareFailedAgain"])
         assert got["bareRecovered"] == {
             "frameDec": fx["dec_retry_a"],
             "enabledAnswers": 0,
             "liveBButtons": 0,
             "receipt": got["bareRecovered"]["receipt"],
+            "fetches": 3,
         }, (name, got["bareRecovered"])
         assert "Recorded · Half slit" in got["bareRecovered"]["receipt"], (name, got["bareRecovered"])
-        assert got["sentBackRecent"] == {"draft": "", "inLocalStorage": False, "inSessionStorage": False}, (
-            name,
-            got["sentBackRecent"],
-        )
-        assert got["sentBackOlder"] == {"draft": ""}, (name, got["sentBackOlder"])
+        assert got["sentBackRecent"] == {
+            "draft": "",
+            "textareasEmpty": True,
+            "sentInRevMeta": False,
+        }, (name, got["sentBackRecent"])
+        assert got["sentBackOlder"] == {"draft": "", "textareasEmpty": True}, (name, got["sentBackOlder"])
         assert got["newerEditBack"] == {
             "draft": "Also verify coolant level",
-            "inLocalStorage": False,
-            "inSessionStorage": False,
+            "inRevMeta": False,
+            "newerInLocalStorage": False,
+            "newerInSessionStorage": False,
         }, (name, got["newerEditBack"])
         assert got["failedSendBack"] == {
             "draft": "Confirm crane counterweight",
