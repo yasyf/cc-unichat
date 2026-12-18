@@ -887,7 +887,14 @@ const isUnsupportedRoute = (r) => (
   || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
 );
 
-const citationOf = (id) => (id ? (view?.citations?.[id] ?? resolvedCitations.get(id)?.cite ?? null) : null);
+function citationOf(id) {
+  if (!id) return null;
+  if (view?.citations?.[id]) return view.citations[id];
+  if (view && (view.decisions?.[id] || view.pages?.[id] || view.changes?.[id] || view.links?.[id] || laneAliasBaseFromView(view, id))) return null;
+  const entry = resolvedCitations.get(id);
+  if (!entry || (entry.drive != null && entry.drive === view?.drive)) return null;
+  return entry.cite ?? null;
+}
 
 function citedItemId(routeStr) {
   if (!routeStr?.startsWith('#/item/')) return null;
@@ -905,7 +912,15 @@ function laneAliasBaseFromView(v, id) {
   return null;
 }
 
-const laneAliasBase = (id) => (id ? (laneAliasBaseFromView(view, id) ?? resolvedLaneAliases.get(id) ?? null) : null);
+function laneAliasBase(id) {
+  if (!id) return null;
+  const fromView = laneAliasBaseFromView(view, id);
+  if (fromView) return fromView;
+  if (view && (view.decisions?.[id] || view.pages?.[id] || view.changes?.[id] || view.citations?.[id] || view.links?.[id])) return null;
+  const entry = resolvedLaneAliases.get(id);
+  if (!entry || (entry.drive != null && entry.drive === view?.drive)) return null;
+  return entry.base ?? null;
+}
 
 function laneAliasHref(r) {
   if (r?.page !== 'item' || !r.id) return null;
@@ -1033,54 +1048,73 @@ function probeStreamSnapshot(params) {
 async function resolveUnknownItem(id) {
   if (!id || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
   const seqAtStart = switchSeq;
+  const snapGenAtStart = snapshotGen;
+  const stale = () => switchSeq !== seqAtStart || snapshotGen !== snapGenAtStart || (typeof document !== 'undefined' && document.hidden) || reloading;
+  const fromCurrentView = () => {
+    if (view?.citations?.[id]) return { kind: 'citation', cite: view.citations[id], drive: view.drive ?? null };
+    const alias = laneAliasBaseFromView(view, id);
+    if (alias) return { kind: 'lane', base: alias };
+    if (view && (view.decisions?.[id] || view.pages?.[id] || view.changes?.[id] || view.links?.[id])) return false;
+    return null;
+  };
+  const cur = fromCurrentView();
+  if (cur !== null) return cur || null;
   const resolvedCite = resolvedCitations.get(id);
-  const existingCite = view?.citations?.[id] ?? (resolvedCite?.cached ? null : resolvedCite?.cite ?? null);
+  const existingCite = resolvedCite?.cached ? null : citationOf(id);
   if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCite?.drive ?? view?.drive ?? null };
-  const existingAlias = laneAliasBase(id);
+  const resolvedAlias = resolvedLaneAliases.get(id);
+  const existingAlias = resolvedAlias?.cached ? null : laneAliasBase(id);
   if (existingAlias) return { kind: 'lane', base: existingAlias };
+
+  const accept = (snap, drive, cached = false) => {
+    if (!snap || (!refreshing && view?.drive != null && drive != null && drive === view.drive)) return null;
+    const alias = laneAliasBaseFromView(snap, id);
+    if (alias) {
+      resolvedLaneAliases.set(id, { base: alias, drive, ...(cached ? { cached: true } : {}) });
+      return { kind: 'lane', base: alias };
+    }
+    if (snap.citations?.[id]) {
+      resolvedCitations.set(id, { cite: snap.citations[id], drive, ...(cached ? { cached: true } : {}) });
+      return { kind: 'citation', cite: snap.citations[id], drive };
+    }
+    return null;
+  };
 
   let probeFailed = false;
   const liveDrives = new Set(!refreshing && view?.drive != null ? [view.drive] : []);
   const aboutView = await probeStreamSnapshot({ about: id });
-  if (switchSeq !== seqAtStart || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
+  if (stale()) return null;
+  const afterAbout = fromCurrentView();
+  if (afterAbout !== null) return afterAbout || null;
   if (aboutView) {
     if (aboutView.drive != null) liveDrives.add(aboutView.drive);
-    const alias = laneAliasBaseFromView(aboutView, id);
-    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-    if (aboutView.citations?.[id]) {
-      resolvedCitations.set(id, { cite: aboutView.citations[id], drive: aboutView.drive });
-      return { kind: 'citation', cite: aboutView.citations[id], drive: aboutView.drive };
-    }
+    const found = accept(aboutView, aboutView.drive);
+    if (found) return found;
   } else {
     probeFailed = true;
   }
 
   const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
   for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
-    if (switchSeq !== seqAtStart || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
+    if (stale()) return null;
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const snap = await probeStreamSnapshot({ drive: d.id });
-    if (switchSeq !== seqAtStart || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
+    if (stale()) return null;
+    const afterDrive = fromCurrentView();
+    if (afterDrive !== null) return afterDrive || null;
     if (!snap) { probeFailed = true; continue; }
     liveDrives.add(d.id);
-    const alias = laneAliasBaseFromView(snap, id);
-    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-    if (snap.citations?.[id]) {
-      resolvedCitations.set(id, { cite: snap.citations[id], drive: d.id });
-      return { kind: 'citation', cite: snap.citations[id], drive: d.id };
-    }
+    const found = accept(snap, d.id);
+    if (found) return found;
   }
 
   if (probeFailed) {
     for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
       if (liveDrives.has(d.id)) continue;
       const cached = readCachedDrive(d.id)?.view;
-      if (!cached) continue;
-      const alias = laneAliasBaseFromView(cached, id);
-      if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-      const cite = cached.citations?.[id];
-      if (cite) { resolvedCitations.set(id, { cite, drive: d.id, cached: true }); return { kind: 'citation', cite, drive: d.id }; }
+      const found = accept(cached, d.id, true);
+      if (found) return found;
     }
     return { kind: 'error' };
   }
@@ -3551,7 +3585,12 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     message.view?.decisions?.[id] === null
     || (isSnapshot && !(view.decisions && id in view.decisions))
   );
-  if (isSnapshot) resolvedCitations.clear();
+  if (isSnapshot) {
+    resolvedCitations.clear();
+    resolvedLaneAliases.clear();
+    evidenceNavSeq += 1;
+    for (const abort of [...activeProbes]) abort();
+  }
   for (const [id, item] of [...fetchedItems]) {
     if (item === false && isSnapshot) {
       fetchedItems.delete(id);
@@ -3606,6 +3645,13 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   markStalePages(message.view, isSnapshot);
   if (maybeReload()) return;
   render();
+  if (citeState.id && (isSnapshot || (message.view?.citations && Object.hasOwn(message.view.citations, citeState.id)) || !citationOf(citeState.id))) {
+    if (citationOf(citeState.id)) {
+      showCitation(citeState.trigger?.isConnected === false ? null : citeState.trigger, citeState.id, citeState.pinned);
+    } else {
+      hideCitation(true);
+    }
+  }
   for (const id of toRecheck) recheckDecision(id);
   markPaint('firstRefreshMs', metric);
   prefetchWaitingPages();
