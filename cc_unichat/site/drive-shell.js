@@ -3600,13 +3600,16 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
 
   if (sameDriveReturn) {
     switching = null;
+    awaitingFreshView = true;
     refreshing = true;
     staleAsOf ??= cached?.cachedAt ?? Date.now();
     render();
   } else if (cached) {
     switching = null;
+    savedFocus = null;
     view = structuredClone(cached.view);
     if (view.drives) knownDrives = view.drives;
+    awaitingFreshView = true;
     refreshing = true;
     staleAsOf = cached.cachedAt;
     render();
@@ -3660,9 +3663,11 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
   stream = source;
   source.addEventListener('error', () => {
-    if (mySeq !== switchSeq || stream !== source || !view || refreshing) return;
+    if (mySeq !== switchSeq || stream !== source || !view || (refreshing && awaitingFreshView)) return;
+    awaitingFreshView = true;
     refreshing = true;
-    staleAsOf = readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+    staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+    hideCitation(true);
     renderHeader();
   });
   source.addEventListener('message', (event) => {
