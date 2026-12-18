@@ -194,7 +194,9 @@ export function renderAppletPreview({
       practiceOn ? '' : headAttr,
       optionContentKey(detail),
     );
-    return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
+    const detailHtml = detail?.detail ? inline(detail.detail, null, true) : '';
+    const costHtml = detail?.cost ? inline(detail.cost, null, true) : '';
+    return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detailHtml ? `<span class="choice-detail">${detailHtml}</span>` : ''}${costHtml ? `<span class="choice-cost"><strong>Costs:</strong> ${costHtml}</span>` : ''}</button>`;
   };
 
   const filterRaw = store?.filters?.get(decId) ?? '';

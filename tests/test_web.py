@@ -32667,3 +32667,129 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
             "frameDec": fx["dec_cold_b"],
         }, (name, got["explicitOpen"])
     assert act_posts == []
+
+
+def test_drive_shell_preserves_multiline_option_detail_and_cost() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+    preview_uri = (web.SITE / "applet-preview.js").resolve().as_uri()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const INLINE_REF = " + shell_js.split("const INLINE_REF = ", 1)[1].split("\nconst RAW_ID = ", 1)[0]
+    script = "\n".join(
+        [
+            f"import * as appletPreview from {json.dumps(preview_uri)};",
+            "const { controlKey } = appletPreview;",
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const view = { drive: 'ask-1', asks: {}, pages: {}, links: {},"
+            " citations: { 'ruling-m1': { id: 'ruling-m1' } } };",
+            "const citationOf = (id) => view.citations[id] ?? null;",
+            "const laneAliasBase = () => null, readRoute = () => null;",
+            "const isUnsupportedRoute = () => false, isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
+            "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
+            "const cleanLabel = (t, f) => plainLabel(t) || f, formatPrTitle = (t) => t, relative = () => '1m';",
+            "const decisionTitle = (it, d) => d?.title || it.title, decisionHref = (id) => `#/queue/${id}`;",
+            "const changeOf = () => null, pageOf = () => null, receiptFor = () => null, receiptHtml = () => '';",
+            "const isPending = () => false, controlsLocked = () => false, fetchItem = () => {};",
+            "const leadCiteIds = () => new Set(), citationHTML = () => '';",
+            "const receipts = new Map(), askDrafts = new Map(), stalePages = new Set(), fetchedItems = new Map();",
+            "const previewStore = appletPreview.createPreviewStore();",
+            "const route = { page: 'queue', id: 'dec-opt', params: new URLSearchParams() };",
+            helpers,
+            fn("extractOptionMeta"),
+            fn("renderInline"),
+            fn("renderFallbackBlocks"),
+            fn("renderEvidenceBody"),
+            fn("renderComparisonPane"),
+            fn("renderDecisionCard"),
+            """
+const opts = ['Warm relay', 'Cold spool', 'Direct pipe', 'Batch flush', 'Split shard', 'Archive hold'];
+const dec = {
+  id: 'dec-opt',
+  open: true,
+  title: 'Choose relay mode\\nHidden subtitle',
+  options: opts,
+  doc: {
+    blocks: [
+      { kind: 'text', text: 'Pick relay queue mode.\\nExtra context line.' },
+      {
+        kind: 'table',
+        columns: ['Option\\nHidden col', 'Delay', 'Memory'],
+        rows: [
+          ['Warm relay\\nHidden row', 'Primary relay\\nDelay: 7 s', 'Buffer pool\\n48 MiB'],
+          ['Cold spool', 'Disk queue\\nDelay: 19 s', 'Spool file\\n92 MiB'],
+        ],
+      },
+      {
+        kind: 'options',
+        recommended: 'Warm relay',
+        reason: 'Keep latency flat\\nHidden reason',
+        options: [
+          { label: 'Warm relay', detail: 'Primary relay\\nDelay: 7 s', cost: 'Buffer pool\\n48 MiB' },
+          { label: 'Cold spool', detail: 'Disk queue\\nDelay: 19 s', cost: 'Spool file\\n{ruling-m1|92 MiB}' },
+          ...opts.slice(2).map((label) => ({ label, detail: `Mode ${label}`, cost: 'Standard' })),
+        ],
+      },
+    ],
+  },
+};
+const item = { id: dec.id, kind: 'decision', title: dec.title, options: opts };
+const decisionOf = () => dec;
+const openQueueItems = () => [item];
+const uiFor = (_id, _opts, rec) => ({
+  focused: rec, filter: '', showAll: true, compared: new Set(), askOpen: false, leadCite: null,
+});
+let activePreview = null;
+const activeAppletPreview = () => activePreview;
+const ctx = { item, index: 0, total: 1, fromQueue: true, expandPage: false };
+const cardHtml = renderDecisionCard(ctx);
+activePreview = appletPreview.parseAppletUrl('./relay-applet.html');
+const previewHtml = renderDecisionCard(ctx);
+const [spotHtml, drawerRest = ''] = previewHtml.split('<details class="preview-option-drawer"');
+const drawerHtml = drawerRest.split('</details>')[0];
+console.log(JSON.stringify({
+  cardHtml,
+  spotHtml,
+  drawerHtml,
+  labelOnly: plainLabel('Banner title\\nHidden line'),
+  leadOnly: renderInline('Lead summary\\nHidden line', { id: 'dec-opt', cite: null }),
+}));
+""",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    card = got["cardHtml"]
+    assert '<span class="ds-opt-sub">Primary relay Delay: 7 s</span>' in card
+    assert '<span class="ds-opt-sub">Disk queue Delay: 19 s</span>' in card
+    assert '<p class="ds-compare-detail">Primary relay Delay: 7 s</p>' in card
+    assert '<p class="ds-compare-cost"><strong>Trade-off:</strong> Buffer pool 48 MiB</p>' in card
+    assert '<p class="ds-compare-detail">Disk queue Delay: 19 s</p>' in card
+    assert '<p class="ds-compare-cost"><strong>Trade-off:</strong> Spool file 92 MiB</p>' in card
+    assert "<dt>Delay</dt><dd>Primary relay Delay: 7 s</dd>" in card
+    assert "<dt>Memory</dt><dd>Buffer pool 48 MiB</dd>" in card
+    assert "<td>Warm relay</td><td>Primary relay Delay: 7 s</td><td>Buffer pool 48 MiB</td>" in card
+    assert "<td>Cold spool</td><td>Disk queue Delay: 19 s</td><td>Spool file 92 MiB</td>" in card
+    assert '<h1 class="ds-question">Choose relay mode</h1>' in card
+    assert "Hidden subtitle" not in card and "Hidden col" not in card and "Hidden row" not in card
+    assert "Recommended:</strong> Warm relay — Keep latency flat</div>" in card
+    assert "Hidden reason" not in card
+    assert 'data-value="Warm relay"' in card
+
+    spot, drawer = got["spotHtml"], got["drawerHtml"]
+    assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in spot
+    assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in spot
+    assert "Recommended — Keep latency flat</span>" in spot and "Hidden reason" not in spot
+    assert 'data-value="Warm relay"' in spot
+    assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in drawer
+    assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in drawer
+    assert '<span class="choice-detail">Disk queue Delay: 19 s</span>' in drawer
+    assert '<strong>Costs:</strong> Spool file <button type="button" class="cite-link"' in drawer
+    assert 'data-cite-id="ruling-m1" aria-haspopup="dialog">92 MiB</button></span>' in drawer
+    assert 'data-value="Cold spool"' in drawer
+    assert got["labelOnly"] == "Banner title"
+    assert got["leadOnly"] == "Lead summary"

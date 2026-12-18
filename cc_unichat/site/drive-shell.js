@@ -51,10 +51,11 @@ function textLines(text) {
     .filter((line) => plainInline(line));
 }
 
-function plainLabel(text) {
+function plainLabel(text, multiline = false) {
   const raw = String(text ?? '');
   if (!/[\r\n]/.test(raw)) return plainInline(raw);
-  return plainInline(textLines(raw)[0] ?? '');
+  const lines = textLines(raw);
+  return multiline ? lines.map((line) => plainInline(line)).join(' ') : plainInline(lines[0] ?? '');
 }
 
 function lineIdentity(line) {
@@ -654,7 +655,7 @@ function extractOptionMeta(decision, options) {
       const cell0 = plainLabel(row[0]);
       const match = options.find((lbl) => plainLabel(lbl).toLowerCase() === cell0.toLowerCase());
       if (match) {
-        tableFacts.set(match, cols.map((col, idx) => ({ col: plainLabel(col), val: plainLabel(row[idx + 1]) })).filter((x) => x.col && x.val));
+        tableFacts.set(match, cols.map((col, idx) => ({ col: plainLabel(col), val: plainLabel(row[idx + 1], true) })).filter((x) => x.col && x.val));
       }
     }
   }
@@ -2232,7 +2233,7 @@ function leadCiteIds(text) {
   return ids;
 }
 
-function renderInline(text, lead = null) {
+function renderInline(text, lead = null, multiline = false) {
   const tokens = [];
   const counts = new Map();
   const nextKey = (...parts) => {
@@ -2250,7 +2251,7 @@ function renderInline(text, lead = null) {
         ? `<button type="button" class="cite-link" data-key="${esc(key)}" data-lead-cite="${esc(target)}" data-dec-id="${esc(lead.id)}" aria-expanded="${open}"${open ? ` aria-controls="ds-lead-cite-${esc(lead.id)}"` : ''}>${esc(label)}</button>`
         : `<button type="button" class="cite-link" data-key="${esc(key)}" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`;
       tokens.push(html);
-      return `\u0000${tokens.length - 1}\u0000`;
+      return `\u0006${tokens.length - 1}\u0006`;
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) || citationOf(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
@@ -2259,16 +2260,16 @@ function renderInline(text, lead = null) {
       ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}">${esc(label)}</a>`
       : esc(label);
     tokens.push(html);
-    return `\u0000${tokens.length - 1}\u0000`;
+    return `\u0006${tokens.length - 1}\u0006`;
   });
-  return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
+  return esc(plainLabel(marked, multiline)).replace(/\u0006(\d+)\u0006/g, (_, n) => tokens[Number(n)] ?? '');
 }
 
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
     if (b.kind === 'text') return textLines(b.text).map((line) => `<p>${renderInline(line)}</p>`).join('');
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
-      return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell, idx) => `<td>${esc(plainLabel(cell, idx > 0))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
     if (b.kind === 'visual' && b.caption) return `<p class="muted">${esc(b.caption)}</p>`;
     return '';
@@ -2345,10 +2346,12 @@ function renderComparisonPane(options, st, meta, recordedAnswer) {
     const factsHtml = facts.length
       ? `<dl class="ds-compare-facts">${facts.map((f) => `<div><dt>${esc(f.col)}</dt><dd>${esc(f.val)}</dd></div>`).join('')}</dl>`
       : '';
+    const detailText = info?.detail ? plainLabel(info.detail, true) : '';
+    const costText = info?.cost ? plainLabel(info.cost, true) : '';
     return `<div class="ds-compare-card ${isFocused ? 'focused' : ''}">
       <div class="ds-opt-head"><span class="ds-compare-title">${esc(label)}</span>${pills}</div>
-      ${info?.detail ? `<p class="ds-compare-detail">${esc(plainLabel(info.detail))}</p>` : ''}
-      ${info?.cost ? `<p class="ds-compare-cost"><strong>Trade-off:</strong> ${esc(plainLabel(info.cost))}</p>` : ''}
+      ${detailText ? `<p class="ds-compare-detail">${esc(detailText)}</p>` : ''}
+      ${costText ? `<p class="ds-compare-cost"><strong>Trade-off:</strong> ${esc(costText)}</p>` : ''}
       ${factsHtml}
     </div>`;
   }).join('');
@@ -2485,10 +2488,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
         isRecorded ? '<span class="ds-pill picked">Recorded</span>' : '',
         isRec ? '<span class="ds-pill rec">Recommended</span>' : '',
       ].filter(Boolean).join(' ');
+      const detailText = info?.detail ? plainLabel(info.detail, true) : '';
       return `<div class="ds-opt-row ${isRec ? 'recommended' : ''} ${isFocused ? 'focused' : ''} ${isRecorded ? 'recorded' : ''}" data-key="${esc(controlKey('opt-row', item.id, label))}">
         <button type="button" class="ds-opt-select" data-key="${esc(controlKey('opt-select', item.id, cardTitle, label, optKey))}" data-inspect-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isFocused}">
           <span class="ds-opt-head"><span class="ds-opt-label">${esc(label)}</span>${pills}</span>
-          ${info?.detail ? `<span class="ds-opt-sub">${esc(plainLabel(info.detail))}</span>` : ''}
+          ${detailText ? `<span class="ds-opt-sub">${esc(detailText)}</span>` : ''}
         </button>
         ${options.length > 2 ? `<button type="button" class="ds-opt-compare" data-key="${esc(controlKey('opt-compare', item.id, cardTitle, label, optKey))}" data-compare-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isCompared}">${isCompared ? 'Comparing' : 'Compare'}</button>` : ''}
       </div>`;
