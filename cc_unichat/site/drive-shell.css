@@ -710,6 +710,7 @@ html[data-shell="drive"] .app-shell {
   font-size: 12px;
   color: #46534a;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .ds-compare-cost {

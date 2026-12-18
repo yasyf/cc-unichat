@@ -18167,11 +18167,15 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             return await devtools.evaluate(
                 f"""(async () => {{
                   const el = document.querySelector({json.dumps(selector)});
-                  const hr = document.querySelector('#ds-header').getBoundingClientRect();
-                  for (let i = 0; i < 2; i++) {{
+                  for (let i = 0; i < 12; i++) {{
                     const r = el.getBoundingClientRect();
-                    window.scrollBy(0, r.bottom - (hr.bottom + r.height * 0.3));
+                    const hr = document.querySelector('#ds-header').getBoundingClientRect();
+                    const delta = r.bottom - (hr.bottom + r.height * 0.3);
+                    if (Math.abs(delta) <= 1) break;
+                    const before = window.scrollY;
+                    window.scrollBy(0, delta);
                     await {raf2};
+                    if (Math.abs(window.scrollY - before) < 0.5) break;
                   }}
                   if ({"true" if focus else "false"}) el.focus({{ preventScroll: true }});
                   else document.activeElement?.blur?.();
@@ -18233,7 +18237,13 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         )
         await click_sel(".ds-detail-fold > summary", "phone-open-details")
         await _cdp_poll(
-            devtools, session, "document.documentElement.scrollHeight > window.innerHeight + 600", "phone-tall"
+            devtools,
+            session,
+            (
+                "Boolean(document.querySelector('.ds-detail-fold[open]'))"
+                " && document.querySelector('.ds-detail-fold').getBoundingClientRect().height > window.innerHeight"
+            ),
+            "phone-tall",
         )
 
         # 1. Phone hidden chip and option focus use current sticky header height
@@ -33130,9 +33140,12 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
     except picture.PictureError as error:
         pytest.skip(str(error))
 
+    unbroken = "greenhousemanifoldcalibrationchannelvalve04telemetry"
     tail_words = "final humidity reading."
+    cost_text = "Draws extra pump power during peak greenhouse heat."
     long_detail = (
         "Cycles fine mist bursts every twelve minutes across both glass bays, "
+        f"tracks {unbroken}, "
         "keeps fern leaves damp through warm afternoon airflow, avoids standing "
         "puddles along the stone walkway, and logs each valve cycle until the "
         f"{tail_words}"
@@ -33153,7 +33166,7 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
                         "kind": "options",
                         "recommended": "Pulse mist",
                         "options": [
-                            {"label": "Pulse mist", "detail": long_detail},
+                            {"label": "Pulse mist", "detail": long_detail, "cost": cost_text},
                             {
                                 "label": "Steady drip",
                                 "detail": "Runs trickle emitters every two hours during midday warmth.",
@@ -33169,6 +33182,7 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    pick_sel = f'[data-answer="{dec_id}"][data-value="Pulse mist"]'
     wait = f"""(async () => {{
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {{
@@ -33180,38 +33194,59 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
       }});
       await window.__ccuReady();
       await waitFor(() => Boolean(document.querySelector('.ds-compare-card.focused .ds-compare-detail')), 'detail');
-      const p = document.querySelector('.ds-compare-card.focused .ds-compare-detail');
+      const grid = document.querySelector('.ds-compare-grid');
+      const card = document.querySelector('.ds-compare-card.focused');
+      const sibling = [...grid.querySelectorAll('.ds-compare-card')].find((el) => el !== card);
+      const p = card.querySelector('.ds-compare-detail');
+      const cost = card.querySelector('.ds-compare-cost');
+      const pick = document.querySelector({json.dumps(pick_sel)});
       p.scrollIntoView({{ block: 'center', inline: 'nearest' }});
       await raf2();
+      const gr = grid.getBoundingClientRect();
+      const cr = card.getBoundingClientRect();
+      const sr = sibling ? sibling.getBoundingClientRect() : null;
       const pr = p.getBoundingClientRect();
       const cs = getComputedStyle(p);
       const lh = parseFloat(cs.lineHeight);
-      const tail = {json.dumps(tail_words)};
-      const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
-      let node = null;
-      let idx = -1;
-      for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {{
-        const pos = cur.nodeValue.lastIndexOf(tail);
-        if (pos !== -1) {{ node = cur; idx = pos; }}
-      }}
-      const rects = [];
-      if (node) {{
+      const hr = document.querySelector('#ds-header').getBoundingClientRect();
+      const findRects = (needle) => {{
+        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+        let node = null;
+        let idx = -1;
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {{
+          const pos = cur.nodeValue.lastIndexOf(needle);
+          if (pos !== -1) {{ node = cur; idx = pos; }}
+        }}
+        if (!node) return [];
         const range = document.createRange();
         range.setStart(node, idx);
-        range.setEnd(node, idx + tail.length);
-        rects.push(...range.getClientRects());
-      }}
-      const last = rects[rects.length - 1] ?? null;
-      const tailInside = rects.length > 0 && rects.every((r) => (
+        range.setEnd(node, idx + needle.length);
+        return [...range.getClientRects()];
+      }};
+      const tailRects = findRects({json.dumps(tail_words)});
+      const tokenRects = findRects({json.dumps(unbroken)});
+      const last = tailRects[tailRects.length - 1] ?? null;
+      const inView = (r) => (
         r.width > 0 && r.height > 0
         && r.left >= 0 && r.right <= window.innerWidth + 0.5
-        && r.top >= 0 && r.bottom <= window.innerHeight + 0.5
-        && r.left >= pr.left - 1 && r.right <= pr.right + 1
-        && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1
-      ));
+        && r.top >= hr.bottom - 0.5 && r.bottom <= window.innerHeight + 0.5
+      );
+      const inBox = (r, box) => (
+        r.left >= box.left - 1 && r.right <= box.right + 1
+        && r.top >= box.top - 1 && r.bottom <= box.bottom + 1
+      );
+      const tailInside = tailRects.length > 0 && tailRects.every((r) => inView(r) && inBox(r, pr));
+      const tokenWrapped = (
+        tokenRects.length >= 2
+        && tokenRects.every((r) => r.width > 0 && r.height > 0 && inBox(r, pr) && inBox(r, cr))
+      );
       const hit = last
         ? document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2)
         : null;
+      const kr = cost ? cost.getBoundingClientRect() : null;
+      const costHit = kr ? document.elementFromPoint(kr.left + kr.width / 2, kr.top + kr.height / 2) : null;
+      const br = pick ? pick.getBoundingClientRect() : null;
+      const pickHit = br ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2) : null;
       const sub = document.querySelector('.ds-opt-row.focused .ds-opt-sub');
       document.documentElement.dataset.probe = JSON.stringify({{
         text: p.textContent ?? '',
@@ -33219,20 +33254,38 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
         hasDetailFold: Boolean(document.querySelector('.ds-detail-fold')),
         unclipped: p.scrollHeight <= p.clientHeight + 1,
         overflowY: cs.overflowY,
+        overflowWrap: cs.overflowWrap,
         lineClamp: cs.webkitLineClamp,
         tailLine: last ? Math.floor((last.top - pr.top + 2) / lh) + 1 : 0,
         tailInside,
         tailHit: Boolean(hit && p.contains(hit)),
+        tokenWrapped,
+        pContained: p.scrollWidth <= p.clientWidth + 1 && inBox(pr, cr),
+        cardContained: Boolean(
+          sr
+          && card.scrollWidth <= card.clientWidth + 1
+          && cr.left >= gr.left - 1 && cr.right <= gr.right + 1
+          && Math.abs(cr.width - sr.width) <= 2
+        ),
+        costText: cost?.textContent ?? '',
+        costVisible: Boolean(
+          kr && cost.scrollHeight <= cost.clientHeight + 1
+          && inView(kr) && inBox(kr, cr) && costHit && cost.contains(costHit)
+        ),
+        pickVisible: Boolean(br && inView(br) && pickHit && pick.contains(pickHit)),
         overflowX: document.documentElement.scrollWidth - window.innerWidth,
       }});
     }})()"""
+    probes: dict[str, dict[str, Any]] = {}
     try:
-        dom, _ = await picture.capture(
-            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}",
-            tmp_path / "phone-comparison-detail",
-            size=(390, 844),
-            wait=wait,
-        )
+        for label, size in (("phone", (390, 844)), ("tablet", (1024, 768))):
+            dom, _ = await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}",
+                tmp_path / f"{label}-comparison-detail",
+                size=size,
+                wait=wait,
+            )
+            probes[label] = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
     finally:
         server.close()
         if channel.timer:
@@ -33243,14 +33296,22 @@ async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_p
             task.cancel()
         daemon.log.db.close()
 
-    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
-    assert got["text"] == long_detail
-    assert got["subHidden"] is True
-    assert got["hasDetailFold"] is False
-    assert got["unclipped"] is True, got
-    assert got["overflowY"] == "visible", got
-    assert got["lineClamp"] == "none", got
-    assert got["tailLine"] >= 5, got
-    assert got["tailInside"] is True, got
-    assert got["tailHit"] is True, got
-    assert got["overflowX"] <= 1, got
+    for label, want_sub_hidden in (("phone", True), ("tablet", False)):
+        got = probes[label]
+        assert got["text"] == long_detail, (label, got)
+        assert got["subHidden"] is want_sub_hidden, (label, got)
+        assert got["hasDetailFold"] is False, (label, got)
+        assert got["unclipped"] is True, (label, got)
+        assert got["overflowY"] == "visible", (label, got)
+        assert got["overflowWrap"] == "anywhere", (label, got)
+        assert got["lineClamp"] == "none", (label, got)
+        assert got["tailLine"] >= 5, (label, got)
+        assert got["tailInside"] is True, (label, got)
+        assert got["tailHit"] is True, (label, got)
+        assert got["tokenWrapped"] is True, (label, got)
+        assert got["pContained"] is True, (label, got)
+        assert got["cardContained"] is True, (label, got)
+        assert got["costText"] == f"Trade-off: {cost_text}", (label, got)
+        assert got["costVisible"] is True, (label, got)
+        assert got["pickVisible"] is True, (label, got)
+        assert got["overflowX"] <= 1, (label, got)
