@@ -471,20 +471,7 @@ function syncControlsLock(allowRestore = false) {
   if (locked) {
     if (!controlsWereLocked) captureFocusForLock();
     controlsWereLocked = true;
-  }
-  const headerLeft = $('.ds-header-left', root);
-  if (headerLeft) headerLeft.inert = locked;
-  const handoff = $('[data-deferred-handoff]', root);
-  if (handoff) handoff.inert = locked;
-  const nav = $('#ds-nav', root);
-  if (nav) nav.inert = locked;
-  const main = $('#main', root);
-  const keepMainFocusable = locked && !document.hidden
-    && Boolean(view && !switching && pendingReturn && findPendingReturn(main, activeDecisionContext()));
-  if (main) main.inert = locked && Boolean(view && !switching) && !keepMainFocusable;
-  if (locked) {
-    for (const el of root.querySelectorAll('button, input, textarea, select')) {
-      if (el.matches('[data-retry-stream]')) continue;
+    for (const el of root.querySelectorAll('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')) {
       if (!el.disabled) {
         el.disabled = true;
         el.dataset.dsLocked = '1';
@@ -1015,7 +1002,7 @@ function closeLeadCitation(decId) {
 }
 
 function probeStreamSnapshot(params) {
-  if (controlsLocked() || reloading) return Promise.resolve(null);
+  if ((typeof document !== 'undefined' && document.hidden) || reloading) return Promise.resolve(null);
   return new Promise((resolve) => {
     const qs = new URLSearchParams(params);
     const source = new EventSource(`/stream?${qs}`);
@@ -1043,7 +1030,7 @@ function probeStreamSnapshot(params) {
 }
 
 async function resolveUnknownItem(id) {
-  if (!id || controlsLocked() || reloading) return null;
+  if (!id || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
   const seqAtStart = switchSeq;
   const resolvedCite = resolvedCitations.get(id);
   const existingCite = view?.citations?.[id] ?? (resolvedCite?.cached ? null : resolvedCite?.cite ?? null);
@@ -1054,7 +1041,7 @@ async function resolveUnknownItem(id) {
   let probeFailed = false;
   const liveDrives = new Set(!refreshing && view?.drive != null ? [view.drive] : []);
   const aboutView = await probeStreamSnapshot({ about: id });
-  if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
+  if (switchSeq !== seqAtStart || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
   if (aboutView) {
     if (aboutView.drive != null) liveDrives.add(aboutView.drive);
     const alias = laneAliasBaseFromView(aboutView, id);
@@ -1069,11 +1056,11 @@ async function resolveUnknownItem(id) {
 
   const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
   for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
-    if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
+    if (switchSeq !== seqAtStart || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const snap = await probeStreamSnapshot({ drive: d.id });
-    if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
+    if (switchSeq !== seqAtStart || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
     if (!snap) { probeFailed = true; continue; }
     liveDrives.add(d.id);
     const alias = laneAliasBaseFromView(snap, id);
@@ -1801,7 +1788,6 @@ function clearPendingReturn() {
   if (!pendingReturn) return;
   pendingReturn = null;
   markReturnPending(false);
-  if (controlsLocked()) syncControlsLock(false);
 }
 
 function findReturnTarget(scope, pending) {
@@ -1869,7 +1855,6 @@ function restoreReturnTarget(main, ctx) {
     && pendingPreviewTargetStatus(pendingPreviewRestore, ctx) === 'match'
   );
   if (locked) {
-    if (main.inert) main.inert = false;
     provisionalReturnEl = target;
     restoringReturnFocus = true;
     try { target.focus({ preventScroll: true }); } finally { restoringReturnFocus = false; }
@@ -2822,7 +2807,7 @@ function renderBody() {
   }
   if (ctx?.loadingItem) {
     appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
-    if (!controlsLocked() && fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null && fetchedItems.get(ctx.loadingItem) !== 'error') {
+    if (!(typeof document !== 'undefined' && document.hidden) && fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null && fetchedItems.get(ctx.loadingItem) !== 'error') {
       fetchItem(ctx.loadingItem);
     }
     return;
@@ -3030,7 +3015,7 @@ function streamAtOrPast(rev, streamSeq, streamDec, open = false) {
 }
 
 async function fetchItem(id, force = false) {
-  if (!id || controlsLocked() || reloading) return null;
+  if (!id || (typeof document !== 'undefined' && document.hidden) || reloading) return null;
   const existing = fetchedItems.get(id);
   const danglingAlias = Boolean(
     existing?.aliasOf && !(
@@ -3875,12 +3860,12 @@ document.addEventListener('toggle', (event) => {
 }, true);
 
 document.addEventListener('cc-open', (event) => {
-  if (controlsLocked()) return;
+  if (document.hidden) return;
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
 document.addEventListener('pointerover', (event) => {
-  if (controlsLocked()) return;
+  if (document.hidden) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -3890,7 +3875,7 @@ document.addEventListener('pointerout', (event) => {
 });
 
 document.addEventListener('focusin', (event) => {
-  if (controlsLocked()) return;
+  if (document.hidden) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -3900,7 +3885,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 function switchDrive(targetDrive) {
-  if (controlsLocked()) return;
+  if (document.hidden || reloading) return;
   evidenceNavSeq += 1;
   clearPendingReturn();
   pinnedBarePreview = null;
@@ -4081,8 +4066,12 @@ document.addEventListener('click', (event) => {
     retryStream();
     return;
   }
-  if (controlsLocked()) {
+  if (document.hidden) {
     if (event.target.closest('a[href], summary, button, input, textarea, select')) event.preventDefault();
+    return;
+  }
+  if (controlsLocked() && event.target.closest('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')) {
+    event.preventDefault();
     return;
   }
   const navLink = event.composedPath?.().find((n) => n instanceof Element && n.matches?.('a[href]'))
@@ -4267,7 +4256,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
-  if (controlsLocked()) return;
+  if (document.hidden) return;
   clearPendingReturn();
   if (appletPreview.handleAppletInput(event, previewStore)) return;
   if (event.target.matches('.ds-switcher-filter')) {
@@ -4337,19 +4326,15 @@ document.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (controlsLocked()) {
-    if (!document.hidden && !reloading && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat && !$('dialog[open]') && event.key === 'r') {
-      event.preventDefault();
-      retryStream();
-      return;
-    }
-    if (event.key === 'Enter' || event.key === ' ') {
-      const origin = event.composedPath?.()[0] ?? event.target;
-      if (!(origin instanceof Element && origin.closest('[data-retry-stream]'))) event.preventDefault();
-    }
+  if (typeof document !== 'undefined' && document.hidden) {
+    if (event.key === 'Enter' || event.key === ' ') event.preventDefault();
     return;
   }
   const origin = event.composedPath?.()[0] ?? event.target;
+  if (controlsLocked() && (event.key === 'Enter' || event.key === ' ') && origin instanceof Element && origin.closest('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')) {
+    event.preventDefault();
+    return;
+  }
   if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     syncHeaderOffset();
     tabFocusPending = true;
@@ -4413,7 +4398,10 @@ document.addEventListener('keydown', (event) => {
   if (editable) {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       const form = editable.closest('form');
-      if (form) { event.preventDefault(); form.requestSubmit(); }
+      if (form) {
+        event.preventDefault();
+        if (!controlsLocked()) form.requestSubmit();
+      }
     }
     return;
   }
@@ -4450,7 +4438,7 @@ document.addEventListener('keydown', (event) => {
     switchDrive(switching.fromDrive);
     return;
   }
-  if (event.key === 'r' && (switching || !view || refreshing)) {
+  if (event.key === 'r' && (switching || !view || refreshing || controlsLocked())) {
     event.preventDefault();
     retryStream();
     return;
@@ -4464,6 +4452,7 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'u') {
+    if (controlsLocked()) return;
     const ctx = activeDecisionContext();
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id, ctx.item) : null;
