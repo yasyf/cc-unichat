@@ -3468,10 +3468,19 @@ const hasBoundRows = (page) => Boolean(
 );
 
 function markStalePages(patch, isSnapshot) {
+  const dropPendingPage = (pid) => {
+    fetchedItems.delete(pid);
+    stalePages.delete(pid);
+    itemFetchSeq.delete(pid);
+    const controller = itemFetchControllers.get(pid);
+    if (controller) {
+      itemFetchControllers.delete(pid);
+      controller.abort();
+    }
+  };
   for (const [pid, val] of Object.entries(patch?.pages ?? {})) {
     if (val === null || val?.rows) {
-      fetchedItems.delete(pid);
-      stalePages.delete(pid);
+      dropPendingPage(pid);
     } else if (fetchedItems.get(pid) === false || fetchedItems.get(pid) === 'error') {
       fetchedItems.delete(pid);
     } else if (fetchedItems.has(pid)) {
@@ -3479,6 +3488,14 @@ function markStalePages(patch, isSnapshot) {
       const raw = fetchedItems.get(pid);
       const existing = raw?.aliasOf ? fetchedItems.get(raw.aliasOf) : raw;
       if (existing?.kind === 'page') existing._stale = true;
+    }
+  }
+  if (isSnapshot) {
+    for (const pid of new Set([...fetchedItems.keys(), ...itemFetchSeq.keys()])) {
+      if (!pid.startsWith('page-') || (view?.pages && pid in view.pages)) continue;
+      if (itemFetchSeq.has(pid) || fetchedItems.get(pid) === null || fetchedItems.get(pid)?.kind === 'page') {
+        dropPendingPage(pid);
+      }
     }
   }
   for (const [pid, item] of [...fetchedItems]) {
@@ -3490,7 +3507,7 @@ function markStalePages(patch, isSnapshot) {
     }
   }
   if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
-  for (const [pid, item] of fetchedItems) {
+  for (const [pid, item] of [...fetchedItems]) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
     if ((item === false || item === 'error') && isSnapshot) fetchedItems.delete(pid);
     else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) {
@@ -3546,6 +3563,17 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     || (isSnapshot && !(view.decisions && id in view.decisions))
   );
   if (isSnapshot) resolvedCitations.clear();
+  for (const id of [...itemFetchSeq.keys()]) {
+    if (!/^(?:dec-|[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?@)/i.test(id)) continue;
+    if (!isDroppedDecision(id) || !isCaughtUp(id)) continue;
+    fetchedItems.delete(id);
+    itemFetchSeq.delete(id);
+    const controller = itemFetchControllers.get(id);
+    if (controller) {
+      itemFetchControllers.delete(id);
+      controller.abort();
+    }
+  }
   for (const [id, item] of [...fetchedItems]) {
     if (item === false && isSnapshot) {
       fetchedItems.delete(id);
