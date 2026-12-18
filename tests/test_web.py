@@ -32774,19 +32774,25 @@ console.log(JSON.stringify({
     assert "<dt>Memory</dt><dd>Buffer pool 48 MiB</dd>" in card
     assert "<td>Warm relay</td><td>Primary relay Delay: 7 s</td><td>Buffer pool 48 MiB</td>" in card
     assert "<td>Cold spool</td><td>Disk queue Delay: 19 s</td><td>Spool file 92 MiB</td>" in card
-    assert '<h1 class="ds-question">Choose relay mode</h1>' in card
-    assert "Hidden subtitle" not in card and "Hidden col" not in card and "Hidden row" not in card
-    assert "Recommended:</strong> Warm relay — Keep latency flat</div>" in card
-    assert "Hidden reason" not in card
+    assert re.findall(r'<h1 class="ds-question">(.*?)</h1>', card, re.S) == ["Choose relay mode"]
+    assert re.findall(r"<th>(.*?)</th>", card, re.S) == ["Option", "Delay", "Memory"]
+    assert re.findall(r"<tr><td>(.*?)</td>", card, re.S) == ["Warm relay", "Cold spool"]
+    assert re.findall(r'<div class="ds-rec-banner">(.*?)</div>', card, re.S) == [
+        "<strong>Recommended:</strong> Warm relay — Keep latency flat"
+    ]
     assert 'data-value="Warm relay"' in card
 
     spot, drawer = got["spotHtml"], got["drawerHtml"]
+    assert re.findall(r'<h1 class="ds-question">(.*?)</h1>', spot, re.S) == ["Choose relay mode"]
     assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in spot
     assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in spot
-    assert "Recommended — Keep latency flat</span>" in spot and "Hidden reason" not in spot
+    assert re.findall(r'<span class="recommendation">(.*?)</span>', spot, re.S) == ["Recommended — Keep latency flat"]
     assert 'data-value="Warm relay"' in spot
     assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in drawer
     assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in drawer
+    assert re.findall(r'<span class="recommendation">(.*?)</span>', drawer, re.S) == [
+        "Recommended — Keep latency flat"
+    ]
     assert '<span class="choice-detail">Disk queue Delay: 19 s</span>' in drawer
     assert '<strong>Costs:</strong> Spool file <button type="button" class="cite-link"' in drawer
     assert 'data-cite-id="ruling-m1" aria-haspopup="dialog">92 MiB</button></span>' in drawer
