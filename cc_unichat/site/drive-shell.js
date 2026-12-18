@@ -2392,7 +2392,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows) {
+  if (!(typeof document !== 'undefined' && document.hidden) && !reloading && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -3165,7 +3165,7 @@ async function fetchItem(id, force = false) {
 
 async function recheckDecision(decId) {
   const rec = receipts.get(decId);
-  if (controlsLocked() || !rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
+  if ((typeof document !== 'undefined' && document.hidden) || reloading || !rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
   rec.checking = true;
   rec.checkFailed = false;
   render();
@@ -3179,7 +3179,7 @@ async function recheckDecision(decId) {
     maybeReload();
     return row;
   }
-  const cancelled = switchSeq !== seqBefore || controlsLocked() || reloading || Boolean(itemFetchSeq.get(decId));
+  const cancelled = switchSeq !== seqBefore || (typeof document !== 'undefined' && document.hidden) || reloading || Boolean(itemFetchSeq.get(decId));
   if (row?.kind === 'decision') {
     rec.checkedOpen = true;
     rec.checkFailed = false;

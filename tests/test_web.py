@@ -20852,7 +20852,12 @@ async def test_drive_shell_drops_focused_link_on_href_change_and_keeps_unchanged
             *,
             wait_nav: str | None = None,
         ) -> dict[str, Any]:
-            await _cdp_poll(devtools, session, '!document.querySelector("#main").inert', f"{name}-fresh")
+            await _cdp_poll(
+                devtools,
+                session,
+                '!document.querySelector("[data-retry-stream]") && !document.querySelector(".ds-state-refresh")',
+                f"{name}-fresh",
+            )
             focused_before = await focus_link(selector, "__oldLink")
             clicks_before = int(await devtools.evaluate("window.__extClicks.length", session))
             await on_changed()
@@ -31013,6 +31018,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await press_key(phone, " ", "Space", 32, " ")
         await press_key(phone, "1", "Digit1", 49, "1")
         await press_key(phone, "u", "KeyU", 85, "u")
+        await wait_js(phone, "Boolean(document.querySelector('.ds-detail-fold > summary'))", "phone-f1-cache-evidence")
         result["f1CachedUi"] = await devtools.evaluate(
             """(() => {
               const fold = document.querySelector('.ds-detail-fold');
@@ -31448,6 +31454,18 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             {"kind": "options", "options": [{"label": "Rotate"}, {"label": "Retain"}]},
         ],
     }
+    task_a = next(t.id for t in daemon.state.of(Task) if t.ask == d_a)
+    run_a = next(r.id for r in daemon.state.of(Run) if r.about == task_a)
+    pr_a = "org/juniper#41"
+    daemon.submit("change.reported", pr_a, {"run": run_a, "head": H1})
+    daemon.submit(
+        "change.read",
+        pr_a,
+        {"asked": H1, "head": H1, **READ, "title": "feat: Trim juniper cache", "branch": "juniper-trim"},
+    )
+    daemon.submit("change.graded", pr_a, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+    pr_app = daemon.state[pr_a].approval
+    assert pr_app is not None and daemon.state[pr_app].open
 
     daemon.submit("owner.said", "web/db", {"text": "Spruce ledger"})
     d_b = f"ask-{daemon.state.seq}"
@@ -31488,6 +31506,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     hold_cached_init = False
     b_switch_opened = asyncio.Event()
     release_b_snapshot = asyncio.Event()
+    send_b_answered = asyncio.Event()
     live_a_opened = asyncio.Event()
     drop_live_a = asyncio.Event()
     a_retry_opened = asyncio.Event()
@@ -31528,6 +31547,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         after: int,
         opened: asyncio.Event,
         release: asyncio.Event,
+        follow: asyncio.Event | None = None,
     ) -> None:
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
@@ -31539,6 +31559,9 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         if await wait_gate(reader, release):
             writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), drive_id), after))
             await writer.drain()
+            if follow is not None and await wait_gate(reader, follow):
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), drive_id), after))
+                await writer.drain()
             await wait_eof(reader)
 
     async def wrapped_stream(
@@ -31549,7 +31572,9 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         if hold_b_switch and f"drive={d_b}" in query:
             hold_b_switch = False
             b_switch_queries.append(query)
-            await send_held_stream(reader, writer, d_b, 901, after, b_switch_opened, release_b_snapshot)
+            await send_held_stream(
+                reader, writer, d_b, 901, after, b_switch_opened, release_b_snapshot, send_b_answered
+            )
             return
         if hold_live_a_for_drop and f"drive={d_a}" in query:
             hold_live_a_for_drop = False
@@ -31766,6 +31791,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         hold_b_switch = True
         b_switch_opened.clear()
         release_b_snapshot.clear()
+        send_b_answered.clear()
         await click_sel(".ds-switcher .drive-trigger", "open-switcher-b")
         es_before_b = await devtools.evaluate("({ ...window.__es })", session)
         await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_b}"]', "switch-live-a-to-cached-b")
@@ -31785,6 +31811,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         hold_b_switch = True
         b_switch_opened.clear()
         release_b_snapshot.clear()
+        send_b_answered.clear()
         await click_sel("[data-retry-stream]", "retry-b-switch")
         await asyncio.wait_for(b_switch_opened.wait(), timeout=6.0)
         await wait_js(f"window.__es.messages >= {msgs_before_b_retry + 1}", "switch-b-retry-non-snapshot")
@@ -31819,6 +31846,17 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             f" ? document.querySelector('[data-key=\"receipt-{dec_b}\"]').textContent.trim() : ''",
             "switch-b-fresh-saved",
         )
+        send_b_answered.set()
+        await wait_js(
+            "(() => {"
+            f"  const raw = localStorage.getItem('ccu:drive-shell:v1:live:{d_b}');"
+            "  const v = raw && JSON.parse(raw)?.view;"
+            f"  const d = v?.decisions?.[{json.dumps(dec_b)}];"
+            "  return Boolean(d && d.open === false && d.answer === 'Compact'"
+            f"    && !(v?.queue ?? []).some((q) => q.id === {json.dumps(dec_b)}));"
+            "})()",
+            "switch-b-post-answer-cached",
+        )
 
         # 3. Ordinary stream failure on live drive A locks writes and keeps reading/Retry usable until fresh snapshot.
         hold_live_a_for_drop = True
@@ -31832,11 +31870,29 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Keep\"]:not([disabled])'))",
             "live-a-for-error-ready",
         )
+        focused_before_lock = bool(
+            await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector('[data-answer="{dec_a}"][data-value="Keep"]');
+                  btn?.focus({{ preventScroll: true }});
+                  return document.activeElement === btn;
+                }})()""",
+                session,
+            )
+        )
         errors_before_drop = await devtools.evaluate("window.__es.errors", session)
         daemon.submit("decide", d_a, {"replaces": dec_a, "doc": doc_a_fresh})
         drop_live_a.set()
         await wait_js(f"window.__es.errors >= {errors_before_drop + 1}", "live-a-stream-error")
         await devtools.evaluate(raf2, session)
+        await press_key("Enter", "Enter", 13, "\r")
+        await press_key(" ", "Space", 32, " ")
+        await devtools.evaluate(raf2, session)
+        result["errorFocusedBeforeLock"] = {
+            "focused": focused_before_lock,
+            "acts": list(acts),
+            "answer": daemon.state[dec_a].answer,
+        }
 
         err_a = await lock_snapshot(dec_a, "Keep")
         result["errorBeforeFresh"] = err_a
@@ -31900,9 +31956,41 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["cachedInitActsWhileLocked"] = list(acts)
         result["cachedInitDecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
+        await click_sel(f'li[data-key="nav-{pr_app}"] a.ds-nav-item', "nav-pr-locked-1280")
+        pr_btn_sel = f'[data-answer="{pr_app}"][data-value="Merge"][data-head="{H1}"]'
+        await wait_js(f"Boolean(document.querySelector({json.dumps(pr_btn_sel)}))", "pr-merge-visible-locked-1280")
+        await devtools.evaluate(raf2, session)
+        pr_snap = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector({json.dumps(pr_btn_sel)});
+              btn?.scrollIntoView({{ block: 'center' }});
+              const r = btn?.getBoundingClientRect();
+              return {{
+                disabled: Boolean(btn?.disabled),
+                rect: r && r.width > 0 && r.height > 0
+                  ? {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }} : null,
+              }};
+            }})()""",
+            session,
+        )
+        assert pr_snap["rect"] is not None
+        await mouse_click(pr_snap["rect"]["x"], pr_snap["rect"]["y"])
+        await devtools.evaluate(f"document.querySelector({json.dumps(pr_btn_sel)})?.click(); true", session)
+        await press_key("Enter", "Enter", 13, "\r")
+        await press_key(" ", "Space", 32, " ")
+        await press_key("a", "KeyA", 65, "a")
+        await devtools.evaluate(raf2, session)
+        result["prLocked1280"] = {
+            "disabled": pr_snap["disabled"],
+            "acts": list(acts),
+            "answer": daemon.state[pr_app].answer,
+            "tap": daemon.state[pr_a].tap,
+        }
+
         hold_b_switch = True
         b_switch_opened.clear()
         release_b_snapshot.clear()
+        send_b_answered.clear()
         await click_sel(".ds-switcher .drive-trigger", "open-switcher-leave-stale-1280")
         await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_b}"]', "leave-stale-a-for-b-1280")
         await asyncio.wait_for(b_switch_opened.wait(), timeout=6.0)
@@ -32025,7 +32113,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             size=(1280, 720),
         )
     finally:
-        for ev in (release_b_snapshot, drop_live_a, release_a_retry, release_cached_init, finish):
+        for ev in (release_b_snapshot, send_b_answered, drop_live_a, release_a_retry, release_cached_init, finish):
             ev.set()
         for s in list(streams):
             s.close()
@@ -32074,6 +32162,11 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     assert "Compact" in result["switchFreshSaved"]
     assert daemon.state[dec_b].answer == "Compact"
 
+    assert result["errorFocusedBeforeLock"] == {
+        "focused": True,
+        "acts": [(f"answer:{dec_b}", "Compact")],
+        "answer": None,
+    }
     assert_locked(result["errorBeforeFresh"], "Keep mirror cache?")
     assert_locked_ui(result["errorLockedUi"])
     assert result["errorActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
@@ -32094,6 +32187,12 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     assert_locked_ui(result["cachedInitLockedUi"])
     assert result["cachedInitActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["cachedInitDecAAnswerWhileLocked"] is None
+    assert result["prLocked1280"] == {
+        "disabled": True,
+        "acts": [(f"answer:{dec_b}", "Compact")],
+        "answer": None,
+        "tap": None,
+    }
     assert result["leaveStale1280ActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["leaveStale1280DecBAnswerWhileLocked"] == "Compact"
     assert result["leaveStale1280"]["driveCurrent"] == "Spruce ledger"
