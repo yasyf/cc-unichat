@@ -33208,6 +33208,98 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
                 session,
             )
 
+        async def inspect_phone_layout(fold_sel: str) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(() => {{
+                  const fold = document.querySelector({json.dumps(fold_sel)});
+                  const summary = fold?.querySelector(':scope > summary');
+                  const note = fold?.querySelector('.ds-evidence-stale');
+                  const fr = fold?.getBoundingClientRect();
+                  const sr = summary?.getBoundingClientRect();
+                  const nr = note?.getBoundingClientRect();
+                  const fcs = fold ? getComputedStyle(fold) : null;
+                  const scs = summary ? getComputedStyle(summary) : null;
+                  const ncs = note ? getComputedStyle(note) : null;
+                  const after = summary ? getComputedStyle(summary, '::after') : null;
+                  const bw = after ? parseFloat(after.width) : 0;
+                  const bh = after ? parseFloat(after.height) : 0;
+                  const noteVis = Boolean(
+                    note
+                    && (typeof note.checkVisibility !== 'function'
+                      || note.checkVisibility({{ opacityProperty: true, visibilityProperty: true }}))
+                    && nr && nr.width > 0 && nr.height > 0
+                  );
+                  const noteRects = (() => {{
+                    if (!note || !noteVis) return [];
+                    const range = document.createRange();
+                    range.selectNodeContents(note);
+                    return [...range.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
+                  }})();
+                  return {{
+                    innerWidth: window.innerWidth,
+                    docOverflowX: document.documentElement.scrollWidth > window.innerWidth,
+                    bodyOverflowX: document.body.scrollWidth > window.innerWidth,
+                    foldInViewportX: Boolean(
+                      fr && fr.width > 0 && fr.left >= 0 && fr.right <= window.innerWidth + 0.5
+                    ),
+                    foldNoClip: Boolean(
+                      fold && fcs
+                      && fold.scrollWidth <= fold.clientWidth + 1
+                      && fold.scrollHeight <= fold.clientHeight + 1
+                      && fcs.overflowX === 'visible' && fcs.overflowY === 'visible'
+                    ),
+                    summaryVisible: Boolean(
+                      summary
+                      && (typeof summary.checkVisibility !== 'function'
+                        || summary.checkVisibility({{ opacityProperty: true, visibilityProperty: true }}))
+                      && sr && sr.width > 0 && sr.height > 0
+                    ),
+                    summaryInViewportX: Boolean(
+                      sr && fr
+                      && sr.left >= 0 && sr.right <= window.innerWidth + 0.5
+                      && sr.left >= fr.left - 0.5 && sr.right <= fr.right + 0.5
+                    ),
+                    summaryNoClip: Boolean(
+                      summary && scs
+                      && summary.scrollWidth <= summary.clientWidth + 1
+                      && summary.scrollHeight <= summary.clientHeight + 1
+                      && scs.overflowX === 'visible' && scs.overflowY === 'visible'
+                    ),
+                    badgeContent: after?.content ?? '',
+                    badgeVisible: Boolean(
+                      after && after.content && after.content !== 'none'
+                      && after.display !== 'none' && after.visibility === 'visible'
+                      && parseFloat(after.opacity) > 0 && bw > 0 && bh > 0
+                    ),
+                    badgeFontSize: after ? parseFloat(after.fontSize) : 0,
+                    badgeFitsSummary: Boolean(sr && bw > 0 && bh > 0 && bw <= sr.width + 1 && bh <= sr.height + 1),
+                    noteInViewportX: Boolean(
+                      nr && fr && nr.width > 0 && nr.height > 0
+                      && nr.left >= 0 && nr.right <= window.innerWidth + 0.5
+                      && nr.left >= fr.left - 0.5 && nr.right <= fr.right + 0.5
+                    ),
+                    noteNoClip: Boolean(
+                      note && ncs
+                      && note.scrollWidth <= note.clientWidth + 1
+                      && note.scrollHeight <= note.clientHeight + 1
+                      && ncs.overflowX === 'visible' && ncs.overflowY === 'visible'
+                    ),
+                    noteWraps: Boolean(ncs && ncs.whiteSpace === 'normal' && ncs.textOverflow !== 'ellipsis'),
+                    noteFontSize: ncs ? parseFloat(ncs.fontSize) : 0,
+                    noteLineHeight: ncs ? parseFloat(ncs.lineHeight) : 0,
+                    noteLineCount: noteRects.length,
+                    noteTextInside: Boolean(
+                      nr && noteRects.length > 0 && noteRects.every((r) => (
+                        r.left >= 0 && r.right <= window.innerWidth + 0.5
+                        && r.left >= nr.left - 1 && r.right <= nr.right + 1
+                        && r.top >= nr.top - 1 && r.bottom <= nr.bottom + 1
+                      ))
+                    ),
+                  }};
+                }})()""",
+                session,
+            )
+
         # 1. Seed localStorage cache for drive, then leave page.
         nav = await devtools.call("Page.navigate", {"url": url}, session)
         await devtools.loaded(nav["loaderId"])
@@ -33408,6 +33500,93 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         )
         await devtools.evaluate(raf2, session)
         result["noBodyError"] = await inspect_fold(".ds-detail-fold", dec_nobod, "__regSum", "__regCc")
+
+        # 6. Phone width (390x844): closed-fold badge and wrapped open refresh/failure notice within viewport.
+        blank_phone = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank_phone["loaderId"])
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+            session,
+        )
+        phone_nav = await devtools.call(
+            "Page.navigate",
+            {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec_reg}?drive={d1}"},
+            session,
+        )
+        await devtools.loaded(phone_nav["loaderId"])
+        await wait_js(
+            "!document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"]:not([disabled])'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))"
+            " && !document.querySelector('.ds-detail-fold')?.open"
+            " && !document.querySelector('.ds-detail-fold')?.classList.contains('stale')"
+            " && !document.querySelector('.ds-evidence-stale')"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Third birch ledger note.')"
+            " && window.innerWidth === 390",
+            "phone-reg-initial-closed",
+        )
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "phone-reg-hidden")
+        daemon.submit(
+            "page",
+            dec_reg,
+            {
+                "page": f"page-{dec_reg}",
+                "title": "Keep birch ledger?",
+                "blocks": [{"kind": "text", "text": "Fourth birch ledger note."}],
+            },
+        )
+        hold_snap = True
+        snap_opened.clear()
+        release_snap.clear()
+        hold_reg_get2 = True
+        fail_reg_get2 = True
+        reg_get2_started.clear()
+        release_reg_get2.clear()
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js("!document.hidden", "phone-reg-shown")
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"]:not([disabled])'))",
+                "phone-reg-unlocked",
+            )
+            await asyncio.wait_for(reg_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["phoneClosedStale"] = {
+                **await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc"),
+                **await inspect_phone_layout(".ds-detail-fold"),
+            }
+            await click_sel(".ds-detail-fold > summary", "phone-open-stale-fold")
+            await wait_js(
+                "Boolean(document.querySelector('.ds-detail-fold')?.open)"
+                " && (document.querySelector('.ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refreshing')",
+                "phone-reg-open-refreshing",
+            )
+            await devtools.evaluate(raf2, session)
+            result["phoneOpenRefreshing"] = {
+                **await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc"),
+                **await inspect_phone_layout(".ds-detail-fold"),
+            }
+            release_reg_get2.set()
+            await wait_js(
+                "(document.querySelector('.ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refresh did not complete')",
+                "phone-reg-open-failed",
+            )
+            await devtools.evaluate(raf2, session)
+            result["phoneOpenFailure"] = {
+                **await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc"),
+                **await inspect_phone_layout(".ds-detail-fold"),
+            }
+        finally:
+            await devtools.evaluate("window.__restoreTimers()", session)
         return json.dumps(result), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -33494,6 +33673,29 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     nb = result["noBodyError"]
     assert nb["hasFold"] is False and nb["noteVisible"] is True and nb["noteState"] == "error"
     assert "could not be loaded" in nb["noteText"].lower()
+
+    p_closed = result["phoneClosedStale"]
+    assert p_closed["innerWidth"] == 390 and p_closed["docOverflowX"] is False and p_closed["bodyOverflowX"] is False
+    assert p_closed["retryPresent"] is False and p_closed["pickPresent"] is True and p_closed["pickDisabled"] is False
+    assert p_closed["foldOpen"] is False and p_closed["foldState"] == "stale" and p_closed["noteVisible"] is False
+    assert p_closed["foldInViewportX"] is True and p_closed["foldNoClip"] is True
+    assert p_closed["summaryVisible"] is True and p_closed["summaryInViewportX"] is True
+    assert p_closed["summaryNoClip"] is True
+    assert p_closed["badgeVisible"] is True and p_closed["badgeContent"] == '"May be outdated"'
+    assert p_closed["badgeFontSize"] >= 11 and p_closed["badgeFitsSummary"] is True
+
+    for key, phrase in (("phoneOpenRefreshing", "refreshing"), ("phoneOpenFailure", "refresh did not complete")):
+        p_open = result[key]
+        assert p_open["innerWidth"] == 390 and p_open["docOverflowX"] is False and p_open["bodyOverflowX"] is False
+        assert p_open["retryPresent"] is False and p_open["pickPresent"] is True and p_open["pickDisabled"] is False
+        assert p_open["foldOpen"] is True and p_open["foldState"] == "stale"
+        assert p_open["foldInViewportX"] is True and p_open["foldNoClip"] is True
+        assert p_open["noteVisible"] is True and p_open["noteState"] == "stale"
+        assert "may be outdated" in p_open["noteText"].lower() and phrase in p_open["noteText"].lower()
+        assert p_open["noteInViewportX"] is True and p_open["noteNoClip"] is True
+        assert p_open["noteWraps"] is True and p_open["noteFontSize"] >= 12 and p_open["noteLineHeight"] >= 15
+        assert p_open["noteLineCount"] >= 1 and p_open["noteTextInside"] is True
+        assert "Third birch ledger note." in p_open["shadowText"]
 
 
 @pytest.mark.anyio
