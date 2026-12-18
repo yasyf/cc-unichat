@@ -28704,7 +28704,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
             await press(f"document.querySelector({json.dumps(ans_link)})", f"{name}-1a-classic")
             await wait_classic(f"Lantern log {name}", f"{name}-1a-classic-loaded")
             daemon.submit("decision.answered", fx["dec_ans_a"], {"answer": "Every 30s", "source": "slack"})
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bare_answered = await _cdp_poll(
                 devtools,
                 session,
@@ -28730,7 +28730,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
             await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await wait_classic(f"Lantern log {name}", f"{name}-1c-classic")
             hidden_ids.add(fx["dec_ans_a"])
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bare_gone = await _cdp_poll(
                 devtools,
                 session,
@@ -28773,7 +28773,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                     "withdraws": fx["dec_wd_a"],
                 },
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bare_withdrawn = await _cdp_poll(
                 devtools,
                 session,
@@ -28831,7 +28831,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 f"Inspect {{{fx['chg_page']}|Orchard notes}} before picking.",
                 replaces=fx["dec_chg"],
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             changed_card = await _cdp_poll(
                 devtools,
                 session,
@@ -28881,7 +28881,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Set tugboat standby count')",
                 f"{name}-3-dest",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await _cdp_poll(
                 devtools,
                 session,
@@ -28903,11 +28903,11 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 })""",
                 session,
             )
-            await devtools.evaluate("history.forward()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await _cdp_poll(
                 devtools, session, f"location.hash.split('?')[0] === {json.dumps(other_href)}", f"{name}-3-fwd"
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await _cdp_poll(
                 devtools,
                 session,
@@ -28965,7 +28965,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Set tugboat standby count')",
                 f"{name}-4-reloaded",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await _cdp_poll(
                 devtools,
                 session,
@@ -29428,7 +29428,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
             missing_from_proj_ids.add(fx["dec_retry_a"])
             failing_item_ids.add(fx["dec_retry_a"])
             retry_path = f"/api/item/{quote(fx['dec_retry_a'], safe='')}"
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bare_failed = await _cdp_poll(
                 devtools,
                 session,
@@ -29557,7 +29557,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 " && !document.querySelector('.ds-state-refresh')",
                 f"{name}-2a-reloaded",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             sent_back_recent = await _cdp_poll(
                 devtools,
                 session,
@@ -29578,7 +29578,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 }})()""",
                 f"{name}-2a-back-recent",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             await _cdp_poll(
                 devtools,
                 session,
@@ -29586,7 +29586,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')",
                 f"{name}-2a-back-mid",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             sent_back_older = await _cdp_poll(
                 devtools,
                 session,
@@ -29644,7 +29644,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 " && !document.querySelector('.ds-state-refresh')",
                 f"{name}-2b-reloaded",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             newer_edit_back = await _cdp_poll(
                 devtools,
                 session,
@@ -29710,7 +29710,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 " && !document.querySelector('.ds-state-refresh')",
                 f"{name}-2c-reloaded",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             failed_send_back = await _cdp_poll(
                 devtools,
                 session,
@@ -29766,7 +29766,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 extra_text="Extra seabed survey summary.",
                 replaces=fx["dec_inv"],
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             back_add_z_cross = await _cdp_poll(
                 devtools,
                 session,
@@ -29802,7 +29802,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 replaces=fx["dec_inv"],
             )
             channel.flush()
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             back_add_z_same = await _cdp_poll(
                 devtools,
                 session,
@@ -30066,7 +30066,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 " && !document.querySelector('.ds-state-refresh')",
                 f"{name}-4b-reloaded",
             )
-            await devtools.evaluate("history.back()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             app_back_changed = await _cdp_poll(
                 devtools,
                 session,
