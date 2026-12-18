@@ -2209,7 +2209,7 @@ async def test_dashboard_actual_print_media_and_pdf_suppress_nav_and_preserve_sc
     tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pinned = json.loads((picture.SITE / "package.json").read_text())["dependencies"]["cc-ui"]
-    assert pinned.endswith("#v0.6.5")
+    assert pinned.endswith("#v0.6.6")
     app_css = (picture.SITE / "app.css").read_text()
     assert ".smap.printing" not in app_css and ".smap.printing" not in picture.PAGE
 
