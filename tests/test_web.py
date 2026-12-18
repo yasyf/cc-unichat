@@ -36182,3 +36182,437 @@ def test_drive_shell_fences_pending_reads_across_removals() -> None:
         "stale": False,
     }
     assert got["firedTimers"] == [] and got["pendingTimers"] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_drops_alias_page_after_partial_canonical_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_420.0)
+    daemon.submit("owner.said", "web/hemlock", {"text": "Hemlock vault"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-hemlock", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify hemlock vault", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep hemlock archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Trim"}]}],
+            }
+        },
+    )
+    dec_canon = f"dec-{daemon.state.seq}"
+    canon_page = f"page-{dec_canon}"
+    daemon.submit(
+        "page",
+        dec_canon,
+        {
+            "page": canon_page,
+            "title": "Keep hemlock archive?",
+            "blocks": [{"kind": "text", "text": "Stale canonical archive note."}],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "replaces": dec_canon,
+            "doc": {
+                "title": "Keep hemlock archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Trim"}]}],
+            },
+        },
+    )
+    dec_alias = f"dec-{daemon.state.seq}"
+    alias_page = f"page-{dec_alias}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep poplar index?",
+                "blocks": [{"kind": "options", "options": [{"label": "Hold"}, {"label": "Drop"}]}],
+            }
+        },
+    )
+    dec_ctrl = f"dec-{daemon.state.seq}"
+    ctrl_page = f"page-{dec_ctrl}"
+    daemon.submit(
+        "page",
+        dec_ctrl,
+        {
+            "page": ctrl_page,
+            "title": "Keep poplar index?",
+            "blocks": [{"kind": "text", "text": "Fresh poplar index note."}],
+        },
+    )
+
+    alias_row = web.item_row(daemon.state, alias_page, daemon.now(), daemon.log)
+    assert alias_row is not None and alias_row["kind"] == "page"
+    assert alias_row["id"] == canon_page and alias_row["alias"] == alias_page
+    ctrl_row = web.item_row(daemon.state, ctrl_page, daemon.now(), daemon.log)
+    assert ctrl_row is not None and ctrl_row["kind"] == "page" and ctrl_row["id"] == ctrl_page
+    alias_body = json.dumps(alias_row, default=sorted).encode()
+    ctrl_body = json.dumps(ctrl_row, default=sorted).encode()
+
+    snap = web.project(daemon.state, daemon.now(), d1)
+    snap["decisions"][dec_alias] = snap["decisions"][dec_canon] | {"id": dec_alias}
+    snap["queue"] = [(entry | {"id": dec_alias}) if entry["id"] == dec_canon else entry for entry in snap["queue"]]
+    snap["pages"][alias_page] = snap["pages"][canon_page] | {"id": alias_page}
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    alias_reads = 0
+    ctrl_reads = 0
+    canon_reads = 0
+    hold_alias = True
+    hold_ctrl = True
+    alias_started = asyncio.Event()
+    ctrl_started = asyncio.Event()
+    send_removal = asyncio.Event()
+    release_alias = asyncio.Event()
+    release_ctrl = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wait_gate(reader: asyncio.StreamReader, gate: asyncio.Event) -> bool:
+        eof = asyncio.create_task(reader.read(1))
+        done_wait = asyncio.create_task(finish.wait())
+        gate_wait = asyncio.create_task(gate.wait())
+        try:
+            done, _ = await asyncio.wait({eof, done_wait, gate_wait}, return_when=asyncio.FIRST_COMPLETED)
+            return gate_wait in done and not eof.done() and not finish.is_set()
+        finally:
+            for task in (eof, done_wait, gate_wait):
+                task.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        if f"drive={d1}" in query:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                + channel.snapshot(snap, after)
+            )
+            await writer.drain()
+            if await wait_gate(reader, send_removal):
+                delta_seq = daemon.state.seq + 1
+                delta = json.dumps({"seq": delta_seq, "view": {"pages": {canon_page: None}}})
+                writer.write(f"id: {delta_seq}\ndata: {delta}\n\n".encode())
+                await writer.drain()
+                await wait_gate(reader, finish)
+            return
+        await orig_stream(reader, writer, after, query)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal alias_reads, ctrl_reads, canon_reads, hold_alias, hold_ctrl
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "GET" and path == f"/api/item/{alias_page}":
+            alias_reads += 1
+            if hold_alias:
+                hold_alias = False
+                alias_started.set()
+                if await wait_gate(reader, release_alias):
+                    writer.write(web.response(200, alias_body))
+                    await writer.drain()
+                writer.close()
+                return
+            writer.write(web.response(404, b""))
+            await writer.drain()
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/{ctrl_page}":
+            ctrl_reads += 1
+            if hold_ctrl:
+                hold_ctrl = False
+                ctrl_started.set()
+                if await wait_gate(reader, release_ctrl):
+                    writer.write(web.response(200, ctrl_body))
+                    await writer.drain()
+                writer.close()
+                return
+            writer.write(web.response(200, ctrl_body))
+            await writer.drain()
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/{canon_page}":
+            canon_reads += 1
+            writer.write(web.response(404, b""))
+            await writer.drain()
+            writer.close()
+            return
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = f"""window.__sseMessages = 0;
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {{
+        constructor(...args) {{
+          super(...args);
+          this.addEventListener('message', () => {{ window.__sseMessages += 1; }});
+        }}
+      }};
+      const aliasPath = {json.dumps(f"/api/item/{alias_page}")};
+      const ctrlPath = {json.dumps(f"/api/item/{ctrl_page}")};
+      window.__fetchState = {{ aliasDone: 0, ctrlDone: 0, aliasAborted: false, ctrlAborted: false }};
+      const NativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {{
+        const rawUrl = typeof input === 'string' ? input : input?.url ?? '';
+        const pathname = new URL(rawUrl, location.origin).pathname;
+        const isAlias = pathname === aliasPath;
+        const isCtrl = pathname === ctrlPath;
+        if (!isAlias && !isCtrl) return NativeFetch(input, init);
+        if (init?.signal) {{
+          init.signal.addEventListener('abort', () => {{
+            if (isAlias) window.__fetchState.aliasAborted = true;
+            if (isCtrl) window.__fetchState.ctrlAborted = true;
+          }}, {{ once: true }});
+        }}
+        return NativeFetch(input, init).then((res) => {{
+          const origJson = res.json.bind(res);
+          res.json = () => origJson().finally(() => {{
+            if (isAlias) window.__fetchState.aliasDone += 1;
+            if (isCtrl) window.__fetchState.ctrlDone += 1;
+          }});
+          return res;
+        }});
+      }};
+      let virtualNow = 0;
+      let nextFakeTimer = 1_000_000;
+      let controlFetchClock = true;
+      const fakeTimers = new Map();
+      const NativeSetTimeout = window.setTimeout.bind(window);
+      const NativeClearTimeout = window.clearTimeout.bind(window);
+      window.__advanceTimers = (ms) => {{
+        virtualNow += ms;
+        let fired = 0;
+        for (const [id, entry] of [...fakeTimers]) {{
+          if (entry.at <= virtualNow) {{
+            fakeTimers.delete(id);
+            fired += 1;
+            entry.fn(...entry.args);
+          }}
+        }}
+        return {{ now: virtualNow, fired, pending: fakeTimers.size }};
+      }};
+      window.__restoreTimers = () => {{
+        controlFetchClock = false;
+        for (const [id, entry] of [...fakeTimers]) {{
+          fakeTimers.delete(id);
+          NativeSetTimeout(entry.fn, Math.max(0, entry.at - virtualNow), ...entry.args);
+        }}
+        return true;
+      }};
+      window.setTimeout = (fn, ms = 0, ...args) => {{
+        const delay = Number(ms) || 0;
+        if (!controlFetchClock || delay < 1000) return NativeSetTimeout(fn, ms, ...args);
+        const id = nextFakeTimer++;
+        fakeTimers.set(id, {{ fn, at: virtualNow + delay, args }});
+        return id;
+      }};
+      window.clearTimeout = (id) => {{
+        if (fakeTimers.delete(id)) return;
+        return NativeClearTimeout(id);
+      }};"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+        await devtools.call("Target.activateTarget", {"targetId": target})
+
+        async def wait_js(expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def click_sel(sel: str, label: str) -> None:
+            rect = await wait_js(
+                f"""(() => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0
+                    ? {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }} : null;
+                }})()""",
+                label,
+            )
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": rect["x"], "y": rect["y"], "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        nav = await devtools.call("Page.navigate", {"url": url}, session)
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(alias_started.wait(), timeout=6.0)
+        await asyncio.wait_for(ctrl_started.wait(), timeout=6.0)
+        await wait_js(
+            "window.__sseMessages >= 1"
+            " && (document.querySelector('.ds-evidence-stale')?.textContent?.includes('Loading latest details…')"
+            " ?? false)",
+            "alias-loading-visible",
+        )
+        result["beforeRemovalClock"] = await devtools.evaluate("window.__advanceTimers(1500)", session)
+
+        send_removal.set()
+        await wait_js("window.__sseMessages >= 2", "partial-canonical-removal-delivered")
+        await devtools.evaluate(raf2, session)
+        result["afterRemovalClock"] = await devtools.evaluate("window.__advanceTimers(1500)", session)
+        result["fetchBeforeRelease"] = await devtools.evaluate("window.__fetchState", session)
+
+        release_alias.set()
+        release_ctrl.set()
+        await wait_js(
+            "window.__fetchState.aliasDone >= 1 && window.__fetchState.ctrlDone >= 1",
+            "held-responses-received",
+        )
+        await devtools.evaluate(raf2, session)
+        result["afterReleaseClock"] = await devtools.evaluate("window.__advanceTimers(5000)", session)
+        await devtools.evaluate("window.__restoreTimers()", session)
+        await devtools.evaluate(raf2, session)
+        result["aliasAfter"] = await devtools.evaluate(
+            """(() => ({
+              hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+              hasNotice: Boolean(document.querySelector('.ds-evidence-stale')),
+              shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+              mainText: document.querySelector('#main')?.textContent ?? '',
+              fetchState: window.__fetchState,
+            }))()""",
+            session,
+        )
+
+        await click_sel(f'li[data-key="nav-{dec_ctrl}"] a.ds-nav-item', "nav-ctrl")
+        await wait_js(
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep poplar index?'",
+            "ctrl-selected",
+        )
+        await click_sel(".ds-detail-fold > summary", "open-ctrl-evidence")
+        result["ctrlEvidence"] = await wait_js(
+            "(() => {"
+            "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
+            "  return t.includes('Fresh poplar index note.') ? t : '';"
+            "})()",
+            "ctrl-evidence-rendered",
+        )
+
+        await click_sel(f'li[data-key="nav-{dec_alias}"] a.ds-nav-item', "nav-alias-revisit")
+        await wait_js(
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep hemlock archive?'",
+            "alias-reselected",
+        )
+        await devtools.evaluate(raf2, session)
+        result["aliasRevisit"] = await devtools.evaluate(
+            """(() => ({
+              hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+              hasNotice: Boolean(document.querySelector('.ds-evidence-stale')),
+              shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+              mainText: document.querySelector('#main')?.textContent ?? '',
+            }))()""",
+            session,
+        )
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_alias}?drive={d1}",
+            tmp_path / "alias-partial-canonical-removal",
+            size=(1280, 720),
+        )
+    finally:
+        for ev in (send_removal, release_alias, release_ctrl, finish):
+            ev.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["beforeRemovalClock"] == {"now": 1500, "fired": 0, "pending": 2}
+    assert result["afterRemovalClock"] == {"now": 3000, "fired": 0, "pending": 2}
+    assert result["afterReleaseClock"] == {"now": 8000, "fired": 0, "pending": 0}
+    assert result["fetchBeforeRelease"] == {
+        "aliasDone": 0,
+        "ctrlDone": 0,
+        "aliasAborted": False,
+        "ctrlAborted": False,
+    }
+    assert result["aliasAfter"]["hasFold"] is False
+    assert result["aliasAfter"]["hasNotice"] is False
+    assert "Stale canonical archive note." not in result["aliasAfter"]["shadowText"]
+    assert "Stale canonical archive note." not in result["aliasAfter"]["mainText"]
+    assert "Loading latest details…" not in result["aliasAfter"]["mainText"]
+    assert "Details could not be loaded" not in result["aliasAfter"]["mainText"]
+    assert result["aliasAfter"]["fetchState"] == {
+        "aliasDone": 1,
+        "ctrlDone": 1,
+        "aliasAborted": False,
+        "ctrlAborted": False,
+    }
+    assert "Fresh poplar index note." in result["ctrlEvidence"]
+    assert result["aliasRevisit"]["hasFold"] is False
+    assert result["aliasRevisit"]["hasNotice"] is False
+    assert "Stale canonical archive note." not in result["aliasRevisit"]["shadowText"]
+    assert "Stale canonical archive note." not in result["aliasRevisit"]["mainText"]
+    assert "Loading latest details…" not in result["aliasRevisit"]["mainText"]
+    assert alias_reads == 1
+    assert ctrl_reads == 1
+    assert canon_reads == 0

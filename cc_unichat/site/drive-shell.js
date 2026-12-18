@@ -3093,7 +3093,7 @@ async function fetchItem(id, force = false) {
   const msgGenAtStart = streamMsgGen;
   const snapGenAtStart = snapshotGen;
   const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
-  const myFetch = ++itemFetchGen;
+  const myFetch = { seq: ++itemFetchGen, removed: null };
   stalePages.delete(id);
   itemFetchControllers.get(id)?.abort();
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -3140,6 +3140,10 @@ async function fetchItem(id, force = false) {
     }
     const rowId = row?.id ?? id;
     const isAlias = Boolean(row && rowId !== id);
+    if (row?.kind === 'page' && isAlias && myFetch.removed?.has(rowId)) {
+      if (view?.pages?.[id] && !view.pages[id].rows && !view?.pages?.[rowId]) fetchedItems.set(id, false);
+      return dropStalePage();
+    }
     const rowRev = row?.kind === 'decision' ? (answerSeqOf(row.seq) ?? 0) : 0;
     const targetActSeq = isAlias ? (receipts.get(rowId)?.actSeq ?? 0) : actSeqAtStart;
     const staleDecision = row?.kind === 'decision' && (
@@ -3477,6 +3481,11 @@ function markStalePages(patch, isSnapshot) {
       if (controller) {
         itemFetchControllers.delete(pid);
         controller.abort();
+      }
+      if (!isSnapshot && val === null) {
+        for (const [reqId, pending] of itemFetchSeq) {
+          if (reqId.startsWith('page-')) (pending.removed ??= new Set()).add(pid);
+        }
       }
     } else if (fetchedItems.get(pid) === false || fetchedItems.get(pid) === 'error') {
       fetchedItems.delete(pid);
