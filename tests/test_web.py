@@ -32958,6 +32958,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     orig_stream = channel.stream
     streams: list[asyncio.StreamWriter] = []
     hold_snap = False
+    hold_snap2 = False
     hold_reg_get2 = False
     fail_reg_get2 = False
     drop_reg_get2 = False
@@ -32966,6 +32967,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     fail_nobod = False
     snap_opened = asyncio.Event()
     release_snap = asyncio.Event()
+    release_snap2 = asyncio.Event()
     reg_get2_started = asyncio.Event()
     release_reg_get2 = asyncio.Event()
     app_get2_started = asyncio.Event()
@@ -32988,10 +32990,12 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
     ) -> None:
-        nonlocal hold_snap
+        nonlocal hold_snap, hold_snap2
         streams.append(writer)
         if hold_snap and f"drive={d1}" in query:
             hold_snap = False
+            send_second = hold_snap2
+            hold_snap2 = False
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
                 b": open\n\n"
@@ -33001,6 +33005,11 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
             if await wait_gate(reader, release_snap):
                 writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
                 await writer.drain()
+                if send_second:
+                    if not await wait_gate(reader, release_snap2):
+                        return
+                    writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                    await writer.drain()
                 await wait_gate(reader, finish)
             return
         await orig_stream(reader, writer, after, query)
@@ -33089,7 +33098,42 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     monkeypatch.setattr(channel, "stream", wrapped_stream)
     server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-    timer_spy = """const NativeSetTimeout = window.setTimeout.bind(window);
+    timer_spy = """const NativeFetch = window.fetch.bind(window);
+      let holdNextJson = null;
+      window.__holdNextPageJson = (pageId) => {
+        let release;
+        const gate = new Promise((r) => { release = r; });
+        const entry = { pageId, gate, release, started: false, settled: false, aborted: false };
+        holdNextJson = entry;
+        window.__heldPage = entry;
+        return true;
+      };
+      window.__releaseHeldPageJson = () => {
+        holdNextJson = null;
+        window.__heldPage?.release?.();
+        return true;
+      };
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        const held = holdNextJson;
+        if (!held || !url.endsWith(`/api/item/${held.pageId}`)) return NativeFetch(input, init);
+        holdNextJson = null;
+        if (init?.signal) {
+          init.signal.addEventListener('abort', () => { held.aborted = true; }, { once: true });
+        }
+        return NativeFetch(input, init).then((res) => {
+          const origJson = res.json.bind(res);
+          res.json = async () => {
+            const data = await origJson();
+            held.started = true;
+            await held.gate;
+            held.settled = true;
+            return data;
+          };
+          return res;
+        });
+      };
+      const NativeSetTimeout = window.setTimeout.bind(window);
       const NativeClearTimeout = window.clearTimeout.bind(window);
       let clockPaused = false;
       let nextFakeTimer = 1_000_000;
@@ -33137,7 +33181,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     result: dict[str, Any] = {}
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
-        nonlocal hold_snap, hold_reg_get2, fail_reg_get2, drop_reg_get2, hold_app_get2, fail_nobod
+        nonlocal hold_snap, hold_snap2, hold_reg_get2, fail_reg_get2, drop_reg_get2, hold_app_get2, fail_nobod
         away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
@@ -33667,6 +33711,77 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
             result["netAfterFailure"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
         finally:
             await devtools.evaluate("window.__restoreTimers()", session)
+
+        # 8. Superseded refresh: hold old refresh while a second snapshot arrives,
+        # then release the late obsolete response before current details arrive.
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "sup-hidden")
+        daemon.submit(
+            "page",
+            dec_reg,
+            {
+                "page": f"page-{dec_reg}",
+                "title": "Keep birch ledger?",
+                "blocks": [{"kind": "text", "text": "Sixth birch ledger note."}],
+            },
+        )
+        hold_snap = True
+        hold_snap2 = True
+        snap_opened.clear()
+        release_snap.clear()
+        release_snap2.clear()
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js("!document.hidden", "sup-shown")
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            await devtools.evaluate(f"window.__holdNextPageJson('page-{dec_reg}')", session)
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"]:not([disabled])'))"
+                " && Boolean(window.__heldPage?.started)",
+                "sup-old-held",
+            )
+            await devtools.evaluate(raf2, session)
+            result["supAfterSnap1"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+            result["supAbortedBeforeSnap2"] = await devtools.evaluate("Boolean(window.__heldPage?.aborted)", session)
+
+            daemon.submit(
+                "page",
+                dec_reg,
+                {
+                    "page": f"page-{dec_reg}",
+                    "title": "Keep birch ledger?",
+                    "blocks": [{"kind": "text", "text": "Seventh birch ledger note."}],
+                },
+            )
+            hold_reg_get2 = True
+            reg_get2_started.clear()
+            release_reg_get2.clear()
+            release_snap2.set()
+            await asyncio.wait_for(reg_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["supAfterSnap2"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+            result["supAbortedAfterSnap2"] = await devtools.evaluate("Boolean(window.__heldPage?.aborted)", session)
+
+            await devtools.evaluate("window.__releaseHeldPageJson()", session)
+            await wait_js("Boolean(window.__heldPage?.settled)", "sup-old-settled")
+            await devtools.evaluate(raf2, session)
+            result["supAfterLateOld"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+
+            release_reg_get2.set()
+            await wait_js(
+                "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+                ".includes('Seventh birch ledger note.')"
+                " && !document.querySelector('.ds-evidence-stale')",
+                "sup-current-rendered",
+            )
+            await devtools.evaluate(raf2, session)
+            result["supAfterCurrent"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+        finally:
+            await devtools.evaluate("window.__releaseHeldPageJson()", session)
+            await devtools.evaluate("window.__restoreTimers()", session)
         return json.dumps(result), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -33677,7 +33792,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
             size=(1280, 720),
         )
     finally:
-        for ev in (release_snap, release_reg_get2, release_app_get2, finish):
+        for ev in (release_snap, release_snap2, release_reg_get2, release_app_get2, finish):
             ev.set()
         for s in list(streams):
             s.close()
@@ -33798,6 +33913,26 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     assert n_f["noteVisible"] is True and n_f["noteInViewport"] is True and n_f["noteState"] == "stale"
     assert "may be outdated" in n_f["noteText"].lower() and "refresh did not complete" in n_f["noteText"].lower()
     assert "Fourth birch ledger note." in n_f["shadowText"] and "Fifth birch ledger note." not in n_f["shadowText"]
+
+    assert result["supAbortedBeforeSnap2"] is False and result["supAbortedAfterSnap2"] is True
+    for key in ("supAfterSnap1", "supAfterSnap2", "supAfterLateOld"):
+        sup = result[key]
+        assert sup["retryPresent"] is False and sup["pickPresent"] is True and sup["pickDisabled"] is False, key
+        assert sup["foldOpen"] is True and sup["foldState"] == "stale", key
+        assert sup["sameSummary"] is True and sup["activeTag"] == "SUMMARY" and sup["sameCcPage"] is True, key
+        assert sup["noteVisible"] is True and sup["noteInViewport"] is True and sup["noteState"] == "stale", key
+        assert "may be outdated" in sup["noteText"].lower() and "refreshing" in sup["noteText"].lower(), key
+        assert "Fourth birch ledger note." in sup["shadowText"], key
+        assert "Sixth birch ledger note." not in sup["shadowText"], key
+        assert "Seventh birch ledger note." not in sup["shadowText"], key
+
+    sup_cur = result["supAfterCurrent"]
+    assert sup_cur["retryPresent"] is False and sup_cur["pickPresent"] is True and sup_cur["pickDisabled"] is False
+    assert sup_cur["foldOpen"] is True and sup_cur["foldState"] is None and sup_cur["notePresent"] is False
+    assert sup_cur["sameSummary"] is True and sup_cur["activeTag"] == "SUMMARY" and sup_cur["sameCcPage"] is True
+    assert "Seventh birch ledger note." in sup_cur["shadowText"]
+    assert "Fourth birch ledger note." not in sup_cur["shadowText"]
+    assert "Sixth birch ledger note." not in sup_cur["shadowText"]
 
 
 @pytest.mark.anyio
