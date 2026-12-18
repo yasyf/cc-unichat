@@ -26123,7 +26123,7 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
             "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null;",
             "let refreshing = false, staleAsOf = null, reloadPending = false;",
-            "const knownDrives = [",
+            "let knownDrives = [",
             "  { id: 'ask-alder', title: 'Alder archive' },",
             "  { id: 'ask-rowan', title: 'Rowan ledger' },",
             "];",
