@@ -325,6 +325,9 @@ let switching = null;
 let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
+let awaitingFreshView = false;
+let controlsWereLocked = false;
+let savedFocus = null;
 let focusId = null;
 let navSelectedId = null;
 let navListKey = '';
@@ -346,6 +349,7 @@ let lastStreamSeq = 0;
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
 const itemFetchSeq = new Map();
+const itemFetchControllers = new Map();
 const stalePages = new Set();
 const resolvedCitations = new Map();
 const resolvedLaneAliases = new Map();
@@ -361,9 +365,135 @@ const PREVIEW_HANDOFF_KEY = 'ccuPreviewHandoff';
 const RETURN_STATE_KEY = 'ccuReturnLink';
 let pendingPreviewRestore = null;
 let pendingReturn = null;
+let provisionalReturnEl = null;
+let restoringReturnFocus = false;
 let savedScrollRestoration = null;
+const activeProbes = new Set();
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
+const controlsLocked = () => awaitingFreshView || document.hidden;
+
+function closePreviewStreams() {
+  stream?.close();
+  stream = null;
+  for (const abort of [...activeProbes]) abort();
+  for (const [id, controller] of [...itemFetchControllers]) {
+    itemFetchControllers.delete(id);
+    controller.abort();
+  }
+}
+
+function retryStream() {
+  if (document.hidden || reloading) return;
+  connectStream(streamDrive ?? undefined, routeAbout(), Boolean(switching));
+}
+
+function isRestorableFocus(el, root) {
+  if (!(el instanceof Element) || !root.contains(el) || el.matches('[data-retry-stream]')) return false;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'BUTTON' || el.tagName === 'SUMMARY') return true;
+  return el.matches('a[href], input.ds-option-filter, input.preview-filter');
+}
+
+function focusSignature(el) {
+  const attrs = [...el.attributes]
+    .filter((a) => a.name !== 'disabled' && a.name !== 'data-ds-locked' && !(el.tagName === 'INPUT' && a.name === 'value'))
+    .map((a) => `${a.name}=${a.value}`)
+    .sort()
+    .join('\0');
+  const scope = el.closest('[data-ds-ask]')?.dataset.dsAsk
+    ?? el.closest('.ds-card, .applet-preview, details[data-key], li[data-key]')?.getAttribute('data-key')
+    ?? '';
+  const question = el.tagName === 'BUTTON'
+    ? (el.closest('.ds-card, .applet-preview')?.querySelector('.ds-question')?.textContent?.trim() ?? '')
+    : '';
+  const label = el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'SUMMARY' ? el.textContent.trim() : '';
+  return `${el.tagName}\0${scope}\0${question}\0${attrs}\0${label}`;
+}
+
+function captureFocusForLock() {
+  if (savedFocus || pendingReturn) return;
+  const root = $('.ds-shell');
+  const el = document.activeElement;
+  if (!root || !isRestorableFocus(el, root)) return;
+  savedFocus = {
+    el,
+    sig: focusSignature(el),
+    start: 'selectionStart' in el ? el.selectionStart : null,
+    end: 'selectionEnd' in el ? el.selectionEnd : null,
+    dir: 'selectionDirection' in el ? el.selectionDirection : undefined,
+  };
+}
+
+function restoreFocusAfterUnlock() {
+  const pending = savedFocus;
+  savedFocus = null;
+  if (!pending) return;
+  const { el, sig, start, end, dir } = pending;
+  const cur = document.activeElement;
+  if (cur && cur !== document.body && cur !== document.documentElement && cur.isConnected && !cur.matches?.('[data-retry-stream]')) return;
+  const closedAncestor = el.tagName === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS'
+    ? el.parentElement.parentElement?.closest('details:not([open])')
+    : el.closest('details:not([open])');
+  if (!el.isConnected || el.disabled || el.closest('[inert], [hidden]') || closedAncestor) return;
+  if (focusSignature(el) !== sig) return;
+  el.focus({ preventScroll: true });
+  if (start != null && end != null && typeof el.setSelectionRange === 'function') {
+    try { el.setSelectionRange(start, end, dir); } catch {}
+  }
+}
+
+function suspendPreview() {
+  captureFocusForLock();
+  awaitingFreshView = true;
+  switchSeq += 1;
+  closePreviewStreams();
+  stopSwitchTimer();
+  if (view) {
+    refreshing = true;
+    staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+  }
+  closeSwitcher(false);
+  hideCitation(true);
+  render();
+}
+
+function syncControlsLock(allowRestore = false) {
+  const root = $('.ds-shell');
+  if (!root) return;
+  const locked = controlsLocked();
+  if (locked) {
+    if (!controlsWereLocked) captureFocusForLock();
+    controlsWereLocked = true;
+  }
+  const headerLeft = $('.ds-header-left', root);
+  if (headerLeft) headerLeft.inert = locked;
+  const handoff = $('[data-deferred-handoff]', root);
+  if (handoff) handoff.inert = locked;
+  const nav = $('#ds-nav', root);
+  if (nav) nav.inert = locked;
+  const main = $('#main', root);
+  const keepMainFocusable = locked && !document.hidden
+    && Boolean(view && !switching && pendingReturn && findPendingReturn(main, activeDecisionContext()));
+  if (main) main.inert = locked && Boolean(view && !switching) && !keepMainFocusable;
+  if (locked) {
+    for (const el of root.querySelectorAll('button, input, textarea, select')) {
+      if (el.matches('[data-retry-stream]')) continue;
+      if (!el.disabled) {
+        el.disabled = true;
+        el.dataset.dsLocked = '1';
+      }
+    }
+  } else {
+    for (const el of root.querySelectorAll('[data-ds-locked]')) {
+      delete el.dataset.dsLocked;
+      el.disabled = false;
+    }
+    if (allowRestore && controlsWereLocked) {
+      controlsWereLocked = false;
+      restoreFocusAfterUnlock();
+    }
+  }
+}
 
 function hasAskDraft() {
   if ([...askDrafts.values()].some((v) => String(v ?? '').trim())) return true;
@@ -400,7 +530,7 @@ function maybeReload() {
   if (reloading || hasUnresolved() || isEditing() || isHandoffNoticeActive()) return false;
   if (reloadPending) {
     reloading = true;
-    stream?.close();
+    closePreviewStreams();
     location.reload();
     return true;
   }
@@ -865,6 +995,7 @@ function closeLeadCitation(decId) {
 }
 
 function probeStreamSnapshot(params) {
+  if (controlsLocked() || reloading) return Promise.resolve(null);
   return new Promise((resolve) => {
     const qs = new URLSearchParams(params);
     const source = new EventSource(`/stream?${qs}`);
@@ -872,10 +1003,13 @@ function probeStreamSnapshot(params) {
     const finish = (v) => {
       if (done) return;
       done = true;
+      activeProbes.delete(abort);
       clearTimeout(timer);
       source.close();
       resolve(v);
     };
+    const abort = () => finish(null);
+    activeProbes.add(abort);
     const timer = setTimeout(() => finish(null), 4000);
     source.addEventListener('message', (event) => {
       try {
@@ -889,18 +1023,18 @@ function probeStreamSnapshot(params) {
 }
 
 async function resolveUnknownItem(id) {
-  if (!id) return null;
+  if (!id || controlsLocked() || reloading) return null;
+  const seqAtStart = switchSeq;
   const resolvedCite = resolvedCitations.get(id);
   const existingCite = view?.citations?.[id] ?? (resolvedCite?.cached ? null : resolvedCite?.cite ?? null);
   if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCite?.drive ?? view?.drive ?? null };
   const existingAlias = laneAliasBase(id);
   if (existingAlias) return { kind: 'lane', base: existingAlias };
 
-  const seqAtStart = switchSeq;
   let probeFailed = false;
   const liveDrives = new Set(!refreshing && view?.drive != null ? [view.drive] : []);
   const aboutView = await probeStreamSnapshot({ about: id });
-  if (switchSeq !== seqAtStart) return null;
+  if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
   if (aboutView) {
     if (aboutView.drive != null) liveDrives.add(aboutView.drive);
     const alias = laneAliasBaseFromView(aboutView, id);
@@ -915,10 +1049,11 @@ async function resolveUnknownItem(id) {
 
   const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
   for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
+    if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const snap = await probeStreamSnapshot({ drive: d.id });
-    if (switchSeq !== seqAtStart) return null;
+    if (switchSeq !== seqAtStart || controlsLocked() || reloading) return null;
     if (!snap) { probeFailed = true; continue; }
     liveDrives.add(d.id);
     const alias = laneAliasBaseFromView(snap, id);
@@ -1269,10 +1404,18 @@ function armPendingReturn(requirePending = false) {
   markReturnPending(true);
 }
 
+function clearProvisionalReturnFocus() {
+  const el = provisionalReturnEl;
+  provisionalReturnEl = null;
+  if (el && document.activeElement === el) el.blur();
+}
+
 function clearPendingReturn() {
+  provisionalReturnEl = null;
   if (!pendingReturn) return;
   pendingReturn = null;
   markReturnPending(false);
+  if (controlsLocked()) syncControlsLock(false);
 }
 
 function findReturnTarget(scope, pending) {
@@ -1285,6 +1428,21 @@ function findReturnTarget(scope, pending) {
   return candidate;
 }
 
+function findPendingReturn(main, ctx) {
+  if (!pendingReturn || !main || !ctx?.item) return null;
+  if (pendingReturn.decId && ctx.item.id !== pendingReturn.decId) return null;
+  const folds = [];
+  let scope = main;
+  for (const foldKey of pendingReturn.folds ?? []) {
+    const fold = $(`details[data-key="${CSS.escape(foldKey)}"]`, scope);
+    if (!fold) return null;
+    folds.push(fold);
+    scope = fold;
+  }
+  const target = findReturnTarget(scope, pendingReturn);
+  return target ? { folds, target } : null;
+}
+
 function canRestoreReturnFocus(main, target) {
   if ($('.ds-switcher')?.open || $('dialog[open]') || citeState.id) return false;
   const active = document.activeElement;
@@ -1293,34 +1451,40 @@ function canRestoreReturnFocus(main, target) {
 
 function restoreReturnTarget(main, ctx) {
   if (!pendingReturn || !main) return;
+  const locked = controlsLocked();
+  if (locked && document.hidden) return;
   const pending = pendingReturn;
   if (!ctx?.item || (pending.decId && ctx.item.id !== pending.decId)) {
-    if (!refreshing) clearPendingReturn();
-    return;
-  }
-  const waiting = refreshing || itemFetchSeq.has(`page-${ctx.item.id}`);
-  const folds = [];
-  let scope = main;
-  for (const foldKey of pending.folds ?? []) {
-    const fold = $(`details[data-key="${CSS.escape(foldKey)}"]`, scope);
-    if (!fold) {
-      if (!waiting) clearPendingReturn();
-      return;
+    if (!locked && !refreshing) {
+      clearProvisionalReturnFocus();
+      clearPendingReturn();
     }
-    folds.push(fold);
-    scope = fold;
-  }
-  const target = findReturnTarget(scope, pending);
-  if (!target) {
-    if (!waiting) clearPendingReturn();
     return;
   }
+  const waiting = locked || refreshing || itemFetchSeq.has(`page-${ctx.item.id}`);
+  const match = findPendingReturn(main, ctx);
+  if (!match) {
+    if (!waiting) {
+      clearProvisionalReturnFocus();
+      clearPendingReturn();
+    }
+    return;
+  }
+  const { folds, target } = match;
   if (!canRestoreReturnFocus(main, target)) {
     clearPendingReturn();
     return;
   }
-  clearPendingReturn();
   for (const fold of folds) fold.open = true;
+  if (locked) {
+    if (main.inert) main.inert = false;
+    provisionalReturnEl = target;
+    restoringReturnFocus = true;
+    try { target.focus(); } finally { restoringReturnFocus = false; }
+    return;
+  }
+  provisionalReturnEl = null;
+  clearPendingReturn();
   target.focus();
 }
 
@@ -1336,8 +1500,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
   }
   deferredClassic = null;
   reloading = true;
-  stream?.close();
-  stream = null;
+  closePreviewStreams();
   const target = classicViewUrl(hashHref);
   if (replace) location.replace(target);
   else location.assign(target);
@@ -1463,6 +1626,10 @@ function renderHeader() {
     stateHtml = '<span class="ds-state-refresh">Connecting…</span>';
   }
 
+  const retryHtml = view && !switching && awaitingFreshView
+    ? '<button type="button" class="text-button" data-key="retry-stream" data-retry-stream="1">Retry</button>'
+    : '';
+
   const host = $('#ds-header');
   appletPreview.patchDom(host, `<div class="ds-header-inner">
     <div class="ds-header-left">
@@ -1480,6 +1647,7 @@ function renderHeader() {
     </div>
     <div class="ds-header-right">
       <p class="ds-state" role="status" aria-live="polite">${stateHtml}</p>
+      ${retryHtml}
       <button type="button" class="ds-keys-btn" data-command="keys" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><kbd>?</kbd></button>
     </div>
   </div>${deferredHandoffHtml()}`);
@@ -1487,6 +1655,7 @@ function renderHeader() {
   if (filterInp && filterInp.value !== switcherFilter) filterInp.value = switcherFilter;
   document.title = title;
   syncHeaderOffset();
+  syncControlsLock(false);
 }
 
 function renderNav(ctx) {
@@ -1606,7 +1775,9 @@ function receiptHtml(decId, decision) {
         ? `Confirmation uncertain for ${subject} — checking authoritative status…`
         : rec.checkedOpen
           ? `Confirmation uncertain for ${subject} — daemon still shows this decision ${rec.undo ? 'answered' : 'open'}${when}; no automatic retry sent.`
-          : `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`;
+          : rec.checkFailed
+            ? `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`
+            : `Confirmation uncertain for ${subject} — waiting for authoritative status…`;
       const recheckBtn = `<button type="button" class="text-button" data-key="${esc(recheckKey)}" data-recheck="${esc(decId)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking…' : 'Recheck status'}</button>`;
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>${esc(detail)}</span><span class="ds-receipt-actions">${recheckBtn}</span></div>`;
     }
@@ -1829,7 +2000,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (decPage && !view?.pages?.[pageId]?.rows) {
+  if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -2182,9 +2353,9 @@ function syncBoundUndo(ctx, main) {
   }
 }
 
-function render() {
+function renderBody() {
   const classicHref = laneAliasHref(route) || (isClassicChangeRoute(route) ? location.hash : null);
-  if (classicHref && openClassicRoute(classicHref, true)) return;
+  if (!reloading && classicHref && openClassicRoute(classicHref, true)) return;
   renderHeader();
   const main = $('#main');
   if (switching) {
@@ -2239,7 +2410,7 @@ function render() {
   }
   if (ctx?.loadingItem) {
     appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
-    if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null && fetchedItems.get(ctx.loadingItem) !== 'error') {
+    if (!controlsLocked() && fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null && fetchedItems.get(ctx.loadingItem) !== 'error') {
       fetchItem(ctx.loadingItem);
     }
     return;
@@ -2262,17 +2433,34 @@ function render() {
   }
   restoreReturnTarget(main, ctx);
   const optList = $('.ds-opt-list', main);
-  const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
-  if (optList && focusedRow && optList.scrollHeight > optList.clientHeight) {
-    const top = focusedRow.offsetTop;
-    const bottom = top + focusedRow.offsetHeight;
-    if (top < optList.scrollTop) optList.scrollTop = top;
-    else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+  if (optList) {
+    const focusedRow = $('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList);
+    const listShape = [...optList.querySelectorAll(':scope > .ds-opt-row')].map((el) => el.dataset.key ?? '').join('\x1f');
+    const optScrollKey = focusedRow
+      ? `${focusedRow.classList.contains('recorded') ? 'r' : 'f'}\0${focusedRow.dataset.key ?? ''}\0${listShape}`
+      : `\0\0${listShape}`;
+    if (optList._lastScrollKey !== optScrollKey) {
+      optList._lastScrollKey = optScrollKey;
+      if (focusedRow && optList.scrollHeight > optList.clientHeight) {
+        const top = focusedRow.offsetTop;
+        const bottom = top + focusedRow.offsetHeight;
+        if (top < optList.scrollTop) optList.scrollTop = top;
+        else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+      }
+    }
   }
   markPaint('namedFeedbackMs');
   markPaint('usableRowsMs');
   syncLiveCcPage();
   scheduleUndoExpiry();
+}
+
+function render() {
+  try {
+    renderBody();
+  } finally {
+    syncControlsLock(true);
+  }
 }
 
 function scheduleUndoExpiry() {
@@ -2390,7 +2578,7 @@ function streamAtOrPast(rev, streamSeq, streamDec, open = false) {
 }
 
 async function fetchItem(id, force = false) {
-  if (!id) return null;
+  if (!id || controlsLocked() || reloading) return null;
   const existing = fetchedItems.get(id);
   const danglingAlias = Boolean(
     existing?.aliasOf && !(
@@ -2434,9 +2622,11 @@ async function fetchItem(id, force = false) {
   const msgGenAtStart = streamMsgGen;
   const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
+  itemFetchControllers.get(id)?.abort();
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  if (controller) itemFetchControllers.set(id, controller);
   itemFetchSeq.set(id, myFetch);
   if (!existing || typeof existing !== 'object' || danglingAlias) fetchedItems.set(id, null);
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timer = 0;
   try {
     let row = null;
@@ -2531,16 +2721,18 @@ async function fetchItem(id, force = false) {
     return null;
   } finally {
     clearTimeout(timer);
+    if (controller && itemFetchControllers.get(id) === controller) itemFetchControllers.delete(id);
     if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
   }
 }
 
 async function recheckDecision(decId) {
   const rec = receipts.get(decId);
-  if (!rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
+  if (controlsLocked() || !rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
   rec.checking = true;
   rec.checkFailed = false;
   render();
+  const seqBefore = switchSeq;
   const genBefore = decisionSeenGen.get(decId) ?? 0;
   const msgGenBefore = streamMsgGen;
   const row = await fetchItem(decId, true);
@@ -2550,6 +2742,7 @@ async function recheckDecision(decId) {
     maybeReload();
     return row;
   }
+  const cancelled = switchSeq !== seqBefore || controlsLocked() || reloading || Boolean(itemFetchSeq.get(decId));
   if (row?.kind === 'decision') {
     rec.checkedOpen = true;
     rec.checkFailed = false;
@@ -2560,7 +2753,7 @@ async function recheckDecision(decId) {
       rec.checkFailed = false;
       rec.checkedAt = Date.now();
     }
-  } else {
+  } else if (!cancelled) {
     rec.checkFailed = true;
   }
   if (!maybeReload()) render();
@@ -2588,7 +2781,7 @@ async function postAct(key, body) {
 }
 
 async function submitAnswer(decId, label, head) {
-  if (!decId || !label) return false;
+  if (controlsLocked() || !decId || !label) return false;
   const dec = decisionOf(decId);
   if (isPending(decId)) return false;
   if (dec && !dec.open) return false;
@@ -2632,7 +2825,8 @@ async function submitAnswer(decId, label, head) {
     rec.checkedOpen = false;
     rec.checkFailed = false;
     rec.checkedAt = null;
-    recheckDecision(decId);
+    if (controlsLocked()) render();
+    else recheckDecision(decId);
     return false;
   }
 }
@@ -2669,7 +2863,7 @@ function applyUndoConflict(decId, rec, payload) {
 }
 
 async function submitUndo(decId, capturedSeq) {
-  if (!decId || isPending(decId)) return;
+  if (controlsLocked() || !decId || isPending(decId)) return;
   const answerSeq = answerSeqOf(capturedSeq);
   const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true, answerSeq };
   receipts.set(decId, rec);
@@ -2715,13 +2909,14 @@ async function submitUndo(decId, capturedSeq) {
     rec.checkedOpen = false;
     rec.checkFailed = false;
     rec.checkedAt = null;
-    recheckDecision(decId);
+    if (controlsLocked()) render();
+    else recheckDecision(decId);
   }
 }
 
 async function submitAsk(decId, text) {
   const key = `ask:${decId}`;
-  if (isPending(key)) return false;
+  if (controlsLocked() || isPending(key)) return false;
   receipts.set(key, { phase: 'saving' });
   render();
   try {
@@ -2801,9 +2996,9 @@ function markStalePages(patch, isSnapshot) {
 
 function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (sourceSeq !== switchSeq) return;
-  if (!('history' in message) && !view) return;
+  const isSnapshot = 'history' in message && Boolean(message.view);
+  if (!isSnapshot && (!view || awaitingFreshView)) return;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
-  const isSnapshot = 'history' in message;
   const frameSeq = Number(message.seq ?? lastEventId) || 0;
   if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
   streamMsgGen += 1;
@@ -2817,6 +3012,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   }
   stopSwitchTimer();
   switching = null;
+  if (isSnapshot) awaitingFreshView = false;
   if (message.view) {
     refreshing = false;
     staleAsOf = null;
@@ -2840,7 +3036,12 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     message.view?.decisions?.[id] === null
     || (isSnapshot && !(view.decisions && id in view.decisions))
   );
+  if (isSnapshot) resolvedCitations.clear();
   for (const [id, item] of [...fetchedItems]) {
+    if (item === false && isSnapshot) {
+      fetchedItems.delete(id);
+      continue;
+    }
     if (item?.kind !== 'decision' && item !== 'error') continue;
     if (((view.decisions && id in view.decisions) || (item !== 'error' && isDroppedDecision(id))) && isCaughtUp(id)) {
       fetchedItems.delete(id);
@@ -2899,60 +3100,78 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   let remember = (drive === undefined || drive === null) && !route.params.has('drive') && !about;
   if (drive === undefined) drive = route.params.has('drive') ? route.params.get('drive') : about ? null : savedDrive();
 
-  const fromDrive = view?.drive ?? streamDrive;
-  const fromTitle = fromDrive != null ? driveLabel(fromDrive) : null;
+  const fromDrive = switching?.fromDrive ?? view?.drive ?? streamDrive;
+  const fromTitle = switching?.fromTitle ?? (fromDrive != null ? driveLabel(fromDrive) : null);
+  const sameDriveReturn = !isSwitch && Boolean(view) && (drive == null || drive === view.drive);
   if (view?.drives) knownDrives = view.drives;
 
-  const prev = stream;
-  stream = null;
-  prev?.close();
-  stopSwitchTimer();
   switchSeq += 1;
+  closePreviewStreams();
+  stopSwitchTimer();
   lastStreamSeq = 0;
   const mySeq = switchSeq;
-  fetchedItems.clear();
+  if (sameDriveReturn) {
+    for (const [id, item] of [...fetchedItems]) {
+      if (item === null || item === false) fetchedItems.delete(id);
+    }
+  } else {
+    fetchedItems.clear();
+    resolvedLaneAliases.clear();
+  }
   itemFetchSeq.clear();
   stalePages.clear();
   resolvedCitations.clear();
-  resolvedLaneAliases.clear();
   hideCitation(true);
   streamDrive = drive;
+  if (document.hidden) awaitingFreshView = true;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
-  const metric = startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
+  const pendingMetric = !view && activeMetric && activeMetric.firstRefreshMs == null
+    && activeMetric.to === (drive ?? null) && (!isSwitch || activeMetric.kind === 'switch')
+    ? activeMetric
+    : null;
+  const metric = sameDriveReturn ? null : (pendingMetric ?? startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached)));
 
-  if (cached) {
+  if (sameDriveReturn) {
+    switching = null;
+    refreshing = true;
+    staleAsOf ??= cached?.cachedAt ?? Date.now();
+    render();
+  } else if (cached) {
     switching = null;
     view = structuredClone(cached.view);
     if (view.drives) knownDrives = view.drives;
     refreshing = true;
     staleAsOf = cached.cachedAt;
     render();
-  } else if (isSwitch || prev || view) {
+  } else if (isSwitch || view) {
+    const backDrive = fromDrive != null && fromDrive !== drive ? fromDrive : null;
     view = null;
     refreshing = false;
     staleAsOf = null;
     switching = {
       drive,
       title: driveLabel(drive),
-      fromDrive,
-      fromTitle,
+      fromDrive: backDrive,
+      fromTitle: backDrive != null ? fromTitle : null,
       startedAt: performance.now(),
       elapsedSec: 0,
     };
     render();
-    switchTimer = setInterval(() => {
-      if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
-      const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
-      if (nextSec !== switching.elapsedSec) {
-        switching.elapsedSec = nextSec;
-        render();
-      }
-    }, 250);
+    if (!document.hidden) {
+      switchTimer = setInterval(() => {
+        if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
+        const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
+        if (nextSec !== switching.elapsedSec) {
+          switching.elapsedSec = nextSec;
+          render();
+        }
+      }, 250);
+    }
   } else {
     render();
   }
-  if (reloading) return;
+  if (reloading || document.hidden) return;
 
   const onMessage = (message, lastEventId = '') => {
     if (mySeq !== switchSeq) return;
@@ -3043,6 +3262,7 @@ function mountShell() {
 window.addEventListener('hashchange', () => {
   evidenceNavSeq += 1;
   pendingReturn = null;
+  provisionalReturnEl = null;
   clearPendingPreviewRestore(pendingPreviewRestore, true);
   closeSwitcher(false);
   hideCitation(true);
@@ -3094,17 +3314,27 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
+window.addEventListener('pagehide', () => {
+  suspendPreview();
+});
+
 window.addEventListener('pageshow', (event) => {
   if (!event.persisted) return;
   const wasReloading = reloading;
   reloading = false;
   syncRoute();
   armPendingReturn(false);
-  restoreReturnTarget($('#main'), activeDecisionContext());
-  if (wasReloading || !stream) connectStream(streamDrive ?? undefined, routeAbout(), false);
+  if (pendingReturn) savedFocus = null;
+  if (wasReloading || !stream) {
+    awaitingFreshView = true;
+    connectStream(streamDrive ?? undefined, routeAbout(), false);
+  } else {
+    restoreReturnTarget($('#main'), activeDecisionContext());
+  }
 });
 
 window.addEventListener('message', (event) => {
+  if (reloading) return;
   if (appletPreview.handleAppletMessage(event, previewStore, () => { render(); savePreviewHandoffState(); }, (id) => {
     const dec = decisionOf(id);
     return Boolean(dec && !dec.open && !dec.answer);
@@ -3113,6 +3343,15 @@ window.addEventListener('message', (event) => {
       savePreviewHandoffState();
       restorePreviewScroll();
     }
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    suspendPreview();
+  } else if (!reloading && !stream) {
+    syncRoute();
+    connectStream(streamDrive ?? undefined, routeAbout(), false);
   }
 });
 
@@ -3137,7 +3376,7 @@ window.addEventListener('keydown', (event) => {
   if (cancelKey) cancelPendingPreviewScroll();
 }, true);
 document.addEventListener('focusin', (event) => {
-  if (!pendingReturn) return;
+  if (!pendingReturn || restoringReturnFocus) return;
   const target = event.target;
   if (target instanceof Element && target !== document.body && target !== document.documentElement && target !== $('#main')) {
     clearPendingReturn();
@@ -3152,10 +3391,12 @@ document.addEventListener('toggle', (event) => {
 }, true);
 
 document.addEventListener('cc-open', (event) => {
+  if (controlsLocked()) return;
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
 document.addEventListener('pointerover', (event) => {
+  if (controlsLocked()) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -3165,6 +3406,7 @@ document.addEventListener('pointerout', (event) => {
 });
 
 document.addEventListener('focusin', (event) => {
+  if (controlsLocked()) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -3174,6 +3416,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 function switchDrive(targetDrive) {
+  if (controlsLocked()) return;
   evidenceNavSeq += 1;
   clearPendingReturn();
   deferredClassic = null;
@@ -3349,6 +3592,14 @@ document.addEventListener('click', (event) => {
 }, true);
 
 document.addEventListener('click', (event) => {
+  if (event.target.closest('[data-retry-stream]')) {
+    retryStream();
+    return;
+  }
+  if (controlsLocked()) {
+    if (event.target.closest('a[href], summary, button, input, textarea, select')) event.preventDefault();
+    return;
+  }
   const navLink = event.composedPath?.().find((n) => n instanceof Element && n.matches?.('a[href]'))
     ?? event.target?.closest?.('a[href]');
   if (navLink && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0 && navLink.target !== '_blank') {
@@ -3511,11 +3762,6 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (event.target.closest('[data-retry-stream]')) {
-    connectStream(streamDrive, routeAbout(), true);
-    return;
-  }
-
   const retryItem = event.target.closest('[data-retry-item]');
   if (retryItem) {
     const id = retryItem.dataset.retryItem;
@@ -3533,6 +3779,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  if (controlsLocked()) return;
   clearPendingReturn();
   if (appletPreview.handleAppletInput(event, previewStore)) return;
   if (event.target.matches('.ds-switcher-filter')) {
@@ -3585,6 +3832,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 document.addEventListener('submit', async (event) => {
+  if (controlsLocked()) { event.preventDefault(); return; }
   const form = event.target.closest('[data-ds-ask]');
   if (!form) return;
   event.preventDefault();
@@ -3594,6 +3842,18 @@ document.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (controlsLocked()) {
+    if (!document.hidden && !reloading && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat && !$('dialog[open]') && event.key === 'r') {
+      event.preventDefault();
+      retryStream();
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      const origin = event.composedPath?.()[0] ?? event.target;
+      if (!(origin instanceof Element && origin.closest('[data-retry-stream]'))) event.preventDefault();
+    }
+    return;
+  }
   const origin = event.composedPath?.()[0] ?? event.target;
   if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     syncHeaderOffset();
@@ -3695,9 +3955,9 @@ document.addEventListener('keydown', (event) => {
     switchDrive(switching.fromDrive);
     return;
   }
-  if (event.key === 'r' && switching) {
+  if (event.key === 'r' && (switching || !view || refreshing)) {
     event.preventDefault();
-    connectStream(streamDrive, routeAbout(), true);
+    retryStream();
     return;
   }
   if (!view) return;
