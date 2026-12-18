@@ -26652,3 +26652,1145 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
         assert db["inLocalStorage"] is False and db["inSessionStorage"] is False, (name, db)
         assert got["otherTab"] == {"askOpen": False, "draft": ""}, (name, got["otherTab"])
     assert act_posts == []
+
+
+@pytest.mark.anyio
+async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    clock_now = 1_700_002_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: clock_now)
+
+    def add_drive(label: str, lane: str) -> str:
+        nonlocal clock_now
+        clock_now += 10.0
+        daemon.submit("owner.said", f"web/{lane}", {"text": label})
+        ask_id = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_id, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", ask_id, {"brief": f"Track {label}", "needs": {"node": "work"}})
+        return ask_id
+
+    def add_decision(
+        ask_id: str,
+        title: str,
+        options: list[dict[str, str]],
+        lead: str,
+        *,
+        recommended: str | None = None,
+        extra_text: str | None = None,
+        replaces: str | None = None,
+    ) -> str:
+        nonlocal clock_now
+        clock_now += 10.0
+        opt_block: dict[str, Any] = {"kind": "options", "options": options}
+        if recommended is not None:
+            opt_block["recommended"] = recommended
+        blocks: list[dict[str, Any]] = [{"kind": "text", "text": lead}, opt_block]
+        if extra_text is not None:
+            blocks.append({"kind": "text", "text": extra_text})
+        payload: dict[str, Any] = {"doc": {"title": title, "blocks": blocks}}
+        if replaces is not None:
+            payload["replaces"] = replaces
+        daemon.submit("decide", ask_id, payload)
+        return f"dec-{daemon.state.seq}"
+
+    fixtures: dict[str, dict[str, str]] = {}
+    for vp in ("phone390", "desktop1280"):
+        d_retry = add_drive(f"Observatory dome {vp}", f"lane-dome-{vp}")
+        daemon.submit(
+            "page",
+            d_retry,
+            {"title": f"Dome telemetry {vp}", "blocks": [{"kind": "text", "text": "Shutter track clean."}]},
+        )
+        retry_page = f"page-{daemon.state.seq}"
+        dec_retry_a = add_decision(
+            d_retry,
+            f"Choose dome vent angle {vp}?",
+            [{"label": "Half slit"}, {"label": "Full slit"}],
+            f"Inspect {{{retry_page}|Dome telemetry}} first.",
+        )
+        dec_retry_b = add_decision(
+            d_retry,
+            f"Choose mirror heater mode {vp}?",
+            [{"label": "Low draw"}, {"label": "High draw"}],
+            "Heater sizing choices.",
+        )
+
+        d_ask = add_drive(f"Ballast trim {vp}", f"lane-ballast-{vp}")
+        dec_ask_a = add_decision(
+            d_ask,
+            f"Pick ballast valve schedule {vp}?",
+            [{"label": "Manual bleed"}, {"label": "Timed bleed"}],
+            "Valve schedule choices.",
+        )
+        dec_ask_b = add_decision(
+            d_ask,
+            f"Pick bilge pump cadence {vp}?",
+            [{"label": "Short cycle"}, {"label": "Long cycle"}],
+            "Pump cadence choices.",
+        )
+
+        d_inv = add_drive(f"Mooring anchor {vp}", f"lane-mooring-{vp}")
+        daemon.submit(
+            "page",
+            d_inv,
+            {"title": f"Seabed survey {vp}", "blocks": [{"kind": "text", "text": "Soundings complete."}]},
+        )
+        inv_page = f"page-{daemon.state.seq}"
+        dec_inv = add_decision(
+            d_inv,
+            f"Select harbor mooring anchor {vp}?",
+            [
+                {"label": "Anchor north", "detail": "Deep silt", "cost": "$10"},
+                {"label": "Anchor south", "detail": "Gravel bed", "cost": "$20"},
+            ],
+            f"Check {{{inv_page}|Seabed survey}} before picking.",
+            recommended="Anchor north",
+            extra_text="Extra seabed survey summary.",
+        )
+        dec_inv_other = add_decision(
+            d_inv,
+            f"Select buoy flash rate {vp}?",
+            [{"label": "Steady pulse"}, {"label": "Double pulse"}],
+            "Buoy flash rate choices.",
+        )
+
+        d_big = add_drive(f"Drydock bays {vp}", f"lane-drydock-{vp}")
+        dec_big = add_decision(
+            d_big,
+            f"Assign drydock bay {vp}?",
+            [
+                {"label": "Bay alpha", "detail": "North dock", "cost": "$10"},
+                {"label": "Bay beta", "detail": "South dock", "cost": "$20"},
+                {"label": "Bay gamma", "detail": "East slip", "cost": "$30"},
+                {"label": "Bay delta", "detail": "West slip", "cost": "$40"},
+                {"label": "Bay epsilon", "detail": "Outer rail", "cost": "$50"},
+                {"label": "Bay zeta", "detail": "Inner rail", "cost": "$60"},
+            ],
+            "Pick an open drydock bay.",
+            recommended="Bay alpha",
+        )
+        fixtures[vp] = {
+            "d_retry": d_retry,
+            "retry_page": retry_page,
+            "dec_retry_a": dec_retry_a,
+            "dec_retry_b": dec_retry_b,
+            "d_ask": d_ask,
+            "dec_ask_a": dec_ask_a,
+            "dec_ask_b": dec_ask_b,
+            "d_inv": d_inv,
+            "inv_page": inv_page,
+            "dec_inv": dec_inv,
+            "dec_inv_other": dec_inv_other,
+            "d_big": d_big,
+            "dec_big": dec_big,
+        }
+
+    missing_from_proj_ids: set[str] = set()
+    failing_item_ids: set[str] = set()
+    ask_gate: dict[str, Any] = {"mode": "pass", "started": None, "release": None, "done": None}
+    channel = web.Web(daemon)
+    orig_project, orig_item_row, orig_served, orig_act = web.project, web.item_row, web.served, channel.act
+    applet_html = (
+        b"<!doctype html><meta charset=utf-8><body style='margin:0;padding:12px;font:14px sans-serif'>"
+        b"<div style='height:420px'><h1>Observatory applet</h1><p>Sandboxed visual preview.</p></div>"
+        b"<script>parent.postMessage({ type: 'ccu:applet-height', height: 460 }, '*');</script></body>"
+    )
+
+    def wrapped_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+        out = orig_project(state, at, drive, about)
+        if missing_from_proj_ids:
+            out["decisions"] = {k: v for k, v in out["decisions"].items() if k not in missing_from_proj_ids}
+            out["queue"] = [q for q in out["queue"] if q["id"] not in missing_from_proj_ids]
+        return out
+
+    def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        if id in failing_item_ids:
+            raise ConnectionError("simulated item GET failure")
+        return orig_item_row(state, id, at, log)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/observatory-applet.html":
+            return 200, picture.response(200, applet_html, "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            code, raw = orig_served(path, token, accept)
+            return code, raw.replace(b"Cache-Control: no-cache\r\n", b"Cache-Control: no-store\r\n", 1)
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        action = str(body.get("action", ""))
+        if action.startswith("ask:") and ask_gate["mode"] in ("hold_ok", "hold_fail"):
+            mode = ask_gate["mode"]
+            started, release, done = ask_gate["started"], ask_gate["release"], ask_gate["done"]
+            ask_gate["mode"] = "pass"
+            started.set()
+            await release.wait()
+            try:
+                if mode == "hold_fail":
+                    return 500, web.response(500, json.dumps({"error": "Transient ask failure"}).encode())
+                return await orig_act(body, allowed)
+            finally:
+                done.set()
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "project", wrapped_project)
+    monkeypatch.setattr(web, "item_row", wrapped_item_row)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        is_mobile = False
+
+        async def press(finder: str, label: str) -> None:
+            x, y = await _cdp_hit_inline(devtools, session, finder, label)
+            await (_cdp_touch if is_mobile else _cdp_click)(devtools, session, x, y)
+
+        async def open_url(target_url: str) -> None:
+            for dest in ("about:blank", target_url):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": dest}, session))["loaderId"])
+
+        async def wait_classic(title_part: str, label: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search === ''"
+                " && Boolean(document.querySelector('#cc-page-view'))"
+                " && (document.querySelector('#page-heading h1')?.textContent ?? '')"
+                f".includes({json.dumps(title_part)})",
+                label,
+            )
+
+        async def open_details(sel: str, label: str) -> None:
+            if not await devtools.evaluate(f"Boolean(document.querySelector({json.dumps(sel)})?.open)", session):
+                await press(f"document.querySelector({json.dumps(f'{sel} > summary')})", label)
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(sel)})?.open)", f"{label}-open"
+            )
+
+        async def set_ask_draft(dec_id: str, text: str, label: str) -> None:
+            if not await devtools.evaluate("Boolean(document.querySelector('#ds-ask-input'))", session):
+                await press(f"document.querySelector('[data-toggle-ask=\"{dec_id}\"]')", f"{label}-open")
+                await _cdp_poll(devtools, session, "Boolean(document.querySelector('#ds-ask-input'))", f"{label}-box")
+            await devtools.evaluate(
+                f"""(() => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.value = {json.dumps(text)};
+                  box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                }})()""",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('#ds-ask-input')?.value === {json.dumps(text)}",
+                f"{label}-typed",
+            )
+
+        for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+            fx = fixtures[name]
+            is_mobile = mobile
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Page.bringToFront", {}, session)
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1} if mobile else {"enabled": False},
+                session,
+            )
+
+            # 1. Pinned bare applet A missing from projection + failed item GET shows item Retry, then recovers.
+            bare_url = (
+                f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_retry']}&applet=/test/observatory-applet.html"
+            )
+            await open_url(bare_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('iframe.applet-frame')?.dataset?.appletFrame"
+                f" === {json.dumps(fx['dec_retry_a'])}"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-1-init",
+            )
+            await open_details(".preview-original", f"{name}-1-orig")
+            retry_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["retry_page"]}"]'
+            await press(f"document.querySelector({json.dumps(retry_link)})", f"{name}-1-classic")
+            await wait_classic(f"Dome telemetry {name}", f"{name}-1-classic-loaded")
+            daemon.submit("decision.answered", fx["dec_retry_a"], {"answer": "Half slit", "source": "slack"})
+            missing_from_proj_ids.add(fx["dec_retry_a"])
+            failing_item_ids.add(fx["dec_retry_a"])
+            await devtools.evaluate("history.back()", session)
+            bare_failed = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const card = document.querySelector('[data-failed-item="{fx["dec_retry_a"]}"]');
+                  const btn = document.querySelector('[data-retry-item="{fx["dec_retry_a"]}"]');
+                  if (!location.search.includes('shell=drive') || !card || !btn) return null;
+                  const backHref = card.querySelector('a')?.getAttribute('href') ?? '';
+                  return {{
+                    failedId: card.dataset.failedItem ?? null,
+                    retryId: btn.dataset.retryItem ?? null,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_retry_b"]}"]').length,
+                    backHasApplet: backHref.includes('applet='),
+                  }};
+                }})()""",
+                f"{name}-1-failed",
+            )
+            failing_item_ids.discard(fx["dec_retry_a"])
+            await press(f"document.querySelector('[data-retry-item=\"{fx['dec_retry_a']}\"]')", f"{name}-1-retry")
+            bare_recovered = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const frame = document.querySelector('iframe.applet-frame');
+                  const receipt = document.querySelector('.ds-receipt')?.textContent?.trim() ?? '';
+                  if (!frame || frame.dataset.appletFrame !== {json.dumps(fx["dec_retry_a"])}
+                    || !receipt.includes('Recorded · Half slit')) return null;
+                  return {{
+                    frameDec: frame.dataset.appletFrame,
+                    enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_retry_b"]}"]').length,
+                    receipt,
+                  }};
+                }})()""",
+                f"{name}-1-recovered",
+            )
+            missing_from_proj_ids.discard(fx["dec_retry_a"])
+
+            # 2a. Sent Ask A -> navigate B before 200 -> reload B -> Back rejects sent draft even in older entry.
+            ask_a_url = f"{base}?shell=drive&clearCache=1#/queue/{fx['dec_ask_a']}?drive={fx['d_ask']}"
+            nav_to_b = f'#ds-nav a.ds-nav-item[href*="{fx["dec_ask_b"]}"]'
+            nav_to_a = f'#ds-nav a.ds-nav-item[href*="{fx["dec_ask_a"]}"]'
+            sent_text = "Check ballast valve pressure"
+            await open_url(ask_a_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Pick ballast valve schedule')"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-2a-init",
+            )
+            await set_ask_draft(fx["dec_ask_a"], sent_text, f"{name}-2a-draft")
+            await press(f"document.querySelector({json.dumps(nav_to_b)})", f"{name}-2a-to-b-1")
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')",
+                f"{name}-2a-b-1",
+            )
+            await press(f"document.querySelector({json.dumps(nav_to_a)})", f"{name}-2a-to-a-2")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('#ds-ask-input')?.value === {json.dumps(sent_text)}",
+                f"{name}-2a-a-2",
+            )
+            ask_gate.update(
+                mode="hold_ok",
+                started=asyncio.Event(),
+                release=asyncio.Event(),
+                done=asyncio.Event(),
+            )
+            await devtools.evaluate("document.querySelector('[data-ds-ask]').requestSubmit()", session)
+            await asyncio.wait_for(ask_gate["started"].wait(), timeout=5.0)
+            await press(f"document.querySelector({json.dumps(nav_to_b)})", f"{name}-2a-to-b-2")
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')",
+                f"{name}-2a-b-2",
+            )
+            ask_gate["release"].set()
+            await asyncio.wait_for(ask_gate["done"].wait(), timeout=5.0)
+            sent_rev_1 = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const raw = sessionStorage.getItem('ccu:drive-shell:ask-revs');
+                  if (!raw) return null;
+                  const rev = JSON.parse(raw)?.sent?.[{json.dumps(fx["dec_ask_a"])}] ?? 0;
+                  return rev > 0 ? rev : null;
+                }})()""",
+                f"{name}-2a-sent-recorded",
+            )
+            await devtools.evaluate("window.__reloaded = 1; location.reload(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "window.__reloaded === undefined"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-2a-reloaded",
+            )
+            await devtools.evaluate("history.back()", session)
+            sent_back_recent = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const q = document.querySelector('.ds-question')?.textContent ?? '';
+                  const box = document.querySelector('#ds-ask-input');
+                  if (!location.hash.includes({json.dumps(fx["dec_ask_a"])})
+                    || !q.includes('Pick ballast valve schedule')
+                    || document.querySelector('.ds-state-refresh') || !box) return null;
+                  const needle = {json.dumps(sent_text)};
+                  return {{
+                    draft: box.value,
+                    inLocalStorage: Object.values(localStorage).some((v) => String(v).includes(needle)),
+                    inSessionStorage: Object.values(sessionStorage).some((v) => String(v).includes(needle)),
+                  }};
+                }})()""",
+                f"{name}-2a-back-recent",
+            )
+            await devtools.evaluate("history.back()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.includes({json.dumps(fx['dec_ask_b'])})"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')",
+                f"{name}-2a-back-mid",
+            )
+            await devtools.evaluate("history.back()", session)
+            sent_back_older = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const q = document.querySelector('.ds-question')?.textContent ?? '';
+                  const box = document.querySelector('#ds-ask-input');
+                  if (!location.hash.includes({json.dumps(fx["dec_ask_a"])})
+                    || !q.includes('Pick ballast valve schedule')
+                    || document.querySelector('.ds-state-refresh') || !box) return null;
+                  return {{ draft: box.value }};
+                }})()""",
+                f"{name}-2a-back-older",
+            )
+
+            # 2b. Newer edit while send is in-flight survives reload + Back; storage still holds no text.
+            sent_text_2 = "Verify generator oil grade"
+            newer_text = "Also verify coolant level"
+            await set_ask_draft(fx["dec_ask_a"], sent_text_2, f"{name}-2b-first")
+            ask_gate.update(
+                mode="hold_ok",
+                started=asyncio.Event(),
+                release=asyncio.Event(),
+                done=asyncio.Event(),
+            )
+            await devtools.evaluate("document.querySelector('[data-ds-ask]').requestSubmit()", session)
+            await asyncio.wait_for(ask_gate["started"].wait(), timeout=5.0)
+            await set_ask_draft(fx["dec_ask_a"], newer_text, f"{name}-2b-newer")
+            await press(f"document.querySelector({json.dumps(nav_to_b)})", f"{name}-2b-to-b")
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')",
+                f"{name}-2b-b",
+            )
+            ask_gate["release"].set()
+            await asyncio.wait_for(ask_gate["done"].wait(), timeout=5.0)
+            sent_rev_2 = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const raw = sessionStorage.getItem('ccu:drive-shell:ask-revs');
+                  if (!raw) return null;
+                  const rev = JSON.parse(raw)?.sent?.[{json.dumps(fx["dec_ask_a"])}] ?? 0;
+                  return rev > {sent_rev_1} ? rev : null;
+                }})()""",
+                f"{name}-2b-sent-recorded",
+            )
+            await devtools.evaluate("window.__reloaded2 = 1; location.reload(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "window.__reloaded2 === undefined"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-2b-reloaded",
+            )
+            await devtools.evaluate("history.back()", session)
+            newer_edit_back = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const q = document.querySelector('.ds-question')?.textContent ?? '';
+                  const box = document.querySelector('#ds-ask-input');
+                  if (!location.hash.includes({json.dumps(fx["dec_ask_a"])})
+                    || !q.includes('Pick ballast valve schedule')
+                    || document.querySelector('.ds-state-refresh') || !box) return null;
+                  const n1 = {json.dumps(sent_text_2)}, n2 = {json.dumps(newer_text)};
+                  const hasAny = (store) => Object.values(store).some(
+                    (v) => String(v).includes(n1) || String(v).includes(n2),
+                  );
+                  return {{
+                    draft: box.value,
+                    inLocalStorage: hasAny(localStorage),
+                    inSessionStorage: hasAny(sessionStorage),
+                  }};
+                }})()""",
+                f"{name}-2b-back",
+            )
+
+            # 2c. Failed send preserves unsent draft after reload + Back.
+            failed_text = "Confirm crane counterweight"
+            await set_ask_draft(fx["dec_ask_a"], failed_text, f"{name}-2c-draft")
+            act_count_before = await devtools.evaluate(
+                "performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/act')).length", session
+            )
+            ask_gate.update(
+                mode="hold_fail",
+                started=asyncio.Event(),
+                release=asyncio.Event(),
+                done=asyncio.Event(),
+            )
+            await devtools.evaluate("document.querySelector('[data-ds-ask]').requestSubmit()", session)
+            await asyncio.wait_for(ask_gate["started"].wait(), timeout=5.0)
+            await press(f"document.querySelector({json.dumps(nav_to_b)})", f"{name}-2c-to-b")
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')",
+                f"{name}-2c-b",
+            )
+            ask_gate["release"].set()
+            await asyncio.wait_for(ask_gate["done"].wait(), timeout=5.0)
+            await _cdp_poll(
+                devtools,
+                session,
+                "performance.getEntriesByType('resource')"
+                f".filter((e) => e.name.endsWith('/act') && e.responseEnd > 0).length > {act_count_before}",
+                f"{name}-2c-failed-settled",
+            )
+            sent_rev_after_fail = await devtools.evaluate(
+                "JSON.parse(sessionStorage.getItem('ccu:drive-shell:ask-revs') || '{}')"
+                f"?.sent?.[{json.dumps(fx['dec_ask_a'])}] ?? 0",
+                session,
+            )
+            await devtools.evaluate("window.__reloaded3 = 1; location.reload(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "window.__reloaded3 === undefined"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Pick bilge pump cadence')"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-2c-reloaded",
+            )
+            await devtools.evaluate("history.back()", session)
+            failed_send_back = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const q = document.querySelector('.ds-question')?.textContent ?? '';
+                  const box = document.querySelector('#ds-ask-input');
+                  if (!location.hash.includes({json.dumps(fx["dec_ask_a"])})
+                    || !q.includes('Pick ballast valve schedule')
+                    || document.querySelector('.ds-state-refresh') || !box) return null;
+                  const needle = {json.dumps(failed_text)};
+                  return {{
+                    draft: box.value,
+                    inLocalStorage: Object.values(localStorage).some((v) => String(v).includes(needle)),
+                    inSessionStorage: Object.values(sessionStorage).some((v) => String(v).includes(needle)),
+                  }};
+                }})()""",
+                f"{name}-2c-back",
+            )
+
+            # 3. Adding Z with unchanged question and unchanged selected nonrecommended Y keeps Y on Back.
+            inv_url = f"{base}?shell=drive&clearCache=1#/queue/{fx['dec_inv']}?drive={fx['d_inv']}"
+            await open_url(inv_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('[data-answer=\"{fx['dec_inv']}\"]')?.dataset?.value === 'Anchor north'"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-3-init",
+            )
+            await press(
+                "document.querySelector('.ds-opt-select[data-opt-label=\"Anchor south\"]')",
+                f"{name}-3-select-y",
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('[data-answer=\"{fx['dec_inv']}\"]')?.dataset?.value === 'Anchor south'",
+                f"{name}-3-y-selected",
+            )
+            inv_link = f'a.ds-evidence-link[href="/#/page/{fx["inv_page"]}"]'
+            await press(f"document.querySelector({json.dumps(inv_link)})", f"{name}-3-classic")
+            await wait_classic(f"Seabed survey {name}", f"{name}-3-classic-loaded")
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Deep silt", "cost": "$10"},
+                    {"label": "Anchor south", "detail": "Gravel bed", "cost": "$20"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            await devtools.evaluate("history.back()", session)
+            back_add_z_cross = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const pick = document.querySelector('[data-answer="{fx["dec_inv"]}"]');
+                  const hasZ = Boolean(document.querySelector('.ds-opt-select[data-opt-label="Anchor east"]'));
+                  if (!location.search.includes('shell=drive') || document.querySelector('.ds-state-refresh')
+                    || !pick || !hasZ) return null;
+                  return {{ pickedValue: pick.dataset.value }};
+                }})()""",
+                f"{name}-3-back-cross",
+            )
+            nav_inv_other = f'#ds-nav a.ds-nav-item[href*="{fx["dec_inv_other"]}"]'
+            await press(f"document.querySelector({json.dumps(nav_inv_other)})", f"{name}-3-to-other")
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Select buoy flash rate')",
+                f"{name}-3-on-other",
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Deep silt", "cost": "$10"},
+                    {"label": "Anchor south", "detail": "Gravel bed", "cost": "$20"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            await devtools.evaluate("history.back()", session)
+            back_add_z_same = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const pick = document.querySelector('[data-answer="{fx["dec_inv"]}"]');
+                  const hasW = Boolean(document.querySelector('.ds-opt-select[data-opt-label="Anchor west"]'));
+                  if (!pick || !hasW) return null;
+                  return {{ pickedValue: pick.dataset.value }};
+                }})()""",
+                f"{name}-3-back-same",
+            )
+
+            # 4a. Ordinary card: same-label changed detail/cost distinguishes unchanged option vs changed answer.
+            await open_details(f'details[data-key="detail-{fx["dec_inv"]}"]', f"{name}-4a-detail-1")
+            await set_ask_draft(fx["dec_inv"], "Check mooring chain gauge", f"{name}-4a-draft-1")
+            await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
+                  btn.focus({{ preventScroll: true }});
+                  window.__keptCardPick = btn;
+                }})()""",
+                session,
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Deep silt", "cost": "$90"},
+                    {"label": "Anchor south", "detail": "Gravel bed", "cost": "$20"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            card_unchanged_y = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  if (!(document.querySelector('.ds-compare-pane')?.textContent ?? '').includes('$90')) return null;
+                  return {{
+                    pickedValue: document.querySelector('[data-answer="{fx["dec_inv"]}"]')?.dataset?.value ?? null,
+                    sameNode: document.activeElement === window.__keptCardPick,
+                    detailOpen: Boolean(document.querySelector('details[data-key="detail-{fx["dec_inv"]}"]')?.open),
+                    askOpen: Boolean(document.querySelector('#ds-ask-input')),
+                  }};
+                }})()""",
+                f"{name}-4a-unchanged-y",
+            )
+            await open_details(f'details[data-key="detail-{fx["dec_inv"]}"]', f"{name}-4a-detail-2")
+            await set_ask_draft(fx["dec_inv"], "Check anchor shackle", f"{name}-4a-draft-2")
+            await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
+                  btn.focus({{ preventScroll: true }});
+                  window.__changedCardPick = btn;
+                }})()""",
+                session,
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Deep silt", "cost": "$90"},
+                    {"label": "Anchor south", "detail": "Rocky shelf", "cost": "$120"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            card_changed_y = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const row = document.querySelector('.ds-opt-select[data-opt-label="Anchor south"]');
+                  if (!(row?.textContent ?? '').includes('Rocky shelf')) return null;
+                  return {{
+                    pickedValue: document.querySelector('[data-answer="{fx["dec_inv"]}"]')?.dataset?.value ?? null,
+                    oldConnected: window.__changedCardPick.isConnected,
+                    activeIsAnswer: Boolean(document.activeElement?.matches?.('[data-answer]')),
+                    detailOpen: Boolean(document.querySelector('details[data-key="detail-{fx["dec_inv"]}"]')?.open),
+                    askOpen: Boolean(document.querySelector('#ds-ask-input')),
+                  }};
+                }})()""",
+                f"{name}-4a-changed-y",
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor north"]');
+                  btn.focus({{ preventScroll: true }});
+                  window.__changedRecPick = btn;
+                }})()""",
+                session,
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Coral ledge", "cost": "$150"},
+                    {"label": "Anchor south", "detail": "Rocky shelf", "cost": "$120"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            card_changed_rec = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const row = document.querySelector('.ds-opt-select[data-opt-label="Anchor north"]');
+                  if (!(row?.textContent ?? '').includes('Coral ledge')) return null;
+                  return {{
+                    oldConnected: window.__changedRecPick.isConnected,
+                    activeIsAnswer: Boolean(document.activeElement?.matches?.('[data-answer]')),
+                  }};
+                }})()""",
+                f"{name}-4a-changed-rec",
+            )
+
+            # 4b. Applet preview controls: same-label changed detail/cost drops focus on changed answer,
+            # keeps focus on unchanged option, and invalidates practice/draft/folds on Back.
+            inv_app_url = (
+                f"{base}?shell=drive&clearCache=1#/queue/{fx['dec_inv']}"
+                f"?drive={fx['d_inv']}&applet=/test/observatory-applet.html"
+            )
+            await open_url(inv_app_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_inv'])}"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-4b-init",
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
+                  btn.focus({{ preventScroll: true }});
+                  window.__appKeptBtn = btn;
+                }})()""",
+                session,
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Coral ledge", "cost": "$165"},
+                    {"label": "Anchor south", "detail": "Rocky shelf", "cost": "$120"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            app_unchanged_opt = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const north = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor north"]');
+                  if (!(north?.textContent ?? '').includes('$165')) return null;
+                  return {{
+                    sameNode: document.activeElement === window.__appKeptBtn,
+                    keptConnected: window.__appKeptBtn.isConnected,
+                  }};
+                }})()""",
+                f"{name}-4b-unchanged",
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  const btn = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
+                  btn.focus({{ preventScroll: true }});
+                  window.__appChangedBtn = btn;
+                }})()""",
+                session,
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Coral ledge", "cost": "$165"},
+                    {"label": "Anchor south", "detail": "Basalt ridge", "cost": "$190"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            app_changed_opt = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const south = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
+                  if (!(south?.textContent ?? '').includes('$190')) return null;
+                  return {{
+                    oldConnected: window.__appChangedBtn.isConnected,
+                    activeIsAnswer: Boolean(document.activeElement?.matches?.('[data-answer], [data-practice-pick]')),
+                  }};
+                }})()""",
+                f"{name}-4b-changed",
+            )
+            await press('document.querySelector(\'[data-preview-mode="practice"]\')', f"{name}-4b-practice")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'[data-preview-mode="practice"].active\'))',
+                f"{name}-4b-practice-on",
+            )
+            await press(
+                f'document.querySelector(\'[data-practice-pick="{fx["dec_inv"]}"][data-value="Anchor south"]\')',
+                f"{name}-4b-pick",
+            )
+            await _cdp_poll(
+                devtools, session, "Boolean(document.querySelector('.practice-banner'))", f"{name}-4b-picked"
+            )
+            await open_details(".preview-original", f"{name}-4b-orig")
+            await set_ask_draft(fx["dec_inv"], "Confirm tide slack window", f"{name}-4b-draft")
+            await press(f"document.querySelector({json.dumps(nav_inv_other)})", f"{name}-4b-to-other")
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Select buoy flash rate')",
+                f"{name}-4b-on-other",
+            )
+            add_decision(
+                fx["d_inv"],
+                f"Select harbor mooring anchor {name}?",
+                [
+                    {"label": "Anchor north", "detail": "Coral ledge", "cost": "$165"},
+                    {"label": "Anchor south", "detail": "Basalt ridge", "cost": "$240"},
+                    {"label": "Anchor east", "detail": "Sand shoal", "cost": "$30"},
+                    {"label": "Anchor west", "detail": "Clay flat", "cost": "$40"},
+                ],
+                f"Check {{{fx['inv_page']}|Seabed survey}} before picking.",
+                recommended="Anchor north",
+                extra_text="Extra seabed survey summary.",
+                replaces=fx["dec_inv"],
+            )
+            channel.flush()
+            await devtools.evaluate("window.__reloaded4b = 1; location.reload(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "window.__reloaded4b === undefined"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Select buoy flash rate')"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-4b-reloaded",
+            )
+            await devtools.evaluate("history.back()", session)
+            app_back_changed = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const south = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
+                  if (!location.search.includes('shell=drive') || document.querySelector('.ds-state-refresh')
+                    || !(south?.textContent ?? '').includes('$240')) return null;
+                  return {{
+                    realActive: Boolean(document.querySelector('[data-preview-mode="real"].active')),
+                    practiceActive: Boolean(document.querySelector('[data-preview-mode="practice"].active')),
+                    hasPracticeBanner: Boolean(document.querySelector('.practice-banner')),
+                    origOpen: Boolean(document.querySelector('.preview-original')?.open),
+                    askOpen: Boolean(document.querySelector('#ds-ask-input')),
+                  }};
+                }})()""",
+                f"{name}-4b-back-changed",
+            )
+
+            # 5a. Large same-id filtered list invalidation clears visible dirty filter input + model (ordinary card).
+            big_url = f"{base}?shell=drive&clearCache=1#/queue/{fx['dec_big']}?drive={fx['d_big']}"
+            await open_url(big_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('.ds-option-filter')) && !document.querySelector('.ds-state-refresh')",
+                f"{name}-5a-init",
+            )
+            await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  inp.focus({ preventScroll: true });
+                  inp.value = 'delta';
+                  inp.dispatchEvent(new Event('input', { bubbles: true }));
+                })()""",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelectorAll('.ds-opt-select').length === 1"
+                " && document.querySelector('.ds-option-filter')?.value === 'delta'",
+                f"{name}-5a-filtered",
+            )
+            add_decision(
+                fx["d_big"],
+                f"Assign drydock bay {name}?",
+                [
+                    {"label": "Bay alpha", "detail": "North dock", "cost": "$10"},
+                    {"label": "Bay beta", "detail": "South dock v2", "cost": "$20"},
+                    {"label": "Bay gamma", "detail": "East slip", "cost": "$30"},
+                    {"label": "Bay delta", "detail": "West slip", "cost": "$80"},
+                    {"label": "Bay epsilon", "detail": "Outer rail", "cost": "$50"},
+                    {"label": "Bay zeta", "detail": "Inner rail", "cost": "$60"},
+                ],
+                "Pick an open drydock bay.",
+                recommended="Bay alpha",
+                replaces=fx["dec_big"],
+            )
+            channel.flush()
+            big_card_cleared = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const listText = document.querySelector('.ds-opt-list')?.textContent ?? '';
+                  if (!listText.includes('South dock v2')) return null;
+                  const inp = document.querySelector('.ds-option-filter');
+                  return {
+                    filterValue: inp?.value ?? null,
+                    filterFocused: document.activeElement === inp,
+                    visibleCount: document.querySelectorAll('.ds-opt-select').length,
+                  };
+                })()""",
+                f"{name}-5a-cleared",
+            )
+
+            # 5b. Large same-id filtered list invalidation clears visible dirty filter input + model (applet preview).
+            big_app_url = (
+                f"{base}?shell=drive&clearCache=1#/queue/{fx['dec_big']}"
+                f"?drive={fx['d_big']}&applet=/test/observatory-applet.html"
+            )
+            await open_url(big_app_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_big'])}"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-5b-init",
+            )
+            await open_details(".preview-option-drawer", f"{name}-5b-drawer")
+            await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.preview-filter');
+                  inp.focus({ preventScroll: true });
+                  inp.value = 'gamma';
+                  inp.dispatchEvent(new Event('input', { bubbles: true }));
+                })()""",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelectorAll('.preview-drawer-item:not([hidden])').length === 1"
+                " && document.querySelector('.preview-filter')?.value === 'gamma'",
+                f"{name}-5b-filtered",
+            )
+            add_decision(
+                fx["d_big"],
+                f"Assign drydock bay {name}?",
+                [
+                    {"label": "Bay alpha", "detail": "North dock", "cost": "$10"},
+                    {"label": "Bay beta", "detail": "South dock v2", "cost": "$20"},
+                    {"label": "Bay gamma", "detail": "East slip", "cost": "$75"},
+                    {"label": "Bay delta", "detail": "West slip", "cost": "$80"},
+                    {"label": "Bay epsilon", "detail": "Outer rail", "cost": "$50"},
+                    {"label": "Bay zeta", "detail": "Inner rail", "cost": "$60"},
+                ],
+                "Pick an open drydock bay.",
+                recommended="Bay alpha",
+                replaces=fx["dec_big"],
+            )
+            channel.flush()
+            big_app_cleared = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const gamma = document.querySelector('.preview-drawer-list [data-value="Bay gamma"]');
+                  if (!(gamma?.textContent ?? '').includes('$75')) return null;
+                  const inp = document.querySelector('.preview-filter');
+                  return {
+                    drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+                    filterValue: inp?.value ?? null,
+                    filterFocused: document.activeElement === inp,
+                    visibleItems: document.querySelectorAll('.preview-drawer-item:not([hidden])').length,
+                  };
+                })()""",
+                f"{name}-5b-cleared",
+            )
+
+            results[name] = {
+                "bareFailed": bare_failed,
+                "bareRecovered": bare_recovered,
+                "sentBackRecent": sent_back_recent,
+                "sentBackOlder": sent_back_older,
+                "newerEditBack": newer_edit_back,
+                "failedSendBack": failed_send_back,
+                "sentRevUnchangedOnFail": sent_rev_after_fail == sent_rev_2,
+                "backAddZCross": back_add_z_cross,
+                "backAddZSame": back_add_z_same,
+                "cardUnchangedY": card_unchanged_y,
+                "cardChangedY": card_changed_y,
+                "cardChangedRec": card_changed_rec,
+                "appUnchangedOpt": app_unchanged_opt,
+                "appChangedOpt": app_changed_opt,
+                "appBackChanged": app_back_changed,
+                "bigCardCleared": big_card_cleared,
+                "bigAppCleared": big_app_cleared,
+            }
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={fixtures['phone390']['d_retry']}",
+            tmp_path / "back-five-defects",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        fx = fixtures[name]
+        got = results[name]
+        assert got["bareFailed"] == {
+            "failedId": fx["dec_retry_a"],
+            "retryId": fx["dec_retry_a"],
+            "hasIframe": False,
+            "liveBButtons": 0,
+            "backHasApplet": False,
+        }, (name, got["bareFailed"])
+        assert got["bareRecovered"] == {
+            "frameDec": fx["dec_retry_a"],
+            "enabledAnswers": 0,
+            "liveBButtons": 0,
+            "receipt": got["bareRecovered"]["receipt"],
+        }, (name, got["bareRecovered"])
+        assert "Recorded · Half slit" in got["bareRecovered"]["receipt"], (name, got["bareRecovered"])
+        assert got["sentBackRecent"] == {"draft": "", "inLocalStorage": False, "inSessionStorage": False}, (
+            name,
+            got["sentBackRecent"],
+        )
+        assert got["sentBackOlder"] == {"draft": ""}, (name, got["sentBackOlder"])
+        assert got["newerEditBack"] == {
+            "draft": "Also verify coolant level",
+            "inLocalStorage": False,
+            "inSessionStorage": False,
+        }, (name, got["newerEditBack"])
+        assert got["failedSendBack"] == {
+            "draft": "Confirm crane counterweight",
+            "inLocalStorage": False,
+            "inSessionStorage": False,
+        }, (name, got["failedSendBack"])
+        assert got["sentRevUnchangedOnFail"] is True, name
+        assert got["backAddZCross"] == {"pickedValue": "Anchor south"}, (name, got["backAddZCross"])
+        assert got["backAddZSame"] == {"pickedValue": "Anchor south"}, (name, got["backAddZSame"])
+        assert got["cardUnchangedY"] == {
+            "pickedValue": "Anchor south",
+            "sameNode": True,
+            "detailOpen": False,
+            "askOpen": False,
+        }, (name, got["cardUnchangedY"])
+        assert got["cardChangedY"] == {
+            "pickedValue": "Anchor north",
+            "oldConnected": False,
+            "activeIsAnswer": False,
+            "detailOpen": False,
+            "askOpen": False,
+        }, (name, got["cardChangedY"])
+        assert got["cardChangedRec"] == {"oldConnected": False, "activeIsAnswer": False}, (
+            name,
+            got["cardChangedRec"],
+        )
+        assert got["appUnchangedOpt"] == {"sameNode": True, "keptConnected": True}, (name, got["appUnchangedOpt"])
+        assert got["appChangedOpt"] == {"oldConnected": False, "activeIsAnswer": False}, (name, got["appChangedOpt"])
+        assert got["appBackChanged"] == {
+            "realActive": True,
+            "practiceActive": False,
+            "hasPracticeBanner": False,
+            "origOpen": False,
+            "askOpen": False,
+        }, (name, got["appBackChanged"])
+        assert got["bigCardCleared"] == {"filterValue": "", "filterFocused": False, "visibleCount": 2}, (
+            name,
+            got["bigCardCleared"],
+        )
+        assert got["bigAppCleared"] == {
+            "drawerOpen": False,
+            "filterValue": "",
+            "filterFocused": False,
+            "visibleItems": 6,
+        }, (
+            name,
+            got["bigAppCleared"],
+        )
