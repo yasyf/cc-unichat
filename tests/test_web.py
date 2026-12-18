@@ -20865,6 +20865,7 @@ async def test_drive_shell_drops_focused_link_on_href_change_and_keeps_unchanged
             *,
             wait_nav: str | None = None,
         ) -> dict[str, Any]:
+            await _cdp_poll(devtools, session, '!document.querySelector("#main").inert', f"{name}-fresh")
             focused_before = await focus_link(selector, "__oldLink")
             clicks_before = int(await devtools.evaluate("window.__extClicks.length", session))
             await on_changed()
