@@ -347,7 +347,6 @@ let itemFetchGen = 0;
 let streamMsgGen = 0;
 let snapshotGen = 0;
 let lastStreamSeq = 0;
-let deferPageFetch = false;
 
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
@@ -2394,7 +2393,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (!(typeof document !== 'undefined' && document.hidden) && !reloading && !deferPageFetch && decPage && !view?.pages?.[pageId]?.rows) {
+  if (!(typeof document !== 'undefined' && document.hidden) && !reloading && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -3483,7 +3482,6 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (isSnapshot) {
     snapshotGen += 1;
     awaitingFreshView = false;
-    deferPageFetch = false;
   }
   if (message.view) {
     refreshing = false;
@@ -3592,7 +3590,6 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   }
   itemFetchSeq.clear();
   stalePages.clear();
-  deferPageFetch = sameDriveReturn;
   resolvedCitations.clear();
   hideCitation(true);
   streamDrive = drive;
@@ -3670,13 +3667,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
   stream = source;
   source.addEventListener('error', () => {
-    if (mySeq !== switchSeq || stream !== source || !view) return;
-    const needBody = deferPageFetch;
-    deferPageFetch = false;
-    if (refreshing && awaitingFreshView) {
-      if (needBody) render();
-      return;
-    }
+    if (mySeq !== switchSeq || stream !== source || !view || (refreshing && awaitingFreshView)) return;
     awaitingFreshView = true;
     refreshing = true;
     staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();
