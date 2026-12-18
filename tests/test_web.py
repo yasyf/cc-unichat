@@ -32620,38 +32620,53 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
         ).encode()
         hold_cached_snap = True
         hold_dec1_old = True
-        cached_nav = await devtools.call(
-            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec1}?drive={d1}"}, session
-        )
-        await devtools.loaded(cached_nav["loaderId"])
-        await asyncio.wait_for(cached_snap_opened.wait(), timeout=6.0)
-        await asyncio.wait_for(dec1_old_started.wait(), timeout=6.0)
+        pause_init = (
+            await devtools.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": "window.__pauseTimers();"},
+                session,
+            )
+        )["identifier"]
+        try:
+            cached_nav = await devtools.call(
+                "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec1}?drive={d1}"}, session
+            )
+            await devtools.loaded(cached_nav["loaderId"])
+            await asyncio.wait_for(cached_snap_opened.wait(), timeout=6.0)
+            await asyncio.wait_for(dec1_old_started.wait(), timeout=6.0)
 
-        daemon.submit(
-            "page",
-            dec1,
-            {
-                "page": f"page-{dec1}",
-                "title": "Keep willow mirror?",
-                "blocks": [{"kind": "text", "text": "Updated willow mirror note."}],
-            },
-        )
-        release_cached_snap.set()
-        await wait_js(
-            "!document.querySelector('[data-retry-stream]')"
-            f" && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
-            "cached-snap-unlocked",
-        )
-        release_dec1_old.set()
-        await click_sel(".ds-detail-fold > summary", "open-dec1-evidence")
-        result["cachedEvidence"] = await wait_js(
-            "(() => {"
-            "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
-            "  return t.includes('willow mirror note.') ? t : '';"
-            "})()",
-            "dec1-evidence-rendered",
-        )
-        result["dec1ReadsAfterCachedSnap"] = dec1_reads
+            daemon.submit(
+                "page",
+                dec1,
+                {
+                    "page": f"page-{dec1}",
+                    "title": "Keep willow mirror?",
+                    "blocks": [{"kind": "text", "text": "Updated willow mirror note."}],
+                },
+            )
+            release_cached_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
+                "cached-snap-unlocked",
+            )
+            release_dec1_old.set()
+            await click_sel(".ds-detail-fold > summary", "open-dec1-evidence")
+            result["cachedEvidence"] = await wait_js(
+                "(() => {"
+                "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
+                "  return t.includes('willow mirror note.') ? t : '';"
+                "})()",
+                "dec1-evidence-rendered",
+            )
+            result["dec1ReadsAfterCachedSnap"] = dec1_reads
+        finally:
+            await devtools.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                {"identifier": pause_init},
+                session,
+            )
+            await devtools.evaluate("window.__restoreTimers()", session)
 
         # 3. Nonzero-cursor EventSource recovery: start pre-snapshot GET after reconnect opens,
         # then deliver newer snapshot and release old response without installing stale content.
@@ -33152,6 +33167,9 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
                   const fold = document.querySelector({json.dumps(fold_sel)});
                   const note = fold?.querySelector('.ds-evidence-stale')
                     ?? document.querySelector('.ds-evidence-stale');
+                  const pick = document.querySelector('button[data-answer="{dec_id}"]');
+                  const stateOf = (el) =>
+                    ['stale', 'error', 'loading'].filter((c) => el?.classList?.contains(c)).join(' ') || null;
                   const rect = note?.getBoundingClientRect();
                   const vis = Boolean(
                     note
@@ -33161,17 +33179,18 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
                   );
                   return {{
                     retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
-                    pickDisabled: Boolean(document.querySelector('[data-answer="{dec_id}"]')?.disabled),
+                    pickPresent: Boolean(pick),
+                    pickDisabled: pick ? Boolean(pick.disabled) : null,
                     hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
                     hasFold: Boolean(fold),
                     foldOpen: Boolean(fold?.open),
-                    foldState: fold?.dataset?.evidenceState ?? null,
+                    foldState: stateOf(fold),
                     sameSummary: Boolean(window.{sum_var} && document.activeElement === window.{sum_var}),
                     activeTag: document.activeElement?.tagName ?? null,
                     sameCcPage: Boolean(window.{cc_var} && document.querySelector('#ds-cc-page') === window.{cc_var}),
                     notePresent: Boolean(note),
                     noteVisible: vis,
-                    noteState: note?.dataset?.evidenceState ?? null,
+                    noteState: stateOf(note),
                     noteText: note?.textContent?.trim() ?? '',
                     shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
                   }};
@@ -33373,7 +33392,8 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         await devtools.evaluate(f"location.hash = '#/queue/{dec_nobod}?drive={d1}'; true", session)
         await wait_js(
             "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep cedar log?'"
-            " && Boolean(document.querySelector('.ds-evidence-stale[data-evidence-state=\"error\"]'))",
+            " && (document.querySelector('.ds-evidence-stale.error')?.textContent ?? '')"
+            ".includes('could not be loaded')",
             "nobod-error-visible",
         )
         await devtools.evaluate(raf2, session)
@@ -33402,12 +33422,13 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         daemon.log.db.close()
 
     assert result["regLockedBeforeSnap"]["retryPresent"] is True
+    assert result["regLockedBeforeSnap"]["pickPresent"] is True
     assert result["regLockedBeforeSnap"]["pickDisabled"] is True
     assert result["regLockedBeforeSnap"]["foldOpen"] is True
     assert "Initial birch ledger note." in result["regLockedBeforeSnap"]["shadowText"]
 
     u_reg = result["regAfterUnlock"]
-    assert u_reg["retryPresent"] is False and u_reg["pickDisabled"] is False
+    assert u_reg["retryPresent"] is False and u_reg["pickPresent"] is True and u_reg["pickDisabled"] is False
     assert u_reg["foldOpen"] is True and u_reg["foldState"] == "stale"
     assert u_reg["sameSummary"] is True and u_reg["activeTag"] == "SUMMARY" and u_reg["sameCcPage"] is True
     assert u_reg["noteVisible"] is True and u_reg["noteState"] == "stale"
@@ -33421,7 +33442,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     assert "Initial birch ledger note." not in s_reg["shadowText"]
 
     c_u = result["cachedAfterUnlock"]
-    assert c_u["retryPresent"] is False and c_u["pickDisabled"] is False
+    assert c_u["retryPresent"] is False and c_u["pickPresent"] is True and c_u["pickDisabled"] is False
     assert c_u["foldOpen"] is True and c_u["foldState"] == "stale"
     assert c_u["sameSummary"] is True and c_u["activeTag"] == "SUMMARY" and c_u["sameCcPage"] is True
     assert c_u["noteVisible"] is True and c_u["noteState"] == "stale"
@@ -33429,6 +33450,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     assert "Updated birch ledger note." in c_u["shadowText"]
 
     c_f = result["cachedAfterFailure"]
+    assert c_f["retryPresent"] is False and c_f["pickPresent"] is True and c_f["pickDisabled"] is False
     assert c_f["foldOpen"] is True and c_f["foldState"] == "stale"
     assert c_f["sameSummary"] is True and c_f["activeTag"] == "SUMMARY" and c_f["sameCcPage"] is True
     assert c_f["noteVisible"] is True and c_f["noteState"] == "stale"
@@ -33436,7 +33458,8 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     assert "Updated birch ledger note." in c_f["shadowText"]
 
     a_u = result["appletAfterUnlock"]
-    assert a_u["hasIframe"] is True and a_u["retryPresent"] is False and a_u["pickDisabled"] is False
+    assert a_u["hasIframe"] is True and a_u["retryPresent"] is False
+    assert a_u["pickPresent"] is True and a_u["pickDisabled"] is False
     assert a_u["foldOpen"] is True and a_u["foldState"] == "stale"
     assert a_u["sameSummary"] is True and a_u["activeTag"] == "SUMMARY" and a_u["sameCcPage"] is True
     assert a_u["noteVisible"] is True and a_u["noteState"] == "stale"
@@ -33444,7 +33467,9 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     assert "Initial maple index note." in a_u["shadowText"]
 
     a_t = result["appletAfterTimeout"]
-    assert a_t["hasIframe"] is True and a_t["foldOpen"] is True and a_t["foldState"] == "stale"
+    assert a_t["hasIframe"] is True and a_t["retryPresent"] is False
+    assert a_t["pickPresent"] is True and a_t["pickDisabled"] is False
+    assert a_t["foldOpen"] is True and a_t["foldState"] == "stale"
     assert a_t["sameSummary"] is True and a_t["activeTag"] == "SUMMARY" and a_t["sameCcPage"] is True
     assert a_t["noteVisible"] is True and a_t["noteState"] == "stale"
     assert "may be outdated" in a_t["noteText"].lower() and "refresh did not complete" in a_t["noteText"].lower()
