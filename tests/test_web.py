@@ -32960,6 +32960,8 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     hold_snap = False
     hold_reg_get2 = False
     fail_reg_get2 = False
+    drop_reg_get2 = False
+    reg_net_drops = 0
     hold_app_get2 = False
     fail_nobod = False
     snap_opened = asyncio.Event()
@@ -33004,7 +33006,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         await orig_stream(reader, writer, after, query)
 
     async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal hold_reg_get2, fail_reg_get2, hold_app_get2, fail_nobod
+        nonlocal hold_reg_get2, fail_reg_get2, drop_reg_get2, reg_net_drops, hold_app_get2, fail_nobod
         try:
             raw = await reader.readuntil(b"\r\n\r\n")
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -33018,6 +33020,11 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
                 hold_reg_get2 = False
                 reg_get2_started.set()
                 if not await wait_gate(reader, release_reg_get2):
+                    writer.close()
+                    return
+                if drop_reg_get2:
+                    drop_reg_get2 = False
+                    reg_net_drops += 1
                     writer.close()
                     return
                 if fail_reg_get2:
@@ -33130,7 +33137,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     result: dict[str, Any] = {}
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
-        nonlocal hold_snap, hold_reg_get2, fail_reg_get2, hold_app_get2, fail_nobod
+        nonlocal hold_snap, hold_reg_get2, fail_reg_get2, drop_reg_get2, hold_app_get2, fail_nobod
         away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
@@ -33200,6 +33207,11 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
                     sameCcPage: Boolean(window.{cc_var} && document.querySelector('#ds-cc-page') === window.{cc_var}),
                     notePresent: Boolean(note),
                     noteVisible: vis,
+                    noteInViewport: Boolean(
+                      vis
+                      && rect.bottom > 0 && rect.top < window.innerHeight
+                      && rect.right > 0 && rect.left < window.innerWidth
+                    ),
                     noteState: stateOf(note),
                     noteText: note?.textContent?.trim() ?? '',
                     shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
@@ -33587,6 +33599,74 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
             }
         finally:
             await devtools.evaluate("window.__restoreTimers()", session)
+
+        # 7. Regular card, response-first (GET1 on this return): hold GET2 at unlock, then fail via network drop.
+        blank_net = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank_net["loaderId"])
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        hold_snap = True
+        snap_opened.clear()
+        release_snap.clear()
+        net_nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec_reg}?drive={d1}"}, session
+        )
+        await devtools.loaded(net_nav["loaderId"])
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await click_sel(".ds-detail-fold > summary", "open-net-locked-fold")
+        await wait_js(
+            "Boolean(document.querySelector('[data-retry-stream]'))"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"][disabled]'))"
+            " && Boolean(document.querySelector('.ds-detail-fold')?.open)"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Fourth birch ledger note.')",
+            "net-get1-rendered",
+        )
+        await devtools.evaluate(
+            "(() => { const s = document.querySelector('.ds-detail-fold > summary');"
+            " s.focus({ preventScroll: true }); window.__netSum = s;"
+            " window.__netCc = document.querySelector('#ds-cc-page'); return true; })()",
+            session,
+        )
+        result["netLockedBeforeSnap"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+
+        daemon.submit(
+            "page",
+            dec_reg,
+            {
+                "page": f"page-{dec_reg}",
+                "title": "Keep birch ledger?",
+                "blocks": [{"kind": "text", "text": "Fifth birch ledger note."}],
+            },
+        )
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            hold_reg_get2 = True
+            drop_reg_get2 = True
+            reg_get2_started.clear()
+            release_reg_get2.clear()
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"]:not([disabled])'))",
+                "net-unlocked",
+            )
+            await asyncio.wait_for(reg_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["netAfterUnlock"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+            release_reg_get2.set()
+            await wait_js(
+                "(document.querySelector('.ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refresh did not complete')",
+                "net-get2-failed",
+            )
+            await devtools.evaluate(raf2, session)
+            result["netAfterFailure"] = await inspect_fold(".ds-detail-fold", dec_reg, "__netSum", "__netCc")
+        finally:
+            await devtools.evaluate("window.__restoreTimers()", session)
         return json.dumps(result), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -33696,6 +33776,28 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         assert p_open["noteWraps"] is True and p_open["noteFontSize"] >= 12 and p_open["noteLineHeight"] >= 15
         assert p_open["noteLineCount"] >= 1 and p_open["noteTextInside"] is True
         assert "Third birch ledger note." in p_open["shadowText"]
+
+    assert reg_net_drops == 1
+    n_locked = result["netLockedBeforeSnap"]
+    assert n_locked["retryPresent"] is True and n_locked["pickPresent"] is True and n_locked["pickDisabled"] is True
+    assert n_locked["foldOpen"] is True and n_locked["foldState"] is None and n_locked["notePresent"] is False
+    assert "Fourth birch ledger note." in n_locked["shadowText"]
+
+    n_u = result["netAfterUnlock"]
+    assert n_u["retryPresent"] is False and n_u["pickPresent"] is True and n_u["pickDisabled"] is False
+    assert n_u["foldOpen"] is True and n_u["foldState"] == "stale"
+    assert n_u["sameSummary"] is True and n_u["activeTag"] == "SUMMARY" and n_u["sameCcPage"] is True
+    assert n_u["noteVisible"] is True and n_u["noteInViewport"] is True and n_u["noteState"] == "stale"
+    assert "may be outdated" in n_u["noteText"].lower() and "refreshing" in n_u["noteText"].lower()
+    assert "Fourth birch ledger note." in n_u["shadowText"]
+
+    n_f = result["netAfterFailure"]
+    assert n_f["retryPresent"] is False and n_f["pickPresent"] is True and n_f["pickDisabled"] is False
+    assert n_f["foldOpen"] is True and n_f["foldState"] == "stale"
+    assert n_f["sameSummary"] is True and n_f["activeTag"] == "SUMMARY" and n_f["sameCcPage"] is True
+    assert n_f["noteVisible"] is True and n_f["noteInViewport"] is True and n_f["noteState"] == "stale"
+    assert "may be outdated" in n_f["noteText"].lower() and "refresh did not complete" in n_f["noteText"].lower()
+    assert "Fourth birch ledger note." in n_f["shadowText"] and "Fifth birch ledger note." not in n_f["shadowText"]
 
 
 @pytest.mark.anyio
