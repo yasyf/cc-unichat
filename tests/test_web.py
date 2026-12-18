@@ -30469,6 +30469,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     fail_next_stream = 0
     probe_opened = asyncio.Event()
     initial_opened = asyncio.Event()
+    initial_closed = asyncio.Event()
     stream_failed = asyncio.Event()
     reconnect_opened = asyncio.Event()
     release_snapshot = asyncio.Event()
@@ -30525,7 +30526,10 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
                 )
                 await writer.drain()
                 initial_opened.set()
-                await wait_eof(reader)
+                try:
+                    await wait_eof(reader)
+                finally:
+                    initial_closed.set()
                 return
             if hold_reconnect:
                 hold_reconnect = False
@@ -30989,6 +30993,8 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         # F1 with cache at 390: hide before first snapshot, then reconnect fails; Retry works while locked.
         hold_initial = True
         initial_opened.clear()
+        initial_closed.clear()
+        tab6_before = await devtools.evaluate("({ opens: window.__es.opens, messages: window.__es.messages })", tab6)
         nav = await devtools.call(
             "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec3}?drive={d1}"}, session=phone
         )
@@ -30997,6 +31003,13 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await wait_js(phone, f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]'))", "phone-f1-cache-painted")
         await devtools.call("Target.activateTarget", {"targetId": tab6_target})
         await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-cache-hidden")
+        await asyncio.wait_for(initial_closed.wait(), timeout=6.0)
+        await wait_js(
+            tab6,
+            f"!document.hidden && window.__es.opens > {tab6_before['opens']}"
+            f" && window.__es.messages > {tab6_before['messages']}",
+            "phone-f1-cache-tab6-reopened",
+        )
         await wait_streams(1, "phone-f1-cache-tab6-only")
 
         fail_next_stream = 1
@@ -33647,7 +33660,7 @@ async def test_drive_shell_preserves_multiline_option_detail_and_cost(
             "const cleanLabel = (t, f) => plainLabel(t) || f, formatPrTitle = (t) => t, relative = () => '1m';",
             "const decisionTitle = (it, d) => d?.title || it.title, decisionHref = (id) => `#/queue/${id}`;",
             "const changeOf = () => null, pageOf = () => null, receiptFor = () => null, receiptHtml = () => '';",
-            "const isPending = () => false, controlsLocked = () => false, fetchItem = () => {};",
+            "const isPending = () => false, controlsLocked = () => false, reloading = false, fetchItem = () => {};",
             "const leadCiteIds = () => new Set(), citationHTML = () => '';",
             "const receipts = new Map(), askDrafts = new Map(), stalePages = new Set(), fetchedItems = new Map();",
             "const previewStore = appletPreview.createPreviewStore();",

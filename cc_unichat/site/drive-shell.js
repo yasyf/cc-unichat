@@ -3418,14 +3418,14 @@ const hasBoundRows = (page) => Boolean(
   page?.rows && (page.blocks ?? []).some((b) => b.kind !== 'cards' && Object.hasOwn(page.rows, b.id))
 );
 
-function markStalePages(patch, isSnapshot) {
+function markStalePages(patch, isSnapshot, keepInFlight = false) {
   for (const [pid, val] of Object.entries(patch?.pages ?? {})) {
     if (val === null || val?.rows) {
       fetchedItems.delete(pid);
       stalePages.delete(pid);
     } else if (fetchedItems.get(pid) === false || fetchedItems.get(pid) === 'error') {
       fetchedItems.delete(pid);
-    } else if (fetchedItems.has(pid)) {
+    } else if (fetchedItems.has(pid) && !(keepInFlight && fetchedItems.get(pid) === null)) {
       stalePages.add(pid);
     }
   }
@@ -3441,7 +3441,7 @@ function markStalePages(patch, isSnapshot) {
   for (const [pid, item] of fetchedItems) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
     if ((item === false || item === 'error') && isSnapshot) fetchedItems.delete(pid);
-    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+    else if ((item === null && !keepInFlight) || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
   }
 }
 
@@ -3449,6 +3449,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (sourceSeq !== switchSeq) return;
   const isSnapshot = 'history' in message && Boolean(message.view);
   if (!isSnapshot && (!view || awaitingFreshView)) return;
+  const keepInFlightPages = isSnapshot && awaitingFreshView && lastStreamSeq === 0;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const frameSeq = Number(message.seq ?? lastEventId) || 0;
   if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
@@ -3539,7 +3540,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
       answeredSlots.delete(id);
     }
   }
-  markStalePages(message.view, isSnapshot);
+  markStalePages(message.view, isSnapshot, keepInFlightPages);
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
