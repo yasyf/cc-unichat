@@ -32669,7 +32669,10 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
     assert act_posts == []
 
 
-def test_drive_shell_preserves_multiline_option_detail_and_cost() -> None:
+@pytest.mark.anyio
+async def test_drive_shell_preserves_multiline_option_detail_and_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     shell_js = (web.SITE / "drive-shell.js").read_text()
     preview_uri = (web.SITE / "applet-preview.js").resolve().as_uri()
 
@@ -32685,7 +32688,8 @@ def test_drive_shell_preserves_multiline_option_detail_and_cost() -> None:
             "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
             "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
             "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
-            "const view = { drive: 'ask-1', asks: {}, pages: {}, links: {},"
+            "const view = { drive: 'ask-relay-mode', asks: {}, pages: {},"
+            " links: { 'ask-relay-mode': '#/item/ask-relay-mode' },"
             " citations: { 'ruling-m1': { id: 'ruling-m1' } } };",
             "const citationOf = (id) => view.citations[id] ?? null;",
             "const laneAliasBase = () => null, readRoute = () => null;",
@@ -32727,11 +32731,16 @@ const dec = {
       {
         kind: 'options',
         recommended: 'Warm relay',
-        reason: 'Keep latency flat\\nHidden reason',
+        reason: 'Keep {ruling-m1|latency} flat\\nHidden reason',
         options: [
           { label: 'Warm relay', detail: 'Primary relay\\nDelay: 7 s', cost: 'Buffer pool\\n48 MiB' },
           { label: 'Cold spool', detail: 'Disk queue\\nDelay: 19 s', cost: 'Spool file\\n{ruling-m1|92 MiB}' },
-          ...opts.slice(2).map((label) => ({ label, detail: `Mode ${label}`, cost: 'Standard' })),
+          {
+            label: 'Direct pipe',
+            detail: 'Mode Direct pipe',
+            cost: 'Standard\\n{ask-relay-mode|Relay drive} & <note>',
+          },
+          ...opts.slice(3).map((label) => ({ label, detail: `Mode ${label}`, cost: 'Standard' })),
         ],
       },
     ],
@@ -32757,6 +32766,7 @@ console.log(JSON.stringify({
   drawerHtml,
   labelOnly: plainLabel('Banner title\\nHidden line'),
   leadOnly: renderInline('Lead summary\\nHidden line', { id: 'dec-opt', cite: null }),
+  citeOnly: renderInline('See {ruling-m1|92 MiB}'),
 }));
 """,
         ]
@@ -32774,22 +32784,211 @@ console.log(JSON.stringify({
     assert "<dt>Memory</dt><dd>Buffer pool 48 MiB</dd>" in card
     assert "<td>Warm relay</td><td>Primary relay Delay: 7 s</td><td>Buffer pool 48 MiB</td>" in card
     assert "<td>Cold spool</td><td>Disk queue Delay: 19 s</td><td>Spool file 92 MiB</td>" in card
-    assert '<h1 class="ds-question">Choose relay mode</h1>' in card
-    assert "Hidden subtitle" not in card and "Hidden col" not in card and "Hidden row" not in card
-    assert "Recommended:</strong> Warm relay — Keep latency flat</div>" in card
-    assert "Hidden reason" not in card
+    assert re.findall(r'<h1 class="ds-question">(.*?)</h1>', card, re.S) == ["Choose relay mode"]
+    assert re.findall(r"<th>(.*?)</th>", card, re.S) == ["Option", "Delay", "Memory"]
+    assert re.findall(r"<tr><td>(.*?)</td>", card, re.S) == ["Warm relay", "Cold spool"]
+    assert re.findall(r'<div class="ds-rec-banner">(.*?)</div>', card, re.S) == [
+        "<strong>Recommended:</strong> Warm relay — Keep latency flat"
+    ]
     assert 'data-value="Warm relay"' in card
 
     spot, drawer = got["spotHtml"], got["drawerHtml"]
+    assert re.findall(r'<h1 class="ds-question">(.*?)</h1>', spot, re.S) == ["Choose relay mode"]
     assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in spot
     assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in spot
-    assert "Recommended — Keep latency flat</span>" in spot and "Hidden reason" not in spot
+    assert re.findall(r'<span class="recommendation">(.*?)</span>', spot, re.S) == ["Recommended — Keep latency flat"]
     assert 'data-value="Warm relay"' in spot
     assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in drawer
     assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in drawer
+    assert re.findall(r'<span class="recommendation">(.*?)</span>', drawer, re.S) == [
+        "Recommended — Keep latency flat"
+    ]
     assert '<span class="choice-detail">Disk queue Delay: 19 s</span>' in drawer
-    assert '<strong>Costs:</strong> Spool file <button type="button" class="cite-link"' in drawer
-    assert 'data-cite-id="ruling-m1" aria-haspopup="dialog">92 MiB</button></span>' in drawer
+    assert '<span class="choice-cost"><strong>Costs:</strong> Spool file 92 MiB</span>' in drawer
+    assert '<span class="choice-cost"><strong>Costs:</strong> Standard Relay drive &amp; &lt;note&gt;</span>' in drawer
     assert 'data-value="Cold spool"' in drawer
+    assert "cite-link" not in spot and "cite-link" not in drawer
+    assert "ds-evidence-link" not in spot and "ds-evidence-link" not in drawer
     assert got["labelOnly"] == "Banner title"
     assert got["leadOnly"] == "Lead summary"
+    assert 'class="cite-link"' in got["citeOnly"] and 'data-cite-id="ruling-m1"' in got["citeOnly"]
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_500.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/relay-mode", {"text": "Relay queue mode rollout"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-relay-mode", "channel": None})
+    daemon.submit("task", drive, {"brief": "Compare relay queue modes", "needs": {"node": "work"}})
+    relay_doc = {
+        "title": "Choose relay mode\nHidden subtitle",
+        "blocks": [
+            {"kind": "text", "text": "Pick relay queue mode.\nExtra context line."},
+            {
+                "kind": "table",
+                "columns": ["Option\nHidden col", "Delay", "Memory"],
+                "rows": [
+                    ["Warm relay\nHidden row", "Primary relay\nDelay: 7 s", "Buffer pool\n48 MiB"],
+                    ["Cold spool", "Disk queue\nDelay: 19 s", "Spool file\n92 MiB"],
+                ],
+            },
+            {
+                "kind": "options",
+                "recommended": "Warm relay",
+                "reason": "Keep {ruling-m1|latency} flat\nHidden reason",
+                "options": [
+                    {"label": "Warm relay", "detail": "Primary relay\nDelay: 7 s", "cost": "Buffer pool\n48 MiB"},
+                    {
+                        "label": "Cold spool",
+                        "detail": "Disk queue\nDelay: 19 s",
+                        "cost": "Spool file\n{ruling-m1|92 MiB}",
+                    },
+                    {
+                        "label": "Direct pipe",
+                        "detail": "Mode Direct pipe",
+                        "cost": f"Standard\n{{{drive}|Relay drive}} & <note>",
+                    },
+                    {"label": "Batch flush", "detail": "Mode Batch flush", "cost": "Standard"},
+                    {"label": "Split shard", "detail": "Mode Split shard", "cost": "Standard"},
+                    {"label": "Archive hold", "detail": "Mode Archive hold", "cost": "Standard"},
+                ],
+            },
+        ],
+    }
+    daemon.submit("decide", drive, {"doc": relay_doc})
+    dec_id = f"dec-{daemon.state.seq}"
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-m1",
+                wait=None,
+                words="Spool memory limit stays at 92 MiB.",
+                scope="relay-spool",
+                at=now + 1.0,
+                source="note-m1",
+            )
+        )
+    )
+
+    channel, orig_served = web.Web(daemon), web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/relay-applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>Relay applet</body></html>", "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${label}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      });
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('iframe.applet-frame')), 'applet');
+      await waitFor(() => Boolean(document.querySelector('.preview-option-drawer > summary')), 'drawer');
+      document.querySelector('.preview-option-drawer > summary').click();
+      await raf2();
+      const interactive = 'button, a, input, select, textarea, [tabindex]';
+      const readChoice = (el) => el ? {
+        value: el.dataset.value ?? null,
+        label: el.querySelector('.choice-label')?.textContent?.trim() ?? null,
+        rec: el.querySelector('.recommendation')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+        detail: el.querySelector('.choice-detail')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+        cost: el.querySelector('.choice-cost')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+        nestedInteractive: el.querySelectorAll(interactive).length,
+      } : null;
+      const spotChoices = [...document.querySelectorAll('.preview-spotlight button.preview-choice')];
+      const drawerChoices = [...document.querySelectorAll('.preview-drawer-list button.preview-choice')];
+      const drawerItems = [...document.querySelectorAll('.preview-drawer-item')];
+      const citeSel = [
+        '.preview-spotlight .cite-link',
+        '.preview-spotlight .ds-evidence-link',
+        '.preview-drawer-list .cite-link',
+        '.preview-drawer-list .ds-evidence-link',
+      ].join(', ');
+      const choiceIn = (root, val) => document.querySelector(`${root} button.preview-choice[data-value="${val}"]`);
+      document.documentElement.dataset.probe = JSON.stringify({
+        question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+        spotCount: spotChoices.length,
+        drawerCount: drawerChoices.length,
+        drawerItemChildren: drawerItems.map((el) => (
+          [...el.children].map((c) => `${c.tagName}:${c.dataset.value ?? ''}`)
+        )),
+        nestedInChoices: [...spotChoices, ...drawerChoices].reduce(
+          (n, el) => n + el.querySelectorAll(interactive).length, 0,
+        ),
+        choiceAreaCites: document.querySelectorAll(citeSel).length,
+        warmSpot: readChoice(choiceIn('.preview-spotlight', 'Warm relay')),
+        coldDrawer: readChoice(choiceIn('.preview-drawer-list', 'Cold spool')),
+        directDrawer: readChoice(choiceIn('.preview-drawer-list', 'Direct pipe')),
+      });
+    })()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}&applet=/test/relay-applet.html",
+            tmp_path / "option-lines-dom",
+            size=(1280, 720),
+            wait=wait,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    parsed = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert parsed == {
+        "question": "Choose relay mode",
+        "drawerOpen": True,
+        "spotCount": 1,
+        "drawerCount": 6,
+        "drawerItemChildren": [
+            ["BUTTON:Warm relay"],
+            ["BUTTON:Cold spool"],
+            ["BUTTON:Direct pipe"],
+            ["BUTTON:Batch flush"],
+            ["BUTTON:Split shard"],
+            ["BUTTON:Archive hold"],
+        ],
+        "nestedInChoices": 0,
+        "choiceAreaCites": 0,
+        "warmSpot": {
+            "value": "Warm relay",
+            "label": "Warm relay",
+            "rec": "Recommended — Keep latency flat",
+            "detail": "Primary relay Delay: 7 s",
+            "cost": "Costs: Buffer pool 48 MiB",
+            "nestedInteractive": 0,
+        },
+        "coldDrawer": {
+            "value": "Cold spool",
+            "label": "Cold spool",
+            "rec": None,
+            "detail": "Disk queue Delay: 19 s",
+            "cost": "Costs: Spool file 92 MiB",
+            "nestedInteractive": 0,
+        },
+        "directDrawer": {
+            "value": "Direct pipe",
+            "label": "Direct pipe",
+            "rec": None,
+            "detail": "Mode Direct pipe",
+            "cost": "Costs: Standard Relay drive & <note>",
+            "nestedInteractive": 0,
+        },
+    }

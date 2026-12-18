@@ -2233,7 +2233,7 @@ function leadCiteIds(text) {
   return ids;
 }
 
-function renderInline(text, lead = null, multiline = false) {
+function renderInline(text, lead = null) {
   const tokens = [];
   const counts = new Map();
   const nextKey = (...parts) => {
@@ -2251,7 +2251,7 @@ function renderInline(text, lead = null, multiline = false) {
         ? `<button type="button" class="cite-link" data-key="${esc(key)}" data-lead-cite="${esc(target)}" data-dec-id="${esc(lead.id)}" aria-expanded="${open}"${open ? ` aria-controls="ds-lead-cite-${esc(lead.id)}"` : ''}>${esc(label)}</button>`
         : `<button type="button" class="cite-link" data-key="${esc(key)}" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`;
       tokens.push(html);
-      return `\u0006${tokens.length - 1}\u0006`;
+      return `\u0000${tokens.length - 1}\u0000`;
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) || citationOf(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
@@ -2260,9 +2260,9 @@ function renderInline(text, lead = null, multiline = false) {
       ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}">${esc(label)}</a>`
       : esc(label);
     tokens.push(html);
-    return `\u0006${tokens.length - 1}\u0006`;
+    return `\u0000${tokens.length - 1}\u0000`;
   });
-  return esc(plainLabel(marked, multiline)).replace(/\u0006(\d+)\u0006/g, (_, n) => tokens[Number(n)] ?? '');
+  return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
 }
 
 function renderFallbackBlocks(blocks) {
@@ -2434,7 +2434,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
       superseded: rec?.phase === 'conflict' && !rec.undo ? { attempted: rec.label, recorded: rec.recorded } : null,
       receiptHtml: receiptHtml(item.id, dec),
       allowDigitHints: false,
-      inline: renderInline,
+      plain: plainLabel,
       headAttr,
       headerHtml,
       fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',

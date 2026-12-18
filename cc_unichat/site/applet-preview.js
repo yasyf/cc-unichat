@@ -136,7 +136,7 @@ export function renderAppletPreview({
   receiptHtml = '',
   outcomeHtml = '',
   allowDigitHints = true,
-  inline = esc,
+  plain = (value) => String(value ?? ''),
   exitHref = exitPreviewHref(),
   headAttr = '',
   headerHtml = '',
@@ -194,9 +194,10 @@ export function renderAppletPreview({
       practiceOn ? '' : headAttr,
       optionContentKey(detail),
     );
-    const detailHtml = detail?.detail ? inline(detail.detail, null, true) : '';
-    const costHtml = detail?.cost ? inline(detail.cost, null, true) : '';
-    return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detailHtml ? `<span class="choice-detail">${detailHtml}</span>` : ''}${costHtml ? `<span class="choice-cost"><strong>Costs:</strong> ${costHtml}</span>` : ''}</button>`;
+    const reasonText = rec && block?.reason ? plain(block.reason) : '';
+    const detailText = detail?.detail ? plain(detail.detail, true) : '';
+    const costText = detail?.cost ? plain(detail.cost, true) : '';
+    return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${reasonText ? ` — ${esc(reasonText)}` : ''}</span>` : ''}${detailText ? `<span class="choice-detail">${esc(detailText)}</span>` : ''}${costText ? `<span class="choice-cost"><strong>Costs:</strong> ${esc(costText)}</span>` : ''}</button>`;
   };
 
   const filterRaw = store?.filters?.get(decId) ?? '';
