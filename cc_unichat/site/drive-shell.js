@@ -262,6 +262,8 @@ const PREVIEW_HANDOFF_KEY = 'ccuPreviewHandoff';
 const RETURN_STATE_KEY = 'ccuReturnLink';
 let pendingPreviewRestore = null;
 let pendingReturn = null;
+let provisionalReturnEl = null;
+let restoringReturnFocus = false;
 let savedScrollRestoration = null;
 const activeProbes = new Set();
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
@@ -306,7 +308,7 @@ function focusSignature(el) {
 }
 
 function captureFocusForLock() {
-  if (savedFocus) return;
+  if (savedFocus || pendingReturn) return;
   const root = $('.ds-shell');
   const el = document.activeElement;
   if (!root || !isRestorableFocus(el, root)) return;
@@ -367,7 +369,9 @@ function syncControlsLock(allowRestore = false) {
   const nav = $('#ds-nav', root);
   if (nav) nav.inert = locked;
   const main = $('#main', root);
-  if (main) main.inert = locked && Boolean(view && !switching);
+  const keepMainFocusable = locked && !document.hidden
+    && Boolean(view && !switching && pendingReturn && findPendingReturn(main, activeDecisionContext()));
+  if (main) main.inert = locked && Boolean(view && !switching) && !keepMainFocusable;
   if (locked) {
     for (const el of root.querySelectorAll('button, input, textarea, select')) {
       if (el.matches('[data-retry-stream]')) continue;
@@ -1244,10 +1248,18 @@ function armPendingReturn(requirePending = false) {
   markReturnPending(true);
 }
 
+function clearProvisionalReturnFocus() {
+  const el = provisionalReturnEl;
+  provisionalReturnEl = null;
+  if (el && document.activeElement === el) el.blur();
+}
+
 function clearPendingReturn() {
+  provisionalReturnEl = null;
   if (!pendingReturn) return;
   pendingReturn = null;
   markReturnPending(false);
+  if (controlsLocked()) syncControlsLock(false);
 }
 
 function findReturnTarget(scope, pending) {
@@ -1260,6 +1272,21 @@ function findReturnTarget(scope, pending) {
   return candidate;
 }
 
+function findPendingReturn(main, ctx) {
+  if (!pendingReturn || !main || !ctx?.item) return null;
+  if (pendingReturn.decId && ctx.item.id !== pendingReturn.decId) return null;
+  const folds = [];
+  let scope = main;
+  for (const foldKey of pendingReturn.folds ?? []) {
+    const fold = $(`details[data-key="${CSS.escape(foldKey)}"]`, scope);
+    if (!fold) return null;
+    folds.push(fold);
+    scope = fold;
+  }
+  const target = findReturnTarget(scope, pendingReturn);
+  return target ? { folds, target } : null;
+}
+
 function canRestoreReturnFocus(main, target) {
   if ($('.ds-switcher')?.open || $('dialog[open]') || citeState.id) return false;
   const active = document.activeElement;
@@ -1267,35 +1294,41 @@ function canRestoreReturnFocus(main, target) {
 }
 
 function restoreReturnTarget(main, ctx) {
-  if (!pendingReturn || !main || controlsLocked()) return;
+  if (!pendingReturn || !main) return;
+  const locked = controlsLocked();
+  if (locked && document.hidden) return;
   const pending = pendingReturn;
   if (!ctx?.item || (pending.decId && ctx.item.id !== pending.decId)) {
-    if (!refreshing) clearPendingReturn();
-    return;
-  }
-  const waiting = refreshing || itemFetchSeq.has(`page-${ctx.item.id}`);
-  const folds = [];
-  let scope = main;
-  for (const foldKey of pending.folds ?? []) {
-    const fold = $(`details[data-key="${CSS.escape(foldKey)}"]`, scope);
-    if (!fold) {
-      if (!waiting) clearPendingReturn();
-      return;
+    if (!locked && !refreshing) {
+      clearProvisionalReturnFocus();
+      clearPendingReturn();
     }
-    folds.push(fold);
-    scope = fold;
-  }
-  const target = findReturnTarget(scope, pending);
-  if (!target) {
-    if (!waiting) clearPendingReturn();
     return;
   }
+  const waiting = locked || refreshing || itemFetchSeq.has(`page-${ctx.item.id}`);
+  const match = findPendingReturn(main, ctx);
+  if (!match) {
+    if (!waiting) {
+      clearProvisionalReturnFocus();
+      clearPendingReturn();
+    }
+    return;
+  }
+  const { folds, target } = match;
   if (!canRestoreReturnFocus(main, target)) {
     clearPendingReturn();
     return;
   }
-  clearPendingReturn();
   for (const fold of folds) fold.open = true;
+  if (locked) {
+    if (main.inert) main.inert = false;
+    provisionalReturnEl = target;
+    restoringReturnFocus = true;
+    try { target.focus(); } finally { restoringReturnFocus = false; }
+    return;
+  }
+  provisionalReturnEl = null;
+  clearPendingReturn();
   target.focus();
 }
 
@@ -2960,6 +2993,7 @@ function mountShell() {
 window.addEventListener('hashchange', () => {
   evidenceNavSeq += 1;
   pendingReturn = null;
+  provisionalReturnEl = null;
   clearPendingPreviewRestore(pendingPreviewRestore, true);
   closeSwitcher(false);
   hideCitation(true);
@@ -3018,6 +3052,7 @@ window.addEventListener('pageshow', (event) => {
   reloading = false;
   syncRoute();
   armPendingReturn(false);
+  if (pendingReturn) savedFocus = null;
   if (wasReloading || !stream) {
     awaitingFreshView = true;
     connectStream(streamDrive ?? undefined, routeAbout(), false);
@@ -3069,7 +3104,7 @@ window.addEventListener('keydown', (event) => {
   if (cancelKey) cancelPendingPreviewScroll();
 }, true);
 document.addEventListener('focusin', (event) => {
-  if (!pendingReturn) return;
+  if (!pendingReturn || restoringReturnFocus) return;
   const target = event.target;
   if (target instanceof Element && target !== document.body && target !== document.documentElement && target !== $('#main')) {
     clearPendingReturn();
