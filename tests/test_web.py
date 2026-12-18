@@ -29256,7 +29256,6 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
 
     missing_from_proj_ids: set[str] = set()
     failing_item_ids: set[str] = set()
-    item_fetch_counts: dict[str, int] = {}
     ask_gate: dict[str, Any] = {"mode": "pass", "started": None, "release": None, "done": None}
     channel = web.Web(daemon)
     orig_project, orig_item_row, orig_served, orig_act = web.project, web.item_row, web.served, channel.act
@@ -29274,7 +29273,6 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
         return out
 
     def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
-        item_fetch_counts[id] = item_fetch_counts.get(id, 0) + 1
         if id in failing_item_ids:
             raise ConnectionError("simulated item GET failure")
         return orig_item_row(state, id, at, log)
@@ -29310,6 +29308,21 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
     monkeypatch.setattr(channel, "act", wrapped_act)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    fetch_spy = """(() => {
+      if (window !== window.top) return;
+      const counts = Object.create(null);
+      window.__fetchPathCounts = counts;
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (...args) => {
+        try {
+          const input = args[0];
+          const raw = typeof input === 'string' ? input : (input?.href ?? input?.url ?? String(input));
+          const path = new URL(raw, location.href).pathname;
+          counts[path] = (counts[path] ?? 0) + 1;
+        } catch {}
+        return origFetch(...args);
+      };
+    })();"""
     results: dict[str, Any] = {}
 
     async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
@@ -29317,6 +29330,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
         session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=session)
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": fetch_spy}, session)
         is_mobile = False
 
         async def press(finder: str, label: str) -> None:
@@ -29413,6 +29427,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
             daemon.submit("decision.answered", fx["dec_retry_a"], {"answer": "Half slit", "source": "slack"})
             missing_from_proj_ids.add(fx["dec_retry_a"])
             failing_item_ids.add(fx["dec_retry_a"])
+            retry_path = f"/api/item/{quote(fx['dec_retry_a'], safe='')}"
             await devtools.evaluate("history.back()", session)
             bare_failed = await _cdp_poll(
                 devtools,
@@ -29428,11 +29443,11 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                     hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_retry_b"]}"]').length,
                     backHasApplet: backHref.includes('applet='),
+                    fetches: window.__fetchPathCounts?.[{json.dumps(retry_path)}] ?? 0,
                   }};
                 }})()""",
                 f"{name}-1-failed",
             )
-            bare_failed["fetches"] = item_fetch_counts.get(fx["dec_retry_a"], 0)
             await devtools.evaluate(
                 f"document.querySelector('[data-retry-item=\"{fx['dec_retry_a']}\"]').dataset.firstFail = '1'",
                 session,
@@ -29450,11 +29465,11 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                     retryId: btn.dataset.retryItem ?? null,
                     hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_retry_b"]}"]').length,
+                    fetches: window.__fetchPathCounts?.[{json.dumps(retry_path)}] ?? 0,
                   }};
                 }})()""",
                 f"{name}-1-failed-again",
             )
-            bare_failed_again["fetches"] = item_fetch_counts.get(fx["dec_retry_a"], 0)
             failing_item_ids.discard(fx["dec_retry_a"])
             await press(f"document.querySelector('[data-retry-item=\"{fx['dec_retry_a']}\"]')", f"{name}-1-retry")
             bare_recovered = await _cdp_poll(
@@ -29470,11 +29485,11 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                     enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_retry_b"]}"]').length,
                     receipt,
+                    fetches: window.__fetchPathCounts?.[{json.dumps(retry_path)}] ?? 0,
                   }};
                 }})()""",
                 f"{name}-1-recovered",
             )
-            bare_recovered["fetches"] = item_fetch_counts.get(fx["dec_retry_a"], 0)
             missing_from_proj_ids.discard(fx["dec_retry_a"])
 
             # 2a. Sent Ask A -> navigate B before 200 -> reload B -> Back rejects sent draft even in older entry.
