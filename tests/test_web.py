@@ -27314,7 +27314,7 @@ async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
     async def drive_contextual(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         results: dict[str, Any] = {}
         for width, height, mobile in ((390, 844, True), (1280, 720, False)):
-            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
             session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=session)
             await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
