@@ -2407,11 +2407,42 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
 
   const evidenceHtml = renderEvidenceBody(meta, decPage, pageId);
+  let evidenceState = null;
+  if (decPage && !view?.pages?.[pageId]?.rows) {
+    const rawPage = fetchedItems.get(pageId);
+    const pageTarget = rawPage?.aliasOf ?? pageId;
+    const fetchedPage = rawPage?.aliasOf ? fetchedItems.get(pageTarget) : rawPage;
+    if (!view?.pages?.[pageTarget]?.rows) {
+      const pageFetching = itemFetchSeq.has(pageId) || stalePages.has(pageId)
+        || (pageTarget !== pageId && (itemFetchSeq.has(pageTarget) || stalePages.has(pageTarget)));
+      const hasPageBody = Boolean(
+        decPage.has_blocks
+        || String(decPage.summary ?? '').trim()
+        || (decPage.blocks ?? []).some((b) => b.kind !== 'cards')
+      );
+      if (decPage._stale && hasPageBody) {
+        evidenceState = {
+          kind: 'stale',
+          text: pageFetching ? 'Details may be outdated · refreshing…' : 'Details may be outdated — refresh did not complete.',
+        };
+      } else if (!decPage.rows) {
+        if (rawPage === 'error' || fetchedPage === 'error') {
+          evidenceState = { kind: 'error', text: 'Details could not be loaded — latest evidence is unavailable.' };
+        } else if (rawPage !== false && fetchedPage !== false && decPage.has_blocks) {
+          evidenceState = { kind: 'loading', text: 'Loading latest details…' };
+        }
+      }
+    }
+  }
+  const evidenceNoteHtml = evidenceState
+    ? `<div class="ds-evidence-stale ${evidenceState.kind}" data-key="evidence-stale-${esc(pageId)}" data-evidence-state="${esc(evidenceState.kind)}" role="status">${esc(evidenceState.text)}</div>`
+    : '';
   const preview = !skipPreview && !change ? activeAppletPreview(item.id, item) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
     const originalBody = `${leadLine ? `<p class="ds-diff" data-key="lead-diff-${esc(item.id)}">${renderInline(leadLine, { id: item.id, linkOnly: true })}</p>` : ''}${evidenceHtml}`;
-    const footerHtml = `<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
+    const standaloneNote = !originalBody && evidenceNoteHtml ? `<div class="ds-details">${evidenceNoteHtml}</div>` : '';
+    const footerHtml = `${standaloneNote}<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
       decision: dec,
@@ -2431,6 +2462,8 @@ function renderDecisionCard(ctx, skipPreview = false) {
       headerHtml,
       fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',
       originalHtml: originalBody,
+      originalNoticeHtml: originalBody ? evidenceNoteHtml : '',
+      originalState: originalBody ? (evidenceState?.kind ?? '') : '',
       footerHtml,
       driveKey: view?.drive ?? '',
     });
@@ -2513,8 +2546,8 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
 
   const detailsHtml = evidenceHtml
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${evidenceHtml}</div></details></section>`
-    : '';
+    ? `<section class="ds-details"><details class="ds-detail-fold${evidenceState ? ` ${evidenceState.kind}` : ''}" data-key="detail-${esc(item.id)}"${evidenceState ? ` data-evidence-state="${esc(evidenceState.kind)}"` : ''}${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary>${evidenceNoteHtml}<div class="ds-detail-body" data-key="detail-body-${esc(item.id)}">${evidenceHtml}</div></details></section>`
+    : (evidenceNoteHtml ? `<section class="ds-details">${evidenceNoteHtml}</section>` : '');
 
   const leadRefs = leadLine ? leadCiteIds(leadLine) : new Set();
   if (st.leadCite && !leadRefs.has(st.leadCite)) st.leadCite = null;
@@ -3128,7 +3161,7 @@ async function fetchItem(id, force = false) {
       return null;
     }
     if (!row) {
-      const resolved = httpError && view?.decisions && id in view.decisions ? null : await resolveUnknownItem(id);
+      const resolved = httpError && ((view?.decisions && id in view.decisions) || (view?.pages && id in view.pages)) ? null : await resolveUnknownItem(id);
       if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
       if (id.startsWith('page-') && (snapshotGen > snapGenAtStart || stalePages.has(id))) return dropStalePage();
       if (resolved?.kind === 'error' || (!resolved && httpError)) {
@@ -3443,6 +3476,9 @@ function markStalePages(patch, isSnapshot) {
       fetchedItems.delete(pid);
     } else if (fetchedItems.has(pid)) {
       stalePages.add(pid);
+      const raw = fetchedItems.get(pid);
+      const existing = raw?.aliasOf ? fetchedItems.get(raw.aliasOf) : raw;
+      if (existing?.kind === 'page') existing._stale = true;
     }
   }
   for (const [pid, item] of [...fetchedItems]) {
@@ -3457,7 +3493,10 @@ function markStalePages(patch, isSnapshot) {
   for (const [pid, item] of fetchedItems) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
     if ((item === false || item === 'error') && isSnapshot) fetchedItems.delete(pid);
-    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) {
+      stalePages.add(pid);
+      if (item?.kind === 'page') item._stale = true;
+    }
   }
 }
 

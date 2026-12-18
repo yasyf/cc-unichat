@@ -32527,6 +32527,40 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
           res.json = () => origJson().finally(() => {{ window.__dec2Done += 1; }});
           return res;
         }});
+      }};
+      const NativeSetTimeout = window.setTimeout.bind(window);
+      const NativeClearTimeout = window.clearTimeout.bind(window);
+      let clockPaused = false;
+      let nextFakeTimer = 1_000_000;
+      const pausedTimers = new Map();
+      const restoredTimers = new Map();
+      window.__pauseTimers = () => {{ clockPaused = true; return true; }};
+      window.__restoreTimers = () => {{
+        clockPaused = false;
+        for (const [id, t] of [...pausedTimers]) {{
+          pausedTimers.delete(id);
+          restoredTimers.set(id, NativeSetTimeout(() => {{
+            restoredTimers.delete(id);
+            t.fn(...t.args);
+          }}, Math.max(0, t.ms)));
+        }}
+        return true;
+      }};
+      window.setTimeout = (fn, ms = 0, ...args) => {{
+        const delay = Number(ms) || 0;
+        if (!clockPaused || delay <= 0) return NativeSetTimeout(fn, ms, ...args);
+        const id = nextFakeTimer++;
+        pausedTimers.set(id, {{ fn, ms: delay, args }});
+        return id;
+      }};
+      window.clearTimeout = (id) => {{
+        if (pausedTimers.delete(id)) return;
+        if (restoredTimers.has(id)) {{
+          const realId = restoredTimers.get(id);
+          restoredTimers.delete(id);
+          return NativeClearTimeout(realId);
+        }}
+        return NativeClearTimeout(id);
       }};"""
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
     result: dict[str, Any] = {}
@@ -32636,61 +32670,65 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
         await asyncio.wait_for(recovery_opened.wait(), timeout=6.0)
         await wait_js("Boolean(document.querySelector('[data-retry-stream]'))", "recovery-locked")
 
-        hold_dec2_old = True
-        await click_sel(f'li[data-key="nav-{dec2}"] a.ds-nav-item', "nav-dec2-pre-recovery")
-        await asyncio.wait_for(dec2_old_started.wait(), timeout=6.0)
-        await click_sel(f'li[data-key="nav-{dec1}"] a.ds-nav-item', "nav-dec1-before-recovery")
-        await wait_js(
-            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep willow mirror?'",
-            "dec1-reselected",
-        )
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            hold_dec2_old = True
+            await click_sel(f'li[data-key="nav-{dec2}"] a.ds-nav-item', "nav-dec2-pre-recovery")
+            await asyncio.wait_for(dec2_old_started.wait(), timeout=6.0)
+            await click_sel(f'li[data-key="nav-{dec1}"] a.ds-nav-item', "nav-dec1-before-recovery")
+            await wait_js(
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep willow mirror?'",
+                "dec1-reselected",
+            )
 
-        daemon.submit(
-            "page",
-            dec2,
-            {
-                "page": f"page-{dec2}",
-                "title": "Keep larch ledger?",
-                "blocks": [{"kind": "text", "text": "Updated larch ledger note."}],
-            },
-        )
-        release_recovery.set()
-        await wait_js(
-            "!document.querySelector('[data-retry-stream]')"
-            f" && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
-            "recovery-unlocked",
-        )
+            daemon.submit(
+                "page",
+                dec2,
+                {
+                    "page": f"page-{dec2}",
+                    "title": "Keep larch ledger?",
+                    "blocks": [{"kind": "text", "text": "Updated larch ledger note."}],
+                },
+            )
+            release_recovery.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
+                "recovery-unlocked",
+            )
 
-        hold_dec2_fresh = True
-        release_dec2_old.set()
-        await wait_js("window.__dec2Done >= 1", "dec2-delayed-old-received")
-        await devtools.evaluate(raf2, session)
+            hold_dec2_fresh = True
+            release_dec2_old.set()
+            await wait_js("window.__dec2Done >= 1", "dec2-delayed-old-received")
+            await devtools.evaluate(raf2, session)
 
-        await click_sel(f'li[data-key="nav-{dec2}"] a.ds-nav-item', "nav-dec2")
-        await wait_js(
-            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep larch ledger?'",
-            "dec2-selected",
-        )
-        await asyncio.wait_for(dec2_fresh_started.wait(), timeout=6.0)
-        await devtools.evaluate(raf2, session)
-        result["dec2BeforeFresh"] = await devtools.evaluate(
-            """(() => ({
-              hasFold: Boolean(document.querySelector('.ds-detail-fold')),
-              shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
-              mainText: document.querySelector('#main')?.textContent ?? '',
-            }))()""",
-            session,
-        )
+            await click_sel(f'li[data-key="nav-{dec2}"] a.ds-nav-item', "nav-dec2")
+            await wait_js(
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep larch ledger?'",
+                "dec2-selected",
+            )
+            await asyncio.wait_for(dec2_fresh_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["dec2BeforeFresh"] = await devtools.evaluate(
+                """(() => ({
+                  hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+                  shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+                  mainText: document.querySelector('#main')?.textContent ?? '',
+                }))()""",
+                session,
+            )
 
-        release_dec2_fresh.set()
-        await click_sel(".ds-detail-fold > summary", "open-dec2-evidence")
-        result["dec2AfterFresh"] = await wait_js(
-            "(() => {"
-            "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
-            "  return t.includes('Updated larch ledger note.') ? t : '';"
-            "})()",
-            "dec2-fresh-evidence-rendered",
-        )
+            release_dec2_fresh.set()
+            await click_sel(".ds-detail-fold > summary", "open-dec2-evidence")
+            result["dec2AfterFresh"] = await wait_js(
+                "(() => {"
+                "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
+                "  return t.includes('Updated larch ledger note.') ? t : '';"
+                "})()",
+                "dec2-fresh-evidence-rendered",
+            )
+        finally:
+            await devtools.evaluate("window.__restoreTimers()", session)
 
         # 4. Same-drive return with silent open stream: uncached page evidence loads before snapshot,
         # then refreshes once when the newer snapshot arrives.
@@ -32788,6 +32826,7 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     assert result["dec2BeforeFresh"]["hasFold"] is False
     assert "Initial larch ledger note." not in result["dec2BeforeFresh"]["shadowText"]
     assert "Initial larch ledger note." not in result["dec2BeforeFresh"]["mainText"]
+    assert "Loading latest details…" in result["dec2BeforeFresh"]["mainText"]
     assert "Updated larch ledger note." in result["dec2AfterFresh"]
     assert "Initial larch ledger note." not in result["dec2AfterFresh"]
     assert dec2_reads == 2
@@ -32799,6 +32838,637 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     assert "Updated alder notice note." in result["silentReturnAfterSnap"]
     assert "Initial alder notice note." not in result["silentReturnAfterSnap"]
     assert result["dec3ReadsAfterSilentSnap"] == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_marks_retained_evidence_outdated_until_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_360.0)
+    daemon.submit("owner.said", "web/birch", {"text": "Birch vault"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify birch vault", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep birch ledger?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Trim"}]}],
+            }
+        },
+    )
+    dec_reg = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_reg,
+        {
+            "page": f"page-{dec_reg}",
+            "title": "Keep birch ledger?",
+            "blocks": [{"kind": "text", "text": "Initial birch ledger note."}],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep maple index?",
+                "blocks": [
+                    {"kind": "text", "text": "Maple index lead summary."},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Drop"}]},
+                ],
+            }
+        },
+    )
+    dec_app = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_app,
+        {
+            "page": f"page-{dec_app}",
+            "title": "Keep maple index?",
+            "blocks": [{"kind": "text", "text": "Initial maple index note."}],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep cedar log?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Archive"}]}],
+            }
+        },
+    )
+    dec_nobod = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_nobod,
+        {
+            "page": f"page-{dec_nobod}",
+            "title": "Keep cedar log?",
+            "blocks": [{"kind": "text", "text": "Initial cedar log note."}],
+        },
+    )
+    for slot in range(1, 5):
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": {
+                    "title": f"Keep birch queue slot {slot}?",
+                    "blocks": [{"kind": "options", "options": [{"label": "Hold"}, {"label": "Trim"}]}],
+                }
+            },
+        )
+    queue_ids = [q["id"] for q in web.project(daemon.state, daemon.now(), d1)["queue"]]
+    assert queue_ids[4:] == [dec_reg, dec_app, dec_nobod]
+
+    orig_served = web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/applet.html":
+            return 200, picture.response(200, b"<!doctype html><p>preview</p>", "text/html")
+        return orig_served(path, token, accept)
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    hold_snap = False
+    hold_reg_get2 = False
+    fail_reg_get2 = False
+    hold_app_get2 = False
+    fail_nobod = False
+    snap_opened = asyncio.Event()
+    release_snap = asyncio.Event()
+    reg_get2_started = asyncio.Event()
+    release_reg_get2 = asyncio.Event()
+    app_get2_started = asyncio.Event()
+    release_app_get2 = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wait_gate(reader: asyncio.StreamReader, gate: asyncio.Event) -> bool:
+        eof = asyncio.create_task(reader.read(1))
+        done_wait = asyncio.create_task(finish.wait())
+        gate_wait = asyncio.create_task(gate.wait())
+        try:
+            done, _ = await asyncio.wait({eof, done_wait, gate_wait}, return_when=asyncio.FIRST_COMPLETED)
+            return gate_wait in done and not eof.done() and not finish.is_set()
+        finally:
+            for task in (eof, done_wait, gate_wait):
+                task.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal hold_snap
+        streams.append(writer)
+        if hold_snap and f"drive={d1}" in query:
+            hold_snap = False
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                b": open\n\n"
+            )
+            await writer.drain()
+            snap_opened.set()
+            if await wait_gate(reader, release_snap):
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                await writer.drain()
+                await wait_gate(reader, finish)
+            return
+        await orig_stream(reader, writer, after, query)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal hold_reg_get2, fail_reg_get2, hold_app_get2, fail_nobod
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "GET" and path == f"/api/item/page-{dec_reg}":
+            if hold_reg_get2:
+                hold_reg_get2 = False
+                reg_get2_started.set()
+                if not await wait_gate(reader, release_reg_get2):
+                    writer.close()
+                    return
+                if fail_reg_get2:
+                    fail_reg_get2 = False
+                    writer.write(web.response(500, b'{"error":"refresh failed"}'))
+                    await writer.drain()
+                    writer.close()
+                    return
+            out = web.item_row(daemon.state, f"page-{dec_reg}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/page-{dec_app}":
+            if hold_app_get2:
+                hold_app_get2 = False
+                app_get2_started.set()
+                if not await wait_gate(reader, release_app_get2):
+                    writer.close()
+                    return
+            out = web.item_row(daemon.state, f"page-{dec_app}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/page-{dec_nobod}":
+            if fail_nobod:
+                fail_nobod = False
+                writer.write(web.response(500, b'{"error":"unavailable"}'))
+                await writer.drain()
+                writer.close()
+                return
+            out = web.item_row(daemon.state, f"page-{dec_nobod}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    timer_spy = """const NativeSetTimeout = window.setTimeout.bind(window);
+      const NativeClearTimeout = window.clearTimeout.bind(window);
+      let clockPaused = false;
+      let nextFakeTimer = 1_000_000;
+      const pausedTimers = new Map();
+      const restoredTimers = new Map();
+      window.__pauseTimers = () => { clockPaused = true; return true; };
+      window.__advanceTimers = (ms) => {
+        for (const [id, t] of [...pausedTimers]) {
+          t.ms -= ms;
+          if (t.ms <= 0) {
+            pausedTimers.delete(id);
+            t.fn(...t.args);
+          }
+        }
+        return true;
+      };
+      window.__restoreTimers = () => {
+        clockPaused = false;
+        for (const [id, t] of [...pausedTimers]) {
+          pausedTimers.delete(id);
+          restoredTimers.set(id, NativeSetTimeout(() => {
+            restoredTimers.delete(id);
+            t.fn(...t.args);
+          }, Math.max(0, t.ms)));
+        }
+        return true;
+      };
+      window.setTimeout = (fn, ms = 0, ...args) => {
+        const delay = Number(ms) || 0;
+        if (!clockPaused || delay <= 0) return NativeSetTimeout(fn, ms, ...args);
+        const id = nextFakeTimer++;
+        pausedTimers.set(id, { fn, ms: delay, args });
+        return id;
+      };
+      window.clearTimeout = (id) => {
+        if (pausedTimers.delete(id)) return;
+        if (restoredTimers.has(id)) {
+          const realId = restoredTimers.get(id);
+          restoredTimers.delete(id);
+          return NativeClearTimeout(realId);
+        }
+        return NativeClearTimeout(id);
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_snap, hold_reg_get2, fail_reg_get2, hold_app_get2, fail_nobod
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": timer_spy}, session)
+        await devtools.call("Target.activateTarget", {"targetId": target})
+
+        async def wait_js(expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def click_sel(sel: str, label: str) -> None:
+            rect = await wait_js(
+                f"""(() => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0
+                    ? {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }} : null;
+                }})()""",
+                label,
+            )
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": rect["x"], "y": rect["y"], "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def inspect_fold(fold_sel: str, dec_id: str, sum_var: str, cc_var: str) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(() => {{
+                  const fold = document.querySelector({json.dumps(fold_sel)});
+                  const note = fold?.querySelector('.ds-evidence-stale')
+                    ?? document.querySelector('.ds-evidence-stale');
+                  const rect = note?.getBoundingClientRect();
+                  const vis = Boolean(
+                    note
+                    && (typeof note.checkVisibility !== 'function'
+                      || note.checkVisibility({{ opacityProperty: true, visibilityProperty: true }}))
+                    && rect && rect.width > 0 && rect.height > 0
+                  );
+                  return {{
+                    retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
+                    pickDisabled: Boolean(document.querySelector('[data-answer="{dec_id}"]')?.disabled),
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    hasFold: Boolean(fold),
+                    foldOpen: Boolean(fold?.open),
+                    foldState: fold?.dataset?.evidenceState ?? null,
+                    sameSummary: Boolean(window.{sum_var} && document.activeElement === window.{sum_var}),
+                    activeTag: document.activeElement?.tagName ?? null,
+                    sameCcPage: Boolean(window.{cc_var} && document.querySelector('#ds-cc-page') === window.{cc_var}),
+                    notePresent: Boolean(note),
+                    noteVisible: vis,
+                    noteState: note?.dataset?.evidenceState ?? null,
+                    noteText: note?.textContent?.trim() ?? '',
+                    shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+                  }};
+                }})()""",
+                session,
+            )
+
+        # 1. Seed localStorage cache for drive, then leave page.
+        nav = await devtools.call("Page.navigate", {"url": url}, session)
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            f"Boolean(localStorage.getItem('ccu:drive-shell:v1:live:{d1}'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "seed-birch-cache",
+        )
+        blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank["loaderId"])
+
+        # 2. Regular card, response-first (GET1 installed while locked): hold GET2 at unlock, then succeed.
+        hold_snap = True
+        snap_opened.clear()
+        release_snap.clear()
+        cached_nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec_reg}?drive={d1}"}, session
+        )
+        await devtools.loaded(cached_nav["loaderId"])
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await click_sel(".ds-detail-fold > summary", "open-reg-locked-fold")
+        await wait_js(
+            "Boolean(document.querySelector('.ds-detail-fold')?.open)"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Initial birch ledger note.')",
+            "reg-get1-rendered",
+        )
+        await devtools.evaluate(
+            "(() => { const s = document.querySelector('.ds-detail-fold > summary');"
+            " s.focus({ preventScroll: true }); window.__regSum = s;"
+            " window.__regCc = document.querySelector('#ds-cc-page'); return true; })()",
+            session,
+        )
+        result["regLockedBeforeSnap"] = await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc")
+
+        daemon.submit(
+            "page",
+            dec_reg,
+            {
+                "page": f"page-{dec_reg}",
+                "title": "Keep birch ledger?",
+                "blocks": [{"kind": "text", "text": "Updated birch ledger note."}],
+            },
+        )
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            hold_reg_get2 = True
+            reg_get2_started.clear()
+            release_reg_get2.clear()
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"]:not([disabled])'))",
+                "reg-unlocked",
+            )
+            await asyncio.wait_for(reg_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["regAfterUnlock"] = await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc")
+            release_reg_get2.set()
+            await wait_js(
+                "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+                ".includes('Updated birch ledger note.')",
+                "reg-get2-succeeded",
+            )
+            await devtools.evaluate(raf2, session)
+            result["regAfterSuccess"] = await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc")
+        finally:
+            await devtools.evaluate("window.__restoreTimers()", session)
+
+        # 3. Regular card, prior-visit cached body: hold GET2 at unlock, then fail with HTTP 500.
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "reg-cached-hidden")
+        daemon.submit(
+            "page",
+            dec_reg,
+            {
+                "page": f"page-{dec_reg}",
+                "title": "Keep birch ledger?",
+                "blocks": [{"kind": "text", "text": "Third birch ledger note."}],
+            },
+        )
+        hold_snap = True
+        snap_opened.clear()
+        release_snap.clear()
+        hold_reg_get2 = True
+        fail_reg_get2 = True
+        reg_get2_started.clear()
+        release_reg_get2.clear()
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js("!document.hidden", "reg-cached-shown")
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_reg}\"]:not([disabled])'))",
+                "reg-cached-unlocked",
+            )
+            await asyncio.wait_for(reg_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["cachedAfterUnlock"] = await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc")
+            release_reg_get2.set()
+            await wait_js(
+                "(document.querySelector('.ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refresh did not complete')",
+                "reg-cached-get2-failed",
+            )
+            await devtools.evaluate(raf2, session)
+            result["cachedAfterFailure"] = await inspect_fold(".ds-detail-fold", dec_reg, "__regSum", "__regCc")
+        finally:
+            await devtools.evaluate("window.__restoreTimers()", session)
+
+        # 4. Applet card, prior-visit cached body: hold GET2 at unlock, time out via controlled clock, then recover.
+        await devtools.evaluate(
+            f"location.hash = '#/queue/{dec_app}?drive={d1}&applet=/test/applet.html'; true", session
+        )
+        await wait_js(
+            "Boolean(document.querySelector('iframe.applet-frame'))"
+            " && Boolean(document.querySelector('.preview-original > summary'))",
+            "applet-ready",
+        )
+        await click_sel(".preview-original > summary", "open-applet-original")
+        await wait_js(
+            "Boolean(document.querySelector('.preview-original')?.open)"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Initial maple index note.')",
+            "applet-initial-rendered",
+        )
+        await devtools.evaluate(
+            "(() => { const s = document.querySelector('.preview-original > summary');"
+            " s.focus({ preventScroll: true }); window.__appSum = s;"
+            " window.__appCc = document.querySelector('#ds-cc-page'); return true; })()",
+            session,
+        )
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "applet-hidden")
+        daemon.submit(
+            "page",
+            dec_app,
+            {
+                "page": f"page-{dec_app}",
+                "title": "Keep maple index?",
+                "blocks": [{"kind": "text", "text": "Updated maple index note."}],
+            },
+        )
+        hold_snap = True
+        snap_opened.clear()
+        release_snap.clear()
+        hold_app_get2 = True
+        app_get2_started.clear()
+        release_app_get2.clear()
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js("!document.hidden", "applet-shown")
+        await asyncio.wait_for(snap_opened.wait(), timeout=6.0)
+        await devtools.evaluate("window.__pauseTimers()", session)
+        try:
+            release_snap.set()
+            await wait_js(
+                "!document.querySelector('[data-retry-stream]')"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec_app}\"]:not([disabled])'))",
+                "applet-unlocked",
+            )
+            await asyncio.wait_for(app_get2_started.wait(), timeout=6.0)
+            await devtools.evaluate(raf2, session)
+            result["appletAfterUnlock"] = await inspect_fold(".preview-original", dec_app, "__appSum", "__appCc")
+            await devtools.evaluate("window.__advanceTimers(4000)", session)
+            await wait_js(
+                "(document.querySelector('.preview-original .ds-evidence-stale')?.textContent ?? '')"
+                ".includes('refresh did not complete')",
+                "applet-get2-timed-out",
+            )
+            await devtools.evaluate(raf2, session)
+            result["appletAfterTimeout"] = await inspect_fold(".preview-original", dec_app, "__appSum", "__appCc")
+        finally:
+            await devtools.evaluate("window.__restoreTimers()", session)
+
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "applet-retry-hidden")
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js(
+            "!document.hidden && !document.querySelector('[data-retry-stream]')"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Updated maple index note.')",
+            "applet-recovered",
+        )
+        await devtools.evaluate(raf2, session)
+        result["appletAfterSuccess"] = await inspect_fold(".preview-original", dec_app, "__appSum", "__appCc")
+
+        # 5. No retained body + HTTP 500 failure: avoid showing missing content as current.
+        fail_nobod = True
+        await devtools.evaluate(f"location.hash = '#/queue/{dec_nobod}?drive={d1}'; true", session)
+        await wait_js(
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep cedar log?'"
+            " && Boolean(document.querySelector('.ds-evidence-stale[data-evidence-state=\"error\"]'))",
+            "nobod-error-visible",
+        )
+        await devtools.evaluate(raf2, session)
+        result["noBodyError"] = await inspect_fold(".ds-detail-fold", dec_nobod, "__regSum", "__regCc")
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_reg}?drive={d1}",
+            tmp_path / "retained-evidence-freshness",
+            size=(1280, 720),
+        )
+    finally:
+        for ev in (release_snap, release_reg_get2, release_app_get2, finish):
+            ev.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["regLockedBeforeSnap"]["retryPresent"] is True
+    assert result["regLockedBeforeSnap"]["pickDisabled"] is True
+    assert result["regLockedBeforeSnap"]["foldOpen"] is True
+    assert "Initial birch ledger note." in result["regLockedBeforeSnap"]["shadowText"]
+
+    u_reg = result["regAfterUnlock"]
+    assert u_reg["retryPresent"] is False and u_reg["pickDisabled"] is False
+    assert u_reg["foldOpen"] is True and u_reg["foldState"] == "stale"
+    assert u_reg["sameSummary"] is True and u_reg["activeTag"] == "SUMMARY" and u_reg["sameCcPage"] is True
+    assert u_reg["noteVisible"] is True and u_reg["noteState"] == "stale"
+    assert "may be outdated" in u_reg["noteText"].lower() and "refreshing" in u_reg["noteText"].lower()
+    assert "Initial birch ledger note." in u_reg["shadowText"]
+
+    s_reg = result["regAfterSuccess"]
+    assert s_reg["foldOpen"] is True and s_reg["foldState"] is None and s_reg["notePresent"] is False
+    assert s_reg["sameSummary"] is True and s_reg["activeTag"] == "SUMMARY" and s_reg["sameCcPage"] is True
+    assert "Updated birch ledger note." in s_reg["shadowText"]
+    assert "Initial birch ledger note." not in s_reg["shadowText"]
+
+    c_u = result["cachedAfterUnlock"]
+    assert c_u["retryPresent"] is False and c_u["pickDisabled"] is False
+    assert c_u["foldOpen"] is True and c_u["foldState"] == "stale"
+    assert c_u["sameSummary"] is True and c_u["activeTag"] == "SUMMARY" and c_u["sameCcPage"] is True
+    assert c_u["noteVisible"] is True and c_u["noteState"] == "stale"
+    assert "may be outdated" in c_u["noteText"].lower() and "refreshing" in c_u["noteText"].lower()
+    assert "Updated birch ledger note." in c_u["shadowText"]
+
+    c_f = result["cachedAfterFailure"]
+    assert c_f["foldOpen"] is True and c_f["foldState"] == "stale"
+    assert c_f["sameSummary"] is True and c_f["activeTag"] == "SUMMARY" and c_f["sameCcPage"] is True
+    assert c_f["noteVisible"] is True and c_f["noteState"] == "stale"
+    assert "may be outdated" in c_f["noteText"].lower() and "refresh did not complete" in c_f["noteText"].lower()
+    assert "Updated birch ledger note." in c_f["shadowText"]
+
+    a_u = result["appletAfterUnlock"]
+    assert a_u["hasIframe"] is True and a_u["retryPresent"] is False and a_u["pickDisabled"] is False
+    assert a_u["foldOpen"] is True and a_u["foldState"] == "stale"
+    assert a_u["sameSummary"] is True and a_u["activeTag"] == "SUMMARY" and a_u["sameCcPage"] is True
+    assert a_u["noteVisible"] is True and a_u["noteState"] == "stale"
+    assert "may be outdated" in a_u["noteText"].lower() and "refreshing" in a_u["noteText"].lower()
+    assert "Initial maple index note." in a_u["shadowText"]
+
+    a_t = result["appletAfterTimeout"]
+    assert a_t["hasIframe"] is True and a_t["foldOpen"] is True and a_t["foldState"] == "stale"
+    assert a_t["sameSummary"] is True and a_t["activeTag"] == "SUMMARY" and a_t["sameCcPage"] is True
+    assert a_t["noteVisible"] is True and a_t["noteState"] == "stale"
+    assert "may be outdated" in a_t["noteText"].lower() and "refresh did not complete" in a_t["noteText"].lower()
+    assert "Initial maple index note." in a_t["shadowText"]
+
+    a_s = result["appletAfterSuccess"]
+    assert a_s["hasIframe"] is True and a_s["foldOpen"] is True and a_s["foldState"] is None
+    assert a_s["notePresent"] is False and a_s["sameSummary"] is True and a_s["sameCcPage"] is True
+    assert "Updated maple index note." in a_s["shadowText"]
+    assert "Initial maple index note." not in a_s["shadowText"]
+
+    nb = result["noBodyError"]
+    assert nb["hasFold"] is False and nb["noteVisible"] is True and nb["noteState"] == "error"
+    assert "could not be loaded" in nb["noteText"].lower()
 
 
 @pytest.mark.anyio
