@@ -345,7 +345,9 @@ let liveCcVisualsPending = 0;
 let decisionGen = 0;
 let itemFetchGen = 0;
 let streamMsgGen = 0;
+let snapshotGen = 0;
 let lastStreamSeq = 0;
+let deferPageFetch = false;
 
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
@@ -2392,7 +2394,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (!(typeof document !== 'undefined' && document.hidden) && !reloading && decPage && !view?.pages?.[pageId]?.rows) {
+  if (!(typeof document !== 'undefined' && document.hidden) && !reloading && !deferPageFetch && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -3057,13 +3059,23 @@ async function fetchItem(id, force = false) {
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
   const msgGenAtStart = streamMsgGen;
+  const snapGenAtStart = snapshotGen;
   const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
+  stalePages.delete(id);
   itemFetchControllers.get(id)?.abort();
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   if (controller) itemFetchControllers.set(id, controller);
   itemFetchSeq.set(id, myFetch);
   if (!existing || typeof existing !== 'object' || danglingAlias) fetchedItems.set(id, null);
+  const dropStalePage = () => {
+    if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+    else if (fetchedItems.get(id)?.kind === 'page' && view?.pages?.[id] && !view.pages[id].rows) stalePages.add(id);
+    if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
+    if (controller && itemFetchControllers.get(id) === controller) itemFetchControllers.delete(id);
+    if (view && !awaitingFreshView && !maybeReload()) render();
+    return null;
+  };
   let timer = 0;
   try {
     let row = null;
@@ -3091,6 +3103,9 @@ async function fetchItem(id, force = false) {
       row = body;
     }
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+    if ((row?.kind === 'page' || (!row && id.startsWith('page-'))) && (snapshotGen > snapGenAtStart || stalePages.has(id))) {
+      return dropStalePage();
+    }
     const rowId = row?.id ?? id;
     const isAlias = Boolean(row && rowId !== id);
     const rowRev = row?.kind === 'decision' ? (answerSeqOf(row.seq) ?? 0) : 0;
@@ -3116,6 +3131,7 @@ async function fetchItem(id, force = false) {
     if (!row) {
       const resolved = httpError && view?.decisions && id in view.decisions ? null : await resolveUnknownItem(id);
       if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+      if (id.startsWith('page-') && (snapshotGen > snapGenAtStart || stalePages.has(id))) return dropStalePage();
       if (resolved?.kind === 'error' || (!resolved && httpError)) {
         const cur = fetchedItems.get(id);
         if (!cur || typeof cur !== 'object') fetchedItems.set(id, 'error');
@@ -3148,6 +3164,7 @@ async function fetchItem(id, force = false) {
     return row;
   } catch {
     if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch) {
+      if (id.startsWith('page-') && (snapshotGen > snapGenAtStart || stalePages.has(id))) return dropStalePage();
       const cur = fetchedItems.get(id);
       if (!cur || typeof cur !== 'object') fetchedItems.set(id, 'error');
       itemFetchSeq.delete(id);
@@ -3418,14 +3435,14 @@ const hasBoundRows = (page) => Boolean(
   page?.rows && (page.blocks ?? []).some((b) => b.kind !== 'cards' && Object.hasOwn(page.rows, b.id))
 );
 
-function markStalePages(patch, isSnapshot, keepInFlight = false) {
+function markStalePages(patch, isSnapshot) {
   for (const [pid, val] of Object.entries(patch?.pages ?? {})) {
     if (val === null || val?.rows) {
       fetchedItems.delete(pid);
       stalePages.delete(pid);
     } else if (fetchedItems.get(pid) === false || fetchedItems.get(pid) === 'error') {
       fetchedItems.delete(pid);
-    } else if (fetchedItems.has(pid) && !(keepInFlight && fetchedItems.get(pid) === null)) {
+    } else if (fetchedItems.has(pid)) {
       stalePages.add(pid);
     }
   }
@@ -3441,7 +3458,7 @@ function markStalePages(patch, isSnapshot, keepInFlight = false) {
   for (const [pid, item] of fetchedItems) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
     if ((item === false || item === 'error') && isSnapshot) fetchedItems.delete(pid);
-    else if ((item === null && !keepInFlight) || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
   }
 }
 
@@ -3449,7 +3466,6 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (sourceSeq !== switchSeq) return;
   const isSnapshot = 'history' in message && Boolean(message.view);
   if (!isSnapshot && (!view || awaitingFreshView)) return;
-  const keepInFlightPages = isSnapshot && awaitingFreshView && lastStreamSeq === 0;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const frameSeq = Number(message.seq ?? lastEventId) || 0;
   if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
@@ -3464,7 +3480,11 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   }
   stopSwitchTimer();
   switching = null;
-  if (isSnapshot) awaitingFreshView = false;
+  if (isSnapshot) {
+    snapshotGen += 1;
+    awaitingFreshView = false;
+    deferPageFetch = false;
+  }
   if (message.view) {
     refreshing = false;
     staleAsOf = null;
@@ -3540,7 +3560,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
       answeredSlots.delete(id);
     }
   }
-  markStalePages(message.view, isSnapshot, keepInFlightPages);
+  markStalePages(message.view, isSnapshot);
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
@@ -3572,6 +3592,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   }
   itemFetchSeq.clear();
   stalePages.clear();
+  deferPageFetch = sameDriveReturn;
   resolvedCitations.clear();
   hideCitation(true);
   streamDrive = drive;
@@ -3649,7 +3670,13 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
   stream = source;
   source.addEventListener('error', () => {
-    if (mySeq !== switchSeq || stream !== source || !view || (refreshing && awaitingFreshView)) return;
+    if (mySeq !== switchSeq || stream !== source || !view) return;
+    const needBody = deferPageFetch;
+    deferPageFetch = false;
+    if (refreshing && awaitingFreshView) {
+      if (needBody) render();
+      return;
+    }
     awaitingFreshView = true;
     refreshing = true;
     staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();

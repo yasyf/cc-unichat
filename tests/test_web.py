@@ -8319,12 +8319,12 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
                 "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
                 "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
-                "const resolvedCitations = new Map(), itemFetchControllers = new Map();",
+                "const resolvedCitations = new Map(), itemFetchControllers = new Map(), stalePages = new Set();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-                "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
+                "let refreshing = false, staleAsOf = null, awaitingFreshView = false, deferPageFetch = false;",
                 "let focusId = null, reloadPending = false, reloading = false;",
-                "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
+                "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, snapshotGen = 0, lastStreamSeq = 0;",
                 "const pageAssets = '';",
                 "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
                 "const controlsLocked = () => awaitingFreshView;",
@@ -25515,12 +25515,12 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
             "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
             "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
-            "const resolvedCitations = new Map(), itemFetchControllers = new Map();",
+            "const resolvedCitations = new Map(), itemFetchControllers = new Map(), stalePages = new Set();",
             "let view = null, route = { page: 'queue', id: decId, params: new URLSearchParams() };",
             "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-            "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
+            "let refreshing = false, staleAsOf = null, awaitingFreshView = false, deferPageFetch = false;",
             "let focusId = decId, reloadPending = false, reloading = false;",
-            "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
+            "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, snapshotGen = 0, lastStreamSeq = 0;",
             "const pageAssets = '';",
             "const esc = (s) => String(s ?? '');",
             "const controlKey = (...parts) => parts.join(':');",
@@ -25809,14 +25809,15 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "  || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))",
             "  || (r.page === 'page' && !r.id?.startsWith('page-dec-'));",
             "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
-            "const itemFetchControllers = new Map(), activeProbes = new Set();",
+            "const itemFetchControllers = new Map(), activeProbes = new Set(), stalePages = new Set();",
             "const resolvedCitations = new Map(), resolvedLaneAliases = new Map();",
             "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
             "const citeState = { id: null }, previewStore = null;",
             "let switchSeq = 0, switching = null, streamDrive = 'ask-birch', focusId = null;",
-            "let itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
+            "let itemFetchGen = 0, streamMsgGen = 0, snapshotGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
             "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null;",
-            "let pinnedBarePreview = null, provisionalReturnEl = null, refreshing = false, reloading = false;",
+            "let pinnedBarePreview = null, provisionalReturnEl = null, awaitingFreshView = false;",
+            "let refreshing = false, reloading = false;",
             "const controlsLocked = () => false, syncControlsLock = () => {}, retryStream = () => {};",
             "const knownDrives = [",
             "  { id: 'ask-birch', title: 'Birch archive' },",
@@ -26165,9 +26166,11 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "const decisionUi = new Map(), askDrafts = new Map();",
             "const citeState = { id: null }, previewStore = null, pageAssets = '';",
             "let switchSeq = 0, switching = null, streamDrive = 'ask-alder', focusId = null;",
-            "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
+            "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, snapshotGen = 0, lastStreamSeq = 0;",
+            "let evidenceNavSeq = 0;",
             "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null;",
             "let pinnedBarePreview = null, provisionalReturnEl = null, awaitingFreshView = false;",
+            "let deferPageFetch = false;",
             "let refreshing = false, staleAsOf = null, reloadPending = false, reloading = false;",
             "const controlsLocked = () => false, syncControlsLock = () => {}, retryStream = () => {};",
             "let knownDrives = [",
@@ -31611,7 +31614,6 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             await wait_gate(reader, drop_live_a)
             return
         if hold_a_retry and f"drive={d_a}" in query:
-            hold_a_retry = False
             await send_held_stream(reader, writer, d_a, 902, after, a_retry_opened, release_a_retry)
             return
         if hold_cached_init and f"drive={d_a}" in query:
@@ -31905,6 +31907,9 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         )
         errors_before_drop = await devtools.evaluate("window.__es.errors", session)
         daemon.submit("decide", d_a, {"replaces": dec_a, "doc": doc_a_fresh})
+        hold_a_retry = True
+        a_retry_opened.clear()
+        release_a_retry.clear()
         drop_live_a.set()
         await wait_js(f"window.__es.errors >= {errors_before_drop + 1}", "live-a-stream-error")
         await devtools.evaluate(raf2, session)
@@ -31925,15 +31930,14 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["errorDecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
         msgs_before_a_retry = await devtools.evaluate("window.__es.messages", session)
-        hold_a_retry = True
         a_retry_opened.clear()
-        release_a_retry.clear()
         await click_sel("[data-retry-stream]", "retry-a-error")
         await asyncio.wait_for(a_retry_opened.wait(), timeout=6.0)
         await wait_js(f"window.__es.messages >= {msgs_before_a_retry + 1}", "error-a-retry-non-snapshot")
         await devtools.evaluate(raf2, session)
         result["errorDuringRetry"] = await lock_snapshot(dec_a, "Keep")
 
+        hold_a_retry = False
         release_a_retry.set()
         await wait_js(
             "!document.querySelector('[data-retry-stream]')"
@@ -32241,6 +32245,414 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     assert "Rotate" in result["cachedInitFreshSaved"]
     assert daemon.state[dec_a].answer == "Rotate"
     assert acts == [(f"answer:{dec_b}", "Compact"), (f"answer:{dec_a}", "Rotate")]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_340.0)
+    daemon.submit("owner.said", "web/willow", {"text": "Willow archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-willow", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify willow archive", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep willow mirror?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Drain"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Keep willow mirror?",
+            "blocks": [{"kind": "text", "text": "Initial willow mirror note."}],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep larch ledger?",
+                "blocks": [{"kind": "options", "options": [{"label": "Hold"}, {"label": "Trim"}]}],
+            }
+        },
+    )
+    dec2 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec2,
+        {
+            "page": f"page-{dec2}",
+            "title": "Keep larch ledger?",
+            "blocks": [{"kind": "text", "text": "Initial larch ledger note."}],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    recovery_after: list[int] = []
+    dec1_reads = 0
+    dec2_reads = 0
+    hold_cached_snap = False
+    hold_recovery = False
+    hold_dec1_old = False
+    hold_dec2_old = False
+    hold_dec2_fresh = False
+    old_dec1_body = b""
+    old_dec2_body = b""
+    cached_snap_opened = asyncio.Event()
+    release_cached_snap = asyncio.Event()
+    drop_live = asyncio.Event()
+    recovery_opened = asyncio.Event()
+    release_recovery = asyncio.Event()
+    dec1_old_started = asyncio.Event()
+    release_dec1_old = asyncio.Event()
+    dec2_seed_done = asyncio.Event()
+    dec2_old_started = asyncio.Event()
+    release_dec2_old = asyncio.Event()
+    dec2_fresh_started = asyncio.Event()
+    release_dec2_fresh = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wait_gate(reader: asyncio.StreamReader, gate: asyncio.Event) -> bool:
+        eof = asyncio.create_task(reader.read(1))
+        done_wait = asyncio.create_task(finish.wait())
+        gate_wait = asyncio.create_task(gate.wait())
+        try:
+            done, _ = await asyncio.wait({eof, done_wait, gate_wait}, return_when=asyncio.FIRST_COMPLETED)
+            return gate_wait in done and not eof.done() and not finish.is_set()
+        finally:
+            for task in (eof, done_wait, gate_wait):
+                task.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal hold_cached_snap, hold_recovery
+        streams.append(writer)
+        if hold_cached_snap and f"drive={d1}" in query:
+            hold_cached_snap = False
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                b"retry: 50\n\n"
+            )
+            await writer.drain()
+            cached_snap_opened.set()
+            if await wait_gate(reader, release_cached_snap):
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                await writer.drain()
+                await wait_gate(reader, drop_live)
+            return
+        if hold_recovery and f"drive={d1}" in query:
+            hold_recovery = False
+            recovery_after.append(after)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                b": open\n\n"
+            )
+            await writer.drain()
+            recovery_opened.set()
+            if await wait_gate(reader, release_recovery):
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                await writer.drain()
+                await wait_gate(reader, finish)
+            return
+        await orig_stream(reader, writer, after, query)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal dec1_reads, dec2_reads, hold_dec1_old, hold_dec2_old, hold_dec2_fresh
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "GET" and path == f"/api/item/page-{dec1}":
+            dec1_reads += 1
+            if hold_dec1_old:
+                hold_dec1_old = False
+                dec1_old_started.set()
+                if await wait_gate(reader, release_dec1_old):
+                    writer.write(web.response(200, old_dec1_body))
+                    await writer.drain()
+                writer.close()
+                return
+            out = web.item_row(daemon.state, f"page-{dec1}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/page-{dec2}":
+            dec2_reads += 1
+            if hold_dec2_old:
+                hold_dec2_old = False
+                dec2_old_started.set()
+                if await wait_gate(reader, release_dec2_old):
+                    writer.write(web.response(200, old_dec2_body))
+                    await writer.drain()
+                writer.close()
+                return
+            if hold_dec2_fresh:
+                hold_dec2_fresh = False
+                dec2_fresh_started.set()
+                if not await wait_gate(reader, release_dec2_fresh):
+                    writer.close()
+                    return
+            out = web.item_row(daemon.state, f"page-{dec2}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            dec2_seed_done.set()
+            return
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = f"""window.__dec2Done = 0;
+      const NativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {{
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (!url.includes('/api/item/page-{dec2}')) return NativeFetch(input, init);
+        return NativeFetch(input, init).then((res) => {{
+          const origJson = res.json.bind(res);
+          res.json = () => origJson().finally(() => {{ window.__dec2Done += 1; }});
+          return res;
+        }});
+      }};"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal dec1_reads, dec2_reads, hold_cached_snap, hold_recovery
+        nonlocal hold_dec1_old, hold_dec2_old, hold_dec2_fresh, old_dec1_body, old_dec2_body
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+
+        async def wait_js(expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def click_sel(sel: str, label: str) -> None:
+            rect = await wait_js(
+                f"""(() => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0
+                    ? {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }} : null;
+                }})()""",
+                label,
+            )
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": rect["x"], "y": rect["y"], "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        # 1. Seed cache for drive, then leave page.
+        nav = await devtools.call("Page.navigate", {"url": url}, session)
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            f"Boolean(localStorage.getItem('ccu:drive-shell:v1:live:{d1}'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "seed-willow-cache",
+        )
+        await asyncio.wait_for(dec2_seed_done.wait(), timeout=6.0)
+        blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank["loaderId"])
+
+        # 2. Cached initial open: hold pre-snapshot page GET, deliver newer snapshot, release old response.
+        dec1_reads = 0
+        dec2_reads = 0
+        old_dec1_body = json.dumps(
+            web.item_row(daemon.state, f"page-{dec1}", daemon.now(), daemon.log), default=sorted
+        ).encode()
+        old_dec2_body = json.dumps(
+            web.item_row(daemon.state, f"page-{dec2}", daemon.now(), daemon.log), default=sorted
+        ).encode()
+        hold_cached_snap = True
+        hold_dec1_old = True
+        hold_dec2_old = True
+        cached_nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec1}?drive={d1}"}, session
+        )
+        await devtools.loaded(cached_nav["loaderId"])
+        await asyncio.wait_for(cached_snap_opened.wait(), timeout=6.0)
+        await asyncio.wait_for(dec1_old_started.wait(), timeout=6.0)
+
+        daemon.submit(
+            "page",
+            dec1,
+            {
+                "page": f"page-{dec1}",
+                "title": "Keep willow mirror?",
+                "blocks": [{"kind": "text", "text": "Updated willow mirror note."}],
+            },
+        )
+        release_cached_snap.set()
+        await wait_js(
+            "!document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
+            "cached-snap-unlocked",
+        )
+        release_dec1_old.set()
+        await click_sel(".ds-detail-fold > summary", "open-dec1-evidence")
+        result["cachedEvidence"] = await wait_js(
+            "(() => {"
+            "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
+            "  return t.includes('willow mirror note.') ? t : '';"
+            "})()",
+            "dec1-evidence-rendered",
+        )
+        result["dec1ReadsAfterCachedSnap"] = dec1_reads
+        await asyncio.wait_for(dec2_old_started.wait(), timeout=6.0)
+
+        # 3. Nonzero-cursor EventSource recovery: delayed old page GET arrives after newer snapshot without install.
+        daemon.submit(
+            "page",
+            dec2,
+            {
+                "page": f"page-{dec2}",
+                "title": "Keep larch ledger?",
+                "blocks": [{"kind": "text", "text": "Updated larch ledger note."}],
+            },
+        )
+        hold_recovery = True
+        drop_live.set()
+        await asyncio.wait_for(recovery_opened.wait(), timeout=6.0)
+        await wait_js("Boolean(document.querySelector('[data-retry-stream]'))", "recovery-locked")
+        release_recovery.set()
+        await wait_js(
+            "!document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
+            "recovery-unlocked",
+        )
+
+        hold_dec2_fresh = True
+        release_dec2_old.set()
+        await wait_js("window.__dec2Done >= 1", "dec2-delayed-old-received")
+        await devtools.evaluate(raf2, session)
+
+        await click_sel(f'li[data-key="nav-{dec2}"] a.ds-nav-item', "nav-dec2")
+        await wait_js(
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep larch ledger?'",
+            "dec2-selected",
+        )
+        await asyncio.wait_for(dec2_fresh_started.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, session)
+        result["dec2BeforeFresh"] = await devtools.evaluate(
+            """(() => ({
+              hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+              shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+              mainText: document.querySelector('#main')?.textContent ?? '',
+            }))()""",
+            session,
+        )
+
+        release_dec2_fresh.set()
+        await click_sel(".ds-detail-fold > summary", "open-dec2-evidence")
+        result["dec2AfterFresh"] = await wait_js(
+            "(() => {"
+            "  const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';"
+            "  return t.includes('Updated larch ledger note.') ? t : '';"
+            "})()",
+            "dec2-fresh-evidence-rendered",
+        )
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}",
+            tmp_path / "fence-delayed-page-response",
+            size=(1280, 720),
+        )
+    finally:
+        for ev in (
+            release_cached_snap,
+            drop_live,
+            release_recovery,
+            release_dec1_old,
+            release_dec2_old,
+            release_dec2_fresh,
+            finish,
+        ):
+            ev.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert "Updated willow mirror note." in result["cachedEvidence"]
+    assert "Initial willow mirror note." not in result["cachedEvidence"]
+    assert result["dec1ReadsAfterCachedSnap"] == 2
+    assert len(recovery_after) == 1 and recovery_after[0] > 0
+    assert result["dec2BeforeFresh"]["hasFold"] is False
+    assert "Initial larch ledger note." not in result["dec2BeforeFresh"]["shadowText"]
+    assert "Initial larch ledger note." not in result["dec2BeforeFresh"]["mainText"]
+    assert "Updated larch ledger note." in result["dec2AfterFresh"]
+    assert "Initial larch ledger note." not in result["dec2AfterFresh"]
+    assert dec2_reads == 2
 
 
 @pytest.mark.anyio
@@ -32740,9 +33152,9 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             writer.close()
             return
         if method == "GET" and path == f"/api/item/page-{dec}":
+            total_reads += 1
             if hold_evidence:
                 open_reads += 1
-                total_reads += 1
                 peak_reads = max(peak_reads, open_reads)
                 read_started.set()
                 eof = asyncio.create_task(reader.read(1))
@@ -32898,7 +33310,6 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             await asyncio.wait_for(read_started.wait(), timeout=6.0)
 
         result["peakReads"] = peak_reads
-        result["totalReads"] = total_reads
         result["metricsAfterCycles"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
         result["fetchesAfterCycles"] = await devtools.evaluate("({...window.__fetches})", tab)
 
@@ -32911,6 +33322,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             ".includes('Synthetic cedar cadence comparison detail.')",
             "evidence-loaded",
         )
+        result["totalReads"] = total_reads
         await devtools.evaluate(
             "(() => { const d = document.querySelector('.ds-detail-fold');"
             " if (d && !d.open) d.querySelector(':scope > summary')?.click(); return true; })()",
@@ -33660,7 +34072,8 @@ async def test_drive_shell_preserves_multiline_option_detail_and_cost(
             "const cleanLabel = (t, f) => plainLabel(t) || f, formatPrTitle = (t) => t, relative = () => '1m';",
             "const decisionTitle = (it, d) => d?.title || it.title, decisionHref = (id) => `#/queue/${id}`;",
             "const changeOf = () => null, pageOf = () => null, receiptFor = () => null, receiptHtml = () => '';",
-            "const isPending = () => false, controlsLocked = () => false, reloading = false, fetchItem = () => {};",
+            "const isPending = () => false, controlsLocked = () => false, reloading = false;",
+            "const deferPageFetch = false, fetchItem = () => {};",
             "const leadCiteIds = () => new Set(), citationHTML = () => '';",
             "const receipts = new Map(), askDrafts = new Map(), stalePages = new Set(), fetchedItems = new Map();",
             "const previewStore = appletPreview.createPreviewStore();",
