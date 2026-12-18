@@ -717,6 +717,7 @@ html[data-shell="drive"] .app-shell {
   font-size: 11.5px;
   color: #7a6040;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .ds-compare-facts {
@@ -1168,10 +1169,6 @@ html[data-shell="drive"] .app-shell {
   .ds-opt-select {
     min-height: 44px;
     padding: 7px 10px;
-  }
-
-  .ds-opt-sub {
-    display: none;
   }
 
   .ds-opt-compare {
