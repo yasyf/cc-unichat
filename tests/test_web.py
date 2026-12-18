@@ -8322,7 +8322,7 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const resolvedCitations = new Map(), itemFetchControllers = new Map(), stalePages = new Set();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-                "let refreshing = false, staleAsOf = null, awaitingFreshView = false, deferPageFetch = false;",
+                "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
                 "let focusId = null, reloadPending = false, reloading = false;",
                 "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, snapshotGen = 0, lastStreamSeq = 0;",
                 "const pageAssets = '';",
@@ -25518,7 +25518,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "const resolvedCitations = new Map(), itemFetchControllers = new Map(), stalePages = new Set();",
             "let view = null, route = { page: 'queue', id: decId, params: new URLSearchParams() };",
             "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-            "let refreshing = false, staleAsOf = null, awaitingFreshView = false, deferPageFetch = false;",
+            "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
             "let focusId = decId, reloadPending = false, reloading = false;",
             "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, snapshotGen = 0, lastStreamSeq = 0;",
             "const pageAssets = '';",
@@ -26170,7 +26170,6 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "let evidenceNavSeq = 0;",
             "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null;",
             "let pinnedBarePreview = null, provisionalReturnEl = null, awaitingFreshView = false;",
-            "let deferPageFetch = false;",
             "let refreshing = false, staleAsOf = null, reloadPending = false, reloading = false;",
             "const controlsLocked = () => false, syncControlsLock = () => {}, retryStream = () => {};",
             "let knownDrives = [",
@@ -32301,6 +32300,39 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             "blocks": [{"kind": "text", "text": "Initial larch ledger note."}],
         },
     )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep alder notice?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Trim"}]}],
+            }
+        },
+    )
+    dec3 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec3,
+        {
+            "page": f"page-{dec3}",
+            "title": "Keep alder notice?",
+            "blocks": [{"kind": "text", "text": "Initial alder notice note."}],
+        },
+    )
+    for slot in range(1, 5):
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": {
+                    "title": f"Keep willow queue slot {slot}?",
+                    "blocks": [{"kind": "options", "options": [{"label": "Hold"}, {"label": "Trim"}]}],
+                }
+            },
+        )
+    queue_ids = [q["id"] for q in web.project(daemon.state, daemon.now(), d1)["queue"]]
+    assert queue_ids[4:] == [dec1, dec2, dec3]
 
     channel = web.Web(daemon)
     orig_stream = channel.stream
@@ -32308,11 +32340,14 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     recovery_after: list[int] = []
     dec1_reads = 0
     dec2_reads = 0
+    dec3_reads = 0
     hold_cached_snap = False
     hold_recovery = False
+    hold_silent_return = False
     hold_dec1_old = False
     hold_dec2_old = False
     hold_dec2_fresh = False
+    hold_dec3_init = False
     old_dec1_body = b""
     old_dec2_body = b""
     cached_snap_opened = asyncio.Event()
@@ -32320,13 +32355,16 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     drop_live = asyncio.Event()
     recovery_opened = asyncio.Event()
     release_recovery = asyncio.Event()
+    silent_return_opened = asyncio.Event()
+    release_silent_return = asyncio.Event()
     dec1_old_started = asyncio.Event()
     release_dec1_old = asyncio.Event()
-    dec2_seed_done = asyncio.Event()
     dec2_old_started = asyncio.Event()
     release_dec2_old = asyncio.Event()
     dec2_fresh_started = asyncio.Event()
     release_dec2_fresh = asyncio.Event()
+    dec3_init_started = asyncio.Event()
+    dec3_init_aborted = asyncio.Event()
     finish = asyncio.Event()
 
     async def wait_gate(reader: asyncio.StreamReader, gate: asyncio.Event) -> bool:
@@ -32345,7 +32383,7 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
     ) -> None:
-        nonlocal hold_cached_snap, hold_recovery
+        nonlocal hold_cached_snap, hold_recovery, hold_silent_return
         streams.append(writer)
         if hold_cached_snap and f"drive={d1}" in query:
             hold_cached_snap = False
@@ -32374,10 +32412,24 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
                 await writer.drain()
                 await wait_gate(reader, finish)
             return
+        if hold_silent_return and f"drive={d1}" in query:
+            hold_silent_return = False
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                b": open\n\n"
+            )
+            await writer.drain()
+            silent_return_opened.set()
+            if await wait_gate(reader, release_silent_return):
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                await writer.drain()
+                await wait_gate(reader, finish)
+            return
         await orig_stream(reader, writer, after, query)
 
     async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal dec1_reads, dec2_reads, hold_dec1_old, hold_dec2_old, hold_dec2_fresh
+        nonlocal dec1_reads, dec2_reads, dec3_reads
+        nonlocal hold_dec1_old, hold_dec2_old, hold_dec2_fresh, hold_dec3_init
         try:
             raw = await reader.readuntil(b"\r\n\r\n")
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -32423,7 +32475,23 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             writer.write(web.response(200 if out else 404, body))
             await writer.drain()
             writer.close()
-            dec2_seed_done.set()
+            return
+        if method == "GET" and path == f"/api/item/page-{dec3}":
+            dec3_reads += 1
+            if hold_dec3_init:
+                hold_dec3_init = False
+                dec3_init_started.set()
+                try:
+                    await wait_gate(reader, finish)
+                finally:
+                    dec3_init_aborted.set()
+                writer.close()
+                return
+            out = web.item_row(daemon.state, f"page-{dec3}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
             return
         replay = asyncio.StreamReader()
         replay.feed_data(raw)
@@ -32463,8 +32531,9 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     result: dict[str, Any] = {}
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
-        nonlocal dec1_reads, dec2_reads, hold_cached_snap, hold_recovery
-        nonlocal hold_dec1_old, hold_dec2_old, hold_dec2_fresh, old_dec1_body, old_dec2_body
+        nonlocal dec1_reads, dec2_reads, dec3_reads, hold_cached_snap, hold_recovery, hold_silent_return
+        nonlocal hold_dec1_old, hold_dec2_old, hold_dec2_fresh, hold_dec3_init, old_dec1_body, old_dec2_body
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=session)
@@ -32475,6 +32544,7 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             session,
         )
         await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+        await devtools.call("Target.activateTarget", {"targetId": target})
 
         async def wait_js(expr: str, label: str, timeout: float = 6.0) -> Any:
             end = time.monotonic() + timeout
@@ -32511,7 +32581,6 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
             "seed-willow-cache",
         )
-        await asyncio.wait_for(dec2_seed_done.wait(), timeout=6.0)
         blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
         await devtools.loaded(blank["loaderId"])
 
@@ -32526,7 +32595,6 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
         ).encode()
         hold_cached_snap = True
         hold_dec1_old = True
-        hold_dec2_old = True
         cached_nav = await devtools.call(
             "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec1}?drive={d1}"}, session
         )
@@ -32559,9 +32627,23 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             "dec1-evidence-rendered",
         )
         result["dec1ReadsAfterCachedSnap"] = dec1_reads
-        await asyncio.wait_for(dec2_old_started.wait(), timeout=6.0)
 
-        # 3. Nonzero-cursor EventSource recovery: delayed old page GET arrives after newer snapshot without install.
+        # 3. Nonzero-cursor EventSource recovery: start pre-snapshot GET after reconnect opens,
+        # then deliver newer snapshot and release old response without installing stale content.
+        hold_recovery = True
+        drop_live.set()
+        await asyncio.wait_for(recovery_opened.wait(), timeout=6.0)
+        await wait_js("Boolean(document.querySelector('[data-retry-stream]'))", "recovery-locked")
+
+        hold_dec2_old = True
+        await click_sel(f'li[data-key="nav-{dec2}"] a.ds-nav-item', "nav-dec2-pre-recovery")
+        await asyncio.wait_for(dec2_old_started.wait(), timeout=6.0)
+        await click_sel(f'li[data-key="nav-{dec1}"] a.ds-nav-item', "nav-dec1-before-recovery")
+        await wait_js(
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep willow mirror?'",
+            "dec1-reselected",
+        )
+
         daemon.submit(
             "page",
             dec2,
@@ -32571,10 +32653,6 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
                 "blocks": [{"kind": "text", "text": "Updated larch ledger note."}],
             },
         )
-        hold_recovery = True
-        drop_live.set()
-        await asyncio.wait_for(recovery_opened.wait(), timeout=6.0)
-        await wait_js("Boolean(document.querySelector('[data-retry-stream]'))", "recovery-locked")
         release_recovery.set()
         await wait_js(
             "!document.querySelector('[data-retry-stream]')"
@@ -32612,6 +32690,64 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             "})()",
             "dec2-fresh-evidence-rendered",
         )
+
+        # 4. Same-drive return with silent open stream: uncached page evidence loads before snapshot,
+        # then refreshes once when the newer snapshot arrives.
+        hold_dec3_init = True
+        dec3_reads = 0
+        await click_sel(f'li[data-key="nav-{dec3}"] a.ds-nav-item', "nav-dec3-init")
+        await wait_js(
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Keep alder notice?'",
+            "dec3-selected",
+        )
+        await asyncio.wait_for(dec3_init_started.wait(), timeout=6.0)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js("document.hidden === true", "dec3-hidden")
+        await asyncio.wait_for(dec3_init_aborted.wait(), timeout=6.0)
+
+        dec3_reads = 0
+        hold_silent_return = True
+        await devtools.call("Target.activateTarget", {"targetId": target})
+        await wait_js("!document.hidden", "dec3-shown")
+        await asyncio.wait_for(silent_return_opened.wait(), timeout=6.0)
+        await click_sel(".ds-detail-fold > summary", "open-dec3-silent-evidence")
+        result["silentReturnBeforeSnap"] = await wait_js(
+            f"""(() => {{
+              const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';
+              if (!t.includes('Initial alder notice note.')) return null;
+              return {{
+                retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
+                pickDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
+                foldOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                shadowText: t,
+              }};
+            }})()""",
+            "dec3-silent-evidence-rendered",
+        )
+        await devtools.evaluate(raf2, session)
+        result["dec3ReadsBeforeSilentSnap"] = dec3_reads
+
+        daemon.submit(
+            "page",
+            dec3,
+            {
+                "page": f"page-{dec3}",
+                "title": "Keep alder notice?",
+                "blocks": [{"kind": "text", "text": "Updated alder notice note."}],
+            },
+        )
+        release_silent_return.set()
+        result["silentReturnAfterSnap"] = await wait_js(
+            f"""(() => {{
+              if (document.querySelector('[data-retry-stream]')) return '';
+              if (!document.querySelector('[data-answer="{dec3}"]:not([disabled])')) return '';
+              const t = document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';
+              return t.includes('Updated alder notice note.') ? t : '';
+            }})()""",
+            "dec3-after-silent-snap",
+        )
+        await devtools.evaluate(raf2, session)
+        result["dec3ReadsAfterSilentSnap"] = dec3_reads
         return json.dumps(result), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -32626,6 +32762,7 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
             release_cached_snap,
             drop_live,
             release_recovery,
+            release_silent_return,
             release_dec1_old,
             release_dec2_old,
             release_dec2_fresh,
@@ -32653,6 +32790,14 @@ async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     assert "Updated larch ledger note." in result["dec2AfterFresh"]
     assert "Initial larch ledger note." not in result["dec2AfterFresh"]
     assert dec2_reads == 2
+    assert result["silentReturnBeforeSnap"]["retryPresent"] is True
+    assert result["silentReturnBeforeSnap"]["pickDisabled"] is True
+    assert result["silentReturnBeforeSnap"]["foldOpen"] is True
+    assert "Initial alder notice note." in result["silentReturnBeforeSnap"]["shadowText"]
+    assert result["dec3ReadsBeforeSilentSnap"] == 1
+    assert "Updated alder notice note." in result["silentReturnAfterSnap"]
+    assert "Initial alder notice note." not in result["silentReturnAfterSnap"]
+    assert result["dec3ReadsAfterSilentSnap"] == 2
 
 
 @pytest.mark.anyio
@@ -33294,13 +33439,23 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
         await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))", "initial")
         result["metricsInitial"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
 
+        return_reads: list[int] = []
         for idx in range(8):
             closes_before = await devtools.evaluate("window.__es.closes", tab)
             await devtools.call("Target.activateTarget", {"targetId": away_target})
             await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", f"hide-{idx}")
             await wait_reads(0, f"reads-aborted-{idx}")
+            reads_before = total_reads
+            hold_stream = True
+            stream_started.clear()
+            release_stream.clear()
             read_started.clear()
             await devtools.call("Target.activateTarget", {"targetId": tab_target})
+            await wait_js(tab, "!document.hidden", f"show-visible-{idx}")
+            await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+            await asyncio.wait_for(read_started.wait(), timeout=6.0)
+            read_started.clear()
+            release_stream.set()
             await wait_js(
                 tab,
                 f"!document.hidden && !document.querySelector('#main')?.inert"
@@ -33308,8 +33463,13 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
                 f"show-{idx}",
             )
             await asyncio.wait_for(read_started.wait(), timeout=6.0)
+            await wait_reads(1, f"post-snapshot-read-{idx}")
+            await devtools.evaluate(raf2, tab)
+            return_reads.append(total_reads - reads_before)
 
+        hold_stream = False
         result["peakReads"] = peak_reads
+        result["returnReads"] = return_reads
         result["metricsAfterCycles"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
         result["fetchesAfterCycles"] = await devtools.evaluate("({...window.__fetches})", tab)
 
@@ -33322,6 +33482,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             ".includes('Synthetic cedar cadence comparison detail.')",
             "evidence-loaded",
         )
+        await devtools.evaluate(raf2, tab)
         result["totalReads"] = total_reads
         await devtools.evaluate(
             "(() => { const d = document.querySelector('.ds-detail-fold');"
@@ -33575,7 +33736,14 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
     assert result["metricsBeforeSnapshotInitial"] == 1
     assert result["metricsBeforeSnapshotAfterReturns"] == 1
     assert result["peakReads"] <= 2
-    assert result["totalReads"] == 9
+    assert result["returnReads"] == [2] * 8, (
+        "expected 2 page reads per return (1 immediate pre-snapshot + 1 post-snapshot refresh), "
+        f"got {result['returnReads']}"
+    )
+    assert result["totalReads"] == 17, (
+        "expected 1 initial + 2 per each of 8 returns = 17 page reads through evidence-loaded, "
+        f"got {result['totalReads']}"
+    )
     assert result["fetchesAfterCycles"]["itemAborts"] >= 8
     assert result["metricsAfterCycles"] == result["metricsInitial"]
     assert result["beforeOpenSummaryHide"]["detailOpen"] is True
@@ -34072,8 +34240,7 @@ async def test_drive_shell_preserves_multiline_option_detail_and_cost(
             "const cleanLabel = (t, f) => plainLabel(t) || f, formatPrTitle = (t) => t, relative = () => '1m';",
             "const decisionTitle = (it, d) => d?.title || it.title, decisionHref = (id) => `#/queue/${id}`;",
             "const changeOf = () => null, pageOf = () => null, receiptFor = () => null, receiptHtml = () => '';",
-            "const isPending = () => false, controlsLocked = () => false, reloading = false;",
-            "const deferPageFetch = false, fetchItem = () => {};",
+            "const isPending = () => false, controlsLocked = () => false, reloading = false, fetchItem = () => {};",
             "const leadCiteIds = () => new Set(), citationHTML = () => '';",
             "const receipts = new Map(), askDrafts = new Map(), stalePages = new Set(), fetchedItems = new Map();",
             "const previewStore = appletPreview.createPreviewStore();",
