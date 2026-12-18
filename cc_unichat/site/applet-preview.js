@@ -1,5 +1,9 @@
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const controlKey = (...parts) => JSON.stringify(parts);
+export const optionContentKey = (detail) => controlKey(
+  String(detail?.detail ?? '').trim(),
+  String(detail?.cost ?? '').trim(),
+);
 
 function token(text) {
   let hash = 2166136261;
@@ -134,6 +138,7 @@ export function renderAppletPreview({
   }
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options?.length ? item.options : (decision?.options ?? []);
+  const choiceTitle = String(decision?.title ?? item.title ?? '').trim();
   const recommended = block?.recommended ?? null;
   const withdrawn = Boolean(closed && !recordedAnswer);
   const closedReason = withdrawn ? (decision?.closed || 'Closed') : '';
@@ -168,7 +173,14 @@ export function renderAppletPreview({
         : explored
           ? '<span class="explored-tag">Practice pick in applet</span>'
           : '';
-    const choiceKey = controlKey(practiceOn ? 'practice-choice' : 'real-choice', decId, label, practiceOn ? '' : headAttr);
+    const choiceKey = controlKey(
+      practiceOn ? 'practice-choice' : 'real-choice',
+      decId,
+      choiceTitle,
+      label,
+      practiceOn ? '' : headAttr,
+      optionContentKey(detail),
+    );
     return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
   };
 
