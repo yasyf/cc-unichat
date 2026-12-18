@@ -583,7 +583,7 @@ function previewParamsFor(id, baseParams) {
   const ownApplet = dec?.applet || q?.applet || null;
   if (rawApplet === 'auto') baseParams.set('applet', 'auto');
   else if (ownApplet) baseParams.set('applet', ownApplet);
-  else if (route.id === id) baseParams.set('applet', rawApplet);
+  else if (route.id === id || (route.page === 'queue' && route.params.get('focus') === id)) baseParams.set('applet', rawApplet);
   const practice = route.params.get('practice');
   if (baseParams.has('applet') && (practice === '1' || practice === 'true')) baseParams.set('practice', practice);
   return baseParams;
@@ -609,6 +609,7 @@ function activeAppletPreview(id, item = null) {
     pageOf,
     queue: item && !queue.some((q) => q.id === item.id) ? [...queue, item] : queue,
     activeId: id,
+    boundId: typeof pinnedPreviewDecisionId === 'function' ? pinnedPreviewDecisionId() : null,
   });
 }
 
@@ -979,15 +980,19 @@ function currentAskDraftRev(decId) {
   return rev;
 }
 
+const isLiteralApplet = (value) => Boolean(value != null && String(value).trim() && String(value).trim() !== 'auto');
+
 function pinnedPreviewDecisionId() {
   if (route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) return null;
   const routeApplet = route.params.get('applet');
+  if (!isLiteralApplet(routeApplet)) return null;
   const routeDrive = route.params.get('drive');
   if (
     pinnedBarePreview
     && pinnedBarePreview.applet === routeApplet
-    && (routeDrive == null || pinnedBarePreview.drive == null || routeDrive === pinnedBarePreview.drive)
-    && (!view || pinnedBarePreview.drive == null || view.drive === pinnedBarePreview.drive)
+    && (routeDrive != null
+      ? (pinnedBarePreview.drive == null || routeDrive === pinnedBarePreview.drive)
+      : (!view || pinnedBarePreview.drive == null || view.drive === pinnedBarePreview.drive))
   ) {
     return pinnedBarePreview.decId;
   }
@@ -995,13 +1000,14 @@ function pinnedPreviewDecisionId() {
 }
 
 function pinBareHistoryState(decId) {
-  if (!decId || route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) return;
+  const routeApplet = route.params.has('applet') ? route.params.get('applet') : null;
+  if (!decId || route.page !== 'queue' || queueTargetId() || !isLiteralApplet(routeApplet)) return;
   try {
     const base = history.state && typeof history.state === 'object' ? { ...history.state } : {};
     base[PREVIEW_HANDOFF_KEY] = {
       decId,
       drive: view?.drive ?? route.params.get('drive') ?? null,
-      applet: route.params.get('applet'),
+      applet: routeApplet,
     };
     history.replaceState(base, '');
   } catch {}
@@ -1012,12 +1018,13 @@ function clearSavedCardState(decId, keepBarePin = false) {
   if (!saved || typeof saved !== 'object' || saved.decId !== decId) return;
   try {
     const base = history.state && typeof history.state === 'object' ? { ...history.state } : {};
+    const routeApplet = route.params.has('applet') ? route.params.get('applet') : null;
     if (
       keepBarePin
       && route.page === 'queue'
       && !queueTargetId()
-      && route.params.has('applet')
-      && saved.applet === route.params.get('applet')
+      && isLiteralApplet(routeApplet)
+      && saved.applet === routeApplet
     ) {
       base[PREVIEW_HANDOFF_KEY] = { decId: saved.decId, drive: saved.drive ?? null, applet: saved.applet };
     } else {
@@ -1204,10 +1211,10 @@ function restorePreviewHandoffState(fromHistory = false) {
   if (explicitId && explicitId !== saved.decId) return;
   const routeDrive = route.params.get('drive');
   if (routeDrive != null && saved.drive != null && routeDrive !== saved.drive) return;
-  if (view && saved.drive != null && view.drive !== saved.drive) return;
+  if (routeDrive == null && view && saved.drive != null && view.drive !== saved.drive) return;
   const isTraversal = fromHistory || isHistoryTraversal();
-  if (isTraversal && route.page === 'queue' && !queueTargetId() && routeApplet != null) {
-    pinnedBarePreview = { decId: saved.decId, drive: saved.drive ?? null, applet: routeApplet };
+  if (route.page === 'queue' && !queueTargetId() && isLiteralApplet(routeApplet)) {
+    pinnedBarePreview = { decId: saved.decId, drive: saved.drive ?? routeDrive ?? null, applet: routeApplet };
   }
   if (route.page === 'queue' && !route.id && !route.params.get('focus')) focusId = saved.decId;
   let savedTitle = null;
@@ -1223,7 +1230,8 @@ function restorePreviewHandoffState(fromHistory = false) {
     : null;
   const savedFocused = typeof saved.focused === 'string' && saved.focused ? saved.focused : null;
   const candidateFocused = savedFocused ?? decisionUi.get(saved.decId)?.focused ?? null;
-  const liveDec = view && !refreshing ? decisionOf(saved.decId) : null;
+  const sameDriveView = Boolean(view && !refreshing && (routeDrive == null || view.drive === routeDrive));
+  const liveDec = sameDriveView ? decisionOf(saved.decId) : null;
   const liveItem = liveDec ? { id: liveDec.id, title: liveDec.title, options: liveDec.options, change: liveDec.change } : null;
   const liveMeta = liveItem ? decisionCardMeta(liveItem, liveDec) : null;
   if (savedMeta && liveMeta && savedMeta.sig !== liveMeta.sig) {
@@ -2479,13 +2487,25 @@ function render() {
     if (box && box.value !== restoredDraft) box.value = restoredDraft;
   }
   applyPendingPreviewRestore(ctx);
-  if (ctx?.item?.id && route.page === 'queue' && !queueTargetId() && route.params.has('applet')) {
+  const bareApplet = route.page === 'queue' && !queueTargetId() && route.params.has('applet')
+    ? String(route.params.get('applet') ?? '').trim()
+    : '';
+  const bareLiteral = Boolean(bareApplet && bareApplet !== 'auto');
+  if (ctx?.item?.id && bareLiteral) {
     if (!refreshing) {
-      if (ctx.fromQueue && decisionOf(ctx.item.id)?.open !== false) pinnedBarePreview = null;
-      const saved = history.state?.[PREVIEW_HANDOFF_KEY];
-      if (!saved || (saved.decId && saved.decId !== ctx.item.id)) pinBareHistoryState(ctx.item.id);
+      const activePreview = activeAppletPreview(ctx.item.id, ctx.item);
+      if (activePreview && !activePreview.error) {
+        const routeApplet = route.params.get('applet');
+        if (!pinnedBarePreview) {
+          pinnedBarePreview = { decId: ctx.item.id, drive: view?.drive ?? route.params.get('drive') ?? null, applet: routeApplet };
+        }
+        const saved = history.state?.[PREVIEW_HANDOFF_KEY];
+        if (!saved || saved.applet !== routeApplet || (saved.drive != null && saved.drive !== view?.drive)) {
+          pinBareHistoryState(ctx.item.id);
+        }
+      }
     }
-  } else if (route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) {
+  } else if (!bareLiteral) {
     pinnedBarePreview = null;
   }
   syncBoundUndo(ctx, main);
@@ -3251,7 +3271,7 @@ window.addEventListener('hashchange', () => {
   if (route.params.has('drive')) {
     const nextDrive = route.params.get('drive');
     if (nextDrive !== streamDrive) {
-      focusId = route.page === 'queue' ? (route.id || null) : route.params.get('focus');
+      focusId = route.page === 'queue' ? (route.id || route.params.get('focus') || pinnedPreviewDecisionId() || null) : route.params.get('focus');
       return connectStream(nextDrive, routeAbout(), true);
     }
   } else if (route.id && view && !view.decisions?.[route.id] && !view.pages?.[route.id] && !view.changes?.[route.id] && !citationOf(route.id)) {

@@ -70,12 +70,13 @@ export function clearPracticePick(store, id) {
   if (store && id) store.practicePicks.delete(id);
 }
 
-export function resolveAppletDecisionId(route, { decisionOf, pageOf, queue = [], activeId = null } = {}) {
+export function resolveAppletDecisionId(route, { decisionOf, pageOf, queue = [], activeId = null, boundId = null, location: loc } = {}) {
   if (!route?.params?.has?.('applet')) return null;
   if (route.page === 'item' && route.id) {
-    const dec = decisionOf?.(route.id);
-    if (dec && !dec.change) return dec.id || route.id;
-    if (route.id.startsWith('dec-') && pageOf?.(`page-${route.id}`)) return route.id;
+    const decId = route.id.startsWith('page-') ? route.id.slice(5) : route.id;
+    const dec = decisionOf?.(decId);
+    if (dec && !dec.change) return dec.id || decId;
+    if (decId.startsWith('dec-') && pageOf?.(`page-${decId}`)) return decId;
     return null;
   }
   if (route.page === 'page' && route.id?.startsWith('page-')) {
@@ -85,7 +86,19 @@ export function resolveAppletDecisionId(route, { decisionOf, pageOf, queue = [],
     return null;
   }
   if (route.page === 'queue') {
-    const targetId = route.id || activeId || null;
+    const raw = String(route.params.get('applet') ?? '').trim();
+    const explicitId = route.id || route.params.get('focus') || null;
+    let targetId = explicitId || (raw === 'auto' ? activeId : boundId) || null;
+    if (!targetId && activeId && raw && raw !== 'auto') {
+      const queued = (queue ?? []).find((q) => q.id === activeId && q.kind !== 'change');
+      const dec = decisionOf?.(activeId);
+      const own = dec?.applet || queued?.applet || '';
+      const parsedOwn = own ? parseAppletUrl(own, loc) : null;
+      const parsedRaw = parseAppletUrl(raw, loc);
+      if (parsedOwn && !parsedOwn.error && parsedRaw && !parsedRaw.error && parsedOwn.url === parsedRaw.url) {
+        targetId = dec?.id || activeId;
+      }
+    }
     if (!targetId) return null;
     const queued = (queue ?? []).find((q) => q.id === targetId && q.kind !== 'change');
     const dec = decisionOf?.(targetId);

@@ -21654,7 +21654,17 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
         b"parent.postMessage({ type: 'ccu:applet-practice', label: e.target.dataset.try }, '*');});"
         b"</script></body>"
     )
-    orig_served = web.served
+    orig_project, orig_served = web.project, web.served
+
+    def wrapped_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+        out = orig_project(state, at, drive, about)
+        for q in out["queue"]:
+            if q["id"] in (dec1, dec2):
+                q["applet"] = "/test/preview-applet.html"
+        for did in (dec1, dec2):
+            if did in out["decisions"]:
+                out["decisions"][did]["applet"] = "/test/preview-applet.html"
+        return out
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
         if path == "/test/preview-applet.html":
@@ -21664,6 +21674,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
             return code, raw.replace(b"Cache-Control: no-cache\r\n", b"Cache-Control: no-store\r\n", 1)
         return orig_served(path, token, accept)
 
+    monkeypatch.setattr(web, "project", wrapped_project)
     monkeypatch.setattr(web, "served", wrapped_served)
 
     channel = web.Web(daemon)
@@ -21754,7 +21765,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
             "document.querySelector('#ds-cc-page')?.shadowRoot"
             f"?.querySelector('button.cc-link[data-cc-open=\"#/page/{support_page}\"]')"
         )
-        queue_url = f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=/test/preview-applet.html"
+        queue_url = f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=auto"
 
         async def open_dec1_and_expand(lock_name: str) -> None:
             await devtools.loaded((await devtools.call("Page.navigate", {"url": queue_url}, session))["loaderId"])
@@ -22035,7 +22046,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
     monkeypatch.setattr(picture, "drive", drive)
     try:
         await picture.capture(
-            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=/test/preview-applet.html",
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=auto",
             tmp_path / "preview-scroll-guards",
             size=(1280, 720),
         )
@@ -26141,17 +26152,28 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
         b"<script>parent.postMessage({ type: 'ccu:applet-height', height: 680 }, '*');</script></body>"
     )
 
+    bare_owned = {fx[key] for fx in fixtures.values() for key in ("dec_ans_a", "dec_wd_a")}
+
     def wrapped_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
         out = orig_project(state, at, drive, about)
         if hidden_ids:
             out["decisions"] = {k: v for k, v in out["decisions"].items() if k not in hidden_ids}
             out["queue"] = [q for q in out["queue"] if q["id"] not in hidden_ids]
+        for q in out["queue"]:
+            if q["id"] in bare_owned:
+                q["applet"] = "/test/lantern-applet.html"
+        for did in bare_owned:
+            if did in out["decisions"]:
+                out["decisions"][did]["applet"] = "/test/lantern-applet.html"
         return out
 
     def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
         if id in hidden_ids:
             return None
-        return orig_item_row(state, id, at, log)
+        row = orig_item_row(state, id, at, log)
+        if row and id in bare_owned:
+            row["applet"] = "/test/lantern-applet.html"
+        return row
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
         if path == "/test/lantern-applet.html":
@@ -26802,17 +26824,28 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
         b"<script>parent.postMessage({ type: 'ccu:applet-height', height: 460 }, '*');</script></body>"
     )
 
+    retry_owned = {fx["dec_retry_a"] for fx in fixtures.values()}
+
     def wrapped_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
         out = orig_project(state, at, drive, about)
         if missing_from_proj_ids:
             out["decisions"] = {k: v for k, v in out["decisions"].items() if k not in missing_from_proj_ids}
             out["queue"] = [q for q in out["queue"] if q["id"] not in missing_from_proj_ids]
+        for q in out["queue"]:
+            if q["id"] in retry_owned:
+                q["applet"] = "/test/observatory-applet.html"
+        for did in retry_owned:
+            if did in out["decisions"]:
+                out["decisions"][did]["applet"] = "/test/observatory-applet.html"
         return out
 
     def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
         if id in failing_item_ids:
             raise ConnectionError("simulated item GET failure")
-        return orig_item_row(state, id, at, log)
+        row = orig_item_row(state, id, at, log)
+        if row and id in retry_owned:
+            row["applet"] = "/test/observatory-applet.html"
+        return row
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
         if path == "/test/observatory-applet.html":
@@ -27794,3 +27827,424 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
             name,
             got["bigAppCleared"],
         )
+
+
+@pytest.mark.anyio
+async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and_cold_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    clock_now = 1_700_003_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: clock_now)
+
+    def add_drive(label: str, lane: str) -> str:
+        nonlocal clock_now
+        clock_now += 10.0
+        daemon.submit("owner.said", f"web/{lane}", {"text": label})
+        ask_id = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_id, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", ask_id, {"brief": f"Track {label}", "needs": {"node": "work"}})
+        return ask_id
+
+    def add_decision(ask_id: str, title: str, options: list[str], lead: str) -> str:
+        nonlocal clock_now
+        clock_now += 10.0
+        daemon.submit(
+            "decide",
+            ask_id,
+            {
+                "doc": {
+                    "title": title,
+                    "blocks": [
+                        {"kind": "text", "text": lead},
+                        {"kind": "options", "options": [{"label": opt} for opt in options]},
+                    ],
+                }
+            },
+        )
+        return f"dec-{daemon.state.seq}"
+
+    fixtures: dict[str, dict[str, str]] = {}
+    for vp in ("phone390", "desktop1280"):
+        d_rel = add_drive(f"Sluice gates {vp}", f"lane-sluice-{vp}")
+        dec_rel_a = add_decision(
+            d_rel,
+            f"Pick sluice gate lift {vp}?",
+            ["Half gate", "Full gate"],
+            "Compare canal sluice lift heights.",
+        )
+        dec_rel_b = add_decision(
+            d_rel,
+            f"Pick lock pump rate {vp}?",
+            ["Slow fill", "Fast fill"],
+            "Compare canal lock pump rates.",
+        )
+
+        d_cross = add_drive(f"Tidal basin {vp}", f"lane-basin-{vp}")
+        dec_cross_a = add_decision(
+            d_cross,
+            f"Hold outer basin baffle {vp}?",
+            ["Hold closed", "Vent crest"],
+            "Outer basin baffle options.",
+        )
+        dec_cross_b = add_decision(
+            d_cross,
+            f"Trim jetty fender height {vp}?",
+            ["Keep height", "Raise fender"],
+            "Jetty fender clearance choices.",
+        )
+        d_other = add_drive(f"Canal patrol {vp}", f"lane-patrol-{vp}")
+        dec_other = add_decision(
+            d_other,
+            f"Set canal patrol sweep {vp}?",
+            ["Hourly pass", "Shift pass"],
+            "Patrol interval choices.",
+        )
+
+        d_cold = add_drive(f"Weir gauges {vp}", f"lane-weir-{vp}")
+        dec_cold_a = add_decision(
+            d_cold,
+            f"Calibrate upper weir float {vp}?",
+            ["Zero today", "Defer check"],
+            "Upper weir calibration options.",
+        )
+        dec_cold_b = add_decision(
+            d_cold,
+            f"Pick weir sensor interval {vp}?",
+            ["Every minute", "Every ten minutes"],
+            "Weir telemetry polling intervals.",
+        )
+        fixtures[vp] = {
+            "d_rel": d_rel,
+            "dec_rel_a": dec_rel_a,
+            "dec_rel_b": dec_rel_b,
+            "d_cross": d_cross,
+            "dec_cross_a": dec_cross_a,
+            "dec_cross_b": dec_cross_b,
+            "d_other": d_other,
+            "dec_other": dec_other,
+            "d_cold": d_cold,
+            "dec_cold_a": dec_cold_a,
+            "dec_cold_b": dec_cold_b,
+        }
+
+    owned_ids = {fx[k] for fx in fixtures.values() for k in ("dec_rel_a", "dec_cross_a")}
+    channel = web.Web(daemon)
+    orig_project, orig_item_row, orig_served, orig_act = web.project, web.item_row, web.served, channel.act
+    act_posts: list[tuple[str, str]] = []
+    applet_html = (
+        b"<!doctype html><meta charset=utf-8><body style='margin:0;padding:12px;font:14px sans-serif'>"
+        b"<h1>Sluice applet</h1><p>Isolated sandboxed applet for decision A.</p></body>"
+    )
+
+    def wrapped_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+        out = orig_project(state, at, drive, about)
+        for q in out["queue"]:
+            if q["id"] in owned_ids:
+                q["applet"] = "/test/sluice-applet.html"
+        for did in owned_ids:
+            if did in out["decisions"]:
+                out["decisions"][did]["applet"] = "/test/sluice-applet.html"
+        return out
+
+    def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        row = orig_item_row(state, id, at, log)
+        if row and id in owned_ids:
+            row["applet"] = "/test/sluice-applet.html"
+        return row
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/sluice-applet.html":
+            return 200, picture.response(200, applet_html, "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            code, raw = orig_served(path, token, accept)
+            return code, raw.replace(b"Cache-Control: no-cache\r\n", b"Cache-Control: no-store\r\n", 1)
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "project", wrapped_project)
+    monkeypatch.setattr(web, "item_row", wrapped_item_row)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+
+        async def open_url(target_url: str) -> None:
+            for dest in ("about:blank", target_url):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": dest}, session))["loaderId"])
+
+        for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+            fx = fixtures[name]
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Page.bringToFront", {}, session)
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1} if mobile else {"enabled": False},
+                session,
+            )
+
+            # 1. Bound bare queue A applet -> A closes -> reload keeps closed A, never B around A iframe.
+            rel_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_rel']}&applet=/test/sluice-applet.html"
+            await open_url(rel_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('iframe.applet-frame')?.dataset?.appletFrame"
+                f" === {json.dumps(fx['dec_rel_a'])} && !document.querySelector('.ds-state-refresh')",
+                f"{name}-rel-init",
+            )
+            daemon.submit("decision.answered", fx["dec_rel_a"], {"answer": "Half gate", "source": "slack"})
+            await devtools.evaluate("window.__beforeReload = 1; location.reload(); true", session)
+            rel_after = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const frame = document.querySelector('iframe.applet-frame');
+                  if (window.__beforeReload !== undefined || document.readyState !== 'complete'
+                    || !location.search.includes('shell=drive')
+                    || document.querySelector('.ds-state-refresh') || !frame) return null;
+                  const bNav = [...document.querySelectorAll('#ds-nav a.ds-nav-item')]
+                    .find((a) => (a.getAttribute('href') ?? '').includes({json.dumps(fx["dec_rel_b"])}));
+                  return {{
+                    navType: performance.getEntriesByType('navigation')[0]?.type ?? null,
+                    question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                    frameDec: frame.dataset.appletFrame ?? null,
+                    enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_rel_b"]}"]').length,
+                    receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
+                    bNavHasApplet: (bNav?.getAttribute('href') ?? '').includes('applet='),
+                  }};
+                }})()""",
+                f"{name}-rel-after",
+            )
+
+            # 1b. applet=auto on same drive after A closed renders B without A's iframe.
+            await open_url(f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_rel']}&applet=auto")
+            auto_after = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const q = document.querySelector('.ds-question')?.textContent?.trim() ?? '';
+                  if (document.querySelector('.ds-state-refresh') || !q.includes('Pick lock pump rate')) return null;
+                  return {
+                    question: q,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    hasPreview: Boolean(document.querySelector('.applet-preview')),
+                  };
+                })()""",
+                f"{name}-auto-after",
+            )
+
+            # 2. Cross-drive hashchange return after A withdraws keeps closed A, never B.
+            cross_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_cross']}&applet=/test/sluice-applet.html"
+            await open_url(cross_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('iframe.applet-frame')?.dataset?.appletFrame"
+                f" === {json.dumps(fx['dec_cross_a'])} && !document.querySelector('.ds-state-refresh')",
+                f"{name}-cross-init",
+            )
+            other_hash = f"#/queue?drive={fx['d_other']}"
+            await devtools.evaluate(f"location.hash = {json.dumps(other_hash)}; true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.ds-question')?.textContent ?? '').includes('Set canal patrol sweep')"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-cross-other",
+            )
+            daemon.submit(
+                "say",
+                fx["d_cross"],
+                {
+                    "doc": {"title": "Withdrawn", "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": fx["dec_cross_a"],
+                },
+            )
+            await devtools.evaluate("history.back(); true", session)
+            cross_back = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const frame = document.querySelector('iframe.applet-frame');
+                  const modes = [...document.querySelectorAll('[data-preview-mode]')];
+                  if (document.querySelector('.ds-state-refresh') || !frame
+                    || !modes.length || !modes.every((b) => b.disabled)) return null;
+                  return {{
+                    question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                    frameDec: frame.dataset.appletFrame ?? null,
+                    enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_cross_b"]}"]').length,
+                    modeDisabled: modes.every((b) => b.disabled),
+                  }};
+                }})()""",
+                f"{name}-cross-back",
+            )
+
+            # 3. Cold ambiguous bare URL without identity never assumes queue head owns literal.
+            cold_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_cold']}&applet=/test/sluice-applet.html"
+            await open_url(cold_url)
+            cold_open = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const q = document.querySelector('.ds-question')?.textContent?.trim() ?? '';
+                  if (document.querySelector('.ds-state-refresh')
+                    || !q.includes('Calibrate upper weir float')) return null;
+                  return {
+                    question: q,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    hasPreview: Boolean(document.querySelector('.applet-preview')),
+                    savedHandoff: Boolean(history.state?.ccuPreviewHandoff),
+                  };
+                })()""",
+                f"{name}-cold-open",
+            )
+            daemon.submit("decision.answered", fx["dec_cold_a"], {"answer": "Zero today", "source": "slack"})
+            await devtools.evaluate("window.__beforeReload = 1; location.reload(); true", session)
+            cold_reload = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const q = document.querySelector('.ds-question')?.textContent?.trim() ?? '';
+                  if (window.__beforeReload !== undefined || document.readyState !== 'complete'
+                    || document.querySelector('.ds-state-refresh')
+                    || !q.includes('Pick weir sensor interval')) return null;
+                  return {
+                    navType: performance.getEntriesByType('navigation')[0]?.type ?? null,
+                    question: q,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    hasPreview: Boolean(document.querySelector('.applet-preview')),
+                  };
+                })()""",
+                f"{name}-cold-reload",
+            )
+            await open_url(cold_url)
+            cold_after_close = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const q = document.querySelector('.ds-question')?.textContent?.trim() ?? '';
+                  if (document.querySelector('.ds-state-refresh')
+                    || !q.includes('Pick weir sensor interval')) return null;
+                  return {
+                    question: q,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    hasPreview: Boolean(document.querySelector('.applet-preview')),
+                  };
+                })()""",
+                f"{name}-cold-after-close",
+            )
+
+            # 4. Explicit decision URL still renders literal applet for the named decision.
+            explicit_url = (
+                f"{base}?shell=drive&clearCache=1"
+                f"#/queue/{fx['dec_cold_b']}?drive={fx['d_cold']}&applet=/test/sluice-applet.html"
+            )
+            await open_url(explicit_url)
+            explicit_open = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const frame = document.querySelector('iframe.applet-frame');
+                  if (document.querySelector('.ds-state-refresh') || !frame) return null;
+                  return {
+                    question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                    frameDec: frame.dataset.appletFrame ?? null,
+                  };
+                })()""",
+                f"{name}-explicit-open",
+            )
+
+            results[name] = {
+                "relAfter": rel_after,
+                "autoAfter": auto_after,
+                "crossBack": cross_back,
+                "coldOpen": cold_open,
+                "coldReload": cold_reload,
+                "coldAfterClose": cold_after_close,
+                "explicitOpen": explicit_open,
+            }
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={fixtures['phone390']['d_rel']}",
+            tmp_path / "applet-entry-target",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        fx = fixtures[name]
+        got = results[name]
+        assert got["relAfter"] == {
+            "navType": "reload",
+            "question": f"Pick sluice gate lift {name}?",
+            "frameDec": fx["dec_rel_a"],
+            "enabledAnswers": 0,
+            "liveBButtons": 0,
+            "receipt": got["relAfter"]["receipt"],
+            "bNavHasApplet": False,
+        }, (name, got["relAfter"])
+        assert "Recorded · Half gate" in got["relAfter"]["receipt"], (name, got["relAfter"])
+        assert got["autoAfter"] == {
+            "question": f"Pick lock pump rate {name}?",
+            "hasIframe": False,
+            "hasPreview": False,
+        }, (name, got["autoAfter"])
+        assert got["crossBack"] == {
+            "question": f"Hold outer basin baffle {name}?",
+            "frameDec": fx["dec_cross_a"],
+            "enabledAnswers": 0,
+            "liveBButtons": 0,
+            "modeDisabled": True,
+        }, (name, got["crossBack"])
+        assert got["coldOpen"] == {
+            "question": f"Calibrate upper weir float {name}?",
+            "hasIframe": False,
+            "hasPreview": False,
+            "savedHandoff": False,
+        }, (name, got["coldOpen"])
+        assert got["coldReload"] == {
+            "navType": "reload",
+            "question": f"Pick weir sensor interval {name}?",
+            "hasIframe": False,
+            "hasPreview": False,
+        }, (name, got["coldReload"])
+        assert got["coldAfterClose"] == {
+            "question": f"Pick weir sensor interval {name}?",
+            "hasIframe": False,
+            "hasPreview": False,
+        }, (name, got["coldAfterClose"])
+        assert got["explicitOpen"] == {
+            "question": f"Pick weir sensor interval {name}?",
+            "frameDec": fx["dec_cold_b"],
+        }, (name, got["explicitOpen"])
+    assert act_posts == []
