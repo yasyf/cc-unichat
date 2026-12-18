@@ -33180,3 +33180,136 @@ console.log(JSON.stringify({
     }
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     assert daemon.state[fallback_id].open is True and daemon.state[fallback_id].answer is None
+
+
+@pytest.mark.anyio
+async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    tail_words = "final humidity reading."
+    long_detail = (
+        "Cycles fine mist bursts every twelve minutes across both glass bays, "
+        "keeps fern leaves damp through warm afternoon airflow, avoids standing "
+        "puddles along the stone walkway, and logs each valve cycle until the "
+        f"{tail_words}"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_510.0)
+    daemon.submit("owner.said", "web/greenhouse", {"text": "Greenhouse misting schedule"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-greenhouse", "channel": None})
+    daemon.submit("task", drive, {"brief": "Select greenhouse misting schedule", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Choose misting cadence",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Pulse mist",
+                        "options": [
+                            {"label": "Pulse mist", "detail": long_detail},
+                            {
+                                "label": "Steady drip",
+                                "detail": "Runs trickle emitters every two hours during midday warmth.",
+                            },
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait = f"""(async () => {{
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('.ds-compare-card.focused .ds-compare-detail')), 'detail');
+      const p = document.querySelector('.ds-compare-card.focused .ds-compare-detail');
+      p.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+      await raf2();
+      const pr = p.getBoundingClientRect();
+      const cs = getComputedStyle(p);
+      const lh = parseFloat(cs.lineHeight);
+      const tail = {json.dumps(tail_words)};
+      const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+      let node = null;
+      let idx = -1;
+      for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {{
+        const pos = cur.nodeValue.lastIndexOf(tail);
+        if (pos !== -1) {{ node = cur; idx = pos; }}
+      }}
+      const rects = [];
+      if (node) {{
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + tail.length);
+        rects.push(...range.getClientRects());
+      }}
+      const last = rects[rects.length - 1] ?? null;
+      const tailInside = rects.length > 0 && rects.every((r) => (
+        r.width > 0 && r.height > 0
+        && r.left >= 0 && r.right <= window.innerWidth + 0.5
+        && r.top >= 0 && r.bottom <= window.innerHeight + 0.5
+        && r.left >= pr.left - 1 && r.right <= pr.right + 1
+        && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1
+      ));
+      const hit = last
+        ? document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2)
+        : null;
+      const sub = document.querySelector('.ds-opt-row.focused .ds-opt-sub');
+      document.documentElement.dataset.probe = JSON.stringify({{
+        text: p.textContent ?? '',
+        subHidden: Boolean(sub && getComputedStyle(sub).display === 'none'),
+        hasDetailFold: Boolean(document.querySelector('.ds-detail-fold')),
+        unclipped: p.scrollHeight <= p.clientHeight + 1,
+        overflowY: cs.overflowY,
+        lineClamp: cs.webkitLineClamp,
+        tailLine: last ? Math.floor((last.top - pr.top + 2) / lh) + 1 : 0,
+        tailInside,
+        tailHit: Boolean(hit && p.contains(hit)),
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}",
+            tmp_path / "phone-comparison-detail",
+            size=(390, 844),
+            wait=wait,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["text"] == long_detail
+    assert got["subHidden"] is True
+    assert got["hasDetailFold"] is False
+    assert got["unclipped"] is True, got
+    assert got["overflowY"] == "visible", got
+    assert got["lineClamp"] == "none", got
+    assert got["tailLine"] >= 5, got
+    assert got["tailInside"] is True, got
+    assert got["tailHit"] is True, got
+    assert got["overflowX"] <= 1, got
