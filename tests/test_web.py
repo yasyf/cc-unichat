@@ -32247,6 +32247,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
 
 
 @pytest.mark.anyio
+@pytest.mark.own_chrome
 async def test_drive_shell_fences_delayed_pre_snapshot_page_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
