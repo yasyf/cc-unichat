@@ -19592,12 +19592,9 @@ async def test_drive_shell_labels_remembered_inactive_waiting_counts_as_last_see
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       }};
-      const readSwitcher = (forceOpen = false) => {{
+      const readSwitcher = () => {{
         const sw = document.querySelector('.ds-switcher');
-        if (!sw.open) {{
-          if (forceOpen) sw.open = true;
-          else sw.querySelector('.drive-trigger').click();
-        }}
+        if (!sw.open) sw.querySelector('.drive-trigger').click();
         return Object.fromEntries(
           [...sw.querySelectorAll('.drive-link[data-drive]')].map((link) => {{
             const badge = link.querySelector('.ds-drive-badge');
@@ -19641,7 +19638,7 @@ async def test_drive_shell_labels_remembered_inactive_waiting_counts_as_last_see
       const activeEmpty = readSwitcher();
       document.querySelector('.ds-empty-actions a.ds-pick-btn.drive-link').click();
       const refreshingNotice = document.querySelector('.ds-state-refresh')?.innerText?.trim() ?? '';
-      const activeRefreshing = readSwitcher(true);
+      const activeRefreshing = readSwitcher();
       await settle('Cache cleanup');
       const activeAfterRefresh = readSwitcher();
       document.documentElement.dataset.probe = JSON.stringify({{
@@ -19814,7 +19811,7 @@ async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_r
             await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
             await devtools.evaluate("window.__ccuReady()", session)
             await wait_js("window.__es.messages === 1", f"{name}-live")
-            await devtools.evaluate("document.querySelector('.ds-switcher').open = true", session)
+            await devtools.evaluate("document.querySelector('.ds-switcher .drive-trigger').click(); true", session)
             await devtools.evaluate(raf2, session)
             live = await devtools.evaluate(snap_js, session)
 
@@ -30685,15 +30682,15 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.evaluate(raf2, tab1)
         result["beforeFresh"] = await devtools.evaluate(
             f"""(() => {{
-              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
-              const controls = [...document.querySelectorAll(sel)];
+              const writes = [...document.querySelectorAll('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')];
               const retry = document.querySelector('[data-retry-stream]');
               return {{
                 hidden: document.hidden,
                 mainInert: Boolean(document.querySelector('#main')?.inert),
                 headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
-                totalControls: controls.length,
-                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                navInert: Boolean(document.querySelector('#ds-nav')?.inert),
+                writeControls: writes.length,
+                enabledWrites: writes.filter((el) => !el.disabled).length,
                 retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
                 pickDisabled: Boolean(document.querySelector('[data-answer="{dec1}"]')?.disabled),
                 state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
@@ -30705,16 +30702,39 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.evaluate(
             f"""(() => {{
               document.querySelector('[data-answer="{dec1}"]')?.click();
-              document.querySelector('[data-toggle-ask="{dec1}"]')?.click();
-              document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'j', bubbles: true }}));
+              document.dispatchEvent(new KeyboardEvent('keydown', {{ key: '1', bubbles: true }}));
               document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true }}));
               return true;
             }})()""",
             tab1,
         )
         await devtools.evaluate(raf2, tab1)
-        result["askOpenedWhileLocked"] = await devtools.evaluate(
-            "Boolean(document.querySelector('#ds-ask-input'))", tab1
+        result["whileLockedUi"] = await devtools.evaluate(
+            f"""(async () => {{
+              document.querySelector('[data-toggle-ask="{dec1}"]')?.click();
+              await {raf2};
+              const box = document.querySelector('#ds-ask-input');
+              const form = document.querySelector('[data-ds-ask="{dec1}"]');
+              const send = form?.querySelector('[type="submit"]');
+              const askSendDisabled = Boolean(send?.disabled);
+              if (box) {{
+                box.value = 'Blocked draft';
+                box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              }}
+              send?.click();
+              try {{ form?.requestSubmit(); }} catch {{}}
+              if (box) {{
+                box.value = '';
+                box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              }}
+              document.querySelector('[data-toggle-ask="{dec1}"]')?.click();
+              const trig = document.querySelector('.ds-switcher .drive-trigger');
+              trig?.click();
+              const switcherOpened = Boolean(document.querySelector('.ds-switcher')?.open);
+              if (switcherOpened) trig?.click();
+              return {{ askSendDisabled, switcherOpened }};
+            }})()""",
+            tab1,
         )
         result["actsWhileLocked"] = list(acts)
 
@@ -30789,8 +30809,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
 
         result["backBeforeFresh"] = await devtools.evaluate(
             f"""(() => {{
-              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
-              const controls = [...document.querySelectorAll(sel)];
+              const writes = [...document.querySelectorAll('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')];
               const retry = document.querySelector('[data-retry-stream]');
               const btn = document.querySelector('[data-answer="{dec2}"][data-value="Prune"]');
               btn?.scrollIntoView({{ block: 'center' }});
@@ -30799,8 +30818,9 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
                 hidden: document.hidden,
                 mainInert: Boolean(document.querySelector('#main')?.inert),
                 headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
-                totalControls: controls.length,
-                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                navInert: Boolean(document.querySelector('#ds-nav')?.inert),
+                writeControls: writes.length,
+                enabledWrites: writes.filter((el) => !el.disabled).length,
                 retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
                 stalePickDisabled: Boolean(btn?.disabled),
                 staleQuestion: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
@@ -30816,22 +30836,43 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         assert stale_rect is not None
         await mouse_click(tab1, stale_rect["x"], stale_rect["y"])
         await devtools.evaluate(
-            f"""(() => {{
-              document.querySelector('[data-answer="{dec2}"][data-value="Prune"]')?.click();
-              document.querySelector('[data-toggle-ask="{dec2}"]')?.click();
-              return true;
-            }})()""",
+            f"document.querySelector('[data-answer=\"{dec2}\"][data-value=\"Prune\"]')?.click(); true",
             tab1,
         )
         await press_key(tab1, "Enter", "Enter", 13, "\r")
         await press_key(tab1, " ", "Space", 32, " ")
-        await press_key(tab1, "j", "KeyJ", 74, "j")
+        await press_key(tab1, "1", "Digit1", 49, "1")
         await press_key(tab1, "u", "KeyU", 85, "u")
         await devtools.evaluate(raf2, tab1)
-        await asyncio.sleep(0.05)
-        result["backAskOpenedWhileLocked"] = await devtools.evaluate(
-            "Boolean(document.querySelector('#ds-ask-input'))", tab1
+        result["backWhileLockedUi"] = await devtools.evaluate(
+            f"""(async () => {{
+              document.querySelector('[data-toggle-ask="{dec2}"]')?.click();
+              await {raf2};
+              const box = document.querySelector('#ds-ask-input');
+              const form = document.querySelector('[data-ds-ask="{dec2}"]');
+              const send = form?.querySelector('[type="submit"]');
+              const askSendDisabled = Boolean(send?.disabled);
+              if (box) {{
+                box.value = 'Blocked draft';
+                box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              }}
+              send?.click();
+              try {{ form?.requestSubmit(); }} catch {{}}
+              if (box) {{
+                box.value = '';
+                box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              }}
+              document.querySelector('[data-toggle-ask="{dec2}"]')?.click();
+              const trig = document.querySelector('.ds-switcher .drive-trigger');
+              trig?.click();
+              const switcherOpened = Boolean(document.querySelector('.ds-switcher')?.open);
+              if (switcherOpened) trig?.click();
+              document.activeElement?.blur?.();
+              return {{ askSendDisabled, switcherOpened }};
+            }})()""",
+            tab1,
         )
+        await asyncio.sleep(0.05)
         result["backActsWhileLocked"] = list(acts)
         result["backDec2AnswerWhileLocked"] = daemon.state[dec2].answer
 
@@ -30961,14 +31002,14 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.evaluate(raf2, phone)
         result["f1Cached"] = await devtools.evaluate(
             f"""(() => {{
-              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
-              const controls = [...document.querySelectorAll(sel)];
+              const writes = [...document.querySelectorAll('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')];
               const retry = document.querySelector('[data-retry-stream]');
               const rect = retry?.getBoundingClientRect();
               return {{
                 mainInert: Boolean(document.querySelector('#main')?.inert),
                 headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
-                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                writeControls: writes.length,
+                enabledWrites: writes.filter((el) => !el.disabled).length,
                 pickDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
                 retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
                 rect: rect && rect.width > 0 && rect.height > 0
@@ -30980,6 +31021,23 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec3}\"]')?.click(); true", phone)
         await press_key(phone, "Enter", "Enter", 13, "\r")
         await press_key(phone, " ", "Space", 32, " ")
+        await press_key(phone, "1", "Digit1", 49, "1")
+        await press_key(phone, "u", "KeyU", 85, "u")
+        result["f1CachedUi"] = await devtools.evaluate(
+            """(() => {
+              const fold = document.querySelector('.ds-detail-fold');
+              const sum = fold?.querySelector(':scope > summary');
+              sum?.click();
+              const foldOpened = Boolean(fold?.open);
+              if (foldOpened) sum?.click();
+              const trig = document.querySelector('.ds-switcher .drive-trigger');
+              trig?.click();
+              const switcherOpened = Boolean(document.querySelector('.ds-switcher')?.open);
+              if (switcherOpened) trig?.click();
+              return { foldOpened, switcherOpened };
+            })()""",
+            phone,
+        )
         result["f1CachedActsWhileLocked"] = list(acts)
 
         retry_rect = result["f1Cached"]["rect"]
@@ -30991,14 +31049,20 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
         await devtools.evaluate(raf2, phone)
         result["f1CachedStillLockedDuringRetry"] = await devtools.evaluate(
-            f"({{ mainInert: Boolean(document.querySelector('#main')?.inert),"
-            f" pickDisabled: Boolean(document.querySelector('[data-answer=\"{dec3}\"]')?.disabled) }})",
+            f"""(() => {{
+              const writes = [...document.querySelectorAll('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')];
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                pickDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
+                enabledWrites: writes.filter((el) => !el.disabled).length,
+              }};
+            }})()""",
             phone,
         )
         release_snapshot.set()
         await wait_js(
             phone,
-            f"!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            f"!document.querySelector('[data-retry-stream]')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
             "phone-f1-cache-recovered",
         )
@@ -31053,7 +31117,12 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             phone,
         )
         release_snapshot.set()
-        await wait_js(phone, "!document.querySelector('#main')?.inert", "phone-f2-f3-unlocked")
+        await wait_js(
+            phone,
+            f"!document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f2-f3-unlocked",
+        )
         await devtools.evaluate(raf2, phone)
         result["f2TextareaAndF3"] = await devtools.evaluate(
             f"""(() => {{
@@ -31093,7 +31162,12 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             "phone-f2-filter-hidden",
         )
         await devtools.call("Target.activateTarget", {"targetId": phone_target})
-        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-filter-unlocked")
+        await wait_js(
+            phone,
+            f"!document.hidden && !document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f2-filter-unlocked",
+        )
         await devtools.evaluate(raf2, phone)
         result["f2Filter"] = await devtools.evaluate(
             """(() => {
@@ -31121,7 +31195,12 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await devtools.call("Target.activateTarget", {"targetId": tab6_target})
         await wait_js(phone, f"document.hidden === true && window.__es.closes > {closes_before}", "phone-f2-btn-hidden")
         await devtools.call("Target.activateTarget", {"targetId": phone_target})
-        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-btn-unlocked")
+        await wait_js(
+            phone,
+            f"!document.hidden && !document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f2-btn-unlocked",
+        )
         await devtools.evaluate(raf2, phone)
         result["f2Button"] = await devtools.evaluate("document.activeElement === window.__pickBtn", phone)
 
@@ -31139,7 +31218,12 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             "phone-f2-link-hidden",
         )
         await devtools.call("Target.activateTarget", {"targetId": phone_target})
-        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-link-unlocked")
+        await wait_js(
+            phone,
+            f"!document.hidden && !document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f2-link-unlocked",
+        )
         await devtools.evaluate(raf2, phone)
         result["f2Link"] = await devtools.evaluate(
             "({ tag: document.activeElement?.tagName ?? null, same: document.activeElement === window.__navLink })",
@@ -31168,7 +31252,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         await wait_js(
             phone,
             f"document.hidden === true && window.__es.closes > {closes_before}"
-            " && Boolean(document.querySelector('#main')?.inert)",
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]')?.disabled)",
             "phone-f4-hidden-locked",
         )
         await devtools.evaluate(
@@ -31191,7 +31275,12 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             phone,
         )
         await devtools.call("Target.activateTarget", {"targetId": phone_target})
-        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f4-unlocked")
+        await wait_js(
+            phone,
+            f"!document.hidden && !document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f4-unlocked",
+        )
         await devtools.evaluate(raf2, phone)
         result["f4AfterFresh"] = await devtools.evaluate(
             """(() => ({
@@ -31232,12 +31321,13 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert daemon.state[dec1].answer == "Keep"
     assert result["tabHideProbe"] == {"opens": 1, "closed": 1}
     assert result["beforeFresh"]["hidden"] is False
-    assert result["beforeFresh"]["mainInert"] is True and result["beforeFresh"]["headerLeftInert"] is True
-    assert result["beforeFresh"]["totalControls"] > 0 and result["beforeFresh"]["enabledNonRetry"] == 0
+    assert result["beforeFresh"]["mainInert"] is False and result["beforeFresh"]["headerLeftInert"] is False
+    assert result["beforeFresh"]["navInert"] is False
+    assert result["beforeFresh"]["writeControls"] > 0 and result["beforeFresh"]["enabledWrites"] == 0
     assert result["beforeFresh"]["retryAvailable"] is True
     assert result["beforeFresh"]["pickDisabled"] is True
     assert "refreshing…" in result["beforeFresh"]["state"] and "last seen" in result["beforeFresh"]["state"]
-    assert result["askOpenedWhileLocked"] is False
+    assert result["whileLockedUi"] == {"askSendDisabled": True, "switcherOpened": True}
     assert result["actsWhileLocked"] == [(f"answer:{dec1}", "Keep")]
     assert result["afterFresh"]["mainInert"] is False and result["afterFresh"]["headerLeftInert"] is False
     assert result["afterFresh"]["retryPresent"] is False
@@ -31249,15 +31339,16 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["pagehideProbe"] == {"opens": 2, "closed": 2}
     assert result["backRestored"]["instance"] == 1 and True in result["backRestored"]["persisted"]
     assert result["backBeforeFresh"]["hidden"] is False
-    assert result["backBeforeFresh"]["mainInert"] is True and result["backBeforeFresh"]["headerLeftInert"] is True
-    assert result["backBeforeFresh"]["totalControls"] > 0 and result["backBeforeFresh"]["enabledNonRetry"] == 0
+    assert result["backBeforeFresh"]["mainInert"] is False and result["backBeforeFresh"]["headerLeftInert"] is False
+    assert result["backBeforeFresh"]["navInert"] is False
+    assert result["backBeforeFresh"]["writeControls"] > 0 and result["backBeforeFresh"]["enabledWrites"] == 0
     assert result["backBeforeFresh"]["retryAvailable"] is True
     assert result["backBeforeFresh"]["stalePickDisabled"] is True
     assert result["backBeforeFresh"]["staleQuestion"] == "Prune cold snapshots?"
     assert "refreshing…" in result["backBeforeFresh"]["state"] and "last seen" in result["backBeforeFresh"]["state"]
     assert result["backBeforeFresh"]["createdDelta"] == 1
     assert result["backBeforeFresh"]["opensDelta"] == 1
-    assert result["backAskOpenedWhileLocked"] is False
+    assert result["backWhileLockedUi"] == {"askSendDisabled": True, "switcherOpened": True}
     assert result["backActsWhileLocked"] == [(f"answer:{dec1}", "Keep")]
     assert result["backDec2AnswerWhileLocked"] is None
 
@@ -31281,13 +31372,14 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["backPeakStreams"] == 1
     assert result["finalOpenStreams"] == 1
 
-    assert result["f1NoCache"] == {"mainInert": False, "headerLeftInert": True, "retryAvailable": True}
+    assert result["f1NoCache"] == {"mainInert": False, "headerLeftInert": False, "retryAvailable": True}
     assert result["f1NoCacheRecovered"] == {"retryPresent": False, "headerLeftInert": False}
-    assert result["f1Cached"]["mainInert"] is True and result["f1Cached"]["headerLeftInert"] is True
-    assert result["f1Cached"]["enabledNonRetry"] == 0 and result["f1Cached"]["pickDisabled"] is True
-    assert result["f1Cached"]["retryAvailable"] is True
+    assert result["f1Cached"]["mainInert"] is False and result["f1Cached"]["headerLeftInert"] is False
+    assert result["f1Cached"]["writeControls"] > 0 and result["f1Cached"]["enabledWrites"] == 0
+    assert result["f1Cached"]["pickDisabled"] is True and result["f1Cached"]["retryAvailable"] is True
+    assert result["f1CachedUi"] == {"foldOpened": True, "switcherOpened": True}
     assert result["f1CachedActsWhileLocked"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
-    assert result["f1CachedStillLockedDuringRetry"] == {"mainInert": True, "pickDisabled": True}
+    assert result["f1CachedStillLockedDuringRetry"] == {"mainInert": False, "pickDisabled": True, "enabledWrites": 0}
 
     assert result["f3WhileLocked"]["y0"] > 0
     assert result["f3WhileLocked"]["detailOpen"] is True
@@ -31302,7 +31394,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["f2Button"] is True
     assert result["f2Link"] == {"tag": "A", "same": True}
 
-    assert result["f4WhileLocked"]["mainInert"] is True and result["f4WhileLocked"]["realDisabled"] is True
+    assert result["f4WhileLocked"]["mainInert"] is False and result["f4WhileLocked"]["realDisabled"] is True
     assert result["f4WhileLocked"]["height"] == "612px" and "Tier Beta" in result["f4WhileLocked"]["banner"]
     assert result["f4AfterFresh"]["height"] == "612px" and "Tier Beta" in result["f4AfterFresh"]["banner"]
     assert result["f4Acts"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
@@ -31319,28 +31411,52 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         pytest.skip(str(error))
 
     daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-spruce-1",
+                wait=None,
+                words="Keep shard backups verified before compaction.",
+                scope="ledger",
+                at=5.0,
+            )
+        )
+    )
     daemon.submit("owner.said", "web/da", {"text": "Juniper mirror"})
     d_a = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-juniper", "channel": None})
     daemon.submit("task", d_a, {"brief": "Mirror snapshot index", "needs": {"node": "work"}})
+    rule_block = {"kind": "text", "text": "Supporting rule: {ruling-spruce-1|shard policy}."}
     daemon.submit(
         "decide",
         d_a,
         {
             "doc": {
                 "title": "Keep mirror cache?",
-                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Flush"}]}],
+                "blocks": [
+                    {"kind": "text", "text": "Review mirror cache retention."},
+                    rule_block,
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Flush"}]},
+                ],
             }
         },
     )
     dec_a = f"dec-{daemon.state.seq}"
     doc_a_fresh = {
         "title": "Pin mirror cache?",
-        "blocks": [{"kind": "options", "options": [{"label": "Pin"}, {"label": "Drop"}]}],
+        "blocks": [
+            {"kind": "text", "text": "Review mirror cache pinning."},
+            rule_block,
+            {"kind": "options", "options": [{"label": "Pin"}, {"label": "Drop"}]},
+        ],
     }
     doc_a_v3 = {
         "title": "Rotate mirror cache?",
-        "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Retain"}]}],
+        "blocks": [
+            {"kind": "text", "text": "Review mirror cache rotation."},
+            rule_block,
+            {"kind": "options", "options": [{"label": "Rotate"}, {"label": "Retain"}]},
+        ],
     }
 
     daemon.submit("owner.said", "web/db", {"text": "Spruce ledger"})
@@ -31353,14 +31469,22 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         {
             "doc": {
                 "title": "Prune ledger shards?",
-                "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Hold"}]}],
+                "blocks": [
+                    {"kind": "text", "text": "Review ledger shard pruning."},
+                    rule_block,
+                    {"kind": "options", "options": [{"label": "Prune"}, {"label": "Hold"}]},
+                ],
             }
         },
     )
     dec_b = f"dec-{daemon.state.seq}"
     doc_b_fresh = {
         "title": "Compact ledger shards?",
-        "blocks": [{"kind": "options", "options": [{"label": "Compact"}, {"label": "Skip"}]}],
+        "blocks": [
+            {"kind": "text", "text": "Review ledger shard compaction."},
+            rule_block,
+            {"kind": "options", "options": [{"label": "Compact"}, {"label": "Skip"}]},
+        ],
     }
 
     channel = web.Web(daemon)
@@ -31538,8 +31662,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         async def lock_snapshot(dec_id: str, stale_val: str) -> dict[str, Any]:
             return await devtools.evaluate(
                 f"""(() => {{
-                  const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
-                  const controls = [...document.querySelectorAll(sel)];
+                  const writes = [...document.querySelectorAll('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')];
                   const retry = document.querySelector('[data-retry-stream]');
                   const retryRect = retry?.getBoundingClientRect();
                   const btn = document.querySelector('[data-answer="{dec_id}"][data-value="{stale_val}"]');
@@ -31550,8 +31673,9 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
                     hash: location.hash,
                     mainInert: Boolean(document.querySelector('#main')?.inert),
                     headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
-                    totalControls: controls.length,
-                    enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                    navInert: Boolean(document.querySelector('#ds-nav')?.inert),
+                    writeControls: writes.length,
+                    enabledWrites: writes.filter((el) => !el.disabled).length,
                     stalePickDisabled: Boolean(btn?.disabled),
                     staleQuestion: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
                     state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
@@ -31566,28 +31690,74 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
                 session,
             )
 
-        async def try_stale_inputs(dec_id: str, stale_val: str, btn_rect: dict[str, float]) -> bool:
+        async def try_stale_inputs(dec_id: str, stale_val: str, btn_rect: dict[str, float]) -> dict[str, Any]:
             await mouse_click(btn_rect["x"], btn_rect["y"])
             await devtools.evaluate(
-                f"""(() => {{
-                  document.querySelector('[data-answer="{dec_id}"][data-value="{stale_val}"]')?.click();
-                  document.querySelector('[data-toggle-ask="{dec_id}"]')?.click();
-                  return true;
-                }})()""",
+                f"document.querySelector('[data-answer=\"{dec_id}\"][data-value=\"{stale_val}\"]')?.click(); true",
                 session,
             )
             await press_key("Enter", "Enter", 13, "\r")
             await press_key(" ", "Space", 32, " ")
-            await press_key("j", "KeyJ", 74, "j")
+            await press_key("1", "Digit1", 49, "1")
+            await press_key("a", "KeyA", 65, "a")
             await press_key("u", "KeyU", 85, "u")
             await devtools.evaluate(raf2, session)
-            return bool(await devtools.evaluate("Boolean(document.querySelector('#ds-ask-input'))", session))
+
+            await click_sel(f'[data-toggle-ask="{dec_id}"]', f"open-ask-{dec_id}")
+            await wait_js("Boolean(document.querySelector('#ds-ask-input'))", f"ask-open-{dec_id}")
+            ask_send_disabled = bool(
+                await devtools.evaluate(
+                    f"""(() => {{
+                      const box = document.querySelector('#ds-ask-input');
+                      const form = document.querySelector('[data-ds-ask="{dec_id}"]');
+                      const send = form?.querySelector('[type="submit"]');
+                      const disabled = Boolean(send?.disabled);
+                      if (box) {{
+                        box.value = 'Blocked draft';
+                        box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        const ke = new KeyboardEvent('keydown', {{ key: 'Enter', ctrlKey: true, bubbles: true }});
+                        box.dispatchEvent(ke);
+                      }}
+                      send?.click();
+                      try {{ form?.requestSubmit(); }} catch {{}}
+                      if (box) {{
+                        box.value = '';
+                        box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                      }}
+                      return disabled;
+                    }})()""",
+                    session,
+                )
+            )
+            await click_sel(f'[data-toggle-ask="{dec_id}"]', f"close-ask-{dec_id}")
+
+            await click_sel(".ds-detail-fold > summary", f"open-fold-{dec_id}")
+            detail_open = bool(
+                await wait_js("Boolean(document.querySelector('.ds-detail-fold')?.open)", f"fold-opened-{dec_id}")
+            )
+            await click_sel('.ds-detail-fold .cite-link[data-cite-id="ruling-spruce-1"]', f"open-source-{dec_id}")
+            source_text = str(
+                await wait_js(
+                    "(!document.querySelector('#cite-popover')?.hidden"
+                    " && document.querySelector('#cite-popover')?.textContent?.trim()) || ''",
+                    f"source-opened-{dec_id}",
+                )
+            )
+            await press_key("Escape", "Escape", 27)
+            await click_sel(".ds-detail-fold > summary", f"close-fold-{dec_id}")
+            await devtools.evaluate(raf2, session)
+            return {
+                "askSendDisabled": ask_send_disabled,
+                "detailOpen": detail_open,
+                "sourceOpened": bool(source_text),
+                "sourceText": source_text,
+            }
 
         # 1. Seed cache for B, then switch to live A.
         nav = await devtools.call("Page.navigate", {"url": url}, session)
         await devtools.loaded(nav["loaderId"])
         await wait_js(
-            f"window.__es.messages >= 1 && !document.querySelector('#main')?.inert"
+            f"window.__es.messages >= 1 && !document.querySelector('[data-retry-stream]')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_b}\"][data-value=\"Prune\"]:not([disabled])'))"
             f" && Boolean(localStorage.getItem('ccu:drive-shell:v1:live:{d_b}'))",
             "seed-b-cached",
@@ -31596,12 +31766,12 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_a}"]', "switch-to-live-a")
         await wait_js(
             "document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() === 'Juniper mirror'"
-            " && !document.querySelector('#main')?.inert && !document.querySelector('.ds-state-refresh')"
+            " && !document.querySelector('[data-retry-stream]') && !document.querySelector('.ds-state-refresh')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Keep\"]:not([disabled])'))",
             "live-a-ready",
         )
 
-        # 2. Mutate B, then switch live A -> cached B with B's snapshot withheld; verify lock, Retry, then unlock.
+        # 2. Mutate B, then switch live A -> cached B with B's snapshot withheld; verify writes locked, reads/Retry work.
         daemon.submit("decide", d_b, {"replaces": dec_b, "doc": doc_b_fresh})
         hold_b_switch = True
         b_switch_opened.clear()
@@ -31617,7 +31787,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["switchBeforeFresh"] = snap_b
         result["switchCreatedDelta"] = snap_b["es"]["created"] - es_before_b["created"]
         assert snap_b["btnRect"] is not None and snap_b["retryRect"] is not None
-        result["switchAskOpened"] = await try_stale_inputs(dec_b, "Prune", snap_b["btnRect"])
+        result["switchLockedUi"] = await try_stale_inputs(dec_b, "Prune", snap_b["btnRect"])
         result["switchActsWhileLocked"] = list(acts)
         result["switchDecBAnswerWhileLocked"] = daemon.state[dec_b].answer
 
@@ -31625,7 +31795,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         hold_b_switch = True
         b_switch_opened.clear()
         release_b_snapshot.clear()
-        await mouse_click(snap_b["retryRect"]["x"], snap_b["retryRect"]["y"])
+        await click_sel("[data-retry-stream]", "retry-b-switch")
         await asyncio.wait_for(b_switch_opened.wait(), timeout=6.0)
         await wait_js(f"window.__es.messages >= {msgs_before_b_retry + 1}", "switch-b-retry-non-snapshot")
         await devtools.evaluate(raf2, session)
@@ -31635,7 +31805,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
 
         release_b_snapshot.set()
         await wait_js(
-            "!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            "!document.querySelector('[data-retry-stream]')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_b}\"][data-value=\"Compact\"]:not([disabled])'))",
             "switch-b-fresh-unlocked",
         )
@@ -31655,12 +31825,12 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         await click_sel(f'[data-answer="{dec_b}"][data-value="Compact"]', "pick-fresh-b")
         result["switchFreshSaved"] = await wait_js(
             f"(document.querySelector('[data-key=\"receipt-{dec_b}\"]')?.textContent ?? '').includes('Compact')"
-            f" && /(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec_b}\"]')?.textContent ?? '')"
+            f" && Boolean(document.querySelector('[data-undo=\"{dec_b}\"]:not([disabled])'))"
             f" ? document.querySelector('[data-key=\"receipt-{dec_b}\"]').textContent.trim() : ''",
             "switch-b-fresh-saved",
         )
 
-        # 3. Ordinary stream failure on live drive A locks controls and keeps Retry usable until fresh snapshot.
+        # 3. Ordinary stream failure on live drive A locks writes and keeps reading/Retry usable until fresh snapshot.
         hold_live_a_for_drop = True
         live_a_opened.clear()
         drop_live_a.clear()
@@ -31668,7 +31838,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_a}"]', "switch-to-a-for-error")
         await asyncio.wait_for(live_a_opened.wait(), timeout=6.0)
         await wait_js(
-            "!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            "!document.querySelector('[data-retry-stream]')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Keep\"]:not([disabled])'))",
             "live-a-for-error-ready",
         )
@@ -31681,7 +31851,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         err_a = await lock_snapshot(dec_a, "Keep")
         result["errorBeforeFresh"] = err_a
         assert err_a["btnRect"] is not None and err_a["retryRect"] is not None
-        result["errorAskOpened"] = await try_stale_inputs(dec_a, "Keep", err_a["btnRect"])
+        result["errorLockedUi"] = await try_stale_inputs(dec_a, "Keep", err_a["btnRect"])
         result["errorActsWhileLocked"] = list(acts)
         result["errorDecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
@@ -31689,7 +31859,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         hold_a_retry = True
         a_retry_opened.clear()
         release_a_retry.clear()
-        await mouse_click(err_a["retryRect"]["x"], err_a["retryRect"]["y"])
+        await click_sel("[data-retry-stream]", "retry-a-error")
         await asyncio.wait_for(a_retry_opened.wait(), timeout=6.0)
         await wait_js(f"window.__es.messages >= {msgs_before_a_retry + 1}", "error-a-retry-non-snapshot")
         await devtools.evaluate(raf2, session)
@@ -31697,7 +31867,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
 
         release_a_retry.set()
         await wait_js(
-            "!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            "!document.querySelector('[data-retry-stream]')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Pin\"]:not([disabled])'))",
             "error-a-fresh-unlocked",
         )
@@ -31714,7 +31884,7 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             session,
         )
 
-        # 4. Cached initial view on cold load locks controls until current drive fresh snapshot arrives.
+        # 4a. Cached initial view at 1280 locks writes, allows fold/source/leaving stale drive, and blocks stale Undo.
         blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
         await devtools.loaded(blank["loaderId"])
         daemon.submit("decide", d_a, {"replaces": dec_a, "doc": doc_a_v3})
@@ -31729,20 +31899,110 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         await wait_js(
             "window.__es.messages >= 1"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Pin\"]'))",
-            "cached-init-painted",
+            "cached-init-painted-1280",
         )
         await devtools.evaluate(raf2, session)
 
         init_a = await lock_snapshot(dec_a, "Pin")
         result["cachedInitBeforeFresh"] = init_a
         assert init_a["btnRect"] is not None
-        result["cachedInitAskOpened"] = await try_stale_inputs(dec_a, "Pin", init_a["btnRect"])
+        result["cachedInitLockedUi"] = await try_stale_inputs(dec_a, "Pin", init_a["btnRect"])
         result["cachedInitActsWhileLocked"] = list(acts)
         result["cachedInitDecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
+        hold_b_switch = True
+        b_switch_opened.clear()
+        release_b_snapshot.clear()
+        await click_sel(".ds-switcher .drive-trigger", "open-switcher-leave-stale-1280")
+        await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_b}"]', "leave-stale-a-for-b-1280")
+        await asyncio.wait_for(b_switch_opened.wait(), timeout=6.0)
+        await wait_js(
+            "document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() === 'Spruce ledger'",
+            "left-stale-a-for-b-1280",
+        )
+        await click_sel(".ds-answered-fold > summary", "open-answered-fold-locked-1280")
+        await click_sel(f'.ds-answered-fold a.ds-nav-item[href*="{dec_b}"]', "nav-answered-b-locked-1280")
+        await wait_js(f"Boolean(document.querySelector('[data-undo=\"{dec_b}\"]'))", "undo-visible-locked-1280")
+        undo_disabled_locked = bool(
+            await devtools.evaluate(f"Boolean(document.querySelector('[data-undo=\"{dec_b}\"]')?.disabled)", session)
+        )
+        await devtools.evaluate(f"document.querySelector('[data-undo=\"{dec_b}\"]')?.click(); true", session)
+        await press_key("u", "KeyU", 85, "u")
+        await devtools.evaluate(raf2, session)
+        result["leaveStale1280ActsWhileLocked"] = list(acts)
+        result["leaveStale1280DecBAnswerWhileLocked"] = daemon.state[dec_b].answer
+        release_b_snapshot.set()
+        await wait_js(
+            "!document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-undo=\"{dec_b}\"]:not([disabled])'))",
+            "leave-stale-b-unlocked-1280",
+        )
+        result["leaveStale1280"] = await devtools.evaluate(
+            f"""(() => ({{
+              driveCurrent: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',
+              hash: location.hash,
+              undoDisabledWhileLocked: {json.dumps(undo_disabled_locked)},
+              undoDisabledAfterFresh: document.querySelector('[data-undo="{dec_b}"]')?.disabled ?? null,
+            }}))()""",
+            session,
+        )
+
+        # 4b. At 390, cached initial view locks writes while fold/source/switcher work, then recovers.
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+            session,
+        )
+        blank2 = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank2["loaderId"])
+        hold_cached_init = True
+        cached_init_opened.clear()
+        release_cached_init.clear()
+        cached_nav_390 = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec_a}?drive={d_a}"}, session
+        )
+        await devtools.loaded(cached_nav_390["loaderId"])
+        await asyncio.wait_for(cached_init_opened.wait(), timeout=6.0)
+        await wait_js(
+            "window.__es.messages >= 1"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Pin\"]'))",
+            "cached-init-painted-390",
+        )
+        await devtools.evaluate(raf2, session)
+
+        init_390 = await lock_snapshot(dec_a, "Pin")
+        result["cachedInit390BeforeFresh"] = init_390
+        assert init_390["btnRect"] is not None
+        result["cachedInit390LockedUi"] = await try_stale_inputs(dec_a, "Pin", init_390["btnRect"])
+        result["cachedInit390ActsWhileLocked"] = list(acts)
+        result["cachedInit390DecAAnswerWhileLocked"] = daemon.state[dec_a].answer
+
+        await click_sel(".ds-switcher .drive-trigger", "open-switcher-leave-stale-390")
+        await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_b}"]', "leave-stale-a-for-b-390")
+        await wait_js(
+            "document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() === 'Spruce ledger'"
+            " && !document.querySelector('[data-retry-stream]')",
+            "left-stale-a-for-b-390",
+        )
+        result["leaveStale390"] = await devtools.evaluate(
+            "({ driveCurrent: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',"
+            " hash: location.hash })",
+            session,
+        )
+
+        blank3 = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank3["loaderId"])
+        hold_cached_init = True
+        cached_init_opened.clear()
+        release_cached_init.clear()
+        cached_nav_recover = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec_a}?drive={d_a}"}, session
+        )
+        await devtools.loaded(cached_nav_recover["loaderId"])
+        await asyncio.wait_for(cached_init_opened.wait(), timeout=6.0)
         release_cached_init.set()
         await wait_js(
-            "!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            "!document.querySelector('[data-retry-stream]')"
             f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Rotate\"]:not([disabled])'))",
             "cached-init-fresh-unlocked",
         )
@@ -31790,21 +32050,29 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
 
     def assert_locked(snap: dict[str, Any], stale_question: str) -> None:
         assert snap["staleQuestion"] == stale_question
-        assert snap["mainInert"] is True and snap["headerLeftInert"] is True
-        assert snap["totalControls"] > 0 and snap["enabledNonRetry"] == 0
+        assert snap["mainInert"] is False and snap["headerLeftInert"] is False and snap["navInert"] is False
+        assert snap["writeControls"] > 0 and snap["enabledWrites"] == 0
         assert snap["stalePickDisabled"] is True and snap["retryAvailable"] is True
         assert "refreshing…" in snap["state"] and "last seen" in snap["state"]
 
-    assert len(b_switch_queries) == 2 and all(f"drive={d_b}" in q for q in b_switch_queries)
+    def assert_locked_ui(ui: dict[str, Any]) -> None:
+        assert ui["askSendDisabled"] is True
+        assert ui["detailOpen"] is True
+        assert ui["sourceOpened"] is True
+        assert "Keep shard backups verified before compaction." in ui["sourceText"]
+
+    assert len(b_switch_queries) == 3 and all(f"drive={d_b}" in q for q in b_switch_queries)
     assert result["switchCreatedDelta"] == 1
     assert result["switchBeforeFresh"]["driveCurrent"] == "Spruce ledger"
     assert f"drive={d_b}" in result["switchBeforeFresh"]["hash"]
     assert_locked(result["switchBeforeFresh"], "Prune ledger shards?")
-    assert result["switchAskOpened"] is False
+    assert_locked_ui(result["switchLockedUi"])
     assert result["switchActsWhileLocked"] == []
     assert result["switchDecBAnswerWhileLocked"] is None
     assert result["switchRetryCreatedDelta"] == 2
-    assert result["switchDuringRetry"]["mainInert"] is True and result["switchDuringRetry"]["stalePickDisabled"] is True
+    assert result["switchDuringRetry"]["mainInert"] is False
+    assert result["switchDuringRetry"]["stalePickDisabled"] is True
+    assert result["switchDuringRetry"]["enabledWrites"] == 0
     assert result["switchDuringRetry"]["retryAvailable"] is True
     assert result["switchAfterFresh"]["mainInert"] is False and result["switchAfterFresh"]["headerLeftInert"] is False
     assert result["switchAfterFresh"]["retryPresent"] is False
@@ -31817,10 +32085,12 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     assert daemon.state[dec_b].answer == "Compact"
 
     assert_locked(result["errorBeforeFresh"], "Keep mirror cache?")
-    assert result["errorAskOpened"] is False
+    assert_locked_ui(result["errorLockedUi"])
     assert result["errorActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["errorDecAAnswerWhileLocked"] is None
-    assert result["errorDuringRetry"]["mainInert"] is True and result["errorDuringRetry"]["stalePickDisabled"] is True
+    assert result["errorDuringRetry"]["mainInert"] is False
+    assert result["errorDuringRetry"]["stalePickDisabled"] is True
+    assert result["errorDuringRetry"]["enabledWrites"] == 0
     assert result["errorAfterFresh"] == {
         "mainInert": False,
         "headerLeftInert": False,
@@ -31831,9 +32101,23 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     }
 
     assert_locked(result["cachedInitBeforeFresh"], "Pin mirror cache?")
-    assert result["cachedInitAskOpened"] is False
+    assert_locked_ui(result["cachedInitLockedUi"])
     assert result["cachedInitActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["cachedInitDecAAnswerWhileLocked"] is None
+    assert result["leaveStale1280ActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
+    assert result["leaveStale1280DecBAnswerWhileLocked"] == "Compact"
+    assert result["leaveStale1280"]["driveCurrent"] == "Spruce ledger"
+    assert f"drive={d_b}" in result["leaveStale1280"]["hash"]
+    assert result["leaveStale1280"]["undoDisabledWhileLocked"] is True
+    assert result["leaveStale1280"]["undoDisabledAfterFresh"] is False
+
+    assert_locked(result["cachedInit390BeforeFresh"], "Pin mirror cache?")
+    assert_locked_ui(result["cachedInit390LockedUi"])
+    assert result["cachedInit390ActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
+    assert result["cachedInit390DecAAnswerWhileLocked"] is None
+    assert result["leaveStale390"]["driveCurrent"] == "Spruce ledger"
+    assert f"drive={d_b}" in result["leaveStale390"]["hash"]
+
     assert result["cachedInitAfterFresh"] == {
         "mainInert": False,
         "headerLeftInert": False,
