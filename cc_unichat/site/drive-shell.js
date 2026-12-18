@@ -2435,7 +2435,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     }
   }
   const evidenceNoteHtml = evidenceState
-    ? `<div class="ds-evidence-stale ${evidenceState.kind}" data-key="evidence-stale-${esc(pageId)}" data-evidence-state="${esc(evidenceState.kind)}" role="status">${esc(evidenceState.text)}</div>`
+    ? `<div class="ds-evidence-stale ${evidenceState.kind}" data-key="evidence-stale-${esc(pageId)}" role="status">${esc(evidenceState.text)}</div>`
     : '';
   const preview = !skipPreview && !change ? activeAppletPreview(item.id, item) : null;
   if (preview) {
@@ -2546,7 +2546,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
 
   const detailsHtml = evidenceHtml
-    ? `<section class="ds-details"><details class="ds-detail-fold${evidenceState ? ` ${evidenceState.kind}` : ''}" data-key="detail-${esc(item.id)}"${evidenceState ? ` data-evidence-state="${esc(evidenceState.kind)}"` : ''}${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary>${evidenceNoteHtml}<div class="ds-detail-body" data-key="detail-body-${esc(item.id)}">${evidenceHtml}</div></details></section>`
+    ? `<section class="ds-details"><details class="ds-detail-fold${evidenceState ? ` ${evidenceState.kind}` : ''}" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary>${evidenceNoteHtml}<div class="ds-detail-body" data-key="detail-body-${esc(item.id)}">${evidenceHtml}</div></details></section>`
     : (evidenceNoteHtml ? `<section class="ds-details">${evidenceNoteHtml}</section>` : '');
 
   const leadRefs = leadLine ? leadCiteIds(leadLine) : new Set();

@@ -234,7 +234,7 @@ export function renderAppletPreview({
     ? `<div class="practice-banner" role="status"><strong>Practice pick · ${esc(practicePick.label)}</strong> — ${practicePick.source === 'applet' ? 'selected inside applet, ' : 'local only, '}never sent to ccu. <button type="button" class="text-button" data-key="${esc(controlKey('practice-clear', decId, practicePick.label))}" data-practice-clear="${esc(decId)}">Clear practice pick</button></div>`
     : '';
   const original = originalHtml
-    ? `<details class="preview-original${originalState ? ` ${esc(originalState)}` : ''}" data-key="preview-orig-${esc(decId)}"${originalState ? ` data-evidence-state="${esc(originalState)}"` : ''}><summary>Original card details</summary>${originalNoticeHtml}<div class="preview-original-body" data-key="preview-orig-body-${esc(decId)}">${originalHtml}</div></details>`
+    ? `<details class="preview-original${originalState ? ` ${esc(originalState)}` : ''}" data-key="preview-orig-${esc(decId)}"><summary>Original card details</summary>${originalNoticeHtml}<div class="preview-original-body" data-key="preview-orig-body-${esc(decId)}">${originalHtml}</div></details>`
     : '';
   const modeNote = practiceOn
     ? 'Local only — picks below are marked Practice and never sent to ccu'
