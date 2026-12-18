@@ -2243,8 +2243,7 @@ function renderInline(text, lead = null, refsOnly = false) {
     return controlKey(...parts, n);
   };
   const renderPart = (part) => String(part ?? '').replace(INLINE_REF, (_, target, words) => {
-    const label = plainInline(words);
-    if (refsOnly && !label) return '';
+    const label = plainInline(words) || (refsOnly ? target : '');
     if (!lead?.linkOnly && citationOf(target)) {
       const open = lead?.cite === target;
       const key = lead ? nextKey('lead-cite-ref', lead.id, target, label) : nextKey('cite-ref', target, label);
@@ -2257,11 +2256,12 @@ function renderInline(text, lead = null, refsOnly = false) {
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) || citationOf(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
     const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : '';
+    if (!parsed && refsOnly) return '';
     const html = parsed
       ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}">${esc(label)}</a>`
-      : (refsOnly ? '' : esc(label));
-    if (html) tokens.push(html);
-    return html ? `\u0000${tokens.length - 1}\u0000` : '';
+      : esc(label);
+    tokens.push(html);
+    return `\u0000${tokens.length - 1}\u0000`;
   });
   if (refsOnly) {
     for (const part of Array.isArray(text) ? text : [text]) renderPart(part);
@@ -2440,11 +2440,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
       receiptHtml: receiptHtml(item.id, dec),
       allowDigitHints: false,
       plain: plainLabel,
-      optionRefs: (reason, detail, cost) => renderInline(
-        [reason ? (textLines(reason)[0] ?? '') : '', detail, cost],
-        null,
-        true,
-      ),
+      optionRefs: (reason, detail, cost) => renderInline([reason, detail, cost], null, true),
       headAttr,
       headerHtml,
       fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',

@@ -32780,14 +32780,57 @@ const previewHtml = renderDecisionCard(ctx);
 const smallHtml = renderDecisionCard({ ...ctx, item: smallItem });
 const [spotHtml, drawerRest = ''] = previewHtml.split('<details class="preview-option-drawer"');
 const drawerHtml = drawerRest.split('</details>')[0];
+const spotOnlyDec = {
+  ...dec,
+  id: 'dec-spot',
+  doc: {
+    blocks: [{
+      kind: 'options',
+      recommended: 'Warm relay',
+      reason: 'Keep {ruling-late|latency} flat',
+      options: dec.doc.blocks[2].options,
+    }],
+  },
+};
+const nestedReasonDec = {
+  ...dec,
+  id: 'dec-nested',
+  doc: {
+    blocks: [{
+      kind: 'options',
+      recommended: 'Warm relay',
+      reason: 'Keep {outer|first\\n{ruling-m1|nested}}\\nHidden {ruling-m2|second}',
+      options: [{ label: 'Warm relay', detail: 'Mode Warm relay', cost: 'Standard' }],
+    }],
+  },
+};
+decs['dec-spot'] = spotOnlyDec;
+decs['dec-nested'] = nestedReasonDec;
+const spotItem = { id: spotOnlyDec.id, kind: 'decision', title: spotOnlyDec.title, options: opts };
+const spotBefore = renderDecisionCard({ ...ctx, item: spotItem }).split('<details class="preview-option-drawer"')[0];
+view.citations['ruling-late'] = { id: 'ruling-late' };
+const spotAfter = renderDecisionCard({ ...ctx, item: spotItem }).split('<details class="preview-option-drawer"')[0];
+const nestedReasonHtml = renderDecisionCard({
+  ...ctx,
+  item: { id: nestedReasonDec.id, kind: 'decision', title: nestedReasonDec.title, options: ['Warm relay'] },
+});
+view.links['ref<1>&x'] = '#/item/ask-relay-mode';
 console.log(JSON.stringify({
   cardHtml,
   spotHtml,
   drawerHtml,
   smallHtml,
+  spotBefore,
+  spotAfter,
+  nestedReasonHtml,
   labelOnly: plainLabel('Banner title\\nHidden line'),
   leadOnly: renderInline('Lead summary\\nHidden line', { id: 'dec-opt', cite: null }),
   citeOnly: renderInline('See {ruling-m1|92 MiB}'),
+  emptyNormal: renderInline('a {unknown| } b'),
+  emptyLeading: renderInline('{unknown| }\\nSecond line'),
+  emptyRefsOnly: renderInline('{unknown| }', null, true),
+  wsCiteRef: renderInline('{ruling-m1| }', null, true),
+  wsLinkRef: renderInline('{ref<1>&x|   }', null, true),
 }));
 """,
         ]
@@ -32840,10 +32883,26 @@ console.log(JSON.stringify({
     assert drawer.count('class="preview-choice-refs"') == 4
     assert 'data-cite-id="ruling-m2"' in drawer and ">16 frames</button>" in drawer
     assert 'class="ds-evidence-link"' in drawer and 'href="#/item/ask-relay-mode">Relay drive</a>' in drawer
-    assert small.count('class="preview-choice-item"') == 1 and small.count('class="preview-choice-refs"') == 1
+    assert small.count('class="preview-choice-item"') == 2 and small.count('class="preview-choice-refs"') == 1
+    assert 'class="preview-choice-item"' not in drawer
+    spot_item_re = r'<div class="preview-choice-item" data-key="([^"]+)">'
+    assert re.findall(spot_item_re, got["spotBefore"]) == re.findall(spot_item_re, got["spotAfter"])
+    assert len(re.findall(spot_item_re, got["spotBefore"])) == 1
+    assert 'class="preview-choice-refs"' not in got["spotBefore"]
+    assert 'data-cite-id="ruling-late"' in got["spotAfter"]
     assert got["labelOnly"] == "Banner title"
     assert got["leadOnly"] == "Lead summary"
     assert 'class="cite-link"' in got["citeOnly"] and 'data-cite-id="ruling-m1"' in got["citeOnly"]
+    assert got["emptyNormal"] == "a  b"
+    assert got["emptyLeading"] == ""
+    assert got["emptyRefsOnly"] == ""
+    assert 'data-cite-id="ruling-m1"' in got["wsCiteRef"] and ">ruling-m1</button>" in got["wsCiteRef"]
+    assert 'href="#/item/ask-relay-mode">ref&lt;1&gt;&amp;x</a>' in got["wsLinkRef"]
+    assert 'data-cite-id="ruling-m1"' in got["nestedReasonHtml"] and ">nested</button>" in got["nestedReasonHtml"]
+    assert 'data-cite-id="ruling-m2"' in got["nestedReasonHtml"] and ">second</button>" in got["nestedReasonHtml"]
+    assert re.findall(r'<span class="recommendation">(.*?)</span>', got["nestedReasonHtml"], re.S) == [
+        "Recommended — Keep {outer|first"
+    ]
 
     try:
         picture.chrome()
