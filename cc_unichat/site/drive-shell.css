@@ -1044,10 +1044,37 @@ html[data-shell="drive"] .app-shell {
     width: 100%;
     margin-left: 0;
     justify-content: space-between;
+    gap: 8px;
   }
 
   .ds-state {
     font-size: 11.5px;
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    overflow: hidden;
+    gap: 4px 6px;
+  }
+
+  .ds-state:has(.ds-state-refresh) .ds-state-runs,
+  .ds-state:has(.ds-state-refresh) .ds-state-runs + .ds-sep,
+  .ds-state:has(.ds-state-refresh) .ds-state-cost,
+  .ds-state:has(.ds-state-refresh) .ds-state-cost + .ds-sep {
+    display: none;
+  }
+
+  .ds-state-wait {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ds-state > .ds-sep,
+  .ds-state-refresh,
+  .ds-header-right [data-retry-stream] {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .ds-keys-btn {

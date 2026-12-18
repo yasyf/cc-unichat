@@ -8319,12 +8319,15 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
                 "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
                 "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
+                "const resolvedCitations = new Map(), itemFetchControllers = new Map();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-                "let refreshing = false, staleAsOf = null, focusId = null, reloadPending = false;",
+                "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
+                "let focusId = null, reloadPending = false, reloading = false;",
                 "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
                 "const pageAssets = '';",
                 "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
+                "const controlsLocked = () => awaitingFreshView;",
                 "const canUndo = (d) => d?.undo_until != null && nowSec < d.undo_until;",
                 "const answerSeqOf = (v) => (Number.isInteger(v) ? v : (typeof v === 'string' && /^\\d+$/.test(v) ? Number(v) : null));",
                 "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
@@ -10854,6 +10857,7 @@ def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> 
             "const savePreviewHandoffState = () => {};",
             "const stepDecision = () => {}, moveFocusedOption = () => {}, openSwitcher = () => {};",
             "const switchDrive = () => {}, connectStream = () => {}, routeAbout = () => '';",
+            "const controlsLocked = () => false;",
             *(fn(n) for n in ("withDrive", "previewParamsFor", "decisionHref", "activeAppletPreview")),
             "const renderPreview = (item, preview) => appletPreview.renderAppletPreview({",
             "  item, decision: decisionOf(item.id), preview, store: previewStore, route,",
@@ -25484,9 +25488,11 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
             "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
             "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
+            "const resolvedCitations = new Map(), itemFetchControllers = new Map();",
             "let view = null, route = { page: 'queue', id: decId, params: new URLSearchParams() };",
             "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-            "let refreshing = false, staleAsOf = null, focusId = decId, reloadPending = false;",
+            "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
+            "let focusId = decId, reloadPending = false, reloading = false;",
             "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
             "const pageAssets = '';",
             "const esc = (s) => String(s ?? '');",
@@ -25494,6 +25500,7 @@ def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -
             "const undoControlKey = (id, seq) => controlKey('undo', id, seq ?? '');",
             "const clock = () => '12:00', clockMs = () => '12:00';",
             "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
+            "const controlsLocked = () => awaitingFreshView;",
             "const canUndo = (d) => d?.undo_until != null && Date.now() / 1000 < d.undo_until;",
             "const answerSeqOf = (v) => (Number.isInteger(v) ? v : (typeof v === 'string' && /^\\d+$/.test(v)"
             " ? Number(v) : null));",
@@ -25761,8 +25768,9 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
         return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
 
     hashchange_fn = site.split("window.addEventListener('hashchange', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
-    click_marker = "document.addEventListener('click', (event) => {\n  const navLink ="
-    click_fn = "(event) => {\n  const navLink =" + site.split(click_marker, 1)[1].split("\n});\n", 1)[0] + "\n}"
+    click_head = "  if (event.target.closest('[data-retry-stream]')) {"
+    click_marker = f"document.addEventListener('click', (event) => {{\n{click_head}"
+    click_fn = f"(event) => {{\n{click_head}" + site.split(click_marker, 1)[1].split("\n});\n", 1)[0] + "\n}"
     script = "\n".join(
         [
             "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g,",
@@ -25774,13 +25782,15 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "  || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))",
             "  || (r.page === 'page' && !r.id?.startsWith('page-dec-'));",
             "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
+            "const itemFetchControllers = new Map(), activeProbes = new Set();",
             "const resolvedCitations = new Map(), resolvedLaneAliases = new Map();",
             "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
             "const citeState = { id: null }, previewStore = null;",
             "let switchSeq = 0, switching = null, streamDrive = 'ask-birch', focusId = null;",
             "let itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
-            "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null, refreshing = false;",
-            "let pinnedBarePreview = null;",
+            "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null;",
+            "let pinnedBarePreview = null, provisionalReturnEl = null, refreshing = false, reloading = false;",
+            "const controlsLocked = () => false, syncControlsLock = () => {}, retryStream = () => {};",
             "const knownDrives = [",
             "  { id: 'ask-birch', title: 'Birch archive' },",
             "  { id: 'ask-cedar', title: 'Cedar index' },",
@@ -25861,6 +25871,7 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
                     "renderCitationCard",
                     "renderMissingItemMain",
                     "renderFailedItemMain",
+                    "renderBody",
                     "render",
                 )
             ),
@@ -26091,8 +26102,9 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
         return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
 
     hashchange_fn = site.split("window.addEventListener('hashchange', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
-    click_marker = "document.addEventListener('click', (event) => {\n  const navLink ="
-    click_fn = "(event) => {\n  const navLink =" + site.split(click_marker, 1)[1].split("\n});\n", 1)[0] + "\n}"
+    click_head = "  if (event.target.closest('[data-retry-stream]')) {"
+    click_marker = f"document.addEventListener('click', (event) => {{\n{click_head}"
+    click_fn = f"(event) => {{\n{click_head}" + site.split(click_marker, 1)[1].split("\n});\n", 1)[0] + "\n}"
     script = "\n".join(
         [
             "const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;",
@@ -26120,6 +26132,7 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "  || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))",
             "  || (r.page === 'page' && !r.id?.startsWith('page-dec-'));",
             "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
+            "const itemFetchControllers = new Map(), activeProbes = new Set();",
             "const stalePages = new Set(), resolvedCitations = new Map(), resolvedLaneAliases = new Map();",
             "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
             "const decisionUi = new Map(), askDrafts = new Map();",
@@ -26127,8 +26140,9 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "let switchSeq = 0, switching = null, streamDrive = 'ask-alder', focusId = null;",
             "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
             "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null;",
-            "let pinnedBarePreview = null;",
-            "let refreshing = false, staleAsOf = null, reloadPending = false;",
+            "let pinnedBarePreview = null, provisionalReturnEl = null, awaitingFreshView = false;",
+            "let refreshing = false, staleAsOf = null, reloadPending = false, reloading = false;",
+            "const controlsLocked = () => false, syncControlsLock = () => {}, retryStream = () => {};",
             "let knownDrives = [",
             "  { id: 'ask-alder', title: 'Alder archive' },",
             "  { id: 'ask-rowan', title: 'Rowan ledger' },",
@@ -26225,6 +26239,7 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
                     "renderMissingItemMain",
                     "renderFailedItemMain",
                     "renderDecisionCard",
+                    "renderBody",
                     "render",
                     "streamAtOrPast",
                     "markStalePages",
@@ -30329,3 +30344,1872 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
             name,
             got["bigAppCleared"],
         )
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fresh_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    doc1 = {
+        "title": "Keep weekly archive?",
+        "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+    }
+    doc2 = {
+        "title": "Prune cold snapshots?",
+        "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]}],
+    }
+    doc2_replaced = {
+        "title": "Archive cold snapshots?",
+        "blocks": [{"kind": "options", "options": [{"label": "Archive"}, {"label": "Discard"}]}],
+    }
+    doc3 = {
+        "title": "Pick retention tier?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [
+                    {"label": lbl, "detail": f"Store cold archive copies for {lbl.lower()} across standby shards."}
+                    for lbl in ("Tier Alpha", "Tier Beta", "Tier Gamma", "Tier Delta", "Tier Epsilon")
+                ],
+            }
+        ],
+    }
+    daemon.submit("decide", d1, {"doc": doc1})
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": doc2})
+    dec2 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": doc3})
+    dec3 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec3,
+        {
+            "page": f"page-{dec3}",
+            "title": "Pick retention tier?",
+            "blocks": [
+                {"kind": "text", "text": f"Cold archive tier comparison note {i} for standby shard replay."}
+                for i in range(1, 9)
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_stream, orig_act, orig_served = channel.stream, channel.act, web.served
+    streams: list[asyncio.StreamWriter] = []
+    acts: list[tuple[str, str]] = []
+    open_streams = 0
+    peak_streams = 0
+    back_peak_streams = 0
+    back_stream_opens = 0
+    track_back = False
+    probe_opens = 0
+    probe_closed = 0
+    hold_reconnect = False
+    hold_initial = False
+    fail_next_stream = 0
+    probe_opened = asyncio.Event()
+    initial_opened = asyncio.Event()
+    stream_failed = asyncio.Event()
+    reconnect_opened = asyncio.Event()
+    release_snapshot = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wait_eof(reader: asyncio.StreamReader) -> None:
+        eof = asyncio.create_task(reader.read(1))
+        done_wait = asyncio.create_task(finish.wait())
+        try:
+            await asyncio.wait({eof, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (eof, done_wait):
+                task.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal open_streams, peak_streams, back_peak_streams, back_stream_opens
+        nonlocal probe_opens, probe_closed, hold_reconnect, hold_initial, fail_next_stream
+        open_streams += 1
+        peak_streams = max(peak_streams, open_streams)
+        if track_back:
+            back_stream_opens += 1
+            back_peak_streams = max(back_peak_streams, open_streams)
+        streams.append(writer)
+        try:
+            if "about=probe-item" in query:
+                probe_opens += 1
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                    b": open\n\n"
+                )
+                await writer.drain()
+                probe_opened.set()
+                await wait_eof(reader)
+                probe_closed += 1
+                return
+            if fail_next_stream > 0:
+                fail_next_stream -= 1
+                writer.write(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n"
+                    b"Content-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                )
+                await writer.drain()
+                stream_failed.set()
+                return
+            if hold_initial:
+                hold_initial = False
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                    b": open\n\n"
+                )
+                await writer.drain()
+                initial_opened.set()
+                await wait_eof(reader)
+                return
+            if hold_reconnect:
+                hold_reconnect = False
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                    b": open\n\n"
+                    b'id: 999\ndata: {"seq": 999, "view": {"cost": {"dollars": 1.0}}}\n\n'
+                )
+                await writer.drain()
+                reconnect_opened.set()
+                await release_snapshot.wait()
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                await writer.drain()
+                await wait_eof(reader)
+                return
+            await orig_stream(reader, writer, after, query)
+        finally:
+            open_streams -= 1
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/plain-return":
+            return 200, web.response(
+                200, b"<!doctype html><title>Away</title><main>Away</main>", "text/html; charset=utf-8", accept
+            )
+        if path == "/test-applet.html":
+            body = (
+                b"<!doctype html><script>"
+                b"window.addEventListener('message', (e) => {"
+                b"  if (e.data === 'emit-oneshot') {"
+                b"    parent.postMessage({ type: 'ccu:applet-height', height: 612 }, '*');"
+                b"    parent.postMessage({ type: 'ccu:applet-practice', label: 'Tier Beta' }, '*');"
+                b"  }"
+                b"});"
+                b"parent.postMessage({ type: 'test-applet-ready' }, '*');"
+                b"</script><main>Synthetic practice frame</main>"
+            )
+            return 200, web.response(200, body, "text/html; charset=utf-8", accept)
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { created: 0, opens: 0, errors: 0, closes: 0, messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          window.__es.created += 1;
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('error', () => { window.__es.errors += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_reconnect, hold_initial, fail_next_stream, track_back
+        tabs: list[tuple[str, str]] = []
+
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def wait_streams(want: int, label: str, timeout: float = 6.0) -> None:
+            end = time.monotonic() + timeout
+            while open_streams != want:
+                if time.monotonic() >= end:
+                    raise AssertionError(f"timeout:{label}:open_streams={open_streams}")
+                await asyncio.sleep(0.03)
+
+        async def mouse_click(session: str, x: float, y: float) -> None:
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def press_key(session: str, key: str, code: str, vkey: int, text: str = "") -> None:
+            for kind in ("keyDown", "keyUp"):
+                payload: dict[str, Any] = {"type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vkey}
+                if text and kind == "keyDown":
+                    payload["text"] = text
+                await devtools.call("Input.dispatchKeyEvent", payload, session)
+
+        for idx in range(6):
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+                session,
+            )
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+            await devtools.call("Target.activateTarget", {"targetId": target})
+            if idx > 0:
+                await wait_streams(0, f"tab-{idx - 1}-hidden-closed")
+            nav = await devtools.call("Page.navigate", {"url": url}, session)
+            await devtools.loaded(nav["loaderId"])
+            await wait_js(
+                session,
+                "window.__es.messages >= 1 && "
+                f"Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
+                f"tab-{idx}-ready",
+            )
+            tabs.append((target, session))
+
+        await wait_streams(1, "five-hidden-one-open")
+        result["sixTabPeakStreams"] = peak_streams
+        result["hiddenTabs"] = [
+            await devtools.evaluate("({ hidden: document.hidden, closes: window.__es.closes })", s)
+            for _, s in tabs[:5]
+        ]
+        tab1_target, tab1 = tabs[0]
+        tab6_target, tab6 = tabs[5]
+        result["tab6Visible"] = await devtools.evaluate("document.hidden === false", tab6)
+
+        await devtools.evaluate(
+            f'document.querySelector(\'[data-answer="{dec1}"][data-value="Keep"]\').click(); true', tab6
+        )
+        result["tab6Saved"] = await wait_js(
+            tab6,
+            f"(document.querySelector('[data-key=\"receipt-{dec1}\"]')?.textContent ?? '').includes('Saved')"
+            f" ? document.querySelector('[data-key=\"receipt-{dec1}\"]').textContent.trim() : ''",
+            "tab6-pick-saved",
+            timeout=4.0,
+        )
+
+        await devtools.evaluate(
+            "document.dispatchEvent(new CustomEvent('cc-open', { detail: { route: '#/item/probe-item' } })); true",
+            tab6,
+        )
+        await asyncio.wait_for(probe_opened.wait(), timeout=6.0)
+
+        hold_reconnect = True
+        await devtools.call("Target.activateTarget", {"targetId": tab1_target})
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await wait_streams(1, "tab1-reconnected-tab6-and-probe-closed")
+        result["tabHideProbe"] = {"opens": probe_opens, "closed": probe_closed}
+        await wait_js(tab1, "window.__es.messages >= 2", "tab1-non-snapshot-delivered")
+        await devtools.evaluate(raf2, tab1)
+        result["beforeFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
+              const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
+              return {{
+                hidden: document.hidden,
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                totalControls: controls.length,
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+                pickDisabled: Boolean(document.querySelector('[data-answer="{dec1}"]')?.disabled),
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                messages: window.__es.messages,
+              }};
+            }})()""",
+            tab1,
+        )
+        await devtools.evaluate(
+            f"""(() => {{
+              document.querySelector('[data-answer="{dec1}"]')?.click();
+              document.querySelector('[data-toggle-ask="{dec1}"]')?.click();
+              document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'j', bubbles: true }}));
+              document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true }}));
+              return true;
+            }})()""",
+            tab1,
+        )
+        await devtools.evaluate(raf2, tab1)
+        result["askOpenedWhileLocked"] = await devtools.evaluate(
+            "Boolean(document.querySelector('#ds-ask-input'))", tab1
+        )
+        result["actsWhileLocked"] = list(acts)
+
+        release_snapshot.set()
+        await wait_js(tab1, "window.__es.messages >= 3", "tab1-fresh-snapshot")
+        await devtools.evaluate(raf2, tab1)
+        result["afterFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
+                receipt: document.querySelector('[data-key="receipt-{dec1}"]')?.textContent?.trim() ?? '',
+                undoDisabled: document.querySelector('[data-undo="{dec1}"]')?.disabled ?? null,
+                askDisabled: document.querySelector('[data-toggle-ask="{dec1}"]')?.disabled ?? null,
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+              }};
+            }})()""",
+            tab1,
+        )
+
+        await devtools.evaluate(
+            f"(() => {{ location.hash = '#/queue/{dec2}?drive={d1}';"
+            " window.__inst = 1; window.__persisted = [];"
+            " window.addEventListener('pageshow', (e) => window.__persisted.push(e.persisted));"
+            " return true; })()",
+            tab1,
+        )
+        await wait_js(
+            tab1,
+            f"Boolean(document.querySelector('[data-answer=\"{dec2}\"][data-value=\"Prune\"]:not([disabled])'))",
+            "tab1-dec2-ready",
+        )
+        pre_probe = await devtools.evaluate("({ ...window.__es })", tab1)
+        probe_opened.clear()
+        await devtools.evaluate(
+            "document.dispatchEvent(new CustomEvent('cc-open', { detail: { route: '#/item/probe-item' } })); true",
+            tab1,
+        )
+        await asyncio.wait_for(probe_opened.wait(), timeout=6.0)
+        await wait_js(tab1, f"window.__es.opens >= {pre_probe['opens'] + 1}", "tab1-probe-open")
+        before_back_es = await devtools.evaluate(
+            f"(() => {{ document.querySelector('[data-answer=\"{dec2}\"][data-value=\"Prune\"]')?.focus();"
+            " return { ...window.__es }; })()",
+            tab1,
+        )
+
+        await devtools.evaluate(f"location.assign({json.dumps(f'{base}plain-return')}); true", tab1)
+        await wait_js(
+            tab1, "location.pathname === '/plain-return' && document.readyState === 'complete'", "plain-return-loaded"
+        )
+        await wait_streams(0, "pagehide-closed-main-and-probe")
+        result["pagehideProbe"] = {"opens": probe_opens, "closed": probe_closed}
+
+        daemon.submit("decide", d1, {"replaces": dec2, "doc": doc2_replaced})
+
+        reconnect_opened.clear()
+        release_snapshot.clear()
+        track_back = True
+        hold_reconnect = True
+        await devtools.evaluate("requestAnimationFrame(() => history.back()); true", tab1)
+        result["backRestored"] = await wait_js(
+            tab1,
+            "location.search.includes('shell=drive') && window.__inst === 1 && window.__persisted?.includes(true)"
+            " ? { instance: window.__inst, persisted: window.__persisted } : null",
+            "back-bfcache-restored",
+        )
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await wait_streams(1, "back-reconnected-single-stream")
+        await wait_js(tab1, f"window.__es.messages >= {before_back_es['messages'] + 1}", "back-non-snapshot-delivered")
+        await devtools.evaluate(raf2, tab1)
+
+        result["backBeforeFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
+              const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
+              const btn = document.querySelector('[data-answer="{dec2}"][data-value="Prune"]');
+              btn?.scrollIntoView({{ block: 'center' }});
+              const rect = btn?.getBoundingClientRect();
+              return {{
+                hidden: document.hidden,
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                totalControls: controls.length,
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+                stalePickDisabled: Boolean(btn?.disabled),
+                staleQuestion: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                createdDelta: window.__es.created - {before_back_es['created']},
+                opensDelta: window.__es.opens - {before_back_es['opens']},
+                rect: rect ? {{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }} : null,
+              }};
+            }})()""",
+            tab1,
+        )
+        stale_rect = result["backBeforeFresh"]["rect"]
+        assert stale_rect is not None
+        await mouse_click(tab1, stale_rect["x"], stale_rect["y"])
+        await devtools.evaluate(
+            f"""(() => {{
+              document.querySelector('[data-answer="{dec2}"][data-value="Prune"]')?.click();
+              document.querySelector('[data-toggle-ask="{dec2}"]')?.click();
+              return true;
+            }})()""",
+            tab1,
+        )
+        await press_key(tab1, "Enter", "Enter", 13, "\r")
+        await press_key(tab1, " ", "Space", 32, " ")
+        await press_key(tab1, "j", "KeyJ", 74, "j")
+        await press_key(tab1, "u", "KeyU", 85, "u")
+        await devtools.evaluate(raf2, tab1)
+        await asyncio.sleep(0.05)
+        result["backAskOpenedWhileLocked"] = await devtools.evaluate(
+            "Boolean(document.querySelector('#ds-ask-input'))", tab1
+        )
+        result["backActsWhileLocked"] = list(acts)
+        result["backDec2AnswerWhileLocked"] = daemon.state[dec2].answer
+
+        release_snapshot.set()
+        await wait_js(
+            tab1,
+            f"window.__es.messages >= {before_back_es['messages'] + 2}"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec2}\"][data-value=\"Archive\"]:not([disabled])'))",
+            "back-fresh-snapshot",
+        )
+        await devtools.evaluate(raf2, tab1)
+        await asyncio.sleep(0.05)
+        result["backAfterFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('[data-answer="{dec2}"][data-value="Archive"]');
+              btn?.scrollIntoView({{ block: 'center' }});
+              const rect = btn?.getBoundingClientRect();
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
+                activeTag: document.activeElement?.tagName ?? null,
+                question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                staleBtnPresent: Boolean(document.querySelector('[data-answer="{dec2}"][data-value="Prune"]')),
+                freshBtnDisabled: btn?.disabled ?? null,
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                createdDelta: window.__es.created - {before_back_es['created']},
+                opensDelta: window.__es.opens - {before_back_es['opens']},
+                rect: rect ? {{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }} : null,
+              }};
+            }})()""",
+            tab1,
+        )
+        result["backActsBeforeFreshClick"] = list(acts)
+        result["backDec2AnswerBeforeFreshClick"] = daemon.state[dec2].answer
+
+        fresh_rect = result["backAfterFresh"]["rect"]
+        assert fresh_rect is not None
+        await mouse_click(tab1, fresh_rect["x"], fresh_rect["y"])
+        result["backFreshSaved"] = await wait_js(
+            tab1,
+            f"(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '').includes('Archive')"
+            f" && /(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            f" ? document.querySelector('[data-key=\"receipt-{dec2}\"]').textContent.trim() : ''",
+            "back-fresh-pick-saved",
+            timeout=4.0,
+        )
+        await devtools.evaluate(raf2, tab1)
+        track_back = False
+        result["backStreamOpens"] = back_stream_opens
+        result["backPeakStreams"] = back_peak_streams
+        result["finalOpenStreams"] = open_streams
+
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        phone_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        phone = (await devtools.call("Target.attachToTarget", {"targetId": phone_target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=phone)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=phone)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+            session=phone,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=phone)
+
+        # F1 without cache at 390: hide before first snapshot, then reconnect fails/backoffs; 'r' retries immediately.
+        hold_initial = True
+        initial_opened.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_streams(0, "phone-f1-nocache-tab1-closed")
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec3}?drive={d1}"}, session=phone
+        )
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-nocache-hidden")
+        await wait_streams(0, "phone-f1-nocache-hidden-closed")
+
+        fail_next_stream = 1
+        stream_failed.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(stream_failed.wait(), timeout=6.0)
+        await wait_js(phone, "window.__es.errors >= 1", "phone-f1-nocache-error")
+        await devtools.evaluate(raf2, phone)
+        result["f1NoCache"] = await devtools.evaluate(
+            """(() => {
+              const retry = document.querySelector('[data-retry-stream]');
+              return {
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+              };
+            })()""",
+            phone,
+        )
+        await press_key(phone, "r", "KeyR", 82, "r")
+        await wait_js(
+            phone,
+            f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f1-nocache-recovered",
+        )
+        result["f1NoCacheRecovered"] = await devtools.evaluate(
+            "({ retryPresent: Boolean(document.querySelector('[data-retry-stream]')),"
+            " headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert) })",
+            phone,
+        )
+
+        # F1 with cache at 390: hide before first snapshot, then reconnect fails; Retry works while locked.
+        hold_initial = True
+        initial_opened.clear()
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec3}?drive={d1}"}, session=phone
+        )
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
+        await wait_js(phone, f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]'))", "phone-f1-cache-painted")
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-cache-hidden")
+        await wait_streams(1, "phone-f1-cache-tab6-only")
+
+        fail_next_stream = 1
+        stream_failed.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(stream_failed.wait(), timeout=6.0)
+        await wait_js(phone, "window.__es.errors >= 1", "phone-f1-cache-error")
+        await devtools.evaluate(raf2, phone)
+        result["f1Cached"] = await devtools.evaluate(
+            f"""(() => {{
+              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
+              const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
+              const rect = retry?.getBoundingClientRect();
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                pickDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+                rect: rect && rect.width > 0 && rect.height > 0
+                  ? {{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }} : null,
+              }};
+            }})()""",
+            phone,
+        )
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec3}\"]')?.click(); true", phone)
+        await press_key(phone, "Enter", "Enter", 13, "\r")
+        await press_key(phone, " ", "Space", 32, " ")
+        result["f1CachedActsWhileLocked"] = list(acts)
+
+        retry_rect = result["f1Cached"]["rect"]
+        assert retry_rect is not None
+        hold_reconnect = True
+        reconnect_opened.clear()
+        release_snapshot.clear()
+        await mouse_click(phone, retry_rect["x"], retry_rect["y"])
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, phone)
+        result["f1CachedStillLockedDuringRetry"] = await devtools.evaluate(
+            f"({{ mainInert: Boolean(document.querySelector('#main')?.inert),"
+            f" pickDisabled: Boolean(document.querySelector('[data-answer=\"{dec3}\"]')?.disabled) }})",
+            phone,
+        )
+        release_snapshot.set()
+        await wait_js(
+            phone,
+            f"!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f1-cache-recovered",
+        )
+
+        # F2 + F3 on ordinary hide/return at 390: preserve fetched cc-page, open evidence, scroll, and unchanged focus.
+        await devtools.evaluate(
+            f"""(() => {{
+              document.querySelector('.ds-detail-fold > summary')?.click();
+              document.querySelector('[data-toggle-ask="{dec3}"]')?.click();
+              return true;
+            }})()""",
+            phone,
+        )
+        await wait_js(
+            phone,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Cold archive tier')"
+            " && Boolean(document.querySelector('#ds-ask-input'))",
+            "phone-f3-evidence-ready",
+        )
+        f3_prep = await devtools.evaluate(
+            f"""(async () => {{
+              const box = document.querySelector('#ds-ask-input');
+              box.value = 'Keep draft text';
+              box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              box.focus({{ preventScroll: true }});
+              box.setSelectionRange(4, 4);
+              window.__askBox = box;
+              window.__ccPage = document.querySelector('#ds-cc-page');
+              window.scrollTo(0, 180);
+              await {raf2};
+              return {{ y0: Math.round(window.scrollY) }};
+            }})()""",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, f"document.hidden === true && window.__es.closes > {closes_before}", "phone-f2-f3-hidden")
+        hold_reconnect = True
+        reconnect_opened.clear()
+        release_snapshot.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, phone)
+        result["f3WhileLocked"] = await devtools.evaluate(
+            f"""(() => ({{
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+              samePageNode: document.querySelector('#ds-cc-page') === window.__ccPage,
+              hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+              scrollY: Math.round(window.scrollY),
+              y0: {f3_prep['y0']},
+            }}))()""",
+            phone,
+        )
+        release_snapshot.set()
+        await wait_js(phone, "!document.querySelector('#main')?.inert", "phone-f2-f3-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2TextareaAndF3"] = await devtools.evaluate(
+            f"""(() => {{
+              const a = document.activeElement;
+              return {{
+                detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                samePageNode: document.querySelector('#ds-cc-page') === window.__ccPage,
+                hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+                scrollY: Math.round(window.scrollY),
+                y0: {f3_prep['y0']},
+                sameTextarea: a === window.__askBox,
+                value: a?.value ?? null,
+                sel: a === window.__askBox ? [a.selectionStart, a.selectionEnd] : null,
+              }};
+            }})()""",
+            phone,
+        )
+
+        # F2 filter input restore
+        await devtools.evaluate(
+            """(() => {
+              const inp = document.querySelector('.ds-option-filter');
+              inp.value = 'Tier';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              inp.focus({ preventScroll: true });
+              inp.setSelectionRange(2, 2);
+              window.__filterBox = inp;
+              return true;
+            })()""",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(
+            phone,
+            f"document.hidden === true && window.__es.closes > {closes_before}",
+            "phone-f2-filter-hidden",
+        )
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-filter-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2Filter"] = await devtools.evaluate(
+            """(() => {
+              const a = document.activeElement;
+              return {
+                sameFilter: a === window.__filterBox,
+                value: a?.value ?? null,
+                sel: a === window.__filterBox ? [a.selectionStart, a.selectionEnd] : null,
+              };
+            })()""",
+            phone,
+        )
+
+        # F2 unchanged button restore
+        await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('[data-answer="{dec3}"]');
+              btn.focus({{ preventScroll: true }});
+              window.__pickBtn = btn;
+              return true;
+            }})()""",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, f"document.hidden === true && window.__es.closes > {closes_before}", "phone-f2-btn-hidden")
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-btn-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2Button"] = await devtools.evaluate("document.activeElement === window.__pickBtn", phone)
+
+        # F2 unchanged link restores focus by identity
+        await devtools.evaluate(
+            "(() => { const a = document.querySelector('a.ds-nav-item');"
+            " a.focus({ preventScroll: true }); window.__navLink = a; return document.activeElement === a; })()",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(
+            phone,
+            f"document.hidden === true && window.__es.closes > {closes_before}",
+            "phone-f2-link-hidden",
+        )
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-link-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2Link"] = await devtools.evaluate(
+            "({ tag: document.activeElement?.tagName ?? null, same: document.activeElement === window.__navLink })",
+            phone,
+        )
+
+        # F4 one-shot practice and height iframe messages while hidden/locked are preserved with zero real actions
+        await devtools.evaluate(
+            f"""(() => {{
+              window.__appletReady = false;
+              window.addEventListener('message', (e) => {{
+                if (e.data?.type === 'test-applet-ready') window.__appletReady = true;
+              }});
+              location.hash = '#/queue/{dec3}?drive={d1}&applet=/test-applet.html';
+              return true;
+            }})()""",
+            phone,
+        )
+        await wait_js(
+            phone,
+            "window.__appletReady === true && Boolean(document.querySelector('iframe.applet-frame'))",
+            "phone-f4-applet-ready",
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(
+            phone,
+            f"document.hidden === true && window.__es.closes > {closes_before}"
+            " && Boolean(document.querySelector('#main')?.inert)",
+            "phone-f4-hidden-locked",
+        )
+        await devtools.evaluate(
+            "document.querySelector('iframe.applet-frame').contentWindow.postMessage('emit-oneshot', '*'); true",
+            phone,
+        )
+        await wait_js(
+            phone,
+            "document.querySelector('iframe.applet-frame')?.style.height === '612px'"
+            " && (document.querySelector('.practice-banner')?.textContent ?? '').includes('Tier Beta')",
+            "phone-f4-oneshot-applied-while-locked",
+        )
+        result["f4WhileLocked"] = await devtools.evaluate(
+            f"""(() => ({{
+              mainInert: Boolean(document.querySelector('#main')?.inert),
+              realDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
+              height: document.querySelector('iframe.applet-frame')?.style.height ?? '',
+              banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+            }}))()""",
+            phone,
+        )
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f4-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f4AfterFresh"] = await devtools.evaluate(
+            """(() => ({
+              height: document.querySelector('iframe.applet-frame')?.style.height ?? '',
+              banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+            }))()""",
+            phone,
+        )
+        result["f4Acts"] = list(acts)
+        result["f4Dec3Answer"] = daemon.state[dec3].answer
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive#/queue/{dec1}?drive={d1}",
+            tmp_path / "hidden-and-pagehide-streams",
+            size=(1280, 720),
+        )
+    finally:
+        release_snapshot.set()
+        finish.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["sixTabPeakStreams"] == 1
+    assert all(t["hidden"] and t["closes"] >= 1 for t in result["hiddenTabs"])
+    assert result["tab6Visible"] is True
+    assert "Saved" in result["tab6Saved"] and "Keep" in result["tab6Saved"]
+    assert daemon.state[dec1].answer == "Keep"
+    assert result["tabHideProbe"] == {"opens": 1, "closed": 1}
+    assert result["beforeFresh"]["hidden"] is False
+    assert result["beforeFresh"]["mainInert"] is True and result["beforeFresh"]["headerLeftInert"] is True
+    assert result["beforeFresh"]["totalControls"] > 0 and result["beforeFresh"]["enabledNonRetry"] == 0
+    assert result["beforeFresh"]["retryAvailable"] is True
+    assert result["beforeFresh"]["pickDisabled"] is True
+    assert "refreshing…" in result["beforeFresh"]["state"] and "last seen" in result["beforeFresh"]["state"]
+    assert result["askOpenedWhileLocked"] is False
+    assert result["actsWhileLocked"] == [(f"answer:{dec1}", "Keep")]
+    assert result["afterFresh"]["mainInert"] is False and result["afterFresh"]["headerLeftInert"] is False
+    assert result["afterFresh"]["retryPresent"] is False
+    assert "Recorded" in result["afterFresh"]["receipt"] and "Keep" in result["afterFresh"]["receipt"]
+    assert result["afterFresh"]["undoDisabled"] is False
+    assert result["afterFresh"]["askDisabled"] is False
+    assert "refreshing…" not in result["afterFresh"]["state"] and "last seen" not in result["afterFresh"]["state"]
+
+    assert result["pagehideProbe"] == {"opens": 2, "closed": 2}
+    assert result["backRestored"]["instance"] == 1 and True in result["backRestored"]["persisted"]
+    assert result["backBeforeFresh"]["hidden"] is False
+    assert result["backBeforeFresh"]["mainInert"] is True and result["backBeforeFresh"]["headerLeftInert"] is True
+    assert result["backBeforeFresh"]["totalControls"] > 0 and result["backBeforeFresh"]["enabledNonRetry"] == 0
+    assert result["backBeforeFresh"]["retryAvailable"] is True
+    assert result["backBeforeFresh"]["stalePickDisabled"] is True
+    assert result["backBeforeFresh"]["staleQuestion"] == "Prune cold snapshots?"
+    assert "refreshing…" in result["backBeforeFresh"]["state"] and "last seen" in result["backBeforeFresh"]["state"]
+    assert result["backBeforeFresh"]["createdDelta"] == 1
+    assert result["backBeforeFresh"]["opensDelta"] == 1
+    assert result["backAskOpenedWhileLocked"] is False
+    assert result["backActsWhileLocked"] == [(f"answer:{dec1}", "Keep")]
+    assert result["backDec2AnswerWhileLocked"] is None
+
+    assert result["backAfterFresh"]["mainInert"] is False and result["backAfterFresh"]["headerLeftInert"] is False
+    assert result["backAfterFresh"]["retryPresent"] is False
+    assert result["backAfterFresh"]["activeTag"] == "BODY"
+    assert result["backAfterFresh"]["question"] == "Archive cold snapshots?"
+    assert result["backAfterFresh"]["staleBtnPresent"] is False
+    assert result["backAfterFresh"]["freshBtnDisabled"] is False
+    assert "refreshing…" not in result["backAfterFresh"]["state"]
+    assert "last seen" not in result["backAfterFresh"]["state"]
+    assert result["backAfterFresh"]["createdDelta"] == 1
+    assert result["backAfterFresh"]["opensDelta"] == 1
+    assert result["backActsBeforeFreshClick"] == [(f"answer:{dec1}", "Keep")]
+    assert result["backDec2AnswerBeforeFreshClick"] is None
+
+    assert "Archive" in result["backFreshSaved"]
+    assert daemon.state[dec2].answer == "Archive" and daemon.state[dec2].open is False
+    assert acts == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
+    assert result["backStreamOpens"] == 1
+    assert result["backPeakStreams"] == 1
+    assert result["finalOpenStreams"] == 1
+
+    assert result["f1NoCache"] == {"mainInert": False, "headerLeftInert": True, "retryAvailable": True}
+    assert result["f1NoCacheRecovered"] == {"retryPresent": False, "headerLeftInert": False}
+    assert result["f1Cached"]["mainInert"] is True and result["f1Cached"]["headerLeftInert"] is True
+    assert result["f1Cached"]["enabledNonRetry"] == 0 and result["f1Cached"]["pickDisabled"] is True
+    assert result["f1Cached"]["retryAvailable"] is True
+    assert result["f1CachedActsWhileLocked"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
+    assert result["f1CachedStillLockedDuringRetry"] == {"mainInert": True, "pickDisabled": True}
+
+    assert result["f3WhileLocked"]["y0"] > 0
+    assert result["f3WhileLocked"]["detailOpen"] is True
+    assert result["f3WhileLocked"]["samePageNode"] is True and result["f3WhileLocked"]["hasShadow"] is True
+    assert result["f3WhileLocked"]["scrollY"] == result["f3WhileLocked"]["y0"]
+    assert result["f2TextareaAndF3"]["detailOpen"] is True
+    assert result["f2TextareaAndF3"]["samePageNode"] is True and result["f2TextareaAndF3"]["hasShadow"] is True
+    assert result["f2TextareaAndF3"]["scrollY"] == result["f2TextareaAndF3"]["y0"]
+    assert result["f2TextareaAndF3"]["sameTextarea"] is True
+    assert result["f2TextareaAndF3"]["value"] == "Keep draft text" and result["f2TextareaAndF3"]["sel"] == [4, 4]
+    assert result["f2Filter"] == {"sameFilter": True, "value": "Tier", "sel": [2, 2]}
+    assert result["f2Button"] is True
+    assert result["f2Link"] == {"tag": "A", "same": True}
+
+    assert result["f4WhileLocked"]["mainInert"] is True and result["f4WhileLocked"]["realDisabled"] is True
+    assert result["f4WhileLocked"]["height"] == "612px" and "Tier Beta" in result["f4WhileLocked"]["banner"]
+    assert result["f4AfterFresh"]["height"] == "612px" and "Tier Beta" in result["f4AfterFresh"]["banner"]
+    assert result["f4Acts"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
+    assert result["f4Dec3Answer"] is None
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_same_drive_reconnect_recovers_alias_and_refreshes_external_citation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_310.0)
+    daemon.submit("owner.said", "web/da", {"text": "Amber relay"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-amber", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Compact amber snapshots", "needs": {"node": "work"}})
+
+    doc_a_orig = {
+        "title": "Keep daily compaction?",
+        "blocks": [{"kind": "options", "options": [{"label": "Daily"}, {"label": "Weekly"}]}],
+    }
+    doc_a_replaced = {
+        "title": "Switch to hourly compaction?",
+        "blocks": [{"kind": "options", "options": [{"label": "Hourly"}, {"label": "Manual"}]}],
+    }
+    daemon.submit("decide", d_a, {"doc": doc_a_orig})
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d_a, {"replaces": dec_a, "doc": doc_a_replaced})
+    alias_dec = f"dec-{daemon.state.seq}"
+    assert alias_dec != dec_a and web.replaced(daemon.state, alias_dec, daemon.log) == dec_a
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Retain amber audit trail?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep trail"}, {"label": "Trim trail"}]}],
+            }
+        },
+    )
+    dec_a2 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a2,
+        {
+            "page": f"page-{dec_a2}",
+            "title": "Retain amber audit trail?",
+            "blocks": [{"kind": "text", "text": "Amber audit trail evidence note."}],
+        },
+    )
+
+    daemon.submit("owner.said", "web/db", {"text": "Birch relay"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Check birch tokens", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Rotate birch tokens?",
+                "blocks": [
+                    {"kind": "text", "text": "See {lane-birch/N1|Birch note}."},
+                    {"kind": "options", "options": [{"label": "Rotate"}, {"label": "Defer"}]},
+                ],
+            }
+        },
+    )
+    daemon.finish(
+        daemon.state.put(
+            Record(
+                id="lane-birch/N1",
+                wait=None,
+                kind="note",
+                path="context/lane-birch/N1.md",
+                title="Old birch token note",
+                status="open",
+                repo="o/docs",
+                commit="aaa111",
+            )
+        )
+    )
+    assert "lane-birch/N1" not in web.project(daemon.state, daemon.now(), d_a)["citations"]
+    assert "lane-birch/N1" in web.project(daemon.state, daemon.now(), d_b)["citations"]
+
+    channel = web.Web(daemon)
+    orig_item_row, orig_act = web.item_row, channel.act
+    acts: list[tuple[str, str]] = []
+    alias_item_calls = 0
+    fail_alias_once = True
+
+    def wrapped_item_row(state: Any, item_id: str, at: float, log: Any = None) -> dict[str, Any] | None:
+        nonlocal alias_item_calls, fail_alias_once
+        if item_id == alias_dec:
+            alias_item_calls += 1
+            if fail_alias_once:
+                fail_alias_once = False
+                return None
+        return orig_item_row(state, item_id, at, log)
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "item_row", wrapped_item_row)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { opens: 0, closes: 0, messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def open_tab() -> tuple[str, str]:
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=session)
+            await devtools.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+                session=session,
+            )
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=session)
+            return target, session
+
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab1_target, tab1 = await open_tab()
+        await devtools.call("Target.activateTarget", {"targetId": tab1_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/item/{alias_dec}?drive={d_a}"}, session=tab1
+        )
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            tab1,
+            f"document.querySelector('[data-missing-item]')?.dataset.missingItem === {json.dumps(alias_dec)}",
+            "f1-alias-failed",
+        )
+        result["f1FailedCalls"] = alias_item_calls
+        await devtools.evaluate("window.__sameDoc = 'f1-doc'; true", tab1)
+        closes_before = await devtools.evaluate("window.__es.closes", tab1)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab1, f"document.hidden === true && window.__es.closes > {closes_before}", "f1-hidden")
+
+        await devtools.call("Target.activateTarget", {"targetId": tab1_target})
+        await wait_js(
+            tab1,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Hourly\"]:not([disabled])'))",
+            "f1-alias-recovered",
+        )
+        await devtools.evaluate(raf2, tab1)
+        result["f1"] = await devtools.evaluate(
+            f"""(() => ({{
+              sameDoc: window.__sameDoc === 'f1-doc',
+              question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+              missingPresent: Boolean(document.querySelector('[data-missing-item]')),
+              canonicalBtns: document.querySelectorAll('[data-answer="{dec_a}"]:not([disabled])').length,
+              canonicalOpts: document.querySelectorAll('[data-inspect-opt="{dec_a}"]:not([disabled])').length,
+              aliasBtns: document.querySelectorAll(
+                '[data-answer="{alias_dec}"], [data-inspect-opt="{alias_dec}"]',
+              ).length,
+            }}))()""",
+            tab1,
+        )
+        result["f1ActsBeforePick"] = list(acts)
+        result["f1AliasItemCalls"] = alias_item_calls
+        await devtools.evaluate("document.querySelector('[data-answer]')?.click(); true", tab1)
+        await wait_js(
+            tab1,
+            f"(document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '').includes('Hourly')"
+            f" && /(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '')",
+            "f1-canonical-saved",
+        )
+        result["f1ActsAfterPick"] = list(acts)
+        result["f1CanonicalAnswer"] = daemon.state[dec_a].answer
+
+        tab2_target, tab2 = await open_tab()
+        await devtools.call("Target.activateTarget", {"targetId": tab2_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec_a2}?drive={d_a}"}, session=tab2
+        )
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            tab2,
+            f"Boolean(document.querySelector('[data-answer=\"{dec_a2}\"]:not([disabled])'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "f2-ready",
+        )
+        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", tab2)
+        await wait_js(
+            tab2,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Amber audit trail')",
+            "f2-evidence-ready",
+        )
+        await devtools.evaluate("window.__evPage = document.querySelector('#ds-cc-page'); true", tab2)
+        await devtools.evaluate(
+            "document.dispatchEvent(new CustomEvent('cc-open', { detail: { route: '#/item/lane-birch/N1' } })); true",
+            tab2,
+        )
+        await wait_js(
+            tab2,
+            "(document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')"
+            ".includes('Old birch token note')",
+            "f2-old-citation",
+        )
+        result["f2BeforeHide"] = await devtools.evaluate(
+            """(() => ({
+              popText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
+              samePageNode: document.querySelector('#ds-cc-page') === window.__evPage,
+              hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+            }))()""",
+            tab2,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", tab2)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab2, f"document.hidden === true && window.__es.closes > {closes_before}", "f2-hidden")
+
+        daemon.finish(
+            daemon.state.put(
+                Record(
+                    id="lane-birch/N1",
+                    wait=None,
+                    kind="note",
+                    path="context/lane-birch/N1.md",
+                    title="Updated birch token note",
+                    status="open",
+                    repo="o/docs",
+                    commit="bbb222",
+                )
+            )
+        )
+        assert "lane-birch/N1" not in web.project(daemon.state, daemon.now(), d_a)["citations"]
+
+        await devtools.call("Target.activateTarget", {"targetId": tab2_target})
+        await wait_js(
+            tab2,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_a2}\"]:not([disabled])'))",
+            "f2-returned",
+        )
+        await devtools.evaluate(raf2, tab2)
+        result["f2AfterReturn"] = await devtools.evaluate(
+            """(() => ({
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+              samePageNode: document.querySelector('#ds-cc-page') === window.__evPage,
+              hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+              popHidden: Boolean(document.querySelector('#cite-popover')?.hidden),
+            }))()""",
+            tab2,
+        )
+        await devtools.evaluate(
+            "document.dispatchEvent(new CustomEvent('cc-open', { detail: { route: '#/item/lane-birch/N1' } })); true",
+            tab2,
+        )
+        await wait_js(
+            tab2,
+            "(document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')"
+            ".includes('Updated birch token note')",
+            "f2-updated-citation",
+        )
+        result["f2Reopened"] = await devtools.evaluate(
+            """(() => ({
+              popText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
+              ghHref: document.querySelector('#cite-popover .cite-ext')?.getAttribute('href') ?? '',
+              samePageNode: document.querySelector('#ds-cc-page') === window.__evPage,
+            }))()""",
+            tab2,
+        )
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a2}?drive={d_a}",
+            tmp_path / "reconnect-alias-and-external-citation",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["f1FailedCalls"] == 1
+    assert result["f1"] == {
+        "sameDoc": True,
+        "question": "Switch to hourly compaction?",
+        "missingPresent": False,
+        "canonicalBtns": 1,
+        "canonicalOpts": 2,
+        "aliasBtns": 0,
+    }
+    assert result["f1ActsBeforePick"] == []
+    assert result["f1AliasItemCalls"] == 2
+    assert result["f1ActsAfterPick"] == [(f"answer:{dec_a}", "Hourly")]
+    assert not any(action == f"answer:{alias_dec}" for action, _ in result["f1ActsAfterPick"])
+    assert result["f1CanonicalAnswer"] == "Hourly"
+
+    assert "Old birch token note" in result["f2BeforeHide"]["popText"]
+    assert result["f2BeforeHide"]["samePageNode"] is True and result["f2BeforeHide"]["hasShadow"] is True
+    assert result["f2AfterReturn"] == {
+        "detailOpen": True,
+        "samePageNode": True,
+        "hasShadow": True,
+        "popHidden": True,
+    }
+    assert "Updated birch token note" in result["f2Reopened"]["popText"]
+    assert "Old birch token note" not in result["f2Reopened"]["popText"]
+    assert result["f2Reopened"]["ghHref"] == "https://github.com/o/docs/blob/bbb222/context/lane-birch/N1.md"
+    assert result["f2Reopened"]["samePageNode"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_reading_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_320.0)
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar relay"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d1, {"brief": "Check cedar batch", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose batch cadence?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": f"Choice {i}", "summary": f"Synthetic option summary {i} for batch cadence."}
+                            for i in range(1, 13)
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec,
+        {
+            "page": f"page-{dec}",
+            "title": "Choose batch cadence?",
+            "blocks": [{"kind": "text", "text": "Synthetic cedar cadence comparison detail."}],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep cedar logs?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Drop"}]}],
+            }
+        },
+    )
+    dec2 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Archive cedar index?",
+                "blocks": [{"kind": "options", "options": [{"label": "Archive"}, {"label": "Skip"}]}],
+            }
+        },
+    )
+    dec3 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    orig_stream = channel.stream
+    hold_stream = True
+    hold_evidence = True
+    hold_act = False
+    drop_act = False
+    hold_dec2_status = False
+    fail_dec3_status = False
+    open_reads = 0
+    peak_reads = 0
+    total_reads = 0
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+    read_started = asyncio.Event()
+    release_evidence = asyncio.Event()
+    dec2_status_started = asyncio.Event()
+    release_dec2_status = asyncio.Event()
+    act_started = asyncio.Event()
+    release_act = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        if hold_stream:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n: open\n\n"
+            )
+            await writer.drain()
+            stream_started.set()
+            eof = asyncio.create_task(reader.read(1))
+            rel = asyncio.create_task(release_stream.wait())
+            done_wait = asyncio.create_task(finish.wait())
+            try:
+                done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                if rel in done and not eof.done() and not finish.is_set():
+                    writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                    await writer.drain()
+                    await asyncio.wait({eof, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (eof, rel, done_wait):
+                    task.cancel()
+                if eof.done() and not eof.cancelled():
+                    eof.exception()
+            return
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        if hold_act:
+            act_started.set()
+            await release_act.wait()
+        return await orig_act(body, allowed)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal open_reads, peak_reads, total_reads, drop_act, fail_dec3_status
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "POST" and path == "/act" and drop_act:
+            drop_act = False
+            headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
+            await reader.readexactly(int(headers.get("content-length", "0")))
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/{dec2}" and hold_dec2_status:
+            dec2_status_started.set()
+            eof = asyncio.create_task(reader.read(1))
+            rel = asyncio.create_task(release_dec2_status.wait())
+            done_wait = asyncio.create_task(finish.wait())
+            try:
+                done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                if eof in done or done_wait in done:
+                    writer.close()
+                    return
+            finally:
+                for task in (eof, rel, done_wait):
+                    task.cancel()
+                if eof.done() and not eof.cancelled():
+                    eof.exception()
+        if method == "GET" and path == f"/api/item/{dec3}" and fail_dec3_status:
+            fail_dec3_status = False
+            writer.close()
+            return
+        if method == "GET" and path == f"/api/item/page-{dec}":
+            if hold_evidence:
+                open_reads += 1
+                total_reads += 1
+                peak_reads = max(peak_reads, open_reads)
+                read_started.set()
+                eof = asyncio.create_task(reader.read(1))
+                rel = asyncio.create_task(release_evidence.wait())
+                done_wait = asyncio.create_task(finish.wait())
+                try:
+                    done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                    if eof in done or done_wait in done:
+                        writer.close()
+                        return
+                finally:
+                    open_reads -= 1
+                    for task in (eof, rel, done_wait):
+                        task.cancel()
+                    if eof.done() and not eof.cancelled():
+                        eof.exception()
+            out = web.item_row(daemon.state, f"page-{dec}", daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { opens: 0, closes: 0, messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };
+      window.__fetches = { itemAborts: 0, actAborts: 0, actCompleted: 0 };
+      const NativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        const isItem = url.includes('/api/item/');
+        const isAct = url.includes('/act');
+        if (init?.signal) {
+          init.signal.addEventListener('abort', () => {
+            if (isItem) window.__fetches.itemAborts += 1;
+            if (isAct) window.__fetches.actAborts += 1;
+          });
+        }
+        return NativeFetch(input, init).then((res) => {
+          if (isAct) window.__fetches.actCompleted += 1;
+          return res;
+        }, (err) => {
+          if (isAct && err?.name === 'AbortError') window.__fetches.actAborts += 1;
+          throw err;
+        });
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_evidence, hold_act, hold_stream, drop_act, hold_dec2_status, fail_dec3_status
+
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def wait_reads(target_count: int, label: str, timeout: float = 6.0) -> None:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if open_reads == target_count:
+                    return
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timeout:{label}:open_reads={open_reads}")
+
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab = (await devtools.call("Target.attachToTarget", {"targetId": tab_target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=tab)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=tab)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session=tab,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=tab)
+
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}"}, session=tab
+        )
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+        await wait_js(tab, "window.__ccuShellMetrics.length >= 1", "pre-snapshot-metric")
+        result["metricsBeforeSnapshotInitial"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+        for idx in range(4):
+            closes_before = await devtools.evaluate("window.__es.closes", tab)
+            stream_started.clear()
+            await devtools.call("Target.activateTarget", {"targetId": away_target})
+            await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", f"pre-hide-{idx}")
+            await devtools.call("Target.activateTarget", {"targetId": tab_target})
+            await wait_js(tab, "!document.hidden", f"pre-show-{idx}")
+            await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+        result["metricsBeforeSnapshotAfterReturns"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+        hold_stream = False
+        release_stream.set()
+        await asyncio.wait_for(read_started.wait(), timeout=6.0)
+        await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))", "initial")
+        result["metricsInitial"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+
+        for idx in range(8):
+            closes_before = await devtools.evaluate("window.__es.closes", tab)
+            await devtools.call("Target.activateTarget", {"targetId": away_target})
+            await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", f"hide-{idx}")
+            await wait_reads(0, f"reads-aborted-{idx}")
+            read_started.clear()
+            await devtools.call("Target.activateTarget", {"targetId": tab_target})
+            await wait_js(
+                tab,
+                f"!document.hidden && !document.querySelector('#main')?.inert"
+                f" && Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))",
+                f"show-{idx}",
+            )
+            await asyncio.wait_for(read_started.wait(), timeout=6.0)
+
+        result["peakReads"] = peak_reads
+        result["totalReads"] = total_reads
+        result["metricsAfterCycles"] = await devtools.evaluate("window.__ccuShellMetrics.length", tab)
+        result["fetchesAfterCycles"] = await devtools.evaluate("({...window.__fetches})", tab)
+
+        hold_evidence = False
+        release_evidence.set()
+        await wait_js(
+            tab,
+            "Boolean(document.querySelector('.ds-detail-fold > summary'))"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Synthetic cedar cadence comparison detail.')",
+            "evidence-loaded",
+        )
+        await devtools.evaluate(
+            "(() => { const d = document.querySelector('.ds-detail-fold');"
+            " if (d && !d.open) d.querySelector(':scope > summary')?.click(); return true; })()",
+            tab,
+        )
+        await wait_js(tab, "document.querySelector('.ds-detail-fold')?.open === true", "detail-opened")
+
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(
+            tab,
+            "(() => { const l = document.querySelector('.ds-opt-list');"
+            " return Boolean(l && l.querySelectorAll('.ds-opt-row').length === 12"
+            " && l.scrollHeight > l.clientHeight); })()",
+            "opt-list-expanded",
+        )
+        result["beforeOpenSummaryHide"] = await devtools.evaluate(
+            """(() => {
+              const l = document.querySelector('.ds-opt-list');
+              const d = document.querySelector('.ds-detail-fold');
+              const s = d?.querySelector(':scope > summary');
+              l.scrollTop = Math.min(180, l.scrollHeight - l.clientHeight);
+              s.focus({ preventScroll: true });
+              window.__foldSummary = s;
+              return {
+                scrollBefore: Math.round(l.scrollTop),
+                detailOpen: Boolean(d?.open),
+                sameSummary: document.activeElement === s,
+                activeTag: document.activeElement?.tagName ?? null,
+              };
+            })()""",
+            tab,
+        )
+        scroll_before = result["beforeOpenSummaryHide"]["scrollBefore"]
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "scroll-hide")
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(tab, "!document.hidden && !document.querySelector('#main')?.inert", "scroll-show")
+        await devtools.evaluate(raf2, tab)
+        result["afterOpenSummaryReturn"] = await devtools.evaluate(
+            f"""(() => ({{
+              scrollBefore: {scroll_before},
+              scrollAfter: Math.round(document.querySelector('.ds-opt-list')?.scrollTop ?? -1),
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+              sameSummary: document.activeElement === window.__foldSummary,
+              activeTag: document.activeElement?.tagName ?? null,
+            }}))()""",
+            tab,
+        )
+
+        await devtools.evaluate(
+            "(() => { const d = document.querySelector('.ds-detail-fold'), s = window.__foldSummary;"
+            " if (d?.open) s.click(); s.focus({ preventScroll: true }); return true; })()",
+            tab,
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-detail-fold')?.open === false"
+            " && document.activeElement === window.__foldSummary",
+            "detail-closed",
+        )
+        result["beforeClosedSummaryHide"] = await devtools.evaluate(
+            "({ detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),"
+            " sameSummary: document.activeElement === window.__foldSummary,"
+            " activeTag: document.activeElement?.tagName ?? null })",
+            tab,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "closed-summary-hide")
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(tab, "!document.hidden && !document.querySelector('#main')?.inert", "closed-summary-show")
+        await devtools.evaluate(raf2, tab)
+        result["afterClosedSummaryReturn"] = await devtools.evaluate(
+            "({ detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),"
+            " sameSummary: document.activeElement === window.__foldSummary,"
+            " activeTag: document.activeElement?.tagName ?? null })",
+            tab,
+        )
+
+        opt_vis_js = """(() => {
+          const l = document.querySelector('.ds-opt-list');
+          const r = l?.querySelector('.ds-opt-row.focused');
+          const top = r?.offsetTop ?? -1;
+          const bottom = r ? top + r.offsetHeight : -1;
+          return {
+            label: r?.querySelector('.ds-opt-label')?.textContent?.trim() ?? null,
+            scrollTop: Math.round(l?.scrollTop ?? -1),
+            visible: Boolean(l && r && top >= l.scrollTop && bottom <= l.scrollTop + l.clientHeight),
+          };
+        })()"""
+        await devtools.evaluate(
+            "document.querySelector('.ds-opt-select[data-opt-label=\"Choice 10\"]')?.click(); true", tab
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() === 'Choice 10'",
+            "choice-10-focused",
+        )
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 3", "opt-list-collapsed")
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 12", "opt-list-reexpanded")
+        await devtools.evaluate(raf2, tab)
+        result["afterCollapseExpand"] = await devtools.evaluate(opt_vis_js, tab)
+
+        await devtools.evaluate(
+            "(() => { const inp = document.querySelector('.ds-option-filter');"
+            " inp.value = 'choice 10'; inp.dispatchEvent(new Event('input', { bubbles: true })); return true; })()",
+            tab,
+        )
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 1", "opt-list-filtered")
+        await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
+        await wait_js(tab, "document.querySelectorAll('.ds-opt-row').length === 12", "opt-list-cleared")
+        await devtools.evaluate(raf2, tab)
+        result["afterFilterClear"] = await devtools.evaluate(opt_vis_js, tab)
+
+        msgs_before = await devtools.evaluate("window.__es.messages", tab)
+        await devtools.evaluate("document.querySelector('.ds-opt-list').scrollTop = 24; true", tab)
+        daemon.submit("task", d1, {"brief": "Check cedar follow-up", "needs": {"node": "work"}})
+        channel.flush()
+        await wait_js(tab, f"window.__es.messages > {msgs_before}", "stream-update-manual-scroll")
+        await devtools.evaluate(raf2, tab)
+        result["afterStreamManualScroll"] = await devtools.evaluate(
+            "({ label: document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() ?? null,"
+            " scrollTop: Math.round(document.querySelector('.ds-opt-list')?.scrollTop ?? -1) })",
+            tab,
+        )
+        await devtools.evaluate(
+            "document.querySelector('.ds-opt-select[data-opt-label=\"Choice 1\"]')?.click(); true", tab
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() === 'Choice 1'",
+            "choice-1-restored",
+        )
+
+        hold_act = True
+        act_started.clear()
+        release_act.clear()
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec}\"]')?.click(); true", tab)
+        await asyncio.wait_for(act_started.wait(), timeout=6.0)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "act-hide")
+        release_act.set()
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(
+            tab,
+            "!document.hidden && !document.querySelector('#main')?.inert && window.__fetches.actCompleted === 1",
+            "act-show",
+        )
+        result["afterActReturn"] = await devtools.evaluate(
+            "({ fetches: {...window.__fetches}, metricsLen: window.__ccuShellMetrics.length })",
+            tab,
+        )
+        result["answer"] = daemon.state[dec].answer
+
+        await devtools.evaluate(f"location.hash = '#/queue/{dec2}?drive={d1}'; true", tab)
+        await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec2}\"]:not([disabled])'))", "dec2-ready")
+        drop_act = True
+        hold_dec2_status = True
+        dec2_status_started.clear()
+        release_dec2_status.clear()
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec2}\"]')?.click(); true", tab)
+        await asyncio.wait_for(dec2_status_started.wait(), timeout=6.0)
+        await wait_js(
+            tab,
+            f"(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            ".includes('checking authoritative status')",
+            "dec2-checking",
+        )
+        item_aborts_before = await devtools.evaluate("window.__fetches.itemAborts", tab)
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        hold_stream = True
+        release_stream.clear()
+        stream_started.clear()
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(
+            tab,
+            f"document.hidden === true && window.__es.closes > {closes_before}"
+            f" && window.__fetches.itemAborts > {item_aborts_before}"
+            f" && !(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            ".includes('checking authoritative status')",
+            "uncertain-hide",
+        )
+        result["uncertainOnHide"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent?.trim() ?? ''", tab
+        )
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(tab, "!document.hidden", "uncertain-show")
+        await asyncio.wait_for(stream_started.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, tab)
+        result["uncertainBeforeSnapshot"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent?.trim() ?? ''", tab
+        )
+        hold_stream = False
+        hold_dec2_status = False
+        release_stream.set()
+        release_dec2_status.set()
+        await wait_js(
+            tab,
+            "!document.querySelector('#main')?.inert"
+            f" && (document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')"
+            ".includes('daemon still shows this decision open')",
+            "uncertain-after-snapshot",
+        )
+        result["uncertainAfterSnapshot"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent?.trim() ?? ''", tab
+        )
+
+        await devtools.evaluate(f"location.hash = '#/queue/{dec3}?drive={d1}'; true", tab)
+        await wait_js(tab, f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))", "dec3-ready")
+        drop_act = True
+        fail_dec3_status = True
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec3}\"]')?.click(); true", tab)
+        await wait_js(
+            tab,
+            f"(document.querySelector('[data-key=\"receipt-{dec3}\"]')?.textContent ?? '')"
+            ".includes('could not reach daemon to verify')",
+            "dec3-real-failure",
+        )
+        result["uncertainOnRealFailure"] = await devtools.evaluate(
+            f"document.querySelector('[data-key=\"receipt-{dec3}\"]')?.textContent?.trim() ?? ''", tab
+        )
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}",
+            tmp_path / "abort-obsolete-item-reads",
+            size=(1280, 720),
+        )
+    finally:
+        finish.set()
+        release_stream.set()
+        release_evidence.set()
+        release_dec2_status.set()
+        release_act.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["metricsBeforeSnapshotInitial"] == 1
+    assert result["metricsBeforeSnapshotAfterReturns"] == 1
+    assert result["peakReads"] <= 2
+    assert result["totalReads"] == 9
+    assert result["fetchesAfterCycles"]["itemAborts"] >= 8
+    assert result["metricsAfterCycles"] == result["metricsInitial"]
+    assert result["beforeOpenSummaryHide"]["detailOpen"] is True
+    assert result["beforeOpenSummaryHide"]["sameSummary"] is True
+    assert result["beforeOpenSummaryHide"]["activeTag"] == "SUMMARY"
+    assert result["afterOpenSummaryReturn"]["scrollBefore"] > 0
+    assert result["afterOpenSummaryReturn"]["scrollAfter"] == result["afterOpenSummaryReturn"]["scrollBefore"]
+    assert result["afterOpenSummaryReturn"]["detailOpen"] is True
+    assert result["afterOpenSummaryReturn"]["sameSummary"] is True
+    assert result["afterOpenSummaryReturn"]["activeTag"] == "SUMMARY"
+    assert result["beforeClosedSummaryHide"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
+    assert result["afterClosedSummaryReturn"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
+    assert result["afterCollapseExpand"]["label"] == "Choice 10"
+    assert result["afterCollapseExpand"]["scrollTop"] > 0
+    assert result["afterCollapseExpand"]["visible"] is True
+    assert result["afterFilterClear"]["label"] == "Choice 10"
+    assert result["afterFilterClear"]["scrollTop"] > 0
+    assert result["afterFilterClear"]["visible"] is True
+    assert result["afterStreamManualScroll"] == {"label": "Choice 10", "scrollTop": 24}
+    assert result["afterActReturn"]["fetches"]["actAborts"] == 0
+    assert result["afterActReturn"]["fetches"]["actCompleted"] == 1
+    assert result["afterActReturn"]["metricsLen"] == result["metricsInitial"]
+    assert result["answer"] == "Choice 1"
+    assert "could not reach daemon" not in result["uncertainOnHide"].lower()
+    assert "waiting for authoritative status" in result["uncertainOnHide"].lower()
+    assert "could not reach daemon" not in result["uncertainBeforeSnapshot"].lower()
+    assert "waiting for authoritative status" in result["uncertainBeforeSnapshot"].lower()
+    assert "daemon still shows this decision open" in result["uncertainAfterSnapshot"].lower()
+    assert "could not reach daemon" not in result["uncertainAfterSnapshot"].lower()
+    assert "could not reach daemon to verify" in result["uncertainOnRealFailure"].lower()
