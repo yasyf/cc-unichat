@@ -32894,7 +32894,7 @@ console.log(JSON.stringify({
     assert got["leadOnly"] == "Lead summary"
     assert 'class="cite-link"' in got["citeOnly"] and 'data-cite-id="ruling-m1"' in got["citeOnly"]
     assert got["emptyNormal"] == "a  b"
-    assert got["emptyLeading"] == ""
+    assert got["emptyLeading"] == "Second line"
     assert got["emptyRefsOnly"] == ""
     assert 'data-cite-id="ruling-m1"' in got["wsCiteRef"] and ">ruling-m1</button>" in got["wsCiteRef"]
     assert 'href="#/item/ask-relay-mode">ref&lt;1&gt;&amp;x</a>' in got["wsLinkRef"]
