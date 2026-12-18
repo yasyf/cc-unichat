@@ -137,6 +137,7 @@ export function renderAppletPreview({
   outcomeHtml = '',
   allowDigitHints = true,
   plain = (value) => String(value ?? ''),
+  optionRefs = null,
   exitHref = exitPreviewHref(),
   headAttr = '',
   headerHtml = '',
@@ -160,7 +161,7 @@ export function renderAppletPreview({
   const frameKey = `applet-${token(`${driveKey}|${decId}|${preview.url}`)}`;
   const customHeight = store?.heights?.get(frameKey);
   const showKbd = allowDigitHints && options.length <= 9;
-  const choiceButton = (label, i) => {
+  const choiceButton = (label, i, wrapped = false) => {
     const detail = block?.options?.find((o) => o.label === label);
     const rec = label === recommended;
     const realChosen = closed
@@ -197,7 +198,11 @@ export function renderAppletPreview({
     const reasonText = rec && block?.reason ? plain(block.reason) : '';
     const detailText = detail?.detail ? plain(detail.detail, true) : '';
     const costText = detail?.cost ? plain(detail.cost, true) : '';
-    return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${reasonText ? ` — ${esc(reasonText)}` : ''}</span>` : ''}${detailText ? `<span class="choice-detail">${esc(detailText)}</span>` : ''}${costText ? `<span class="choice-cost"><strong>Costs:</strong> ${esc(costText)}</span>` : ''}</button>`;
+    const btn = `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${reasonText ? ` — ${esc(reasonText)}` : ''}</span>` : ''}${detailText ? `<span class="choice-detail">${esc(detailText)}</span>` : ''}${costText ? `<span class="choice-cost"><strong>Costs:</strong> ${esc(costText)}</span>` : ''}</button>`;
+    const refsHtml = optionRefs ? optionRefs(rec ? block?.reason : '', detail?.detail, detail?.cost) : '';
+    if (!refsHtml) return btn;
+    const refs = `<div class="preview-choice-refs" data-key="${esc(controlKey('choice-refs', decId, label))}">${refsHtml}</div>`;
+    return wrapped ? `${btn}${refs}` : `<div class="preview-choice-item" data-key="${esc(controlKey('choice-item', decId, label))}">${btn}${refs}</div>`;
   };
 
   const filterRaw = store?.filters?.get(decId) ?? '';
@@ -214,7 +219,7 @@ export function renderAppletPreview({
     if (!spotlight.length && options.length) addSpot(options[0]);
     const allButtons = options.map((label, i) => {
       const hidden = filterQuery && !label.toLowerCase().includes(filterQuery) ? ' hidden' : '';
-      return `<div class="preview-drawer-item" data-key="${esc(controlKey('drawer-item', decId, label))}" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i)}</div>`;
+      return `<div class="preview-drawer-item" data-key="${esc(controlKey('drawer-item', decId, label))}" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i, true)}</div>`;
     }).join('');
     controlsHTML = `<div class="preview-spotlight">${spotlight.map((label) => choiceButton(label, options.indexOf(label))).join('')}</div><details class="preview-option-drawer" data-key="preview-drawer-${esc(decId)}"><summary class="preview-drawer-toggle">Choose from all ${options.length} options</summary><div class="preview-drawer-body"><div class="preview-filter-wrap"><label class="sr-only" for="filter-${token(decId)}">Filter options</label><input id="filter-${token(decId)}" class="preview-filter" type="search" placeholder="Filter ${options.length} options…" data-preview-filter="${esc(decId)}" value="${esc(filterRaw)}"></div><div class="preview-choices preview-drawer-list">${allButtons}</div></div></details>`;
   }

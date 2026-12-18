@@ -2233,7 +2233,7 @@ function leadCiteIds(text) {
   return ids;
 }
 
-function renderInline(text, lead = null) {
+function renderInline(text, lead = null, refsOnly = false) {
   const tokens = [];
   const counts = new Map();
   const nextKey = (...parts) => {
@@ -2242,8 +2242,9 @@ function renderInline(text, lead = null) {
     counts.set(base, n + 1);
     return controlKey(...parts, n);
   };
-  const marked = String(text ?? '').replace(INLINE_REF, (_, target, words) => {
+  const renderPart = (part) => String(part ?? '').replace(INLINE_REF, (_, target, words) => {
     const label = plainInline(words);
+    if (refsOnly && !label) return '';
     if (!lead?.linkOnly && citationOf(target)) {
       const open = lead?.cite === target;
       const key = lead ? nextKey('lead-cite-ref', lead.id, target, label) : nextKey('cite-ref', target, label);
@@ -2258,11 +2259,15 @@ function renderInline(text, lead = null) {
     const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : '';
     const html = parsed
       ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}">${esc(label)}</a>`
-      : esc(label);
-    tokens.push(html);
-    return `\u0000${tokens.length - 1}\u0000`;
+      : (refsOnly ? '' : esc(label));
+    if (html) tokens.push(html);
+    return html ? `\u0000${tokens.length - 1}\u0000` : '';
   });
-  return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
+  if (refsOnly) {
+    for (const part of Array.isArray(text) ? text : [text]) renderPart(part);
+    return tokens.join(' ');
+  }
+  return esc(plainLabel(renderPart(text))).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
 }
 
 function renderFallbackBlocks(blocks) {
@@ -2435,6 +2440,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
       receiptHtml: receiptHtml(item.id, dec),
       allowDigitHints: false,
       plain: plainLabel,
+      optionRefs: (reason, detail, cost) => renderInline(
+        [reason ? (textLines(reason)[0] ?? '') : '', detail, cost],
+        null,
+        true,
+      ),
       headAttr,
       headerHtml,
       fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',

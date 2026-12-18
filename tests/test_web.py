@@ -22019,7 +22019,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
         await devtools.evaluate(
             "window.__inst = 2;"
             " navigator.locks?.request('preview-missing-back', () => new Promise(() => {})).catch(() => {});"
-            " history.forward(); true",
+            " requestAnimationFrame(() => history.forward()); true",
             session,
         )
         await _cdp_poll(
@@ -32438,8 +32438,9 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
                   if (window.__beforeReload !== undefined || document.readyState !== 'complete'
                     || !location.search.includes('shell=drive')
                     || document.querySelector('.ds-state-refresh') || !frame) return null;
-                  const bNav = [...document.querySelectorAll('#ds-nav a.ds-nav-item')]
-                    .find((a) => (a.getAttribute('href') ?? '').includes({json.dumps(fx["dec_rel_b"])}));
+                  const bNav = document.querySelector(
+                    '#ds-nav li[data-key="nav-{fx["dec_rel_b"]}"] a.ds-nav-item'
+                  );
                   return {{
                     navType: performance.getEntriesByType('navigation')[0]?.type ?? null,
                     question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
@@ -32447,7 +32448,7 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
                     enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_rel_b"]}"]').length,
                     receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
-                    bNavHasApplet: (bNav?.getAttribute('href') ?? '').includes('applet='),
+                    bNavHref: bNav && !bNav.closest('[hidden]') ? bNav.getAttribute('href') : null,
                   }};
                 }})()""",
                 f"{name}-rel-after",
@@ -32510,12 +32511,23 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
                     question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
                     frameDec: frame.dataset.appletFrame ?? null,
                     enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    disabledAnswers: document.querySelectorAll('[data-answer="{fx["dec_cross_a"]}"][disabled]').length,
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_cross_b"]}"]').length,
                     modeDisabled: modes.every((b) => b.disabled),
                   }};
                 }})()""",
                 f"{name}-cross-back",
             )
+            action_sel = f'button[data-answer="{fx["dec_cross_a"]}"][disabled]'
+            ax, ay = await _cdp_hit(
+                devtools, session, f"document.querySelector({json.dumps(action_sel)})", f"{name}-cross-action"
+            )
+            await (_cdp_touch if mobile else _cdp_click)(devtools, session, ax, ay)
+            await devtools.evaluate(
+                "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", session
+            )
+            await asyncio.sleep(0.15)
+            cross_back["postsAfterAction"] = len(act_posts)
 
             # 3. Cold ambiguous bare URL without identity never assumes queue head owns literal.
             cold_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_cold']}&applet=/test/sluice-applet.html"
@@ -32630,7 +32642,7 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
             "enabledAnswers": 0,
             "liveBButtons": 0,
             "receipt": got["relAfter"]["receipt"],
-            "bNavHasApplet": False,
+            "bNavHref": f"#/queue/{fx['dec_rel_b']}?drive={fx['d_rel']}",
         }, (name, got["relAfter"])
         assert "Recorded · Half gate" in got["relAfter"]["receipt"], (name, got["relAfter"])
         assert got["autoAfter"] == {
@@ -32642,8 +32654,10 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
             "question": f"Hold outer basin baffle {name}?",
             "frameDec": fx["dec_cross_a"],
             "enabledAnswers": 0,
+            "disabledAnswers": 2,
             "liveBButtons": 0,
             "modeDisabled": True,
+            "postsAfterAction": 0,
         }, (name, got["crossBack"])
         assert got["coldOpen"] == {
             "question": f"Calibrate upper weir float {name}?",
@@ -32690,9 +32704,9 @@ async def test_drive_shell_preserves_multiline_option_detail_and_cost(
             "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
             "const view = { drive: 'ask-relay-mode', asks: {}, pages: {},"
             " links: { 'ask-relay-mode': '#/item/ask-relay-mode' },"
-            " citations: { 'ruling-m1': { id: 'ruling-m1' } } };",
+            " citations: { 'ruling-m1': { id: 'ruling-m1' }, 'ruling-m2': { id: 'ruling-m2' } } };",
             "const citationOf = (id) => view.citations[id] ?? null;",
-            "const laneAliasBase = () => null, readRoute = () => null;",
+            "const laneAliasBase = () => null;",
             "const isUnsupportedRoute = () => false, isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
             "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
             "const cleanLabel = (t, f) => plainLabel(t) || f, formatPrTitle = (t) => t, relative = () => '1m';",
@@ -32704,6 +32718,7 @@ async def test_drive_shell_preserves_multiline_option_detail_and_cost(
             "const previewStore = appletPreview.createPreviewStore();",
             "const route = { page: 'queue', id: 'dec-opt', params: new URLSearchParams() };",
             helpers,
+            fn("readRoute"),
             fn("extractOptionMeta"),
             fn("renderInline"),
             fn("renderFallbackBlocks"),
@@ -32740,14 +32755,18 @@ const dec = {
             detail: 'Mode Direct pipe',
             cost: 'Standard\\n{ask-relay-mode|Relay drive} & <note>',
           },
-          ...opts.slice(3).map((label) => ({ label, detail: `Mode ${label}`, cost: 'Standard' })),
+          { label: 'Batch flush', detail: 'Cap at {ruling-m2|16 frames}', cost: 'Standard' },
+          ...opts.slice(4).map((label) => ({ label, detail: `Mode ${label}`, cost: 'Standard' })),
         ],
       },
     ],
   },
 };
+const smallDec = { ...dec, id: 'dec-small', options: ['Batch flush', 'Archive hold'] };
 const item = { id: dec.id, kind: 'decision', title: dec.title, options: opts };
-const decisionOf = () => dec;
+const smallItem = { id: smallDec.id, kind: 'decision', title: smallDec.title, options: smallDec.options };
+const decs = { 'dec-opt': dec, 'dec-small': smallDec };
+const decisionOf = (id) => decs[id] ?? dec;
 const openQueueItems = () => [item];
 const uiFor = (_id, _opts, rec) => ({
   focused: rec, filter: '', showAll: true, compared: new Set(), askOpen: false, leadCite: null,
@@ -32758,12 +32777,14 @@ const ctx = { item, index: 0, total: 1, fromQueue: true, expandPage: false };
 const cardHtml = renderDecisionCard(ctx);
 activePreview = appletPreview.parseAppletUrl('./relay-applet.html');
 const previewHtml = renderDecisionCard(ctx);
+const smallHtml = renderDecisionCard({ ...ctx, item: smallItem });
 const [spotHtml, drawerRest = ''] = previewHtml.split('<details class="preview-option-drawer"');
 const drawerHtml = drawerRest.split('</details>')[0];
 console.log(JSON.stringify({
   cardHtml,
   spotHtml,
   drawerHtml,
+  smallHtml,
   labelOnly: plainLabel('Banner title\\nHidden line'),
   leadOnly: renderInline('Lead summary\\nHidden line', { id: 'dec-opt', cite: null }),
   citeOnly: renderInline('See {ruling-m1|92 MiB}'),
@@ -32792,7 +32813,7 @@ console.log(JSON.stringify({
     ]
     assert 'data-value="Warm relay"' in card
 
-    spot, drawer = got["spotHtml"], got["drawerHtml"]
+    spot, drawer, small = got["spotHtml"], got["drawerHtml"], got["smallHtml"]
     assert re.findall(r'<h1 class="ds-question">(.*?)</h1>', spot, re.S) == ["Choose relay mode"]
     assert '<span class="choice-detail">Primary relay Delay: 7 s</span>' in spot
     assert '<span class="choice-cost"><strong>Costs:</strong> Buffer pool 48 MiB</span>' in spot
@@ -32807,8 +32828,19 @@ console.log(JSON.stringify({
     assert '<span class="choice-cost"><strong>Costs:</strong> Spool file 92 MiB</span>' in drawer
     assert '<span class="choice-cost"><strong>Costs:</strong> Standard Relay drive &amp; &lt;note&gt;</span>' in drawer
     assert 'data-value="Cold spool"' in drawer
-    assert "cite-link" not in spot and "cite-link" not in drawer
-    assert "ds-evidence-link" not in spot and "ds-evidence-link" not in drawer
+    choice_btns = re.findall(
+        r'<button type="button" class="choice preview-choice\b[^>]*>.*?</button>',
+        spot + drawer + small,
+        re.S,
+    )
+    assert len(choice_btns) == 9
+    assert all("cite-link" not in btn and "ds-evidence-link" not in btn for btn in choice_btns)
+    assert '<div class="preview-choice-refs"' in spot and 'data-cite-id="ruling-m1"' in spot
+    assert "ds-evidence-link" not in spot
+    assert drawer.count('class="preview-choice-refs"') == 4
+    assert 'data-cite-id="ruling-m2"' in drawer and ">16 frames</button>" in drawer
+    assert 'class="ds-evidence-link"' in drawer and 'href="#/item/ask-relay-mode">Relay drive</a>' in drawer
+    assert small.count('class="preview-choice-item"') == 1 and small.count('class="preview-choice-refs"') == 1
     assert got["labelOnly"] == "Banner title"
     assert got["leadOnly"] == "Lead summary"
     assert 'class="cite-link"' in got["citeOnly"] and 'data-cite-id="ruling-m1"' in got["citeOnly"]
@@ -32824,6 +32856,20 @@ console.log(JSON.stringify({
     drive = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-relay-mode", "channel": None})
     daemon.submit("task", drive, {"brief": "Compare relay queue modes", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Confirm fallback mode",
+                "blocks": [
+                    {"kind": "text", "text": "Fallback timing check."},
+                    {"kind": "options", "options": [{"label": "Keep fallback"}, {"label": "Drop fallback"}]},
+                ],
+            }
+        },
+    )
+    fallback_id = f"dec-{daemon.state.seq}"
     relay_doc = {
         "title": "Choose relay mode\nHidden subtitle",
         "blocks": [
@@ -32852,7 +32898,11 @@ console.log(JSON.stringify({
                         "detail": "Mode Direct pipe",
                         "cost": f"Standard\n{{{drive}|Relay drive}} & <note>",
                     },
-                    {"label": "Batch flush", "detail": "Mode Batch flush", "cost": "Standard"},
+                    {
+                        "label": "Batch flush",
+                        "detail": f"Cap at {{ruling-m2|16 frames}} per {{{fallback_id}|fallback mode}}",
+                        "cost": "Standard",
+                    },
                     {"label": "Split shard", "detail": "Mode Split shard", "cost": "Standard"},
                     {"label": "Archive hold", "detail": "Mode Archive hold", "cost": "Standard"},
                 ],
@@ -32870,7 +32920,15 @@ console.log(JSON.stringify({
                 scope="relay-spool",
                 at=now + 1.0,
                 source="note-m1",
-            )
+            ),
+            Ruling(
+                id="ruling-m2",
+                wait=None,
+                words="Single-line batch cap stays at 16 frames.",
+                scope="relay-batch",
+                at=now + 2.0,
+                source="note-m2",
+            ),
         )
     )
 
@@ -32899,6 +32957,16 @@ console.log(JSON.stringify({
       document.querySelector('.preview-option-drawer > summary').click();
       await raf2();
       const interactive = 'button, a, input, select, textarea, [tabindex]';
+      const readRefs = (el) => {
+        const sib = el?.nextElementSibling;
+        if (!sib?.classList.contains('preview-choice-refs')) return [];
+        return [...sib.querySelectorAll('.cite-link, .ds-evidence-link')].map((n) => ({
+          tag: n.tagName,
+          citeId: n.dataset.citeId ?? null,
+          href: n.getAttribute('href') ?? null,
+          text: n.textContent?.trim() ?? '',
+        }));
+      };
       const readChoice = (el) => el ? {
         value: el.dataset.value ?? null,
         label: el.querySelector('.choice-label')?.textContent?.trim() ?? null,
@@ -32906,33 +32974,56 @@ console.log(JSON.stringify({
         detail: el.querySelector('.choice-detail')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
         cost: el.querySelector('.choice-cost')?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
         nestedInteractive: el.querySelectorAll(interactive).length,
+        refs: readRefs(el),
       } : null;
       const spotChoices = [...document.querySelectorAll('.preview-spotlight button.preview-choice')];
       const drawerChoices = [...document.querySelectorAll('.preview-drawer-list button.preview-choice')];
       const drawerItems = [...document.querySelectorAll('.preview-drawer-item')];
-      const citeSel = [
-        '.preview-spotlight .cite-link',
-        '.preview-spotlight .ds-evidence-link',
-        '.preview-drawer-list .cite-link',
-        '.preview-drawer-list .ds-evidence-link',
-      ].join(', ');
       const choiceIn = (root, val) => document.querySelector(`${root} button.preview-choice[data-value="${val}"]`);
-      document.documentElement.dataset.probe = JSON.stringify({
+      const warmSpotEl = choiceIn('.preview-spotlight', 'Warm relay');
+      const initial = {
         question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
         drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
         spotCount: spotChoices.length,
         drawerCount: drawerChoices.length,
+        spotWrap: warmSpotEl?.parentElement?.className ?? '',
+        spotItemChildren: [...(warmSpotEl?.parentElement?.children ?? [])].map(
+          (c) => `${c.tagName}:${c.dataset.value ?? c.className}`,
+        ),
         drawerItemChildren: drawerItems.map((el) => (
-          [...el.children].map((c) => `${c.tagName}:${c.dataset.value ?? ''}`)
+          [...el.children].map((c) => `${c.tagName}:${c.dataset.value ?? c.className}`)
         )),
         nestedInChoices: [...spotChoices, ...drawerChoices].reduce(
           (n, el) => n + el.querySelectorAll(interactive).length, 0,
         ),
-        choiceAreaCites: document.querySelectorAll(citeSel).length,
-        warmSpot: readChoice(choiceIn('.preview-spotlight', 'Warm relay')),
+        warmSpot: readChoice(warmSpotEl),
         coldDrawer: readChoice(choiceIn('.preview-drawer-list', 'Cold spool')),
         directDrawer: readChoice(choiceIn('.preview-drawer-list', 'Direct pipe')),
-      });
+        batchDrawer: readChoice(choiceIn('.preview-drawer-list', 'Batch flush')),
+        splitDrawer: readChoice(choiceIn('.preview-drawer-list', 'Split shard')),
+      };
+      const batchRefs = choiceIn('.preview-drawer-list', 'Batch flush').nextElementSibling;
+      batchRefs.querySelector('.cite-link[data-cite-id="ruling-m2"]').click();
+      await raf2();
+      const pop = document.querySelector('#cite-popover');
+      const afterCite = {
+        open: Boolean(pop && !pop.hidden),
+        words: pop?.querySelector('.cite-words')?.textContent?.trim() ?? null,
+        chosen: document.querySelectorAll('.preview-choice.chosen').length,
+        receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
+      };
+      batchRefs.querySelector('a.ds-evidence-link').click();
+      await waitFor(
+        () => (document.querySelector('.ds-question')?.textContent?.trim() ?? '') === 'Confirm fallback mode',
+        'routed',
+      );
+      await raf2();
+      const afterRoute = {
+        hash: location.hash,
+        question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        citeOpen: Boolean(document.querySelector('#cite-popover') && !document.querySelector('#cite-popover').hidden),
+      };
+      document.documentElement.dataset.probe = JSON.stringify({ ...initial, afterCite, afterRoute });
     })()"""
     try:
         dom, _ = await picture.capture(
@@ -32957,16 +33048,17 @@ console.log(JSON.stringify({
         "drawerOpen": True,
         "spotCount": 1,
         "drawerCount": 6,
+        "spotWrap": "preview-choice-item",
+        "spotItemChildren": ["BUTTON:Warm relay", "DIV:preview-choice-refs"],
         "drawerItemChildren": [
-            ["BUTTON:Warm relay"],
-            ["BUTTON:Cold spool"],
-            ["BUTTON:Direct pipe"],
-            ["BUTTON:Batch flush"],
+            ["BUTTON:Warm relay", "DIV:preview-choice-refs"],
+            ["BUTTON:Cold spool", "DIV:preview-choice-refs"],
+            ["BUTTON:Direct pipe", "DIV:preview-choice-refs"],
+            ["BUTTON:Batch flush", "DIV:preview-choice-refs"],
             ["BUTTON:Split shard"],
             ["BUTTON:Archive hold"],
         ],
         "nestedInChoices": 0,
-        "choiceAreaCites": 0,
         "warmSpot": {
             "value": "Warm relay",
             "label": "Warm relay",
@@ -32974,6 +33066,7 @@ console.log(JSON.stringify({
             "detail": "Primary relay Delay: 7 s",
             "cost": "Costs: Buffer pool 48 MiB",
             "nestedInteractive": 0,
+            "refs": [{"tag": "BUTTON", "citeId": "ruling-m1", "href": None, "text": "latency"}],
         },
         "coldDrawer": {
             "value": "Cold spool",
@@ -32982,6 +33075,7 @@ console.log(JSON.stringify({
             "detail": "Disk queue Delay: 19 s",
             "cost": "Costs: Spool file 92 MiB",
             "nestedInteractive": 0,
+            "refs": [{"tag": "BUTTON", "citeId": "ruling-m1", "href": None, "text": "92 MiB"}],
         },
         "directDrawer": {
             "value": "Direct pipe",
@@ -32990,5 +33084,40 @@ console.log(JSON.stringify({
             "detail": "Mode Direct pipe",
             "cost": "Costs: Standard Relay drive & <note>",
             "nestedInteractive": 0,
+            "refs": [{"tag": "A", "citeId": None, "href": f"/#/item/{drive}", "text": "Relay drive"}],
+        },
+        "batchDrawer": {
+            "value": "Batch flush",
+            "label": "Batch flush",
+            "rec": None,
+            "detail": "Cap at 16 frames per fallback mode",
+            "cost": "Costs: Standard",
+            "nestedInteractive": 0,
+            "refs": [
+                {"tag": "BUTTON", "citeId": "ruling-m2", "href": None, "text": "16 frames"},
+                {"tag": "A", "citeId": None, "href": f"#/queue/{fallback_id}", "text": "fallback mode"},
+            ],
+        },
+        "splitDrawer": {
+            "value": "Split shard",
+            "label": "Split shard",
+            "rec": None,
+            "detail": "Mode Split shard",
+            "cost": "Costs: Standard",
+            "nestedInteractive": 0,
+            "refs": [],
+        },
+        "afterCite": {
+            "open": True,
+            "words": "Single-line batch cap stays at 16 frames.",
+            "chosen": 0,
+            "receipt": "",
+        },
+        "afterRoute": {
+            "hash": f"#/queue/{fallback_id}?drive={drive}",
+            "question": "Confirm fallback mode",
+            "citeOpen": False,
         },
     }
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
+    assert daemon.state[fallback_id].open is True and daemon.state[fallback_id].answer is None
