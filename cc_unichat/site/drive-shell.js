@@ -2244,7 +2244,7 @@ function renderInline(text, lead = null, refsOnly = false) {
     const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : '';
     if (!parsed && refsOnly) return '';
     const html = parsed
-      ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}">${esc(label)}</a>`
+      ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, target, href, label) : nextKey('evidence-link', target, href, label))}" href="${esc(href)}">${esc(label)}</a>`
       : esc(label);
     tokens.push(html);
     return `\u0000${tokens.length - 1}\u0000`;

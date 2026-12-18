@@ -28499,7 +28499,7 @@ console.log(JSON.stringify({
     )
     expected_pos_lead_html = (
         '<p class="ds-diff" data-key="lead-diff-dec-pos">Warm cache: 4 ms per '
-        '<a class="ds-evidence-link" data-key="lead-link:dec-pos:#/item/ruling-1:warm benchmark:0" '
+        '<a class="ds-evidence-link" data-key="lead-link:dec-pos:ruling-1:#/item/ruling-1:warm benchmark:0" '
         'href="#/item/ruling-1">warm benchmark</a></p>'
     )
     assert got["posOriginalHtml"] == expected_pos_lead_html + expected_pos_html
@@ -35915,3 +35915,336 @@ async def test_drive_shell_phone_wraps_comparison_facts_and_sizes_compare_contro
     assert got["cardWidth"] <= 190, got
     assert got["cardContained"] is True, got
     assert got["overflowX"] <= 1, got
+
+
+@pytest.mark.anyio
+async def test_drive_shell_preserves_focused_link_across_alias_insert_and_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    def make_view(*, early_lead: bool = False, early_opt: bool = False, applet_url: str = "") -> dict[str, Any]:
+        lead = (
+            "See {alias-early|Buoy schedule} and {alias-kept|Buoy schedule} before confirming."
+            if early_lead
+            else "Compare {alias-kept|Buoy schedule} before confirming."
+        )
+        opt_detail = "Match {alias-early|Buoy schedule} first." if early_opt else "Keep steady harbor cadence."
+        main_opts = ["Steady pulse", "Double blink"]
+        dest_opts = ["Keep spacing", "Widen lane"]
+        main_doc = {
+            "title": "Choose beacon flash interval?",
+            "blocks": [
+                {"kind": "text", "text": lead},
+                {
+                    "kind": "options",
+                    "recommended": "Steady pulse",
+                    "options": [
+                        {"label": "Steady pulse", "detail": opt_detail, "cost": "Check {alias-kept|Buoy schedule}."},
+                        {"label": "Double blink", "detail": "Flash twice per minute."},
+                    ],
+                },
+            ],
+        }
+        dest_doc = {
+            "title": "Confirm harbor buoy spacing?",
+            "blocks": [{"kind": "options", "options": [{"label": o} for o in dest_opts]}],
+        }
+        return {
+            "drive": "d1",
+            "drives": [{"id": "d1", "title": "Harbor beacon"}],
+            "queue": [
+                {
+                    "id": "dec-main",
+                    "kind": "decision",
+                    "title": "Choose beacon flash interval?",
+                    "options": main_opts,
+                    "applet": applet_url,
+                },
+                {
+                    "id": "dec-dest",
+                    "kind": "decision",
+                    "title": "Confirm harbor buoy spacing?",
+                    "options": dest_opts,
+                },
+            ],
+            "decisions": {
+                "dec-main": {
+                    "id": "dec-main",
+                    "open": True,
+                    "title": "Choose beacon flash interval?",
+                    "options": main_opts,
+                    "applet": applet_url,
+                    "doc": main_doc,
+                },
+                "dec-dest": {
+                    "id": "dec-dest",
+                    "open": True,
+                    "title": "Confirm harbor buoy spacing?",
+                    "options": dest_opts,
+                    "doc": dest_doc,
+                },
+            },
+            "changes": {},
+            "citations": {},
+            "pages": {},
+            "asks": {},
+            "tasks": {},
+            "runs": [],
+            "lanes": [],
+            "priorities": [],
+            "links": {
+                "alias-early": "#/queue/dec-dest",
+                "alias-kept": "#/queue/dec-dest",
+            },
+        }
+
+    streams: list[asyncio.StreamWriter] = []
+    state: dict[str, Any] = {"seq": 1, "view": make_view()}
+
+    def sse_frame() -> bytes:
+        payload = json.dumps({"seq": state["seq"], "assets": web.ASSETS, "history": [], "view": state["view"]})
+        return f"id: {state['seq']}\ndata: {payload}\n\n".encode()
+
+    async def push(next_view: dict[str, Any]) -> None:
+        state["view"] = next_view
+        state["seq"] += 1
+        frame = sse_frame()
+        for w in list(streams):
+            if w.is_closing():
+                streams.remove(w)
+                continue
+            try:
+                w.write(frame)
+                await w.drain()
+            except OSError:
+                streams.remove(w)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError):
+            writer.close()
+            return
+        parts = head.split(b"\r\n", 1)[0].decode("latin1").split()
+        path = (parts[1] if len(parts) >= 2 else "/").split("?", 1)[0]
+        if path == "/stream":
+            streams.append(writer)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+            )
+            writer.write(sse_frame())
+            await writer.drain()
+            try:
+                await reader.read()
+            except OSError:
+                pass
+            finally:
+                if writer in streams:
+                    streams.remove(writer)
+                writer.close()
+            return
+        static = {
+            "/app.css": "text/css; charset=utf-8",
+            "/drive-shell.css": "text/css; charset=utf-8",
+            "/drive-shell.js": "text/javascript; charset=utf-8",
+            "/applet-preview.js": "text/javascript; charset=utf-8",
+        }
+        if path == "/":
+            body = (
+                (web.SITE / "index.html")
+                .read_text()
+                .replace("{{token}}", "t")
+                .replace("{{assets}}", web.ASSETS)
+                .encode()
+            )
+            ctype = "text/html; charset=utf-8"
+        elif path == "/applet.html":
+            body, ctype = b"<!doctype html><title>Applet</title><p>Applet</p>", "text/html; charset=utf-8"
+        elif path in static:
+            body, ctype = (web.SITE / path.lstrip("/")).read_bytes(), static[path]
+        else:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        hdr = f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        writer.write(hdr.encode() + body)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    app_url = f"{base}applet.html"
+    state["view"] = make_view(applet_url=app_url)
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_alias_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+        async def send_enter() -> None:
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+
+        async def check_alias_cycle(
+            name: str,
+            selector: str,
+            on_insert: Callable[[], Awaitable[None]],
+            on_remove: Callable[[], Awaitable[None]],
+        ) -> dict[str, Any]:
+            await _cdp_poll(
+                devtools,
+                session,
+                '!document.querySelector("[data-retry-stream]") && !document.querySelector(".ds-state-refresh")'
+                f" && document.querySelectorAll({json.dumps(selector)}).length === 1",
+                f"{name}-init",
+            )
+            before = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const el = document.querySelector({json.dumps(selector)});
+                  el.scrollIntoView({{ block: 'center' }});
+                  el.focus({{ preventScroll: true }});
+                  window.__keptAliasLink = el;
+                  return {{
+                    focused: document.activeElement === el,
+                    connected: el.isConnected,
+                    key: el.getAttribute('data-key'),
+                    href: el.getAttribute('href'),
+                    text: el.textContent,
+                  }};
+                }})()""",
+                session,
+            )
+            await on_insert()
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelectorAll({json.dumps(selector)}).length === 2",
+                f"{name}-inserted",
+            )
+            inserted = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const links = [...document.querySelectorAll({json.dumps(selector)})];
+                  return {{
+                    count: links.length,
+                    hrefs: links.map((a) => a.getAttribute('href')),
+                    texts: links.map((a) => a.textContent),
+                    keys: links.map((a) => a.getAttribute('data-key')),
+                    firstIsKept: links[0] === window.__keptAliasLink,
+                    secondIsKept: links[1] === window.__keptAliasLink,
+                    connected: Boolean(window.__keptAliasLink?.isConnected),
+                    stillActive: document.activeElement === window.__keptAliasLink,
+                  }};
+                }})()""",
+                session,
+            )
+            await on_remove()
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelectorAll({json.dumps(selector)}).length === 1",
+                f"{name}-removed",
+            )
+            removed = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const links = [...document.querySelectorAll({json.dumps(selector)})];
+                  return {{
+                    count: links.length,
+                    hrefs: links.map((a) => a.getAttribute('href')),
+                    texts: links.map((a) => a.textContent),
+                    keys: links.map((a) => a.getAttribute('data-key')),
+                    survivingIsKept: links[0] === window.__keptAliasLink,
+                    connected: Boolean(window.__keptAliasLink?.isConnected),
+                    stillActive: document.activeElement === window.__keptAliasLink,
+                  }};
+                }})()""",
+                session,
+            )
+            await send_enter()
+            await _cdp_poll(
+                devtools,
+                session,
+                'location.hash === "#/queue/dec-dest?drive=d1"'
+                ' && document.querySelector(".ds-question")?.textContent?.trim() === "Confirm harbor buoy spacing?"',
+                f"{name}-enter",
+            )
+            navigated = await devtools.evaluate(
+                "({ hash: location.hash,"
+                " question: document.querySelector('.ds-question')?.textContent?.trim() ?? '' })",
+                session,
+            )
+            return {"before": before, "inserted": inserted, "removed": removed, "navigated": navigated}
+
+        lead_res = await check_alias_cycle(
+            "lead-link",
+            ".ds-lead .ds-diff a.ds-evidence-link",
+            lambda: push(make_view(early_lead=True, applet_url=app_url)),
+            lambda: push(make_view(early_lead=False, applet_url=app_url)),
+        )
+        await devtools.evaluate('location.hash = "#/queue/dec-main?drive=d1&applet=auto";', session)
+        evidence_res = await check_alias_cycle(
+            "evidence-link",
+            ".preview-choice-refs a.ds-evidence-link",
+            lambda: push(make_view(early_opt=True, applet_url=app_url)),
+            lambda: push(make_view(early_opt=False, applet_url=app_url)),
+        )
+        return json.dumps({"lead": lead_res, "evidence": evidence_res}), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_alias_focus)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/dec-main?drive=d1",
+            tmp_path / "alias-target-focus",
+            size=(1280, 720),
+        )
+    finally:
+        for w in list(streams):
+            w.close()
+        server.close()
+
+    got = json.loads(probe)
+    for kind, key_prefix in (("lead", "lead-link"), ("evidence", "evidence-link")):
+        row = got[kind]
+        assert row["before"]["focused"] is True, row
+        assert row["before"]["connected"] is True, row
+        assert row["before"]["href"] == "#/queue/dec-dest", row
+        assert row["before"]["text"] == "Buoy schedule", row
+        assert key_prefix in row["before"]["key"] and "alias-kept" in row["before"]["key"], row
+
+        ins = row["inserted"]
+        assert ins["count"] == 2, row
+        assert ins["hrefs"] == ["#/queue/dec-dest", "#/queue/dec-dest"], row
+        assert ins["texts"] == ["Buoy schedule", "Buoy schedule"], row
+        assert ins["keys"][0] != ins["keys"][1], row
+        assert "alias-early" in ins["keys"][0] and ins["keys"][1] == row["before"]["key"], row
+        assert ins["firstIsKept"] is False and ins["secondIsKept"] is True, row
+        assert ins["connected"] is True and ins["stillActive"] is True, row
+
+        rem = row["removed"]
+        assert rem["count"] == 1, row
+        assert rem["hrefs"] == ["#/queue/dec-dest"], row
+        assert rem["texts"] == ["Buoy schedule"], row
+        assert rem["keys"] == [row["before"]["key"]], row
+        assert rem["survivingIsKept"] is True, row
+        assert rem["connected"] is True and rem["stillActive"] is True, row
+
+        assert row["navigated"] == {
+            "hash": "#/queue/dec-dest?drive=d1",
+            "question": "Confirm harbor buoy spacing?",
+        }, row
