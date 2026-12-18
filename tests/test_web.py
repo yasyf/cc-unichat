@@ -22019,7 +22019,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
         await devtools.evaluate(
             "window.__inst = 2;"
             " navigator.locks?.request('preview-missing-back', () => new Promise(() => {})).catch(() => {});"
-            " history.forward(); true",
+            " requestAnimationFrame(() => history.forward()); true",
             session,
         )
         await _cdp_poll(
@@ -32438,8 +32438,9 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
                   if (window.__beforeReload !== undefined || document.readyState !== 'complete'
                     || !location.search.includes('shell=drive')
                     || document.querySelector('.ds-state-refresh') || !frame) return null;
-                  const bNav = [...document.querySelectorAll('#ds-nav a.ds-nav-item')]
-                    .find((a) => (a.getAttribute('href') ?? '').includes({json.dumps(fx["dec_rel_b"])}));
+                  const bNav = document.querySelector(
+                    '#ds-nav li[data-key="nav-{fx["dec_rel_b"]}"] a.ds-nav-item'
+                  );
                   return {{
                     navType: performance.getEntriesByType('navigation')[0]?.type ?? null,
                     question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
@@ -32447,7 +32448,7 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
                     enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_rel_b"]}"]').length,
                     receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
-                    bNavHasApplet: (bNav?.getAttribute('href') ?? '').includes('applet='),
+                    bNavHref: bNav && !bNav.closest('[hidden]') ? bNav.getAttribute('href') : null,
                   }};
                 }})()""",
                 f"{name}-rel-after",
@@ -32510,12 +32511,23 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
                     question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
                     frameDec: frame.dataset.appletFrame ?? null,
                     enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    disabledAnswers: document.querySelectorAll('[data-answer="{fx["dec_cross_a"]}"][disabled]').length,
                     liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_cross_b"]}"]').length,
                     modeDisabled: modes.every((b) => b.disabled),
                   }};
                 }})()""",
                 f"{name}-cross-back",
             )
+            action_sel = f'button[data-answer="{fx["dec_cross_a"]}"][disabled]'
+            ax, ay = await _cdp_hit(
+                devtools, session, f"document.querySelector({json.dumps(action_sel)})", f"{name}-cross-action"
+            )
+            await (_cdp_touch if mobile else _cdp_click)(devtools, session, ax, ay)
+            await devtools.evaluate(
+                "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", session
+            )
+            await asyncio.sleep(0.15)
+            cross_back["postsAfterAction"] = len(act_posts)
 
             # 3. Cold ambiguous bare URL without identity never assumes queue head owns literal.
             cold_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_cold']}&applet=/test/sluice-applet.html"
@@ -32630,7 +32642,7 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
             "enabledAnswers": 0,
             "liveBButtons": 0,
             "receipt": got["relAfter"]["receipt"],
-            "bNavHasApplet": False,
+            "bNavHref": f"#/queue/{fx['dec_rel_b']}?drive={fx['d_rel']}",
         }, (name, got["relAfter"])
         assert "Recorded · Half gate" in got["relAfter"]["receipt"], (name, got["relAfter"])
         assert got["autoAfter"] == {
@@ -32642,8 +32654,10 @@ async def test_drive_shell_literal_applet_binds_entry_decision_across_reload_and
             "question": f"Hold outer basin baffle {name}?",
             "frameDec": fx["dec_cross_a"],
             "enabledAnswers": 0,
+            "disabledAnswers": 2,
             "liveBButtons": 0,
             "modeDisabled": True,
+            "postsAfterAction": 0,
         }, (name, got["crossBack"])
         assert got["coldOpen"] == {
             "question": f"Calibrate upper weir float {name}?",
