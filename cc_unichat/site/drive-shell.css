@@ -840,6 +840,69 @@ html[data-shell="drive"] .app-shell {
   overflow-wrap: anywhere;
 }
 
+.ds-evidence-stale {
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #e7cd97;
+  background: #fef7ea;
+  color: #6d4c14;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ds-details > .ds-evidence-stale {
+  margin-top: 0;
+}
+
+.ds-evidence-stale.loading {
+  border-color: var(--line);
+  background: #f5f7f3;
+  color: var(--muted);
+}
+
+.ds-evidence-stale.error {
+  border-color: #e3b8ad;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ds-detail-fold.stale,
+.preview-original.stale {
+  border-color: #e7cd97;
+}
+
+.ds-detail-fold.error,
+.preview-original.error {
+  border-color: #e3b8ad;
+}
+
+.ds-detail-fold.stale > summary::after,
+.preview-original.stale > summary::after,
+.ds-detail-fold.error > summary::after,
+.preview-original.error > summary::after {
+  content: 'May be outdated';
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid #e7cd97;
+  background: #fef7ea;
+  color: #6d4c14;
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.ds-detail-fold.error > summary::after,
+.preview-original.error > summary::after {
+  content: 'Unavailable';
+  border-color: #e3b8ad;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .ds-evidence-link {
   color: var(--accent);
   text-decoration: underline;
