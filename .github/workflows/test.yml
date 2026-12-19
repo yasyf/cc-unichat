@@ -64,7 +64,9 @@ jobs:
       matrix:
         include:
           - shard: web
-            paths: tests/test_web.py
+            paths: "tests/test_web.py -k 'not drive_shell'"
+          - shard: drive-shell
+            paths: tests/test_web.py -k drive_shell
           - shard: rest
             paths: tests --ignore=tests/test_web.py
     name: macos (${{ matrix.shard }})
