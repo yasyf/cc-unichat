@@ -115,12 +115,21 @@ def quiet_meta(monkeypatch: pytest.MonkeyPatch) -> None:
 class SharedChrome:
     """One Chrome for the session, on its own loop and thread, launched by the first capture that needs it."""
 
-    def __init__(self, launch: Callable[..., Coroutine[Any, Any, tuple[str, bytes]]], profile: Path) -> None:
-        self.launch, self.profile = launch, profile
+    def __init__(
+        self,
+        launch: Callable[..., Coroutine[Any, Any, tuple[str, bytes]]],
+        profile: Path,
+        *,
+        grace: float = 5,
+        timeout: float = 30,
+    ) -> None:
+        self.launch, self.profile, self.grace, self.timeout = launch, profile, grace, timeout
         self.loop, self.stop = asyncio.new_event_loop(), asyncio.Event()
         self.ready: concurrent.futures.Future[picture.DevTools] = concurrent.futures.Future()
         self.launched: concurrent.futures.Future[tuple[str, bytes]] | None = None
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.task: asyncio.Task[tuple[str, bytes]] | None = None
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
 
     async def on[T](self, work: Coroutine[Any, Any, T]) -> T:
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, self.loop))
@@ -133,13 +142,15 @@ class SharedChrome:
             await self.stop.wait()
             return "", b""
 
+        async def run() -> tuple[str, bytes]:
+            self.task = asyncio.current_task()
+            return await self.launch("about:blank", self.profile)
+
         with pytest.MonkeyPatch.context() as patch:
             if (launched := self.launched) is None:
                 patch.setattr(picture, "drive", park)
                 patch.setattr(picture, "CHROME_SECONDS", None)
-                launched = self.launched = asyncio.run_coroutine_threadsafe(
-                    self.launch("about:blank", self.profile), self.loop
-                )
+                launched = self.launched = asyncio.run_coroutine_threadsafe(run(), self.loop)
             done = (asyncio.wrap_future(self.ready), asyncio.wrap_future(launched))
             await asyncio.wait(done, return_when=asyncio.FIRST_COMPLETED)
         if not self.ready.done():
@@ -170,11 +181,29 @@ class SharedChrome:
             async with asyncio.timeout(10):
                 await self.on(devtools.call("Target.disposeBrowserContext", {"browserContextId": context}))
 
+    async def shutdown(self) -> None:
+        self.stop.set()
+        if (task := self.task) is None:
+            return
+        done, _ = await asyncio.wait({task}, timeout=self.grace)
+        if not done:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            return
+        task.result()
+
     def close(self) -> None:
-        if self.launched is not None:
-            self.loop.call_soon_threadsafe(self.stop.set)
-            self.launched.result(timeout=30)
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        try:
+            if self.launched is not None:
+                asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result(timeout=self.timeout)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=self.timeout)
+            if not self.thread.is_alive():
+                self.loop.close()
+        if self.thread.is_alive():
+            raise TimeoutError("SharedChrome event loop thread did not stop")
 
 
 class Tab:
