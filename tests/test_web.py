@@ -35978,6 +35978,239 @@ console.log(JSON.stringify({
 
 
 @pytest.mark.anyio
+async def test_drive_shell_preserves_recommendation_choice_focus_on_citation_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_505.0
+    cite_id = "ruling-kiln-cap"
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/kiln-damper", {"text": "Kiln damper cycle"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-kiln-damper", "channel": None})
+    daemon.submit("task", drive, {"brief": "Compare kiln damper schedules", "needs": {"node": "work"}})
+    kiln_doc = {
+        "title": "Choose kiln damper schedule",
+        "blocks": [
+            {"kind": "text", "text": "Pick one cooling schedule for the upper flue."},
+            {
+                "kind": "options",
+                "recommended": "Slow vent",
+                "reason": f"Hold {{{cite_id}|flue curve}} steady",
+                "options": [
+                    {"label": "Slow vent", "detail": "Gradual flue draw", "cost": "Adds 18 min"},
+                    {"label": "Brisk purge", "detail": "Wide damper opening", "cost": "Higher draft"},
+                    {"label": "Staged hold", "detail": "Two step cool", "cost": "Extra sensor"},
+                    {"label": "Night soak", "detail": "Closed flue rest", "cost": "Longer turn"},
+                    {"label": "Bypass fan", "detail": "Side duct assist", "cost": "Fan power"},
+                    {"label": "Manual latch", "detail": "Pin stop check", "cost": "Manual turn"},
+                ],
+            },
+        ],
+    }
+    daemon.submit("decide", drive, {"doc": kiln_doc})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    cite_held, release_cite, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cite_deltas: list[dict[str, Any]] = []
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wait_gate(reader: asyncio.StreamReader, gate: asyncio.Event) -> bool:
+        eof = asyncio.create_task(reader.read(1))
+        done_wait = asyncio.create_task(finish.wait())
+        gate_wait = asyncio.create_task(gate.wait())
+        try:
+            done, _ = await asyncio.wait({eof, done_wait, gate_wait}, return_when=asyncio.FIRST_COMPLETED)
+            return gate_wait in done and not eof.done() and not finish.is_set()
+        finally:
+            for task in (eof, done_wait, gate_wait):
+                task.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        if f"drive={drive}" not in query or cite_held.is_set():
+            await orig_stream(reader, writer, after, query)
+            return
+        first_view = web.project(daemon.state, daemon.now(), drive)
+        first_shown = web.fingerprints(first_view)
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+            + channel.snapshot(first_view, after)
+        )
+        daemon.finish(
+            daemon.state.put(
+                Ruling(
+                    id=cite_id,
+                    wait=None,
+                    words="Upper flue damper stays under 42 degrees during soak.",
+                    scope="kiln-damper",
+                    at=now + 1.0,
+                    source="note-kiln-cap",
+                )
+            )
+        )
+        next_view = web.project(daemon.state, daemon.now(), drive)
+        delta = web.diff_view(first_shown, web.fingerprints(next_view), next_view)
+        cite_deltas.append(delta)
+        cite_held.set()
+        await writer.drain()
+        if await wait_gate(reader, release_cite):
+            delta_seq = daemon.state.seq + 1
+            payload = {"seq": delta_seq, "view": delta, "news": [], "moments": []}
+            writer.write(f"id: {delta_seq}\ndata: {json.dumps(payload, default=sorted)}\n\n".encode())
+            await writer.drain()
+            await wait_gate(reader, finish)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/kiln-applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>Kiln applet</body></html>", "text/html")
+        if path == "/test/release-cite":
+            release_cite.set()
+            return 200, picture.response(200, b'{"released":true}', "application/json")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait = f"""(async () => {{
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      const isVisible = (el) => {{
+        if (!el || !el.isConnected) return false;
+        if (typeof el.checkVisibility === 'function'
+            && !el.checkVisibility({{ opacityProperty: true, visibilityProperty: true }})) {{
+          return false;
+        }}
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }};
+      await window.__ccuReady();
+      const recSel = '.preview-spotlight button.preview-choice[data-value="Slow vent"]';
+      const citeSel = '.preview-spotlight .preview-choice-refs .cite-link[data-cite-id={json.dumps(cite_id)}]';
+      await waitFor(() => Boolean(document.querySelector('iframe.applet-frame')), 'applet');
+      await waitFor(() => Boolean(document.querySelector(recSel)), 'rec-choice');
+      const recBtn = document.querySelector(recSel);
+      const wrapBefore = recBtn.parentElement;
+      recBtn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+      await raf2();
+      recBtn.focus({{ preventScroll: true }});
+      await raf2();
+      const before = {{
+        drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+        spotChoices: document.querySelectorAll('.preview-spotlight button.preview-choice').length,
+        wrapClass: wrapBefore?.className ?? '',
+        focused: document.activeElement === recBtn,
+        connected: recBtn.isConnected,
+        disabled: recBtn.disabled,
+        recText: recBtn.querySelector('.recommendation')?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
+        refsCount: document.querySelectorAll('.preview-choice-refs').length,
+        citeCount: document.querySelectorAll('[data-cite-id]').length,
+        recRefsCount: wrapBefore ? wrapBefore.querySelectorAll('.preview-choice-refs').length : -1,
+      }};
+      const released = await fetch('/test/release-cite');
+      if (!released.ok) throw new Error(`release:${{released.status}}`);
+      await waitFor(() => isVisible(document.querySelector(citeSel)), 'cite-resolved');
+      await raf2();
+      const sib = recBtn.nextElementSibling;
+      const spotRefs = sib?.classList.contains('preview-choice-refs')
+        ? [...sib.querySelectorAll('.cite-link, .ds-evidence-link')].map((el) => ({{
+          tag: el.tagName,
+          citeId: el.dataset.citeId ?? null,
+          text: el.textContent?.trim() ?? '',
+          visible: isVisible(el),
+        }}))
+        : [];
+      const after = {{
+        sameNode: document.activeElement === recBtn,
+        connected: recBtn.isConnected,
+        sameInDom: document.querySelector(recSel) === recBtn,
+        sameWrapper: Boolean(wrapBefore && recBtn.parentElement === wrapBefore && wrapBefore.isConnected),
+        activeValue: document.activeElement?.dataset?.value ?? null,
+        nestedInRec: recBtn.querySelectorAll('button, a, input, select, textarea, [tabindex]').length,
+        spotRefsCount: document.querySelectorAll('.preview-spotlight .preview-choice-refs').length,
+        recRefsCount: wrapBefore ? wrapBefore.querySelectorAll('.preview-choice-refs').length : -1,
+        visibleCiteCount: [...document.querySelectorAll(
+          '[data-cite-id={json.dumps(cite_id)}]',
+        )].filter(isVisible).length,
+        spotRefs,
+        drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ before, after }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}&applet=/test/kiln-applet.html",
+            tmp_path / "rec-cite-focus",
+            size=(1280, 720),
+            wait=wait,
+        )
+    finally:
+        finish.set()
+        release_cite.set()
+        for writer in streams:
+            writer.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    parsed = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert parsed == {
+        "before": {
+            "drawerOpen": False,
+            "spotChoices": 1,
+            "wrapClass": "preview-choice-item",
+            "focused": True,
+            "connected": True,
+            "disabled": False,
+            "recText": "Recommended — Hold flue curve steady",
+            "refsCount": 0,
+            "citeCount": 0,
+            "recRefsCount": 0,
+        },
+        "after": {
+            "sameNode": True,
+            "connected": True,
+            "sameInDom": True,
+            "sameWrapper": True,
+            "activeValue": "Slow vent",
+            "nestedInRec": 0,
+            "spotRefsCount": 1,
+            "recRefsCount": 1,
+            "visibleCiteCount": 1,
+            "spotRefs": [{"tag": "BUTTON", "citeId": cite_id, "text": "flue curve", "visible": True}],
+            "drawerOpen": False,
+        },
+    }
+    assert len(cite_deltas) == 1
+    assert set(cite_deltas[0]) == {"citations", "links"}
+    assert set(cite_deltas[0]["citations"]) == {cite_id}
+    assert set(cite_deltas[0]["links"]) == {cite_id}
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
+
+
+@pytest.mark.anyio
 async def test_drive_shell_phone_shows_full_options_only_comparison_detail(tmp_path: Path) -> None:
     try:
         picture.chrome()
