@@ -31491,6 +31491,20 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     daemon.submit("change.graded", pr_a, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
     pr_app = daemon.state[pr_a].approval
     assert pr_app is not None and daemon.state[pr_app].open
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep mirror cache?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Related review: {{{pr_app}|Juniper PR}} · {{ruling-spruce-1|Shard rule}}",
+                }
+            ],
+        },
+    )
 
     daemon.submit("owner.said", "web/db", {"text": "Spruce ledger"})
     d_b = f"ask-{daemon.state.seq}"
@@ -31519,6 +31533,34 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
             {"kind": "options", "options": [{"label": "Compact"}, {"label": "Skip"}]},
         ],
     }
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Archive ledger snapshots?",
+                "blocks": [
+                    {"kind": "text", "text": "Review ledger snapshot archival."},
+                    {"kind": "options", "options": [{"label": "Archive"}, {"label": "Keep"}]},
+                ],
+            }
+        },
+    )
+    dec_b2 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_b,
+        {
+            "page": f"page-{dec_b}",
+            "title": "Prune ledger shards?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Related decision: {{{dec_b2}|Snapshot archive}} · {{ruling-spruce-1|Shard rule}}",
+                }
+            ],
+        },
+    )
 
     channel = web.Web(daemon)
     orig_stream, orig_act = channel.stream, channel.act
@@ -31792,6 +31834,245 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
                 "sourceText": source_text,
             }
 
+        async def hit_point(expr: str, label: str) -> dict[str, float]:
+            return await wait_js(
+                f"""(async () => {{
+                  const deepAt = (x, y) => {{
+                    let hit = document.elementFromPoint(x, y);
+                    while (hit?.shadowRoot) {{
+                      const inner = hit.shadowRoot.elementFromPoint(x, y);
+                      if (!inner || inner === hit) break;
+                      hit = inner;
+                    }}
+                    return hit;
+                  }};
+                  const el = {expr};
+                  if (!el) return null;
+                  const at = () => {{
+                    const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                    if (!r || r.width <= 0 || r.height <= 0) return null;
+                    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                    if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
+                    const hit = deepAt(x, y);
+                    return hit && el.contains(hit) ? {{ x, y }} : null;
+                  }};
+                  let pt = at();
+                  if (!pt) {{
+                    el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                    await {raf2};
+                    pt = at();
+                  }}
+                  return pt;
+                }})()""",
+                label,
+            )
+
+        async def try_held_reads(
+            tag: str,
+            dec_id: str,
+            stale_question: str,
+            stale_val: str,
+            second_id: str,
+            second_question: str,
+            second_val: str,
+            filter_query: str,
+            *,
+            mobile: bool = False,
+        ) -> dict[str, Any]:
+            acts_before = len(acts)
+            es_before = int(await devtools.evaluate("window.__es.created", session))
+            stale_btn_sel = f'[data-answer="{dec_id}"][data-value="{stale_val}"]'
+            second_btn_sel = f'[data-answer="{second_id}"][data-value="{second_val}"]'
+
+            await click_sel(".ds-switcher .drive-trigger", f"{tag}-switcher-open")
+            await wait_js(
+                "Boolean(document.querySelector('.ds-switcher')?.open)"
+                " && Boolean(document.querySelector('.ds-switcher-filter'))",
+                f"{tag}-switcher-opened",
+            )
+            switcher_initial = await devtools.evaluate(
+                "[...document.querySelectorAll('.ds-switcher .drive-link .ds-drive-label')]"
+                ".map((el) => el.textContent.trim())",
+                session,
+            )
+            await click_sel(".ds-switcher-filter", f"{tag}-switcher-filter-click")
+            await wait_js(
+                "Boolean(document.activeElement?.matches?.('.ds-switcher-filter'))",
+                f"{tag}-switcher-filter-focus",
+            )
+            for ch in filter_query:
+                await press_key(ch, f"Key{ch.upper()}", ord(ch.upper()), ch)
+            switcher_filtered = await wait_js(
+                f"""(() => {{
+                  const inp = document.querySelector('.ds-switcher-filter');
+                  const labels = [...document.querySelectorAll('.ds-switcher .drive-link .ds-drive-label')]
+                    .map((el) => el.textContent.trim());
+                  if (!inp || inp.value !== {json.dumps(filter_query)} || labels.length !== 1) return null;
+                  return {{
+                    value: inp.value,
+                    focused: document.activeElement === inp,
+                    labels,
+                    state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                    staleDisabled: Boolean(document.querySelector({json.dumps(stale_btn_sel)})?.disabled),
+                  }};
+                }})()""",
+                f"{tag}-switcher-filtered",
+            )
+            await press_key("z", "KeyZ", ord("Z"), "z")
+            switcher_empty = await wait_js(
+                f"""(() => {{
+                  const inp = document.querySelector('.ds-switcher-filter');
+                  const empty = document.querySelector('.ds-switcher .ds-switcher-empty')?.textContent?.trim() ?? '';
+                  const count = document.querySelectorAll('.ds-switcher .drive-link').length;
+                  if (!inp || inp.value !== {json.dumps(filter_query + "z")} || !empty || count !== 0) return null;
+                  return {{ value: inp.value, empty, count }};
+                }})()""",
+                f"{tag}-switcher-empty",
+            )
+            await press_key("Escape", "Escape", 27)
+            await wait_js(
+                "!document.querySelector('.ds-switcher')?.open"
+                " && (document.querySelector('.ds-switcher-filter')?.value ?? '') === ''"
+                " && document.querySelectorAll('.ds-switcher .drive-link').length === 2",
+                f"{tag}-switcher-closed",
+            )
+
+            cite_route = "#/item/ruling-spruce-1"
+            open_route = f"#/item/{quote(second_id, safe='')}"
+            light_cite_expr = "document.querySelector('.ds-detail-fold .cite-link[data-cite-id=\"ruling-spruce-1\"]')"
+            shadow_cite_sel = (
+                f'button.cc-link.cc-cite-link[data-cc-open="{cite_route}"][data-cite-id="ruling-spruce-1"]'
+            )
+            shadow_cite_expr = (
+                f"document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector({json.dumps(shadow_cite_sel)})"
+            )
+            shadow_open_sel = f'button.cc-link[data-cc-open="{open_route}"]'
+            shadow_open_expr = (
+                f"document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector({json.dumps(shadow_open_sel)})"
+            )
+            pop_expr = (
+                "(!document.querySelector('#cite-popover')?.hidden"
+                " && document.querySelector('#cite-popover')?.textContent?.trim()) || ''"
+            )
+
+            await click_sel(".ds-detail-fold > summary", f"{tag}-open-fold")
+            await wait_js(
+                f"Boolean(document.querySelector('.ds-detail-fold')?.open"
+                f" && {light_cite_expr} && {shadow_cite_expr} && {shadow_open_expr})",
+                f"{tag}-fold-and-cc-ready",
+            )
+
+            async def dismiss_cite(sub: str) -> None:
+                await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 1, "y": 1}, session)
+                await devtools.evaluate(
+                    "document.querySelector('.ds-detail-fold > summary')?.focus({ preventScroll: true }); true",
+                    session,
+                )
+                if await devtools.evaluate("Boolean(document.querySelector('#cite-popover:not([hidden])'))", session):
+                    await press_key("Escape", "Escape", 27)
+                await wait_js("!document.querySelector('#cite-popover:not([hidden])')", f"{tag}-{sub}-cite-hidden")
+
+            await dismiss_cite("pre-hover")
+            light_hover = ""
+            shadow_hover = ""
+            if not mobile:
+                pt = await hit_point(light_cite_expr, f"{tag}-light-cite-hover-pt")
+                await devtools.call(
+                    "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["x"], "y": pt["y"]}, session
+                )
+                light_hover = str(await wait_js(pop_expr, f"{tag}-light-cite-hover"))
+                await dismiss_cite("after-light-hover")
+
+            await devtools.evaluate(
+                f"(() => {{ const el = {light_cite_expr}; el.scrollIntoView({{ block: 'center', inline: 'center' }});"
+                " el.focus({ preventScroll: true }); return document.activeElement === el; })()",
+                session,
+            )
+            light_focus = str(await wait_js(pop_expr, f"{tag}-light-cite-focus"))
+            await dismiss_cite("after-light-focus")
+
+            if not mobile:
+                pt = await hit_point(shadow_cite_expr, f"{tag}-shadow-cite-hover-pt")
+                await devtools.call(
+                    "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["x"], "y": pt["y"]}, session
+                )
+                shadow_hover = str(await wait_js(pop_expr, f"{tag}-shadow-cite-hover"))
+                await dismiss_cite("after-shadow-hover")
+
+            await devtools.evaluate(
+                f"(() => {{ const el = {shadow_cite_expr}; el.scrollIntoView({{ block: 'center', inline: 'center' }});"
+                " el.focus({ preventScroll: true });"
+                " return document.querySelector('#ds-cc-page')?.shadowRoot?.activeElement === el; })()",
+                session,
+            )
+            shadow_focus = str(await wait_js(pop_expr, f"{tag}-shadow-cite-focus"))
+            await dismiss_cite("after-shadow-focus")
+
+            cc_cite_pt = await hit_point(shadow_cite_expr, f"{tag}-cc-open-cite-pt")
+            await mouse_click(cc_cite_pt["x"], cc_cite_pt["y"])
+            cc_open_cite = str(await wait_js(pop_expr, f"{tag}-cc-open-cite"))
+            await dismiss_cite("after-cc-open-cite")
+
+            await devtools.evaluate(
+                "window.__ccOpenSeen = [];"
+                "if (!window.__ccOpenWired) {"
+                "  window.__ccOpenWired = true;"
+                "  document.addEventListener('cc-open', (e) => window.__ccOpenSeen.push(e.detail?.route ?? ''));"
+                "} true",
+                session,
+            )
+            cc_item_pt = await hit_point(shadow_open_expr, f"{tag}-cc-open-item-pt")
+            await mouse_click(cc_item_pt["x"], cc_item_pt["y"])
+
+            async def wait_card(prefix: str, expected_q: str, btn_sel: str, label: str) -> dict[str, Any]:
+                return await wait_js(
+                    f"""(() => {{
+                      const q = document.querySelector('.ds-question')?.textContent?.trim() ?? '';
+                      const btn = document.querySelector({json.dumps(btn_sel)});
+                      if (q !== {json.dumps(expected_q)} || !btn || !location.hash.startsWith({json.dumps(prefix)})) {{
+                        return null;
+                      }}
+                      return {{
+                        hash: location.hash,
+                        question: q,
+                        writeDisabled: Boolean(btn.disabled),
+                        state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                      }};
+                    }})()""",
+                    label,
+                )
+
+            cc_open_item = await wait_card(open_route, second_question, second_btn_sel, f"{tag}-cc-open-item")
+            cc_open_seen = await devtools.evaluate("window.__ccOpenSeen", session)
+
+            dec_queue_prefix = f"#/queue/{quote(dec_id, safe='')}"
+            second_queue_prefix = f"#/queue/{quote(second_id, safe='')}"
+            await press_key("k", "KeyK", 75, "k")
+            k_back = await wait_card(dec_queue_prefix, stale_question, stale_btn_sel, f"{tag}-k-back")
+            await press_key("j", "KeyJ", 74, "j")
+            j_next = await wait_card(second_queue_prefix, second_question, second_btn_sel, f"{tag}-j-next")
+            await press_key("k", "KeyK", 75, "k")
+            k_return = await wait_card(dec_queue_prefix, stale_question, stale_btn_sel, f"{tag}-k-return")
+            await devtools.evaluate(raf2, session)
+
+            return {
+                "switcherInitial": switcher_initial,
+                "switcherFiltered": switcher_filtered,
+                "switcherEmpty": switcher_empty,
+                "lightCiteHover": light_hover,
+                "lightCiteFocus": light_focus,
+                "shadowCiteHover": shadow_hover,
+                "shadowCiteFocus": shadow_focus,
+                "ccOpenCite": cc_open_cite,
+                "ccOpenSeen": cc_open_seen,
+                "ccOpenItem": cc_open_item,
+                "kBack": k_back,
+                "jNext": j_next,
+                "kReturn": k_return,
+                "esCreatedDelta": int(await devtools.evaluate("window.__es.created", session)) - es_before,
+                "actsDelta": len(acts) - acts_before,
+            }
+
         # 1. Seed cache for B, then switch to live A.
         nav = await devtools.call("Page.navigate", {"url": url}, session)
         await devtools.loaded(nav["loaderId"])
@@ -31828,6 +32109,16 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["switchCreatedDelta"] = snap_b["es"]["created"] - es_before_b["created"]
         assert snap_b["btnRect"] is not None and snap_b["retryRect"] is not None
         result["switchLockedUi"] = await try_stale_inputs(dec_b, "Prune", snap_b["btnRect"])
+        result["switchHeldReads"] = await try_held_reads(
+            "switch-b",
+            dec_b,
+            "Prune ledger shards?",
+            "Prune",
+            dec_b2,
+            "Archive ledger snapshots?",
+            "Archive",
+            "jun",
+        )
         result["switchActsWhileLocked"] = list(acts)
         result["switchDecBAnswerWhileLocked"] = daemon.state[dec_b].answer
 
@@ -31925,6 +32216,16 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["errorBeforeFresh"] = err_a
         assert err_a["btnRect"] is not None and err_a["retryRect"] is not None
         result["errorLockedUi"] = await try_stale_inputs(dec_a, "Keep", err_a["btnRect"])
+        result["errorHeldReads"] = await try_held_reads(
+            "error-a",
+            dec_a,
+            "Keep mirror cache?",
+            "Keep",
+            pr_app,
+            "Trim juniper cache",
+            "Merge",
+            "spr",
+        )
         result["errorActsWhileLocked"] = list(acts)
         result["errorDecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
@@ -31979,6 +32280,16 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["cachedInitBeforeFresh"] = init_a
         assert init_a["btnRect"] is not None
         result["cachedInitLockedUi"] = await try_stale_inputs(dec_a, "Pin", init_a["btnRect"])
+        result["cachedInitHeldReads"] = await try_held_reads(
+            "init-1280",
+            dec_a,
+            "Pin mirror cache?",
+            "Pin",
+            pr_app,
+            "Trim juniper cache",
+            "Merge",
+            "spr",
+        )
         result["cachedInitActsWhileLocked"] = list(acts)
         result["cachedInitDecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
@@ -32078,6 +32389,17 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         result["cachedInit390BeforeFresh"] = init_390
         assert init_390["btnRect"] is not None
         result["cachedInit390LockedUi"] = await try_stale_inputs(dec_a, "Pin", init_390["btnRect"])
+        result["cachedInit390HeldReads"] = await try_held_reads(
+            "init-390",
+            dec_a,
+            "Pin mirror cache?",
+            "Pin",
+            pr_app,
+            "Trim juniper cache",
+            "Merge",
+            "spr",
+            mobile=True,
+        )
         result["cachedInit390ActsWhileLocked"] = list(acts)
         result["cachedInit390DecAAnswerWhileLocked"] = daemon.state[dec_a].answer
 
@@ -32165,12 +32487,67 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
         assert ui["sourceOpened"] is True
         assert "Keep shard backups verified before compaction." in ui["sourceText"]
 
+    def assert_held_reads(
+        reads: dict[str, Any],
+        expected_drive: str,
+        stale_question: str,
+        second_question: str,
+        second_id: str,
+        dec_id: str,
+        *,
+        mobile: bool = False,
+    ) -> None:
+        assert sorted(reads["switcherInitial"]) == ["Juniper mirror", "Spruce ledger"]
+        assert reads["switcherFiltered"]["labels"] == [expected_drive]
+        assert reads["switcherFiltered"]["focused"] is True
+        assert reads["switcherFiltered"]["staleDisabled"] is True
+        assert "refreshing…" in reads["switcherFiltered"]["state"]
+        assert reads["switcherEmpty"] == {
+            "value": reads["switcherFiltered"]["value"] + "z",
+            "empty": "No matching drives.",
+            "count": 0,
+        }
+        if not mobile:
+            assert "Keep shard backups verified before compaction." in reads["lightCiteHover"]
+            assert "Keep shard backups verified before compaction." in reads["shadowCiteHover"]
+        assert "Keep shard backups verified before compaction." in reads["lightCiteFocus"]
+        assert "Keep shard backups verified before compaction." in reads["shadowCiteFocus"]
+        assert "Keep shard backups verified before compaction." in reads["ccOpenCite"]
+        open_route = f"#/item/{quote(second_id, safe='')}"
+        assert reads["ccOpenSeen"] == [open_route]
+        assert reads["ccOpenItem"]["hash"].startswith(open_route)
+        assert reads["ccOpenItem"]["question"] == second_question
+        assert reads["ccOpenItem"]["writeDisabled"] is True
+        assert "refreshing…" in reads["ccOpenItem"]["state"]
+        assert reads["kBack"]["hash"].startswith(f"#/queue/{quote(dec_id, safe='')}")
+        assert reads["kBack"]["question"] == stale_question
+        assert reads["kBack"]["writeDisabled"] is True
+        assert "refreshing…" in reads["kBack"]["state"]
+        assert reads["jNext"]["hash"].startswith(f"#/queue/{quote(second_id, safe='')}")
+        assert reads["jNext"]["question"] == second_question
+        assert reads["jNext"]["writeDisabled"] is True
+        assert "refreshing…" in reads["jNext"]["state"]
+        assert reads["kReturn"]["hash"].startswith(f"#/queue/{quote(dec_id, safe='')}")
+        assert reads["kReturn"]["question"] == stale_question
+        assert reads["kReturn"]["writeDisabled"] is True
+        assert "refreshing…" in reads["kReturn"]["state"]
+        assert reads["esCreatedDelta"] == 0
+        assert reads["actsDelta"] == 0
+
     assert len(b_switch_queries) == 3 and all(f"drive={d_b}" in q for q in b_switch_queries)
     assert result["switchCreatedDelta"] == 1
     assert result["switchBeforeFresh"]["driveCurrent"] == "Spruce ledger"
     assert f"drive={d_b}" in result["switchBeforeFresh"]["hash"]
     assert_locked(result["switchBeforeFresh"], "Prune ledger shards?")
     assert_locked_ui(result["switchLockedUi"])
+    assert_held_reads(
+        result["switchHeldReads"],
+        "Juniper mirror",
+        "Prune ledger shards?",
+        "Archive ledger snapshots?",
+        dec_b2,
+        dec_b,
+    )
     assert result["switchActsWhileLocked"] == []
     assert result["switchDecBAnswerWhileLocked"] is None
     assert result["switchRetryCreatedDelta"] == 2
@@ -32195,6 +32572,14 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
     }
     assert_locked(result["errorBeforeFresh"], "Keep mirror cache?")
     assert_locked_ui(result["errorLockedUi"])
+    assert_held_reads(
+        result["errorHeldReads"],
+        "Spruce ledger",
+        "Keep mirror cache?",
+        "Trim juniper cache",
+        pr_app,
+        dec_a,
+    )
     assert result["errorActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["errorDecAAnswerWhileLocked"] is None
     assert result["errorDuringRetry"]["mainInert"] is False
@@ -32211,6 +32596,14 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
 
     assert_locked(result["cachedInitBeforeFresh"], "Pin mirror cache?")
     assert_locked_ui(result["cachedInitLockedUi"])
+    assert_held_reads(
+        result["cachedInitHeldReads"],
+        "Spruce ledger",
+        "Pin mirror cache?",
+        "Trim juniper cache",
+        pr_app,
+        dec_a,
+    )
     assert result["cachedInitActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["cachedInitDecAAnswerWhileLocked"] is None
     assert result["prLocked1280"] == {
@@ -32228,6 +32621,15 @@ async def test_drive_shell_locks_cached_initial_error_and_cached_switch_until_fr
 
     assert_locked(result["cachedInit390BeforeFresh"], "Pin mirror cache?")
     assert_locked_ui(result["cachedInit390LockedUi"])
+    assert_held_reads(
+        result["cachedInit390HeldReads"],
+        "Spruce ledger",
+        "Pin mirror cache?",
+        "Trim juniper cache",
+        pr_app,
+        dec_a,
+        mobile=True,
+    )
     assert result["cachedInit390ActsWhileLocked"] == [(f"answer:{dec_b}", "Compact")]
     assert result["cachedInit390DecAAnswerWhileLocked"] is None
     assert result["leaveStale390"]["driveCurrent"] == "Spruce ledger"
