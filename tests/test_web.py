@@ -25198,7 +25198,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await wait_citation(f"{name}-bfb-cite-1")
             await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bfb_cite_1 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-cite-back1", need_undo=True)
-            await devtools.evaluate("history.forward()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await wait_citation(f"{name}-bfb-cite-fwd")
             await devtools.evaluate("requestAnimationFrame(() => history.back()); true", session)
             bfb_cite_2 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-cite-back2", need_undo=True)
@@ -25277,7 +25277,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
 
             hold_item.clear()
             release_item.set()
-            await devtools.evaluate("history.forward()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await wait_classic(f"{name}-delay-classic-3")
 
             item_started.clear()
