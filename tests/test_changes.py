@@ -24,6 +24,7 @@ from cc_unichat.model import OWNER, Effect, Post, Run, State, Wait, until
 from cc_unichat.prcard import card
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests import test_intake
+from tests.conftest import SharedChrome
 from tests.test_reduce import Story, refusal, routed
 
 H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
@@ -2769,6 +2770,50 @@ async def test_chrome_gets_its_devtools_pipes_on_fds_3_and_4_after_spawnllms_cor
     monkeypatch.setenv("CHROME", str(fake_chrome))
     with pytest.raises(picture.PictureError, match="^heard Target.createTarget on fd 3$"):
         await picture.capture("http://127.0.0.1/test", tmp_path / "profile")
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_shared_chrome_close_kills_and_reaps_browser_that_hangs_on_browser_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file, heard_file = tmp_path / "chrome.pid", tmp_path / "heard.txt"
+    fake_chrome = tmp_path / "chrome"
+    fake_chrome.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, threading\n"
+        "from pathlib import Path\n"
+        f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "buf = bytearray()\n"
+        "def read_msg():\n"
+        "    while (end := buf.find(0)) < 0:\n"
+        "        chunk = os.read(3, 65536)\n"
+        "        if not chunk:\n"
+        "            raise SystemExit(1)\n"
+        "        buf.extend(chunk)\n"
+        "    msg = json.loads(buf[:end])\n"
+        "    del buf[: end + 1]\n"
+        "    return msg\n"
+        "ready = read_msg()\n"
+        "os.write(4, json.dumps({'id': ready['id'], 'result': {}}).encode() + b'\\0')\n"
+        "close = read_msg()\n"
+        f"Path({str(heard_file)!r}).write_text(close['method'])\n"
+        "threading.Event().wait()\n"
+    )
+    fake_chrome.chmod(0o755)
+    monkeypatch.setenv("CHROME", str(fake_chrome))
+
+    chrome = SharedChrome(picture.capture, tmp_path / "profile", grace=0.3, timeout=5)
+    try:
+        devtools = await chrome.started()
+        await chrome.on(devtools.call("Test.ready"))
+    finally:
+        chrome.close()
+
+    assert heard_file.read_text() == "Browser.close"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert not chrome.thread.is_alive() and chrome.loop.is_closed()
 
 
 @pytest.mark.anyio
