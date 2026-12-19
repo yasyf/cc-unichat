@@ -62,7 +62,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [web, rest]
+        include:
+          - shard: web
+            paths: "tests/test_web.py -k 'not drive_shell'"
+          - shard: drive-shell
+            paths: tests/test_web.py -k drive_shell
+          - shard: rest
+            paths: tests --ignore=tests/test_web.py
     name: macos (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v7
@@ -82,10 +88,4 @@ jobs:
 
       - name: Test (pytest)
         timeout-minutes: 10
-        run: |
-          if [ "${{ matrix.shard }}" = web ]; then
-            uv run pytest tests/test_web.py -k 'not drive_shell' --basetemp=/tmp/ccu --durations=25 --verbosity=1
-          else
-            uv run pytest tests --ignore=tests/test_web.py --basetemp=/tmp/ccu --durations=25 --verbosity=1
-            uv run pytest tests/test_web.py -k drive_shell --basetemp=/tmp/ccu --durations=25 --verbosity=1
-          fi
+        run: uv run pytest ${{ matrix.paths }} --basetemp=/tmp/ccu --durations=25 --verbosity=1
