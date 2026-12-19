@@ -267,7 +267,7 @@ def ask_summaries(
         th = [h for s in work if isinstance(s, Task) and (h := held_on(state, s.wait.until, at))]
         hs = [h for h in (*(m[2] for _, m in sub), *dh, *th) if h is not None]
         held = (hs[-1] if all(hs) else "") if hs else None
-        ps = [(r.wait.deadline or r.started or 0, seq(r.id), p) for r, h in zip(rs, dh) if not h and (p := r.progress)]
+        ps = [(r.stepped or r.started or 0, seq(r.id), p) for r, h in zip(rs, dh) if not h and (p := r.progress)]
         prog, has_work = max([*(m[3] for _, m in sub if m[3]), *ps], default=None), non_tm or tm is not None
         on_own = (
             s.change if isinstance(s, Approval) else s.id

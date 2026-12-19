@@ -29,7 +29,7 @@ def note(state: State, ask: Ask | None) -> str:
     own = [r for r in on if isinstance(r, Run) and r.open and ask.id in (r.asks if r.role == "owner" else (r.about,))]
     tasks = [t for t in state.of(Task) if t.ask == ask.id and t.open]
     work = [r for t in tasks for i in t.wait.until if isinstance(r := get(i), Run) and r.open]
-    seen = [(r.wait.deadline or r.started or 0.0, seq(r.id), r.progress) for r in (*own, *work) if r.progress]
+    seen = [(r.stepped or r.started or 0.0, seq(r.id), r.progress) for r in (*own, *work) if r.progress]
     return max(seen)[2] if seen else (ask.doing or "Reading your message") if own else ""
 
 

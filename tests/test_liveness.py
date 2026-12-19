@@ -1113,3 +1113,414 @@ def test_property_live_runs_never_stalls(seed: int) -> None:
         state, _ = reduce(state, Event(step, float(step), kind, subject, data))
         assert dangling(state) == [], (seed, step, kind)
         assert stalled(state) == [], (seed, step, kind)
+
+
+async def test_quiet_lease_renewals_lifecycle_restart_rollback_and_flat_submit_cpu(tmp_path: Path) -> None:
+    from collections.abc import Iterator, Mapping
+    from dataclasses import replace
+
+    from cc_unichat import log as log_mod
+    from cc_unichat import web as web_mod
+    from cc_unichat.model import Post, Subject
+
+    class Counted(Mapping[str, Subject]):
+        def __init__(self, inner: Mapping[str, Subject]) -> None:
+            self.inner, self.iters, self.reads = inner, 0, 0
+
+        def __getitem__(self, key: str) -> Subject:
+            self.reads += 1
+            return self.inner[key]
+
+        def get(self, key: str, default: Any = None) -> Any:
+            self.reads += 1
+            return self.inner.get(key, default)
+
+        def __contains__(self, key: object) -> bool:
+            self.reads += 1
+            return key in self.inner
+
+        def __iter__(self) -> Iterator[str]:
+            self.iters += 1
+            for k in self.inner:
+                self.reads += 1
+                yield k
+
+        def __len__(self) -> int:
+            return len(self.inner)
+
+    seen_effects: list[tuple[str, dict[str, Any]]] = []
+
+    async def record_exec(id: str, effect: Effect, s: State) -> Outcome | None:
+        seen_effects.append((effect.kind, dict(effect.data)))
+        return None
+
+    execs = dict.fromkeys(
+        (
+            "judge",
+            "run.start",
+            "run.follow",
+            "run.check",
+            "run.stop",
+            "host.release",
+            "publish",
+            "react",
+            "status",
+            "title",
+        ),
+        record_exec,
+    )
+
+    def make_daemon(db: Path, clock_fn: Any) -> Daemon:
+        d = Daemon(Log(db), execs, now=clock_fn)
+        d.arm()
+        return d
+
+    def close_daemon(d: Daemon) -> None:
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    # 1. Quiet renewal persists only latest lease, makes no timer changes, consults before lapse,
+    #    reconciles for rollback and restart, and folds progress/usage/follow/warnings/lifecycle normally.
+    db1 = tmp_path / "restart.db"
+    now = 1.0
+    d1 = make_daemon(db1, lambda: now)
+    link = "https://acme.slack.com/archives/C1/p1800000000000100"
+    cfg = {"ceilings": {0: 100.0, 1: 100.0, 2: 100.0}, "meta": 0.15, "zone": "UTC", "caps": 6, "long_run_hours": 1.0}
+    for at, kind, subject, data in (
+        (1.0, "budget.configured", BUDGET, cfg),
+        (2.0, "owner.said", link, {"text": "keep running", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (5.0, "task", "ask-2", {"brief": "work 1"}),
+        (6.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+        (
+            7.0,
+            "run.alive",
+            "run-5",
+            {"progress": "working", "dollars": 0.2, "tokens": {"opus/input": 100}, "context": 100},
+        ),
+    ):
+        now = at
+        d1.submit(kind, subject, data)
+    await asyncio.gather(*list(d1.running))
+    seen_effects.clear()
+
+    web1 = web_mod.Web(d1)
+    ev1 = asyncio.Event()
+    v1 = web_mod.project(d1.state, now, "")
+    web1.streams[ev1], web1.digests[ev1], web1.drives[ev1] = {}, [web_mod.fingerprints(v1)] * 2, v1["drive"]
+
+    d0 = d1.state["run-5"].wait.deadline
+    seq0, timer0, subs0 = d1.state.seq, d1.timer, d1.state.subjects
+    hb = {"progress": "working", "dollars": 0.2, "tokens": {"opus/input": 100}, "context": 100, "pid": 11}
+    now = 100.0
+    d1.submit("run.alive", "run-5", hb)
+    now = 300.0
+    d1.submit("run.alive", "run-5", {})
+    assert d1.state.seq == seq0 and d1.state.subjects is subs0 and d1.timer is timer0 and web1.timer is None
+    assert d1.log.leases() == {"run-5": 300.0 + RUN_LEASE}
+    assert log_mod.load_state(d1.log.db)[0]["run-5"].wait.deadline == d0
+
+    # Rollback reconciliation writes renewed lease into saved subjects and removes lease:* keys.
+    import sqlite3
+
+    rollback_db = tmp_path / "rollback.db"
+    with sqlite3.connect(rollback_db) as dst:
+        d1.log.db.backup(dst)
+    rlog = Log(rollback_db)
+    try:
+        rlog.reconcile_leases()
+        assert rlog.leases() == {}
+        assert log_mod.load_state(rlog.db)[0]["run-5"].wait.deadline == 300.0 + RUN_LEASE
+    finally:
+        rlog.db.close()
+
+    # Restart past original d0 before renewed deadline: no false lapse; lapses once at renewed deadline.
+    close_daemon(d1)
+    now = d0 + 10.0
+    d1r = make_daemon(db1, lambda: now)
+    assert d1r.state["run-5"].wait.deadline == 300.0 + RUN_LEASE and d1r.log.leases() == {}
+    d1r.fire()
+    await asyncio.gather(*list(d1r.running))
+    assert seen_effects == [] and d1r.state["run-5"].lapses == 0
+
+    now = 300.0 + RUN_LEASE
+    d1r.fire()
+    await asyncio.gather(*list(d1r.running))
+    assert seen_effects == [("run.check", {"run": "run-5"})] and d1r.state["run-5"].lapses == 1
+    seen_effects.clear()
+
+    # Lifecycle recovery (lapses > 0), follow effect (offset), usage, progress, and long-run warning fold normally.
+    now += 10.0
+    d1r.submit("run.alive", "run-5", {})
+    assert d1r.state["run-5"].lapses == 0 and d1r.state["run-5"].wait.deadline == now + RUN_LEASE
+    now += 10.0
+    d1r.submit("run.alive", "run-5", {"offset": 42})
+    await asyncio.gather(*list(d1r.running))
+    assert any(k == "run.follow" and d["offset"] == 42 for k, d in seen_effects)
+    seen_effects.clear()
+    now += 10.0
+    d1r.submit("run.alive", "run-5", {"dollars": 0.35, "tokens": {"opus/input": 175}, "context": 175})
+    assert (d1r.state["run-5"].dollars, d1r.state["run-5"].tokens["opus/input"]) == (0.35, 175)
+    now = 3100.0
+    d1r.submit("run.alive", "run-5", {})
+    assert d1r.log.leases() == {"run-5": 3100.0 + RUN_LEASE}
+    now = 3610.0
+    d1r.submit("run.alive", "run-5", {})
+    await asyncio.gather(*list(d1r.running))
+    assert d1r.state["run-5"].warned is True and d1r.log.leases() == {}
+    assert not any(k == "run.check" for k, _ in seen_effects)
+    close_daemon(d1r)
+
+    # 2. Simultaneous expiry (renewed live vs unrenewed dead vs expired renewal) + no duplicate check/stop/end.
+    seen_effects.clear()
+    now = 1.0
+    d2 = make_daemon(tmp_path / "simul.db", lambda: now)
+    for at, kind, subject, data in (
+        (1.0, "budget.configured", BUDGET, cfg),
+        (2.0, "owner.said", link, {"text": "three runs", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (5.0, "task", "ask-2", {"brief": "live"}),
+        (6.0, "task", "ask-2", {"brief": "dead"}),
+        (7.0, "task", "ask-2", {"brief": "stale"}),
+    ):
+        now = at
+        d2.submit(kind, subject, data)
+    now = 10.0
+    r_live, r_dead, r_stale = "run-5", "run-6", "run-7"
+    for rid in (r_live, r_dead, r_stale):
+        d2.submit("run.started", rid, {"host": "local", "stream": f"/s/{rid}.jsonl", "pid": 11})
+    await asyncio.gather(*list(d2.running))
+    seen_effects.clear()
+    assert {d2.state[r].wait.deadline for r in (r_live, r_dead, r_stale)} == {10.0 + RUN_LEASE}
+
+    now = 20.0
+    d2.submit("run.alive", r_stale, {})
+    now = 500.0
+    d2.submit("run.alive", r_live, {})
+    assert d2.log.leases() == {r_stale: 20.0 + RUN_LEASE, r_live: 500.0 + RUN_LEASE}
+
+    now = 25.0 + RUN_LEASE
+    d2.fire()
+    await asyncio.gather(*list(d2.running))
+    assert d2.state[r_live].wait.deadline == 500.0 + RUN_LEASE and d2.state[r_live].lapses == 0
+    assert d2.state[r_dead].lapses == 1 and d2.state[r_stale].lapses == 1
+    assert d2.log.leases() == {}
+    assert [d["run"] for k, d in seen_effects if k == "run.check"] == [r_dead, r_stale]
+    seen_effects.clear()
+
+    # Drive r_dead through strike 2 -> check, strike 3 -> stop, strike 4 -> lost; no duplicate check/stop/end.
+    dead_checks, dead_stops = 1, 0
+    for step in range(4):
+        now = d2.state[r_dead].wait.deadline if d2.state[r_dead].open else now + CHECK_LEASE
+        d2.fire()
+        d2.fire()
+        await asyncio.gather(*list(d2.running))
+        dead_checks += sum(1 for k, d in seen_effects if k == "run.check" and d["run"] == r_dead)
+        dead_stops += sum(1 for k, d in seen_effects if k == "run.stop" and d["run"] == r_dead)
+        seen_effects.clear()
+    assert (dead_checks, dead_stops) == (HEARTBEAT_LIMIT - 1, 1)
+    assert not d2.state[r_dead].open and d2.state[r_dead].outcome == "lost"
+    fired_dead = [e for e in d2.log.events() if e.kind == "deadline.fired" and e.subject == r_dead]
+    assert len(fired_dead) == HEARTBEAT_LIMIT + 1
+    close_daemon(d2)
+
+    # 3. Alternating two runs on the same ask: quiet heartbeats stay flat and never flip progress; new steps switch.
+    seen_effects.clear()
+    now = 1.0
+    d3 = make_daemon(tmp_path / "two.db", lambda: now)
+    web3 = web_mod.Web(d3)
+    for at, kind, subject, data in (
+        (1.0, "budget.configured", BUDGET, cfg),
+        (2.0, "owner.said", link, {"text": "two runs", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (5.0, "task", "ask-2", {"brief": "edit work"}),
+        (6.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+        (7.0, "task", "ask-2", {"brief": "test work"}),
+        (8.0, "run.started", "run-7", {"host": "local", "stream": "/s/7.jsonl", "pid": 12}),
+    ):
+        now = at
+        d3.submit(kind, subject, data)
+    await asyncio.gather(*list(d3.running))
+    ev3 = asyncio.Event()
+    v3 = web_mod.project(d3.state, now, "")
+    web3.streams[ev3], web3.digests[ev3], web3.drives[ev3] = {}, [web_mod.fingerprints(v3)] * 2, v3["drive"]
+
+    now = 10.0
+    d3.submit("run.alive", "run-5", {"progress": "Editing"})
+    web3.flush()
+    web3.digests[ev3][0] = web3.digests[ev3][1]
+    assert d3.state["ask-2"].doing == "Editing"
+
+    now = 20.0
+    d3.submit("run.alive", "run-7", {"progress": "Testing"})
+    web3.flush()
+    web3.digests[ev3][0] = web3.digests[ev3][1]
+    await asyncio.gather(*list(d3.running))
+    assert d3.state["ask-2"].doing == "Testing"
+    assert web3.streams[ev3]["view"]["asks"]["ask-2"]["progress"] == "Testing"
+
+    seen_effects.clear()
+    web3.streams[ev3].clear()
+    seq_alt = d3.state.seq
+    for at, rid, payload in (
+        (30.0, "run-5", {"progress": "Editing"}),
+        (40.0, "run-7", {}),
+        (50.0, "run-5", {}),
+        (60.0, "run-7", {"progress": "Testing"}),
+    ):
+        now = at
+        d3.submit("run.alive", rid, payload)
+    assert d3.state.seq == seq_alt and seen_effects == [] and web3.timer is None
+    assert d3.state["ask-2"].doing == "Testing"
+
+    now = 10.0 + RUN_LEASE
+    d3.fire()
+    await asyncio.gather(*list(d3.running))
+    assert d3.state["run-5"].wait.deadline == 50.0 + RUN_LEASE and seen_effects == []
+    assert d3.state["ask-2"].doing == "Testing"
+    assert web_mod.project(d3.state, now, "")["asks"]["ask-2"]["progress"] == "Testing"
+
+    now += 10.0
+    d3.submit("run.alive", "run-5", {"progress": "Linking"})
+    await asyncio.gather(*list(d3.running))
+    assert [d["text"] for k, d in seen_effects if k == "status"] == ["Linking"]
+    assert d3.state["ask-2"].doing == "Linking" and web3.timer is not None
+    web3.flush()
+    assert web3.streams[ev3]["view"]["asks"]["ask-2"]["progress"] == "Linking"
+    close_daemon(d3)
+
+    # 4. Spend ceiling and stop: unchanged usage stays quiet, increased usage & midnight rollover fold,
+    #    and task.stopped clears persisted renewal and ignores late quiet heartbeats.
+    seen_effects.clear()
+    now = 86200.0
+    d4 = make_daemon(tmp_path / "spend-stop.db", lambda: now)
+    cap_cfg = {"ceilings": {0: 100.0, 1: 100.0, 2: 0.4}, "meta": 0.15, "zone": "UTC", "caps": 4}
+    for at, kind, subject, data in (
+        (86200.0, "budget.configured", BUDGET, cap_cfg),
+        (86201.0, "owner.said", link, {"text": "spend and stop", "channel": "C1"}),
+        (86202.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (86203.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (86204.0, "task", "ask-2", {"brief": "spender"}),
+        (86205.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+        (86206.0, "task", "ask-2", {"brief": "watcher"}),
+        (86207.0, "run.started", "run-7", {"host": "local", "stream": "/s/7.jsonl", "pid": 12}),
+        (86208.0, "run.alive", "run-5", {"progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}}),
+        (86209.0, "task", "ask-2", {"brief": "held work"}),
+    ):
+        now = at
+        d4.submit(kind, subject, data)
+    for i, p in enumerate(list(d4.state.live(Post))):
+        d4.submit("post.published", p.id, {"ref": f"https://acme.slack.com/archives/C1/p18000000000009{i:02d}"})
+    await asyncio.gather(*list(d4.running))
+    held_id = next(r.id for r in d4.state.live(Run) if r.held is not None)
+    seen_effects.clear()
+
+    seq_cap = d4.state.seq
+    now = 86220.0
+    d4.submit("run.alive", "run-5", {"progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}})
+    assert d4.state.seq == seq_cap and d4.state[held_id].held is not None and seen_effects == []
+
+    now = 86230.0
+    d4.submit("run.alive", "run-5", {"dollars": 0.7, "tokens": {"opus/input": 140}})
+    await asyncio.gather(*list(d4.running))
+    assert d4.state["run-5"].dollars == 0.7 and d4.state[held_id].held is not None
+    assert any(k == "publish" for k, _ in seen_effects)
+    for p in list(d4.state.live(Post)):
+        d4.submit("post.published", p.id, {"ref": p.ref or f"https://acme.slack.com/archives/C1/p1800000000000999"})
+    await asyncio.gather(*list(d4.running))
+    seen_effects.clear()
+
+    # Stop task-5 while run-5 has a persisted quiet renewal: renewal cleared, late alive ignored, retry uses run.stop.
+    now = 86240.0
+    d4.submit("run.alive", "run-5", {})
+    assert "run-5" in d4.log.leases()
+    now = 86250.0
+    d4.submit("task.stopped", "task-5", {"why": "done"})
+    await asyncio.gather(*list(d4.running))
+    assert d4.log.leases() == {} and d4.state["run-5"].lapses == 1
+    assert [d["run"] for k, d in seen_effects if k == "run.stop"] == ["run-5"]
+    seen_effects.clear()
+
+    now = 86260.0
+    d4.submit("run.alive", "run-5", {})
+    assert d4.log.leases() == {} and d4.state["run-5"].wait.deadline == 86250.0 + CHECK_LEASE
+    now = 86250.0 + CHECK_LEASE
+    d4.fire()
+    await asyncio.gather(*list(d4.running))
+    assert seen_effects == [("run.stop", {"run": "run-5"})]
+    seen_effects.clear()
+    d4.submit("run.ended", "run-5", {"outcome": "stopped"})
+    await asyncio.gather(*list(d4.running))
+
+    # Midnight rollover on budget deadline releases held run even when triggered by an otherwise-quiet alive.
+    now = d4.state[BUDGET].wait.deadline
+    d4.submit("run.alive", "run-7", {})
+    await asyncio.gather(*list(d4.running))
+    assert d4.state[held_id].held is None
+    close_daemon(d4)
+
+    # 5. Submit CPU vs history and deadlines: O(1) reads, zero scans, zero copies, zero timer changes.
+    async def measure(history: int, extra_deadlines: int) -> tuple[int, int, float]:
+        db = tmp_path / f"cpu-{history}-{extra_deadlines}.db"
+        lg, st = Log(db), State()
+        for at, kind, subject, data in (
+            (1.0, "budget.configured", BUDGET, cfg),
+            (2.0, "owner.said", link, {"text": "bench", "channel": "C1"}),
+            (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+            (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+            (5.0, "task", "ask-2", {"brief": "live"}),
+            (6.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+            (7.0, "run.alive", "run-5", {"progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}}),
+        ):
+            st, _ = lg.append(st, at, kind, subject, data)
+        old = [
+            s
+            for i in range(history)
+            for s in (
+                Task(id=f"task-old-{i}", wait=None, ask="ask-2", lane="lane-a", brief="old", outcome="ok"),
+                Run(
+                    id=f"run-old-{i}",
+                    wait=None,
+                    role="builder",
+                    about=f"task-old-{i}",
+                    lane="lane-a",
+                    outcome="ok",
+                    finished=1.0,
+                ),
+            )
+        ] + [
+            Task(id=f"task-due-{i}", wait=Wait(deadline=10000.0 + i), ask="ask-2", lane="lane-a", brief="due")
+            for i in range(extra_deadlines)
+        ]
+        st = st.put(*old)
+        lg.db.execute("begin immediate")
+        with lg.db:
+            lg.persist(State(), st, {}, full=True)
+        lg.db.close()
+
+        t = 10.0
+        dm = make_daemon(db, lambda: t)
+        try:
+            counted = Counted(dm.state.subjects)
+            dm.state = replace(dm.state, subjects=counted)
+            timer_before, seq_before = dm.timer, dm.state.seq
+            payload = {"progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}, "pid": 11}
+            t0 = time.process_time()
+            for _ in range(100):
+                t += 1.0
+                dm.submit("run.alive", "run-5", payload)
+            cpu = time.process_time() - t0
+            assert dm.state.subjects is counted and dm.timer is timer_before and dm.state.seq == seq_before
+            assert dm.log.leases() == {"run-5": t + RUN_LEASE}
+            return counted.iters, counted.reads, cpu
+        finally:
+            close_daemon(dm)
+
+    small = await measure(1, 1)
+    large = await measure(400, 200)
+    assert small[0] == 0 and large[0] == 0 and small[1] == large[1]
+    assert large[2] <= max(small[2] * 3.0, small[2] + 0.05)

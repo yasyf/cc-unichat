@@ -142,6 +142,29 @@ def projected(began: Mapping[str, tuple[str, State]]) -> Sent:
     return {about: (run, projection(state, about)) for about, (run, state) in began.items()}
 
 
+def lease_value(key: str, raw: str) -> float:
+    try:
+        at = json.loads(raw)
+        if type(at) not in (int, float):
+            raise ValueError("invalid lease deadline")
+    except Exception as e:
+        raise StateError(f"saved state cannot load {key}: {e}") from e
+    return float(at)
+
+
+def apply_leases(state: State, renewals: Mapping[str, float]) -> tuple[State, list[Run]]:
+    from .reduce import task_stopped
+
+    moved: list[Run] = []
+    for rid, due in renewals.items():
+        r = state.subjects.get(rid)
+        if isinstance(r, Run) and r.open and r.held is None and r.lapses == 0:
+            if r.wait.deadline is not None and not r.wait.until and not r.wait.owner and due > r.wait.deadline:
+                if not task_stopped(state, r):
+                    moved.append(dataclasses.replace(r, wait=Wait(deadline=due)))
+    return (state.put(*moved) if moved else state), moved
+
+
 def unfired(state: State, before: float) -> State:
     lapsed = [r for r in state.live(Run) if r.wait and r.wait.deadline is not None and r.wait.deadline < before]
     never = [r for r in lapsed if r.role == "side" and r.stream is None]
@@ -198,14 +221,19 @@ class Log:
     ) -> None:
         if full:
             self.db.execute("delete from subjects")
-            self.db.execute("delete from state where key like 'sent:%'")
+            self.db.execute("delete from state where key like 'sent:%' or key like 'lease:%'")
         if full or after.subjects is not before.subjects:
             bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
             changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
             if changed:
                 self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
+            stale = [] if full else [s.id for s in changed if isinstance(s, Run)]
             if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
+                gone = bsub.keys() - asub.keys()
+                self.db.executemany("delete from subjects where id = ?", [(i,) for i in gone])
+                stale += [i for i in gone if isinstance(bsub[i], Run)]
+            if stale:
+                self.db.executemany("delete from state where key = ?", [(f"lease:{i}",) for i in stale])
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
             meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
@@ -217,6 +245,7 @@ class Log:
         loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db)
         if loaded is not None:
             self.sent()
+        renewals = self.leases() if loaded is not None else {}
         state, began, last = (base := State() if loaded is None else loaded), {}, None
         for last in self.events(after=base.seq):
             try:
@@ -228,15 +257,53 @@ class Log:
             began |= owned(state, effects)
         if loaded is None and last is not None:
             state = unfired(state, last.at - 60.0)
+        if renewals:
+            state, _ = apply_leases(state, renewals)
         cand = {k: saved.get(k, {}) | cur.get(k, {}) for k in saved | cur} if loaded is not None else None
         merged = cand if cand is not None and cand != saved else None
-        if rebuild or (loaded is None and state.seq) or state.seq > base.seq or merged is not None:
+        if rebuild or (loaded is None and state.seq) or state.seq > base.seq or merged is not None or renewals:
             self.db.execute("begin immediate")
             with self.db:
                 self.persist(base, state, projected(began) if began else {}, full=loaded is None, refresh=merged)
+                if renewals:
+                    self.db.execute("delete from state where key like 'lease:%'")
                 if moved:
                     rows = [row(s) for s in state.subjects.values() if type(s).__name__ in moved]
                     self.db.executemany(UPSERT_SUB, rows)
+        return state
+
+    def renew(self, run_id: str, deadline: float) -> None:
+        self.db.execute("begin immediate")
+        with self.db:
+            self.db.execute(UPSERT_META, (f"lease:{run_id}", json.dumps(deadline)))
+
+    def lease(self, run_id: str) -> float | None:
+        found = self.db.execute("select value from state where key = ?", (key := f"lease:{run_id}",)).fetchone()
+        return lease_value(key, found[0]) if found is not None else None
+
+    def leases(self) -> dict[str, float]:
+        rows = self.db.execute("select key, value from state where key like 'lease:%' order by rowid")
+        return {k.removeprefix("lease:"): lease_value(k, v) for k, v in rows}
+
+    def apply_lease(self, state: State, run: Run, deadline: float) -> State:
+        updated = dataclasses.replace(run, wait=Wait(deadline=deadline))
+        self.db.execute("begin immediate")
+        with self.db:
+            self.db.execute(UPSERT_SUB, row(updated))
+            self.db.execute("delete from state where key = ?", (f"lease:{run.id}",))
+        return state.put(updated)
+
+    def reconcile_leases(self, state: State | None = None) -> State | None:
+        if not (renewals := self.leases()):
+            return state
+        if (state := load_state(self.db)[0] if state is None else state) is None:
+            return None
+        state, moved = apply_leases(state, renewals)
+        self.db.execute("begin immediate")
+        with self.db:
+            if moved:
+                self.db.executemany(UPSERT_SUB, [row(s) for s in moved])
+            self.db.execute("delete from state where key like 'lease:%'")
         return state
 
     def sent(self) -> Sent:
