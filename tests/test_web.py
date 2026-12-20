@@ -37854,3 +37854,383 @@ def test_drive_shell_cached_switch_ignores_late_previous_snapshot() -> None:
         "disabledBefore": False,
     }
     assert got["actsAfterFreshB"] == [{"action": "answer:dec-b", "value": "Split"}]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_switch_ignores_late_item_responses_from_previous_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_286.0)
+    daemon.submit("owner.said", "web/da", {"text": "Copper kiln"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-copper", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Kiln flue pressure check", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Seal kiln damper?",
+                "blocks": [
+                    {"kind": "text", "text": "Review kiln damper timing before picking."},
+                    {"kind": "options", "options": [{"label": "Seal"}, {"label": "Vent"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    page_a = f"page-{dec_a}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": page_a,
+            "title": "Seal kiln damper?",
+            "blocks": [{"kind": "text", "text": "Kiln flue reading held steady at fourteen pascals."}],
+        },
+    )
+
+    daemon.submit("owner.said", "web/db", {"text": "Granite quarry"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-granite", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Quarry core sample check", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Split quarry slab?",
+                "blocks": [
+                    {"kind": "text", "text": "Review quarry slab grading before picking."},
+                    {"kind": "options", "options": [{"label": "Split"}, {"label": "Stack"}]},
+                ],
+            }
+        },
+    )
+    dec_b = f"dec-{daemon.state.seq}"
+    page_b = f"page-{dec_b}"
+    daemon.submit(
+        "page",
+        dec_b,
+        {
+            "page": page_b,
+            "title": "Split quarry slab?",
+            "blocks": [{"kind": "text", "text": "Quarry core sample showed zero hairline fractures."}],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_stream, orig_act = channel.stream, channel.act
+    streams: list[asyncio.StreamWriter] = []
+    acts: list[tuple[str, str]] = []
+    item_requests: list[str] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith("GET /api/item/"):
+            item_requests.append(first.split(" ", 2)[1])
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    monkeypatch.setattr(web, "COALESCE", 60.0)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = (
+        f"const heldIds = [{json.dumps(page_a)}, {json.dumps(dec_a)}];\n"
+        """const NativeFetch = window.fetch.bind(window);
+      const held = Object.create(null);
+      window.__held = held;
+      for (const id of heldIds) {
+        let release;
+        const gate = new Promise((r) => { release = r; });
+        held[id] = { gate, release, active: true, started: false, aborted: false, settled: false };
+      }
+      window.__releaseHeld = () => {
+        for (const entry of Object.values(held)) {
+          entry.active = false;
+          entry.release();
+        }
+        return true;
+      };
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        const idx = url.indexOf('/api/item/');
+        const id = idx >= 0 ? decodeURIComponent(url.slice(idx + 10).split(/[?#]/, 1)[0]) : null;
+        const entry = id && held[id]?.active ? held[id] : null;
+        if (!entry) return NativeFetch(input, init);
+        entry.active = false;
+        if (init?.signal) {
+          if (init.signal.aborted) entry.aborted = true;
+          else init.signal.addEventListener('abort', () => { entry.aborted = true; }, { once: true });
+        }
+        return NativeFetch(input, init).then((res) => {
+          const origJson = res.json.bind(res);
+          res.json = async () => {
+            const data = await origJson();
+            entry.started = true;
+            await entry.gate;
+            entry.settled = true;
+            return data;
+          };
+          return res;
+        });
+      };
+      const NativeSetTimeout = window.setTimeout.bind(window);
+      const NativeClearTimeout = window.clearTimeout.bind(window);
+      let pauseFetchTimeout = true;
+      let nextFakeTimer = 1_000_000;
+      const pausedTimers = new Set();
+      window.__pendingFetchTimeouts = () => pausedTimers.size;
+      window.__restoreTimers = () => {
+        pauseFetchTimeout = false;
+        pausedTimers.clear();
+        return true;
+      };
+      window.setTimeout = (fn, ms = 0, ...args) => {
+        if (!pauseFetchTimeout || Number(ms) !== 4000) return NativeSetTimeout(fn, ms, ...args);
+        const id = nextFakeTimer++;
+        pausedTimers.add(id);
+        return id;
+      };
+      window.clearTimeout = (id) => {
+        if (pausedTimers.delete(id)) return;
+        return NativeClearTimeout(id);
+      };"""
+    )
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+
+        async def click_sel(sel: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+            await _cdp_click(devtools, session, x, y)
+
+        async def inspect_b() -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(() => ({{
+                  driveCurrent: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',
+                  hash: location.hash,
+                  question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                  answerTargets: [...document.querySelectorAll('[data-answer]')].map((el) => el.dataset.answer),
+                  pickValue: document.querySelector('[data-answer]')?.dataset.value ?? null,
+                  pickDisabled: document.querySelector('[data-answer]')?.disabled ?? null,
+                  foldOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                  evidencePageId: document.querySelector('#ds-cc-page')?.dataset.pageId ?? null,
+                  evidenceText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+                  mainText: document.querySelector('#main')?.textContent ?? '',
+                  pageA: {{
+                    started: Boolean(window.__held[{json.dumps(page_a)}]?.started),
+                    aborted: Boolean(window.__held[{json.dumps(page_a)}]?.aborted),
+                    settled: Boolean(window.__held[{json.dumps(page_a)}]?.settled),
+                  }},
+                  decA: {{
+                    started: Boolean(window.__held[{json.dumps(dec_a)}]?.started),
+                    aborted: Boolean(window.__held[{json.dumps(dec_a)}]?.aborted),
+                    settled: Boolean(window.__held[{json.dumps(dec_a)}]?.settled),
+                  }},
+                }}))()""",
+                session,
+            )
+
+        try:
+            nav = await devtools.call("Page.navigate", {"url": url}, session)
+            if loader := nav.get("loaderId"):
+                await devtools.loaded(loader)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(window.__held[{json.dumps(page_a)}]?.started)"
+                f' && Boolean(document.querySelector(\'[data-answer="{dec_a}"][data-value="Seal"]:not([disabled])\'))',
+                "drive-a-page-held",
+            )
+
+            await click_sel(f'[data-answer="{dec_a}"][data-value="Seal"]', "pick-a-starts-item-read")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(window.__held[{json.dumps(dec_a)}]?.started)",
+                "drive-a-dec-held",
+            )
+            result["heldBeforeSwitch"] = await devtools.evaluate(
+                f"""(() => ({{
+                  pageAAborted: Boolean(window.__held[{json.dumps(page_a)}]?.aborted),
+                  decAAborted: Boolean(window.__held[{json.dumps(dec_a)}]?.aborted),
+                  pendingTimeouts: window.__pendingFetchTimeouts(),
+                }}))()""",
+                session,
+            )
+
+            await click_sel(".ds-switcher .drive-trigger", "open-switcher")
+            await click_sel(f'.ds-switcher[open] .drive-link[data-drive="{d_b}"]', "switch-to-b")
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() === 'Granite quarry'"
+                " && !document.querySelector('[data-retry-stream]')"
+                " && !document.querySelector('.ds-state-refresh')"
+                f' && Boolean(document.querySelector(\'[data-answer="{dec_b}"][data-value="Split"]:not([disabled])\'))'
+                " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+                "drive-b-ready",
+            )
+            await click_sel(".ds-detail-fold > summary", "open-b-evidence")
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('.ds-detail-fold')?.open)"
+                f" && document.querySelector('#ds-cc-page')?.dataset.pageId === {json.dumps(page_b)}"
+                " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+                ".includes('Quarry core sample showed zero hairline fractures.')",
+                "drive-b-evidence-ready",
+            )
+            await devtools.evaluate(raf2, session)
+            result["beforeRelease"] = await inspect_b()
+
+            await devtools.evaluate("window.__releaseHeld()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(window.__held[{json.dumps(page_a)}]?.settled)"
+                f" && Boolean(window.__held[{json.dumps(dec_a)}]?.settled)"
+                " && window.__pendingFetchTimeouts() === 0",
+                "held-a-reads-settled",
+            )
+            await devtools.evaluate(
+                f"(async () => {{ await Promise.resolve(); await {raf2}; return true; }})()",
+                session,
+            )
+            result["afterRelease"] = await inspect_b()
+
+            await click_sel(f'[data-answer="{dec_b}"][data-value="Split"]', "pick-b-after-late-a")
+            result["bSavedReceipt"] = await _cdp_poll(
+                devtools,
+                session,
+                f'(document.querySelector(\'[data-key="receipt-{dec_b}"]\')?.textContent ?? "").includes("Split")'
+                f' && Boolean(document.querySelector(\'[data-undo="{dec_b}"]:not([disabled])\'))'
+                f' ? document.querySelector(\'[data-key="receipt-{dec_b}"]\').textContent.trim() : ""',
+                "drive-b-pick-saved",
+            )
+
+            await devtools.evaluate(f"location.hash = '#/queue/{dec_a}?drive={d_b}'; true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('[data-missing-item]'))"
+                f' || Boolean(document.querySelector(\'[data-key="card-{dec_a}"]\'))',
+                "wrong-drive-probe",
+            )
+            await devtools.evaluate(raf2, session)
+            result["wrongDriveProbe"] = await devtools.evaluate(
+                """(() => ({
+                  driveCurrent: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',
+                  missingItem: document.querySelector('[data-missing-item]')?.dataset.missingItem ?? null,
+                  hasCard: Boolean(document.querySelector('.ds-card')),
+                  picks: document.querySelectorAll('[data-answer], .ds-pick-btn').length,
+                  mainText: (document.querySelector('#main')?.textContent ?? '')
+                    + ' ' + (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? ''),
+                }))()""",
+                session,
+            )
+        finally:
+            await devtools.evaluate("window.__releaseHeld?.(); window.__restoreTimers?.(); true", session)
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "switch-late-item",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["heldBeforeSwitch"] == {"pageAAborted": False, "decAAborted": False, "pendingTimeouts": 2}
+
+    for phase, settled in (("beforeRelease", False), ("afterRelease", True)):
+        snap = result[phase]
+        assert snap["driveCurrent"] == "Granite quarry"
+        assert snap["hash"] == f"#/queue?drive={d_b}"
+        assert snap["question"] == "Split quarry slab?"
+        assert snap["answerTargets"] == [dec_b]
+        assert snap["pickValue"] == "Split"
+        assert snap["pickDisabled"] is False
+        assert snap["foldOpen"] is True
+        assert snap["evidencePageId"] == page_b
+        assert "Quarry core sample showed zero hairline fractures." in snap["evidenceText"]
+        combined = f"{snap['mainText']} {snap['evidenceText']}"
+        for stale in ("Copper kiln", "Seal kiln damper?", "Kiln flue reading"):
+            assert stale not in combined
+        assert snap["pageA"] == {"started": True, "aborted": True, "settled": settled}
+        assert snap["decA"] == {"started": True, "aborted": True, "settled": settled}
+
+    assert "Split" in result["bSavedReceipt"]
+    assert acts == [(f"answer:{dec_a}", "Seal"), (f"answer:{dec_b}", "Split")]
+    assert daemon.state[dec_b].open is False and daemon.state[dec_b].answer == "Split"
+    assert item_requests == [
+        f"/api/item/{page_a}",
+        f"/api/item/{dec_a}",
+        f"/api/item/{page_b}",
+        f"/api/item/{dec_b}",
+    ]
+
+    wrong = result["wrongDriveProbe"]
+    assert wrong["driveCurrent"] == "Granite quarry"
+    assert wrong["missingItem"] == dec_a
+    assert wrong["hasCard"] is False
+    assert wrong["picks"] == 0
+    for stale in ("Seal kiln damper?", "Kiln flue reading"):
+        assert stale not in wrong["mainText"]
