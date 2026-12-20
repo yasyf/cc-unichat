@@ -23793,20 +23793,94 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             infos = (await devtools.call("Target.getTargets"))["targetInfos"]
             return {t["targetId"]: t.get("url", "") for t in infos if t.get("type") == "page"}
 
-        async def wait_opened_lane(before: set[str], label: str) -> dict[str, Any]:
+        async def wait_opened_lane(
+            before: set[str], label: str, release_info: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
             origin = base.rstrip("/")
             expected = {f"{origin}/#/lane/lane-birch", f"{origin}/#/lane/lane-birch?drive={d_a}"}
-            end = time.monotonic() + 5.0
+            started = time.monotonic()
+            end = started + 5.0
             opened_id = ""
             opened_url = ""
+            polls = 0
+            seen_urls: dict[str, str] = {}
+            transitions: list[dict[str, Any]] = []
             while time.monotonic() < end:
                 now = await page_targets()
+                polls += 1
+                elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+                new_targets = {tid: u for tid, u in now.items() if tid not in before}
+                for tid in sorted(new_targets):
+                    url_now = new_targets[tid]
+                    if seen_urls.get(tid) != url_now:
+                        seen_urls[tid] = url_now
+                        if len(transitions) < 200:
+                            transitions.append({"tMs": elapsed_ms, "targetId": tid, "url": url_now})
+                for tid in sorted(set(seen_urls) - set(new_targets)):
+                    if seen_urls[tid] != "<closed>":
+                        seen_urls[tid] = "<closed>"
+                        if len(transitions) < 200:
+                            transitions.append({"tMs": elapsed_ms, "targetId": tid, "url": "<closed>"})
                 found = [(tid, u) for tid, u in now.items() if tid not in before and u in expected]
                 if found:
                     opened_id, opened_url = found[0]
                     break
                 await asyncio.sleep(0.05)
             if not opened_id:
+                page_diag: Any = None
+                try:
+                    page_diag = await asyncio.wait_for(
+                        devtools.evaluate(
+                            """(() => {
+                              const link = document.querySelector('[data-handoff-new-tab]');
+                              const active = document.activeElement;
+                              return {
+                                release: window.__noticeReleaseDiag ?? null,
+                                noticeClicks: Array.isArray(window.__noticeClicks)
+                                  ? [...window.__noticeClicks]
+                                  : null,
+                                atTimeout: {
+                                  hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                                  linkPresent: Boolean(link),
+                                  linkSameNode: Boolean(link && link === window.__noticeLink && link.isConnected),
+                                  linkHref: link?.getAttribute('href') ?? null,
+                                  linkTarget: link?.getAttribute('target') ?? null,
+                                  activeTag: active instanceof Element ? active.tagName.toLowerCase() : null,
+                                  activeId: active?.id ?? null,
+                                  activeIsLink: Boolean(link && active === link),
+                                  search: location.search,
+                                  hashPath: location.hash.split('?')[0],
+                                  shell: document.documentElement.dataset.shell ?? null,
+                                  draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                                },
+                              };
+                            })()""",
+                            session,
+                        ),
+                        timeout=1.0,
+                    )
+                except Exception as err:
+                    page_diag = {"unavailable": type(err).__name__}
+                diag = {
+                    "label": label,
+                    "elapsedMs": round((time.monotonic() - started) * 1000, 1),
+                    "polls": polls,
+                    "beforeTargetCount": len(before),
+                    "expected": sorted(expected),
+                    "newTargetIds": sorted(seen_urls),
+                    "finalNewTargets": dict(sorted(seen_urls.items())),
+                    "transitions": transitions,
+                    "releaseInfo": release_info,
+                    "page": page_diag,
+                }
+                try:
+                    print(
+                        f"wait_opened_lane timeout diag: {json.dumps(diag, sort_keys=True)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except Exception:
+                    pass
                 raise AssertionError(f"timeout:new-tab:{label}")
             new_session = (await devtools.call("Target.attachToTarget", {"targetId": opened_id, "flatten": True}))[
                 "sessionId"
@@ -24247,11 +24321,78 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                         {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1},
                         session,
                     )
+                install_release_diag = (
+                    """
+                      (() => {
+                        try {
+                          const snap = () => {
+                            const cur = document.querySelector('[data-handoff-new-tab]');
+                            const active = document.activeElement;
+                            return {
+                              hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                              linkPresent: Boolean(cur),
+                              sameNode: Boolean(cur && cur === window.__noticeLink && cur.isConnected),
+                              href: cur?.getAttribute('href') ?? null,
+                              target: cur?.getAttribute('target') ?? null,
+                              activeTag: active instanceof Element ? active.tagName.toLowerCase() : null,
+                              activeId: active?.id ?? null,
+                              activeIsLink: Boolean(cur && active === cur),
+                              search: location.search,
+                              hashPath: location.hash.split('?')[0],
+                              shell: document.documentElement.dataset.shell ?? null,
+                            };
+                          };
+                          const rec = {
+                            beforeRelease: snap(),
+                            pointerup: [],
+                            mouseup: [],
+                            clickCapture: [],
+                            clickBubble: [],
+                          };
+                          const evInfo = (e) => {
+                            const t = e.target;
+                            const path = e.composedPath?.() ?? [];
+                            const noticeLink = path.find(
+                              (n) => n instanceof Element && n.matches?.('[data-handoff-new-tab]')
+                            );
+                            return {
+                              trusted: Boolean(e.isTrusted),
+                              button: e.button,
+                              detail: e.detail,
+                              x: Math.round(e.clientX * 10) / 10,
+                              y: Math.round(e.clientY * 10) / 10,
+                              defaultPrevented: Boolean(e.defaultPrevented),
+                              targetTag: t instanceof Element ? t.tagName.toLowerCase() : null,
+                              targetId: t instanceof Element && t.id ? t.id : null,
+                              targetIsLink: Boolean(noticeLink),
+                              noticeLinkHref: noticeLink?.getAttribute('href') ?? null,
+                              noticeLinkTarget: noticeLink?.getAttribute('target') ?? null,
+                              state: snap(),
+                            };
+                          };
+                          const push = (list, e) => {
+                            try {
+                              if (list.length < 5) list.push(evInfo(e));
+                            } catch {}
+                          };
+                          window.__noticeReleaseDiag = rec;
+                          const cap = { capture: true, passive: true };
+                          window.addEventListener('pointerup', (e) => push(rec.pointerup, e), cap);
+                          window.addEventListener('mouseup', (e) => push(rec.mouseup, e), cap);
+                          window.addEventListener('click', (e) => push(rec.clickCapture, e), cap);
+                          window.addEventListener('click', (e) => push(rec.clickBubble, e), { passive: true });
+                        } catch {}
+                      })();
+                    """
+                    if action == "problem_notice_open"
+                    else ""
+                )
                 during_press = await devtools.evaluate(
                     f"""(async () => {{
                       await {raf2};
                       await new Promise((r) => setTimeout(r, 50));
                       const link = document.querySelector('[data-handoff-new-tab]');
+                      {install_release_diag}
                       return {{
                         hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
                         sameNode: Boolean(link && link === window.__noticeLink && link.isConnected),
@@ -24268,7 +24409,11 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                         {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
                         session,
                     )
-                    opened: Any = await wait_opened_lane(before_targets, tag)
+                    opened: Any = await wait_opened_lane(
+                        before_targets,
+                        tag,
+                        {"xy": [round(x, 1), round(y, 1)], "beforePress": before_press, "duringPress": during_press},
+                    )
                     await _cdp_poll(
                         devtools,
                         session,
