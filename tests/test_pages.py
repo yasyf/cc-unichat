@@ -852,7 +852,7 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
 def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_cc_ui() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
     pinned = json.loads((pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    assert installed_pkg["version"] == pinned == "0.6.6"
+    assert installed_pkg["version"] == pinned == "0.6.7"
     arch_doc = {
         "arch": 1,
         "name": "handover",
@@ -871,7 +871,7 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
         ]
     }
     fixture = {
-        "title": "All blocks under cc-ui v0.6.6",
+        "title": "All blocks under cc-ui v0.6.7",
         "glance": {"tone": "info", "status": "Rollout planned", "next": "Flip the canary"},
         "blocks": [
             {"id": "b-text", "kind": "text", "text": "Overview:\n\n```mermaid\nflowchart LR\n  A --> B\n```"},
