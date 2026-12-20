@@ -23797,7 +23797,7 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             before: set[str], label: str, release_info: dict[str, Any] | None = None
         ) -> dict[str, Any]:
             origin = base.rstrip("/")
-            expected = {f"{origin}/#/lane/lane-birch", f"{origin}/#/lane/lane-birch?drive={d_a}"}
+            expected = {f"{origin}/#/lane/lane-birch", f"{origin}/#/lane/lane-birch?drive={d_b}"}
             started = time.monotonic()
             end = started + 5.0
             opened_id = ""
@@ -23886,12 +23886,13 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                 "sessionId"
             ]
             try:
+                expected_hash = f"#/lane/lane-birch?drive={d_b}"
                 await _cdp_poll(
                     devtools,
                     new_session,
-                    """(() => (
+                    f"""(() => (
                       location.search === ''
-                      && location.hash.split('?')[0] === '#/lane/lane-birch'
+                      && location.hash === {json.dumps(expected_hash)}
                       && Boolean(document.querySelector('#screen .scope-page'))
                       && (document.querySelector('#screen .scope-page')?.textContent ?? '')
                         .includes('Compact birch index?')
@@ -23901,6 +23902,7 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                 dest = await devtools.evaluate(
                     """(() => ({
                       search: location.search,
+                      hash: location.hash,
                       hashPath: location.hash.split('?')[0],
                       shell: document.documentElement.dataset.shell ?? null,
                       scopePage: Boolean(document.querySelector('#screen .scope-page')),
@@ -24686,11 +24688,12 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
         if name == "desktop_problem_notice_open":
             assert after["noticeClicks"] == ["/#/lane/lane-birch"], (name, res)
             opened = res["opened"]
-            assert opened["targetUrl"] in (f"{origin}/#/lane/lane-birch", f"{origin}/#/lane/lane-birch?drive={d_a}"), (
+            assert opened["targetUrl"] in (f"{origin}/#/lane/lane-birch", f"{origin}/#/lane/lane-birch?drive={d_b}"), (
                 name,
                 res,
             )
             assert opened["search"] == "", (name, res)
+            assert opened["hash"] == f"#/lane/lane-birch?drive={d_b}", (name, res)
             assert opened["hashPath"] == "#/lane/lane-birch", (name, res)
             assert opened["shell"] is None, (name, res)
             assert opened["scopePage"] is True, (name, res)
