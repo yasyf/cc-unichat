@@ -34379,8 +34379,8 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
     assert p_closed["retryPresent"] is False and p_closed["pickPresent"] is True and p_closed["pickDisabled"] is False
     assert p_closed["foldOpen"] is False and p_closed["foldState"] == "stale" and p_closed["noteVisible"] is False
     assert p_closed["foldInViewportX"] is True and p_closed["foldNoClip"] is True
-    assert p_closed["summaryVisible"] is True and p_closed["summaryInViewportX"] is True
-    assert p_closed["summaryNoClip"] is True
+    assert p_closed["summaryVisible"] is True and p_closed["summaryInViewport"] is True
+    assert p_closed["summaryInViewportX"] is True and p_closed["summaryNoClip"] is True
     assert p_closed["badgeVisible"] is True and p_closed["badgeContent"] == '"May be outdated"'
     assert p_closed["badgeFontSize"] >= 11 and p_closed["badgeFitsSummary"] is True
 
@@ -34390,7 +34390,7 @@ async def test_drive_shell_marks_retained_evidence_outdated_until_current(
         assert p_open["retryPresent"] is False and p_open["pickPresent"] is True and p_open["pickDisabled"] is False
         assert p_open["foldOpen"] is True and p_open["foldState"] == "stale"
         assert p_open["foldInViewportX"] is True and p_open["foldNoClip"] is True
-        assert p_open["noteVisible"] is True and p_open["noteState"] == "stale"
+        assert p_open["noteVisible"] is True and p_open["noteInViewport"] is True and p_open["noteState"] == "stale"
         assert "may be outdated" in p_open["noteText"].lower() and phrase in p_open["noteText"].lower()
         assert p_open["noteInViewportX"] is True and p_open["noteNoClip"] is True
         assert p_open["noteWraps"] is True and p_open["noteFontSize"] >= 12 and p_open["noteLineHeight"] >= 15
