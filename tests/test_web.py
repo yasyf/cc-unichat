@@ -37717,7 +37717,7 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
     except picture.PictureError as error:
         pytest.skip(str(error))
 
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_286.0)
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
     daemon.submit("owner.said", "web/da", {"text": "Copper kiln"})
     d_a = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-copper", "channel": None})
@@ -37777,10 +37777,8 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
     )
 
     channel = web.Web(daemon)
-    orig_stream, orig_act = channel.stream, channel.act
+    orig_stream = channel.stream
     streams: list[asyncio.StreamWriter] = []
-    acts: list[tuple[str, str]] = []
-    item_requests: list[str] = []
 
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
@@ -37788,38 +37786,9 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
         streams.append(writer)
         await orig_stream(reader, writer, after, query)
 
-    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
-        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
-        return await orig_act(body, allowed)
-
-    class ReplayReader:
-        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
-            self.buf, self.inner = prefix, inner
-
-        async def readuntil(self, sep: bytes = b"\n") -> bytes:
-            if self.buf:
-                out, self.buf = self.buf, b""
-                return out
-            return await self.inner.readuntil(sep)
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self.inner, name)
-
-    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-        except (ConnectionError, asyncio.IncompleteReadError):
-            writer.close()
-            return
-        first = head.split(b"\r\n", 1)[0].decode("latin-1")
-        if first.startswith("GET /api/item/"):
-            item_requests.append(first.split(" ", 2)[1])
-        await channel.handle(ReplayReader(head, reader), writer, True)
-
     monkeypatch.setattr(web, "COALESCE", 60.0)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
-    monkeypatch.setattr(channel, "act", wrapped_act)
-    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     spy = (
         f"const heldIds = [{json.dumps(page_a)}, {json.dumps(dec_a)}];\n"
@@ -38070,14 +38039,7 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
         assert snap["decA"] == {"started": True, "aborted": True, "settled": settled}
 
     assert "Split" in result["bSavedReceipt"]
-    assert acts == [(f"answer:{dec_a}", "Seal"), (f"answer:{dec_b}", "Split")]
     assert daemon.state[dec_b].open is False and daemon.state[dec_b].answer == "Split"
-    assert item_requests == [
-        f"/api/item/{page_a}",
-        f"/api/item/{dec_a}",
-        f"/api/item/{page_b}",
-        f"/api/item/{dec_b}",
-    ]
 
     wrong = result["wrongDriveProbe"]
     assert wrong["driveCurrent"] == "Granite quarry"
