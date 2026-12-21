@@ -38269,18 +38269,26 @@ async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
 
     async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
-        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
-        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
-        await devtools.call("Page.enable", session=session)
-        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
-        await devtools.call("Page.bringToFront", {}, session)
+        tab, session = "", ""
 
         async def nav(path: str, dec: str, first_opt: str, width: int, height: int, touch: bool) -> None:
+            nonlocal tab, session
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+                end = time.monotonic() + 6.0
+                while channel.streams:
+                    if time.monotonic() >= end:
+                        raise AssertionError(f"timeout:close-streams:{dec}:open={len(channel.streams)}")
+                    await asyncio.sleep(0.02)
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
             await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
-            for at in ("about:blank", f"{base}{path}"):
-                await devtools.loaded((await devtools.call("Page.navigate", {"url": at}, session))["loaderId"])
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": f"{base}{path}"}, session))["loaderId"])
             await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
             await _cdp_poll(
                 devtools,
@@ -38594,102 +38602,8 @@ async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
             }}))()""",
             session,
         )
-        dec6_before_enter = await devtools.evaluate(
-            f"""(() => {{
-              const sel = {json.dumps(yes6_sel)};
-              const btn = document.querySelector(sel);
-              const trace = window.__dec6EnterTrace = [];
-              const desc = (el) => el && el.nodeType === 1 ? {{
-                tag: el.tagName,
-                id: el.id || null,
-                answer: el.dataset?.answer ?? null,
-                value: el.dataset?.value ?? null,
-                disabled: Boolean(el.disabled),
-                matchesYes6: Boolean(el.matches?.(sel)),
-              }} : (el?.nodeName ?? null);
-              const rec = (phase) => (e) => {{
-                trace.push({{
-                  phase,
-                  type: e.type,
-                  trusted: e.isTrusted,
-                  prevented: e.defaultPrevented,
-                  target: desc(e.target),
-                  ...(e.type === 'click'
-                    ? {{ pointerType: e.pointerType ?? null, detail: e.detail ?? null }}
-                    : {{
-                      key: e.key ?? null,
-                      code: e.code ?? null,
-                      keyCode: e.keyCode ?? null,
-                      charCode: e.charCode ?? null,
-                    }}),
-                }});
-              }};
-              for (const ev of ['keydown', 'keypress', 'keyup', 'click']) {{
-                window.addEventListener(ev, rec('cap'), {{ capture: true, passive: true }});
-                window.addEventListener(ev, rec('bub'), {{ capture: false, passive: true }});
-              }}
-              return {{
-                activeMatchesYes6: Boolean(document.activeElement?.matches?.(sel)),
-                hasFocus: document.hasFocus(),
-                btn: btn ? {{
-                  type: btn.type ?? null,
-                  disabled: Boolean(btn.disabled),
-                  connected: Boolean(btn.isConnected),
-                  inert: Boolean(btn.closest?.('[inert]')),
-                  visible: Boolean(btn.checkVisibility?.()),
-                }} : null,
-                touch: {{
-                  navTouch: true,
-                  maxTouchPoints: navigator.maxTouchPoints,
-                  ontouchstart: 'ontouchstart' in window,
-                  coarsePointer: matchMedia('(pointer: coarse)').matches,
-                  hoverNone: matchMedia('(hover: none)').matches,
-                  viewport: [window.innerWidth, window.innerHeight],
-                }},
-              }};
-            }})()""",
-            session,
-        )
-        writes_before_enter = len(writes)
         await send_key("Enter", "Enter", 13, "\r")
-        try:
-            await wait_saved(dec6)
-        except AssertionError as exc:
-            if str(exc) != f"timeout:saved-{dec6}":
-                raise
-            dec6_write_arrived = any(str(w.get("action", "")).endswith(f":{dec6}") for w in writes)
-            dec6_after_timeout = await devtools.evaluate(
-                f"""(() => {{
-                  const sel = {json.dumps(yes6_sel)};
-                  const btn = document.querySelector(sel);
-                  const active = document.activeElement;
-                  return {{
-                    events: window.__dec6EnterTrace ?? [],
-                    active: active ? {{
-                      tag: active.tagName,
-                      answer: active.dataset?.answer ?? null,
-                      value: active.dataset?.value ?? null,
-                      disabled: Boolean(active.disabled),
-                      matchesYes6: Boolean(active.matches?.(sel)),
-                    }} : null,
-                    btnDisabled: btn ? Boolean(btn.disabled) : null,
-                    btnConnected: btn ? Boolean(btn.isConnected) : null,
-                    receipt: document.querySelector('[data-key="receipt-{dec6}"]')?.textContent?.trim() ?? '',
-                    notice: document.querySelector('[data-key="choice-notice-{dec6}"][role="status"]')
-                      ?.textContent?.trim() ?? '',
-                  }};
-                }})()""",
-                session,
-            )
-            raise AssertionError(
-                f"{exc} dec6_after_evidence={dec6_after_evidence!r} "
-                f"dec6_after_queue={dec6_after_queue!r} "
-                f"dec6_before_enter={dec6_before_enter!r} "
-                f"dec6_after_timeout={dec6_after_timeout!r} "
-                f"writes_before_enter={writes_before_enter} "
-                f"writes_at_timeout={len(writes)} "
-                f"dec6_write_arrived={dec6_write_arrived}"
-            ) from exc
+        await wait_saved(dec6)
         dec6_saved = [len(writes), daemon.state[dec6].open, pages.answer_label(daemon.state[dec6])]
 
         return json.dumps(
