@@ -196,9 +196,15 @@ const extractTryLead = (blocks, match = null) => {
 };
 const cellText = (cell) => (typeof cell === 'string' ? cell : String(cell?.text ?? ''));
 const rowCells = (row) => (Array.isArray(row) ? row : Array.isArray(row?.cells) ? row.cells : []);
+const hasObjDest = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v) && (v.href || v.url || v.route || v.link));
+const cellHasDestination = (cell) => hasObjDest(cell)
+  || /\{[^{}|]+\|[^{}]+\}|!?\[[^\]]+\]\([^\s)]+\)|<https?:\/\/[^<>|\s]+(?:\|[^<>]*)?>|https?:\/\/\S+/i.test(cellText(cell));
+const tableHasDestinations = (b) => Boolean(
+  b?.kind === 'table'
+  && ((b.columns ?? []).some(cellHasDestination)
+    || (b.rows ?? []).some((r) => hasObjDest(r) || rowCells(r).some(cellHasDestination)))
+);
 const choiceText = (text) => esc(String(text ?? '').trim())
-  .replace(/\{[^{}|]+\|([^{}]+)\}/g, '$1')
-  .replace(/!?\[([^\]]+)\]\(([^\s)]+)\)/g, '$1')
   .replace(/`([^`\n]+)`/g, '<code>$1</code>')
   .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   .replace(/\r?\n+/g, ' · ');
@@ -238,7 +244,7 @@ const matchLabelTable = (options, optBlock, cardBlocks, pageBlocks = []) => {
   const candidates = [
     ...(cardBlocks ?? []).map((block) => ({ source: 'card', block })),
     ...(pageBlocks ?? []).map((block) => ({ source: 'page', block })),
-  ].filter(({ block: b }) => b?.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows) && b.columns.length >= 2 && b.columns.length <= 5 && b.rows.length >= 2);
+  ].filter(({ block: b }) => b?.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows) && b.columns.length >= 2 && b.columns.length <= 5 && b.rows.length >= 2 && !tableHasDestinations(b));
   for (const cand of candidates) {
     const { block: b, source } = cand;
     if (b.rows.length > Math.max(options.length + 1, 6)) continue;
@@ -2065,28 +2071,29 @@ function choices(item, tableMatch = null) {
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
   const tableHtml = tableMatch?.kind === 'table'
-    ? `<div class="choice-table-wrap"><table class="choice-table"><thead><tr>${tableMatch.block.columns.map((c) => `<th>${choiceText(cellText(c))}</th>`).join('')}</tr></thead><tbody>${tableMatch.block.rows.map((r) => `<tr>${rowCells(r).map((cell) => `<td>${choiceText(cellText(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+    ? `<div class="choice-table-wrap" data-key="choice-table-${esc(item.id)}"><table class="choice-table"><thead><tr>${tableMatch.block.columns.map((c) => `<th>${choiceText(cellText(c))}</th>`).join('')}</tr></thead><tbody>${tableMatch.block.rows.map((r) => `<tr>${rowCells(r).map((cell) => `<td>${choiceText(cellText(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
     : '';
   const compact = Boolean(tableMatch?.kind === 'rows' && tableMatch.compact);
   const countHtml = options.length
     ? `<span class="call-count">${options.length} ${options.length === 1 ? 'choice' : 'choices'}</span>`
     : '';
   const saveHtml = !closed && options.length
-    ? '<span class="call-save-note">Tap Pick to save immediately</span>'
+    ? '<span class="call-save-note">Tap a choice button to save immediately</span>'
     : '';
   const listHeadHtml = compact
-    ? `<div class="choice-list-head">${tableMatch.summaryCol ? `<span class="choice-col-label">${esc(tableMatch.summaryCol)}</span>` : ''}<span class="choice-full-note">Full comparison below</span></div>`
+    ? `<div class="choice-list-head" data-key="choice-list-head-${esc(item.id)}">${tableMatch.summaryCol ? `<span class="choice-col-label">${esc(tableMatch.summaryCol)}</span>` : ''}<span class="choice-full-note">Full comparison below</span></div>`
     : '';
-  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><div class="call-heading-main"><span class="eyebrow">Your call</span>${countHtml}${saveHtml}</div>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div>${tableHtml}${listHeadHtml}<div class="choices${compact ? ' compact' : ''}">${options.map((label, i) => {
+  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading" data-key="call-heading-${esc(item.id)}"><div class="call-heading-main"><span class="eyebrow">Your call</span>${countHtml}${saveHtml}</div>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div>${tableHtml}${listHeadHtml}<div class="choices${compact ? ' compact' : ''}" data-key="choices-list-${esc(item.id)}">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
     const summaryVal = compact ? tableMatch.summaryByLabel.get(label) : '';
     const facts = !compact && tableMatch?.kind === 'rows' ? tableMatch.byLabel.get(label) : null;
+    const optKey = `${esc(item.id)}-${token(label)}`;
     const factsHtml = compact
-      ? (summaryVal ? `<span class="choice-facts"><span class="choice-fact">${choiceText(summaryVal)}</span></span>` : '')
-      : (facts?.length ? `<span class="choice-facts">${facts.map((f) => `<span class="choice-fact">${f.col ? `<strong>${esc(f.col)}:</strong> ` : ''}${choiceText(f.val)}</span>`).join('')}</span>` : '');
-    return `<button class="choice${compact ? ' compact' : ''} ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><span class="choice-end">${closed ? '' : '<span class="choice-pick">Pick</span>'}${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${factsHtml}</button>`;
+      ? (summaryVal ? `<div class="choice-facts" data-key="choice-facts-${optKey}"><span class="choice-fact">${choiceText(summaryVal)}</span></div>` : '')
+      : (facts?.length ? `<div class="choice-facts" data-key="choice-facts-${optKey}">${facts.map((f) => `<span class="choice-fact">${f.col ? `<strong>${esc(f.col)}:</strong> ` : ''}${choiceText(f.val)}</span>`).join('')}</div>` : '');
+    return `<div class="choice-option${compact ? ' compact' : ''}" data-key="choice-opt-${optKey}"><button class="choice${compact ? ' compact' : ''} ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-key="choice-btn-${optKey}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><span class="choice-end">${closed ? '' : '<span class="choice-pick">Pick</span>'}${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>${factsHtml}</div>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -3516,19 +3523,32 @@ function renderCcPages() {
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
     const isPageView = Boolean(route.page === 'page' || archivedDecPage || itemPage);
     const openPageDec = Boolean(pageDec && isOpenDecision(pageDec, page));
-    if (openPageDec) {
-      const dec = decisionOf(pageDec);
+    const dec = openPageDec ? decisionOf(pageDec) : null;
+    const queuedDec = openPageDec ? view.queue.find((q) => q.id === pageDec && !q.change) : null;
+    const cardsBlock = openPageDec && isPageView
+      ? blocks.find((b) => b.kind === 'cards'
+        && (b.items?.includes(pageDec) || !b.items?.length)
+        && (page.rows?.[b.id]?.decisions ?? []).some((d) => d.id === pageDec || d.card === pageDec))
+      : null;
+    const rendersReplacement = Boolean(
+      openPageDec
+      && !dec?.change
+      && (dec || queuedDec)
+      && (isPageView ? cardsBlock : decided)
+    );
+    const deferHead = Boolean(isPageView && rendersReplacement);
+    if (rendersReplacement) {
       const cardRaw = (dec?.doc?.blocks ?? []).filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${pageDec}|`)));
       const cardLead = extractTryLead(cardRaw);
-      const cardsBlock = isPageView ? blocks.find((b) => b.kind === 'cards' && (b.items?.includes(pageDec) || !b.items?.length)) : null;
       let restBlocks = cardsBlock ? blocks.filter((b) => b !== cardsBlock) : blocks;
       const pageLead = extractTryLead(restBlocks, cardLead.tryLink);
       if (pageLead.tryLink) restBlocks = pageLead.blocks;
-      const tableMatch = matchLabelTable(dec?.options ?? [], cardRaw.find((b) => b.kind === 'options'), cardLead.blocks, restBlocks);
+      const opts = dec?.options ?? queuedDec?.options ?? [];
+      const tableMatch = matchLabelTable(opts, cardRaw.find((b) => b.kind === 'options'), cardLead.blocks, restBlocks);
       if (tableMatch && (!tableMatch.compact || tableMatch.source === 'card')) {
-        restBlocks = restBlocks.filter((b) => b !== tableMatch.block && tableDigest(b) !== tableMatch.digest);
+        restBlocks = restBlocks.filter((b) => tableHasDestinations(b) || (b !== tableMatch.block && tableDigest(b) !== tableMatch.digest));
       }
-      if (isPageView && cardsBlock) {
+      if (deferHead) {
         const belowHead = [];
         if (page.summary) belowHead.push({ id: `${page.id}-summary`, kind: 'text', text: page.summary });
         if (glance) {
@@ -3549,7 +3569,6 @@ function renderCcPages() {
         blocks = restBlocks;
       }
     }
-    const deferHead = openPageDec && isPageView;
     const doc = { title: pageLabel(page), ...(!deferHead && page.summary ? { summary: page.summary } : {}), ...(!deferHead && glance ? { glance } : {}), blocks };
     const rowsMap = { all: { runs: runsAll }, ...headingPageRows(page.rows) };
     syncCcPage($(isPageView ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);

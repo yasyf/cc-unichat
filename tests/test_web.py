@@ -13637,9 +13637,22 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                     const st = getComputedStyle(el);
                     return el.scrollWidth > el.clientWidth + 2 || st.overflowX === 'hidden' || st.textOverflow === 'ellipsis';
                   }};
+                  const storyRoot = document.querySelector('.card-story');
+                  const storyPages = [...(storyRoot?.querySelectorAll('cc-page') ?? [])];
+                  const storyNestedText = storyPages
+                    .flatMap((el) => [...(el.shadowRoot?.children ?? [])]
+                      .filter((c) => c.tagName !== 'STYLE')
+                      .map((c) => c.textContent?.trim() ?? ''))
+                    .join(' ')
+                    .trim();
+                  const storyNestedTables = storyPages.reduce(
+                    (n, el) => n + (el.shadowRoot?.querySelectorAll('table').length ?? 0),
+                    0,
+                  );
+                  const storyText = [storyRoot?.textContent?.trim() ?? '', storyNestedText].filter(Boolean).join(' ').trim();
                   const fullTables = [
                     ...(sr?.querySelectorAll('table') ?? []),
-                    ...(document.querySelector('.card-story cc-page')?.shadowRoot?.querySelectorAll('table') ?? []),
+                    ...storyPages.flatMap((el) => [...(el.shadowRoot?.querySelectorAll('table') ?? [])]),
                   ];
                   const fullTable = fullTables[0] ?? null;
                   return {{
@@ -13668,9 +13681,13 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                     listHeadRect: rect(listHead),
                     choices: btns.map((b) => {{
                       const r = b.getBoundingClientRect();
+                      const optEl = b.closest('.choice-option');
+                      const factsWrap = optEl?.querySelector('.choice-facts') ?? null;
+                      const factEls = [...(optEl?.querySelectorAll('.choice-fact') ?? [])];
+                      const factsStyle = factsWrap ? getComputedStyle(factsWrap) : null;
+                      const btnStyle = getComputedStyle(b);
                       const hitEl = r.width > 0 && r.height > 0 ? deepAt(r.left + r.width / 2, r.top + r.height / 2) : null;
                       const labelEl = b.querySelector('.choice-label');
-                      const factEls = [...b.querySelectorAll('.choice-fact')];
                       const recEl = b.querySelector('.recommendation');
                       const recStyle = recEl ? getComputedStyle(recEl) : null;
                       return {{
@@ -13685,12 +13702,21 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                           && recEl.tagName !== 'A'
                           && !recEl.closest('a')
                           && recEl.closest('button.choice') === b
-                          && (recStyle.color !== tryStyle.color || getComputedStyle(b).borderStyle !== tryStyle.borderStyle)
+                          && (recStyle.color !== tryStyle.color || btnStyle.borderStyle !== tryStyle.borderStyle)
                         ),
                         detail: b.querySelector('.choice-detail')?.textContent?.trim() ?? '',
                         cost: b.querySelector('.choice-cost')?.textContent?.trim() ?? '',
                         facts: factEls.map((f) => f.textContent.trim()),
+                        factsInsideButton: Boolean(b.querySelector('.choice-facts, .choice-fact')),
+                        factsOutsideAnswer: factEls.every((f) => !f.closest('[data-answer]')),
+                        factsDistinctFromButton: Boolean(
+                          !factsWrap
+                          || (!b.contains(factsWrap)
+                            && (factsStyle.backgroundColor !== btnStyle.backgroundColor
+                              || factsStyle.borderTopStyle !== btnStyle.borderTopStyle))
+                        ),
                         rect: rect(b),
+                        optionRect: rect(optEl ?? b),
                         hit: Boolean(hitEl && b.contains(hitEl)),
                         clipped: isClipped(labelEl) || factEls.some(isClipped),
                         labelFontPx: labelEl ? parseFloat(getComputedStyle(labelEl).fontSize) : 0,
@@ -13698,9 +13724,9 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                         recFontPx: recEl ? parseFloat(recStyle.fontSize) : null,
                       }};
                     }}),
-                    storyEmpty: (document.querySelector('.card-story')?.textContent?.trim() ?? '') === '',
+                    storyEmpty: storyText === '' && storyNestedTables === 0,
                     shadowTableCount: sr?.querySelectorAll('table').length ?? 0,
-                    storyTableCount: document.querySelectorAll('.card-story table').length,
+                    storyTableCount: (storyRoot?.querySelectorAll('table').length ?? 0) + storyNestedTables,
                     fullTableCount: fullTables.length,
                     fullTableTop: fullTable ? Math.round(fullTable.getBoundingClientRect().top) : null,
                     fullTableHeaders: fullTable ? [...fullTable.querySelectorAll('thead th')].map((th) => th.textContent.trim()) : [],
@@ -13731,6 +13757,10 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
         await _cdp_touch(devtools, session, tx1, ty1)
         try1_clicks = await _cdp_poll(devtools, session, "window.__extClicks.length ? window.__extClicks : null", "try1")
         writes_after_try1 = list(writes)
+        fx1, fy1 = await _cdp_hit(devtools, session, 'document.querySelector(".choice-option .choice-fact")', "fact-one")
+        await _cdp_touch(devtools, session, fx1, fy1)
+        await devtools.evaluate(raf2, session)
+        writes_after_fact1 = list(writes)
         px1, py1 = await _cdp_hit(
             devtools,
             session,
@@ -13756,10 +13786,17 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
             f"""(() => {{
               const tryLink = document.querySelector('a.try-link');
               const firstChoice = document.querySelector('.choice[data-answer="{dec_two}"]');
+              const storyRoot = document.querySelector('.card-story');
+              const storyText = [
+                storyRoot?.textContent ?? '',
+                ...[...(storyRoot?.querySelectorAll('cc-page') ?? [])].flatMap((el) =>
+                  [...(el.shadowRoot?.children ?? [])].filter((c) => c.tagName !== 'STYLE').map((c) => c.textContent ?? '')
+                ),
+              ].join(' ');
               return {{
                 href: tryLink?.getAttribute('href') ?? '',
                 beforeChoices: Boolean(tryLink && firstChoice && tryLink.getBoundingClientRect().bottom <= firstChoice.getBoundingClientRect().top + 1),
-                storyHasTry: (document.querySelector('.card-story')?.textContent ?? '').includes('Try the archive estimator'),
+                storyHasTry: storyText.includes('Try the archive estimator'),
               }};
             }})()""",
             session,
@@ -13773,10 +13810,17 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
             f"""(() => {{
               const tryLink = document.querySelector('a.try-link');
               const firstChoice = document.querySelector('.choice[data-answer="{dec_two}"]');
+              const storyRoot = document.querySelector('.card-story');
+              const storyText = [
+                storyRoot?.textContent ?? '',
+                ...[...(storyRoot?.querySelectorAll('cc-page') ?? [])].flatMap((el) =>
+                  [...(el.shadowRoot?.children ?? [])].filter((c) => c.tagName !== 'STYLE').map((c) => c.textContent ?? '')
+                ),
+              ].join(' ');
               return {{
                 href: tryLink?.getAttribute('href') ?? '',
                 beforeChoices: Boolean(tryLink && firstChoice && tryLink.getBoundingClientRect().bottom <= firstChoice.getBoundingClientRect().top + 1),
-                storyHasTry: (document.querySelector('.card-story')?.textContent ?? '').includes('Try the archive estimator'),
+                storyHasTry: storyText.includes('Try the archive estimator'),
               }};
             }})()""",
             session,
@@ -13865,6 +13909,7 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                     "shape1": shape1,
                     "try1Clicks": try1_clicks,
                     "writesAfterTry1": writes_after_try1,
+                    "writesAfterFact1": writes_after_fact1,
                     "queueTwo": queue_two,
                     "itemTwo": item_two,
                     "shellTwo": shell_two,
@@ -13906,13 +13951,21 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert s1["h1Rect"]["bottom"] <= s1["tryRect"]["top"] + 1
     assert len(s1["choices"]) == 3
     assert s1["callCountText"] == "3 choices"
-    assert s1["callSaveText"] == "Tap Pick to save immediately"
+    assert s1["callSaveText"] == "Tap a choice button to save immediately"
     assert s1["callHeadingRect"]["bottom"] <= s1["choices"][0]["rect"]["top"] + 1
     assert s1["tryRect"]["bottom"] <= s1["choices"][0]["rect"]["top"] + 1
     assert s1["choices"][0]["recommended"] is True
     assert s1["choices"][0]["recText"] == "Recommended — Shows height and gust trend together"
     assert s1["choices"][0]["recDistinctFromTry"] is True
-    assert all(c["pickBadge"] == "Pick" and c["rect"]["bottom"] <= 844 for c in s1["choices"]), s1["choices"]
+    assert all(
+        c["pickBadge"] == "Pick"
+        and c["factsInsideButton"] is False
+        and c["factsOutsideAnswer"] is True
+        and c["factsDistinctFromButton"] is True
+        and c["rect"]["bottom"] <= 844
+        and c["optionRect"]["bottom"] <= 844
+        for c in s1["choices"]
+    ), s1["choices"]
     assert s1["choices"][0]["facts"] == [
         "First glance: Current tide and wind gusts together",
         "Tradeoff: Hides 24-hour curve until tap",
@@ -13925,14 +13978,20 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
         "First glance: Six-hour numeric table",
         "Tradeoff: Needs narrow-screen horizontal scroll",
     ]
-    assert s1["shadowTableCount"] == 0 and s1["storyTableCount"] == 0 and s1["storyEmpty"] is True
-    last1 = s1["choices"][-1]["rect"]["bottom"]
+    assert (
+        s1["shadowTableCount"] == 0
+        and s1["storyTableCount"] == 0
+        and s1["fullTableCount"] == 0
+        and s1["storyEmpty"] is True
+    )
+    last1 = s1["choices"][-1]["optionRect"]["bottom"]
     assert "Dock crews check tide height" in s1["summaryText"] and s1["summaryRect"]["top"] >= last1 - 1
     assert "Waiting on display choice" in s1["glanceText"] and s1["glanceRect"]["top"] >= last1 - 1
     assert s1["reasonRect"]["top"] >= last1 - 1 and s1["askRect"]["top"] >= last1 - 1
     assert "Long sensor notes:" in s1["evidenceText"] and s1["evidenceTop"] >= last1 - 1
     assert got["try1Clicks"] == [{"trusted": True, "defaultPrevented": False, "href": try_one, "rel": "noopener noreferrer"}]
     assert got["writesAfterTry1"] == []
+    assert got["writesAfterFact1"] == []
 
     assert got["queueTwo"] == {"href": try_two, "beforeChoices": True, "storyHasTry": False}
     assert got["itemTwo"] == {"href": try_two, "beforeChoices": True, "storyHasTry": False}
@@ -13955,7 +14014,7 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert s2["h1Rect"]["bottom"] <= s2["tryRect"]["top"] + 1
     assert len(s2["choices"]) == 4
     assert s2["callCountText"] == "4 choices"
-    assert s2["callSaveText"] == "Tap Pick to save immediately"
+    assert s2["callSaveText"] == "Tap a choice button to save immediately"
     assert s2["callHeadingRect"]["bottom"] <= s2["choices"][0]["rect"]["top"] + 1
     assert s2["tryRect"]["bottom"] <= s2["choices"][0]["rect"]["top"] + 1
     assert s2["choices"][1]["recommended"] is True
@@ -13968,7 +14027,7 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
         ("Cold vault", "Costs: $19/mo storage"),
         ("Local disk", "Costs: $0/mo; loses archive on disk loss"),
     ]
-    last2 = s2["choices"][-1]["rect"]["bottom"]
+    last2 = s2["choices"][-1]["optionRect"]["bottom"]
     assert "Station logs grow by 14 GB" in s2["summaryText"] and s2["summaryRect"]["top"] >= last2 - 1
     assert "Waiting on archive schedule" in s2["glanceText"] and s2["glanceRect"]["top"] >= last2 - 1
     assert s2["reasonRect"]["top"] >= last2 - 1 and s2["askRect"]["top"] >= last2 - 1
@@ -13985,7 +14044,7 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert s3["tryDistinct"] is True
     assert s3["h1Rect"]["bottom"] <= s3["tryRect"]["top"] + 1
     assert s3["callCountText"] == "8 choices"
-    assert s3["callSaveText"] == "Tap Pick to save immediately"
+    assert s3["callSaveText"] == "Tap a choice button to save immediately"
     assert s3["listHeadCol"] == "Primary beacon delivery window"
     assert "Full comparison below" in s3["listHeadNote"]
     assert len(s3["choices"]) == 8
@@ -13994,10 +14053,14 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert all(
         c["pickBadge"] == "Pick"
         and c["disabled"] is False
+        and c["factsInsideButton"] is False
+        and c["factsOutsideAnswer"] is True
+        and c["factsDistinctFromButton"] is True
         and c["hit"] is True
         and c["clipped"] is False
         and c["rect"]["top"] >= 64
         and c["rect"]["bottom"] <= 844
+        and c["optionRect"]["bottom"] <= 844
         and c["rect"]["left"] >= 0
         and c["rect"]["right"] <= 390
         and c["labelFontPx"] >= 13
@@ -14012,7 +14075,7 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert rec3["recText"] == "Recommended — Keeps swell alerts timely without draining winter batteries"
     assert rec3["recDistinctFromTry"] is True and rec3["recFontPx"] is not None and rec3["recFontPx"] >= 11
     assert all(c["recText"] == "" for c in s3["choices"] if not c["recommended"])
-    last3 = s3["choices"][-1]["rect"]["bottom"]
+    last3 = s3["choices"][-1]["optionRect"]["bottom"]
     assert s3["fullTableCount"] == 1
     assert s3["fullTableTop"] is not None and s3["fullTableTop"] >= last3 - 1
     assert s3["fullTableHeaders"] == buoy_columns
@@ -14034,6 +14097,509 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert daemon.state[dec_one].open is False and daemon.state[dec_one].answer == "Dial gauge"
     assert daemon.state[dec_two].open is False and daemon.state[dec_two].answer == "Cold vault"
     assert daemon.state[dec_three].open is False and daemon.state[dec_three].answer == "Dockside nightly offload"
+
+
+@pytest.mark.anyio
+async def test_classic_open_decision_links_missing_cards_and_stream_focus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_264.0)
+    daemon.submit("owner.said", "web/lh", {"text": "Lighthouse maintenance"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-lighthouse", "channel": None})
+    daemon.submit("task", drive, {"brief": "Inspect beacon lamp sockets", "needs": {"node": "work"}})
+    task_ref = f"task-{daemon.state.seq}"
+
+    lamp_ext = "https://demo.example.test/lamp-spec"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which replacement beacon lamp should crews stock?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "Quartz halogen"},
+                            {"label": "LED beacon"},
+                            {"label": "Dual filament"},
+                        ],
+                    },
+                    {
+                        "kind": "table",
+                        "columns": ["Lamp", "Reference", "Notes"],
+                        "rows": [
+                            ["Quartz halogen", f"[Lamp spec]({lamp_ext})", f"{{{task_ref}|Bulb inspection log}}"],
+                            ["LED beacon", "Low draw", "Needs lens spacer"],
+                            ["Dual filament", "Warm backup", "Shorter bulb life"],
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_card_links = f"dec-{daemon.state.seq}"
+
+    horn_ext = "https://demo.example.test/acoustic-chart"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which foghorn emitter should replace the south unit?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "Copper horn"},
+                            {"label": "Air diaphragm"},
+                            {"label": "Electronic siren"},
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_page_links = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-lighthouse",
+        {
+            "page": f"page-{dec_page_links}",
+            "title": "Foghorn emitter comparison",
+            "blocks": [
+                {
+                    "kind": "table",
+                    "columns": ["Emitter", "Chart", "Log"],
+                    "rows": [
+                        ["Copper horn", f"[Acoustic chart]({horn_ext})", f"{{{task_ref}|Bulb inspection log}}"],
+                        ["Air diaphragm", "High reach", "Compressor overhaul"],
+                        ["Electronic siren", "Compact mount", "Needs surge suppressor"],
+                    ],
+                },
+            ],
+        },
+    )
+
+    power_try = "https://demo.example.test/power-preview"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which backup feeder should supply the foghorn relay?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "Solar array"},
+                            {"label": "Wind vane"},
+                            {"label": "Shore cable"},
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_no_cards = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-lighthouse",
+        {
+            "page": f"page-{dec_no_cards}",
+            "title": "Backup feeder notes",
+            "summary": "Backup power feeds the foghorn relay during winter squalls.",
+            "glance": {
+                "tone": "warn",
+                "status": "Waiting on backup power choice",
+                "changed": "Battery bank load rose 12%",
+                "next": "Wire chosen feeder",
+                "why": "Storm forecast Friday",
+            },
+            "blocks": [
+                {"kind": "text", "text": f"{{{power_try}|Try the power estimator}}"},
+                {
+                    "kind": "table",
+                    "columns": ["Feeder", "Runtime", "Caveat"],
+                    "rows": [
+                        ["Solar array", "48h clear", "Drops in fog"],
+                        ["Wind vane", "72h gust", "Needs tower mount"],
+                        ["Shore cable", "Unlimited", "Trench permit needed"],
+                    ],
+                },
+            ],
+        },
+    )
+
+    berth_opts = ["North pier", "South pier", "East jetty", "West breakwater", "Inner cove"]
+
+    def berth_doc(extra_blocks: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "title": "Which winter berth should hold the supply launch?",
+            "blocks": [
+                {"kind": "options", "options": [{"label": lbl} for lbl in berth_opts]},
+                *extra_blocks,
+            ],
+        }
+
+    daemon.submit("decide", drive, {"doc": berth_doc([])})
+    dec_stream = f"dec-{daemon.state.seq}"
+
+    orig_view = pages.view
+
+    def wrapped_view(state, id, at, *, full=True):
+        out = orig_view(state, id, at, full=full)
+        if full and id == f"page-{dec_no_cards}":
+            dropped = {b["id"] for b in out.get("blocks", ()) if b.get("kind") == "cards"}
+            out = out | {
+                "blocks": [b for b in out.get("blocks", ()) if b.get("kind") != "cards"],
+                "rows": {k: v for k, v in out.get("rows", {}).items() if k not in dropped},
+            }
+        return out
+
+    monkeypatch.setattr(pages, "view", wrapped_view)
+
+    channel, writes = web.Web(daemon), []
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append((body.get("action"), body.get("value")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def run_checks(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+        async def open_url(target: str, ready_expr: str, tag: str) -> None:
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            if blank.get("loaderId"):
+                await devtools.loaded(blank["loaderId"])
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await _cdp_poll(devtools, session, ready_expr, f"ready:{tag}")
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await devtools.evaluate(
+                """(() => {
+                  window.__opened = [];
+                  window.open = (u, t, f) => { window.__opened.push({ url: u, target: t, features: f }); return null; };
+                })()""",
+                session,
+            )
+
+        # N1a: Card comparison table with external cell link + internal ref stays intact and navigates without answering
+        card_ext_finder = (
+            'document.querySelector(".card-story cc-page")?.shadowRoot?'
+            f'.querySelector(\'button.cc-link[data-cc-open="{lamp_ext}"]\')'
+        )
+        card_ref_finder = (
+            'document.querySelector(".card-story cc-page")?.shadowRoot?'
+            f'.querySelector(\'button.cc-link[data-cc-open="#/item/{task_ref}"]\')'
+        )
+        await open_url(
+            f"{base}#/item/{dec_card_links}?drive={drive}",
+            f"Boolean({card_ext_finder}) && Boolean({card_ref_finder})",
+            "card-links",
+        )
+        card_meta = await devtools.evaluate(
+            """(() => ({
+              tableCount: document.querySelector('.card-story cc-page')?.shadowRoot?.querySelectorAll('table').length ?? 0,
+              factCount: document.querySelectorAll('.choice-facts, .choice-fact').length,
+            }))()""",
+            session,
+        )
+        cx1, cy1 = await _cdp_hit(devtools, session, card_ext_finder, "card-ext")
+        await _cdp_touch(devtools, session, cx1, cy1)
+        card_opened = await _cdp_poll(
+            devtools, session, "window.__opened.length ? window.__opened : null", "card-ext-open"
+        )
+        cx2, cy2 = await _cdp_hit(devtools, session, card_ref_finder, "card-ref")
+        await _cdp_touch(devtools, session, cx2, cy2)
+        card_ref_hash = await _cdp_poll(
+            devtools, session, f'location.hash.startsWith("#/item/{task_ref}") ? location.hash : null', "card-ref-nav"
+        )
+        writes_after_card_links = list(writes)
+
+        # N1b: Page comparison table with external cell link + internal ref stays intact and navigates without answering
+        page_ext_finder = (
+            'document.querySelector("#cc-page-view")?.shadowRoot?'
+            f'.querySelector(\'button.cc-link[data-cc-open="{horn_ext}"]\')'
+        )
+        page_ref_finder = (
+            'document.querySelector("#cc-page-view")?.shadowRoot?'
+            f'.querySelector(\'button.cc-link[data-cc-open="#/item/{task_ref}"]\')'
+        )
+        await open_url(
+            f"{base}#/page/page-{dec_page_links}?drive={drive}",
+            f"Boolean({page_ext_finder}) && Boolean({page_ref_finder})",
+            "page-links",
+        )
+        page_meta = await devtools.evaluate(
+            """(() => ({
+              tableCount: document.querySelector('#cc-page-view')?.shadowRoot?.querySelectorAll('table').length ?? 0,
+              factCount: document.querySelectorAll('.choice-facts, .choice-fact').length,
+            }))()""",
+            session,
+        )
+        px1, py1 = await _cdp_hit(devtools, session, page_ext_finder, "page-ext")
+        await _cdp_touch(devtools, session, px1, py1)
+        page_opened = await _cdp_poll(
+            devtools, session, "window.__opened.length ? window.__opened : null", "page-ext-open"
+        )
+        px2, py2 = await _cdp_hit(devtools, session, page_ref_finder, "page-ref")
+        await _cdp_touch(devtools, session, px2, py2)
+        page_ref_hash = await _cdp_poll(
+            devtools, session, f'location.hash.startsWith("#/item/{task_ref}") ? location.hash : null', "page-ref-nav"
+        )
+        writes_after_page_links = list(writes)
+
+        # N2: Recognized open decision page lacking matching cards block keeps summary, glance, practice and table
+        await open_url(
+            f"{base}#/page/page-{dec_no_cards}?drive={drive}",
+            'Boolean(document.querySelector("#cc-page-view")?.shadowRoot?.querySelector("table"))',
+            "missing-cards",
+        )
+        missing_cards = await devtools.evaluate(
+            f"""(() => {{
+              const sr = document.querySelector('#cc-page-view')?.shadowRoot;
+              const tryBtn = sr?.querySelector('button.cc-link[data-cc-open="{power_try}"]');
+              const tbl = sr?.querySelector('table');
+              return {{
+                choiceCount: document.querySelectorAll('.choice[data-answer="{dec_no_cards}"]').length,
+                summaryText: sr?.querySelector('.cc-page-summary')?.textContent?.trim() ?? '',
+                glanceText: sr?.querySelector('.cc-glance')?.textContent?.trim() ?? '',
+                tryText: tryBtn?.textContent?.trim() ?? '',
+                tableCount: sr?.querySelectorAll('table').length ?? 0,
+                tableRows: tbl
+                  ? [...tbl.querySelectorAll('tbody tr')].map((tr) => [...tr.querySelectorAll('td')].map((td) => td.textContent.trim()))
+                  : [],
+              }};
+            }})()""",
+            session,
+        )
+
+        # N3: Same decision stream adds/changes/removes comparison without detaching focused choice
+        await open_url(
+            f"{base}#/queue/{dec_stream}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_stream}"][data-value="South pier"]\'))',
+            "stream-init",
+        )
+        stream_focused = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('.choice[data-answer="{dec_stream}"][data-value="South pier"]');
+              btn.focus({{ preventScroll: true }});
+              window.__keptChoice = btn;
+              return document.activeElement === btn && btn.isConnected;
+            }})()""",
+            session,
+        )
+
+        async def read_focus_state() -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const cur = document.querySelector('.choice[data-answer="{dec_stream}"][data-value="South pier"]');
+                  const facts = [...document.querySelectorAll('.choice-fact')];
+                  return {{
+                    sameNode: document.activeElement === window.__keptChoice,
+                    matchesCurrent: cur === window.__keptChoice,
+                    connected: Boolean(window.__keptChoice?.isConnected),
+                    hasListHead: Boolean(document.querySelector('.choice-list-head')),
+                    hasTableWrap: Boolean(document.querySelector('.choice-table-wrap')),
+                    factCount: facts.length,
+                    factsOutsideAnswer: facts.every((f) => !f.closest('[data-answer]')),
+                  }};
+                }})()""",
+                session,
+            )
+
+        daemon.submit(
+            "decide",
+            drive,
+            {
+                "replaces": dec_stream,
+                "doc": berth_doc(
+                    [
+                        {
+                            "kind": "table",
+                            "columns": ["Berth", "Surge exposure", "Crane reach"],
+                            "rows": [
+                                ["North pier", "Low surge", "Full boom"],
+                                ["South pier", "Moderate swell", "Half boom"],
+                                ["East jetty", "Windward chop", "No crane"],
+                                ["West breakwater", "Sheltered basin", "Full boom"],
+                                ["Inner cove", "Calm mooring", "Manual hoist"],
+                            ],
+                        }
+                    ]
+                ),
+            },
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            'Boolean(document.querySelector(".choice-list-head")) && document.querySelectorAll(".choice-fact").length === 5',
+            "stream-compact",
+        )
+        stream_compact = await read_focus_state()
+
+        daemon.submit(
+            "decide",
+            drive,
+            {
+                "replaces": dec_stream,
+                "doc": berth_doc(
+                    [
+                        {
+                            "kind": "table",
+                            "columns": ["Metric", "Threshold"],
+                            "rows": [
+                                ["Max swell", "1.4m"],
+                                ["Clearance", "3.2m"],
+                            ],
+                        }
+                    ]
+                ),
+            },
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            'Boolean(document.querySelector(".choice-table-wrap")) && !document.querySelector(".choice-list-head")',
+            "stream-table",
+        )
+        stream_table = await read_focus_state()
+
+        daemon.submit("decide", drive, {"replaces": dec_stream, "doc": berth_doc([])})
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            '!document.querySelector(".choice-table-wrap") && !document.querySelector(".choice-list-head")',
+            "stream-removed",
+        )
+        stream_removed = await read_focus_state()
+
+        return (
+            json.dumps(
+                {
+                    "cardMeta": card_meta,
+                    "cardOpened": card_opened,
+                    "cardRefHash": card_ref_hash,
+                    "writesAfterCardLinks": writes_after_card_links,
+                    "pageMeta": page_meta,
+                    "pageOpened": page_opened,
+                    "pageRefHash": page_ref_hash,
+                    "writesAfterPageLinks": writes_after_page_links,
+                    "missingCards": missing_cards,
+                    "streamFocused": stream_focused,
+                    "streamCompact": stream_compact,
+                    "streamTable": stream_table,
+                    "streamRemoved": stream_removed,
+                }
+            ),
+            b"",
+        )
+
+    try:
+        monkeypatch.setattr(picture, "drive", run_checks)
+        probe, _ = await picture.capture(
+            f"{base}#/item/{dec_card_links}?drive={drive}", tmp_path / "links-focus", size=(390, 844)
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["cardMeta"] == {"tableCount": 1, "factCount": 0}
+    assert got["cardOpened"] == [{"url": lamp_ext, "target": "_blank", "features": "noopener,noreferrer"}]
+    assert got["cardRefHash"].split("?")[0] == f"#/item/{task_ref}"
+    assert got["writesAfterCardLinks"] == []
+    assert got["pageMeta"] == {"tableCount": 1, "factCount": 0}
+    assert got["pageOpened"] == [{"url": horn_ext, "target": "_blank", "features": "noopener,noreferrer"}]
+    assert got["pageRefHash"].split("?")[0] == f"#/item/{task_ref}"
+    assert got["writesAfterPageLinks"] == []
+    assert got["missingCards"] == {
+        "choiceCount": 0,
+        "summaryText": "Backup power feeds the foghorn relay during winter squalls.",
+        "glanceText": got["missingCards"]["glanceText"],
+        "tryText": "Try the power estimator",
+        "tableCount": 1,
+        "tableRows": [
+            ["Solar array", "48h clear", "Drops in fog"],
+            ["Wind vane", "72h gust", "Needs tower mount"],
+            ["Shore cable", "Unlimited", "Trench permit needed"],
+        ],
+    }
+    assert "Waiting on backup power choice" in got["missingCards"]["glanceText"]
+    assert got["streamFocused"] is True
+    assert got["streamCompact"] == {
+        "sameNode": True,
+        "matchesCurrent": True,
+        "connected": True,
+        "hasListHead": True,
+        "hasTableWrap": False,
+        "factCount": 5,
+        "factsOutsideAnswer": True,
+    }
+    assert got["streamTable"] == {
+        "sameNode": True,
+        "matchesCurrent": True,
+        "connected": True,
+        "hasListHead": False,
+        "hasTableWrap": True,
+        "factCount": 0,
+        "factsOutsideAnswer": True,
+    }
+    assert got["streamRemoved"] == {
+        "sameNode": True,
+        "matchesCurrent": True,
+        "connected": True,
+        "hasListHead": False,
+        "hasTableWrap": False,
+        "factCount": 0,
+        "factsOutsideAnswer": True,
+    }
+    assert writes == []
+    assert daemon.state[dec_card_links].open is True
+    assert daemon.state[dec_page_links].open is True
+    assert daemon.state[dec_no_cards].open is True
+    assert daemon.state[dec_stream].open is True
 
 
 @pytest.mark.anyio
