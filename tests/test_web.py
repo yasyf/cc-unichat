@@ -26747,6 +26747,8 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "const reconcileDecisionReceipt = () => false, maybeReload = () => false;",
             "const restorePreviewScroll = () => {};",
             "const pinnedPreviewDecisionId = () => null, syncDecisionCardIdentity = () => {};",
+            "const resetDisplayedChoiceCard = () => {}, syncDisplayedChoiceCard = () => {};",
+            "const takePointerPress = () => null, answerClickBlocked = () => false;",
             "const applyPendingCardState = () => '', restorePreviewHandoffState = () => {};",
             *(
                 fn(n)
@@ -27108,6 +27110,8 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "const syncDecisionCardIdentity = () => {}, applyPendingCardState = () => '';",
             "const restorePreviewHandoffState = () => {}, savePreviewHandoffState = () => {};",
             "const pinBareHistoryState = () => {};",
+            "const resetDisplayedChoiceCard = () => {}, syncDisplayedChoiceCard = () => {};",
+            "const takePointerPress = () => null, answerClickBlocked = () => false;",
             "const submitted = [];",
             "const submitAnswer = (id, value, head) => { submitted.push({ id, value, head: head ?? null }); };",
             *(
@@ -38344,6 +38348,8 @@ def test_drive_shell_cached_switch_ignores_late_previous_snapshot() -> None:
             "const reconcileDecisionReceipt = () => false, maybeReload = () => false, recheckDecision = () => {};",
             "const prefetchWaitingPages = () => {}, syncDecisionCardIdentity = () => {};",
             "const applyPendingCardState = () => '', pinBareHistoryState = () => {};",
+            "const resetDisplayedChoiceCard = () => {}, syncDisplayedChoiceCard = () => {};",
+            "const takePointerPress = () => null, answerClickBlocked = () => false;",
             "const headerEl = { html: '', querySelector: () => null };",
             "const mainEl = { html: '', querySelector: () => null };",
             "let answerBtns = [];",
@@ -38918,3 +38924,1040 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
     assert wrong["picks"] == 0
     for stale in ("Seal kiln damper?", "Kiln flue reading"):
         assert stale not in wrong["mainText"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_choice_click_requires_movement_after_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    orig_served = web.served
+    applet_html = (
+        b"<!doctype html><script>"
+        b"window.addEventListener('message', (e) => {"
+        b"  if (e.data && e.data.type === 'test:practice')"
+        b"    parent.postMessage({ type: 'ccu:applet-practice', label: e.data.label }, '*');"
+        b"  if (e.data && e.data.type === 'test:height')"
+        b"    parent.postMessage({ type: 'ccu:applet-height', height: e.data.height }, '*');"
+        b"});"
+        b"parent.postMessage({ type: 'test:ready' }, '*');"
+        b"</script>"
+    )
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    probe_js = """(() => {
+      window.__appletReady = false;
+      window.__actAttempts = [];
+      window.addEventListener('message', (e) => {
+        if (e.data && e.data.type === 'test:ready') window.__appletReady = true;
+      });
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (String(url).split('?')[0].endsWith('/act')) {
+          let body = null;
+          try { body = JSON.parse(String(init?.body ?? 'null')); } catch {}
+          window.__actAttempts.push(body);
+        }
+        return origFetch(input, init);
+      };
+    })();"""
+    results: dict[str, Any] = {}
+
+    def doc_with(title: str, labels: list[str], recommended: str) -> dict[str, Any]:
+        return {
+            "title": title,
+            "blocks": [
+                {"kind": "text", "text": "Choose the schedule for this conservatory zone."},
+                {"kind": "options", "recommended": recommended, "options": [{"label": lbl} for lbl in labels]},
+            ],
+        }
+
+    for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+        now = [1_700_000_410.0]
+        daemon = Daemon(Log(tmp_path / f"{name}.db"), {}, now=lambda: now[0])
+        daemon.submit("owner.said", "web/d1", {"text": "Greenhouse controls"})
+        d1 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-greenhouse", "channel": None})
+        daemon.submit("task", d1, {"brief": "Conservatory schedule", "needs": {"node": "work"}})
+
+        def add_dec(title: str, labels: list[str], recommended: str | None = None) -> str:
+            now[0] += 1.0
+            daemon.submit("decide", d1, {"doc": doc_with(title, labels, recommended or labels[0])})
+            return f"dec-{daemon.state.seq}"
+
+        dec_reorder = add_dec("Pick roof vent?", ["Dawn mist", "Noon purge", "Dusk seal"])
+        dec_prev_order = add_dec("Pick mist blend?", ["Pine mist", "Sage mist", "Fern mist"])
+        dec_prev_q = add_dec("Pick vent cycle?", ["Low flow", "High flow", "Sealed"])
+        seven_labels = ["Amber low", "Amber mid", "White soft", "White bright", "Cool noon", "Dusk fade", "Night off"]
+        dec_seven = add_dec("Pick lamp preset?", seven_labels)
+        dec_prev_stable = add_dec("Pick mist timer?", ["Every hour", "Twice daily", "Manual"])
+        dec_prev_tap = add_dec("Pick shade cloth?", ["Half mesh", "Full mesh", "Open roof"])
+        dec_held_touch = add_dec("Pick mist pulse?", ["Dry mist", "Wet mist", "Off"])
+        dec_ord_q = add_dec("Pick tank cutoff?", ["Low tank", "Mid tank", "High tank"])
+        dec_ord_order = add_dec("Pick valve order?", ["North gate", "South gate", "West gate"])
+        dec_ord_stable = add_dec("Pick drip line?", ["Zone one", "Zone two", "Off"])
+        dec_ord_tap = add_dec("Pick soil probe?", ["Shallow pin", "Deep pin", "Skip"])
+        dec_ord_arrow = add_dec("Pick mist fan?", ["Low fan", "Mid fan", "High fan"])
+        dec_ord_filter = add_dec("Pick potting mix?", ["Moss mix", "Fern mix", "Reed low", "Reed high", "Bark mix"])
+        dec_prev_wheel = add_dec("Pick hose loop?", ["East hose", "West hose", "South hose"])
+        dec_nav_a = add_dec("Pick bench bay?", ["West bay", "East bay", "South bay"])
+        dec_nav_b = add_dec("Pick shelf bay?", ["North bay", "East bay", "South bay"])
+        dec_second_ptr = add_dec("Pick mist nozzle?", ["Fine cone", "Wide fan", "Mist bar"])
+        dec_pen_move = add_dec("Pick mist ring?", ["Ring one", "Ring two", "Ring three"])
+
+        now[0] += 1.0
+        pr_run = next(r.id for r in daemon.state.of(Run))
+        pr_id = "o/r#19"
+        head1 = "1111111" + "a" * 33
+        head2 = "1111111" + "b" * 33
+        pr_read = {
+            "title": "fix: adjust vent latch",
+            "body": "",
+            "state": "open",
+            "base": "main",
+            "branch": "vent-latch",
+            "files": ["tests/test_latch.py"],
+            "comments": [],
+            "checks": {},
+        }
+        daemon.submit("change.reported", pr_id, {"run": pr_run, "head": head1})
+        daemon.submit("change.read", pr_id, {"asked": head1, "head": head1, **pr_read})
+        daemon.submit("change.graded", pr_id, {"head": head1, "read": head1, "kind": None, "verdict": "green"})
+        dec_pr = f"{pr_id}@1111111"
+
+        def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+            if path == "/test/preview-applet.html":
+                return 200, web.response(200, applet_html, "text/html; charset=utf-8", accept)
+            return orig_served(path, token, accept)
+
+        monkeypatch.setattr(web, "served", wrapped_served)
+        monkeypatch.setattr(web, "COALESCE", 0.05)
+        channel = web.Web(daemon)
+        orig_stream, orig_act = channel.stream, channel.act
+        streams: list[asyncio.StreamWriter] = []
+        writes: list[dict[str, Any]] = []
+
+        async def wrapped_stream(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+        ) -> None:
+            streams.append(writer)
+            await orig_stream(reader, writer, after, query)
+
+        async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+            writes.append(dict(body))
+            return await orig_act(body, allowed)
+
+        monkeypatch.setattr(channel, "stream", wrapped_stream)
+        monkeypatch.setattr(channel, "act", wrapped_act)
+        server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+        async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+            capture_end = time.monotonic() + (picture.CHROME_SECONDS or 60) - 3.0
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": probe_js}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def poll(expr: str, label: str, timeout: float = 5.0) -> Any:
+                budget = min(timeout, max(0.2, capture_end - time.monotonic()))
+                return await _cdp_poll(devtools, session, expr, label, timeout=budget)
+
+            async def act_count() -> int:
+                return int(await devtools.evaluate("window.__actAttempts.length", session))
+
+            async def open_page(target_url: str) -> None:
+                blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+                if loader := blank.get("loaderId"):
+                    await devtools.loaded(loader)
+                loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := loaded.get("loaderId"):
+                    await devtools.loaded(loader)
+                await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+            async def move_to(x: float, y: float) -> None:
+                await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session)
+                await devtools.evaluate(raf2, session)
+
+            async def click_at(x: float, y: float, count: int = 1) -> None:
+                for kind in ("mousePressed", "mouseReleased"):
+                    ev = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": count}
+                    await devtools.call("Input.dispatchMouseEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+
+            async def press_key(key: str, code: str, vk: int, text: str = "") -> None:
+                for kind in ("keyDown", "keyUp"):
+                    ev: dict[str, Any] = {
+                        "type": kind,
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                    }
+                    if text and kind == "keyDown":
+                        ev["text"] = text
+                    await devtools.call("Input.dispatchKeyEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+
+            async def point_for(sel: str, x_frac: float = 0.35, scroll: bool = True) -> tuple[float, float]:
+                scroll_js = "el.scrollIntoView({ block: 'center', inline: 'center' });" if scroll else ""
+                x, y = await devtools.evaluate(
+                    f"""(async () => {{
+                      const el = document.querySelector({json.dumps(sel)});
+                      {scroll_js}
+                      await {raf2};
+                      const r = el.getBoundingClientRect();
+                      return [r.left + r.width * {x_frac}, r.top + r.height / 2];
+                    }})()""",
+                    session,
+                )
+                return float(x), float(y)
+
+            def preview_url(dec_id: str) -> str:
+                return (
+                    f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_id, safe='')}"
+                    f"?drive={d1}&applet=/test/preview-applet.html"
+                )
+
+            def ordinary_url(dec_id: str) -> str:
+                return f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_id, safe='')}?drive={d1}"
+
+            def hit_btn(x: float, y: float, cls: str, label: str) -> str:
+                return (
+                    f"document.elementFromPoint({x}, {y})?.closest('button.{cls}[data-answer]')?.dataset.value"
+                    f" === {json.dumps(label)}"
+                )
+
+            def saved_receipt(dec_id: str) -> str:
+                return (
+                    f"/(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec_id}\"]')"
+                    "?.textContent ?? '')"
+                )
+
+            async def check_changed(
+                dec_id: str,
+                target_url: str,
+                cls: str,
+                before_label: str,
+                after_label: str,
+                change_fn: Callable[[], Awaitable[None]],
+                after_cond: str,
+                tag: str,
+                *,
+                before_frac: float = 0.35,
+                after_frac: float = 0.65,
+            ) -> dict[str, Any]:
+                await open_page(target_url)
+                before_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{before_label}"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-{tag}-open")
+                ax, ay = await point_for(before_sel, x_frac=before_frac)
+                await move_to(ax, ay)
+                base_acts = await act_count()
+                await change_fn()
+                await poll(f"({after_cond}) && {hit_btn(ax, ay, cls, after_label)}", f"{name}-{tag}-changed")
+                await devtools.evaluate(raf2, session)
+                await press_key("1", "Digit1", 49, "1")
+                digit_acts = await act_count() - base_acts
+                await click_at(ax, ay, count=1)
+                a1, open1 = await act_count() - base_acts, daemon.state[dec_id].open
+                await click_at(ax, ay, count=2)
+                a2, open2 = await act_count() - base_acts, daemon.state[dec_id].open
+                after_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{after_label}"]'
+                mx, my = await point_for(after_sel, x_frac=after_frac, scroll=False)
+                await move_to(mx, my)
+                await click_at(mx, my, count=1)
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
+                return {
+                    "digitActs": digit_acts,
+                    "firstActs": a1,
+                    "firstOpen": open1,
+                    "secondActs": a2,
+                    "secondOpen": open2,
+                    "finalActs": await act_count() - base_acts,
+                    "answer": daemon.state[dec_id].answer,
+                }
+
+            async def check_unchanged(
+                dec_id: str, target_url: str, cls: str, label: str, extra_title: str, tag: str
+            ) -> dict[str, Any]:
+                await open_page(target_url)
+                sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{label}"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(sel)}))", f"{name}-{tag}-open")
+                sx, sy = await point_for(sel, x_frac=0.5)
+                await move_to(sx, sy)
+                before_count = int(
+                    await devtools.evaluate(
+                        "Number(document.querySelector('.ds-nav-count')?.textContent?.trim() || '0')", session
+                    )
+                )
+                add_dec(extra_title, ["Keep", "Clear"])
+                channel.flush()
+                want_count = json.dumps(str(before_count + 1))
+                await poll(
+                    f"document.querySelector('.ds-nav-count')?.textContent?.trim() === {want_count}"
+                    f" && {hit_btn(sx, sy, cls, label)}",
+                    f"{name}-{tag}-redrawn",
+                )
+                await devtools.evaluate(raf2, session)
+                await click_at(sx, sy, count=1)
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
+                return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def check_practice_seven() -> dict[str, Any]:
+                await open_page(preview_url(dec_seven))
+                before_sel = f'button.preview-choice[data-answer="{dec_seven}"][data-value="Amber low"]'
+                await poll(
+                    f"window.__appletReady && Boolean(document.querySelector({json.dumps(before_sel)}))"
+                    " && document.querySelectorAll('.preview-spotlight .preview-choice').length === 1",
+                    f"{name}-seven-open",
+                )
+                ax, ay = await point_for(before_sel, x_frac=0.25)
+                await move_to(ax, ay)
+                base_acts = await act_count()
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": ax, "y": ay, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(
+                    "document.querySelector('iframe.applet-frame').contentWindow"
+                    ".postMessage({ type: 'test:practice', label: 'Cool noon' }, '*')",
+                    session,
+                )
+                await poll(
+                    "document.querySelectorAll('.preview-spotlight .preview-choice').length === 2"
+                    f" && {hit_btn(ax, ay, 'preview-choice', 'Cool noon')}",
+                    f"{name}-seven-shifted",
+                )
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": ax, "y": ay, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(raf2, session)
+                straddle_acts = await act_count() - base_acts
+                straddle_open = daemon.state[dec_seven].open
+                await click_at(ax, ay, count=1)
+                await poll(saved_receipt(dec_seven), f"{name}-seven-saved")
+                return {
+                    "straddleActs": straddle_acts,
+                    "straddleOpen": straddle_open,
+                    "finalActs": await act_count() - base_acts,
+                    "answer": daemon.state[dec_seven].answer,
+                    "open": daemon.state[dec_seven].open,
+                }
+
+            async def check_nav_unchanged() -> dict[str, Any]:
+                await open_page(ordinary_url(dec_nav_a))
+                sel_a = f'button.ds-pick-btn[data-answer="{dec_nav_a}"][data-value="West bay"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(sel_a)}))", f"{name}-nav-open")
+                nx, ny = await point_for(sel_a, x_frac=0.5)
+                await move_to(nx, ny)
+                await press_key("j", "KeyJ", 74, "j")
+                await poll(hit_btn(nx, ny, "ds-pick-btn", "North bay"), f"{name}-nav-b")
+                await press_key("k", "KeyK", 75, "k")
+                await poll(hit_btn(nx, ny, "ds-pick-btn", "West bay"), f"{name}-nav-a")
+                await press_key("j", "KeyJ", 74, "j")
+                await poll(hit_btn(nx, ny, "ds-pick-btn", "North bay"), f"{name}-nav-b2")
+                await devtools.evaluate(raf2, session)
+                await click_at(nx, ny, count=1)
+                await poll(saved_receipt(dec_nav_b), f"{name}-nav-b-saved")
+                return {
+                    "aOpen": daemon.state[dec_nav_a].open,
+                    "bAnswer": daemon.state[dec_nav_b].answer,
+                    "bOpen": daemon.state[dec_nav_b].open,
+                }
+
+            async def check_pr_head() -> dict[str, Any]:
+                await open_page(ordinary_url(dec_pr))
+                sel = f'button.ds-pick-btn[data-answer="{dec_pr}"][data-value="Merge"]'
+                await poll(
+                    f"document.querySelector({json.dumps(sel)})?.dataset.head === {json.dumps(head1)}",
+                    f"{name}-pr-open",
+                )
+                px, py = await point_for(sel, x_frac=0.5)
+                await move_to(px, py)
+                base_acts = await act_count()
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": px, "y": py, "button": "left", "clickCount": 1},
+                    session,
+                )
+                daemon.submit("change.reported", pr_id, {"run": pr_run, "head": head2})
+                daemon.submit("change.read", pr_id, {"asked": head2, "head": head2, **pr_read})
+                daemon.submit("change.graded", pr_id, {"head": head2, "read": head2, "kind": None, "verdict": "green"})
+                channel.flush()
+                await poll(
+                    f"document.querySelector({json.dumps(sel)})?.dataset.head === {json.dumps(head2)}"
+                    f" && {hit_btn(px, py, 'ds-pick-btn', 'Merge')}",
+                    f"{name}-pr-head2",
+                )
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": px, "y": py, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(raf2, session)
+                straddle_acts = await act_count() - base_acts
+                straddle_open = daemon.state[dec_pr].open
+                await click_at(px, py, count=1)
+                await poll(saved_receipt(dec_pr), f"{name}-pr-saved")
+                return {
+                    "straddleActs": straddle_acts,
+                    "straddleOpen": straddle_open,
+                    "finalActs": await act_count() - base_acts,
+                    "approved": daemon.state[pr_id].approved,
+                    "open": daemon.state[dec_pr].open,
+                }
+
+            async def check_fresh_tap(
+                dec_id: str, target_url: str, cls: str, label: str, new_title: str, options: list[str], tag: str
+            ) -> dict[str, Any]:
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
+                await open_page(target_url)
+                sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{label}"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(sel)}))", f"{name}-{tag}-open")
+                tx, ty = await point_for(sel, x_frac=0.5)
+                await move_to(tx, ty)
+                daemon.submit("decide", d1, {"replaces": dec_id, "doc": doc_with(new_title, options, options[0])})
+                channel.flush()
+                await poll(
+                    f"document.querySelector('.ds-question')?.textContent?.trim() === {json.dumps(new_title)}"
+                    f" && {hit_btn(tx, ty, cls, label)}",
+                    f"{name}-{tag}-changed",
+                )
+                await devtools.evaluate(raf2, session)
+                await devtools.call(
+                    "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session
+                )
+                await _cdp_touch(devtools, session, tx, ty)
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
+                return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def check_held_touch() -> dict[str, Any]:
+                await devtools.call(
+                    "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session
+                )
+                await open_page(preview_url(dec_held_touch))
+                sel = f'button.preview-choice[data-answer="{dec_held_touch}"][data-value="Dry mist"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(sel)}))", f"{name}-held-touch-open")
+                tx, ty = await point_for(sel, x_frac=0.5)
+                base_acts = await act_count()
+                await devtools.call(
+                    "Input.dispatchTouchEvent",
+                    {"type": "touchStart", "touchPoints": [{"x": tx, "y": ty}]},
+                    session,
+                )
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_held_touch,
+                        "doc": doc_with("Pick mist pulse?", ["Wet mist", "Dry mist", "Off"], "Wet mist"),
+                    },
+                )
+                channel.flush()
+                await poll(hit_btn(tx, ty, "preview-choice", "Wet mist"), f"{name}-held-touch-changed")
+                await devtools.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, session)
+                await devtools.evaluate(raf2, session)
+                straddle_acts = await act_count() - base_acts
+                straddle_open = daemon.state[dec_held_touch].open
+                await _cdp_touch(devtools, session, tx, ty)
+                await poll(saved_receipt(dec_held_touch), f"{name}-held-touch-saved")
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
+                return {
+                    "straddleActs": straddle_acts,
+                    "straddleOpen": straddle_open,
+                    "finalActs": await act_count() - base_acts,
+                    "answer": daemon.state[dec_held_touch].answer,
+                    "open": daemon.state[dec_held_touch].open,
+                }
+
+            async def check_local_pick(
+                dec_id: str, before_label: str, after_label: str, act_fn: Callable[[], Awaitable[None]], tag: str
+            ) -> dict[str, Any]:
+                await open_page(ordinary_url(dec_id))
+                before_sel = f'button.ds-pick-btn[data-answer="{dec_id}"][data-value="{before_label}"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-{tag}-open")
+                px, py = await point_for(before_sel, x_frac=0.35)
+                await move_to(px, py)
+                await act_fn()
+                await poll(hit_btn(px, py, "ds-pick-btn", after_label), f"{name}-{tag}-selected")
+                await devtools.evaluate(raf2, session)
+                await click_at(px, py, count=1)
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
+                return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def check_wheel_click() -> dict[str, Any]:
+                await open_page(preview_url(dec_prev_wheel))
+                sel = f'button.preview-choice[data-answer="{dec_prev_wheel}"][data-value="East hose"]'
+                await poll(
+                    f"window.__appletReady && Boolean(document.querySelector({json.dumps(sel)}))",
+                    f"{name}-wheel-open",
+                )
+                await devtools.evaluate(
+                    "document.querySelector('iframe.applet-frame').contentWindow"
+                    ".postMessage({ type: 'test:height', height: 700 }, '*')",
+                    session,
+                )
+                await poll(
+                    "document.querySelector('iframe.applet-frame')?.style.height === '700px'",
+                    f"{name}-wheel-tall",
+                )
+                wx, wy, dy, missed_before = await devtools.evaluate(
+                    f"""(async () => {{
+                      window.scrollTo(0, document.documentElement.scrollHeight);
+                      await {raf2};
+                      const btn = document.querySelector({json.dumps(sel)});
+                      const head = document.querySelector('.applet-answer-head');
+                      const rb = btn.getBoundingClientRect();
+                      const rh = head.getBoundingClientRect();
+                      const wx = rb.left + rb.width / 2;
+                      const wy = rb.top + rb.height / 2;
+                      const dy = Math.round(wy - (rh.top + rh.height / 2));
+                      window.scrollTo(0, Math.max(0, window.scrollY - dy));
+                      await {raf2};
+                      const hit = document.elementFromPoint(wx, wy)?.closest('button.preview-choice[data-answer]');
+                      return [wx, wy, dy, hit === null];
+                    }})()""",
+                    session,
+                )
+                await move_to(float(wx), float(wy))
+                wheel_ev = {"type": "mouseWheel", "x": float(wx), "y": float(wy), "deltaX": 0, "deltaY": int(dy) + 40}
+                await devtools.call("Input.dispatchMouseEvent", wheel_ev, session)
+                await poll(hit_btn(float(wx), float(wy), "preview-choice", "East hose"), f"{name}-wheel-hit")
+                await devtools.evaluate(raf2, session)
+                await click_at(float(wx), float(wy), count=1)
+                await poll(saved_receipt(dec_prev_wheel), f"{name}-wheel-saved")
+                return {
+                    "missedBefore": bool(missed_before),
+                    "answer": daemon.state[dec_prev_wheel].answer,
+                    "open": daemon.state[dec_prev_wheel].open,
+                }
+
+            async def check_second_pointer() -> dict[str, Any]:
+                await open_page(preview_url(dec_second_ptr))
+                before_sel = f'button.preview-choice[data-answer="{dec_second_ptr}"][data-value="Fine cone"]'
+                pen_sel = f'button.preview-choice[data-answer="{dec_second_ptr}"][data-value="Mist bar"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-ptr2-open")
+                raw_ax, raw_ay = await point_for(before_sel, x_frac=0.35)
+                raw_px, raw_py = await point_for(pen_sel, x_frac=0.35, scroll=False)
+                ax, ay = round(raw_ax), round(raw_ay)
+                px, py = round(raw_px), round(raw_py)
+                await move_to(ax, ay)
+                await devtools.evaluate(
+                    f"document.querySelector({json.dumps(pen_sel)}).dispatchEvent("
+                    f"new PointerEvent('pointermove', {{ pointerId: 21, pointerType: 'pen', buttons: 0,"
+                    f" clientX: {px}, clientY: {py}, bubbles: true }}))",
+                    session,
+                )
+                base_acts = await act_count()
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_second_ptr,
+                        "doc": doc_with("Pick mist nozzle?", ["Wide fan", "Fine cone", "Mist bar"], "Wide fan"),
+                    },
+                )
+                channel.flush()
+                await poll(
+                    f"{hit_btn(ax, ay, 'preview-choice', 'Wide fan')}"
+                    f" && {hit_btn(px, py, 'preview-choice', 'Mist bar')}",
+                    f"{name}-ptr2-changed",
+                )
+                await devtools.evaluate(raf2, session)
+                wide_sel = f'button.preview-choice[data-answer="{dec_second_ptr}"][data-value="Wide fan"]'
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": ax, "y": ay, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(
+                    f"""(() => {{
+                      const btn = document.querySelector({json.dumps(wide_sel)});
+                      const pd = new Event('pointerdown', {{ bubbles: true }});
+                      Object.defineProperty(pd, 'pointerType', {{ value: 'touch' }});
+                      btn.dispatchEvent(pd);
+                      const tc = new MouseEvent('click', {{
+                        detail: 1, button: 0, clientX: {ax}, clientY: {ay}, bubbles: true,
+                      }});
+                      Object.defineProperty(tc, 'pointerType', {{ value: 'touch' }});
+                      document.querySelector('.ds-question').dispatchEvent(tc);
+                      btn.dispatchEvent(new PointerEvent('pointerdown', {{
+                        pointerId: 99, pointerType: 'touch', button: 0,
+                        clientX: {ax}, clientY: {ay}, bubbles: true,
+                      }}));
+                    }})()""",
+                    session,
+                )
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": ax, "y": ay, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(raf2, session)
+                a1, open1 = await act_count() - base_acts, daemon.state[dec_second_ptr].open
+                await devtools.evaluate(
+                    f"(() => {{"
+                    f"  const btn = document.querySelector({json.dumps(wide_sel)});"
+                    f"  btn.dispatchEvent(new MouseEvent('click', {{"
+                    f"    detail: 1, button: 0, clientX: {ax}, clientY: {ay}, bubbles: true }}));"
+                    f"  btn.dispatchEvent(new PointerEvent('pointerdown', {{"
+                    f"    pointerId: 7, pointerType: 'mouse', button: 0, clientX: {ax}, clientY: {ay},"
+                    f"    bubbles: true }}));"
+                    f"  btn.dispatchEvent(new MouseEvent('click', {{"
+                    f"    detail: 1, button: 0, clientX: {ax}, clientY: {ay}, bubbles: true }}));"
+                    f"}})()",
+                    session,
+                )
+                await devtools.evaluate(raf2, session)
+                a_legacy, open_legacy = await act_count() - base_acts, daemon.state[dec_second_ptr].open
+                mx, my = await point_for(wide_sel, x_frac=0.65, scroll=False)
+                await move_to(mx, my)
+                await devtools.evaluate(
+                    f"""(() => {{
+                      const pbtn = document.querySelector({json.dumps(pen_sel)});
+                      pbtn.dispatchEvent(new PointerEvent('pointerdown', {{
+                        pointerId: 21, pointerType: 'pen', button: 0,
+                        clientX: {px}, clientY: {py}, bubbles: true,
+                      }}));
+                      pbtn.dispatchEvent(new PointerEvent('click', {{
+                        pointerId: 21, pointerType: 'pen', button: 0, detail: 1,
+                        clientX: {px}, clientY: {py}, bubbles: true,
+                      }}));
+                    }})()""",
+                    session,
+                )
+                await devtools.evaluate(raf2, session)
+                a_pen_still_blocked = await act_count() - base_acts
+                pen_still_open = daemon.state[dec_second_ptr].open
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": mx, "y": my, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(
+                    f"""(() => {{
+                      const other = document.querySelector({json.dumps(before_sel)});
+                      const idlessDown = new Event('pointerdown', {{ bubbles: true }});
+                      Object.defineProperty(idlessDown, 'pointerType', {{ value: 'touch' }});
+                      other.dispatchEvent(idlessDown);
+                      const idlessClick = new MouseEvent('click', {{ detail: 1, button: 0, bubbles: true }});
+                      Object.defineProperty(idlessClick, 'pointerType', {{ value: 'touch' }});
+                      document.querySelector('.ds-question').dispatchEvent(idlessClick);
+                      const idlessCancel = new Event('pointercancel', {{ bubbles: true }});
+                      Object.defineProperty(idlessCancel, 'pointerType', {{ value: 'touch' }});
+                      document.dispatchEvent(idlessCancel);
+                      other.dispatchEvent(new PointerEvent('pointerdown', {{
+                        pointerId: 21, pointerType: 'pen', button: 0, bubbles: true }}));
+                      document.dispatchEvent(new PointerEvent('pointercancel', {{
+                        pointerId: 21, pointerType: 'pen', bubbles: true }}));
+                      other.dispatchEvent(new PointerEvent('pointerdown', {{
+                        pointerId: 99, pointerType: 'touch', button: 0, bubbles: true }}));
+                      document.dispatchEvent(new PointerEvent('pointercancel', {{
+                        pointerId: 98, pointerType: 'touch', bubbles: true }}));
+                    }})()""",
+                    session,
+                )
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": mx, "y": my, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await poll(saved_receipt(dec_second_ptr), f"{name}-ptr2-saved")
+                return {
+                    "blockedActs": a1,
+                    "blockedOpen": open1,
+                    "legacyActs": a_legacy,
+                    "legacyOpen": open_legacy,
+                    "penBlockedAfterMouseMoveActs": a_pen_still_blocked,
+                    "penBlockedAfterMouseMoveOpen": pen_still_open,
+                    "answer": daemon.state[dec_second_ptr].answer,
+                    "open": daemon.state[dec_second_ptr].open,
+                }
+
+            async def check_pen_move_ownership() -> dict[str, Any]:
+                await open_page(preview_url(dec_pen_move))
+                mouse_sel = f'button.preview-choice[data-answer="{dec_pen_move}"][data-value="Ring one"]'
+                pen_sel = f'button.preview-choice[data-answer="{dec_pen_move}"][data-value="Ring three"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(mouse_sel)}))", f"{name}-pen-open")
+                raw_ax, raw_ay = await point_for(mouse_sel, x_frac=0.35)
+                raw_px, raw_py = await point_for(pen_sel, x_frac=0.35, scroll=False)
+                ax, ay = round(raw_ax), round(raw_ay)
+                px, py = round(raw_px), round(raw_py)
+                await move_to(ax, ay)
+                await devtools.evaluate(
+                    f"document.querySelector({json.dumps(pen_sel)}).dispatchEvent("
+                    f"new PointerEvent('pointermove', {{ pointerId: 21, pointerType: 'pen', buttons: 0,"
+                    f" clientX: {px}, clientY: {py}, bubbles: true }}))",
+                    session,
+                )
+                base_acts = await act_count()
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_pen_move,
+                        "doc": doc_with("Pick mist ring?", ["Ring two", "Ring one", "Ring three"], "Ring two"),
+                    },
+                )
+                channel.flush()
+                await poll(
+                    f"{hit_btn(ax, ay, 'preview-choice', 'Ring two')}"
+                    f" && {hit_btn(px, py, 'preview-choice', 'Ring three')}",
+                    f"{name}-pen-changed",
+                )
+                await devtools.evaluate(raf2, session)
+                raw_px2, raw_py2 = await point_for(pen_sel, x_frac=0.65, scroll=False)
+                px2, py2 = round(raw_px2), round(raw_py2)
+                await devtools.evaluate(
+                    f"document.querySelector({json.dumps(pen_sel)}).dispatchEvent("
+                    f"new PointerEvent('pointermove', {{ pointerId: 21, pointerType: 'pen', buttons: 0,"
+                    f" clientX: {px2}, clientY: {py2}, bubbles: true }}))",
+                    session,
+                )
+                await click_at(ax, ay, count=1)
+                mouse_still_blocked = await act_count() - base_acts
+                mouse_still_open = daemon.state[dec_pen_move].open
+                await devtools.evaluate(
+                    f"""(() => {{
+                      const pbtn = document.querySelector({json.dumps(pen_sel)});
+                      pbtn.dispatchEvent(new PointerEvent('pointerdown', {{
+                        pointerId: 21, pointerType: 'pen', button: 0,
+                        clientX: {px2}, clientY: {py2}, bubbles: true,
+                      }}));
+                      pbtn.dispatchEvent(new PointerEvent('click', {{
+                        pointerId: 21, pointerType: 'pen', button: 0, detail: 1,
+                        clientX: {px2}, clientY: {py2}, bubbles: true,
+                      }}));
+                    }})()""",
+                    session,
+                )
+                await poll(saved_receipt(dec_pen_move), f"{name}-pen-saved")
+                return {
+                    "mouseBlockedAfterPenMoveActs": mouse_still_blocked,
+                    "mouseBlockedAfterPenMoveOpen": mouse_still_open,
+                    "finalActs": await act_count() - base_acts,
+                    "answer": daemon.state[dec_pen_move].answer,
+                    "open": daemon.state[dec_pen_move].open,
+                }
+
+            async def do_reorder() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_reorder,
+                        "doc": doc_with("Pick roof vent?", ["Noon purge", "Dawn mist", "Dusk seal"], "Noon purge"),
+                    },
+                )
+                channel.flush()
+
+            async def do_prev_order() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_prev_order,
+                        "doc": doc_with("Pick mist blend?", ["Pine mist", "Fern mist", "Sage mist"], "Pine mist"),
+                    },
+                )
+                channel.flush()
+
+            async def do_prev_q() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_prev_q,
+                        "doc": doc_with("Pick storm mode?", ["Low flow", "High flow", "Sealed"], "Low flow"),
+                    },
+                )
+                channel.flush()
+
+            async def do_ord_q() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_ord_q,
+                        "doc": doc_with("Pick pump limit?", ["Low tank", "Mid tank", "High tank"], "Low tank"),
+                    },
+                )
+                channel.flush()
+
+            async def do_ord_order() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_ord_order,
+                        "doc": doc_with("Pick valve order?", ["South gate", "North gate", "West gate"], "South gate"),
+                    },
+                )
+                channel.flush()
+
+            async def do_ord_arrow() -> None:
+                await press_key("ArrowDown", "ArrowDown", 40)
+
+            async def do_ord_filter() -> None:
+                await press_key("/", "Slash", 191, "/")
+                for ch in "reed":
+                    await press_key(ch, f"Key{ch.upper()}", ord(ch.upper()), ch)
+
+            prev_reorder = await check_changed(
+                dec_reorder, url, "preview-choice", "Dawn mist", "Noon purge", do_reorder, "true", "prev-reorder"
+            )
+            prev_order = await check_changed(
+                dec_prev_order,
+                preview_url(dec_prev_order),
+                "preview-choice",
+                "Pine mist",
+                "Pine mist",
+                do_prev_order,
+                "document.querySelectorAll('button.preview-choice')[1]?.dataset.value === 'Fern mist'",
+                "prev-order",
+            )
+            prev_q = await check_changed(
+                dec_prev_q,
+                preview_url(dec_prev_q),
+                "preview-choice",
+                "Low flow",
+                "Low flow",
+                do_prev_q,
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Pick storm mode?'",
+                "prev-q",
+            )
+            prev_seven = await check_practice_seven()
+            prev_stable = await check_unchanged(
+                dec_prev_stable,
+                preview_url(dec_prev_stable),
+                "preview-choice",
+                "Every hour",
+                "Check rain gauge?",
+                "prev-stable",
+            )
+            ord_q = await check_changed(
+                dec_ord_q,
+                ordinary_url(dec_ord_q),
+                "ds-pick-btn",
+                "Low tank",
+                "Low tank",
+                do_ord_q,
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Pick pump limit?'",
+                "ord-q",
+            )
+            ord_order = await check_changed(
+                dec_ord_order,
+                ordinary_url(dec_ord_order),
+                "ds-pick-btn",
+                "North gate",
+                "North gate",
+                do_ord_order,
+                "document.querySelector('.ds-opt-select')?.dataset.optLabel === 'South gate'",
+                "ord-order",
+            )
+            ord_stable = await check_unchanged(
+                dec_ord_stable,
+                ordinary_url(dec_ord_stable),
+                "ds-pick-btn",
+                "Zone one",
+                "Check bench tray?",
+                "ord-stable",
+            )
+            prev_tap = await check_fresh_tap(
+                dec_prev_tap,
+                preview_url(dec_prev_tap),
+                "preview-choice",
+                "Half mesh",
+                "Pick hail screen?",
+                ["Half mesh", "Full mesh", "Open roof"],
+                "prev-tap",
+            )
+            held_touch = await check_held_touch()
+            ord_tap = await check_fresh_tap(
+                dec_ord_tap,
+                ordinary_url(dec_ord_tap),
+                "ds-pick-btn",
+                "Shallow pin",
+                "Pick frost probe?",
+                ["Shallow pin", "Deep pin", "Skip"],
+                "ord-tap",
+            )
+            ord_arrow = await check_local_pick(dec_ord_arrow, "Low fan", "Mid fan", do_ord_arrow, "ord-arrow")
+            ord_filter = await check_local_pick(dec_ord_filter, "Moss mix", "Reed low", do_ord_filter, "ord-filter")
+            prev_wheel = await check_wheel_click()
+            nav_unchanged = await check_nav_unchanged()
+            pr_head = await check_pr_head()
+            second_ptr = await check_second_pointer()
+            pen_move = await check_pen_move_ownership()
+
+            results[name] = {
+                "ids": {
+                    "reorder": dec_reorder,
+                    "prevOrder": dec_prev_order,
+                    "prevQ": dec_prev_q,
+                    "seven": dec_seven,
+                    "prevStable": dec_prev_stable,
+                    "ordQ": dec_ord_q,
+                    "ordOrder": dec_ord_order,
+                    "ordStable": dec_ord_stable,
+                    "prevTap": dec_prev_tap,
+                    "heldTouch": dec_held_touch,
+                    "ordTap": dec_ord_tap,
+                    "ordArrow": dec_ord_arrow,
+                    "ordFilter": dec_ord_filter,
+                    "prevWheel": dec_prev_wheel,
+                    "navA": dec_nav_a,
+                    "navB": dec_nav_b,
+                    "pr": dec_pr,
+                    "secondPtr": dec_second_ptr,
+                    "penMove": dec_pen_move,
+                },
+                "changed": {
+                    "prevReorder": prev_reorder,
+                    "prevOrder": prev_order,
+                    "prevQ": prev_q,
+                    "ordQ": ord_q,
+                    "ordOrder": ord_order,
+                },
+                "unchanged": {
+                    "prevStable": prev_stable,
+                    "ordStable": ord_stable,
+                    "ordArrow": ord_arrow,
+                    "ordFilter": ord_filter,
+                    "prevWheel": prev_wheel,
+                },
+                "practiceSeven": prev_seven,
+                "navUnchanged": nav_unchanged,
+                "prHead": pr_head,
+                "freshTap": {"prevTap": prev_tap, "ordTap": ord_tap},
+                "heldTouch": held_touch,
+                "secondPtr": second_ptr,
+                "penMove": pen_move,
+                "writes": [(w["action"], w["value"]) for w in writes],
+            }
+            return json.dumps(results[name]), b""
+
+        monkeypatch.setattr(picture, "drive", drive)
+        try:
+            await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec_reorder}?drive={d1}&applet=/test/preview-applet.html",
+                tmp_path / f"preview-pointer-{name}",
+                size=(width, height),
+            )
+        finally:
+            for s in list(streams):
+                s.close()
+            server.close()
+            if channel.timer:
+                channel.timer.cancel()
+            if daemon.timer:
+                daemon.timer.cancel()
+            for task in daemon.running:
+                task.cancel()
+            daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        ids = got["ids"]
+        expected_changed = {
+            "prevReorder": "Noon purge",
+            "prevOrder": "Pine mist",
+            "prevQ": "Low flow",
+            "ordQ": "Low tank",
+            "ordOrder": "North gate",
+        }
+        for key, want in expected_changed.items():
+            assert got["changed"][key] == {
+                "digitActs": 0,
+                "firstActs": 0,
+                "firstOpen": True,
+                "secondActs": 0,
+                "secondOpen": True,
+                "finalActs": 1,
+                "answer": want,
+            }, (name, key, got["changed"][key])
+        assert got["unchanged"] == {
+            "prevStable": {"answer": "Every hour", "open": False},
+            "ordStable": {"answer": "Zone one", "open": False},
+            "ordArrow": {"answer": "Mid fan", "open": False},
+            "ordFilter": {"answer": "Reed low", "open": False},
+            "prevWheel": {"missedBefore": True, "answer": "East hose", "open": False},
+        }, (name, got["unchanged"])
+        assert got["practiceSeven"] == {
+            "straddleActs": 0,
+            "straddleOpen": True,
+            "finalActs": 1,
+            "answer": "Cool noon",
+            "open": False,
+        }, (name, got["practiceSeven"])
+        assert got["navUnchanged"] == {
+            "aOpen": True,
+            "bAnswer": "North bay",
+            "bOpen": False,
+        }, (name, got["navUnchanged"])
+        assert got["prHead"] == {
+            "straddleActs": 0,
+            "straddleOpen": True,
+            "finalActs": 1,
+            "approved": head2,
+            "open": False,
+        }, (name, got["prHead"])
+        assert got["freshTap"] == {
+            "prevTap": {"answer": "Half mesh", "open": False},
+            "ordTap": {"answer": "Shallow pin", "open": False},
+        }, (name, got["freshTap"])
+        assert got["heldTouch"] == {
+            "straddleActs": 0,
+            "straddleOpen": True,
+            "finalActs": 1,
+            "answer": "Wet mist",
+            "open": False,
+        }, (name, got["heldTouch"])
+        assert got["secondPtr"] == {
+            "blockedActs": 0,
+            "blockedOpen": True,
+            "legacyActs": 0,
+            "legacyOpen": True,
+            "penBlockedAfterMouseMoveActs": 0,
+            "penBlockedAfterMouseMoveOpen": True,
+            "answer": "Wide fan",
+            "open": False,
+        }, (name, got["secondPtr"])
+        assert got["penMove"] == {
+            "mouseBlockedAfterPenMoveActs": 0,
+            "mouseBlockedAfterPenMoveOpen": True,
+            "finalActs": 1,
+            "answer": "Ring three",
+            "open": False,
+        }, (name, got["penMove"])
+        assert got["writes"] == [
+            (f"answer:{ids['reorder']}", "Noon purge"),
+            (f"answer:{ids['prevOrder']}", "Pine mist"),
+            (f"answer:{ids['prevQ']}", "Low flow"),
+            (f"answer:{ids['seven']}", "Cool noon"),
+            (f"answer:{ids['prevStable']}", "Every hour"),
+            (f"answer:{ids['ordQ']}", "Low tank"),
+            (f"answer:{ids['ordOrder']}", "North gate"),
+            (f"answer:{ids['ordStable']}", "Zone one"),
+            (f"answer:{ids['prevTap']}", "Half mesh"),
+            (f"answer:{ids['heldTouch']}", "Wet mist"),
+            (f"answer:{ids['ordTap']}", "Shallow pin"),
+            (f"answer:{ids['ordArrow']}", "Mid fan"),
+            (f"answer:{ids['ordFilter']}", "Reed low"),
+            (f"answer:{ids['prevWheel']}", "East hose"),
+            (f"answer:{ids['navB']}", "North bay"),
+            (f"answer:{ids['pr']}", "Merge"),
+            (f"answer:{ids['secondPtr']}", "Wide fan"),
+            (f"answer:{ids['penMove']}", "Ring three"),
+        ], (name, got["writes"])

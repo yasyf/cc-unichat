@@ -2801,6 +2801,7 @@ function renderBody() {
   const main = $('#main');
   if (switching) {
     syncKbdFeedbackContext(null);
+    resetDisplayedChoiceCard();
     if (pendingPreviewRestore) retireMismatchedPreviewRestore(pendingPreviewRestore, null);
     renderNav(null);
     appletPreview.patchDom(main, renderLoadingMain());
@@ -2809,6 +2810,7 @@ function renderBody() {
   }
   if (!view) {
     syncKbdFeedbackContext(null);
+    resetDisplayedChoiceCard();
     renderNav(null);
     appletPreview.patchDom(main, renderLoadingMain());
     return;
@@ -2826,6 +2828,7 @@ function renderBody() {
     else if (ctx?.loadingItem && pendingReturn.decId && ctx.loadingItem !== pendingReturn.decId) clearPendingReturn();
   }
   if (ctx?.citation) {
+    resetDisplayedChoiceCard();
     appletPreview.patchDom(main, renderCitationCard(ctx.citation));
     syncBoundUndo(null, main);
     markPaint('namedFeedbackMs');
@@ -2834,6 +2837,7 @@ function renderBody() {
     return;
   }
   if (ctx?.missingItem) {
+    resetDisplayedChoiceCard();
     appletPreview.patchDom(main, renderMissingItemMain(ctx.missingItem));
     syncBoundUndo(null, main);
     markPaint('namedFeedbackMs');
@@ -2842,6 +2846,7 @@ function renderBody() {
     return;
   }
   if (ctx?.failedItem) {
+    resetDisplayedChoiceCard();
     appletPreview.patchDom(main, renderFailedItemMain(ctx.failedItem, ctx.failedFetchId));
     syncBoundUndo(null, main);
     markPaint('namedFeedbackMs');
@@ -2850,6 +2855,7 @@ function renderBody() {
     return;
   }
   if (ctx?.loadingItem) {
+    resetDisplayedChoiceCard();
     appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
     if (!(typeof document !== 'undefined' && document.hidden) && fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null && fetchedItems.get(ctx.loadingItem) !== 'error') {
       fetchItem(ctx.loadingItem);
@@ -2861,6 +2867,7 @@ function renderBody() {
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
   appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
+  syncDisplayedChoiceCard(ctx);
   if (ctx?.item?.id) {
     const decId = ctx.item.id;
     const optFilter = $(`.ds-option-filter[data-opt-filter="${CSS.escape(decId)}"]`, main);
@@ -3664,6 +3671,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
     staleAsOf ??= cached?.cachedAt ?? Date.now();
     render();
   } else if (cached) {
+    resetDisplayedChoiceCard();
     switching = null;
     savedFocus = null;
     view = structuredClone(cached.view);
@@ -3814,6 +3822,15 @@ window.addEventListener('hashchange', () => {
   const prevRoute = route;
   deferredClassic = null;
   syncRoute();
+  if (
+    prevRoute.page !== route.page
+    || prevRoute.id !== route.id
+    || prevRoute.params.get('focus') !== route.params.get('focus')
+    || prevRoute.params.get('drive') !== route.params.get('drive')
+    || prevRoute.params.get('applet') !== route.params.get('applet')
+  ) {
+    resetDisplayedChoiceCard();
+  }
   armPendingReturn(false);
   for (const [id, item] of fetchedItems) {
     if (item === 'error') fetchedItems.delete(id);
@@ -3938,6 +3955,230 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
+const previewPointer = { pos: new Map(), presses: new Map(), guards: new Map(), displayed: null, lastHover: null };
+const hoverPointerKind = (event) => (
+  event?.pointerType === 'pen' ? 'pen' : (!event?.pointerType || event.pointerType === 'mouse' ? 'mouse' : null)
+);
+const pointerKindOf = (event) => {
+  const type = event?.pointerType;
+  if (type === 'touch' || type === 'pen' || type === 'mouse') return type;
+  return type ? String(type) : 'mouse';
+};
+const pointerKeyOf = (event) => {
+  const kind = pointerKindOf(event);
+  return Number.isInteger(event?.pointerId) && event.pointerId >= 0 ? `${kind}:${event.pointerId}` : `${kind}:default`;
+};
+const answerControlBtn = (target) => (
+  (target instanceof Element ? target : target?.parentElement)?.closest?.(
+    'button.preview-choice[data-answer], button.ds-pick-btn[data-answer]',
+  ) ?? null
+);
+const answerControlAt = (pos) => (
+  pos && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+    ? answerControlBtn(document.elementFromPoint(pos.x, pos.y))
+    : null
+);
+
+function answerItemOf(decId) {
+  if (!decId) return null;
+  const dec = decisionOf(decId);
+  const item = view?.queue?.find((q) => q.id === decId)
+    ?? (dec ? { id: dec.id, title: dec.title, options: dec.options, change: dec.change } : null);
+  return item ? { item, dec } : null;
+}
+
+function answerCardRevision(item, dec = item ? decisionOf(item.id) : null) {
+  if (!item?.id) return null;
+  const change = item.change ? changeOf(item.change) : null;
+  const question = change
+    ? formatPrTitle(change.title || item.title)
+    : cleanLabel(dec?.title || item.title, 'Decision');
+  const options = (item.options?.length ? item.options : (dec?.options ?? [])).map((o) => String(o ?? ''));
+  const block = dec?.doc?.blocks?.find((b) => b.kind === 'options');
+  const byLabel = new Map();
+  for (const o of block?.options ?? []) {
+    if (o && typeof o === 'object' && o.label != null) byLabel.set(String(o.label), o);
+  }
+  const defs = options.map((label) => {
+    const info = byLabel.get(label);
+    const recommended = label === block?.recommended;
+    return [
+      label,
+      info?.detail ? plainLabel(info.detail, true) : '',
+      info?.cost ? plainLabel(info.cost, true) : '',
+      recommended,
+      recommended && block?.reason ? plainLabel(block.reason) : '',
+    ];
+  });
+  return controlKey(question, defs);
+}
+
+function answerControlKey(btn) {
+  const decId = btn?.dataset?.answer;
+  if (!decId) return null;
+  const found = answerItemOf(decId);
+  const rev = found ? answerCardRevision(found.item, found.dec) : '';
+  return controlKey(decId, btn.dataset.key ?? '', btn.dataset.value ?? '', btn.dataset.head ?? '', rev ?? '');
+}
+
+function takePointerPress(event) {
+  const key = pointerKeyOf(event);
+  if (previewPointer.presses.has(key)) {
+    const press = previewPointer.presses.get(key);
+    previewPointer.presses.delete(key);
+    return press;
+  }
+  const hasId = Number.isInteger(event?.pointerId) && event.pointerId >= 0;
+  const rawType = event?.pointerType;
+  if (!hasId && (!rawType || rawType === 'mouse' || rawType === 'pen')) {
+    const prefix = `${rawType === 'pen' ? 'pen' : 'mouse'}:`;
+    for (const [k, press] of previewPointer.presses) {
+      if (k.startsWith(prefix)) {
+        previewPointer.presses.delete(k);
+        return press;
+      }
+    }
+  }
+  return null;
+}
+
+function clearStalePointer(kind, x, y, btn) {
+  if (!previewPointer.guards.size) return;
+  const hitId = btn?.dataset?.answer ?? null;
+  for (const [id, byKind] of [...previewPointer.guards]) {
+    const g = byKind.get(kind);
+    if (!g) continue;
+    const moved = x !== g.x || y !== g.y;
+    const onCard = hitId === id;
+    if (onCard && (moved || g.left)) {
+      byKind.delete(kind);
+      if (!byKind.size) previewPointer.guards.delete(id);
+    } else if (!onCard && moved) {
+      g.left = true;
+    }
+  }
+}
+
+function resetDisplayedChoiceCard() {
+  previewPointer.displayed = null;
+  previewPointer.guards.clear();
+  previewPointer.lastHover = null;
+  for (const press of previewPointer.presses.values()) press.blocked = true;
+}
+
+function syncDisplayedChoiceCard(ctx) {
+  const decId = ctx?.item?.id ?? null;
+  if (!decId) {
+    resetDisplayedChoiceCard();
+    return;
+  }
+  const dec = decisionOf(decId);
+  const rec = receiptFor(decId, dec);
+  const closed = Boolean(dec ? !dec.open : (rec?.phase === 'saved' || rec?.phase === 'conflict' || rec?.phase === 'closed'));
+  if (closed) {
+    resetDisplayedChoiceCard();
+    return;
+  }
+  const drive = view?.drive ?? null;
+  const rev = answerCardRevision(ctx.item, dec);
+  const prev = previewPointer.displayed;
+  const revised = Boolean(prev && prev.drive === drive && prev.decId === decId && prev.rev !== rev);
+  previewPointer.displayed = { drive, decId, rev };
+  for (const id of [...previewPointer.guards.keys()]) {
+    if (id !== decId) previewPointer.guards.delete(id);
+  }
+  if (revised) {
+    const byKind = new Map();
+    for (const [kind, pos] of previewPointer.pos) {
+      const hit = answerControlAt(pos);
+      if (hit && hit.dataset.answer === decId) {
+        byKind.set(kind, { x: pos.x, y: pos.y, left: false });
+      }
+    }
+    if (byKind.size) previewPointer.guards.set(decId, byKind);
+    else previewPointer.guards.delete(decId);
+  }
+  for (const press of previewPointer.presses.values()) {
+    if (
+      (revised && press.decId === decId)
+      || !press.btn
+      || !press.btn.isConnected
+      || answerControlKey(press.btn) !== press.key
+    ) {
+      press.blocked = true;
+    }
+  }
+}
+
+function answerClickBlocked(event, pickBtn) {
+  const btn = answerControlBtn(pickBtn);
+  if (!btn || !(event.pointerType || event.detail > 0)) return false;
+  const press = takePointerPress(event);
+  const decId = btn.dataset.answer;
+  const kind = press?.kind ?? pointerKindOf(event);
+  const guard = kind === 'touch' ? null : (previewPointer.guards.get(decId)?.get(kind) ?? null);
+  const staleHit = Boolean(guard && !guard.left && event.clientX === guard.x && event.clientY === guard.y);
+  const straddled = Boolean(press && (press.blocked || press.btn !== btn || press.key !== answerControlKey(btn)));
+  const blocked = straddled || staleHit;
+  if (blocked && typeof document !== 'undefined' && document.activeElement === btn) btn.blur?.();
+  return blocked;
+}
+
+document.addEventListener('pointerover', (event) => {
+  if (document.hidden) return;
+  const kind = hoverPointerKind(event);
+  if (kind && !previewPointer.pos.has(kind)) {
+    previewPointer.pos.set(kind, { x: event.clientX, y: event.clientY });
+  }
+}, true);
+
+document.addEventListener('pointermove', (event) => {
+  if (document.hidden) return;
+  const kind = hoverPointerKind(event);
+  if (!kind) return;
+  const x = event.clientX, y = event.clientY;
+  previewPointer.pos.set(kind, { x, y });
+  if (!event.buttons) clearStalePointer(kind, x, y, answerControlAt({ x, y }));
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  const key = pointerKeyOf(event);
+  previewPointer.presses.delete(key);
+  if (document.hidden) return;
+  const kind = pointerKindOf(event);
+  if (kind !== 'touch' && event.button !== 0) return;
+  const btn = answerControlBtn(event.target);
+  const x = event.clientX, y = event.clientY;
+  if (kind !== 'touch') {
+    previewPointer.pos.set(kind, { x, y });
+    clearStalePointer(kind, x, y, btn);
+  }
+  const decId = btn?.dataset?.answer ?? null;
+  const guard = kind === 'touch' || !decId ? null : (previewPointer.guards.get(decId)?.get(kind) ?? null);
+  const blocked = Boolean(guard && !guard.left && x === guard.x && y === guard.y);
+  if (kind === 'mouse' || kind === 'pen') previewPointer.lastHover = { btn, blocked };
+  previewPointer.presses.set(key, {
+    decId,
+    btn,
+    key: btn ? answerControlKey(btn) : null,
+    kind,
+    blocked,
+  });
+}, true);
+
+document.addEventListener('mousedown', (event) => {
+  if (document.hidden || event.button !== 0) return;
+  const btn = answerControlBtn(event.target);
+  if (btn && previewPointer.lastHover?.blocked && previewPointer.lastHover.btn === btn) {
+    event.preventDefault();
+  }
+}, true);
+
+document.addEventListener('pointercancel', (event) => {
+  const press = previewPointer.presses.get(pointerKeyOf(event));
+  if (press) press.blocked = true;
+}, true);
+
 document.addEventListener('pointerover', (event) => {
   if (document.hidden) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
@@ -3961,6 +4202,7 @@ document.addEventListener('focusout', (event) => {
 function switchDrive(targetDrive) {
   if (document.hidden || reloading) return;
   evidenceNavSeq += 1;
+  resetDisplayedChoiceCard();
   clearPendingReturn();
   pinnedBarePreview = null;
   deferredClassic = null;
@@ -4144,6 +4386,9 @@ document.addEventListener('click', (event) => {
     if (event.target.closest('a[href], summary, button, input, textarea, select')) event.preventDefault();
     return;
   }
+  if (!event.target.closest('[data-answer]') && (event.pointerType || event.detail > 0)) {
+    takePointerPress(event);
+  }
   if (controlsLocked() && event.target.closest('[data-answer], [data-undo], [data-ds-ask] [type="submit"]')) {
     event.preventDefault();
     return;
@@ -4278,6 +4523,7 @@ document.addEventListener('click', (event) => {
 
   const pickBtn = event.target.closest('[data-answer]');
   if (pickBtn) {
+    if (answerClickBlocked(event, pickBtn)) { event.preventDefault?.(); return; }
     submitAnswer(pickBtn.dataset.answer, pickBtn.dataset.value, pickBtn.dataset.head || undefined);
     return;
   }
