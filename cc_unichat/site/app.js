@@ -188,6 +188,197 @@ function maybeReload() {
   location.reload();
   return true;
 }
+const choiceGuards = new Map();
+const choicePointer = { pos: null, press: null, tab: false, tabTimer: 0 };
+let choiceRedrawDepth = 0;
+
+const choiceListKey = (item, decision = decisionOf(item.id)) => {
+  const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
+  const options = item.options ?? decision?.options ?? [];
+  const question = String(decision?.doc?.title ?? '').trim() || String(decision?.title ?? '').trim() || String(item.title ?? '').trim();
+  const defs = options.map((label) => {
+    const detail = block?.options?.find((o) => o.label === label);
+    const recommended = label === block?.recommended;
+    return [label, detail?.detail ?? '', detail?.cost ?? '', recommended, recommended ? (block?.reason ?? '') : ''];
+  });
+  const raw = JSON.stringify([item.id, question, defs]);
+  let h1 = 2166136261, h2 = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619);
+    h2 = Math.imul(h2 ^ (c + i), 2246822519);
+  }
+  return `choices-list-${item.id}-${raw.length}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
+};
+
+const choiceBtnKey = (el) => (el ? `${el.dataset.answer}\0${el.closest?.('.choices[data-key]')?.getAttribute('data-key') ?? ''}\0${el.dataset.value}` : null);
+
+const choiceAt = (pos) => (pos && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+  ? document.elementFromPoint(pos.x, pos.y)?.closest?.('[data-answer]:not([disabled])') ?? null
+  : null);
+
+const renderedChoices = (root) => {
+  const out = new Map();
+  if (!root?.querySelectorAll) return out;
+  for (const sec of root.querySelectorAll('.decision-actions[data-key^="choices-"]')) {
+    const id = sec.getAttribute('data-key')?.slice(8);
+    const key = sec.querySelector?.('.choices[data-key]')?.getAttribute('data-key');
+    if (id && key && sec.querySelector?.('[data-answer]:not([disabled])')) out.set(id, key);
+  }
+  return out;
+};
+
+const choiceNoticeText = (id, key = null) => {
+  const g = choiceGuards.get(id);
+  if (!g || (key && g.key && g.key !== key)) return '';
+  if (g.digits && g.pointer) return 'Question or choices updated — click or Tab to the title for number keys, or move the pointer onto a choice to click.';
+  if (g.digits) return 'Question or choices updated — click or Tab to the title before using number keys.';
+  if (g.pointer) return 'Choices updated — move the pointer onto a choice before clicking.';
+  return '';
+};
+
+const titleDecisionId = (el) => {
+  const cardTitle = el?.closest?.('.card-title');
+  if (cardTitle && !cardTitle.hidden) return cardTitle.closest?.('.focus-card[data-key^="card-"]')?.getAttribute('data-key')?.slice(5) ?? null;
+  if (el?.closest?.('#page-heading h1') && typeof route !== 'undefined' && route?.page === 'item' && typeof currentActionItem === 'function') return currentActionItem()?.id ?? null;
+  return null;
+};
+
+const syncChoiceGuards = () => {
+  if (typeof $ !== 'function' || typeof CSS === 'undefined') return;
+  const screen = $('#screen');
+  if (screen?.querySelectorAll) {
+    let changed = false;
+    for (const sec of screen.querySelectorAll('.decision-actions[data-key^="choices-"]')) {
+      const id = sec.getAttribute('data-key')?.slice(8);
+      const key = sec.querySelector?.('.choices[data-key]')?.getAttribute('data-key');
+      const notice = id ? sec.querySelector?.(`[data-key="choice-notice-${CSS.escape(id)}"]`) : null;
+      if (!notice) continue;
+      const text = choiceNoticeText(id, key);
+      const cls = text ? 'item-receipt muted' : 'sr-only';
+      if (notice.textContent !== text) { notice.textContent = text; changed = true; }
+      if (notice.className !== cls) { notice.className = cls; changed = true; }
+    }
+    if (changed) screen._html = null;
+  }
+  const heading = $('#page-heading');
+  const h1 = heading?.querySelector?.('h1');
+  if (h1) {
+    const itemId = typeof route !== 'undefined' && route?.page === 'item' && typeof currentActionItem === 'function' ? currentActionItem()?.id : null;
+    const want = itemId && choiceGuards.get(itemId)?.digits ? '0' : '-1';
+    if (h1.getAttribute?.('tabindex') !== want) {
+      h1.setAttribute?.('tabindex', want);
+      heading._html = null;
+    }
+  }
+};
+
+const pruneChoiceGuards = (rendered = null) => {
+  if (!choiceGuards.size) return;
+  if (typeof view === 'undefined' || !view) { choiceGuards.clear(); return; }
+  for (const id of [...choiceGuards.keys()]) {
+    const decision = decisionOf(id);
+    const receipt = typeof receipts !== 'undefined' ? receipts.get(id) : null;
+    const reopened = Boolean(receipt?.undone);
+    const pending = Boolean(receipt && !receipt.error && !reopened);
+    const closed = !reopened && decision && !decision.open;
+    const gone = !decision && !view.queue?.some((q) => q.id === id);
+    if (closed || pending || gone || (rendered && !rendered.has(id))) choiceGuards.delete(id);
+  }
+};
+
+const unlockChoiceDigits = (id) => {
+  const g = choiceGuards.get(id);
+  if (!g?.digits) return false;
+  g.digits = false;
+  if (g.pointer?.left) g.pointer = null;
+  if (!g.pointer) choiceGuards.delete(id);
+  syncChoiceGuards();
+  return true;
+};
+
+const clearStaleChoicePointer = (x, y, onChoice) => {
+  if (!choiceGuards.size) return;
+  let changed = false;
+  for (const [id, g] of [...choiceGuards]) {
+    if (!g.pointer) continue;
+    const moved = x !== g.pointer.x || y !== g.pointer.y;
+    if (onChoice && (moved || g.pointer.left)) {
+      g.pointer = null;
+      if (!g.digits) choiceGuards.delete(id);
+      changed = true;
+    } else if (!onChoice && moved) {
+      g.pointer.left = true;
+    }
+  }
+  if (changed) syncChoiceGuards();
+};
+
+const choiceDigitsBlocked = (id) => Boolean(choiceGuards.get(id)?.digits);
+
+const guardChoiceRedraw = (draw) => {
+  if (choiceRedrawDepth > 0) return draw();
+  choiceRedrawDepth += 1;
+  const screen = typeof $ === 'function' ? $('#screen') : null;
+  const beforeChoices = renderedChoices(screen);
+  const beforeBtnKey = choiceBtnKey(choiceAt(choicePointer.pos));
+  try {
+    draw();
+  } finally {
+    choiceRedrawDepth -= 1;
+  }
+  const nextScreen = typeof $ === 'function' ? $('#screen') : null;
+  const afterChoices = renderedChoices(nextScreen);
+  const changed = new Set();
+  for (const [id, afterKey] of afterChoices) {
+    const beforeKey = beforeChoices.get(id);
+    if (beforeKey && beforeKey !== afterKey) {
+      changed.add(id);
+      choiceGuards.set(id, { key: afterKey, digits: true, pointer: null });
+    } else if (choiceGuards.has(id) && choiceGuards.get(id).key && choiceGuards.get(id).key !== afterKey) {
+      choiceGuards.delete(id);
+    }
+  }
+  const afterBtn = choiceAt(choicePointer.pos);
+  const afterBtnKey = choiceBtnKey(afterBtn);
+  const afterId = afterBtn?.dataset.answer ?? null;
+  if (choicePointer.pos && afterBtn && afterId && afterBtnKey && (changed.has(afterId) || (beforeBtnKey !== null && afterBtnKey !== beforeBtnKey))) {
+    const prev = choiceGuards.get(afterId);
+    const key = afterChoices.get(afterId) ?? prev?.key ?? null;
+    choiceGuards.set(afterId, { key, digits: Boolean(prev?.digits), pointer: { ...choicePointer.pos, key: afterBtnKey, left: false } });
+  }
+  if (choicePointer.press) {
+    const under = choiceAt(choicePointer.press);
+    if (!choicePointer.press.btn?.isConnected || under !== choicePointer.press.btn || choiceBtnKey(under) !== choicePointer.press.key) {
+      choicePointer.press.blocked = true;
+    }
+  }
+  if (changed.size && typeof document !== 'undefined') {
+    const active = document.activeElement;
+    const activeChoiceId = active?.closest?.('.choices[data-key]')?.closest?.('.decision-actions[data-key^="choices-"]')?.getAttribute('data-key')?.slice(8);
+    const activeTitleId = titleDecisionId(active);
+    if ((activeChoiceId && changed.has(activeChoiceId)) || (activeTitleId && changed.has(activeTitleId))) active?.blur?.();
+  }
+  if (nextScreen?.querySelectorAll) {
+    const ids = new Set([...nextScreen.querySelectorAll('.decision-actions[data-key^="choices-"]')].map((el) => el.getAttribute('data-key').slice(8)));
+    pruneChoiceGuards(ids);
+  }
+  syncChoiceGuards();
+};
+
+const choiceClickBlocked = (event, answer) => {
+  if (!event.pointerType && !(event.detail > 0)) return false;
+  const press = choicePointer.press;
+  choicePointer.press = null;
+  const id = answer.dataset.answer;
+  const g = choiceGuards.get(id);
+  const touch = event.pointerType === 'touch' || Boolean(press?.touch);
+  const staleHit = Boolean(!touch && g?.pointer && !g.pointer.left && event.clientX === g.pointer.x && event.clientY === g.pointer.y);
+  const straddled = Boolean(press?.blocked || (press && (press.btn !== answer || press.key !== choiceBtnKey(answer))));
+  const blocked = straddled || staleHit;
+  if (blocked && typeof document !== 'undefined' && document.activeElement === answer) answer.blur?.();
+  return blocked;
+};
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -1413,7 +1604,10 @@ async function fetchItem(id, force = false, expectedDecision = null) {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
     });
     if (!res.ok) {
-      if (!expectedDecision) fetchedItems.set(id, false);
+      if (!expectedDecision) {
+        fetchedItems.set(id, false);
+        if (res.status === 404 && !view?.decisions?.[id]) choiceGuards.delete(id);
+      }
     } else {
       const row = await res.json();
       if (row.kind === 'run' || row.kind === 'ask' || row.kind === 'task') humanizeRow(row);
@@ -1431,6 +1625,11 @@ async function fetchItem(id, force = false, expectedDecision = null) {
       }
       if (row.kind === 'decision' && (!expectedDecision || updatedView)) {
         reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
+        if (!row.open) {
+          for (const cid of row.id && row.id !== id ? [id, row.id] : [id]) {
+            if (!(typeof receipts !== 'undefined' && receipts.get(cid)?.undone)) choiceGuards.delete(cid);
+          }
+        }
       }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
@@ -1941,12 +2140,14 @@ function choices(item) {
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
-    const detail = block?.options.find((o) => o.label === label);
+  const choicesKey = choiceListKey(item, decision);
+  const choiceNotice = closed || pending ? '' : choiceNoticeText(item.id, choicesKey);
+  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices" data-key="${esc(choicesKey)}">${options.map((label, i) => {
+    const detail = block?.options?.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
-  }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
+    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-key="choice-${esc(item.id)}-${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
+  }).join('')}</div><div class="${choiceNotice ? 'item-receipt muted' : 'sr-only'}" data-key="choice-notice-${esc(item.id)}" role="status" aria-live="polite">${esc(choiceNotice)}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
 function composer(id, general = false) {
@@ -1987,7 +2188,7 @@ function focusCard(item, embedded = false) {
   }
   const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
   const cardHeading = full ? (decision?.doc?.title || item.title) : '';
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title" tabindex="-1"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
 }
 
 function activeQueueAsks() {
@@ -3281,13 +3482,16 @@ function renderPage() {
   document.title = route.page === 'item' ? title : title || eyebrow;
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
-  patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
-  patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
-  patch('#screen', html);
-  renderDocs($('#screen'));
-  renderCcPages();
-  renderMap();
-  renderContext();
+  guardChoiceRedraw(() => {
+    const h1Tab = route.page === 'item' && typeof currentActionItem === 'function' && choiceGuards.get(currentActionItem()?.id)?.digits ? '0' : '-1';
+    patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="${h1Tab}"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
+    patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
+    patch('#screen', html);
+    renderDocs($('#screen'));
+    renderCcPages();
+    renderMap();
+    renderContext();
+  });
 }
 
 function headingPageRows(rows) {
@@ -3483,14 +3687,19 @@ function renderReceipt() {
 function render() {
   if (!view) return;
   pruneAnsweredSlots();
+  pruneChoiceGuards();
   const named = route.page === 'queue' ? route.id : route.params.get('focus');
   if (named && !queueSlots().some((q) => q.id === named)) {
+    choiceGuards.clear();
+    choicePointer.press = null;
     history.replaceState(null, '', lastHash = itemHref(named));
     route = readRoute();
     syncDriveHash(view.drive);
   }
-  renderChrome();
-  renderPage();
+  guardChoiceRedraw(() => {
+    renderChrome();
+    renderPage();
+  });
   scheduleUndoExpiry();
 }
 
@@ -3681,6 +3890,8 @@ window.addEventListener('hashchange', () => {
   $('#mobile-sheet').close();
   for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   scrolls.set(lastHash, window.scrollY);
+  const prevPage = route.page;
+  const prevId = route.id;
   route = readRoute();
   lastHash = location.hash;
   routeFromCustom = pendingCustomHash !== null && location.hash === pendingCustomHash;
@@ -3689,6 +3900,10 @@ window.addEventListener('hashchange', () => {
   focusIndex = 0;
   mapSelected = null;
   historyLimit = 60;
+  if (route.page !== prevPage || (route.page !== 'queue' && route.id !== prevId)) {
+    choiceGuards.clear();
+    choicePointer.press = null;
+  }
   if (route.params.has('drive')) {
     if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
   } else if (route.id && (!view ? streamDrive === null : !inView(route.page, route.id))) {
@@ -3713,6 +3928,11 @@ document.addEventListener('pointerout', (event) => {
 });
 
 document.addEventListener('focusin', (event) => {
+  if (choicePointer.tab) {
+    choicePointer.tab = false;
+    const titleId = titleDecisionId(event.target);
+    if (titleId && choiceGuards.get(titleId)?.digits) unlockChoiceDigits(titleId);
+  }
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -3722,11 +3942,57 @@ document.addEventListener('focusout', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Tab') {
+    choicePointer.tab = true;
+    clearTimeout(choicePointer.tabTimer);
+    choicePointer.tabTimer = setTimeout(() => { choicePointer.tab = false; }, 0);
+  } else {
+    choicePointer.tab = false;
+  }
+}, true);
+
+document.addEventListener('keyup', (event) => {
+  if (event.key === 'Tab') choicePointer.tab = false;
+}, true);
+
+document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     if (citeState.id) hideCitation(true);
     for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   }
 });
+
+document.addEventListener('pointerover', (event) => {
+  if (event.pointerType !== 'touch' && !choicePointer.pos) choicePointer.pos = { x: event.clientX, y: event.clientY };
+}, true);
+
+document.addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch') return;
+  const x = event.clientX, y = event.clientY;
+  choicePointer.pos = { x, y };
+  if (event.buttons === 0) clearStaleChoicePointer(x, y, Boolean(choiceAt({ x, y })));
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  choicePointer.tab = false;
+  const x = event.clientX, y = event.clientY;
+  const btn = event.target?.closest?.('[data-answer]:not([disabled])') ?? null;
+  const touch = event.pointerType === 'touch';
+  const id = btn?.dataset.answer ?? null;
+  if (!touch) {
+    choicePointer.pos = { x, y };
+    clearStaleChoicePointer(x, y, Boolean(btn));
+  }
+  const g = id ? choiceGuards.get(id) : null;
+  const blocked = Boolean(!touch && g?.pointer && !g.pointer.left && x === g.pointer.x && y === g.pointer.y);
+  choicePointer.press = { id, key: choiceBtnKey(btn), btn, x, y, touch, blocked };
+}, true);
+
+document.addEventListener('mousedown', (event) => {
+  if (choicePointer.press?.blocked && event.target?.closest?.('[data-answer]') === choicePointer.press.btn) event.preventDefault();
+}, true);
+
+document.addEventListener('pointercancel', () => { choicePointer.press = null; }, true);
 
 document.addEventListener('click', (event) => {
   const driveLink = event.target.closest('.drive-link');
@@ -3738,8 +4004,19 @@ document.addEventListener('click', (event) => {
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
+  const titleId = titleDecisionId(event.target);
+  if (titleId && choiceGuards.get(titleId)?.digits && (event.pointerType || event.detail > 0)) {
+    event.preventDefault?.();
+    unlockChoiceDigits(titleId);
+    event.target.closest?.('.card-title a, .card-title, #page-heading h1')?.focus?.();
+    return;
+  }
   const answer = event.target.closest('[data-answer]');
-  if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }
+  if (answer) {
+    if (choiceClickBlocked(event, answer)) { event.preventDefault?.(); return; }
+    act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head });
+    return;
+  }
   const undo = event.target.closest('[data-undo]');
   if (undo) {
     const id = undo.dataset.undo;
@@ -3877,6 +4154,7 @@ document.addEventListener('keydown', (event) => {
   if (!item || (item.change && !head) || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
+    if (/^[1-9]$/.test(event.key) && choiceDigitsBlocked(item.id)) return;
     act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head });
   }
 });
@@ -4028,6 +4306,8 @@ function connectStream(drive, about = routeAbout()) {
   streamDrive = drive;
   if (prev || hadView) {
     view = null;
+    choiceGuards.clear();
+    choicePointer.press = null;
     scheduleUndoExpiry();
     headingNameSet = null;
     switching = true;
@@ -4063,6 +4343,8 @@ function connectStream(drive, about = routeAbout()) {
       rememberDrive(next.drive);
     }
     switching = false;
+    const prevDrive = view?.drive;
+    const prevDecisions = view?.decisions;
     const shown = isQueuePage() && view?.drive === next.drive ? view.queue.find((q) => q.id === focusId) : null;
     const gone = shown && !next.queue.some((q) => q.id === shown.id) && next.decisions[shown.id];
     if (gone && !gone.open && (!gone.answer || !(route.page === 'queue' ? route.id : route.params.get('focus'))) && !answeredSlots.has(shown.id)) answeredSlots.set(shown.id, { item: shown, index: focusIndex, drive: next.drive });
@@ -4084,6 +4366,16 @@ function connectStream(drive, about = routeAbout()) {
     for (const [id, r] of receipts) {
       if (id in view.decisions && view.decisions[id] !== r.stale) reconcileReceipt(id, view.decisions[id]);
       else if (r.decision && !r.pending && !r.error) fetchItem(id, true);
+    }
+    if (prevDrive != null && prevDrive !== view.drive) {
+      choiceGuards.clear();
+      choicePointer.press = null;
+    } else if (choiceGuards.size) {
+      for (const id of [...choiceGuards.keys()]) {
+        const d = view.decisions?.[id];
+        const reopened = Boolean(receipts.get(id)?.undone);
+        if (d ? (!reopened && !d.open) : Boolean(prevDecisions && id in prevDecisions)) choiceGuards.delete(id);
+      }
     }
     if (maybeReload()) return;
     for (const q of view.queue) {
