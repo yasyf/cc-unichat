@@ -136,7 +136,7 @@ h1:focus { outline: none; }
 .incident-card .card-reason > span { color: var(--danger); }
 .card-reason time { white-space: nowrap; font-size: 10px; }
 .decision-intro { margin: 0 0 10px; padding: 7px 11px; border: 0; border-left: 3px solid #b57b28; border-radius: 0 7px 7px 0; background: #fcf6e8; color: #43341d; font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; }
-.card-title:not([hidden]) + .decision-intro, .card-title:not([hidden]) + .decision-practice { margin-top: 10px; }
+.card-title:not([hidden]) + .decision-intro, .card-title:not([hidden]) + .decision-practice, .card-title:not([hidden]) + [hidden] + .decision-practice { margin-top: 10px; }
 .decision-intro-label { font-weight: 600; color: #6e4810; }
 .decision-intro a { color: #195377; font-weight: 550; text-decoration: underline; text-decoration-color: #89b2c9; text-underline-offset: 2px; }
 .decision-intro a:hover { color: #123e59; }
