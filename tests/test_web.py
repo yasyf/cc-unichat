@@ -13315,6 +13315,470 @@ async def test_drive_shell_phone_lead_third_line_link_and_citation_via_trusted_i
 
 
 @pytest.mark.anyio
+async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_263.0)
+    daemon.submit("owner.said", "web/hw", {"text": "Harbor weather station"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-harbor-station", "channel": None})
+    daemon.submit("task", drive, {"brief": "Upgrade dock display and archive schedule", "needs": {"node": "work"}})
+
+    try_one = "https://demo.example.test/tide-display"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which tide gauge display should dock crews open first?",
+                "blocks": [
+                    {"kind": "text", "text": f"{{{try_one}|Try all three tide views}}"},
+                    {
+                        "kind": "options",
+                        "recommended": "Compact strip",
+                        "reason": "Shows height and gust trend together",
+                        "options": [
+                            {"label": "Compact strip"},
+                            {"label": "Dial gauge"},
+                            {"label": "Hourly ledger"},
+                        ],
+                    },
+                    {
+                        "kind": "table",
+                        "columns": ["View", "First glance", "Tradeoff"],
+                        "rows": [
+                            ["Compact strip", "Current tide and wind gusts together", "Hides 24-hour curve until tap"],
+                            ["Dial gauge", "Large single height needle", "Omits gust speed on first screen"],
+                            ["Hourly ledger", "Six-hour numeric table", "Needs narrow-screen horizontal scroll"],
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_one = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-harbor-station",
+        {
+            "page": f"page-{dec_one}",
+            "title": "Tide display notes",
+            "summary": "Dock crews check tide height before morning launches across three pier sensors.",
+            "glance": {
+                "tone": "warn",
+                "status": "Waiting on display choice",
+                "changed": "Two sensors upgraded to one-minute reads",
+                "next": "Lock default dock screen",
+                "why": "Crew tablets refresh nightly",
+            },
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Long sensor notes: north and south piers matched crest heights across six spring tides.",
+                }
+            ],
+        },
+    )
+
+    try_two = "https://demo.example.test/archive-tier"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which nightly weather archive schedule should we run?",
+                "blocks": [
+                    {"kind": "text", "text": f"{{{try_two}|Try the archive estimator}}"},
+                    {
+                        "kind": "options",
+                        "recommended": "Warm coastal",
+                        "reason": "Fast morning replay without high storage spend",
+                        "options": [
+                            {"label": "Hot dual-site", "detail": "Instant replay across two coastal sites", "cost": "$190/mo storage"},
+                            {"label": "Warm coastal", "detail": "Ten-minute replay from one site", "cost": "$64/mo storage"},
+                            {"label": "Cold vault", "detail": "Four-hour thaw before chart replay", "cost": "$19/mo storage"},
+                            {"label": "Local disk", "detail": "No remote backup copy", "cost": "$0/mo; loses archive on disk loss"},
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_two = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-harbor-station",
+        {
+            "page": f"page-{dec_two}",
+            "title": "Archive schedule notes",
+            "summary": "Station logs grow by 14 GB per month during storm season.",
+            "glance": {
+                "tone": "info",
+                "status": "Waiting on archive schedule",
+                "changed": "Added wind-gust burst samples",
+                "next": "Apply retention rule before Monday",
+                "why": "Disk hits 80% next week",
+            },
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Long archive appendix: historical storm logs remain readable from cold storage after thaw.",
+                }
+            ],
+        },
+    )
+
+    channel, writes = web.Web(daemon), []
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append((body.get("action"), body.get("value")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def run_phone(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+        async def arm_ext_clicks() -> None:
+            await devtools.evaluate(
+                """(() => {
+                  window.__extClicks = [];
+                  if (window.__extArmed) return;
+                  window.__extArmed = true;
+                  document.addEventListener('click', (e) => {
+                    const a = e.target?.closest?.('a[target="_blank"]');
+                    if (!a) return;
+                    window.__extClicks.push({
+                      trusted: e.isTrusted,
+                      defaultPrevented: e.defaultPrevented,
+                      href: a.getAttribute('href'),
+                      rel: a.getAttribute('rel'),
+                    });
+                    e.preventDefault();
+                  });
+                })()""",
+                session,
+            )
+
+        async def open_url(target: str, ready_expr: str, tag: str) -> None:
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            if blank.get("loaderId"):
+                await devtools.loaded(blank["loaderId"])
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await _cdp_poll(devtools, session, ready_expr, f"ready:{tag}")
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await arm_ext_clicks()
+
+        async def inspect_classic_page(dec_id: str) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(() => {{
+                  const h1 = document.querySelector('#page-heading h1');
+                  const tryLink = document.querySelector('a.try-link');
+                  const btns = [...document.querySelectorAll('.choice[data-answer="{dec_id}"]')];
+                  const reason = document.querySelector('.card-reason');
+                  const ask = document.querySelector('.page-ask');
+                  const cc = document.querySelector('#cc-page-view');
+                  const sr = cc?.shadowRoot;
+                  const summaryEl = sr?.querySelector('[data-key="page-{dec_id}-summary"]');
+                  const glanceEl = sr?.querySelector('[data-key="page-{dec_id}-glance"]');
+                  const evidenceBlocks = [...(sr?.querySelectorAll('.cc-block') ?? [])].filter(
+                    (el) => !el.classList.contains('cc-hosted-card')
+                  );
+                  const tryStyle = tryLink ? getComputedStyle(tryLink) : null;
+                  const pickStyle = btns[0] ? getComputedStyle(btns[0]) : null;
+                  const rect = (el) => {{
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    return {{ top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right) }};
+                  }};
+                  return {{
+                    overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+                    h1Text: h1?.textContent?.trim() ?? '',
+                    h1Rect: rect(h1),
+                    tryTag: tryLink?.tagName ?? null,
+                    tryText: tryLink?.textContent?.trim() ?? '',
+                    tryHref: tryLink?.getAttribute('href') ?? '',
+                    tryTarget: tryLink?.getAttribute('target') ?? '',
+                    tryRel: tryLink?.getAttribute('rel') ?? '',
+                    tryRect: rect(tryLink),
+                    tryDistinct: Boolean(
+                      tryLink && btns[0]
+                      && tryLink.tagName === 'A'
+                      && btns[0].tagName === 'BUTTON'
+                      && !tryLink.closest('.choices')
+                      && (tryStyle.borderStyle !== pickStyle.borderStyle || tryStyle.backgroundColor !== pickStyle.backgroundColor)
+                    ),
+                    choices: btns.map((b) => ({{
+                      value: b.dataset.value,
+                      label: b.querySelector('.choice-label')?.textContent?.trim() ?? '',
+                      pickBadge: b.querySelector('.choice-pick')?.textContent?.trim() ?? '',
+                      detail: b.querySelector('.choice-detail')?.textContent?.trim() ?? '',
+                      cost: b.querySelector('.choice-cost')?.textContent?.trim() ?? '',
+                      facts: [...b.querySelectorAll('.choice-fact')].map((f) => f.textContent.trim()),
+                      rect: rect(b),
+                    }})),
+                    storyEmpty: (document.querySelector('.card-story')?.textContent?.trim() ?? '') === '',
+                    shadowTableCount: sr?.querySelectorAll('table').length ?? 0,
+                    storyTableCount: document.querySelectorAll('.card-story table').length,
+                    summaryText: summaryEl?.textContent?.trim() ?? '',
+                    summaryRect: rect(summaryEl),
+                    glanceText: glanceEl?.textContent?.trim() ?? '',
+                    glanceRect: rect(glanceEl),
+                    reasonRect: rect(reason),
+                    askRect: rect(ask),
+                    evidenceText: evidenceBlocks.map((el) => el.textContent.trim()).join(' '),
+                    evidenceTop: evidenceBlocks.length ? Math.round(Math.min(...evidenceBlocks.map((el) => el.getBoundingClientRect().top))) : null,
+                  }};
+                }})()""",
+                session,
+            )
+
+        # 1. Classic #/page/page-{dec_one} (3 label-only options + matching comparison table)
+        await open_url(
+            f"{base}#/page/page-{dec_one}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_one}"]\')) && Boolean(document.querySelector("a.try-link"))',
+            "page-one",
+        )
+        shape1 = await inspect_classic_page(dec_one)
+        tx1, ty1 = await _cdp_hit(devtools, session, 'document.querySelector("a.try-link")', "try-one")
+        await _cdp_touch(devtools, session, tx1, ty1)
+        try1_clicks = await _cdp_poll(devtools, session, "window.__extClicks.length ? window.__extClicks : null", "try1")
+        writes_after_try1 = list(writes)
+        px1, py1 = await _cdp_hit(
+            devtools,
+            session,
+            f'document.querySelector(\'.choice[data-answer="{dec_one}"][data-value="Dial gauge"]\')',
+            "pick-one",
+        )
+        await _cdp_touch(devtools, session, px1, py1)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'Boolean((document.querySelector(\'[data-key="receipt-{dec_one}"]\')?.textContent ?? "").includes("Saved")'
+            f' || (document.querySelector(".answered")?.textContent ?? "").includes("Dial gauge"))',
+            "saved-one",
+        )
+
+        # 2. Classic #/queue/{dec_two} and #/item/{dec_two}: Try lead appears before choices
+        await open_url(
+            f"{base}#/queue/{dec_two}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_two}"]\')) && Boolean(document.querySelector("a.try-link"))',
+            "queue-two",
+        )
+        queue_two = await devtools.evaluate(
+            f"""(() => {{
+              const tryLink = document.querySelector('a.try-link');
+              const firstChoice = document.querySelector('.choice[data-answer="{dec_two}"]');
+              return {{
+                href: tryLink?.getAttribute('href') ?? '',
+                beforeChoices: Boolean(tryLink && firstChoice && tryLink.getBoundingClientRect().bottom <= firstChoice.getBoundingClientRect().top + 1),
+                storyHasTry: (document.querySelector('.card-story')?.textContent ?? '').includes('Try the archive estimator'),
+              }};
+            }})()""",
+            session,
+        )
+        await open_url(
+            f"{base}#/item/{dec_two}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_two}"]\')) && Boolean(document.querySelector("a.try-link"))',
+            "item-two",
+        )
+        item_two = await devtools.evaluate(
+            f"""(() => {{
+              const tryLink = document.querySelector('a.try-link');
+              const firstChoice = document.querySelector('.choice[data-answer="{dec_two}"]');
+              return {{
+                href: tryLink?.getAttribute('href') ?? '',
+                beforeChoices: Boolean(tryLink && firstChoice && tryLink.getBoundingClientRect().bottom <= firstChoice.getBoundingClientRect().top + 1),
+                storyHasTry: (document.querySelector('.card-story')?.textContent ?? '').includes('Try the archive estimator'),
+              }};
+            }})()""",
+            session,
+        )
+
+        # 3. Drive-shell lead clickable outside collapsed details
+        await open_url(
+            f"{base}?shell=drive#/queue/{dec_two}?drive={drive}",
+            'Boolean(document.querySelector(".ds-lead .ds-diff a.ds-evidence-link"))',
+            "shell-two",
+        )
+        shell_two = await devtools.evaluate(
+            """(() => {
+              const a = document.querySelector('.ds-lead .ds-diff a.ds-evidence-link');
+              const fold = document.querySelector('details.ds-detail-fold');
+              return {
+                href: a?.getAttribute('href') ?? '',
+                target: a?.getAttribute('target') ?? '',
+                rel: a?.getAttribute('rel') ?? '',
+                text: a?.textContent?.trim() ?? '',
+                outsideDetails: Boolean(a && !a.closest('details')),
+                detailsClosed: fold ? !fold.open : true,
+              };
+            })()""",
+            session,
+        )
+        sx, sy = await _cdp_hit(devtools, session, 'document.querySelector(".ds-lead .ds-diff a.ds-evidence-link")', "shell-try")
+        await _cdp_touch(devtools, session, sx, sy)
+        shell_clicks = await _cdp_poll(devtools, session, "window.__extClicks.length ? window.__extClicks : null", "shell-try-click")
+
+        # 4. Classic #/page/page-{dec_two} (4 options with authored costs)
+        await open_url(
+            f"{base}#/page/page-{dec_two}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_two}"]\')) && Boolean(document.querySelector("a.try-link"))',
+            "page-two",
+        )
+        shape2 = await inspect_classic_page(dec_two)
+        tx2, ty2 = await _cdp_hit(devtools, session, 'document.querySelector("a.try-link")', "try-two")
+        await _cdp_touch(devtools, session, tx2, ty2)
+        try2_clicks = await _cdp_poll(devtools, session, "window.__extClicks.length ? window.__extClicks : null", "try2")
+        writes_before_pick2 = list(writes)
+        px2, py2 = await _cdp_hit(
+            devtools,
+            session,
+            f'document.querySelector(\'.choice[data-answer="{dec_two}"][data-value="Cold vault"]\')',
+            "pick-two",
+        )
+        await _cdp_touch(devtools, session, px2, py2)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'Boolean((document.querySelector(\'[data-key="receipt-{dec_two}"]\')?.textContent ?? "").includes("Saved")'
+            f' || (document.querySelector(".answered")?.textContent ?? "").includes("Cold vault"))',
+            "saved-two",
+        )
+
+        return (
+            json.dumps(
+                {
+                    "shape1": shape1,
+                    "try1Clicks": try1_clicks,
+                    "writesAfterTry1": writes_after_try1,
+                    "queueTwo": queue_two,
+                    "itemTwo": item_two,
+                    "shellTwo": shell_two,
+                    "shellClicks": shell_clicks,
+                    "shape2": shape2,
+                    "try2Clicks": try2_clicks,
+                    "writesBeforePick2": writes_before_pick2,
+                }
+            ),
+            b"",
+        )
+
+    try:
+        monkeypatch.setattr(picture, "drive", run_phone)
+        probe, _ = await picture.capture(f"{base}#/page/page-{dec_one}?drive={drive}", tmp_path / "phone-first", size=(390, 844))
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+
+    s1 = got["shape1"]
+    assert s1["overflowX"] is False
+    assert s1["h1Text"] == "Which tide gauge display should dock crews open first?"
+    assert s1["tryTag"] == "A" and s1["tryText"] == "Try all three tide views"
+    assert s1["tryHref"] == try_one and s1["tryTarget"] == "_blank" and s1["tryRel"] == "noopener noreferrer"
+    assert s1["tryDistinct"] is True
+    assert s1["h1Rect"]["bottom"] <= s1["tryRect"]["top"] + 1
+    assert len(s1["choices"]) == 3
+    assert s1["tryRect"]["bottom"] <= s1["choices"][0]["rect"]["top"] + 1
+    assert all(c["pickBadge"] == "Pick" and c["rect"]["bottom"] <= 844 for c in s1["choices"]), s1["choices"]
+    assert s1["choices"][0]["facts"] == [
+        "First glance: Current tide and wind gusts together",
+        "Tradeoff: Hides 24-hour curve until tap",
+    ]
+    assert s1["choices"][1]["facts"] == [
+        "First glance: Large single height needle",
+        "Tradeoff: Omits gust speed on first screen",
+    ]
+    assert s1["choices"][2]["facts"] == [
+        "First glance: Six-hour numeric table",
+        "Tradeoff: Needs narrow-screen horizontal scroll",
+    ]
+    assert s1["shadowTableCount"] == 0 and s1["storyTableCount"] == 0 and s1["storyEmpty"] is True
+    last1 = s1["choices"][-1]["rect"]["bottom"]
+    assert "Dock crews check tide height" in s1["summaryText"] and s1["summaryRect"]["top"] >= last1 - 1
+    assert "Waiting on display choice" in s1["glanceText"] and s1["glanceRect"]["top"] >= last1 - 1
+    assert s1["reasonRect"]["top"] >= last1 - 1 and s1["askRect"]["top"] >= last1 - 1
+    assert "Long sensor notes:" in s1["evidenceText"] and s1["evidenceTop"] >= last1 - 1
+    assert got["try1Clicks"] == [{"trusted": True, "defaultPrevented": False, "href": try_one, "rel": "noopener noreferrer"}]
+    assert got["writesAfterTry1"] == []
+
+    assert got["queueTwo"] == {"href": try_two, "beforeChoices": True, "storyHasTry": False}
+    assert got["itemTwo"] == {"href": try_two, "beforeChoices": True, "storyHasTry": False}
+    assert got["shellTwo"] == {
+        "href": try_two,
+        "target": "_blank",
+        "rel": "noopener noreferrer",
+        "text": "Try the archive estimator",
+        "outsideDetails": True,
+        "detailsClosed": True,
+    }
+    assert got["shellClicks"] == [{"trusted": True, "defaultPrevented": False, "href": try_two, "rel": "noopener noreferrer"}]
+
+    s2 = got["shape2"]
+    assert s2["overflowX"] is False
+    assert s2["h1Text"] == "Which nightly weather archive schedule should we run?"
+    assert s2["tryTag"] == "A" and s2["tryText"] == "Try the archive estimator"
+    assert s2["tryHref"] == try_two and s2["tryTarget"] == "_blank" and s2["tryRel"] == "noopener noreferrer"
+    assert s2["tryDistinct"] is True
+    assert s2["h1Rect"]["bottom"] <= s2["tryRect"]["top"] + 1
+    assert len(s2["choices"]) == 4
+    assert s2["tryRect"]["bottom"] <= s2["choices"][0]["rect"]["top"] + 1
+    assert all(c["pickBadge"] == "Pick" and c["rect"]["bottom"] <= 844 for c in s2["choices"]), s2["choices"]
+    assert [(c["label"], c["cost"]) for c in s2["choices"]] == [
+        ("Hot dual-site", "Costs: $190/mo storage"),
+        ("Warm coastal", "Costs: $64/mo storage"),
+        ("Cold vault", "Costs: $19/mo storage"),
+        ("Local disk", "Costs: $0/mo; loses archive on disk loss"),
+    ]
+    last2 = s2["choices"][-1]["rect"]["bottom"]
+    assert "Station logs grow by 14 GB" in s2["summaryText"] and s2["summaryRect"]["top"] >= last2 - 1
+    assert "Waiting on archive schedule" in s2["glanceText"] and s2["glanceRect"]["top"] >= last2 - 1
+    assert s2["reasonRect"]["top"] >= last2 - 1 and s2["askRect"]["top"] >= last2 - 1
+    assert "Long archive appendix:" in s2["evidenceText"] and s2["evidenceTop"] >= last2 - 1
+    assert got["try2Clicks"] == [{"trusted": True, "defaultPrevented": False, "href": try_two, "rel": "noopener noreferrer"}]
+    assert got["writesBeforePick2"] == [(f"answer:{dec_one}", "Dial gauge")]
+    assert writes == [(f"answer:{dec_one}", "Dial gauge"), (f"answer:{dec_two}", "Cold vault")]
+    assert daemon.state[dec_one].open is False and daemon.state[dec_one].answer == "Dial gauge"
+    assert daemon.state[dec_two].open is False and daemon.state[dec_two].answer == "Cold vault"
+
+
+@pytest.mark.anyio
 async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_classic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
