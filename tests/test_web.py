@@ -14809,6 +14809,35 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         },
     )
 
+    joint_try_url = "https://demo.example.test/dome-vent-preview"
+    joint_options = {
+        "kind": "options",
+        "options": [
+            {"label": "Passive louver"},
+            {"label": "Timed fan"},
+        ],
+    }
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which dome vent mode should clear evening condensation?",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "Before you pick: confirm roof latch sensor reading first.\n"
+                            f"{{{joint_try_url}|Try the vent airflow preview}}"
+                        ),
+                    },
+                    joint_options,
+                ],
+            }
+        },
+    )
+    dec_joint = f"dec-{daemon.state.seq}"
+
     channel, writes = web.Web(daemon), []
     orig_stream = channel.stream
     orig_act = channel.act
@@ -15109,6 +15138,116 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
             session,
         )
 
+        # 5. Plain promoted Try removal keeps choice focus without moveBefore
+        try_stream_focused = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('.choice[data-answer="{dec_intro}"][data-value="Continuous low"]');
+              btn.focus({{ preventScroll: true }});
+              btn.closest('.card-body').moveBefore = undefined;
+              window.__keptIntroChoice = btn;
+              return document.activeElement === btn && btn.isConnected;
+            }})()""",
+            session,
+        )
+        daemon.submit(
+            "decide",
+            drive,
+            {
+                "replaces": dec_intro,
+                "doc": {
+                    "title": "Which primary mirror cooling fan curve should run overnight?",
+                    "blocks": [
+                        {"kind": "text", "text": "Remaining intro note stays below choices."},
+                        dec_intro_options,
+                    ],
+                },
+            },
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            '!document.querySelector(".decision-practice")'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_intro}"][data-value="Continuous low"]\'))',
+            "try-stream-removed",
+        )
+        try_stream_removed = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cur = document.querySelector('.choice[data-answer="{dec_intro}"][data-value="Continuous low"]');
+              return {{
+                sameNode: document.activeElement === window.__keptIntroChoice,
+                matchesCurrent: cur === window.__keptIntroChoice,
+                connected: Boolean(window.__keptIntroChoice?.isConnected),
+                hasPractice: Boolean(document.querySelector('.decision-practice')),
+                practiceHidden: Boolean(document.querySelector('[data-key="practice-{dec_intro}"][hidden]:not([class])')),
+              }};
+            }})()""",
+            session,
+        )
+
+        # 6. Turning Before you pick: into prose above a same-block Try link keeps choice focus without moveBefore
+        await open_url(
+            f"{base}#/queue/{dec_joint}?drive={drive}",
+            'Boolean(document.querySelector(".decision-intro"))'
+            ' && Boolean(document.querySelector(".decision-practice"))'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_joint}"][data-value="Timed fan"]\'))',
+            "joint-stream-init",
+        )
+        joint_stream_focused = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('.choice[data-answer="{dec_joint}"][data-value="Timed fan"]');
+              btn.focus({{ preventScroll: true }});
+              btn.closest('.card-body').moveBefore = undefined;
+              window.__keptJointChoice = btn;
+              return document.activeElement === btn && btn.isConnected;
+            }})()""",
+            session,
+        )
+        daemon.submit(
+            "decide",
+            drive,
+            {
+                "replaces": dec_joint,
+                "doc": {
+                    "title": "Which dome vent mode should clear evening condensation?",
+                    "blocks": [
+                        {
+                            "kind": "text",
+                            "text": (
+                                "Confirm roof latch sensor reading first.\n"
+                                f"{{{joint_try_url}|Try the vent airflow preview}}"
+                            ),
+                        },
+                        joint_options,
+                    ],
+                },
+            },
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            '!document.querySelector(".decision-intro") && !document.querySelector(".decision-practice")'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_joint}"][data-value="Timed fan"]\'))',
+            "joint-stream-removed",
+        )
+        joint_stream_removed = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cur = document.querySelector('.choice[data-answer="{dec_joint}"][data-value="Timed fan"]');
+              return {{
+                sameNode: document.activeElement === window.__keptJointChoice,
+                matchesCurrent: cur === window.__keptJointChoice,
+                connected: Boolean(window.__keptJointChoice?.isConnected),
+                hasIntro: Boolean(document.querySelector('.decision-intro')),
+                hasPractice: Boolean(document.querySelector('.decision-practice')),
+                practiceHidden: Boolean(document.querySelector('[data-key="practice-{dec_joint}"][hidden]:not([class])')),
+              }};
+            }})()""",
+            session,
+        )
+
         return (
             json.dumps(
                 {
@@ -15123,6 +15262,10 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
                     "unmatchedView": unmatched_view,
                     "introStreamFocused": intro_stream_focused,
                     "introStreamRemoved": intro_stream_removed,
+                    "tryStreamFocused": try_stream_focused,
+                    "tryStreamRemoved": try_stream_removed,
+                    "jointStreamFocused": joint_stream_focused,
+                    "jointStreamRemoved": joint_stream_removed,
                 }
             ),
             b"",
@@ -15221,11 +15364,29 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         "hasIntro": False,
         "tryMarginTop": "10px",
     }
+    assert got["tryStreamFocused"] is True
+    assert got["tryStreamRemoved"] == {
+        "sameNode": True,
+        "matchesCurrent": True,
+        "connected": True,
+        "hasPractice": False,
+        "practiceHidden": True,
+    }
+    assert got["jointStreamFocused"] is True
+    assert got["jointStreamRemoved"] == {
+        "sameNode": True,
+        "matchesCurrent": True,
+        "connected": True,
+        "hasIntro": False,
+        "hasPractice": False,
+        "practiceHidden": True,
+    }
     assert writes == []
     assert daemon.state[dec_prereq].open is True
     assert daemon.state[dec_intro].open is True
     assert daemon.state[dec_page_intro].open is True
     assert daemon.state[dec_unmatched].open is True
+    assert daemon.state[dec_joint].open is True
 
 
 @pytest.mark.anyio

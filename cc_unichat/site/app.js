@@ -2188,7 +2188,7 @@ function focusCard(item, embedded = false) {
     : `<div data-key="pick-intro-${esc(item.id)}" hidden></div>`;
   const practiceHtml = tryLink
     ? `<div class="decision-practice" data-key="practice-${esc(item.id)}"><a class="try-link" href="${esc(tryLink.href)}" target="_blank" rel="noopener noreferrer">${esc(tryLink.label)}</a></div>`
-    : '';
+    : `<div data-key="practice-${esc(item.id)}" hidden></div>`;
   const cardHeading = full ? (decision?.doc?.title || item.title) : '';
   const reasonHtml = `<div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>`;
   const bottomHtml = !full || runs.length ? `<div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div>` : '';
