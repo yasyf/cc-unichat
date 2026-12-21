@@ -5169,6 +5169,7 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
                 for name in (
                     "safeHref",
                     "link",
+                    "token",
                     "decodeSlack",
                     "shortUrl",
                     "slackLink",
@@ -8499,7 +8500,7 @@ def digit_key_probe(options: list[str], keys: list[str]) -> dict[str, Any]:
             "};",
             helpers,
             lookups,
-            *(fn(n) for n in ("isQueuePage", "actionReceipt", "choices", "renderHostedCard", "renderChrome")),
+            *(fn(n) for n in ("token", "isQueuePage", "actionReceipt", "choices", "renderHostedCard", "renderChrome")),
             "renderChrome();",
             "const queueHints = patched['#key-hints'];",
             "route = { page: 'item', id: 'dec-many', params: new URLSearchParams() };",
@@ -8819,6 +8820,7 @@ async def test_retained_answered_slot_keeps_confirmed_state_when_omitted_from_pr
             *(
                 fn(n)
                 for n in (
+                    "token",
                     "readRoute",
                     "projectFor",
                     "queueMatches",
@@ -9035,6 +9037,7 @@ async def test_omitted_confirmation_fetches_authoritative_decision_and_settles_r
             *(
                 fn(n)
                 for n in (
+                    "token",
                     "readRoute",
                     "projectFor",
                     "queueMatches",
@@ -9235,6 +9238,7 @@ async def test_cached_undo_expires_on_schedule_without_user_interaction(tmp_path
             *(
                 fn(n)
                 for n in (
+                    "token",
                     "readRoute",
                     "projectFor",
                     "queueMatches",
@@ -9438,6 +9442,7 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
             *(
                 fn(n)
                 for n in (
+                    "token",
                     "readRoute",
                     "projectFor",
                     "queueMatches",
@@ -9644,6 +9649,7 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
             *(
                 fn(n)
                 for n in (
+                    "token",
                     "readRoute",
                     "projectFor",
                     "queueMatches",
@@ -9926,6 +9932,7 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
             *(
                 fn(n)
                 for n in (
+                    "token",
                     "readRoute",
                     "projectFor",
                     "queueMatches",
