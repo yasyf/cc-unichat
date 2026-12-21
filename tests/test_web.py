@@ -14420,6 +14420,7 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
             f"""(() => {{
               const btn = document.querySelector('.choice[data-answer="{dec_stream}"][data-value="South pier"]');
               btn.focus({{ preventScroll: true }});
+              btn.closest('.decision-actions').moveBefore = undefined;
               window.__keptChoice = btn;
               return document.activeElement === btn && btn.isConnected;
             }})()""",
