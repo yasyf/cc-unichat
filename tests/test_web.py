@@ -14838,6 +14838,43 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
     )
     dec_joint = f"dec-{daemon.state.seq}"
 
+    daemon.submit(
+        "page",
+        "lane-observatory",
+        {
+            "title": "Spectrograph humidity limits",
+            "blocks": [{"kind": "text", "text": "Keep relative humidity below 60% inside the optics enclosure."}],
+        },
+    )
+    humidity_page = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which dehumidifier cycle should protect the spectrograph room?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {
+                                "label": "Night purge",
+                                "detail": f"Runs after dome closure; check {{{humidity_page}|humidity limits}} first",
+                                "cost": "22 W nightly",
+                            },
+                            {
+                                "label": "Dew-point trigger",
+                                "detail": "Starts only above 70% relative humidity",
+                                "cost": "9 W average",
+                            },
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec_choice_link = f"dec-{daemon.state.seq}"
+
     channel, writes = web.Web(daemon), []
     orig_stream = channel.stream
     orig_act = channel.act
@@ -15248,6 +15285,58 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
             session,
         )
 
+        # 7. Mapped link inside a choice navigates with zero writes while the rest of the button answers
+        await open_url(
+            f"{base}#/queue/{dec_choice_link}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_choice_link}"][data-value="Night purge"] a[href="#/page/{humidity_page}"]\'))',
+            "choice-link-init",
+        )
+        lx, ly = await _cdp_hit_inline(
+            devtools,
+            session,
+            f'document.querySelector(\'.choice[data-answer="{dec_choice_link}"][data-value="Night purge"] a[href="#/page/{humidity_page}"]\')',
+            "choice-link",
+        )
+        await _cdp_touch(devtools, session, lx, ly)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'location.hash.startsWith("#/page/{humidity_page}")'
+            ' && (document.querySelector("#page-heading h1")?.textContent?.trim() ?? "") === "Spectrograph humidity limits"',
+            "nav-choice-link",
+        )
+        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+        nav_choice_link = await devtools.evaluate(
+            """(() => ({
+              hash: location.hash,
+              h1: document.querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+            }))()""",
+            session,
+        )
+        writes_after_choice_link = list(writes)
+        choice_link_open_after_nav = daemon.state[dec_choice_link].open
+
+        await open_url(
+            f"{base}#/queue/{dec_choice_link}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_choice_link}"][data-value="Night purge"] .choice-label\'))',
+            "choice-link-answer-init",
+        )
+        bx, by = await _cdp_hit(
+            devtools,
+            session,
+            f'document.querySelector(\'.choice[data-answer="{dec_choice_link}"][data-value="Night purge"] .choice-label\')',
+            "choice-link-rest",
+        )
+        await _cdp_touch(devtools, session, bx, by)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'Boolean((document.querySelector(\'[data-key="receipt-{dec_choice_link}"]\')?.textContent ?? "").includes("Saved")'
+            ' || (document.querySelector(".answered")?.textContent ?? "").includes("Night purge"))',
+            "choice-link-answered",
+        )
+        writes_after_choice_answer = list(writes)
+
         return (
             json.dumps(
                 {
@@ -15266,6 +15355,10 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
                     "tryStreamRemoved": try_stream_removed,
                     "jointStreamFocused": joint_stream_focused,
                     "jointStreamRemoved": joint_stream_removed,
+                    "navChoiceLink": nav_choice_link,
+                    "writesAfterChoiceLink": writes_after_choice_link,
+                    "choiceLinkOpenAfterNav": choice_link_open_after_nav,
+                    "writesAfterChoiceAnswer": writes_after_choice_answer,
                 }
             ),
             b"",
@@ -15381,12 +15474,19 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         "hasPractice": False,
         "practiceHidden": True,
     }
-    assert writes == []
+    assert got["navChoiceLink"]["hash"].split("?")[0] == f"#/page/{humidity_page}"
+    assert got["navChoiceLink"]["h1"] == "Spectrograph humidity limits"
+    assert got["writesAfterChoiceLink"] == []
+    assert got["choiceLinkOpenAfterNav"] is True
+    assert got["writesAfterChoiceAnswer"] == [[f"answer:{dec_choice_link}", "Night purge"]]
+    assert writes == [(f"answer:{dec_choice_link}", "Night purge")]
     assert daemon.state[dec_prereq].open is True
     assert daemon.state[dec_intro].open is True
     assert daemon.state[dec_page_intro].open is True
     assert daemon.state[dec_unmatched].open is True
     assert daemon.state[dec_joint].open is True
+    assert daemon.state[dec_choice_link].open is False
+    assert daemon.state[dec_choice_link].answer == "Night purge"
 
 
 @pytest.mark.anyio
