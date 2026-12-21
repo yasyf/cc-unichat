@@ -4343,7 +4343,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "}));",
         ]
     )
-    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    proc = subprocess.run(["bun", "run", "-"], input=script, text=True, capture_output=True, check=True)
     got = json.loads(proc.stdout)
 
     bare = (
@@ -39484,3 +39484,793 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
     assert wrong["picks"] == 0
     for stale in ("Seal kiln damper?", "Kiln flue reading"):
         assert stale not in wrong["mainText"]
+
+
+@pytest.mark.anyio
+async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_800.0]
+
+    def doc_with(
+        title: str,
+        options: list[str],
+        note: str = "Choose the schedule for the next cycle.",
+        *,
+        fold: bool | None = None,
+    ) -> dict[str, Any]:
+        text_block: dict[str, Any] = {"kind": "text", "text": note}
+        opt_block: dict[str, Any] = {
+            "kind": "options",
+            "recommended": options[0],
+            "options": [{"label": opt} for opt in options],
+        }
+        if fold is not None:
+            text_block["fold"] = fold
+            opt_block["fold"] = fold
+        return {"title": title, "blocks": [text_block, opt_block]}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/o1", {"text": "Orchard grove"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-orchard", "channel": None})
+    daemon.submit("task", d1, {"brief": "Grove schedule", "needs": {"node": "work"}})
+
+    def add_dec(title: str, options: list[str]) -> str:
+        now[0] += 1.0
+        daemon.submit("decide", d1, {"doc": doc_with(title, options)})
+        return f"dec-{daemon.state.seq}"
+
+    dec1 = add_dec("Select first grove?", ["Alder", "Birch", "Cedar"])
+    dec2 = add_dec("Water north meadow at dawn?", ["Yes", "No"])
+    dec3 = add_dec("Prune east orchard row today?", ["Yes", "No"])
+    dec4 = add_dec("Select timber grade?", ["Alder", "Birch", "Cedar"])
+    dec5 = add_dec("Check south meadow gate?", ["Alder", "Birch", "Cedar"])
+    dec6 = add_dec("Inspect west orchard fence?", ["Yes", "No"])
+    dec7 = add_dec("Open south barn door?", ["Yes", "No"])
+    dec8 = add_dec("Pick barn roof beam?", ["Oak", "Pine", "Cedar"])
+    dec_page = add_dec("Select creek weir gate?", ["Alder", "Birch", "Cedar"])
+    daemon.submit(
+        "page",
+        dec_page,
+        {"title": "Select creek weir gate?", "blocks": [{"kind": "text", "text": "Gate notes."}]},
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+    writes: list[dict[str, Any]] = []
+    fail_once = {dec1}
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        if body.get("action") == f"answer:{dec1}" and dec1 in fail_once:
+            fail_once.remove(dec1)
+            return 500, web.response(500, json.dumps({"error": "temporary failure"}).encode())
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    act_probe_js = """(() => {
+      window.__actAttempts = [];
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (String(url).split('?')[0].endsWith('/act')) {
+          let body = null;
+          try { body = JSON.parse(String(init?.body ?? 'null')); } catch {}
+          window.__actAttempts.push(body);
+        }
+        return origFetch(input, init);
+      };
+    })();"""
+
+    async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        tab, session = "", ""
+
+        async def nav(path: str, dec: str, first_opt: str, width: int, height: int, touch: bool) -> None:
+            nonlocal tab, session
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+                end = time.monotonic() + 15.0
+                while channel.streams:
+                    if time.monotonic() >= end:
+                        raise AssertionError(f"timeout:close-streams:{dec}:open={len(channel.streams)}")
+                    await asyncio.sleep(0.02)
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": act_probe_js}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": f"{base}{path}"}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-answer="{dec}"][data-value="{first_opt}"]\'))',
+                f"ready-{dec}",
+            )
+
+        async def act_count() -> int:
+            return int(await devtools.evaluate("window.__actAttempts.length", session))
+
+        async def center(sel: str) -> tuple[float, float]:
+            pt = await devtools.evaluate(
+                f"""(async () => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  el.scrollIntoView({{ block: "center" }});
+                  await {raf2};
+                  const r = el.getBoundingClientRect();
+                  return [r.x + r.width / 2, r.y + r.height / 2];
+                }})()""",
+                session,
+            )
+            return float(pt[0]), float(pt[1])
+
+        async def mouse(kind: str, x: float, y: float) -> None:
+            at: dict[str, Any] = {"type": kind, "x": x, "y": y}
+            if kind != "mouseMoved":
+                at |= {"button": "left", "clickCount": 1}
+            await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def touch_ev(kind: str, points: list[dict[str, float]]) -> None:
+            await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+
+        async def send_key(key: str, code: str, vk: int, text: str = "") -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev: dict[str, Any] = {"type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk}
+                if text:
+                    ev["text"] = text
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def press_tab(*, reverse: bool = False) -> None:
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "rawKeyDown",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 8,
+                    },
+                    session,
+                )
+            for kind in ("rawKeyDown", "keyUp"):
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": kind,
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                        "modifiers": 8 if reverse else 0,
+                    },
+                    session,
+                )
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 0,
+                    },
+                    session,
+                )
+
+        async def tab_to(sel: str, label: str, limit: int = 50) -> None:
+            step_js = f"""(() => {{
+              const target = document.querySelector({json.dumps(sel)});
+              if (!target) return 'missing';
+              const at = document.activeElement;
+              if (at === target) return 'hit';
+              if (!at || at === document.body || at === document.documentElement) return 'body';
+              const pos = at.compareDocumentPosition(target);
+              return (pos & (Node.DOCUMENT_POSITION_PRECEDING | Node.DOCUMENT_POSITION_CONTAINS))
+                ? 'backward' : 'forward';
+            }})()"""
+            body_reverse = False
+            for _ in range(limit):
+                state = await devtools.evaluate(step_js, session)
+                if state == "hit":
+                    return
+                if state == "missing":
+                    raise AssertionError(f"tab-missing:{label}:{sel}")
+                if state == "body":
+                    await press_tab(reverse=body_reverse)
+                    body_reverse = not body_reverse
+                else:
+                    body_reverse = False
+                    await press_tab(reverse=(state == "backward"))
+                await devtools.evaluate(raf2, session)
+            raise AssertionError(f"tab-missing:{label}:{sel}")
+
+        async def notice_text(dec: str) -> str:
+            return str(
+                await devtools.evaluate(
+                    f'document.querySelector(\'[data-key="choice-notice-{dec}"][role="status"]\')'
+                    "?.textContent?.trim() ?? ''",
+                    session,
+                )
+            )
+
+        async def replace(
+            dec: str,
+            title: str,
+            options: list[str],
+            *,
+            poll_expr: str,
+            note: str = "Choose the schedule for the next cycle.",
+            fold: bool | None = None,
+        ) -> None:
+            now[0] += 1.0
+            daemon.submit("decide", d1, {"replaces": dec, "doc": doc_with(title, options, note, fold=fold)})
+            channel.flush()
+            await _cdp_poll(devtools, session, poll_expr, f"replace-{dec}")
+            await devtools.evaluate(raf2, session)
+
+        async def wait_saved(dec: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-key="card-{dec}"] .answered\') '
+                f'|| (document.querySelector(\'[data-key="receipt-{dec}"]\')?.textContent ?? "").includes("Saved"))',
+                f"saved-{dec}",
+            )
+
+        try:
+            await nav(f"#/queue/{dec1}?drive={d1}", dec1, "Alder", 1280, 720, False)
+            x0, y0 = await center(f'[data-answer="{dec1}"][data-value="Alder"]')
+            await mouse("mouseMoved", x0, y0)
+            await devtools.evaluate(raf2, session)
+            await replace(
+                dec1,
+                "Select first grove?",
+                ["Birch", "Alder", "Cedar"],
+                poll_expr=f'document.querySelector(\'[data-answer="{dec1}"]\')?.dataset.value === "Birch"',
+            )
+            notice_dec1 = await notice_text(dec1)
+            await devtools.evaluate(
+                f"""(() => {{
+                  const el = document.querySelector('[data-answer="{dec1}"][data-value="Birch"]');
+                  el.dispatchEvent(new PointerEvent("pointerover", {{
+                    bubbles: true, pointerType: "mouse", clientX: {x0}, clientY: {y0},
+                  }}));
+                }})()""",
+                session,
+            )
+            await mouse("mousePressed", x0, y0)
+            await mouse("mouseReleased", x0, y0)
+            await devtools.evaluate(raf2, session)
+            click1_dec1 = [await act_count(), daemon.state[dec1].open, await notice_text(dec1)]
+
+            await mouse("mousePressed", x0, y0)
+            await mouse("mouseReleased", x0, y0)
+            await devtools.evaluate(raf2, session)
+            click2_dec1 = [await act_count(), daemon.state[dec1].open, await notice_text(dec1)]
+
+            x1, y1 = await center(f'[data-answer="{dec1}"][data-value="Alder"]')
+            await mouse("mouseMoved", x1, y1)
+            await devtools.evaluate(raf2, session)
+            dec1_notice_after_move = await notice_text(dec1)
+            await send_key("1", "Digit1", 49, "1")
+            await devtools.evaluate(raf2, session)
+            dec1_digit_after_move = [await act_count(), daemon.state[dec1].open]
+
+            await _cdp_click(devtools, session, x1, y1)
+            await _cdp_poll(
+                devtools,
+                session,
+                f'(document.querySelector(\'[data-key="receipt-{dec1}"]\')?.textContent ?? "")'
+                '.includes("temporary failure") '
+                f'&& Boolean(document.querySelector(\'[data-answer="{dec1}"][data-value="Alder"]:not([disabled])\'))',
+                "dec1-failed-post",
+            )
+            await devtools.evaluate(raf2, session)
+            dec1_after_fail = [await act_count(), daemon.state[dec1].open, await notice_text(dec1)]
+
+            await send_key("1", "Digit1", 49, "1")
+            await devtools.evaluate(raf2, session)
+            dec1_digit_after_fail = [await act_count(), daemon.state[dec1].open]
+
+            await _cdp_click(devtools, session, x1, y1)
+            await wait_saved(dec1)
+            moved_dec1 = [await act_count(), daemon.state[dec1].open, pages.answer_label(daemon.state[dec1])]
+
+            await nav(f"#/queue/{dec2}?drive={d1}", dec2, "Yes", 1280, 720, False)
+            yes2_sel = f'[data-answer="{dec2}"][data-value="Yes"]'
+            await tab_to(yes2_sel, "dec2-yes")
+            await devtools.evaluate(f"window.__oldYes = document.querySelector({json.dumps(yes2_sel)}); true", session)
+            await replace(
+                dec2,
+                "Drain north meadow cistern now?",
+                ["Yes", "No"],
+                poll_expr=(
+                    f"document.querySelector('[data-key=\"card-{dec2}\"] .card-title')"
+                    "?.textContent?.trim() === 'Drain north meadow cistern now?'"
+                ),
+            )
+            dec2_after_change = await devtools.evaluate(
+                f"""(() => ({{
+                  oldConnected: Boolean(window.__oldYes?.isConnected),
+                  activeTag: document.activeElement?.tagName ?? null,
+                  activeInChoices: Boolean(document.activeElement?.closest?.('.choices')),
+                  notice: document.querySelector('[data-key="choice-notice-{dec2}"][role="status"]')
+                    ?.textContent?.trim() ?? '',
+                }}))()""",
+                session,
+            )
+            await send_key("Enter", "Enter", 13, "\r")
+            await devtools.evaluate(raf2, session)
+            dec2_after_enter = [await act_count(), daemon.state[dec2].open]
+
+            await send_key("1", "Digit1", 49, "1")
+            await devtools.evaluate(raf2, session)
+            dec2_after_digit = [await act_count(), daemon.state[dec2].open]
+
+            await devtools.evaluate(
+                f"document.querySelector('[data-key=\"card-{dec2}\"] .card-title a')?.focus(); true", session
+            )
+            await send_key("1", "Digit1", 49, "1")
+            await devtools.evaluate(raf2, session)
+            dec2_after_auto_focus = [await act_count(), daemon.state[dec2].open]
+
+            await devtools.evaluate("document.activeElement?.blur?.(); true", session)
+            await devtools.evaluate(raf2, session)
+            await tab_to(f'[data-key="card-{dec2}"] .card-title a', "dec2-title")
+            dec2_notice_after_tab = await notice_text(dec2)
+            await send_key("1", "Digit1", 49, "1")
+            await wait_saved(dec2)
+            dec2_saved = [await act_count(), daemon.state[dec2].open, pages.answer_label(daemon.state[dec2])]
+
+            await nav(f"#/queue/{dec3}?drive={d1}", dec3, "Yes", 1280, 720, False)
+            dec3_initial_tag = await devtools.evaluate("document.activeElement?.tagName ?? null", session)
+            ux, uy = await center(f'[data-answer="{dec3}"][data-value="Yes"]')
+            await mouse("mouseMoved", ux, uy)
+            await devtools.evaluate(raf2, session)
+            await replace(
+                dec3,
+                "Clear east orchard brush today?",
+                ["Yes", "No"],
+                poll_expr=(
+                    f"document.querySelector('[data-key=\"card-{dec3}\"] .card-title')"
+                    "?.textContent?.trim() === 'Clear east orchard brush today?'"
+                ),
+            )
+            dec3_notice = await notice_text(dec3)
+            for _ in range(2):
+                await mouse("mousePressed", ux, uy)
+                await mouse("mouseReleased", ux, uy)
+                await devtools.evaluate(raf2, session)
+            await send_key("1", "Digit1", 49, "1")
+            await devtools.evaluate(raf2, session)
+            dec3_blocked = [await act_count(), daemon.state[dec3].open]
+
+            tx, ty = await center(f'[data-key="card-{dec3}"] .card-title a')
+            await _cdp_click(devtools, session, tx, ty)
+            await devtools.evaluate(raf2, session)
+            dec3_after_title_click = await devtools.evaluate(
+                f"""(() => ({{
+                  hash: location.hash,
+                  notice: document.querySelector('[data-key="choice-notice-{dec3}"][role="status"]')
+                    ?.textContent?.trim() ?? '',
+                }}))()""",
+                session,
+            )
+            await send_key("1", "Digit1", 49, "1")
+            await wait_saved(dec3)
+            dec3_saved = [await act_count(), daemon.state[dec3].open, pages.answer_label(daemon.state[dec3])]
+
+            await nav(f"#/item/{dec4}?drive={d1}", dec4, "Alder", 1280, 720, False)
+            mx, my = await center(f'[data-answer="{dec4}"][data-value="Alder"]')
+            await mouse("mouseMoved", mx, my)
+            await mouse("mousePressed", mx, my)
+            await replace(
+                dec4,
+                "Select timber grade?",
+                ["Birch", "Alder", "Cedar"],
+                poll_expr=f'document.querySelector(\'[data-answer="{dec4}"]\')?.dataset.value === "Birch"',
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  const el = document.querySelector('[data-answer="{dec4}"][data-value="Birch"]');
+                  el.dispatchEvent(new PointerEvent("pointerdown", {{
+                    bubbles: true, pointerId: 99, pointerType: "touch", button: 0, clientX: {mx}, clientY: {my},
+                  }}));
+                  document.dispatchEvent(new PointerEvent("pointercancel", {{
+                    bubbles: true, pointerId: 99, pointerType: "touch",
+                  }}));
+                }})()""",
+                session,
+            )
+            await mouse("mouseReleased", mx, my)
+            await devtools.evaluate(raf2, session)
+            dec4_straddle = [await act_count(), daemon.state[dec4].open]
+
+            dec4_h1_tab_before = await devtools.evaluate(
+                "document.querySelector('#page-heading h1')?.getAttribute('tabindex')", session
+            )
+            await send_key("1", "Digit1", 49, "1")
+            await devtools.evaluate(raf2, session)
+            dec4_digit_blocked = [await act_count(), daemon.state[dec4].open]
+
+            await tab_to("#page-heading h1", "dec4-h1")
+            dec4_after_h1_tab = await devtools.evaluate(
+                f"""(() => ({{
+                  tabindex: document.querySelector('#page-heading h1')?.getAttribute('tabindex'),
+                  notice: document.querySelector('[data-key="choice-notice-{dec4}"][role="status"]')
+                    ?.textContent?.trim() ?? '',
+                }}))()""",
+                session,
+            )
+            await mouse("mousePressed", mx, my)
+            await mouse("mouseReleased", mx, my)
+            await devtools.evaluate(raf2, session)
+            dec4_click_after_h1_tab = [await act_count(), daemon.state[dec4].open]
+
+            await send_key("2", "Digit2", 50, "2")
+            await wait_saved(dec4)
+            dec4_saved = [await act_count(), daemon.state[dec4].open, pages.answer_label(daemon.state[dec4])]
+
+            await nav(f"#/item/{dec5}?drive={d1}", dec5, "Alder", 390, 844, True)
+            tx0, ty0 = await center(f'[data-answer="{dec5}"][data-value="Alder"]')
+            await touch_ev("touchStart", [{"x": tx0, "y": ty0}])
+            await replace(
+                dec5,
+                "Check south meadow gate?",
+                ["Birch", "Alder", "Cedar"],
+                poll_expr=f'document.querySelector(\'[data-answer="{dec5}"]\')?.dataset.value === "Birch"',
+            )
+            await touch_ev("touchEnd", [])
+            await devtools.evaluate(raf2, session)
+            dec5_straddle = [await act_count(), daemon.state[dec5].open]
+
+            txc, tyc = await center(f'[data-answer="{dec5}"][data-value="Cedar"]')
+            await _cdp_touch(devtools, session, txc, tyc)
+            await wait_saved(dec5)
+            dec5_fresh_touch = [await act_count(), daemon.state[dec5].open, pages.answer_label(daemon.state[dec5])]
+
+            await nav(f"#/queue/{dec6}?drive={d1}", dec6, "Yes", 390, 844, True)
+            yes6_sel = f'[data-answer="{dec6}"][data-value="Yes"]'
+            await tab_to(yes6_sel, "dec6-yes")
+            await devtools.evaluate(f"window.__sameYes = document.querySelector({json.dumps(yes6_sel)}); true", session)
+            evidence_note = "Updated fence tension reading for west row."
+            await replace(
+                dec6,
+                "Inspect west orchard fence?",
+                ["Yes", "No"],
+                note=evidence_note,
+                fold=True,
+                poll_expr=(
+                    f"Boolean(document.querySelector('[data-key=\"story-{dec6}\"] cc-page')"
+                    f"?.doc?.blocks?.some((b) => b.text === {json.dumps(evidence_note)} && b.fold === true))"
+                ),
+            )
+            dec6_after_evidence = await devtools.evaluate(
+                f"""(() => ({{
+                  stillOnYes: document.activeElement === document.querySelector({json.dumps(yes6_sel)}),
+                  sameNode: document.querySelector({json.dumps(yes6_sel)}) === window.__sameYes
+                    && Boolean(window.__sameYes?.isConnected),
+                  notice: document.querySelector('[data-key="choice-notice-{dec6}"][role="status"]')
+                    ?.textContent?.trim() ?? '',
+                }}))()""",
+                session,
+            )
+            dec_extra = add_dec("Check east pasture trough?", ["Yes", "No"])
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(document.querySelector('[data-key=\"rail-{dec_extra}\"]'))",
+                "dec6-extra-queued",
+            )
+            await devtools.evaluate(raf2, session)
+            dec6_after_queue = await devtools.evaluate(
+                f"""(() => ({{
+                  stillOnYes: document.activeElement === document.querySelector({json.dumps(yes6_sel)}),
+                  sameNode: document.querySelector({json.dumps(yes6_sel)}) === window.__sameYes
+                    && Boolean(window.__sameYes?.isConnected),
+                  notice: document.querySelector('[data-key="choice-notice-{dec6}"][role="status"]')
+                    ?.textContent?.trim() ?? '',
+                }}))()""",
+                session,
+            )
+            await send_key("Enter", "Enter", 13, "\r")
+            await wait_saved(dec6)
+            dec6_saved = [await act_count(), daemon.state[dec6].open, pages.answer_label(daemon.state[dec6])]
+
+            await nav(f"#/queue/{dec7}?drive={d1}", dec7, "Yes", 1280, 720, False)
+            jk_pt = await devtools.evaluate(
+                f"""(async () => {{
+                  window.scrollTo(0, 0);
+                  await {raf2};
+                  const el = document.querySelector('[data-answer="{dec7}"][data-value="Yes"]');
+                  const r = el.getBoundingClientRect();
+                  return [r.x + r.width / 2, r.y + r.height / 2];
+                }})()""",
+                session,
+            )
+            jx, jy = float(jk_pt[0]), float(jk_pt[1])
+            await mouse("mouseMoved", jx, jy)
+            await devtools.evaluate(raf2, session)
+            await send_key("j", "KeyJ", 74, "j")
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-answer="{dec8}"][data-value="Oak"]\'))',
+                "nav-j-dec8",
+            )
+            await devtools.evaluate(raf2, session)
+            jk_on_dec8 = [
+                await devtools.evaluate(
+                    f"document.elementFromPoint({jx}, {jy})?.closest('[data-answer]')?.dataset.value ?? ''",
+                    session,
+                ),
+                await notice_text(dec8),
+            ]
+            await send_key("k", "KeyK", 75, "k")
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-answer="{dec7}"][data-value="Yes"]\'))',
+                "nav-k-dec7",
+            )
+            await devtools.evaluate(raf2, session)
+            jk_on_dec7_notice = await notice_text(dec7)
+            await mouse("mousePressed", jx, jy)
+            await mouse("mouseReleased", jx, jy)
+            await wait_saved(dec7)
+            dec7_saved = [await act_count(), daemon.state[dec7].open, pages.answer_label(daemon.state[dec7])]
+
+            await send_key("j", "KeyJ", 74, "j")
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-answer="{dec8}"][data-value="Cedar"]\'))',
+                "nav-j-dec8-shift",
+            )
+            await devtools.evaluate(raf2, session)
+            shift_pt = await devtools.evaluate(
+                f"""(async () => {{
+                  window.scrollTo(0, 0);
+                  await {raf2};
+                  const el = document.querySelector('[data-answer="{dec8}"][data-value="Cedar"]');
+                  const r = el.getBoundingClientRect();
+                  return [r.x + r.width / 2, r.y + 10];
+                }})()""",
+                session,
+            )
+            sx, sy = float(shift_pt[0]), float(shift_pt[1])
+            await mouse("mouseMoved", sx, sy)
+            await devtools.evaluate(raf2, session)
+            dec8_before_shift = await devtools.evaluate(
+                f"document.elementFromPoint({sx}, {sy})?.closest('[data-answer]')?.dataset.value ?? ''",
+                session,
+            )
+            await replace(
+                dec8,
+                "Pick barn roof beam?",
+                ["Oak", "Pine", "Cedar"],
+                note="{https://example.com/try|Try orchard layout}\nChoose the schedule for the next cycle.",
+                poll_expr=f"Boolean(document.querySelector('[data-key=\"practice-{dec8}\"] .try-link'))",
+            )
+            dec8_after_shift = [
+                await devtools.evaluate(
+                    f"document.elementFromPoint({sx}, {sy})?.closest('[data-answer]')?.dataset.value ?? ''",
+                    session,
+                ),
+                await notice_text(dec8),
+            ]
+            await mouse("mousePressed", sx, sy)
+            await devtools.evaluate(
+                f"""(() => {{
+                  const el = document.querySelector('[data-answer="{dec8}"][data-value="Pine"]');
+                  el.dispatchEvent(new PointerEvent("pointerdown", {{
+                    bubbles: true, pointerId: 99, pointerType: "touch", button: 0, clientX: {sx}, clientY: {sy},
+                  }}));
+                  document.dispatchEvent(new PointerEvent("pointercancel", {{
+                    bubbles: true, pointerId: 99, pointerType: "touch",
+                  }}));
+                }})()""",
+                session,
+            )
+            await mouse("mouseReleased", sx, sy)
+            await wait_saved(dec8)
+            dec8_saved = [await act_count(), daemon.state[dec8].open, pages.answer_label(daemon.state[dec8])]
+
+            await nav(f"#/page/page-{dec_page}?drive={d1}", dec_page, "Alder", 1280, 720, False)
+            px, py = await center(f'[data-answer="{dec_page}"][data-value="Alder"]')
+            await mouse("mouseMoved", px, py)
+            await devtools.evaluate(raf2, session)
+            await replace(
+                dec_page,
+                "Select creek sluice gate?",
+                ["Birch", "Alder", "Cedar"],
+                poll_expr=(
+                    f'document.querySelector(\'[data-answer="{dec_page}"]\')?.dataset.value === "Birch" '
+                    "&& document.querySelector('#page-heading h1')?.textContent?.trim()"
+                    " === 'Select creek sluice gate?'"
+                ),
+            )
+            page_after_change = [
+                await notice_text(dec_page),
+                await devtools.evaluate(
+                    "document.querySelector('#page-heading h1')?.getAttribute('tabindex')", session
+                ),
+            ]
+            await mouse("mousePressed", px, py)
+            await mouse("mouseReleased", px, py)
+            await devtools.evaluate(raf2, session)
+            page_stationary = [await act_count(), daemon.state[dec_page].open]
+
+            px1, py1 = await center(f'[data-answer="{dec_page}"][data-value="Alder"]')
+            await mouse("mouseMoved", px1, py1)
+            await devtools.evaluate(raf2, session)
+            page_notice_after_move = await notice_text(dec_page)
+            await _cdp_click(devtools, session, px1, py1)
+            await wait_saved(dec_page)
+            page_saved = [await act_count(), daemon.state[dec_page].open, pages.answer_label(daemon.state[dec_page])]
+        finally:
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(
+            {
+                "noticeDec1": notice_dec1,
+                "click1Dec1": click1_dec1,
+                "click2Dec1": click2_dec1,
+                "dec1NoticeAfterMove": dec1_notice_after_move,
+                "dec1DigitAfterMove": dec1_digit_after_move,
+                "dec1AfterFail": dec1_after_fail,
+                "dec1DigitAfterFail": dec1_digit_after_fail,
+                "movedDec1": moved_dec1,
+                "dec2AfterChange": dec2_after_change,
+                "dec2AfterEnter": dec2_after_enter,
+                "dec2AfterDigit": dec2_after_digit,
+                "dec2AfterAutoFocus": dec2_after_auto_focus,
+                "dec2NoticeAfterTab": dec2_notice_after_tab,
+                "dec2Saved": dec2_saved,
+                "dec3InitialTag": dec3_initial_tag,
+                "dec3Notice": dec3_notice,
+                "dec3Blocked": dec3_blocked,
+                "dec3AfterTitleClick": dec3_after_title_click,
+                "dec3Saved": dec3_saved,
+                "dec4Straddle": dec4_straddle,
+                "dec4H1TabBefore": dec4_h1_tab_before,
+                "dec4DigitBlocked": dec4_digit_blocked,
+                "dec4AfterH1Tab": dec4_after_h1_tab,
+                "dec4ClickAfterH1Tab": dec4_click_after_h1_tab,
+                "dec4Saved": dec4_saved,
+                "dec5Straddle": dec5_straddle,
+                "dec5FreshTouch": dec5_fresh_touch,
+                "dec6AfterEvidence": dec6_after_evidence,
+                "dec6AfterQueue": dec6_after_queue,
+                "dec6Saved": dec6_saved,
+                "jkOnDec8": jk_on_dec8,
+                "jkOnDec7Notice": jk_on_dec7_notice,
+                "dec7Saved": dec7_saved,
+                "dec8BeforeShift": dec8_before_shift,
+                "dec8AfterShift": dec8_after_shift,
+                "dec8Saved": dec8_saved,
+                "pageAfterChange": page_after_change,
+                "pageStationary": page_stationary,
+                "pageNoticeAfterMove": page_notice_after_move,
+                "pageSaved": page_saved,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}#/queue/{dec1}?drive={d1}", tmp_path / "classic-change-refocus", size=(1280, 720)
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert "click or Tab to the title" in got["noticeDec1"]
+    assert "move the pointer onto a choice" in got["noticeDec1"]
+    assert got["click1Dec1"][:2] == [0, True] and got["click1Dec1"][2] == got["noticeDec1"]
+    assert got["click2Dec1"][:2] == [0, True] and got["click2Dec1"][2] == got["noticeDec1"]
+    assert "click or Tab to the title" in got["dec1NoticeAfterMove"]
+    assert "move the pointer onto a choice" not in got["dec1NoticeAfterMove"]
+    assert got["dec1DigitAfterMove"] == [0, True]
+    assert got["dec1AfterFail"][:2] == [1, True] and "click or Tab to the title" in got["dec1AfterFail"][2]
+    assert got["dec1DigitAfterFail"] == [1, True]
+    assert got["movedDec1"] == [2, False, "Alder"]
+
+    assert got["dec2AfterChange"]["oldConnected"] is False
+    assert got["dec2AfterChange"]["activeTag"] == "BODY"
+    assert got["dec2AfterChange"]["activeInChoices"] is False
+    assert "click or Tab to the title" in got["dec2AfterChange"]["notice"]
+    assert got["dec2AfterEnter"] == [0, True]
+    assert got["dec2AfterDigit"] == [0, True]
+    assert got["dec2AfterAutoFocus"] == [0, True]
+    assert got["dec2NoticeAfterTab"] == ""
+    assert got["dec2Saved"] == [1, False, "Yes"]
+
+    assert got["dec3InitialTag"] == "BODY"
+    assert "click or Tab to the title" in got["dec3Notice"]
+    assert "move the pointer onto a choice" in got["dec3Notice"]
+    assert got["dec3Blocked"] == [0, True]
+    assert got["dec3AfterTitleClick"]["hash"].startswith("#/queue")
+    assert got["dec3AfterTitleClick"]["notice"] == ""
+    assert got["dec3Saved"] == [1, False, "Yes"]
+
+    assert got["dec4Straddle"] == [0, True]
+    assert got["dec4H1TabBefore"] == "0"
+    assert got["dec4DigitBlocked"] == [0, True]
+    assert got["dec4AfterH1Tab"]["tabindex"] == "-1"
+    assert "move the pointer onto a choice" in got["dec4AfterH1Tab"]["notice"]
+    assert got["dec4ClickAfterH1Tab"] == [0, True]
+    assert got["dec4Saved"] == [1, False, "Alder"]
+
+    assert got["dec5Straddle"] == [0, True]
+    assert got["dec5FreshTouch"] == [1, False, "Cedar"]
+
+    assert got["dec6AfterEvidence"] == {"stillOnYes": True, "sameNode": True, "notice": ""}
+    assert got["dec6AfterQueue"] == {"stillOnYes": True, "sameNode": True, "notice": ""}
+    assert got["dec6Saved"] == [1, False, "Yes"]
+
+    assert got["jkOnDec8"] == ["Oak", ""]
+    assert got["jkOnDec7Notice"] == ""
+    assert got["dec7Saved"] == [1, False, "Yes"]
+    assert got["dec8BeforeShift"] == "Cedar"
+    assert got["dec8AfterShift"] == ["Oak", ""]
+    assert got["dec8Saved"] == [2, False, "Oak"]
+
+    assert "move the pointer onto a choice" in got["pageAfterChange"][0]
+    assert "number keys" not in got["pageAfterChange"][0]
+    assert "title" not in got["pageAfterChange"][0]
+    assert got["pageAfterChange"][1] == "-1"
+    assert got["pageStationary"] == [0, True]
+    assert got["pageNoticeAfterMove"] == ""
+    assert got["pageSaved"] == [1, False, "Alder"]
+
+    assert [(w["action"], w["value"]) for w in writes] == [
+        (f"answer:{dec1}", "Alder"),
+        (f"answer:{dec1}", "Alder"),
+        (f"key:{dec2}", "1"),
+        (f"key:{dec3}", "1"),
+        (f"key:{dec4}", "2"),
+        (f"answer:{dec5}", "Cedar"),
+        (f"answer:{dec6}", "Yes"),
+        (f"answer:{dec7}", "Yes"),
+        (f"answer:{dec8}", "Oak"),
+        (f"answer:{dec_page}", "Alder"),
+    ]
