@@ -39010,7 +39010,8 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         dec_pen_move = add_dec("Pick mist ring?", ["Ring one", "Ring two", "Ring three"])
 
         now[0] += 1.0
-        pr_run = next(r.id for r in daemon.state.of(Run))
+        pr_task = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+        pr_run = next(r.id for r in daemon.state.of(Run) if r.about == pr_task)
         pr_id = "o/r#19"
         head1 = "1111111" + "a" * 33
         head2 = "1111111" + "b" * 33
@@ -39028,6 +39029,7 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         daemon.submit("change.read", pr_id, {"asked": head1, "head": head1, **pr_read})
         daemon.submit("change.graded", pr_id, {"head": head1, "read": head1, "kind": None, "verdict": "green"})
         dec_pr = f"{pr_id}@1111111"
+        assert daemon.state[pr_id].approval == dec_pr and daemon.state[dec_pr].open
 
         def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
             if path == "/test/preview-applet.html":
