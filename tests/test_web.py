@@ -14932,6 +14932,9 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
             blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
             if blank.get("loaderId"):
                 await devtools.loaded(blank["loaderId"])
+            for s in list(streams):
+                s.close()
+            streams.clear()
             await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
             await _cdp_poll(devtools, session, ready_expr, f"ready:{tag}")
             await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
