@@ -205,6 +205,29 @@ const choiceText = (text) => esc(String(text ?? '').trim())
 const tableDigest = (b) => (b?.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)
   ? JSON.stringify([b.columns.map(cellText), b.rows.map((r) => rowCells(r).map(cellText))])
   : '');
+const pickSummaryCol = (cols, rows) => {
+  if (cols.length <= 1 || !rows.length) return 0;
+  const stats = cols.map((_, idx) => {
+    const filled = rows.map((facts) => plainLabel(facts[idx]?.val ?? '')).filter(Boolean);
+    const distinct = new Set(filled.map((v) => v.toLowerCase())).size;
+    const maxLen = filled.reduce((m, v) => Math.max(m, v.length), 0);
+    const avgLen = filled.length ? filled.reduce((s, v) => s + v.length, 0) / filled.length : 0;
+    return { idx, filled: filled.length, distinct, maxLen, avgLen };
+  });
+  const usable = stats.filter((s) => s.filled > 0);
+  if (!usable.length) return 0;
+  const complete = usable.filter((s) => s.filled === rows.length);
+  const pool = complete.length ? complete : usable;
+  const distinguishing = pool.filter((s) => s.distinct >= 2);
+  const candidates = distinguishing.length ? distinguishing : pool;
+  const bestDistinct = Math.max(...candidates.map((s) => s.distinct));
+  const oneLine = candidates.filter((s) => s.maxLen <= 40 && s.distinct >= Math.min(bestDistinct, Math.ceil(rows.length / 2)));
+  const ranked = (oneLine.length ? oneLine : candidates).sort((a, b) =>
+    (b.distinct - a.distinct)
+    || (oneLine.length ? a.idx - b.idx : a.avgLen - b.avgLen || a.idx - b.idx)
+  );
+  return ranked[0].idx;
+};
 const matchLabelTable = (options, optBlock, cardBlocks, pageBlocks = []) => {
   if (!options?.length) return null;
   const authored = options.some((lbl) => {
@@ -220,6 +243,7 @@ const matchLabelTable = (options, optBlock, cardBlocks, pageBlocks = []) => {
     const { block: b, source } = cand;
     if (b.rows.length > Math.max(options.length + 1, 6)) continue;
     const byLabel = new Map();
+    const rawRows = new Map();
     const cols = b.columns.slice(1).map((c) => plainLabel(cellText(c)));
     let valid = true;
     for (const row of b.rows) {
@@ -227,13 +251,20 @@ const matchLabelTable = (options, optBlock, cardBlocks, pageBlocks = []) => {
       const key = plainLabel(cellText(cells[0])).toLowerCase();
       const opt = options.find((lbl) => plainLabel(lbl).toLowerCase() === key);
       if (!opt || byLabel.has(opt)) { valid = false; break; }
-      const facts = cols.map((col, idx) => ({ col, val: cellText(cells[idx + 1]).trim() })).filter((f) => f.val);
-      byLabel.set(opt, facts);
+      const allFacts = cols.map((col, idx) => ({ col, val: cellText(cells[idx + 1]).trim() }));
+      rawRows.set(opt, allFacts);
+      byLabel.set(opt, allFacts.filter((f) => f.val));
     }
-    if (valid && byLabel.size >= 2) return { kind: 'rows', byLabel, block: b, source, digest: tableDigest(b) };
+    if (valid && byLabel.size >= 2) {
+      const compact = options.length > 4;
+      if (!compact) return { kind: 'rows', compact: false, byLabel, block: b, source, digest: tableDigest(b) };
+      const summaryIdx = pickSummaryCol(cols, [...rawRows.values()]);
+      const summaryByLabel = new Map([...rawRows.entries()].map(([opt, facts]) => [opt, facts[summaryIdx]?.val ?? '']));
+      return { kind: 'rows', compact: true, summaryCol: cols[summaryIdx] ?? '', summaryByLabel, byLabel, block: b, source, digest: tableDigest(b) };
+    }
   }
   const fallback = candidates.find(({ block: b }) => b.rows.length <= 5 && b.columns.length <= 4);
-  return fallback ? { kind: 'table', block: fallback.block, source: fallback.source, digest: tableDigest(fallback.block) } : null;
+  return fallback ? { kind: 'table', compact: false, block: fallback.block, source: fallback.source, digest: tableDigest(fallback.block) } : null;
 };
 const openPageId = () => {
   if (!view) return null;
@@ -2036,13 +2067,26 @@ function choices(item, tableMatch = null) {
   const tableHtml = tableMatch?.kind === 'table'
     ? `<div class="choice-table-wrap"><table class="choice-table"><thead><tr>${tableMatch.block.columns.map((c) => `<th>${choiceText(cellText(c))}</th>`).join('')}</tr></thead><tbody>${tableMatch.block.rows.map((r) => `<tr>${rowCells(r).map((cell) => `<td>${choiceText(cellText(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
     : '';
-  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div>${tableHtml}<div class="choices">${options.map((label, i) => {
+  const compact = Boolean(tableMatch?.kind === 'rows' && tableMatch.compact);
+  const countHtml = options.length
+    ? `<span class="call-count">${options.length} ${options.length === 1 ? 'choice' : 'choices'}</span>`
+    : '';
+  const saveHtml = !closed && options.length
+    ? '<span class="call-save-note">Tap Pick to save immediately</span>'
+    : '';
+  const listHeadHtml = compact
+    ? `<div class="choice-list-head">${tableMatch.summaryCol ? `<span class="choice-col-label">${esc(tableMatch.summaryCol)}</span>` : ''}<span class="choice-full-note">Full comparison below</span></div>`
+    : '';
+  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><div class="call-heading-main"><span class="eyebrow">Your call</span>${countHtml}${saveHtml}</div>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div>${tableHtml}${listHeadHtml}<div class="choices${compact ? ' compact' : ''}">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    const facts = tableMatch?.kind === 'rows' ? tableMatch.byLabel.get(label) : null;
-    const factsHtml = facts?.length ? `<span class="choice-facts">${facts.map((f) => `<span class="choice-fact">${f.col ? `<strong>${esc(f.col)}:</strong> ` : ''}${choiceText(f.val)}</span>`).join('')}</span>` : '';
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><span class="choice-end">${closed ? '' : '<span class="choice-pick">Pick</span>'}${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${factsHtml}</button>`;
+    const summaryVal = compact ? tableMatch.summaryByLabel.get(label) : '';
+    const facts = !compact && tableMatch?.kind === 'rows' ? tableMatch.byLabel.get(label) : null;
+    const factsHtml = compact
+      ? (summaryVal ? `<span class="choice-facts"><span class="choice-fact">${choiceText(summaryVal)}</span></span>` : '')
+      : (facts?.length ? `<span class="choice-facts">${facts.map((f) => `<span class="choice-fact">${f.col ? `<strong>${esc(f.col)}:</strong> ` : ''}${choiceText(f.val)}</span>`).join('')}</span>` : '');
+    return `<button class="choice${compact ? ' compact' : ''} ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><span class="choice-end">${closed ? '' : '<span class="choice-pick">Pick</span>'}${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${factsHtml}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -2093,7 +2137,7 @@ function focusCard(item, embedded = false) {
   const optBlock = rawBlocks.find((b) => b.kind === 'options');
   const opts = item.options ?? decision?.options ?? [];
   const tableMatch = open ? matchLabelTable(opts, optBlock, cardLead.blocks, pageBlocks) : null;
-  const storyBlocks = tableMatch?.source === 'card'
+  const storyBlocks = tableMatch?.source === 'card' && !tableMatch.compact
     ? cardLead.blocks.filter((b) => b !== tableMatch.block)
     : cardLead.blocks;
   const doc = decision?.doc ? { ...decision.doc, blocks: storyBlocks } : decision?.doc;
@@ -3481,7 +3525,7 @@ function renderCcPages() {
       const pageLead = extractTryLead(restBlocks, cardLead.tryLink);
       if (pageLead.tryLink) restBlocks = pageLead.blocks;
       const tableMatch = matchLabelTable(dec?.options ?? [], cardRaw.find((b) => b.kind === 'options'), cardLead.blocks, restBlocks);
-      if (tableMatch) {
+      if (tableMatch && (!tableMatch.compact || tableMatch.source === 'card')) {
         restBlocks = restBlocks.filter((b) => b !== tableMatch.block && tableDigest(b) !== tableMatch.digest);
       }
       if (isPageView && cardsBlock) {
