@@ -38594,8 +38594,25 @@ async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
             }}))()""",
             session,
         )
+        dec6_active_before_enter = await devtools.evaluate(
+            f"Boolean(document.activeElement?.matches?.({json.dumps(yes6_sel)}))", session
+        )
+        writes_before_enter = len(writes)
         await send_key("Enter", "Enter", 13, "\r")
-        await wait_saved(dec6)
+        try:
+            await wait_saved(dec6)
+        except AssertionError as exc:
+            if str(exc) != f"timeout:saved-{dec6}":
+                raise
+            dec6_write_arrived = any(str(w.get("action", "")).endswith(f":{dec6}") for w in writes)
+            raise AssertionError(
+                f"{exc} dec6_after_evidence={dec6_after_evidence!r} "
+                f"dec6_after_queue={dec6_after_queue!r} "
+                f"active_matches_yes6_before_enter={dec6_active_before_enter!r} "
+                f"writes_before_enter={writes_before_enter} "
+                f"writes_at_timeout={len(writes)} "
+                f"dec6_write_arrived={dec6_write_arrived}"
+            ) from exc
         dec6_saved = [len(writes), daemon.state[dec6].open, pages.answer_label(daemon.state[dec6])]
 
         return json.dumps(
