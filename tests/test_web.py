@@ -14431,13 +14431,18 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
                 f"""(async () => {{
                   await {raf2};
                   const cur = document.querySelector('.choice[data-answer="{dec_stream}"][data-value="South pier"]');
+                  const btns = [...document.querySelectorAll('.choice[data-answer="{dec_stream}"]')];
                   const facts = [...document.querySelectorAll('.choice-fact')];
+                  const storyTables = [...(document.querySelector('.card-story cc-page')?.shadowRoot?.querySelectorAll('table') ?? [])];
+                  const lastBottom = btns.length ? Math.round(btns[btns.length - 1].getBoundingClientRect().bottom) : 0;
                   return {{
                     sameNode: document.activeElement === window.__keptChoice,
                     matchesCurrent: cur === window.__keptChoice,
                     connected: Boolean(window.__keptChoice?.isConnected),
                     hasListHead: Boolean(document.querySelector('.choice-list-head')),
                     hasTableWrap: Boolean(document.querySelector('.choice-table-wrap')),
+                    storyTableCount: storyTables.length,
+                    storyTableBelowChoices: storyTables.every((t) => Math.round(t.getBoundingClientRect().top) >= lastBottom - 1),
                     factCount: facts.length,
                     factsOutsideAnswer: facts.every((f) => !f.closest('[data-answer]')),
                   }};
@@ -14499,7 +14504,8 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
         await _cdp_poll(
             devtools,
             session,
-            'Boolean(document.querySelector(".choice-table-wrap")) && !document.querySelector(".choice-list-head")',
+            '(document.querySelector(".card-story cc-page")?.shadowRoot?.querySelectorAll("table").length ?? 0) === 1'
+            ' && !document.querySelector(".choice-list-head") && !document.querySelector(".choice-table-wrap")',
             "stream-table",
         )
         stream_table = await read_focus_state()
@@ -14509,7 +14515,8 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
         await _cdp_poll(
             devtools,
             session,
-            '!document.querySelector(".choice-table-wrap") && !document.querySelector(".choice-list-head")',
+            '(document.querySelector(".card-story cc-page")?.shadowRoot?.querySelectorAll("table").length ?? 0) === 0'
+            ' && !document.querySelector(".choice-table-wrap") && !document.querySelector(".choice-list-head")',
             "stream-removed",
         )
         stream_removed = await read_focus_state()
@@ -14581,6 +14588,8 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
         "connected": True,
         "hasListHead": True,
         "hasTableWrap": False,
+        "storyTableCount": 1,
+        "storyTableBelowChoices": True,
         "factCount": 5,
         "factsOutsideAnswer": True,
     }
@@ -14589,7 +14598,9 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
         "matchesCurrent": True,
         "connected": True,
         "hasListHead": False,
-        "hasTableWrap": True,
+        "hasTableWrap": False,
+        "storyTableCount": 1,
+        "storyTableBelowChoices": True,
         "factCount": 0,
         "factsOutsideAnswer": True,
     }
@@ -14599,6 +14610,8 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
         "connected": True,
         "hasListHead": False,
         "hasTableWrap": False,
+        "storyTableCount": 0,
+        "storyTableBelowChoices": True,
         "factCount": 0,
         "factsOutsideAnswer": True,
     }
@@ -14607,6 +14620,530 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
     assert daemon.state[dec_page_links].open is True
     assert daemon.state[dec_no_cards].open is True
     assert daemon.state[dec_stream].open is True
+
+
+@pytest.mark.anyio
+async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_265.0)
+    daemon.submit("owner.said", "web/obs", {"text": "Observatory dome maintenance"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-observatory", "channel": None})
+    daemon.submit("task", drive, {"brief": "Calibrate dome cooling and baffle ring", "needs": {"node": "work"}})
+
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which dome shutter seal should technicians fit before winter?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "Silicone gasket"},
+                            {"label": "Neoprene lip"},
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec_prereq = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-observatory",
+        {
+            "page": f"page-{dec_prereq}",
+            "title": "Dome shutter seal notes",
+            "blocks": [{"kind": "text", "text": "Shutter seal clearance must be set before fan calibration."}],
+        },
+    )
+    daemon.submit(
+        "page",
+        "lane-observatory",
+        {
+            "title": "Observatory pre-flight checklist",
+            "blocks": [{"kind": "text", "text": "Verify shutter seal tension before cooling mirror."}],
+        },
+    )
+    checklist_page = f"page-{daemon.state.seq}"
+
+    ext_url = "https://demo.example.test/thermal-curve"
+    try_url = "https://demo.example.test/cooling-preview"
+    intro_line = (
+        f"Before you pick: answer {{page-{dec_prereq}|the shutter seal choice}} first, "
+        f"review [thermal curve notes]({ext_url}), and note this only covers north dome runs."
+    )
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which primary mirror cooling fan curve should run overnight?",
+                "blocks": [
+                    {"kind": "text", "text": f"{intro_line}\nRemaining intro note stays below choices."},
+                    {"kind": "text", "text": f"{{{try_url}|Try the cooling curve preview}}"},
+                    {
+                        "kind": "options",
+                        "recommended": "Stepped ramp",
+                        "reason": "Avoids dome vibration during exposures",
+                        "options": [
+                            {"label": "Stepped ramp", "detail": "Holds steady speed between slews", "cost": "18 W overnight"},
+                            {"label": "Continuous low", "detail": "Constant gentle airflow", "cost": "11 W overnight"},
+                            {"label": "Manual toggle", "detail": "Operator switches before twilight", "cost": "0 W idle"},
+                        ],
+                    },
+                ],
+            }
+        },
+    )
+    dec_intro = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-observatory",
+        {
+            "page": f"page-{dec_intro}",
+            "title": "Mirror cooling notes",
+            "blocks": [
+                {"kind": "text", "text": intro_line},
+                {"kind": "text", "text": "Mirror cooling appendix: evening vents equalize air within twelve minutes."},
+            ],
+        },
+    )
+
+    try_url_two = "https://demo.example.test/filter-preview"
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which filter wheel indexing speed should run during bright-moon nights?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "Quiet step"},
+                            {"label": "Fast slew"},
+                        ],
+                    }
+                ],
+            }
+        },
+    )
+    dec_page_intro = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-observatory",
+        {
+            "page": f"page-{dec_page_intro}",
+            "title": "Filter wheel timing",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": (
+                        f"Before you pick: check {{{checklist_page}|pre-flight checklist}} first; "
+                        "applies only to bright-moon nights.\nPage intro context remains below choices."
+                    ),
+                },
+                {"kind": "text", "text": f"{{{try_url_two}|Try the filter wheel preview}}"},
+            ],
+        },
+    )
+
+    unmatched_rows = [
+        ["Stray light", "1.8%", "Under 1.0%"],
+        ["Thermal drift", "0.4 mm", "Under 0.2 mm"],
+        ["Assembly mass", "4.6 kg", "Under 5.0 kg"],
+        ["Clear aperture", "242 mm", "At least 240 mm"],
+    ]
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which secondary mirror baffle should replace the cracked ring?",
+                "blocks": [
+                    {"kind": "text", "text": "Check alignment logs; Before you pick: only extracts at line start."},
+                    {
+                        "kind": "options",
+                        "options": [
+                            {"label": "Carbon sleeve"},
+                            {"label": "Anodized tube"},
+                            {"label": "Matte shroud"},
+                        ],
+                    },
+                    {
+                        "kind": "table",
+                        "columns": ["Check", "Current", "Limit"],
+                        "rows": unmatched_rows,
+                    },
+                ],
+            }
+        },
+    )
+    dec_unmatched = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-observatory",
+        {
+            "page": f"page-{dec_unmatched}",
+            "title": "Baffle ring notes",
+            "blocks": [{"kind": "text", "text": "Baffle replacement requires daytime crane access."}],
+        },
+    )
+
+    channel, writes = web.Web(daemon), []
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append((body.get("action"), body.get("value")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def run_phone(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+        async def arm_ext_clicks() -> None:
+            await devtools.evaluate(
+                """(() => {
+                  window.__extClicks = [];
+                  if (window.__extArmed) return;
+                  window.__extArmed = true;
+                  document.addEventListener('click', (e) => {
+                    const a = e.target?.closest?.('a[target="_blank"]');
+                    if (!a) return;
+                    window.__extClicks.push({
+                      trusted: e.isTrusted,
+                      defaultPrevented: e.defaultPrevented,
+                      href: a.getAttribute('href'),
+                      rel: a.getAttribute('rel'),
+                    });
+                    e.preventDefault();
+                  });
+                })()""",
+                session,
+            )
+
+        async def open_url(target: str, ready_expr: str, tag: str) -> None:
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            if blank.get("loaderId"):
+                await devtools.loaded(blank["loaderId"])
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await _cdp_poll(devtools, session, ready_expr, f"ready:{tag}")
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await arm_ext_clicks()
+
+        async def inspect_strip(dec_id: str) -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(() => {{
+                  const h1 = document.querySelector('#page-heading h1');
+                  const intros = [...document.querySelectorAll('.decision-intro')];
+                  const intro = intros[0] ?? null;
+                  const tryLink = document.querySelector('a.try-link');
+                  const btns = [...document.querySelectorAll('.choice[data-answer="{dec_id}"]')];
+                  const storyRoot = document.querySelector('.card-story');
+                  const storyPages = [...(storyRoot?.querySelectorAll('cc-page') ?? [])];
+                  const cc = document.querySelector('#cc-page-view');
+                  const sr = cc?.shadowRoot;
+                  const rect = (el) => {{
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    return {{ top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right) }};
+                  }};
+                  const deepAt = (x, y) => {{
+                    let hit = document.elementFromPoint(x, y);
+                    while (hit?.shadowRoot) {{
+                      const inner = hit.shadowRoot.elementFromPoint(x, y);
+                      if (!inner || inner === hit) break;
+                      hit = inner;
+                    }}
+                    return hit;
+                  }};
+                  const walkText = (root, parts) => {{
+                    for (const node of root?.childNodes ?? []) {{
+                      if (node.nodeType === 3) parts.push(node.textContent || '');
+                      else if (node.nodeType === 1 && node.tagName !== 'STYLE' && node.tagName !== 'SCRIPT') {{
+                        if (node.shadowRoot) walkText(node.shadowRoot, parts);
+                        walkText(node, parts);
+                      }}
+                    }}
+                  }};
+                  const allParts = [];
+                  walkText(document.body, allParts);
+                  const allText = allParts.join(' ');
+                  const storyText = [
+                    storyRoot?.textContent?.trim() ?? '',
+                    ...storyPages.flatMap((el) => [...(el.shadowRoot?.children ?? [])]
+                      .filter((c) => c.tagName !== 'STYLE')
+                      .map((c) => c.textContent?.trim() ?? '')),
+                  ].filter(Boolean).join(' ').trim();
+                  const shadowText = [...(sr?.querySelectorAll('.cc-block') ?? [])]
+                    .filter((el) => !el.classList.contains('cc-hosted-card'))
+                    .map((el) => el.textContent?.trim() ?? '')
+                    .join(' ')
+                    .trim();
+                  const introStyle = intro ? getComputedStyle(intro) : null;
+                  const pickStyle = btns[0] ? getComputedStyle(btns[0]) : null;
+                  const tryStyle = tryLink ? getComputedStyle(tryLink) : null;
+                  const tables = [
+                    ...(sr?.querySelectorAll('table') ?? []),
+                    ...storyPages.flatMap((el) => [...(el.shadowRoot?.querySelectorAll('table') ?? [])]),
+                  ];
+                  const tbl = tables[0] ?? null;
+                  return {{
+                    overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+                    h1Rect: rect(h1),
+                    introCount: intros.length,
+                    prefixOccurrences: allText.split('Before you pick:').length - 1,
+                    introText: intro?.textContent?.trim() ?? '',
+                    introRect: rect(intro),
+                    introOutsideAnswer: Boolean(
+                      intro && !intro.closest('[data-answer]') && !intro.closest('.choices') && !intro.querySelector('[data-answer]')
+                    ),
+                    introDistinctFromChoice: Boolean(
+                      intro && btns[0]
+                      && intro.tagName !== 'BUTTON'
+                      && (introStyle.backgroundColor !== pickStyle.backgroundColor || introStyle.borderTopStyle !== pickStyle.borderTopStyle)
+                    ),
+                    introDistinctFromTry: Boolean(
+                      intro && tryLink
+                      && intro.tagName !== 'A'
+                      && (introStyle.backgroundColor !== tryStyle.backgroundColor || introStyle.borderTopStyle !== tryStyle.borderTopStyle)
+                    ),
+                    tryRect: rect(tryLink),
+                    storyText,
+                    storyRect: rect(storyRoot),
+                    shadowText,
+                    choiceTableWrapCount: document.querySelectorAll('.choice-table-wrap').length,
+                    tableCount: tables.length,
+                    tableRowCount: tbl ? tbl.querySelectorAll('tbody tr').length : 0,
+                    tableTop: tbl ? Math.round(tbl.getBoundingClientRect().top) : null,
+                    choices: btns.map((b) => {{
+                      const r = b.getBoundingClientRect();
+                      const hitEl = r.width > 0 && r.height > 0 ? deepAt(r.left + r.width / 2, r.top + r.height / 2) : null;
+                      return {{
+                        value: b.dataset.value,
+                        pickBadge: b.querySelector('.choice-pick')?.textContent?.trim() ?? '',
+                        rect: rect(b),
+                        hit: Boolean(hitEl && b.contains(hitEl)),
+                      }};
+                    }}),
+                  }};
+                }})()""",
+                session,
+            )
+
+        # 1. Card-authored Before you pick: with page ref, external link, bound, Try ordering, and duplicate page line
+        await open_url(
+            f"{base}#/page/page-{dec_intro}?drive={drive}",
+            f'Boolean(document.querySelector(".decision-intro")) && Boolean(document.querySelector("a.try-link"))'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_intro}"]\'))',
+            "card-intro",
+        )
+        intro_view = await inspect_strip(dec_intro)
+        ex, ey = await _cdp_hit_inline(
+            devtools, session, 'document.querySelector(\'.decision-intro a[target="_blank"]\')', "intro-ext"
+        )
+        await _cdp_touch(devtools, session, ex, ey)
+        ext_clicks = await _cdp_poll(devtools, session, "window.__extClicks.length ? window.__extClicks : null", "ext-click")
+        writes_after_ext = list(writes)
+        px, py = await _cdp_hit_inline(
+            devtools,
+            session,
+            f'document.querySelector(\'.decision-intro a[href="#/page/page-{dec_prereq}"]\')',
+            "intro-page-ref",
+        )
+        await _cdp_touch(devtools, session, px, py)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'location.hash.startsWith("#/page/page-{dec_prereq}")'
+            f' && document.querySelectorAll(\'.choice[data-answer="{dec_prereq}"]\').length === 2',
+            "nav-prereq",
+        )
+        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+        nav_prereq = await devtools.evaluate(
+            f"""(() => ({{
+              hash: location.hash,
+              h1: document.querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+              choices: document.querySelectorAll('.choice[data-answer="{dec_prereq}"]').length,
+            }}))()""",
+            session,
+        )
+        writes_after_nav = list(writes)
+
+        # 2. Page-only Before you pick: with page-only ref (not in view.links) above Try
+        await open_url(
+            f"{base}#/page/page-{dec_page_intro}?drive={drive}",
+            f'Boolean(document.querySelector(".decision-intro")) && Boolean(document.querySelector("a.try-link"))'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_page_intro}"]\'))',
+            "page-intro",
+        )
+        page_intro_view = await inspect_strip(dec_page_intro)
+        cx, cy = await _cdp_hit_inline(
+            devtools,
+            session,
+            f'document.querySelector(\'.decision-intro a[href="#/page/{checklist_page}"]\')',
+            "page-intro-ref",
+        )
+        await _cdp_touch(devtools, session, cx, cy)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'location.hash.startsWith("#/page/{checklist_page}")'
+            ' && (document.querySelector("#page-heading h1")?.textContent?.trim() ?? "") === "Observatory pre-flight checklist"',
+            "nav-checklist",
+        )
+        nav_checklist = await devtools.evaluate(
+            """(() => ({
+              hash: location.hash,
+              h1: document.querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+            }))()""",
+            session,
+        )
+        writes_after_checklist = list(writes)
+
+        # 3. Unmatched 4-row table on 3 label-only choices renders below choices so all Pick buttons stay onscreen
+        await open_url(
+            f"{base}#/page/page-{dec_unmatched}?drive={drive}",
+            f'document.querySelectorAll(\'.choice[data-answer="{dec_unmatched}"]\').length === 3'
+            ' && (document.querySelector(".card-story cc-page")?.shadowRoot?.querySelectorAll("table").length ?? 0) === 1',
+            "unmatched",
+        )
+        unmatched_view = await inspect_strip(dec_unmatched)
+
+        return (
+            json.dumps(
+                {
+                    "introView": intro_view,
+                    "extClicks": ext_clicks,
+                    "writesAfterExt": writes_after_ext,
+                    "navPrereq": nav_prereq,
+                    "writesAfterNav": writes_after_nav,
+                    "pageIntroView": page_intro_view,
+                    "navChecklist": nav_checklist,
+                    "writesAfterChecklist": writes_after_checklist,
+                    "unmatchedView": unmatched_view,
+                }
+            ),
+            b"",
+        )
+
+    try:
+        monkeypatch.setattr(picture, "drive", run_phone)
+        probe, _ = await picture.capture(
+            f"{base}#/page/page-{dec_intro}?drive={drive}", tmp_path / "pick-intro-phone", size=(390, 844)
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+
+    iv = got["introView"]
+    assert iv["overflowX"] is False
+    assert iv["introCount"] == 1
+    assert iv["prefixOccurrences"] == 1
+    assert iv["introText"].startswith("Before you pick:")
+    assert "the shutter seal choice" in iv["introText"]
+    assert "only covers north dome runs" in iv["introText"]
+    assert iv["introOutsideAnswer"] is True
+    assert iv["introDistinctFromChoice"] is True
+    assert iv["introDistinctFromTry"] is True
+    assert iv["h1Rect"]["bottom"] <= iv["introRect"]["top"] + 1
+    assert iv["introRect"]["bottom"] <= iv["tryRect"]["top"] + 1
+    assert iv["tryRect"]["bottom"] <= iv["choices"][0]["rect"]["top"] + 1
+    last_iv = iv["choices"][-1]["rect"]["bottom"]
+    assert "Remaining intro note stays below choices." in iv["storyText"]
+    assert iv["storyRect"]["top"] >= last_iv - 1
+    assert "Before you pick:" not in iv["storyText"]
+    assert "Before you pick:" not in iv["shadowText"]
+    assert "Mirror cooling appendix:" in iv["shadowText"]
+    assert got["extClicks"] == [{"trusted": True, "defaultPrevented": False, "href": ext_url, "rel": "noopener noreferrer"}]
+    assert got["writesAfterExt"] == []
+    assert got["navPrereq"]["hash"].split("?")[0] == f"#/page/page-{dec_prereq}"
+    assert got["navPrereq"]["h1"] == "Which dome shutter seal should technicians fit before winter?"
+    assert got["navPrereq"]["choices"] == 2
+    assert got["writesAfterNav"] == []
+
+    piv = got["pageIntroView"]
+    assert piv["overflowX"] is False
+    assert piv["introCount"] == 1
+    assert piv["prefixOccurrences"] == 1
+    assert piv["introText"].startswith("Before you pick:")
+    assert "pre-flight checklist" in piv["introText"]
+    assert "applies only to bright-moon nights" in piv["introText"]
+    assert piv["introOutsideAnswer"] is True
+    assert piv["introDistinctFromChoice"] is True
+    assert piv["introDistinctFromTry"] is True
+    assert piv["h1Rect"]["bottom"] <= piv["introRect"]["top"] + 1
+    assert piv["introRect"]["bottom"] <= piv["tryRect"]["top"] + 1
+    assert piv["tryRect"]["bottom"] <= piv["choices"][0]["rect"]["top"] + 1
+    assert "Page intro context remains below choices." in piv["shadowText"]
+    assert "Before you pick:" not in piv["shadowText"]
+    assert got["navChecklist"]["hash"].split("?")[0] == f"#/page/{checklist_page}"
+    assert got["navChecklist"]["h1"] == "Observatory pre-flight checklist"
+    assert got["writesAfterChecklist"] == []
+
+    uv = got["unmatchedView"]
+    assert uv["overflowX"] is False
+    assert uv["introCount"] == 0
+    assert uv["choiceTableWrapCount"] == 0
+    assert len(uv["choices"]) == 3
+    assert all(
+        c["pickBadge"] == "Pick"
+        and c["hit"] is True
+        and c["rect"]["top"] >= 64
+        and c["rect"]["bottom"] <= 844
+        and c["rect"]["left"] >= 0
+        and c["rect"]["right"] <= 390
+        for c in uv["choices"]
+    ), uv["choices"]
+    last_uv = uv["choices"][-1]["rect"]["bottom"]
+    assert uv["tableCount"] == 1 and uv["tableRowCount"] == 4
+    assert uv["tableTop"] is not None and uv["tableTop"] >= last_uv - 1
+    assert "Check alignment logs;" in uv["storyText"]
+    assert writes == []
+    assert daemon.state[dec_prereq].open is True
+    assert daemon.state[dec_intro].open is True
+    assert daemon.state[dec_page_intro].open is True
+    assert daemon.state[dec_unmatched].open is True
 
 
 @pytest.mark.anyio
