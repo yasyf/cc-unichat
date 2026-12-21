@@ -38594,8 +38594,61 @@ async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
             }}))()""",
             session,
         )
-        dec6_active_before_enter = await devtools.evaluate(
-            f"Boolean(document.activeElement?.matches?.({json.dumps(yes6_sel)}))", session
+        dec6_before_enter = await devtools.evaluate(
+            f"""(() => {{
+              const sel = {json.dumps(yes6_sel)};
+              const btn = document.querySelector(sel);
+              const trace = window.__dec6EnterTrace = [];
+              const desc = (el) => el && el.nodeType === 1 ? {{
+                tag: el.tagName,
+                id: el.id || null,
+                answer: el.dataset?.answer ?? null,
+                value: el.dataset?.value ?? null,
+                disabled: Boolean(el.disabled),
+                matchesYes6: Boolean(el.matches?.(sel)),
+              }} : (el?.nodeName ?? null);
+              const rec = (phase) => (e) => {{
+                trace.push({{
+                  phase,
+                  type: e.type,
+                  trusted: e.isTrusted,
+                  prevented: e.defaultPrevented,
+                  target: desc(e.target),
+                  ...(e.type === 'click'
+                    ? {{ pointerType: e.pointerType ?? null, detail: e.detail ?? null }}
+                    : {{
+                      key: e.key ?? null,
+                      code: e.code ?? null,
+                      keyCode: e.keyCode ?? null,
+                      charCode: e.charCode ?? null,
+                    }}),
+                }});
+              }};
+              for (const ev of ['keydown', 'keypress', 'keyup', 'click']) {{
+                window.addEventListener(ev, rec('cap'), {{ capture: true, passive: true }});
+                window.addEventListener(ev, rec('bub'), {{ capture: false, passive: true }});
+              }}
+              return {{
+                activeMatchesYes6: Boolean(document.activeElement?.matches?.(sel)),
+                hasFocus: document.hasFocus(),
+                btn: btn ? {{
+                  type: btn.type ?? null,
+                  disabled: Boolean(btn.disabled),
+                  connected: Boolean(btn.isConnected),
+                  inert: Boolean(btn.closest?.('[inert]')),
+                  visible: Boolean(btn.checkVisibility?.()),
+                }} : null,
+                touch: {{
+                  navTouch: true,
+                  maxTouchPoints: navigator.maxTouchPoints,
+                  ontouchstart: 'ontouchstart' in window,
+                  coarsePointer: matchMedia('(pointer: coarse)').matches,
+                  hoverNone: matchMedia('(hover: none)').matches,
+                  viewport: [window.innerWidth, window.innerHeight],
+                }},
+              }};
+            }})()""",
+            session,
         )
         writes_before_enter = len(writes)
         await send_key("Enter", "Enter", 13, "\r")
@@ -38605,10 +38658,34 @@ async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
             if str(exc) != f"timeout:saved-{dec6}":
                 raise
             dec6_write_arrived = any(str(w.get("action", "")).endswith(f":{dec6}") for w in writes)
+            dec6_after_timeout = await devtools.evaluate(
+                f"""(() => {{
+                  const sel = {json.dumps(yes6_sel)};
+                  const btn = document.querySelector(sel);
+                  const active = document.activeElement;
+                  return {{
+                    events: window.__dec6EnterTrace ?? [],
+                    active: active ? {{
+                      tag: active.tagName,
+                      answer: active.dataset?.answer ?? null,
+                      value: active.dataset?.value ?? null,
+                      disabled: Boolean(active.disabled),
+                      matchesYes6: Boolean(active.matches?.(sel)),
+                    }} : null,
+                    btnDisabled: btn ? Boolean(btn.disabled) : null,
+                    btnConnected: btn ? Boolean(btn.isConnected) : null,
+                    receipt: document.querySelector('[data-key="receipt-{dec6}"]')?.textContent?.trim() ?? '',
+                    notice: document.querySelector('[data-key="choice-notice-{dec6}"][role="status"]')
+                      ?.textContent?.trim() ?? '',
+                  }};
+                }})()""",
+                session,
+            )
             raise AssertionError(
                 f"{exc} dec6_after_evidence={dec6_after_evidence!r} "
                 f"dec6_after_queue={dec6_after_queue!r} "
-                f"active_matches_yes6_before_enter={dec6_active_before_enter!r} "
+                f"dec6_before_enter={dec6_before_enter!r} "
+                f"dec6_after_timeout={dec6_after_timeout!r} "
                 f"writes_before_enter={writes_before_enter} "
                 f"writes_at_timeout={len(writes)} "
                 f"dec6_write_arrived={dec6_write_arrived}"
