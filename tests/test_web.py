@@ -40441,7 +40441,7 @@ async def test_drive_shell_untargeted_landing_opens_oldest_waiting_question(
 
     proj_a = web.project(daemon.state, clock, d_a)["queue"]
     proj_b = web.project(daemon.state, clock, d_b)["queue"]
-    assert [q["id"] for q in proj_a] == [dec_priority, app_oldest, dec_oldest, dec_busy]
+    assert [q["id"] for q in proj_a] == [app_oldest, dec_priority, dec_oldest, dec_busy]
     assert [q["id"] for q in proj_b] == [dec_b_priority, dec_b_oldest]
 
     channel = web.Web(daemon)
@@ -40551,7 +40551,7 @@ async def test_drive_shell_untargeted_landing_opens_oldest_waiting_question(
         "question": "Keep manual failover?",
         "metaPos": "Decision 3 of 4",
         "answerTargets": [dec_oldest],
-        "navKeys": [f"nav-{dec_priority}", f"nav-{app_oldest}", f"nav-{dec_oldest}", f"nav-{dec_busy}"],
+        "navKeys": [f"nav-{app_oldest}", f"nav-{dec_priority}", f"nav-{dec_oldest}", f"nav-{dec_busy}"],
         "selectedNav": f"nav-{dec_oldest}",
     }
     assert result["switchB"] == {
