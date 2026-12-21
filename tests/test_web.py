@@ -38196,3 +38196,547 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
     assert wrong["picks"] == 0
     for stale in ("Seal kiln damper?", "Kiln flue reading"):
         assert stale not in wrong["mainText"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_choice_click_requires_movement_after_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    orig_served = web.served
+    applet_html = (
+        b"<!doctype html><script>"
+        b"window.addEventListener('message', (e) => {"
+        b"  if (e.data && e.data.type === 'test:practice')"
+        b"    parent.postMessage({ type: 'ccu:applet-practice', label: e.data.label }, '*');"
+        b"});"
+        b"parent.postMessage({ type: 'test:ready' }, '*');"
+        b"</script>"
+    )
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    results: dict[str, Any] = {}
+
+    def doc_with(title: str, labels: list[str], recommended: str) -> dict[str, Any]:
+        return {
+            "title": title,
+            "blocks": [
+                {"kind": "text", "text": "Choose the schedule for this conservatory zone."},
+                {"kind": "options", "recommended": recommended, "options": [{"label": lbl} for lbl in labels]},
+            ],
+        }
+
+    for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+        now = [1_700_000_410.0]
+        daemon = Daemon(Log(tmp_path / f"{name}.db"), {}, now=lambda: now[0])
+        daemon.submit("owner.said", "web/d1", {"text": "Greenhouse controls"})
+        d1 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-greenhouse", "channel": None})
+        daemon.submit("task", d1, {"brief": "Conservatory schedule", "needs": {"node": "work"}})
+
+        def add_dec(title: str, labels: list[str], recommended: str | None = None) -> str:
+            now[0] += 1.0
+            daemon.submit("decide", d1, {"doc": doc_with(title, labels, recommended or labels[0])})
+            return f"dec-{daemon.state.seq}"
+
+        dec_reorder = add_dec("Pick roof vent?", ["Dawn mist", "Noon purge", "Dusk seal"])
+        dec_prev_order = add_dec("Pick mist blend?", ["Pine mist", "Sage mist", "Fern mist"])
+        dec_prev_q = add_dec("Pick vent cycle?", ["Low flow", "High flow", "Sealed"])
+        seven_labels = ["Amber low", "Amber mid", "White soft", "White bright", "Cool noon", "Dusk fade", "Night off"]
+        dec_seven = add_dec("Pick lamp preset?", seven_labels)
+        dec_prev_stable = add_dec("Pick mist timer?", ["Every hour", "Twice daily", "Manual"])
+        dec_prev_tap = add_dec("Pick shade cloth?", ["Half mesh", "Full mesh", "Open roof"])
+        dec_ord_q = add_dec("Pick tank cutoff?", ["Low tank", "Mid tank", "High tank"])
+        dec_ord_order = add_dec("Pick valve order?", ["North gate", "South gate", "West gate"])
+        dec_ord_stable = add_dec("Pick drip line?", ["Zone one", "Zone two", "Off"])
+        dec_ord_tap = add_dec("Pick soil probe?", ["Shallow pin", "Deep pin", "Skip"])
+
+        def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+            if path == "/test/preview-applet.html":
+                return 200, web.response(200, applet_html, "text/html; charset=utf-8", accept)
+            return orig_served(path, token, accept)
+
+        monkeypatch.setattr(web, "served", wrapped_served)
+        monkeypatch.setattr(web, "COALESCE", 0.05)
+        channel = web.Web(daemon)
+        orig_stream, orig_act = channel.stream, channel.act
+        streams: list[asyncio.StreamWriter] = []
+        writes: list[dict[str, Any]] = []
+
+        async def wrapped_stream(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+        ) -> None:
+            streams.append(writer)
+            await orig_stream(reader, writer, after, query)
+
+        async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+            writes.append(dict(body))
+            return await orig_act(body, allowed)
+
+        monkeypatch.setattr(channel, "stream", wrapped_stream)
+        monkeypatch.setattr(channel, "act", wrapped_act)
+        server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+        async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            await devtools.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {
+                    "source": (
+                        "window.__appletReady = false;"
+                        "window.addEventListener('message', (e) => {"
+                        "  if (e.data && e.data.type === 'test:ready') window.__appletReady = true;"
+                        "});"
+                    )
+                },
+                session,
+            )
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def open_page(target_url: str) -> None:
+                blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+                if loader := blank.get("loaderId"):
+                    await devtools.loaded(loader)
+                loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := loaded.get("loaderId"):
+                    await devtools.loaded(loader)
+                await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+            async def move_to(x: float, y: float) -> None:
+                await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session)
+                await devtools.evaluate(raf2, session)
+
+            async def click_at(x: float, y: float, count: int = 1) -> None:
+                for kind in ("mousePressed", "mouseReleased"):
+                    ev = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": count}
+                    await devtools.call("Input.dispatchMouseEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+
+            async def press_digit(digit: str) -> None:
+                code = ord(digit)
+                for kind in ("keyDown", "keyUp"):
+                    ev = {
+                        "type": kind,
+                        "key": digit,
+                        "code": f"Digit{digit}",
+                        "text": digit,
+                        "windowsVirtualKeyCode": code,
+                    }
+                    await devtools.call("Input.dispatchKeyEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+
+            async def point_for(sel: str, x_frac: float = 0.35, scroll: bool = True) -> tuple[float, float]:
+                scroll_js = "el.scrollIntoView({ block: 'center', inline: 'center' });" if scroll else ""
+                x, y = await devtools.evaluate(
+                    f"""(async () => {{
+                      const el = document.querySelector({json.dumps(sel)});
+                      {scroll_js}
+                      await {raf2};
+                      const r = el.getBoundingClientRect();
+                      return [r.left + r.width * {x_frac}, r.top + r.height / 2];
+                    }})()""",
+                    session,
+                )
+                return float(x), float(y)
+
+            def preview_url(dec_id: str) -> str:
+                return f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}&applet=/test/preview-applet.html"
+
+            def ordinary_url(dec_id: str) -> str:
+                return f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}"
+
+            def hit_btn(x: float, y: float, cls: str, label: str) -> str:
+                return (
+                    f"document.elementFromPoint({x}, {y})?.closest('button.{cls}[data-answer]')?.dataset.value"
+                    f" === {json.dumps(label)}"
+                )
+
+            def saved_receipt(dec_id: str) -> str:
+                return (
+                    f"/(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec_id}\"]')"
+                    "?.textContent ?? '')"
+                )
+
+            async def check_changed(
+                dec_id: str,
+                target_url: str,
+                cls: str,
+                before_label: str,
+                after_label: str,
+                change_fn: Callable[[], Awaitable[None]],
+                after_cond: str,
+                tag: str,
+                *,
+                check_digit: bool = False,
+                before_frac: float = 0.35,
+                after_frac: float = 0.65,
+            ) -> dict[str, Any]:
+                await open_page(target_url)
+                before_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{before_label}"]'
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"Boolean(document.querySelector({json.dumps(before_sel)}))",
+                    f"{name}-{tag}-open",
+                )
+                ax, ay = await point_for(before_sel, x_frac=before_frac)
+                await move_to(ax, ay)
+                base_writes = len(writes)
+                await change_fn()
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"({after_cond}) && {hit_btn(ax, ay, cls, after_label)}",
+                    f"{name}-{tag}-changed",
+                )
+                await devtools.evaluate(raf2, session)
+                await click_at(ax, ay, count=1)
+                await asyncio.sleep(0.08)
+                await devtools.evaluate(raf2, session)
+                w1, open1 = len(writes) - base_writes, daemon.state[dec_id].open
+                await click_at(ax, ay, count=2)
+                await asyncio.sleep(0.08)
+                await devtools.evaluate(raf2, session)
+                w2, open2 = len(writes) - base_writes, daemon.state[dec_id].open
+                w_digit = w2
+                if check_digit:
+                    await press_digit("1")
+                    await asyncio.sleep(0.05)
+                    w_digit = len(writes) - base_writes
+                after_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{after_label}"]'
+                mx, my = await point_for(after_sel, x_frac=after_frac, scroll=False)
+                await move_to(mx, my)
+                await click_at(mx, my, count=1)
+                await _cdp_poll(devtools, session, saved_receipt(dec_id), f"{name}-{tag}-saved")
+                return {
+                    "firstDelta": w1,
+                    "firstOpen": open1,
+                    "secondDelta": w2,
+                    "secondOpen": open2,
+                    "digitDelta": w_digit,
+                    "moved": mx != ax or my != ay,
+                    "answer": daemon.state[dec_id].answer,
+                }
+
+            async def check_unchanged(
+                dec_id: str, target_url: str, cls: str, label: str, extra_title: str, tag: str
+            ) -> dict[str, Any]:
+                await open_page(target_url)
+                sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{label}"]'
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"Boolean(document.querySelector({json.dumps(sel)}))",
+                    f"{name}-{tag}-open",
+                )
+                sx, sy = await point_for(sel, x_frac=0.5)
+                await move_to(sx, sy)
+                before_count = int(
+                    await devtools.evaluate(
+                        "Number(document.querySelector('.ds-nav-count')?.textContent?.trim() || '0')", session
+                    )
+                )
+                add_dec(extra_title, ["Keep", "Clear"])
+                channel.flush()
+                want_count = json.dumps(str(before_count + 1))
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"document.querySelector('.ds-nav-count')?.textContent?.trim() === {want_count}"
+                    f" && {hit_btn(sx, sy, cls, label)}",
+                    f"{name}-{tag}-redrawn",
+                )
+                await devtools.evaluate(raf2, session)
+                await click_at(sx, sy, count=1)
+                await _cdp_poll(devtools, session, saved_receipt(dec_id), f"{name}-{tag}-saved")
+                return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def check_fresh_tap(
+                dec_id: str, target_url: str, cls: str, label: str, new_title: str, options: list[str], tag: str
+            ) -> dict[str, Any]:
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
+                await open_page(target_url)
+                sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{label}"]'
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"Boolean(document.querySelector({json.dumps(sel)}))",
+                    f"{name}-{tag}-open",
+                )
+                tx, ty = await point_for(sel, x_frac=0.5)
+                await move_to(tx, ty)
+                daemon.submit("decide", d1, {"replaces": dec_id, "doc": doc_with(new_title, options, options[0])})
+                channel.flush()
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"document.querySelector('.ds-question')?.textContent?.trim() === {json.dumps(new_title)}"
+                    f" && {hit_btn(tx, ty, cls, label)}",
+                    f"{name}-{tag}-changed",
+                )
+                await devtools.evaluate(raf2, session)
+                await devtools.call(
+                    "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session
+                )
+                await _cdp_touch(devtools, session, tx, ty)
+                await _cdp_poll(devtools, session, saved_receipt(dec_id), f"{name}-{tag}-saved")
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
+                return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def do_reorder() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_reorder,
+                        "doc": doc_with("Pick roof vent?", ["Noon purge", "Dawn mist", "Dusk seal"], "Noon purge"),
+                    },
+                )
+                channel.flush()
+
+            async def do_prev_order() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_prev_order,
+                        "doc": doc_with("Pick mist blend?", ["Pine mist", "Fern mist", "Sage mist"], "Pine mist"),
+                    },
+                )
+                channel.flush()
+
+            async def do_prev_q() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_prev_q,
+                        "doc": doc_with("Pick storm mode?", ["Low flow", "High flow", "Sealed"], "Low flow"),
+                    },
+                )
+                channel.flush()
+
+            async def do_seven() -> None:
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    "window.__appletReady"
+                    " && document.querySelectorAll('.preview-spotlight .preview-choice').length === 1",
+                    f"{name}-seven-ready",
+                )
+                await devtools.evaluate(
+                    "document.querySelector('iframe.applet-frame').contentWindow"
+                    ".postMessage({ type: 'test:practice', label: 'Cool noon' }, '*')",
+                    session,
+                )
+
+            async def do_ord_q() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_ord_q,
+                        "doc": doc_with("Pick pump limit?", ["Low tank", "Mid tank", "High tank"], "Low tank"),
+                    },
+                )
+                channel.flush()
+
+            async def do_ord_order() -> None:
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_ord_order,
+                        "doc": doc_with("Pick valve order?", ["South gate", "North gate", "West gate"], "South gate"),
+                    },
+                )
+                channel.flush()
+
+            prev_reorder = await check_changed(
+                dec_reorder, url, "preview-choice", "Dawn mist", "Noon purge", do_reorder, "true", "prev-reorder"
+            )
+            prev_order = await check_changed(
+                dec_prev_order,
+                preview_url(dec_prev_order),
+                "preview-choice",
+                "Pine mist",
+                "Pine mist",
+                do_prev_order,
+                "document.querySelectorAll('button.preview-choice')[1]?.dataset.value === 'Fern mist'",
+                "prev-order",
+            )
+            prev_q = await check_changed(
+                dec_prev_q,
+                preview_url(dec_prev_q),
+                "preview-choice",
+                "Low flow",
+                "Low flow",
+                do_prev_q,
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Pick storm mode?'",
+                "prev-q",
+                check_digit=True,
+            )
+            prev_seven = await check_changed(
+                dec_seven,
+                preview_url(dec_seven),
+                "preview-choice",
+                "Amber low",
+                "Cool noon",
+                do_seven,
+                "document.querySelectorAll('.preview-spotlight .preview-choice').length === 2",
+                "prev-seven",
+                before_frac=0.25,
+                after_frac=0.7,
+            )
+            prev_stable = await check_unchanged(
+                dec_prev_stable,
+                preview_url(dec_prev_stable),
+                "preview-choice",
+                "Every hour",
+                "Check rain gauge?",
+                "prev-stable",
+            )
+            ord_q = await check_changed(
+                dec_ord_q,
+                ordinary_url(dec_ord_q),
+                "ds-pick-btn",
+                "Low tank",
+                "Low tank",
+                do_ord_q,
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Pick pump limit?'",
+                "ord-q",
+                check_digit=True,
+            )
+            ord_order = await check_changed(
+                dec_ord_order,
+                ordinary_url(dec_ord_order),
+                "ds-pick-btn",
+                "North gate",
+                "North gate",
+                do_ord_order,
+                "document.querySelector('.ds-opt-select')?.dataset.optLabel === 'South gate'",
+                "ord-order",
+            )
+            ord_stable = await check_unchanged(
+                dec_ord_stable,
+                ordinary_url(dec_ord_stable),
+                "ds-pick-btn",
+                "Zone one",
+                "Check bench tray?",
+                "ord-stable",
+            )
+            prev_tap = await check_fresh_tap(
+                dec_prev_tap,
+                preview_url(dec_prev_tap),
+                "preview-choice",
+                "Half mesh",
+                "Pick hail screen?",
+                ["Half mesh", "Full mesh", "Open roof"],
+                "prev-tap",
+            )
+            ord_tap = await check_fresh_tap(
+                dec_ord_tap,
+                ordinary_url(dec_ord_tap),
+                "ds-pick-btn",
+                "Shallow pin",
+                "Pick frost probe?",
+                ["Shallow pin", "Deep pin", "Skip"],
+                "ord-tap",
+            )
+
+            results[name] = {
+                "ids": {
+                    "reorder": dec_reorder,
+                    "prevOrder": dec_prev_order,
+                    "prevQ": dec_prev_q,
+                    "seven": dec_seven,
+                    "prevStable": dec_prev_stable,
+                    "ordQ": dec_ord_q,
+                    "ordOrder": dec_ord_order,
+                    "ordStable": dec_ord_stable,
+                    "prevTap": dec_prev_tap,
+                    "ordTap": dec_ord_tap,
+                },
+                "changed": {
+                    "prevReorder": prev_reorder,
+                    "prevOrder": prev_order,
+                    "prevQ": prev_q,
+                    "prevSeven": prev_seven,
+                    "ordQ": ord_q,
+                    "ordOrder": ord_order,
+                },
+                "unchanged": {"prevStable": prev_stable, "ordStable": ord_stable},
+                "freshTap": {"prevTap": prev_tap, "ordTap": ord_tap},
+                "writes": [(w["action"], w["value"]) for w in writes],
+            }
+            return json.dumps(results[name]), b""
+
+        monkeypatch.setattr(picture, "drive", drive)
+        try:
+            await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec_reorder}?drive={d1}&applet=/test/preview-applet.html",
+                tmp_path / f"preview-pointer-{name}",
+                size=(width, height),
+            )
+        finally:
+            for s in list(streams):
+                s.close()
+            server.close()
+            if channel.timer:
+                channel.timer.cancel()
+            if daemon.timer:
+                daemon.timer.cancel()
+            for task in daemon.running:
+                task.cancel()
+            daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        ids = got["ids"]
+        expected_changed = {
+            "prevReorder": "Noon purge",
+            "prevOrder": "Pine mist",
+            "prevQ": "Low flow",
+            "prevSeven": "Cool noon",
+            "ordQ": "Low tank",
+            "ordOrder": "North gate",
+        }
+        for key, want in expected_changed.items():
+            assert got["changed"][key] == {
+                "firstDelta": 0,
+                "firstOpen": True,
+                "secondDelta": 0,
+                "secondOpen": True,
+                "digitDelta": 0,
+                "moved": True,
+                "answer": want,
+            }, (name, key, got["changed"][key])
+        assert got["unchanged"] == {
+            "prevStable": {"answer": "Every hour", "open": False},
+            "ordStable": {"answer": "Zone one", "open": False},
+        }, (name, got["unchanged"])
+        assert got["freshTap"] == {
+            "prevTap": {"answer": "Half mesh", "open": False},
+            "ordTap": {"answer": "Shallow pin", "open": False},
+        }, (name, got["freshTap"])
+        assert got["writes"] == [
+            (f"answer:{ids['reorder']}", "Noon purge"),
+            (f"answer:{ids['prevOrder']}", "Pine mist"),
+            (f"answer:{ids['prevQ']}", "Low flow"),
+            (f"answer:{ids['seven']}", "Cool noon"),
+            (f"answer:{ids['prevStable']}", "Every hour"),
+            (f"answer:{ids['ordQ']}", "Low tank"),
+            (f"answer:{ids['ordOrder']}", "North gate"),
+            (f"answer:{ids['ordStable']}", "Zone one"),
+            (f"answer:{ids['prevTap']}", "Half mesh"),
+            (f"answer:{ids['ordTap']}", "Shallow pin"),
+        ], (name, got["writes"])

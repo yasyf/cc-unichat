@@ -3928,6 +3928,55 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
+const previewPointer = { x: null, y: null, key: null, press: null };
+const answerControlBtn = (target) => (
+  (target instanceof Element ? target : target?.parentElement)?.closest?.(
+    'button.preview-choice[data-answer], button.ds-pick-btn[data-answer]',
+  ) ?? null
+);
+
+function answerControlKey(btn) {
+  if (!btn) return null;
+  const decId = btn.dataset.answer;
+  if (!decId) return null;
+  const dec = decisionOf(decId);
+  const item = view?.queue?.find((q) => q.id === decId)
+    ?? (dec ? { id: dec.id, title: dec.title, options: dec.options, change: dec.change } : { id: decId });
+  const cardSig = decisionCardSignature(item, dec) ?? '';
+  return controlKey(btn.dataset.key ?? '', btn.dataset.value ?? '', btn.dataset.head ?? '', cardSig);
+}
+
+document.addEventListener('pointermove', (event) => {
+  if (document.hidden || event.pointerType === 'touch' || event.buttons) return;
+  const { clientX: x, clientY: y } = event;
+  if (previewPointer.x === x && previewPointer.y === y) return;
+  previewPointer.x = x;
+  previewPointer.y = y;
+  previewPointer.key = answerControlKey(answerControlBtn(event.target));
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  previewPointer.press = null;
+  if (document.hidden || (event.pointerType !== 'touch' && event.button !== 0)) return;
+  const btn = answerControlBtn(event.target);
+  const key = answerControlKey(btn);
+  const { clientX: x, clientY: y } = event;
+  if (event.pointerType === 'touch') {
+    if (btn) previewPointer.press = { btn, key, blocked: false };
+    return;
+  }
+  const samePos = previewPointer.x === x && previewPointer.y === y;
+  if (!samePos) {
+    previewPointer.x = x;
+    previewPointer.y = y;
+    previewPointer.key = key;
+  }
+  if (!btn) return;
+  previewPointer.press = { btn, key, blocked: samePos && previewPointer.key !== key };
+}, true);
+
+document.addEventListener('pointercancel', () => { previewPointer.press = null; }, true);
+
 document.addEventListener('pointerover', (event) => {
   if (document.hidden) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
@@ -4268,6 +4317,16 @@ document.addEventListener('click', (event) => {
 
   const pickBtn = event.target.closest('[data-answer]');
   if (pickBtn) {
+    const press = previewPointer.press;
+    previewPointer.press = null;
+    const btn = answerControlBtn(pickBtn);
+    if (event.detail > 0 && btn) {
+      const key = answerControlKey(btn);
+      const blocked = press
+        ? (press.blocked || press.btn !== btn || press.key !== key)
+        : (event.pointerType !== 'touch' && previewPointer.x === event.clientX && previewPointer.y === event.clientY && previewPointer.key !== key);
+      if (blocked) return;
+    }
     submitAnswer(pickBtn.dataset.answer, pickBtn.dataset.value, pickBtn.dataset.head || undefined);
     return;
   }
