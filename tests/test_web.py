@@ -14682,6 +14682,20 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         f"Before you pick: answer {{page-{dec_prereq}|the shutter seal choice}} first, "
         f"review [thermal curve notes]({ext_url}), and note this only covers north dome runs."
     )
+    dec_intro_options = {
+        "kind": "options",
+        "recommended": "Stepped ramp",
+        "reason": "Avoids dome vibration during exposures",
+        "options": [
+            {
+                "label": "Stepped ramp",
+                "detail": "Holds steady speed between slews; see {page-unarchived-log|cooling log}",
+                "cost": "18 W overnight",
+            },
+            {"label": "Continuous low", "detail": "Constant gentle airflow", "cost": "11 W overnight"},
+            {"label": "Manual toggle", "detail": "Operator switches before twilight", "cost": "0 W idle"},
+        ],
+    }
     daemon.submit(
         "decide",
         drive,
@@ -14691,16 +14705,7 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
                 "blocks": [
                     {"kind": "text", "text": f"{intro_line}\nRemaining intro note stays below choices."},
                     {"kind": "text", "text": f"{{{try_url}|Try the cooling curve preview}}"},
-                    {
-                        "kind": "options",
-                        "recommended": "Stepped ramp",
-                        "reason": "Avoids dome vibration during exposures",
-                        "options": [
-                            {"label": "Stepped ramp", "detail": "Holds steady speed between slews", "cost": "18 W overnight"},
-                            {"label": "Continuous low", "detail": "Constant gentle airflow", "cost": "11 W overnight"},
-                            {"label": "Manual toggle", "detail": "Operator switches before twilight", "cost": "0 W idle"},
-                        ],
-                    },
+                    dec_intro_options,
                 ],
             }
         },
@@ -14764,6 +14769,11 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         ["Assembly mass", "4.6 kg", "Under 5.0 kg"],
         ["Clear aperture", "242 mm", "At least 240 mm"],
     ]
+    unmatched_table = {
+        "kind": "table",
+        "columns": ["Check", "Current", "Limit"],
+        "rows": unmatched_rows,
+    }
     daemon.submit(
         "decide",
         drive,
@@ -14780,11 +14790,7 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
                             {"label": "Matte shroud"},
                         ],
                     },
-                    {
-                        "kind": "table",
-                        "columns": ["Check", "Current", "Limit"],
-                        "rows": unmatched_rows,
-                    },
+                    unmatched_table,
                 ],
             }
         },
@@ -14796,7 +14802,10 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         {
             "page": f"page-{dec_unmatched}",
             "title": "Baffle ring notes",
-            "blocks": [{"kind": "text", "text": "Baffle replacement requires daytime crane access."}],
+            "blocks": [
+                {"kind": "text", "text": "Baffle replacement requires daytime crane access."},
+                unmatched_table,
+            ],
         },
     )
 
@@ -14944,6 +14953,8 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
                     storyRect: rect(storyRoot),
                     shadowText,
                     choiceTableWrapCount: document.querySelectorAll('.choice-table-wrap').length,
+                    choiceAnchorCount: btns.reduce((n, b) => n + b.querySelectorAll('a').length, 0),
+                    firstChoiceDetail: btns[0]?.querySelector('.choice-detail')?.textContent?.trim() ?? '',
                     tableCount: tables.length,
                     tableRowCount: tbl ? tbl.querySelectorAll('tbody tr').length : 0,
                     tableTop: tbl ? Math.round(tbl.getBoundingClientRect().top) : null,
@@ -15032,7 +15043,7 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
         )
         writes_after_checklist = list(writes)
 
-        # 3. Unmatched 4-row table on 3 label-only choices renders below choices so all Pick buttons stay onscreen
+        # 3. Mirrored unmatched 4-row table renders once below choices so all Pick buttons stay onscreen
         await open_url(
             f"{base}#/page/page-{dec_unmatched}?drive={drive}",
             f'document.querySelectorAll(\'.choice[data-answer="{dec_unmatched}"]\').length === 3'
@@ -15040,6 +15051,63 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
             "unmatched",
         )
         unmatched_view = await inspect_strip(dec_unmatched)
+
+        # 4. Streamed removal of Before you pick: keeps choice focus without moveBefore and preserves title + Try gap
+        await open_url(
+            f"{base}#/queue/{dec_intro}?drive={drive}",
+            'Boolean(document.querySelector(".decision-intro"))'
+            ' && Boolean(document.querySelector(".decision-practice"))'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_intro}"][data-value="Continuous low"]\'))',
+            "intro-stream-init",
+        )
+        intro_stream_focused = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('.choice[data-answer="{dec_intro}"][data-value="Continuous low"]');
+              btn.focus({{ preventScroll: true }});
+              btn.closest('.card-body').moveBefore = undefined;
+              window.__keptIntroChoice = btn;
+              return document.activeElement === btn && btn.isConnected;
+            }})()""",
+            session,
+        )
+        daemon.submit(
+            "decide",
+            drive,
+            {
+                "replaces": dec_intro,
+                "doc": {
+                    "title": "Which primary mirror cooling fan curve should run overnight?",
+                    "blocks": [
+                        {"kind": "text", "text": "Remaining intro note stays below choices."},
+                        {"kind": "text", "text": f"{{{try_url}|Try the cooling curve preview}}"},
+                        dec_intro_options,
+                    ],
+                },
+            },
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            '!document.querySelector(".decision-intro")'
+            f' && Boolean(document.querySelector(\'.choice[data-answer="{dec_intro}"][data-value="Continuous low"]\'))',
+            "intro-stream-removed",
+        )
+        intro_stream_removed = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cur = document.querySelector('.choice[data-answer="{dec_intro}"][data-value="Continuous low"]');
+              const practice = document.querySelector('.decision-practice');
+              return {{
+                sameNode: document.activeElement === window.__keptIntroChoice,
+                matchesCurrent: cur === window.__keptIntroChoice,
+                connected: Boolean(window.__keptIntroChoice?.isConnected),
+                hasIntro: Boolean(document.querySelector('.decision-intro')),
+                tryMarginTop: practice ? getComputedStyle(practice).marginTop : null,
+              }};
+            }})()""",
+            session,
+        )
 
         return (
             json.dumps(
@@ -15053,6 +15121,8 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
                     "navChecklist": nav_checklist,
                     "writesAfterChecklist": writes_after_checklist,
                     "unmatchedView": unmatched_view,
+                    "introStreamFocused": intro_stream_focused,
+                    "introStreamRemoved": intro_stream_removed,
                 }
             ),
             b"",
@@ -15087,6 +15157,8 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
     assert iv["introOutsideAnswer"] is True
     assert iv["introDistinctFromChoice"] is True
     assert iv["introDistinctFromTry"] is True
+    assert iv["choiceAnchorCount"] == 0
+    assert "cooling log" in iv["firstChoiceDetail"]
     assert iv["h1Rect"]["bottom"] <= iv["introRect"]["top"] + 1
     assert iv["introRect"]["bottom"] <= iv["tryRect"]["top"] + 1
     assert iv["tryRect"]["bottom"] <= iv["choices"][0]["rect"]["top"] + 1
@@ -15140,6 +15212,15 @@ async def test_classic_open_decision_pick_intro_and_unmatched_table_phone(
     assert uv["tableCount"] == 1 and uv["tableRowCount"] == 4
     assert uv["tableTop"] is not None and uv["tableTop"] >= last_uv - 1
     assert "Check alignment logs;" in uv["storyText"]
+    assert "Baffle replacement requires daytime crane access." in uv["shadowText"]
+    assert got["introStreamFocused"] is True
+    assert got["introStreamRemoved"] == {
+        "sameNode": True,
+        "matchesCurrent": True,
+        "connected": True,
+        "hasIntro": False,
+        "tryMarginTop": "10px",
+    }
     assert writes == []
     assert daemon.state[dec_prereq].open is True
     assert daemon.state[dec_intro].open is True

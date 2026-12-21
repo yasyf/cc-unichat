@@ -299,7 +299,8 @@ const matchLabelTable = (options, optBlock, cardBlocks, pageBlocks = []) => {
       return { kind: 'rows', compact: true, summaryCol: cols[summaryIdx] ?? '', summaryByLabel, byLabel, block: b, source, digest: tableDigest(b) };
     }
   }
-  return null;
+  const fallback = candidates.find(({ block: b }) => b.rows.length <= 5 && b.columns.length <= 4);
+  return fallback ? { kind: 'table', compact: false, block: fallback.block, source: fallback.source, digest: tableDigest(fallback.block) } : null;
 };
 const openPageId = () => {
   if (!view) return null;
@@ -761,7 +762,7 @@ function plainSlack(text) {
   return decodeSlack(marked).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[n]);
 }
 
-function inline(text) {
+function inline(text, fallbackIds = false) {
   const tokens = [];
   const marked = String(text ?? '').replace(/`([^`\n]+)`|\{([^{}|]+)\|([^{}]+)\}|!?\[([^\]]+)\]\(([^\s)]+)\)|<(https?:\/\/[^<>|\s]+)(?:\|([^<>]*))?>|<@([UW][A-Z0-9]+)(?:\|([^<>]+))?>|<#([CG][A-Z0-9]+)(?:\|([^<>]*))?>/g, (all, code, target, words, label, href, slackHref, slackLabel, userId, userName, chanId, chanName) => {
     const html = code != null
@@ -775,7 +776,7 @@ function inline(text) {
             : target && view?.citations?.[target]
               ? `<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(words)}</button>`
               : link(
-                target && !view?.links?.[target] && /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i.test(target)
+                fallbackIds && target && !view?.links?.[target] && /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i.test(target)
                   ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}`
                   : (target ?? href),
                 esc(words ?? label),
@@ -2178,13 +2179,13 @@ function focusCard(item, embedded = false) {
   const optBlock = rawBlocks.find((b) => b.kind === 'options');
   const opts = item.options ?? decision?.options ?? [];
   const tableMatch = open ? matchLabelTable(opts, optBlock, cardLead.blocks, pageIntro.blocks) : null;
-  const storyBlocks = tableMatch?.source === 'card' && !tableMatch.compact
+  const storyBlocks = tableMatch?.kind === 'rows' && tableMatch.source === 'card' && !tableMatch.compact
     ? cardLead.blocks.filter((b) => b !== tableMatch.block)
     : cardLead.blocks;
   const doc = decision?.doc ? { ...decision.doc, blocks: storyBlocks } : decision?.doc;
   const introHtml = pickIntro
-    ? `<div class="decision-intro" data-key="pick-intro-${esc(item.id)}"><strong class="decision-intro-label">${PICK_INTRO_PREFIX}</strong> ${inline(pickIntro.slice(PICK_INTRO_PREFIX.length).trim())}</div>`
-    : '';
+    ? `<div class="decision-intro" data-key="pick-intro-${esc(item.id)}"><strong class="decision-intro-label">${PICK_INTRO_PREFIX}</strong> ${inline(pickIntro.slice(PICK_INTRO_PREFIX.length).trim(), true)}</div>`
+    : `<div data-key="pick-intro-${esc(item.id)}" hidden></div>`;
   const practiceHtml = tryLink
     ? `<div class="decision-practice" data-key="practice-${esc(item.id)}"><a class="try-link" href="${esc(tryLink.href)}" target="_blank" rel="noopener noreferrer">${esc(tryLink.label)}</a></div>`
     : '';
@@ -3585,7 +3586,7 @@ function renderCcPages() {
       if (pageLead.tryLink) restBlocks = pageLead.blocks;
       const opts = dec?.options ?? queuedDec?.options ?? [];
       const tableMatch = matchLabelTable(opts, cardRaw.find((b) => b.kind === 'options'), cardLead.blocks, restBlocks);
-      if (tableMatch && (!tableMatch.compact || tableMatch.source === 'card')) {
+      if (tableMatch && ((tableMatch.kind === 'rows' && !tableMatch.compact) || tableMatch.source === 'card')) {
         restBlocks = restBlocks.filter((b) => tableHasDestinations(b) || (b !== tableMatch.block && tableDigest(b) !== tableMatch.digest));
       }
       if (deferHead) {
