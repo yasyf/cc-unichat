@@ -4343,7 +4343,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "}));",
         ]
     )
-    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    proc = subprocess.run(["bun", "run", "-"], input=script, text=True, capture_output=True, check=True)
     got = json.loads(proc.stdout)
 
     bare = (
@@ -39077,20 +39077,71 @@ async def test_classic_change_refocus_blocks_stale_clicks_digits_and_presses(
                     ev["text"] = text
                 await devtools.call("Input.dispatchKeyEvent", ev, session)
 
-        async def tab_to(sel: str, label: str, limit: int = 50) -> None:
-            match_js = f"Boolean(document.activeElement?.matches?.({json.dumps(sel)}))"
-            for _ in range(limit):
-                if await devtools.evaluate(match_js, session):
-                    return
-                for kind in ("rawKeyDown", "keyUp"):
-                    ev = {
+        async def press_tab(*, reverse: bool = False) -> None:
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "rawKeyDown",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 8,
+                    },
+                    session,
+                )
+            for kind in ("rawKeyDown", "keyUp"):
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
                         "type": kind,
                         "key": "Tab",
                         "code": "Tab",
                         "windowsVirtualKeyCode": 9,
                         "nativeVirtualKeyCode": 9,
-                    }
-                    await devtools.call("Input.dispatchKeyEvent", ev, session)
+                        "modifiers": 8 if reverse else 0,
+                    },
+                    session,
+                )
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 0,
+                    },
+                    session,
+                )
+
+        async def tab_to(sel: str, label: str, limit: int = 50) -> None:
+            step_js = f"""(() => {{
+              const target = document.querySelector({json.dumps(sel)});
+              if (!target) return 'missing';
+              const at = document.activeElement;
+              if (at === target) return 'hit';
+              if (!at || at === document.body || at === document.documentElement) return 'body';
+              const pos = at.compareDocumentPosition(target);
+              return (pos & (Node.DOCUMENT_POSITION_PRECEDING | Node.DOCUMENT_POSITION_CONTAINS))
+                ? 'backward' : 'forward';
+            }})()"""
+            body_reverse = False
+            for _ in range(limit):
+                state = await devtools.evaluate(step_js, session)
+                if state == "hit":
+                    return
+                if state == "missing":
+                    raise AssertionError(f"tab-missing:{label}:{sel}")
+                if state == "body":
+                    await press_tab(reverse=body_reverse)
+                    body_reverse = not body_reverse
+                else:
+                    body_reverse = False
+                    await press_tab(reverse=(state == "backward"))
                 await devtools.evaluate(raf2, session)
             raise AssertionError(f"tab-missing:{label}:{sel}")
 
