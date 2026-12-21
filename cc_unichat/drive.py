@@ -253,6 +253,7 @@ def compile_drive(
         )
 
     specs, extra, raw_deps, base_state = [], {}, {}, State(subjects=subs)
+    live = active_runs(base_state) if ex_map else None
     for idx, (iid, e) in enumerate(entries.items()):
         deps_i = raw_deps[iid] = []
         for d in dict.fromkeys(x.strip() for x in e.get("after") or ()):
@@ -312,7 +313,7 @@ def compile_drive(
         )
         sp = dict(id=iid, work_id=wid, task=tf, checks=cjobs, review=rev)
         if lw is not None and wid in subs:
-            ns, _, _, gates[iid] = sync_nodes(base_state, NO_EVENT, lw, sp, limits)
+            ns, _, _, gates[iid] = sync_nodes(base_state, NO_EVENT, lw, sp, limits, live=live)
             kids = work_kids(ns[wid])
         else:
             kids, gates[iid] = want_kids, want_kids[-1] if want_kids else wid
@@ -368,6 +369,7 @@ def sync_nodes(
     limits: Mapping[str, int] | None = None,
     *,
     fencing: bool = False,
+    live: set[str] | None = None,
 ) -> tuple[State, list[Any], bool, str]:
     if sp is None:
         sp, limits = work.needs["pending"], work.needs.get("limits") or ()
@@ -398,7 +400,7 @@ def sync_nodes(
     removed = [dt for i in kids if i not in children and isinstance(dt := state.subjects.get(i), Task)]
     dirty |= any(dt.open or dt.outcome in ("ok", "advised") for dt in removed)
 
-    live = active_runs(state)
+    live = active_runs(state) if live is None else live
     busy = any(nid in live for keep, nid, *_ in steps if not keep) or any(dt.id in live for dt in removed)
     for nid in kids if busy else (nid for keep, nid, *_ in steps if keep):
         if isinstance(cur := state.subjects.get(nid), Task) and cur.open:
@@ -626,7 +628,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             chk(not bad, iid, f"started item {iid!r} cannot edit {', '.join(sorted(bad))}", "started")
         old_kids, old_g = work_kids(work), work_gate(work)
         updated = next_work(work, sp, iid in started, subjects)
-        ns, _, dirty, new_g = sync_nodes(base_state.put(updated), NO_EVENT, updated, sp, compiled["limits"])
+        work_state = base_state if updated == work else base_state.put(updated)
+        ns, _, dirty, new_g = sync_nodes(work_state, NO_EVENT, updated, sp, compiled["limits"], live=running)
         if iid in patches and (dead := [ns[n].outcome for n in work_kids(ns[updated.id]) if ns[n].outcome in DEAD]):
             chk(False, iid, f"cannot edit closed item {iid!r} ({dead[0]})", "started")
         if dirty or new_g != old_g:
@@ -639,7 +642,9 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                     for tid in hit
                 ]
                 chk(False, iid, f"cannot edit item {iid!r}: affects running successor(s) {', '.join(names)}", "running")
-        if (iid not in started and work.id in held_about) or ns.subjects != base_state.subjects:
+        if (iid not in started and work.id in held_about) or (
+            ns is not base_state and ns.subjects != base_state.subjects
+        ):
             changed.append(pack_item(sp))
     if issues:
         raise DriveError(issues)
