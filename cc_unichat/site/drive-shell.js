@@ -3928,54 +3928,83 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
-const previewPointer = { x: null, y: null, key: null, press: null };
+const previewPointer = { pos: new Map(), presses: new Map() };
+const pointerIdOf = (event) => (Number.isInteger(event?.pointerId) ? event.pointerId : 'mouse');
 const answerControlBtn = (target) => (
   (target instanceof Element ? target : target?.parentElement)?.closest?.(
     'button.preview-choice[data-answer], button.ds-pick-btn[data-answer]',
   ) ?? null
 );
 
-function answerControlKey(btn) {
-  if (!btn) return null;
-  const decId = btn.dataset.answer;
+function answerCardKey(decId) {
   if (!decId) return null;
   const dec = decisionOf(decId);
   const item = view?.queue?.find((q) => q.id === decId)
     ?? (dec ? { id: dec.id, title: dec.title, options: dec.options, change: dec.change } : { id: decId });
   const cardSig = decisionCardSignature(item, dec) ?? '';
-  return controlKey(btn.dataset.key ?? '', btn.dataset.value ?? '', btn.dataset.head ?? '', cardSig);
+  const head = item.change ? (changeOf(item.change)?.head ?? '') : '';
+  const opts = item.options?.length ? item.options : (dec?.options ?? []);
+  const spot = opts.length > 5 ? (previewStore.practicePicks.get(decId)?.label ?? '') : '';
+  return controlKey(decId, cardSig, head, spot);
+}
+
+function answerControlKey(btn, cardKey = answerCardKey(btn?.dataset?.answer)) {
+  if (!btn || !cardKey) return null;
+  return controlKey(btn.dataset.key ?? '', btn.dataset.value ?? '', btn.dataset.head ?? '', cardKey);
+}
+
+const currentAnswerCardKey = (target) => answerCardKey(
+  answerControlBtn(target)?.dataset?.answer ?? $('#main [data-answer]')?.dataset?.answer ?? null,
+);
+
+function answerClickBlocked(event, pickBtn) {
+  const pid = pointerIdOf(event);
+  const press = previewPointer.presses.get(pid);
+  previewPointer.presses.delete(pid);
+  const btn = answerControlBtn(pickBtn);
+  if (!(event.detail > 0 && btn)) return false;
+  const cardKey = answerCardKey(btn.dataset.answer);
+  const key = answerControlKey(btn, cardKey);
+  if (press) return press.blocked || press.btn !== btn || press.key !== key;
+  const prev = previewPointer.pos.get(pid);
+  return event.pointerType !== 'touch'
+    && Boolean(prev && prev.x === event.clientX && prev.y === event.clientY && prev.cardKey !== cardKey);
 }
 
 document.addEventListener('pointermove', (event) => {
   if (document.hidden || event.pointerType === 'touch' || event.buttons) return;
+  const pid = pointerIdOf(event);
   const { clientX: x, clientY: y } = event;
-  if (previewPointer.x === x && previewPointer.y === y) return;
-  previewPointer.x = x;
-  previewPointer.y = y;
-  previewPointer.key = answerControlKey(answerControlBtn(event.target));
+  const prev = previewPointer.pos.get(pid);
+  if (prev && prev.x === x && prev.y === y) return;
+  previewPointer.pos.set(pid, { x, y, cardKey: currentAnswerCardKey(event.target) });
 }, true);
 
 document.addEventListener('pointerdown', (event) => {
-  previewPointer.press = null;
+  const pid = pointerIdOf(event);
+  previewPointer.presses.delete(pid);
   if (document.hidden || (event.pointerType !== 'touch' && event.button !== 0)) return;
   const btn = answerControlBtn(event.target);
-  const key = answerControlKey(btn);
+  const cardKey = btn ? answerCardKey(btn.dataset.answer) : currentAnswerCardKey(event.target);
   const { clientX: x, clientY: y } = event;
   if (event.pointerType === 'touch') {
-    if (btn) previewPointer.press = { btn, key, blocked: false };
+    if (btn) previewPointer.presses.set(pid, { btn, key: answerControlKey(btn, cardKey), blocked: false });
     return;
   }
-  const samePos = previewPointer.x === x && previewPointer.y === y;
-  if (!samePos) {
-    previewPointer.x = x;
-    previewPointer.y = y;
-    previewPointer.key = key;
-  }
+  const prev = previewPointer.pos.get(pid);
+  const samePos = Boolean(prev && prev.x === x && prev.y === y);
+  if (!samePos) previewPointer.pos.set(pid, { x, y, cardKey });
   if (!btn) return;
-  previewPointer.press = { btn, key, blocked: samePos && previewPointer.key !== key };
+  previewPointer.presses.set(pid, {
+    btn,
+    key: answerControlKey(btn, cardKey),
+    blocked: samePos && prev.cardKey !== cardKey,
+  });
 }, true);
 
-document.addEventListener('pointercancel', () => { previewPointer.press = null; }, true);
+document.addEventListener('pointercancel', (event) => {
+  previewPointer.presses.delete(pointerIdOf(event));
+}, true);
 
 document.addEventListener('pointerover', (event) => {
   if (document.hidden) return;
@@ -4317,16 +4346,7 @@ document.addEventListener('click', (event) => {
 
   const pickBtn = event.target.closest('[data-answer]');
   if (pickBtn) {
-    const press = previewPointer.press;
-    previewPointer.press = null;
-    const btn = answerControlBtn(pickBtn);
-    if (event.detail > 0 && btn) {
-      const key = answerControlKey(btn);
-      const blocked = press
-        ? (press.blocked || press.btn !== btn || press.key !== key)
-        : (event.pointerType !== 'touch' && previewPointer.x === event.clientX && previewPointer.y === event.clientY && previewPointer.key !== key);
-      if (blocked) return;
-    }
+    if (answerClickBlocked(event, pickBtn)) return;
     submitAnswer(pickBtn.dataset.answer, pickBtn.dataset.value, pickBtn.dataset.head || undefined);
     return;
   }

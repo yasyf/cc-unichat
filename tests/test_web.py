@@ -26386,8 +26386,7 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "const syncDecisionCardIdentity = () => {}, applyPendingCardState = () => '';",
             "const restorePreviewHandoffState = () => {}, savePreviewHandoffState = () => {};",
             "const pinBareHistoryState = () => {};",
-            "const previewPointer = { x: null, y: null, key: null, press: null };",
-            "const answerControlBtn = () => null, answerControlKey = () => null;",
+            "const answerClickBlocked = () => false;",
             "const submitted = [];",
             "const submitAnswer = (id, value, head) => { submitted.push({ id, value, head: head ?? null }); };",
             *(
@@ -37624,8 +37623,7 @@ def test_drive_shell_cached_switch_ignores_late_previous_snapshot() -> None:
             "const reconcileDecisionReceipt = () => false, maybeReload = () => false, recheckDecision = () => {};",
             "const prefetchWaitingPages = () => {}, syncDecisionCardIdentity = () => {};",
             "const applyPendingCardState = () => '', pinBareHistoryState = () => {};",
-            "const previewPointer = { x: null, y: null, key: null, press: null };",
-            "const answerControlBtn = () => null, answerControlKey = () => null;",
+            "const answerClickBlocked = () => false;",
             "const headerEl = { html: '', querySelector: () => null };",
             "const mainEl = { html: '', querySelector: () => null };",
             "let answerBtns = [];",
@@ -38217,6 +38215,8 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         b"window.addEventListener('message', (e) => {"
         b"  if (e.data && e.data.type === 'test:practice')"
         b"    parent.postMessage({ type: 'ccu:applet-practice', label: e.data.label }, '*');"
+        b"  if (e.data && e.data.type === 'test:height')"
+        b"    parent.postMessage({ type: 'ccu:applet-height', height: e.data.height }, '*');"
         b"});"
         b"parent.postMessage({ type: 'test:ready' }, '*');"
         b"</script>"
@@ -38257,6 +38257,10 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         dec_ord_order = add_dec("Pick valve order?", ["North gate", "South gate", "West gate"])
         dec_ord_stable = add_dec("Pick drip line?", ["Zone one", "Zone two", "Off"])
         dec_ord_tap = add_dec("Pick soil probe?", ["Shallow pin", "Deep pin", "Skip"])
+        dec_ord_arrow = add_dec("Pick mist fan?", ["Low fan", "Mid fan", "High fan"])
+        dec_ord_filter = add_dec("Pick potting mix?", ["Moss mix", "Fern mix", "Reed low", "Reed high", "Bark mix"])
+        dec_prev_wheel = add_dec("Pick hose loop?", ["East hose", "West hose", "South hose"])
+        dec_second_ptr = add_dec("Pick mist nozzle?", ["Fine cone", "Wide fan", "Mist bar"])
 
         def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
             if path == "/test/preview-applet.html":
@@ -38286,6 +38290,7 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
         async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+            capture_end = time.monotonic() + (picture.CHROME_SECONDS or 60) - 3.0
             tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
             session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=session)
@@ -38306,6 +38311,10 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
 
+            async def poll(expr: str, label: str, timeout: float = 5.0) -> Any:
+                budget = min(timeout, max(0.2, capture_end - time.monotonic()))
+                return await _cdp_poll(devtools, session, expr, label, timeout=budget)
+
             async def open_page(target_url: str) -> None:
                 blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
                 if loader := blank.get("loaderId"):
@@ -38325,16 +38334,16 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                     await devtools.call("Input.dispatchMouseEvent", ev, session)
                 await devtools.evaluate(raf2, session)
 
-            async def press_digit(digit: str) -> None:
-                code = ord(digit)
+            async def press_key(key: str, code: str, vk: int, text: str = "") -> None:
                 for kind in ("keyDown", "keyUp"):
-                    ev = {
+                    ev: dict[str, Any] = {
                         "type": kind,
-                        "key": digit,
-                        "code": f"Digit{digit}",
-                        "text": digit,
-                        "windowsVirtualKeyCode": code,
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
                     }
+                    if text and kind == "keyDown":
+                        ev["text"] = text
                     await devtools.call("Input.dispatchKeyEvent", ev, session)
                 await devtools.evaluate(raf2, session)
 
@@ -38386,22 +38395,12 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
             ) -> dict[str, Any]:
                 await open_page(target_url)
                 before_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{before_label}"]'
-                await _cdp_poll(
-                    devtools,
-                    session,
-                    f"Boolean(document.querySelector({json.dumps(before_sel)}))",
-                    f"{name}-{tag}-open",
-                )
+                await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-{tag}-open")
                 ax, ay = await point_for(before_sel, x_frac=before_frac)
                 await move_to(ax, ay)
                 base_writes = len(writes)
                 await change_fn()
-                await _cdp_poll(
-                    devtools,
-                    session,
-                    f"({after_cond}) && {hit_btn(ax, ay, cls, after_label)}",
-                    f"{name}-{tag}-changed",
-                )
+                await poll(f"({after_cond}) && {hit_btn(ax, ay, cls, after_label)}", f"{name}-{tag}-changed")
                 await devtools.evaluate(raf2, session)
                 await click_at(ax, ay, count=1)
                 await asyncio.sleep(0.08)
@@ -38413,14 +38412,14 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 w2, open2 = len(writes) - base_writes, daemon.state[dec_id].open
                 w_digit = w2
                 if check_digit:
-                    await press_digit("1")
+                    await press_key("1", "Digit1", ord("1"), "1")
                     await asyncio.sleep(0.05)
                     w_digit = len(writes) - base_writes
                 after_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{after_label}"]'
                 mx, my = await point_for(after_sel, x_frac=after_frac, scroll=False)
                 await move_to(mx, my)
                 await click_at(mx, my, count=1)
-                await _cdp_poll(devtools, session, saved_receipt(dec_id), f"{name}-{tag}-saved")
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
                 return {
                     "firstDelta": w1,
                     "firstOpen": open1,
@@ -38436,12 +38435,7 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
             ) -> dict[str, Any]:
                 await open_page(target_url)
                 sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{label}"]'
-                await _cdp_poll(
-                    devtools,
-                    session,
-                    f"Boolean(document.querySelector({json.dumps(sel)}))",
-                    f"{name}-{tag}-open",
-                )
+                await poll(f"Boolean(document.querySelector({json.dumps(sel)}))", f"{name}-{tag}-open")
                 sx, sy = await point_for(sel, x_frac=0.5)
                 await move_to(sx, sy)
                 before_count = int(
@@ -38452,16 +38446,14 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 add_dec(extra_title, ["Keep", "Clear"])
                 channel.flush()
                 want_count = json.dumps(str(before_count + 1))
-                await _cdp_poll(
-                    devtools,
-                    session,
+                await poll(
                     f"document.querySelector('.ds-nav-count')?.textContent?.trim() === {want_count}"
                     f" && {hit_btn(sx, sy, cls, label)}",
                     f"{name}-{tag}-redrawn",
                 )
                 await devtools.evaluate(raf2, session)
                 await click_at(sx, sy, count=1)
-                await _cdp_poll(devtools, session, saved_receipt(dec_id), f"{name}-{tag}-saved")
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
                 return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
 
             async def check_fresh_tap(
@@ -38470,19 +38462,12 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
                 await open_page(target_url)
                 sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{label}"]'
-                await _cdp_poll(
-                    devtools,
-                    session,
-                    f"Boolean(document.querySelector({json.dumps(sel)}))",
-                    f"{name}-{tag}-open",
-                )
+                await poll(f"Boolean(document.querySelector({json.dumps(sel)}))", f"{name}-{tag}-open")
                 tx, ty = await point_for(sel, x_frac=0.5)
                 await move_to(tx, ty)
                 daemon.submit("decide", d1, {"replaces": dec_id, "doc": doc_with(new_title, options, options[0])})
                 channel.flush()
-                await _cdp_poll(
-                    devtools,
-                    session,
+                await poll(
                     f"document.querySelector('.ds-question')?.textContent?.trim() === {json.dumps(new_title)}"
                     f" && {hit_btn(tx, ty, cls, label)}",
                     f"{name}-{tag}-changed",
@@ -38492,9 +38477,139 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                     "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session
                 )
                 await _cdp_touch(devtools, session, tx, ty)
-                await _cdp_poll(devtools, session, saved_receipt(dec_id), f"{name}-{tag}-saved")
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
                 await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": False}, session)
                 return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def check_local_pick(
+                dec_id: str, before_label: str, after_label: str, act_fn: Callable[[], Awaitable[None]], tag: str
+            ) -> dict[str, Any]:
+                await open_page(ordinary_url(dec_id))
+                before_sel = f'button.ds-pick-btn[data-answer="{dec_id}"][data-value="{before_label}"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-{tag}-open")
+                px, py = await point_for(before_sel, x_frac=0.35)
+                await move_to(px, py)
+                await act_fn()
+                await poll(hit_btn(px, py, "ds-pick-btn", after_label), f"{name}-{tag}-selected")
+                await devtools.evaluate(raf2, session)
+                await click_at(px, py, count=1)
+                await poll(saved_receipt(dec_id), f"{name}-{tag}-saved")
+                return {"answer": daemon.state[dec_id].answer, "open": daemon.state[dec_id].open}
+
+            async def check_wheel_click() -> dict[str, Any]:
+                await open_page(preview_url(dec_prev_wheel))
+                sel = f'button.preview-choice[data-answer="{dec_prev_wheel}"][data-value="East hose"]'
+                await poll(
+                    f"window.__appletReady && Boolean(document.querySelector({json.dumps(sel)}))",
+                    f"{name}-wheel-open",
+                )
+                await devtools.evaluate(
+                    "document.querySelector('iframe.applet-frame').contentWindow"
+                    ".postMessage({ type: 'test:height', height: 700 }, '*')",
+                    session,
+                )
+                await poll(
+                    "document.querySelector('iframe.applet-frame')?.style.height === '700px'",
+                    f"{name}-wheel-tall",
+                )
+                wx, wy, dy, missed_before = await devtools.evaluate(
+                    f"""(async () => {{
+                      window.scrollTo(0, document.documentElement.scrollHeight);
+                      await {raf2};
+                      const btn = document.querySelector({json.dumps(sel)});
+                      const head = document.querySelector('.applet-answer-head');
+                      const rb = btn.getBoundingClientRect();
+                      const rh = head.getBoundingClientRect();
+                      const wx = rb.left + rb.width / 2;
+                      const wy = rb.top + rb.height / 2;
+                      const dy = Math.round(wy - (rh.top + rh.height / 2));
+                      window.scrollTo(0, Math.max(0, window.scrollY - dy));
+                      await {raf2};
+                      const hit = document.elementFromPoint(wx, wy)?.closest('button.preview-choice[data-answer]');
+                      return [wx, wy, dy, hit === null];
+                    }})()""",
+                    session,
+                )
+                await move_to(float(wx), float(wy))
+                wheel_ev = {"type": "mouseWheel", "x": float(wx), "y": float(wy), "deltaX": 0, "deltaY": int(dy) + 40}
+                await devtools.call("Input.dispatchMouseEvent", wheel_ev, session)
+                await poll(hit_btn(float(wx), float(wy), "preview-choice", "East hose"), f"{name}-wheel-hit")
+                await devtools.evaluate(raf2, session)
+                await click_at(float(wx), float(wy), count=1)
+                await poll(saved_receipt(dec_prev_wheel), f"{name}-wheel-saved")
+                return {
+                    "missedBefore": bool(missed_before),
+                    "answer": daemon.state[dec_prev_wheel].answer,
+                    "open": daemon.state[dec_prev_wheel].open,
+                }
+
+            async def check_second_pointer() -> dict[str, Any]:
+                await open_page(preview_url(dec_second_ptr))
+                before_sel = f'button.preview-choice[data-answer="{dec_second_ptr}"][data-value="Fine cone"]'
+                await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-ptr2-open")
+                ax, ay = await point_for(before_sel, x_frac=0.35)
+                await move_to(ax, ay)
+                base_writes = len(writes)
+                daemon.submit(
+                    "decide",
+                    d1,
+                    {
+                        "replaces": dec_second_ptr,
+                        "doc": doc_with("Pick mist nozzle?", ["Wide fan", "Fine cone", "Mist bar"], "Wide fan"),
+                    },
+                )
+                channel.flush()
+                await poll(hit_btn(ax, ay, "preview-choice", "Wide fan"), f"{name}-ptr2-changed")
+                await devtools.evaluate(raf2, session)
+                wide_sel = f'button.preview-choice[data-answer="{dec_second_ptr}"][data-value="Wide fan"]'
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": ax, "y": ay, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(
+                    f"document.querySelector({json.dumps(wide_sel)}).dispatchEvent("
+                    f"new PointerEvent('pointerdown', {{ pointerId: 99, pointerType: 'touch', button: 0,"
+                    f" clientX: {ax}, clientY: {ay}, bubbles: true }}))",
+                    session,
+                )
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": ax, "y": ay, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await asyncio.sleep(0.08)
+                await devtools.evaluate(raf2, session)
+                w1, open1 = len(writes) - base_writes, daemon.state[dec_second_ptr].open
+                mx, my = await point_for(wide_sel, x_frac=0.65, scroll=False)
+                await move_to(mx, my)
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": mx, "y": my, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await devtools.evaluate(
+                    f"(() => {{"
+                    f"  document.querySelector({json.dumps(before_sel)}).dispatchEvent("
+                    f"    new PointerEvent('pointerdown', {{ pointerId: 99, pointerType: 'touch', button: 0,"
+                    f"      bubbles: true }}));"
+                    f"  document.dispatchEvent(new PointerEvent('pointercancel', {{"
+                    f"    pointerId: 98, pointerType: 'touch', bubbles: true }}));"
+                    f"}})()",
+                    session,
+                )
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": mx, "y": my, "button": "left", "clickCount": 1},
+                    session,
+                )
+                await poll(saved_receipt(dec_second_ptr), f"{name}-ptr2-saved")
+                return {
+                    "blockedDelta": w1,
+                    "blockedOpen": open1,
+                    "answer": daemon.state[dec_second_ptr].answer,
+                    "open": daemon.state[dec_second_ptr].open,
+                }
 
             async def do_reorder() -> None:
                 daemon.submit(
@@ -38530,9 +38645,7 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 channel.flush()
 
             async def do_seven() -> None:
-                await _cdp_poll(
-                    devtools,
-                    session,
+                await poll(
                     "window.__appletReady"
                     " && document.querySelectorAll('.preview-spotlight .preview-choice').length === 1",
                     f"{name}-seven-ready",
@@ -38564,6 +38677,14 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                     },
                 )
                 channel.flush()
+
+            async def do_ord_arrow() -> None:
+                await press_key("ArrowDown", "ArrowDown", 40)
+
+            async def do_ord_filter() -> None:
+                await press_key("/", "Slash", 191, "/")
+                for ch in "reed":
+                    await press_key(ch, f"Key{ch.upper()}", ord(ch.upper()), ch)
 
             prev_reorder = await check_changed(
                 dec_reorder, url, "preview-choice", "Dawn mist", "Noon purge", do_reorder, "true", "prev-reorder"
@@ -38656,6 +38777,10 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 ["Shallow pin", "Deep pin", "Skip"],
                 "ord-tap",
             )
+            ord_arrow = await check_local_pick(dec_ord_arrow, "Low fan", "Mid fan", do_ord_arrow, "ord-arrow")
+            ord_filter = await check_local_pick(dec_ord_filter, "Moss mix", "Reed low", do_ord_filter, "ord-filter")
+            prev_wheel = await check_wheel_click()
+            second_ptr = await check_second_pointer()
 
             results[name] = {
                 "ids": {
@@ -38669,6 +38794,10 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                     "ordStable": dec_ord_stable,
                     "prevTap": dec_prev_tap,
                     "ordTap": dec_ord_tap,
+                    "ordArrow": dec_ord_arrow,
+                    "ordFilter": dec_ord_filter,
+                    "prevWheel": dec_prev_wheel,
+                    "secondPtr": dec_second_ptr,
                 },
                 "changed": {
                     "prevReorder": prev_reorder,
@@ -38678,8 +38807,15 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                     "ordQ": ord_q,
                     "ordOrder": ord_order,
                 },
-                "unchanged": {"prevStable": prev_stable, "ordStable": ord_stable},
+                "unchanged": {
+                    "prevStable": prev_stable,
+                    "ordStable": ord_stable,
+                    "ordArrow": ord_arrow,
+                    "ordFilter": ord_filter,
+                    "prevWheel": prev_wheel,
+                },
                 "freshTap": {"prevTap": prev_tap, "ordTap": ord_tap},
+                "secondPtr": second_ptr,
                 "writes": [(w["action"], w["value"]) for w in writes],
             }
             return json.dumps(results[name]), b""
@@ -38727,11 +38863,20 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         assert got["unchanged"] == {
             "prevStable": {"answer": "Every hour", "open": False},
             "ordStable": {"answer": "Zone one", "open": False},
+            "ordArrow": {"answer": "Mid fan", "open": False},
+            "ordFilter": {"answer": "Reed low", "open": False},
+            "prevWheel": {"missedBefore": True, "answer": "East hose", "open": False},
         }, (name, got["unchanged"])
         assert got["freshTap"] == {
             "prevTap": {"answer": "Half mesh", "open": False},
             "ordTap": {"answer": "Shallow pin", "open": False},
         }, (name, got["freshTap"])
+        assert got["secondPtr"] == {
+            "blockedDelta": 0,
+            "blockedOpen": True,
+            "answer": "Wide fan",
+            "open": False,
+        }, (name, got["secondPtr"])
         assert got["writes"] == [
             (f"answer:{ids['reorder']}", "Noon purge"),
             (f"answer:{ids['prevOrder']}", "Pine mist"),
@@ -38743,4 +38888,8 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
             (f"answer:{ids['ordStable']}", "Zone one"),
             (f"answer:{ids['prevTap']}", "Half mesh"),
             (f"answer:{ids['ordTap']}", "Shallow pin"),
+            (f"answer:{ids['ordArrow']}", "Mid fan"),
+            (f"answer:{ids['ordFilter']}", "Reed low"),
+            (f"answer:{ids['prevWheel']}", "East hose"),
+            (f"answer:{ids['secondPtr']}", "Wide fan"),
         ], (name, got["writes"])
