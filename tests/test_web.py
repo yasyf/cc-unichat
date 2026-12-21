@@ -14588,7 +14588,7 @@ async def test_classic_open_decision_links_missing_cards_and_stream_focus(
         "connected": True,
         "hasListHead": True,
         "hasTableWrap": False,
-        "storyTableCount": 0,
+        "storyTableCount": 1,
         "storyTableBelowChoices": True,
         "factCount": 5,
         "factsOutsideAnswer": True,
