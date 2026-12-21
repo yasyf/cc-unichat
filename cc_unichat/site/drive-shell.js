@@ -2241,10 +2241,20 @@ function renderInline(text, lead = null, refsOnly = false) {
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) || citationOf(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
-    const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : '';
-    if (!parsed && refsOnly) return '';
-    const html = parsed
-      ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}">${esc(label)}</a>`
+    let extHref = '';
+    if (!parsed) {
+      const candidate = view?.links?.[target] ?? target;
+      if (typeof candidate === 'string' && /^https:\/\//i.test(candidate)) {
+        try {
+          const url = new URL(candidate);
+          if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) extHref = url.href;
+        } catch {}
+      }
+    }
+    const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : extHref;
+    if (!href && refsOnly) return '';
+    const html = href && label
+      ? `<a class="ds-evidence-link" data-key="${esc(lead ? nextKey('lead-link', lead.id, href, label) : nextKey('evidence-link', href, label))}" href="${esc(href)}"${extHref ? ' target="_blank" rel="noopener noreferrer"' : ''}>${esc(label)}</a>`
       : esc(label);
     tokens.push(html);
     return `\u0000${tokens.length - 1}\u0000`;
@@ -4182,7 +4192,7 @@ document.addEventListener('click', (event) => {
   }
   const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
   if (evidenceLink) {
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0 || evidenceLink.target === '_blank') return;
     const hash = evidenceLink.hash;
     if (hash.startsWith('#/')) {
       event.preventDefault();

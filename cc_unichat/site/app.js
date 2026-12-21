@@ -144,6 +144,97 @@ const scheduleUndoExpiry = () => {
 const runOf = (id) => { const r = view?.runs?.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
 const pageOf = (id) => { const p = view?.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
 const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance || p.has_blocks || p.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(rid) || b.items?.includes(did))))));
+const isOpenDecision = (id, page = null) => {
+  if (!id) return false;
+  const dec = decisionOf(id);
+  if (receipts.get(id)?.undone) return true;
+  if (dec) return Boolean(dec.open);
+  const rows = Object.values(page?.rows ?? {}).flatMap((r) => r?.decisions ?? []);
+  const row = rows.find((d) => d.id === id || d.card === id);
+  return Boolean(row && row.open !== false && !row.answered && !row.closed);
+};
+const safeTryHref = (raw) => {
+  if (typeof raw !== 'string') return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) return url.href;
+  } catch {}
+  return null;
+};
+const parseTryLine = (line) => {
+  const m = String(line ?? '').trim().match(/^\{(https:\/\/[^|{}\s]+)\|([^{}]+)\}$/);
+  if (!m) return null;
+  const label = m[2].trim();
+  const href = /^Try\b/i.test(label) ? safeTryHref(m[1]) : null;
+  return href ? { href, label } : null;
+};
+const extractTryLead = (blocks, match = null) => {
+  const out = [];
+  let found = null;
+  let checkedText = false;
+  let seenOptions = false;
+  for (const b of blocks ?? []) {
+    if (!b) continue;
+    if (b.kind === 'options') { seenOptions = true; out.push(b); continue; }
+    if (!found && b.kind === 'text' && String(b.text ?? '').trim()) {
+      const lines = String(b.text).split(/\r?\n/);
+      const firstIdx = lines.findIndex((l) => l.trim());
+      const firstTry = firstIdx >= 0 ? parseTryLine(lines[firstIdx]) : null;
+      const wholeTry = !checkedText || !seenOptions ? parseTryLine(b.text) : null;
+      const hit = !checkedText ? firstTry : wholeTry;
+      checkedText = true;
+      if (hit && (!match || (hit.href === match.href && hit.label === match.label))) {
+        found = hit;
+        const restLines = wholeTry ? [] : [...lines.slice(0, firstIdx), ...lines.slice(firstIdx + 1)];
+        if (restLines.some((l) => l.trim())) out.push({ ...b, text: restLines.join('\n') });
+        continue;
+      }
+    }
+    out.push(b);
+  }
+  return { tryLink: found, blocks: out };
+};
+const cellText = (cell) => (typeof cell === 'string' ? cell : String(cell?.text ?? ''));
+const rowCells = (row) => (Array.isArray(row) ? row : Array.isArray(row?.cells) ? row.cells : []);
+const choiceText = (text) => esc(String(text ?? '').trim())
+  .replace(/\{[^{}|]+\|([^{}]+)\}/g, '$1')
+  .replace(/!?\[([^\]]+)\]\(([^\s)]+)\)/g, '$1')
+  .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  .replace(/\r?\n+/g, ' · ');
+const tableDigest = (b) => (b?.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)
+  ? JSON.stringify([b.columns.map(cellText), b.rows.map((r) => rowCells(r).map(cellText))])
+  : '');
+const matchLabelTable = (options, optBlock, cardBlocks, pageBlocks = []) => {
+  if (!options?.length) return null;
+  const authored = options.some((lbl) => {
+    const o = optBlock?.options?.find((x) => x.label === lbl);
+    return Boolean(o?.detail?.trim() || o?.cost?.trim());
+  });
+  if (authored) return null;
+  const candidates = [
+    ...(cardBlocks ?? []).map((block) => ({ source: 'card', block })),
+    ...(pageBlocks ?? []).map((block) => ({ source: 'page', block })),
+  ].filter(({ block: b }) => b?.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows) && b.columns.length >= 2 && b.columns.length <= 5 && b.rows.length >= 2);
+  for (const cand of candidates) {
+    const { block: b, source } = cand;
+    if (b.rows.length > Math.max(options.length + 1, 6)) continue;
+    const byLabel = new Map();
+    const cols = b.columns.slice(1).map((c) => plainLabel(cellText(c)));
+    let valid = true;
+    for (const row of b.rows) {
+      const cells = rowCells(row);
+      const key = plainLabel(cellText(cells[0])).toLowerCase();
+      const opt = options.find((lbl) => plainLabel(lbl).toLowerCase() === key);
+      if (!opt || byLabel.has(opt)) { valid = false; break; }
+      const facts = cols.map((col, idx) => ({ col, val: cellText(cells[idx + 1]).trim() })).filter((f) => f.val);
+      byLabel.set(opt, facts);
+    }
+    if (valid && byLabel.size >= 2) return { kind: 'rows', byLabel, block: b, source, digest: tableDigest(b) };
+  }
+  const fallback = candidates.find(({ block: b }) => b.rows.length <= 5 && b.columns.length <= 4);
+  return fallback ? { kind: 'table', block: fallback.block, source: fallback.source, digest: tableDigest(fallback.block) } : null;
+};
 const openPageId = () => {
   if (!view) return null;
   if (route.page === 'page') return route.id || null;
@@ -1130,6 +1221,7 @@ function renderHostedCard(card) {
 }
 
 const CC_PAGE_STYLE = `
+.cc-page-head:empty{display:none}
 .cc-visual-failed,.cc-visual-loading{margin:0;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:8px;background:#fafbf9;color:var(--cc-muted,#747e79);font-size:12px}
 .cc-hosted-visual{display:grid;gap:8px;max-width:100%;min-width:0}
 .cc-visual-frame{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fcfdfb;padding:10px}
@@ -1927,7 +2019,7 @@ function actionReceipt(id) {
   return `<div class="item-receipt ${cls}" data-key="receipt-${esc(id)}" role="status">${text}</div>`;
 }
 
-function choices(item) {
+function choices(item, tableMatch = null) {
   const decision = decisionOf(item.id);
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options ?? decision?.options ?? [];
@@ -1941,11 +2033,16 @@ function choices(item) {
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
+  const tableHtml = tableMatch?.kind === 'table'
+    ? `<div class="choice-table-wrap"><table class="choice-table"><thead><tr>${tableMatch.block.columns.map((c) => `<th>${choiceText(cellText(c))}</th>`).join('')}</tr></thead><tbody>${tableMatch.block.rows.map((r) => `<tr>${rowCells(r).map((cell) => `<td>${choiceText(cellText(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+    : '';
+  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div>${tableHtml}<div class="choices">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
+    const facts = tableMatch?.kind === 'rows' ? tableMatch.byLabel.get(label) : null;
+    const factsHtml = facts?.length ? `<span class="choice-facts">${facts.map((f) => `<span class="choice-fact">${f.col ? `<strong>${esc(f.col)}:</strong> ` : ''}${choiceText(f.val)}</span>`).join('')}</span>` : '';
+    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><span class="choice-end">${closed ? '' : '<span class="choice-pick">Pick</span>'}${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${factsHtml}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -1985,9 +2082,28 @@ function focusCard(item, embedded = false) {
     const foot = !full || runs.length ? `<div class="pr-focus-foot">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div>` : '';
     return `<div class="pr-focus ${item.rank === 0 ? 'incident-card' : ''}" data-key="card-${esc(cardId)}">${head}${prCardPage(change, `pr-focus-${cardId}`, decision, item)}${undo}${actionReceipt(`ask:${cardId}`)}${foot}${thread(item.id, cardHeading, { composer: false })}</div>`;
   }
-  const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
+  const open = isOpenDecision(item.id);
+  const rawBlocks = decision?.doc && full
+    ? decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`)))
+    : (decision?.doc?.blocks ?? []);
+  const decPage = full ? pageOf(`page-${item.id}`) : null;
+  const pageBlocks = (decPage?.blocks ?? []).filter((b) => b.kind !== 'cards');
+  const cardLead = open ? extractTryLead(rawBlocks) : { tryLink: null, blocks: rawBlocks };
+  const tryLink = cardLead.tryLink ?? (open ? extractTryLead(pageBlocks).tryLink : null);
+  const optBlock = rawBlocks.find((b) => b.kind === 'options');
+  const opts = item.options ?? decision?.options ?? [];
+  const tableMatch = open ? matchLabelTable(opts, optBlock, cardLead.blocks, pageBlocks) : null;
+  const storyBlocks = tableMatch?.source === 'card'
+    ? cardLead.blocks.filter((b) => b !== tableMatch.block)
+    : cardLead.blocks;
+  const doc = decision?.doc ? { ...decision.doc, blocks: storyBlocks } : decision?.doc;
+  const practiceHtml = tryLink
+    ? `<div class="decision-practice" data-key="practice-${esc(item.id)}"><a class="try-link" href="${esc(tryLink.href)}" target="_blank" rel="noopener noreferrer">${esc(tryLink.label)}</a></div>`
+    : '';
   const cardHeading = full ? (decision?.doc?.title || item.title) : '';
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
+  const reasonHtml = `<div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>`;
+  const bottomHtml = !full || runs.length ? `<div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div>` : '';
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''} ${open ? 'open-decision-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}>${practiceHtml}${choices(item, tableMatch)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div>${reasonHtml}${bottomHtml}</div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
 }
 
 function activeQueueAsks() {
@@ -3113,8 +3229,9 @@ function itemHTML() {
       return '<div class="empty-state"><h2>Loading…</h2></div>';
     }
     const decId = pageDecisionId(data);
+    const openDec = Boolean(decId && isOpenDecision(decId, data));
     const askLine = data.ask ? `<p class="page-ask">${data.ask.title === pageLabel(data) ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(headingCase(data.ask.title)))}`}</p>` : '';
-    return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(data.id)}" data-preserve></cc-page>${decId ? thread(decId, item.title) : ''}</div>`;
+    return `<div class="generated-page${openDec ? ' decision-page-open' : ''}">${openDec ? '' : askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(data.id)}" data-preserve></cc-page>${openDec ? askLine : ''}${decId ? thread(decId, item.title) : ''}</div>`;
   }
   if (item.kind === 'Decision') {
     if (data.page) {
@@ -3124,8 +3241,9 @@ function itemHTML() {
         if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
         return '<div class="empty-state"><h2>Loading…</h2></div>';
       }
+      const openDec = isOpenDecision(route.id, page);
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === pageLabel(page) ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
-      return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id, item.title)}</div>`;
+      return `<div class="generated-page${openDec ? ' decision-page-open' : ''}">${openDec ? '' : askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${openDec ? askLine : ''}${thread(route.id, item.title)}</div>`;
     }
     const decId = data.id || route.id;
     const queue = view.queue.find((q) => q.id === decId || q.id === route.id) ?? { ...data, id: decId, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
@@ -3208,7 +3326,7 @@ function pageDecisionId(page) {
 }
 
 function renderPage() {
-  let title, eyebrow, subtitle, html, titleTip = '';
+  let title, eyebrow, subtitle, html, titleTip = '', openDecisionPage = false;
   docs.clear();
   const liveRuns = view.runs.filter((r) => r.live);
   const heldRuns = view.runs.filter((r) => r.status === 'held');
@@ -3250,9 +3368,11 @@ function renderPage() {
     if (page?.rows) {
       const decId = pageDecisionId(page);
       if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
+      const openDec = Boolean(decId && isOpenDecision(decId, page));
+      openDecisionPage = openDec;
       title = pageLabel(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
-      html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId, title) : ''}</div>`;
+      html = `<div class="generated-page${openDec ? ' decision-page-open' : ''}">${openDec ? '' : askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${openDec ? askLine : ''}${decId ? thread(decId, title) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
       fetchItem(route.id);
       if (route.id.startsWith('page-dec-') && !decisionOf(route.id.slice(5)) && fetchedItems.get(route.id.slice(5)) !== false) fetchItem(route.id.slice(5));
@@ -3268,6 +3388,11 @@ function renderPage() {
     const raw = item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
     const isPr = item?.kind === 'Pull request';
     const isJev = ['Ask', 'Task', 'Run'].includes(item?.kind);
+    if (item?.kind === 'Decision') openDecisionPage = isOpenDecision(item.data.id || route.id, item.data.page);
+    else if (item?.kind === 'Page') {
+      const decId = pageDecisionId(item.data);
+      openDecisionPage = Boolean(decId && isOpenDecision(decId, item.data));
+    }
     title = isPr ? formatPrTitle(raw) : isJev ? headingCase(raw) : raw;
     titleTip = isPr ? plainLabel(raw) : '';
     eyebrow = item?.kind ?? (loading ? guessKind(route.id) : 'History');
@@ -3281,6 +3406,7 @@ function renderPage() {
   document.title = route.page === 'item' ? title : title || eyebrow;
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
+  $('.workspace').classList.toggle('open-decision-page', openDecisionPage);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
   patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
@@ -3323,7 +3449,7 @@ function renderCcPages() {
       if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
       return;
     }
-    const blocks = (page.blocks ?? [])
+    let blocks = (page.blocks ?? [])
       .filter((b) => !(decided && b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))
       .map((b) => {
         if (b.kind !== 'tasks' || b.text || b.tasks?.length) return b;
@@ -3344,9 +3470,45 @@ function renderCcPages() {
     const listed = pageDec ? view.listed?.find((p) => p.id === page.id) : null;
     const settled = listed?.answer ? answeredText(listed.answer, listed.answered_at ?? listed.closed_at, true) : (listed?.closed ?? null);
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
-    const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
+    const isPageView = Boolean(route.page === 'page' || archivedDecPage || itemPage);
+    const openPageDec = Boolean(pageDec && isOpenDecision(pageDec, page));
+    if (openPageDec) {
+      const dec = decisionOf(pageDec);
+      const cardRaw = (dec?.doc?.blocks ?? []).filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${pageDec}|`)));
+      const cardLead = extractTryLead(cardRaw);
+      const cardsBlock = isPageView ? blocks.find((b) => b.kind === 'cards' && (b.items?.includes(pageDec) || !b.items?.length)) : null;
+      let restBlocks = cardsBlock ? blocks.filter((b) => b !== cardsBlock) : blocks;
+      const pageLead = extractTryLead(restBlocks, cardLead.tryLink);
+      if (pageLead.tryLink) restBlocks = pageLead.blocks;
+      const tableMatch = matchLabelTable(dec?.options ?? [], cardRaw.find((b) => b.kind === 'options'), cardLead.blocks, restBlocks);
+      if (tableMatch) {
+        restBlocks = restBlocks.filter((b) => b !== tableMatch.block && tableDigest(b) !== tableMatch.digest);
+      }
+      if (isPageView && cardsBlock) {
+        const belowHead = [];
+        if (page.summary) belowHead.push({ id: `${page.id}-summary`, kind: 'text', text: page.summary });
+        if (glance) {
+          const parts = [
+            glance.changed ? `**What changed:** ${glance.changed}` : '',
+            glance.next ? `**Next:** ${glance.next}${glance.why ? ` — ${glance.why}` : ''}` : '',
+          ].filter(Boolean);
+          belowHead.push({
+            id: `${page.id}-glance`,
+            kind: 'callout',
+            tone: glance.tone || 'plain',
+            title: glance.status || 'Status',
+            text: parts.join('\n\n') || glance.status || '',
+          });
+        }
+        blocks = [cardsBlock, ...belowHead, ...restBlocks];
+      } else {
+        blocks = restBlocks;
+      }
+    }
+    const deferHead = openPageDec && isPageView;
+    const doc = { title: pageLabel(page), ...(!deferHead && page.summary ? { summary: page.summary } : {}), ...(!deferHead && glance ? { glance } : {}), blocks };
     const rowsMap = { all: { runs: runsAll }, ...headingPageRows(page.rows) };
-    syncCcPage($(route.page === 'page' || archivedDecPage || itemPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
+    syncCcPage($(isPageView ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
   }
   if (route.page !== 'item' || !item) return;
