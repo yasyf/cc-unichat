@@ -145,7 +145,7 @@ async def test_implement_start_sends_model_env_rules_streams_sse_prices_gemini_a
             case ("POST", "/v1/agents"):
                 body = json.loads(req.content)
                 assert set(body) == {"prompt", "model", "env", "name", "agentId"}
-                assert body["name"] == "run-1 fix bug" and body["agentId"].startswith("bc-")
+                assert body["name"] == f"change-{body['agentId'][3:11]}" and body["agentId"].startswith("bc-")
                 assert body["model"] == {
                     "id": "gemini-4-neon",
                     "params": [{"id": "reasoning_effort", "value": "xhigh"}],
@@ -906,7 +906,7 @@ async def test_cursor_create_timeout_adopts_existing_agent_and_records_reported_
     kind, subject, data = await run.start("5.0", eff, state)
     assert (kind, subject) == ("run.started", "run-1")
     assert data["host"] == f"{CURSOR}:{created['id']}"
-    assert created["name"] == "run-1 fix bug"
+    assert created["name"] == f"change-{created['id'][3:11]}"
     assert [(r.method, r.url.path) for r in seen] == [
         ("POST", "/v1/agents"),
         ("GET", f"/v1/agents/{created['id']}"),

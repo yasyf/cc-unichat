@@ -1143,7 +1143,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     named, slug = target.config.get("cursor_env"), task.repo.strip().lower()
                     res = await client.agent(want) if unstarted else None
                     if res is None:
-                        cached, run_name = not named and slug in hosts.CURSOR_ENVS, f"{data['run']} {task.brief}"
+                        cached, run_name = not named and slug in hosts.CURSOR_ENVS, f"change-{want[3:11]}"
                         env = {"type": "cloud", "name": named} if named else await client.environment(task.repo)
                         guard_stopped(state, cur)
                         try:
