@@ -13433,6 +13433,106 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
         },
     )
 
+    try_three = "https://demo.example.test/buoy-schedule"
+    buoy_columns = [
+        "Routing policy",
+        "Primary beacon delivery window",
+        "Monthly radio relay budget",
+        "Operational tradeoff and storm caveat",
+    ]
+    buoy_rows = [
+        [
+            "Harbor continuous stream",
+            "Continuous 10-second buoy readings",
+            "$145/mo dedicated beacon",
+            "Drains winter solar battery packs after four overcast coastal nights",
+        ],
+        [
+            "Inner basin five-minute",
+            "Five-minute wave and wind feed",
+            "$92/mo coastal relay",
+            "Misses brief squall spikes between scheduled sensor packets",
+        ],
+        [
+            "Breakwater quarter-hour",
+            "Quarter-hour swell digest",
+            "$48/mo shared band",
+            "Delays sudden gust alerts up to fifteen minutes in calm fog",
+        ],
+        [
+            "Channel half-hour pulse",
+            "Half-hour tide and drift batch",
+            "$31/mo shared band",
+            "Too slow for ferry captains tracking rapid ebb tide reversals",
+        ],
+        [
+            "Outer reef hourly",
+            "Hourly summary beacon log",
+            "$19/mo low band",
+            "Smooths out short storm gusts and hides rapid pressure drops",
+        ],
+        [
+            "Tide-change burst upload",
+            "Slack-water event uploads",
+            "$24/mo metered",
+            "Leaves multi-hour blind gaps during steady mid-tide currents",
+        ],
+        [
+            "Threshold alert-only relay",
+            "Alerts past 25-knot wind",
+            "$11/mo burst",
+            "Silent in calm weather so failed buoys stay unnoticed overnight",
+        ],
+        [
+            "Dockside nightly offload",
+            "Nightly sync",
+            "$7 dock",
+            "No daytime visibility at dock",
+        ],
+    ]
+    daemon.submit(
+        "decide",
+        drive,
+        {
+            "doc": {
+                "title": "Which buoy telemetry schedule should harbor monitors adopt?",
+                "blocks": [
+                    {"kind": "text", "text": f"{{{try_three}|Try the buoy schedule preview}}"},
+                    {
+                        "kind": "options",
+                        "recommended": "Breakwater quarter-hour",
+                        "reason": "Keeps swell alerts timely without draining winter batteries",
+                        "options": [{"label": row[0]} for row in buoy_rows],
+                    },
+                ],
+            }
+        },
+    )
+    dec_three = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-harbor-station",
+        {
+            "page": f"page-{dec_three}",
+            "title": "Buoy telemetry comparison",
+            "summary": "Eight harbor relay schedules trade battery life against wave alert delay.",
+            "glance": {
+                "tone": "warn",
+                "status": "Waiting on telemetry schedule",
+                "changed": "Outer buoys switched to winter solar mode",
+                "next": "Push chosen schedule before dusk",
+                "why": "Battery reserve drops next storm",
+            },
+            "blocks": [
+                {"kind": "table", "columns": buoy_columns, "rows": buoy_rows},
+                {
+                    "kind": "text",
+                    "text": "Full winter battery logs: overcast coastal stretches halve daily solar recharge.",
+                },
+            ],
+        },
+    )
+
     channel, writes = web.Web(daemon), []
     orig_stream = channel.stream
     orig_act = channel.act
@@ -13500,6 +13600,12 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                 f"""(() => {{
                   const h1 = document.querySelector('#page-heading h1');
                   const tryLink = document.querySelector('a.try-link');
+                  const callHeading = document.querySelector('.call-heading');
+                  const callCount = document.querySelector('.call-count');
+                  const callSave = document.querySelector('.call-save-note');
+                  const listHead = document.querySelector('.choice-list-head');
+                  const colLabel = document.querySelector('.choice-col-label');
+                  const fullNote = document.querySelector('.choice-full-note');
                   const btns = [...document.querySelectorAll('.choice[data-answer="{dec_id}"]')];
                   const reason = document.querySelector('.card-reason');
                   const ask = document.querySelector('.page-ask');
@@ -13517,8 +13623,28 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                     const r = el.getBoundingClientRect();
                     return {{ top: Math.round(r.top), bottom: Math.round(r.bottom), left: Math.round(r.left), right: Math.round(r.right) }};
                   }};
+                  const deepAt = (x, y) => {{
+                    let hit = document.elementFromPoint(x, y);
+                    while (hit?.shadowRoot) {{
+                      const inner = hit.shadowRoot.elementFromPoint(x, y);
+                      if (!inner || inner === hit) break;
+                      hit = inner;
+                    }}
+                    return hit;
+                  }};
+                  const isClipped = (el) => {{
+                    if (!el) return false;
+                    const st = getComputedStyle(el);
+                    return el.scrollWidth > el.clientWidth + 2 || st.overflowX === 'hidden' || st.textOverflow === 'ellipsis';
+                  }};
+                  const fullTables = [
+                    ...(sr?.querySelectorAll('table') ?? []),
+                    ...(document.querySelector('.card-story cc-page')?.shadowRoot?.querySelectorAll('table') ?? []),
+                  ];
+                  const fullTable = fullTables[0] ?? null;
                   return {{
                     overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+                    scrollY: Math.round(window.scrollY),
                     h1Text: h1?.textContent?.trim() ?? '',
                     h1Rect: rect(h1),
                     tryTag: tryLink?.tagName ?? null,
@@ -13534,18 +13660,53 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                       && !tryLink.closest('.choices')
                       && (tryStyle.borderStyle !== pickStyle.borderStyle || tryStyle.backgroundColor !== pickStyle.backgroundColor)
                     ),
-                    choices: btns.map((b) => ({{
-                      value: b.dataset.value,
-                      label: b.querySelector('.choice-label')?.textContent?.trim() ?? '',
-                      pickBadge: b.querySelector('.choice-pick')?.textContent?.trim() ?? '',
-                      detail: b.querySelector('.choice-detail')?.textContent?.trim() ?? '',
-                      cost: b.querySelector('.choice-cost')?.textContent?.trim() ?? '',
-                      facts: [...b.querySelectorAll('.choice-fact')].map((f) => f.textContent.trim()),
-                      rect: rect(b),
-                    }})),
+                    callCountText: callCount?.textContent?.trim() ?? '',
+                    callSaveText: callSave?.textContent?.trim() ?? '',
+                    callHeadingRect: rect(callHeading),
+                    listHeadCol: colLabel?.textContent?.trim() ?? '',
+                    listHeadNote: fullNote?.textContent?.trim() ?? '',
+                    listHeadRect: rect(listHead),
+                    choices: btns.map((b) => {{
+                      const r = b.getBoundingClientRect();
+                      const hitEl = r.width > 0 && r.height > 0 ? deepAt(r.left + r.width / 2, r.top + r.height / 2) : null;
+                      const labelEl = b.querySelector('.choice-label');
+                      const factEls = [...b.querySelectorAll('.choice-fact')];
+                      const recEl = b.querySelector('.recommendation');
+                      const recStyle = recEl ? getComputedStyle(recEl) : null;
+                      return {{
+                        value: b.dataset.value,
+                        disabled: b.disabled,
+                        label: labelEl?.textContent?.trim() ?? '',
+                        pickBadge: b.querySelector('.choice-pick')?.textContent?.trim() ?? '',
+                        recommended: b.classList.contains('recommended'),
+                        recText: recEl?.textContent?.trim() ?? '',
+                        recDistinctFromTry: Boolean(
+                          recEl && tryLink
+                          && recEl.tagName !== 'A'
+                          && !recEl.closest('a')
+                          && recEl.closest('button.choice') === b
+                          && (recStyle.color !== tryStyle.color || getComputedStyle(b).borderStyle !== tryStyle.borderStyle)
+                        ),
+                        detail: b.querySelector('.choice-detail')?.textContent?.trim() ?? '',
+                        cost: b.querySelector('.choice-cost')?.textContent?.trim() ?? '',
+                        facts: factEls.map((f) => f.textContent.trim()),
+                        rect: rect(b),
+                        hit: Boolean(hitEl && b.contains(hitEl)),
+                        clipped: isClipped(labelEl) || factEls.some(isClipped),
+                        labelFontPx: labelEl ? parseFloat(getComputedStyle(labelEl).fontSize) : 0,
+                        factFontPx: factEls[0] ? parseFloat(getComputedStyle(factEls[0]).fontSize) : null,
+                        recFontPx: recEl ? parseFloat(recStyle.fontSize) : null,
+                      }};
+                    }}),
                     storyEmpty: (document.querySelector('.card-story')?.textContent?.trim() ?? '') === '',
                     shadowTableCount: sr?.querySelectorAll('table').length ?? 0,
                     storyTableCount: document.querySelectorAll('.card-story table').length,
+                    fullTableCount: fullTables.length,
+                    fullTableTop: fullTable ? Math.round(fullTable.getBoundingClientRect().top) : null,
+                    fullTableHeaders: fullTable ? [...fullTable.querySelectorAll('thead th')].map((th) => th.textContent.trim()) : [],
+                    fullTableRows: fullTable
+                      ? [...fullTable.querySelectorAll('tbody tr')].map((tr) => [...tr.querySelectorAll('td')].map((td) => td.textContent.trim()))
+                      : [],
                     summaryText: summaryEl?.textContent?.trim() ?? '',
                     summaryRect: rect(summaryEl),
                     glanceText: glanceEl?.textContent?.trim() ?? '',
@@ -13672,6 +13833,32 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
             "saved-two",
         )
 
+        # 5. Classic #/page/page-{dec_three} (8 label-only options + 4-column table on page)
+        await open_url(
+            f"{base}#/page/page-{dec_three}?drive={drive}",
+            f'Boolean(document.querySelector(\'.choice[data-answer="{dec_three}"]\')) && Boolean(document.querySelector("a.try-link"))',
+            "page-three",
+        )
+        shape3 = await inspect_classic_page(dec_three)
+        tx3, ty3 = await _cdp_hit(devtools, session, 'document.querySelector("a.try-link")', "try-three")
+        await _cdp_touch(devtools, session, tx3, ty3)
+        try3_clicks = await _cdp_poll(devtools, session, "window.__extClicks.length ? window.__extClicks : null", "try3")
+        writes_before_pick3 = list(writes)
+        last_rect3 = shape3["choices"][-1]["rect"]
+        await _cdp_touch(
+            devtools,
+            session,
+            (last_rect3["left"] + last_rect3["right"]) / 2,
+            (last_rect3["top"] + last_rect3["bottom"]) / 2,
+        )
+        await _cdp_poll(
+            devtools,
+            session,
+            f'Boolean((document.querySelector(\'[data-key="receipt-{dec_three}"]\')?.textContent ?? "").includes("Saved")'
+            f' || (document.querySelector(".answered")?.textContent ?? "").includes("Dockside nightly offload"))',
+            "saved-three",
+        )
+
         return (
             json.dumps(
                 {
@@ -13685,6 +13872,9 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
                     "shape2": shape2,
                     "try2Clicks": try2_clicks,
                     "writesBeforePick2": writes_before_pick2,
+                    "shape3": shape3,
+                    "try3Clicks": try3_clicks,
+                    "writesBeforePick3": writes_before_pick3,
                 }
             ),
             b"",
@@ -13715,7 +13905,13 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert s1["tryDistinct"] is True
     assert s1["h1Rect"]["bottom"] <= s1["tryRect"]["top"] + 1
     assert len(s1["choices"]) == 3
+    assert s1["callCountText"] == "3 choices"
+    assert s1["callSaveText"] == "Tap Pick to save immediately"
+    assert s1["callHeadingRect"]["bottom"] <= s1["choices"][0]["rect"]["top"] + 1
     assert s1["tryRect"]["bottom"] <= s1["choices"][0]["rect"]["top"] + 1
+    assert s1["choices"][0]["recommended"] is True
+    assert s1["choices"][0]["recText"] == "Recommended — Shows height and gust trend together"
+    assert s1["choices"][0]["recDistinctFromTry"] is True
     assert all(c["pickBadge"] == "Pick" and c["rect"]["bottom"] <= 844 for c in s1["choices"]), s1["choices"]
     assert s1["choices"][0]["facts"] == [
         "First glance: Current tide and wind gusts together",
@@ -13758,7 +13954,13 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert s2["tryDistinct"] is True
     assert s2["h1Rect"]["bottom"] <= s2["tryRect"]["top"] + 1
     assert len(s2["choices"]) == 4
+    assert s2["callCountText"] == "4 choices"
+    assert s2["callSaveText"] == "Tap Pick to save immediately"
+    assert s2["callHeadingRect"]["bottom"] <= s2["choices"][0]["rect"]["top"] + 1
     assert s2["tryRect"]["bottom"] <= s2["choices"][0]["rect"]["top"] + 1
+    assert s2["choices"][1]["recommended"] is True
+    assert s2["choices"][1]["recText"] == "Recommended — Fast morning replay without high storage spend"
+    assert s2["choices"][1]["recDistinctFromTry"] is True
     assert all(c["pickBadge"] == "Pick" and c["rect"]["bottom"] <= 844 for c in s2["choices"]), s2["choices"]
     assert [(c["label"], c["cost"]) for c in s2["choices"]] == [
         ("Hot dual-site", "Costs: $190/mo storage"),
@@ -13772,10 +13974,66 @@ async def test_classic_open_decision_phone_first_view_and_drive_shell_try_lead(
     assert s2["reasonRect"]["top"] >= last2 - 1 and s2["askRect"]["top"] >= last2 - 1
     assert "Long archive appendix:" in s2["evidenceText"] and s2["evidenceTop"] >= last2 - 1
     assert got["try2Clicks"] == [{"trusted": True, "defaultPrevented": False, "href": try_two, "rel": "noopener noreferrer"}]
-    assert got["writesBeforePick2"] == [(f"answer:{dec_one}", "Dial gauge")]
-    assert writes == [(f"answer:{dec_one}", "Dial gauge"), (f"answer:{dec_two}", "Cold vault")]
+    assert got["writesBeforePick2"] == [[f"answer:{dec_one}", "Dial gauge"]]
+
+    s3 = got["shape3"]
+    assert s3["overflowX"] is False
+    assert s3["scrollY"] == 0
+    assert s3["h1Text"] == "Which buoy telemetry schedule should harbor monitors adopt?"
+    assert s3["tryTag"] == "A" and s3["tryText"] == "Try the buoy schedule preview"
+    assert s3["tryHref"] == try_three and s3["tryTarget"] == "_blank" and s3["tryRel"] == "noopener noreferrer"
+    assert s3["tryDistinct"] is True
+    assert s3["h1Rect"]["bottom"] <= s3["tryRect"]["top"] + 1
+    assert s3["callCountText"] == "8 choices"
+    assert s3["callSaveText"] == "Tap Pick to save immediately"
+    assert s3["listHeadCol"] == "Primary beacon delivery window"
+    assert "Full comparison below" in s3["listHeadNote"]
+    assert len(s3["choices"]) == 8
+    assert s3["callHeadingRect"]["bottom"] <= s3["choices"][0]["rect"]["top"] + 1
+    assert s3["listHeadRect"]["bottom"] <= s3["choices"][0]["rect"]["top"] + 1
+    assert all(
+        c["pickBadge"] == "Pick"
+        and c["disabled"] is False
+        and c["hit"] is True
+        and c["clipped"] is False
+        and c["rect"]["top"] >= 64
+        and c["rect"]["bottom"] <= 844
+        and c["rect"]["left"] >= 0
+        and c["rect"]["right"] <= 390
+        and c["labelFontPx"] >= 13
+        and c["factFontPx"] is not None
+        and c["factFontPx"] >= 12
+        for c in s3["choices"]
+    ), s3["choices"]
+    assert [(c["label"], c["facts"]) for c in s3["choices"]] == [(row[0], [row[1]]) for row in buoy_rows]
+    assert all(buoy_columns[1] not in " ".join(c["facts"]) for c in s3["choices"])
+    assert [c["value"] for c in s3["choices"] if c["recommended"]] == ["Breakwater quarter-hour"]
+    rec3 = next(c for c in s3["choices"] if c["recommended"])
+    assert rec3["recText"] == "Recommended — Keeps swell alerts timely without draining winter batteries"
+    assert rec3["recDistinctFromTry"] is True and rec3["recFontPx"] is not None and rec3["recFontPx"] >= 11
+    assert all(c["recText"] == "" for c in s3["choices"] if not c["recommended"])
+    last3 = s3["choices"][-1]["rect"]["bottom"]
+    assert s3["fullTableCount"] == 1
+    assert s3["fullTableTop"] is not None and s3["fullTableTop"] >= last3 - 1
+    assert s3["fullTableHeaders"] == buoy_columns
+    assert s3["fullTableRows"] == buoy_rows
+    assert "Eight harbor relay schedules" in s3["summaryText"] and s3["summaryRect"]["top"] >= last3 - 1
+    assert "Waiting on telemetry schedule" in s3["glanceText"] and s3["glanceRect"]["top"] >= last3 - 1
+    assert s3["reasonRect"]["top"] >= last3 - 1 and s3["askRect"]["top"] >= last3 - 1
+    assert "Full winter battery logs:" in s3["evidenceText"] and s3["evidenceTop"] >= last3 - 1
+    assert got["try3Clicks"] == [{"trusted": True, "defaultPrevented": False, "href": try_three, "rel": "noopener noreferrer"}]
+    assert got["writesBeforePick3"] == [
+        [f"answer:{dec_one}", "Dial gauge"],
+        [f"answer:{dec_two}", "Cold vault"],
+    ]
+    assert writes == [
+        (f"answer:{dec_one}", "Dial gauge"),
+        (f"answer:{dec_two}", "Cold vault"),
+        (f"answer:{dec_three}", "Dockside nightly offload"),
+    ]
     assert daemon.state[dec_one].open is False and daemon.state[dec_one].answer == "Dial gauge"
     assert daemon.state[dec_two].open is False and daemon.state[dec_two].answer == "Cold vault"
+    assert daemon.state[dec_three].open is False and daemon.state[dec_three].answer == "Dockside nightly offload"
 
 
 @pytest.mark.anyio
