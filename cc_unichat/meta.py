@@ -16,10 +16,11 @@ class Defect(Subject):
     signatures: tuple[str, ...]
     tasked: int = 0
     ask: str | None = None
+    ignored: bool = False
 
 
 def clusters(state: State) -> list[Defect]:
-    return [d for d in state.of(Defect) if d.signatures and not d.open]
+    return [d for d in state.of(Defect) if d.signatures and not d.open and not d.ignored]
 
 
 def count(state: State, defect: Defect) -> int:
@@ -127,8 +128,8 @@ HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signat
 
 
 def joined(state: State, event: Event, defect: Defect, cluster: str) -> Result:
-    defect = replace(defect, wait=None)
-    if not (isinstance(into := state.subjects.get(cluster), Defect) and into.signatures and not into.open):
+    defect = replace(defect, wait=None, ignored=cluster == "ignore")
+    if not (isinstance(into := state.subjects.get(cluster), Defect) and into in clusters(state)):
         return state.put(defect), []
     merged = replace(into, signatures=(*into.signatures, *defect.signatures))
     return detach(state.put(merged, replace(defect, signatures=())), event, merged, count(state, into), seq(defect.id))

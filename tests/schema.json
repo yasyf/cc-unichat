@@ -568,6 +568,10 @@
       "default": false,
       "type": "str"
     },
+    "ignored": {
+      "default": true,
+      "type": "bool"
+    },
     "signatures": {
       "default": false,
       "type": "tuple[str, ...]"

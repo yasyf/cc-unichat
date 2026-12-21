@@ -378,8 +378,12 @@ async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_with_every_
 
 
 async def test_the_executor_answers_with_one_judge_answered_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, empty = QUESTIONS["defect"][0](lanes(), {"about": "defect-1", "defect": "review note", "clusters": {}})
+    assert isinstance(q := empty["cluster"], Pick) and list(q.options) == ["ignore", "new"]
     monkeypatch.setattr(
-        spawnllm, "decide", decided({"cluster": spawnllm.LabelAnswer("c1", {"new": 0.1, "c1": 0.9}, 0.8)})
+        spawnllm,
+        "decide",
+        decided({"cluster": spawnllm.LabelAnswer("c1", {"ignore": 0.0, "new": 0.1, "c1": 0.9}, 0.8)}),
     )
     kind, about, data = await judge.judge("1.0", Effect("judge", {"question": "defect", **CALLS["defect"]}), lanes())
     assert (kind, about, data["question"], data["cluster"]) == ("judge.answered", "defect-1", "defect", "c1")

@@ -82,6 +82,33 @@ def test_a_problem_a_run_reports_twice_in_other_words_earns_lane_meta_one_fix_ta
     assert "reported: the exa key is rejected" in task.brief and "reported: exa search returns 401" in task.brief
 
 
+def test_an_ignored_report_and_its_repeat_never_build_while_two_real_faults_still_earn_a_task() -> None:
+    story, note = Story(), "static note, no observed failure"
+    [first] = [e for e in story("problem", "problem", words=note) if e.kind == "judge"]
+    assert first.data["clusters"] == {}
+    judged(story, "defect-1.0", "ignore")
+    assert (story.state["defect-1.0"].open, story.state["defect-1.0"].ignored) == (False, True)
+    assert not list(story.state.of(Task))
+
+    assert "judge" not in story.kinds(story("problem", "problem", words=note))
+    assert not list(story.state.of(Task))
+
+    [real] = [e for e in story("problem", "problem", words="upload request timed out") if e.kind == "judge"]
+    assert real.data["clusters"] == {}
+    judged(story, "defect-4.0", "defect-1.0")
+    assert (story.state["defect-4.0"].open, story.state["defect-4.0"].ignored) == (False, False)
+    assert story.state["defect-4.0"].signatures == ("reported: upload request timed out",)
+    assert story.state["defect-1.0"].signatures == (f"reported: {note}",)
+    assert not list(story.state.of(Task))
+
+    [second] = [e for e in story("problem", "problem", words="upload hit timeout again") if e.kind == "judge"]
+    assert second.data["clusters"] == {"defect-4.0": "reported: upload request timed out"}
+    judged(story, "defect-6.0", "defect-4.0")
+    [task] = story.state.of(Task)
+    assert task.lane == META
+    assert "reported: upload request timed out" in task.brief and "reported: upload hit timeout again" in task.brief
+
+
 def test_a_defect_that_blocks_an_ask_earns_a_task_at_once_ahead_of_other_work() -> None:
     story = Story()
     story.state = State().defect("ask.stalled")

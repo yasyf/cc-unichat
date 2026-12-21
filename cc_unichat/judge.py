@@ -289,9 +289,9 @@ def checkback_note(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any
 @question("defect", lambda state, data, answers: {"cluster": answers.get("cluster", "new")})
 def defect(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     clusters = data["clusters"]
-    options = {"new": "None of them: a different fault, even in the same code.", **dict.fromkeys(clusters)}
-    ask = "Which known defect in `clusters` is `defect` another case of: the same fault, whatever its words?"
-    return {"defect": data["defect"], "clusters": clusters}, {"cluster": Pick(ask, options)} if clusters else {}
+    options = {"ignore": "Unobserved: do not count.", "new": "Different real fault.", **dict.fromkeys(clusters)}
+    ask = "Which cluster shows the same fault? A build needs two real occurrences. Never join unrelated reports."
+    return {"defect": data["defect"], "clusters": clusters}, {"cluster": Pick(ask, options)}
 
 
 async def jev(context: dict[str, Any], questions: Questions) -> tuple[Answers, list[dict[str, Any]]]:
