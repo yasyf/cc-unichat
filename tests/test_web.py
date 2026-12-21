@@ -40374,3 +40374,199 @@ async def test_drive_shell_switch_ignores_late_item_responses_from_previous_driv
     assert wrong["picks"] == 0
     for stale in ("Seal kiln damper?", "Kiln flue reading"):
         assert stale not in wrong["mainText"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_untargeted_landing_opens_oldest_waiting_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    clock = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: clock)
+
+    def add_question(ask_id: str, question: str, options: list[str], at: float) -> str:
+        nonlocal clock
+        clock = at
+        daemon.submit(
+            "decide",
+            ask_id,
+            {
+                "doc": {
+                    "title": question,
+                    "blocks": [{"kind": "options", "options": [{"label": opt} for opt in options]}],
+                }
+            },
+        )
+        return f"dec-{daemon.state.seq}"
+
+    daemon.submit("owner.said", "web/lantern", {"text": "Lantern relay"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-lantern", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Verify relay buffer", "needs": {"node": "work"}})
+    task_a = next(t.id for t in daemon.state.of(Task) if t.ask == d_a)
+    run_a = next(r.id for r in daemon.state.of(Run) if r.about == task_a)
+
+    clock = 1_700_000_110.0
+    pr_a = "acme/lantern#41"
+    daemon.submit("change.reported", pr_a, {"run": run_a, "head": H1})
+    daemon.submit(
+        "change.read",
+        pr_a,
+        {"asked": H1, "head": H1, **READ, "title": "feat: Trim relay buffer", "branch": "relay-buffer"},
+    )
+    daemon.submit("change.graded", pr_a, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+    app_oldest = daemon.state[pr_a].approval
+    assert app_oldest is not None
+
+    dec_busy = add_question(d_a, "Adjust retry backoff?", ["Keep", "Double"], 1_700_000_120.0)
+    dec_oldest = add_question(d_a, "Keep manual failover?", ["Manual", "Auto"], 1_700_000_130.0)
+    dec_priority = add_question(d_a, "Raise relay timeout?", ["Raise", "Hold"], 1_700_000_140.0)
+    clock = 1_700_000_150.0
+    daemon.submit("task", d_a, {"brief": "Deploy relay timeout", "after": [dec_priority]})
+    daemon.submit("owner.said", "web/follow-backoff", {"text": "Clarify retry backoff?", "about": dec_busy})
+
+    clock = 1_700_000_200.0
+    daemon.submit("owner.said", "web/quarry", {"text": "Quarry ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-quarry", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Verify quarry batch", "needs": {"node": "work"}})
+    dec_b_oldest = add_question(d_b, "Split quarry batch?", ["Split", "Keep"], 1_700_000_210.0)
+    dec_b_priority = add_question(d_b, "Pin quarry shard?", ["Pin", "Float"], 1_700_000_220.0)
+    clock = 1_700_000_230.0
+    daemon.submit("task", d_b, {"brief": "Apply quarry shard pin", "after": [dec_b_priority]})
+
+    proj_a = web.project(daemon.state, clock, d_a)["queue"]
+    proj_b = web.project(daemon.state, clock, d_b)["queue"]
+    assert [q["id"] for q in proj_a] == [dec_priority, app_oldest, dec_oldest, dec_busy]
+    assert [q["id"] for q in proj_b] == [dec_b_priority, dec_b_oldest]
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+
+        async def inspect() -> dict[str, Any]:
+            return await devtools.evaluate(
+                """(() => ({
+                  driveCurrent: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',
+                  question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                  metaPos: document.querySelector('.ds-meta-pos')?.textContent?.trim() ?? '',
+                  answerTargets: [...document.querySelectorAll('[data-answer]')].map((el) => el.dataset.answer),
+                  navKeys: [...document.querySelectorAll('.ds-nav-list li[data-key]')].map((el) => el.dataset.key),
+                  selectedNav: document.querySelector('.ds-nav-item.selected')?.closest('li')?.dataset.key ?? null,
+                }))()""",
+                session,
+            )
+
+        nav = await devtools.call("Page.navigate", {"url": url}, session)
+        if loader := nav.get("loaderId"):
+            await devtools.loaded(loader)
+        await _cdp_poll(
+            devtools,
+            session,
+            "document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() === 'Lantern relay'"
+            " && !document.querySelector('.ds-state-refresh')"
+            " && Boolean(document.querySelector('.ds-question'))",
+            "drive-a-landed",
+        )
+        result["openA"] = await inspect()
+
+        x, y = await _cdp_hit(
+            devtools, session, "document.querySelector('.ds-switcher .drive-trigger')", "open-switcher"
+        )
+        await _cdp_click(devtools, session, x, y)
+        x, y = await _cdp_hit(
+            devtools,
+            session,
+            f"document.querySelector('.ds-switcher[open] .drive-link[data-drive=\"{d_b}\"]')",
+            "switch-to-b",
+        )
+        await _cdp_click(devtools, session, x, y)
+        await _cdp_poll(
+            devtools,
+            session,
+            "document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() === 'Quarry ledger'"
+            " && !document.querySelector('.ds-state-refresh')"
+            " && Boolean(document.querySelector('.ds-question'))",
+            "drive-b-landed",
+        )
+        result["switchB"] = await inspect()
+
+        await devtools.evaluate(f"location.hash = '#/queue/{dec_b_priority}?drive={d_b}'; true", session)
+        await _cdp_poll(
+            devtools,
+            session,
+            "document.querySelector('.ds-question')?.textContent?.trim() === 'Pin quarry shard?'",
+            "explicit-b-priority",
+        )
+        result["explicitB"] = await inspect()
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d_a}",
+            tmp_path / "oldest-landing",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["openA"] == {
+        "driveCurrent": "Lantern relay",
+        "question": "Keep manual failover?",
+        "metaPos": "Decision 3 of 4",
+        "answerTargets": [dec_oldest],
+        "navKeys": [f"nav-{dec_priority}", f"nav-{app_oldest}", f"nav-{dec_oldest}", f"nav-{dec_busy}"],
+        "selectedNav": f"nav-{dec_oldest}",
+    }
+    assert result["switchB"] == {
+        "driveCurrent": "Quarry ledger",
+        "question": "Split quarry batch?",
+        "metaPos": "Decision 2 of 2",
+        "answerTargets": [dec_b_oldest],
+        "navKeys": [f"nav-{dec_b_priority}", f"nav-{dec_b_oldest}"],
+        "selectedNav": f"nav-{dec_b_oldest}",
+    }
+    assert result["explicitB"] == {
+        "driveCurrent": "Quarry ledger",
+        "question": "Pin quarry shard?",
+        "metaPos": "Decision 1 of 2",
+        "answerTargets": [dec_b_priority],
+        "navKeys": [f"nav-{dec_b_priority}", f"nav-{dec_b_oldest}"],
+        "selectedNav": f"nav-{dec_b_priority}",
+    }
