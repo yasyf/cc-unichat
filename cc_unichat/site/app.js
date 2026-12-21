@@ -4004,6 +4004,7 @@ document.addEventListener('click', (event) => {
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
+  if (event.target.closest('[data-answer] a[href]')) return;
   const answer = event.target.closest('[data-answer]');
   if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }
   const undo = event.target.closest('[data-undo]');
