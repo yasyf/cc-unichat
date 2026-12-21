@@ -40422,12 +40422,12 @@ async def test_drive_shell_untargeted_landing_opens_oldest_waiting_question(
     app_oldest = daemon.state[pr_a].approval
     assert app_oldest is not None
 
-    dec_busy = add_question(d_a, "Adjust retry backoff?", ["Keep", "Double"], 1_700_000_120.0)
-    dec_oldest = add_question(d_a, "Keep manual failover?", ["Manual", "Auto"], 1_700_000_130.0)
+    dec_oldest = add_question(d_a, "Adjust retry backoff?", ["Keep", "Double"], 1_700_000_120.0)
+    dec_failover = add_question(d_a, "Keep manual failover?", ["Manual", "Auto"], 1_700_000_130.0)
     dec_priority = add_question(d_a, "Raise relay timeout?", ["Raise", "Hold"], 1_700_000_140.0)
     clock = 1_700_000_150.0
     daemon.submit("task", d_a, {"brief": "Deploy relay timeout", "after": [dec_priority]})
-    daemon.submit("owner.said", "web/follow-backoff", {"text": "Clarify retry backoff?", "about": dec_busy})
+    daemon.submit("owner.said", "web/follow-backoff", {"text": "Clarify retry backoff?", "about": dec_oldest})
 
     clock = 1_700_000_200.0
     daemon.submit("owner.said", "web/quarry", {"text": "Quarry ledger"})
@@ -40441,7 +40441,8 @@ async def test_drive_shell_untargeted_landing_opens_oldest_waiting_question(
 
     proj_a = web.project(daemon.state, clock, d_a)["queue"]
     proj_b = web.project(daemon.state, clock, d_b)["queue"]
-    assert [q["id"] for q in proj_a] == [app_oldest, dec_priority, dec_oldest, dec_busy]
+    assert [q["id"] for q in proj_a] == [app_oldest, dec_priority, dec_failover, dec_oldest]
+    assert [q["answering"] for q in proj_a] == [False, False, False, True]
     assert [q["id"] for q in proj_b] == [dec_b_priority, dec_b_oldest]
 
     channel = web.Web(daemon)
@@ -40548,10 +40549,10 @@ async def test_drive_shell_untargeted_landing_opens_oldest_waiting_question(
 
     assert result["openA"] == {
         "driveCurrent": "Lantern relay",
-        "question": "Keep manual failover?",
-        "metaPos": "Decision 3 of 4",
+        "question": "Adjust retry backoff?",
+        "metaPos": "Decision 4 of 4",
         "answerTargets": [dec_oldest],
-        "navKeys": [f"nav-{app_oldest}", f"nav-{dec_priority}", f"nav-{dec_oldest}", f"nav-{dec_busy}"],
+        "navKeys": [f"nav-{app_oldest}", f"nav-{dec_priority}", f"nav-{dec_failover}", f"nav-{dec_oldest}"],
         "selectedNav": f"nav-{dec_oldest}",
     }
     assert result["switchB"] == {
