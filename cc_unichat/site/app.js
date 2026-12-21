@@ -2113,7 +2113,7 @@ function choices(item, tableMatch = null) {
     : '';
   const listHeadHtml = compact
     ? `<div class="choice-list-head" data-key="choice-list-head-${esc(item.id)}">${tableMatch.summaryCol ? `<span class="choice-col-label">${esc(tableMatch.summaryCol)}</span>` : ''}<span class="choice-full-note">Full comparison below</span></div>`
-    : '';
+    : `<div data-key="choice-list-head-${esc(item.id)}" hidden></div>`;
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading" data-key="call-heading-${esc(item.id)}"><div class="call-heading-main"><span class="eyebrow">Your call</span>${countHtml}${saveHtml}</div>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div>${listHeadHtml}<div class="choices${compact ? ' compact' : ''}" data-key="choices-list-${esc(item.id)}">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
