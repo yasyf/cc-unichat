@@ -26386,6 +26386,8 @@ def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> No
             "const syncDecisionCardIdentity = () => {}, applyPendingCardState = () => '';",
             "const restorePreviewHandoffState = () => {}, savePreviewHandoffState = () => {};",
             "const pinBareHistoryState = () => {};",
+            "const previewPointer = { x: null, y: null, key: null, press: null };",
+            "const answerControlBtn = () => null, answerControlKey = () => null;",
             "const submitted = [];",
             "const submitAnswer = (id, value, head) => { submitted.push({ id, value, head: head ?? null }); };",
             *(
@@ -37622,6 +37624,8 @@ def test_drive_shell_cached_switch_ignores_late_previous_snapshot() -> None:
             "const reconcileDecisionReceipt = () => false, maybeReload = () => false, recheckDecision = () => {};",
             "const prefetchWaitingPages = () => {}, syncDecisionCardIdentity = () => {};",
             "const applyPendingCardState = () => '', pinBareHistoryState = () => {};",
+            "const previewPointer = { x: null, y: null, key: null, press: null };",
+            "const answerControlBtn = () => null, answerControlKey = () => null;",
             "const headerEl = { html: '', querySelector: () => null };",
             "const mainEl = { html: '', querySelector: () => null };",
             "let answerBtns = [];",
