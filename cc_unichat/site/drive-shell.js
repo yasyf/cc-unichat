@@ -3929,7 +3929,9 @@ document.addEventListener('cc-open', (event) => {
 });
 
 const previewPointer = { pos: new Map(), presses: new Map() };
-const pointerIdOf = (event) => (Number.isInteger(event?.pointerId) ? event.pointerId : 'mouse');
+const pointerIdOf = (event) => (
+  event?.pointerType === 'touch' ? (Number.isInteger(event.pointerId) ? event.pointerId : 'touch') : 'mouse'
+);
 const answerControlBtn = (target) => (
   (target instanceof Element ? target : target?.parentElement)?.closest?.(
     'button.preview-choice[data-answer], button.ds-pick-btn[data-answer]',

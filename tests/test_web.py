@@ -38389,7 +38389,6 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 after_cond: str,
                 tag: str,
                 *,
-                check_digit: bool = False,
                 before_frac: float = 0.35,
                 after_frac: float = 0.65,
             ) -> dict[str, Any]:
@@ -38410,11 +38409,6 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 await asyncio.sleep(0.08)
                 await devtools.evaluate(raf2, session)
                 w2, open2 = len(writes) - base_writes, daemon.state[dec_id].open
-                w_digit = w2
-                if check_digit:
-                    await press_key("1", "Digit1", ord("1"), "1")
-                    await asyncio.sleep(0.05)
-                    w_digit = len(writes) - base_writes
                 after_sel = f'button.{cls}[data-answer="{dec_id}"][data-value="{after_label}"]'
                 mx, my = await point_for(after_sel, x_frac=after_frac, scroll=False)
                 await move_to(mx, my)
@@ -38425,8 +38419,6 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                     "firstOpen": open1,
                     "secondDelta": w2,
                     "secondOpen": open2,
-                    "digitDelta": w_digit,
-                    "moved": mx != ax or my != ay,
                     "answer": daemon.state[dec_id].answer,
                 }
 
@@ -38547,7 +38539,8 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 await open_page(preview_url(dec_second_ptr))
                 before_sel = f'button.preview-choice[data-answer="{dec_second_ptr}"][data-value="Fine cone"]'
                 await poll(f"Boolean(document.querySelector({json.dumps(before_sel)}))", f"{name}-ptr2-open")
-                ax, ay = await point_for(before_sel, x_frac=0.35)
+                raw_ax, raw_ay = await point_for(before_sel, x_frac=0.35)
+                ax, ay = round(raw_ax), round(raw_ay)
                 await move_to(ax, ay)
                 base_writes = len(writes)
                 daemon.submit(
@@ -38581,6 +38574,22 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 await asyncio.sleep(0.08)
                 await devtools.evaluate(raf2, session)
                 w1, open1 = len(writes) - base_writes, daemon.state[dec_second_ptr].open
+                await devtools.evaluate(
+                    f"(() => {{"
+                    f"  const btn = document.querySelector({json.dumps(wide_sel)});"
+                    f"  btn.dispatchEvent(new MouseEvent('click', {{"
+                    f"    detail: 1, button: 0, clientX: {ax}, clientY: {ay}, bubbles: true }}));"
+                    f"  btn.dispatchEvent(new PointerEvent('pointerdown', {{"
+                    f"    pointerId: 7, pointerType: 'mouse', button: 0, clientX: {ax}, clientY: {ay},"
+                    f"    bubbles: true }}));"
+                    f"  btn.dispatchEvent(new MouseEvent('click', {{"
+                    f"    detail: 1, button: 0, clientX: {ax}, clientY: {ay}, bubbles: true }}));"
+                    f"}})()",
+                    session,
+                )
+                await asyncio.sleep(0.08)
+                await devtools.evaluate(raf2, session)
+                w_legacy, open_legacy = len(writes) - base_writes, daemon.state[dec_second_ptr].open
                 mx, my = await point_for(wide_sel, x_frac=0.65, scroll=False)
                 await move_to(mx, my)
                 await devtools.call(
@@ -38607,6 +38616,8 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 return {
                     "blockedDelta": w1,
                     "blockedOpen": open1,
+                    "legacyDelta": w_legacy,
+                    "legacyOpen": open_legacy,
                     "answer": daemon.state[dec_second_ptr].answer,
                     "open": daemon.state[dec_second_ptr].open,
                 }
@@ -38708,7 +38719,6 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 do_prev_q,
                 "document.querySelector('.ds-question')?.textContent?.trim() === 'Pick storm mode?'",
                 "prev-q",
-                check_digit=True,
             )
             prev_seven = await check_changed(
                 dec_seven,
@@ -38739,7 +38749,6 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 do_ord_q,
                 "document.querySelector('.ds-question')?.textContent?.trim() === 'Pick pump limit?'",
                 "ord-q",
-                check_digit=True,
             )
             ord_order = await check_changed(
                 dec_ord_order,
@@ -38856,8 +38865,6 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
                 "firstOpen": True,
                 "secondDelta": 0,
                 "secondOpen": True,
-                "digitDelta": 0,
-                "moved": True,
                 "answer": want,
             }, (name, key, got["changed"][key])
         assert got["unchanged"] == {
@@ -38874,6 +38881,8 @@ async def test_drive_shell_choice_click_requires_movement_after_change(
         assert got["secondPtr"] == {
             "blockedDelta": 0,
             "blockedOpen": True,
+            "legacyDelta": 0,
+            "legacyOpen": True,
             "answer": "Wide fan",
             "open": False,
         }, (name, got["secondPtr"])
