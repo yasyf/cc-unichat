@@ -832,13 +832,22 @@ function activeDecisionContext() {
       return { item: closedItem(dec), index: -1, total: list.length, fromQueue: false };
     }
   }
-  const first = list[0] ?? null;
+  let first = null;
+  for (const q of list) {
+    const dec = decisionOf(q.id);
+    const phase = receipts.get(q.id)?.phase;
+    const closed = dec ? !dec.open : (phase === 'saved' || phase === 'conflict' || phase === 'closed');
+    const pending = q.answering || inFlight.has(q.id) || ['saving', 'confirming', 'uncertain', 'undoing'].includes(phase);
+    if (q.kind === 'change' || q.change || dec?.change || closed || pending || !Number.isFinite(q.since)) continue;
+    if (!first || q.since < first.since) first = q;
+  }
+  first ??= list[0] ?? null;
   if (!first) {
     focusId = null;
     return null;
   }
   focusId = first.id;
-  return { item: first, index: 0, total: list.length, fromQueue: true };
+  return { item: first, index: list.indexOf(first), total: list.length, fromQueue: true };
 }
 
 function previewParamsFor(id, baseParams) {
