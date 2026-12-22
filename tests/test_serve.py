@@ -159,139 +159,141 @@ async def test_serve_subprocess_against_sandbox_daemon_list_show_different_cwds(
     client: ProtocolClient | None = None
     try:
         async with await daemon.listen(daemon_home / "ccu.sock"):
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "cc_unichat",
-                "serve",
-                cwd=str(server_cwd),
-                env=isolated_env(state_root, config_root, tools_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            sock_path = await wait_for_tool_socket(tools_dir, proc)
-            client = await ProtocolClient.connect(sock_path)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-m",
+                    "cc_unichat",
+                    "serve",
+                    cwd=str(server_cwd),
+                    env=isolated_env(state_root, config_root, tools_dir),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                sock_path = await wait_for_tool_socket(tools_dir, proc)
+                client = await ProtocolClient.connect(sock_path)
 
-            await client.send(
-                {
-                    "v": 1,
-                    "type": "hello",
-                    "id": "h-1",
-                    "min_v": 1,
-                    "max_v": 1,
-                    "client": {"name": "test-client", "version": "1.0.0", "pid": os.getpid(), "harness": "pi"},
-                }
-            )
-            hello_ok = await client.recv()
-            assert hello_ok["type"] == "hello.ok" and hello_ok["id"] == "h-1"
-            assert hello_ok["selected_v"] == 1
-            assert hello_ok["server"]["name"] == "ccu"
-            assert hello_ok["server"]["role"] == "tool_daemon"
-            assert hello_ok["server"]["instructions"] == mcp.INSTRUCTIONS
+                await client.send(
+                    {
+                        "v": 1,
+                        "type": "hello",
+                        "id": "h-1",
+                        "min_v": 1,
+                        "max_v": 1,
+                        "client": {"name": "test-client", "version": "1.0.0", "pid": os.getpid(), "harness": "pi"},
+                    }
+                )
+                hello_ok = await client.recv()
+                assert hello_ok["type"] == "hello.ok" and hello_ok["id"] == "h-1"
+                assert hello_ok["selected_v"] == 1
+                assert hello_ok["server"]["name"] == "ccu"
+                assert hello_ok["server"]["role"] == "tool_daemon"
+                assert hello_ok["server"]["instructions"] == mcp.INSTRUCTIONS
 
-            await client.send({"v": 1, "type": "health.ping", "id": "p-1"})
-            health_ok = await client.recv()
-            assert health_ok["type"] == "health.ok" and health_ok["id"] == "p-1"
-            assert health_ok["ok"] is True and health_ok["pid"] == proc.pid
+                await client.send({"v": 1, "type": "health.ping", "id": "p-1"})
+                health_ok = await client.recv()
+                assert health_ok["type"] == "health.ok" and health_ok["id"] == "p-1"
+                assert health_ok["ok"] is True and health_ok["pid"] == proc.pid
 
-            await client.send({"v": 1, "type": "tools.list", "id": "l-1"})
-            listed = await client.recv()
-            assert listed["type"] == "tools.list.ok" and listed["id"] == "l-1"
-            assert listed["namespace"]["name"] == "ccu"
-            assert listed["namespace"]["instructions"] == mcp.INSTRUCTIONS
-            expected_specs = [mcp.tool_spec(verb) for verb in cli.MCP_VERBS]
-            assert [t["name"] for t in listed["tools"]] == [s["name"] for s in expected_specs]
-            by_name = {t["name"]: t for t in listed["tools"]}
-            assert by_name["show"]["input_schema"] == mcp.tool_spec("show")["inputSchema"]
-            assert by_name["show"]["annotations"]["read_only"] is True
-            assert by_name["task"]["annotations"]["read_only"] is False
+                await client.send({"v": 1, "type": "tools.list", "id": "l-1"})
+                listed = await client.recv()
+                assert listed["type"] == "tools.list.ok" and listed["id"] == "l-1"
+                assert listed["namespace"]["name"] == "ccu"
+                assert listed["namespace"]["instructions"] == mcp.INSTRUCTIONS
+                expected_specs = [mcp.tool_spec(verb) for verb in cli.MCP_VERBS]
+                assert [t["name"] for t in listed["tools"]] == [s["name"] for s in expected_specs]
+                by_name = {t["name"]: t for t in listed["tools"]}
+                assert by_name["show"]["input_schema"] == mcp.tool_spec("show")["inputSchema"]
+                assert by_name["show"]["annotations"]["read_only"] is True
+                assert by_name["task"]["annotations"]["read_only"] is False
 
-            await client.send(
-                {
-                    "v": 1,
-                    "type": "tools.call",
-                    "id": "c-show",
-                    "name": "show",
-                    "arguments": {"subject": "lane-a", "budget": 1500},
-                    "context": call_context(cwd_a),
-                }
-            )
-            shown = await client.recv()
-            assert shown["type"] == "tools.result" and shown["id"] == "c-show"
-            assert shown["is_error"] is False and "error" not in shown
-            assert f"Running: {runs['lane-a']}" in shown["content"][0]["text"]
-            assert "lane-b" not in shown["content"][0]["text"]
-
-            await client.send(
-                {
-                    "v": 1,
-                    "type": "tools.call",
-                    "id": "c-no-cwd",
-                    "name": "show",
-                    "arguments": {},
-                    "context": {"harness": "pi", "session_id": "test-session", "cwd": ""},
-                }
-            )
-            no_cwd = await client.recv()
-            assert no_cwd["type"] == "error" and no_cwd["id"] == "c-no-cwd"
-            assert no_cwd["error"]["code"] == "invalid_request"
-
-            for req_id, cwd, expected in (("c-cwd-a", cwd_a, "ok: 1 item"), ("c-cwd-b", cwd_b, "ok: 2 items")):
                 await client.send(
                     {
                         "v": 1,
                         "type": "tools.call",
-                        "id": req_id,
-                        "name": "drive_check",
-                        "arguments": {"target": "lane-a", "definition": "drive.json"},
-                        "context": call_context(cwd),
+                        "id": "c-show",
+                        "name": "show",
+                        "arguments": {"subject": "lane-a", "budget": 1500},
+                        "context": call_context(cwd_a),
                     }
                 )
-                res = await client.recv()
-                assert res["type"] == "tools.result" and res["id"] == req_id
-                assert res["is_error"] is False and "error" not in res
-                assert res["content"][0]["text"].startswith(expected)
+                shown = await client.recv()
+                assert shown["type"] == "tools.result" and shown["id"] == "c-show"
+                assert shown["is_error"] is False and "error" not in shown
+                assert f"Running: {runs['lane-a']}" in shown["content"][0]["text"]
+                assert "lane-b" not in shown["content"][0]["text"]
 
-            for req_id, cwd, note in (
-                ("c-tell-a", cwd_a, "note from repo a"),
-                ("c-tell-b", cwd_b, "note from repo b"),
-            ):
                 await client.send(
                     {
                         "v": 1,
                         "type": "tools.call",
-                        "id": req_id,
-                        "name": "tell",
-                        "arguments": {"text": note},
-                        "context": call_context(cwd, env={"CCU_RUN_FILE": "run.id"}),
+                        "id": "c-no-cwd",
+                        "name": "show",
+                        "arguments": {},
+                        "context": {"harness": "pi", "session_id": "test-session", "cwd": ""},
                     }
                 )
-                res = await client.recv()
-                assert res["type"] == "tools.result" and res["id"] == req_id
-                assert res["is_error"] is False
+                no_cwd = await client.recv()
+                assert no_cwd["type"] == "error" and no_cwd["id"] == "c-no-cwd"
+                assert no_cwd["error"]["code"] == "invalid_request"
 
-            events = daemon.log.events()
-            assert any(
-                e.kind == "tell" and e.subject == runs["lane-a"] and e.data["text"] == "note from repo a"
-                for e in events
-            )
-            assert any(
-                e.kind == "tell" and e.subject == runs["lane-b"] and e.data["text"] == "note from repo b"
-                for e in events
-            )
+                for req_id, cwd, expected in (("c-cwd-a", cwd_a, "ok: 1 item"), ("c-cwd-b", cwd_b, "ok: 2 items")):
+                    await client.send(
+                        {
+                            "v": 1,
+                            "type": "tools.call",
+                            "id": req_id,
+                            "name": "drive_check",
+                            "arguments": {"target": "lane-a", "definition": "drive.json"},
+                            "context": call_context(cwd),
+                        }
+                    )
+                    res = await client.recv()
+                    assert res["type"] == "tools.result" and res["id"] == req_id
+                    assert res["is_error"] is False and "error" not in res
+                    assert res["content"][0]["text"].startswith(expected)
 
-            await client.close()
-            client = None
-            proc.send_signal(signal.SIGTERM)
-            await asyncio.wait_for(proc.wait(), timeout=10.0)
-            assert not sock_path.exists()
-            assert not (tools_dir / "ccu.json").exists()
+                for req_id, cwd, note in (
+                    ("c-tell-a", cwd_a, "note from repo a"),
+                    ("c-tell-b", cwd_b, "note from repo b"),
+                ):
+                    await client.send(
+                        {
+                            "v": 1,
+                            "type": "tools.call",
+                            "id": req_id,
+                            "name": "tell",
+                            "arguments": {"text": note},
+                            "context": call_context(cwd, env={"CCU_RUN_FILE": "run.id"}),
+                        }
+                    )
+                    res = await client.recv()
+                    assert res["type"] == "tools.result" and res["id"] == req_id
+                    assert res["is_error"] is False
+
+                events = daemon.log.events()
+                assert any(
+                    e.kind == "tell" and e.subject == runs["lane-a"] and e.data["text"] == "note from repo a"
+                    for e in events
+                )
+                assert any(
+                    e.kind == "tell" and e.subject == runs["lane-b"] and e.data["text"] == "note from repo b"
+                    for e in events
+                )
+
+                await client.close()
+                client = None
+                proc.send_signal(signal.SIGTERM)
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+                assert not sock_path.exists()
+                assert not (tools_dir / "ccu.json").exists()
+            finally:
+                if client is not None:
+                    await client.close()
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
     finally:
-        if client is not None:
-            await client.close()
-        if proc is not None and proc.returncode is None:
-            proc.kill()
-            await proc.wait()
         await close_daemon(daemon)
 
 
@@ -323,49 +325,52 @@ async def test_serve_cancel_in_flight_call_aborts_daemon_request_and_ignores_unk
     client: ProtocolClient | None = None
     try:
         async with daemon_server:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "cc_unichat",
-                "serve",
-                env=isolated_env(state_root, config_root, tools_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            sock_path = await wait_for_tool_socket(tools_dir, proc)
-            client = await ProtocolClient.connect(sock_path)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-m",
+                    "cc_unichat",
+                    "serve",
+                    env=isolated_env(state_root, config_root, tools_dir),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                sock_path = await wait_for_tool_socket(tools_dir, proc)
+                client = await ProtocolClient.connect(sock_path)
 
-            await client.send(
-                {
-                    "v": 1,
-                    "type": "tools.call",
-                    "id": "c-hang",
-                    "name": "show",
-                    "arguments": {},
-                    "context": call_context(tmp_path),
-                }
-            )
-            await asyncio.wait_for(arrived.wait(), timeout=10.0)
-            await client.send({"v": 1, "type": "tools.cancel", "target_id": "c-hang", "reason": "user aborted"})
+                await client.send(
+                    {
+                        "v": 1,
+                        "type": "tools.call",
+                        "id": "c-hang",
+                        "name": "show",
+                        "arguments": {},
+                        "context": call_context(tmp_path),
+                    }
+                )
+                await asyncio.wait_for(arrived.wait(), timeout=10.0)
+                await client.send({"v": 1, "type": "tools.cancel", "target_id": "c-hang", "reason": "user aborted"})
 
-            cancelled = await client.recv()
-            assert cancelled["type"] == "tools.result" and cancelled["id"] == "c-hang"
-            assert cancelled["is_error"] is True
-            assert cancelled["error"]["code"] == "cancelled"
-            assert cancelled["error"]["retryable"] is False
-            assert "user aborted" in cancelled["error"]["message"]
-            await asyncio.wait_for(closed.wait(), timeout=5.0)
+                cancelled = await client.recv()
+                assert cancelled["type"] == "tools.result" and cancelled["id"] == "c-hang"
+                assert cancelled["is_error"] is True
+                assert cancelled["error"]["code"] == "cancelled"
+                assert cancelled["error"]["retryable"] is False
+                assert "user aborted" in cancelled["error"]["message"]
+                await asyncio.wait_for(closed.wait(), timeout=5.0)
 
-            await client.send({"v": 1, "type": "tools.cancel", "target_id": "unknown-call"})
-            await client.send({"v": 1, "type": "health.ping", "id": "p-after"})
-            pong = await client.recv()
-            assert pong["type"] == "health.ok" and pong["id"] == "p-after"
+                await client.send({"v": 1, "type": "tools.cancel", "target_id": "unknown-call"})
+                await client.send({"v": 1, "type": "health.ping", "id": "p-after"})
+                pong = await client.recv()
+                assert pong["type"] == "health.ok" and pong["id"] == "p-after"
+            finally:
+                if client is not None:
+                    await client.close()
+                if proc is not None and proc.returncode is None:
+                    proc.send_signal(signal.SIGTERM)
+                    await asyncio.wait_for(proc.wait(), timeout=10.0)
     finally:
-        if client is not None:
-            await client.close()
-        if proc is not None and proc.returncode is None:
-            proc.send_signal(signal.SIGTERM)
-            await asyncio.wait_for(proc.wait(), timeout=10.0)
+        daemon_server.close_clients()
 
 
 @pytest.mark.anyio
@@ -546,18 +551,22 @@ async def test_serve_protocol_edges_progress_tools_changed_pointer_and_stale_soc
         toolserver.prepare_socket(regular)
     assert regular.read_text() == "keep"
 
+    saved_io = (sys.stdin, sys.stdout)
     deep = tmp_path / ("a" * 45) / ("b" * 45) / ("c" * 30)
-    async with toolserver.ToolServer(("show",), tools_dir=str(deep)).listen() as long_server:
-        assert long_server.pointer_path == deep / "ccu.json"
-        pointer_data = json.loads(long_server.pointer_path.read_text())
-        assert pointer_data["name"] == "ccu" and pointer_data["socket"] == str(long_server.socket_path)
-        assert len(str(long_server.socket_path).encode("utf-8")) <= toolserver.MAX_SUN_PATH
-        ptr_client = await ProtocolClient.connect(Path(pointer_data["socket"]))
-        try:
+    ptr_client: ProtocolClient | None = None
+    try:
+        async with toolserver.ToolServer(("show",), tools_dir=str(deep)).listen() as long_server:
+            assert long_server.pointer_path == deep / "ccu.json"
+            pointer_data = json.loads(long_server.pointer_path.read_text())
+            assert pointer_data["name"] == "ccu" and pointer_data["socket"] == str(long_server.socket_path)
+            assert len(str(long_server.socket_path).encode("utf-8")) <= toolserver.MAX_SUN_PATH
+            ptr_client = await ProtocolClient.connect(Path(pointer_data["socket"]))
             await ptr_client.send({"v": 1, "type": "health.ping", "id": "ptr-1"})
             assert (await ptr_client.recv())["type"] == "health.ok"
-        finally:
+    finally:
+        if ptr_client is not None:
             await ptr_client.close()
+    assert (sys.stdin, sys.stdout) == saved_io and cli.CALL_CTX.get() is None and mcp.CALL_IO.get() is None
     assert not (deep / "ccu.json").exists()
     assert not long_server.socket_path.exists()
 
