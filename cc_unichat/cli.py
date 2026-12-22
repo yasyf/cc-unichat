@@ -56,7 +56,10 @@ def run_cmd(
 ) -> subprocess.CompletedProcess[str]:
     if (ctx := CALL_CTX.get()) is not None:
         return ctx.run_cmd(argv, check=check, capture_output=capture_output)
-    return subprocess.run(argv, check=check, capture_output=capture_output, text=True)
+    kw: dict[str, Any] = ({"check": True} if check else {}) | (
+        {"capture_output": True, "text": True} if capture_output else {}
+    )
+    return subprocess.run(argv, **kw)
 
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
