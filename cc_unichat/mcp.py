@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from importlib.metadata import version
+from pathlib import Path
 from typing import Any
 
 import click
@@ -36,6 +38,30 @@ READ_PROPS = {
     "fields": {"type": "array", "items": {"type": "string"}, "description": "Keys to print, each with more room."},
     "budget": {"type": "integer", "minimum": 200, "description": "Most characters to return (default 3000)."},
 }
+CALL_IO: contextvars.ContextVar[tuple[io.StringIO, io.StringIO] | None] = contextvars.ContextVar(
+    "ccu_io", default=None
+)
+
+
+class NamedIO(io.StringIO):
+    name = "<stdin>"
+
+
+class StreamProxy:
+    def __init__(self, index: int, fallback: Any) -> None:
+        self.index, self.fallback = index, fallback
+
+    def target(self) -> Any:
+        return pair[self.index] if (pair := CALL_IO.get()) is not None else self.fallback
+
+    def __iter__(self) -> Any:
+        return iter(self.target())
+
+    def __next__(self) -> Any:
+        return next(self.target())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.target(), name)
 
 
 def atom(value: Any) -> str:
@@ -139,7 +165,7 @@ def run_log(subject: str = "", fields: Sequence[str] = (), budget: int = DEFAULT
     return compact(cli.rpc("log", subject, **filters)["events"], fields, budget)
 
 
-def run_verb(verb: str, args: Mapping[str, Any]) -> str:
+def run_verb(verb: str, args: Mapping[str, Any], cwd: Path | None = None) -> str:
     argv, tail, piped = verb.split(), [], ""
     for p in cli.command(verb).params:
         if (value := args.get(named(p))) is None:
@@ -147,25 +173,39 @@ def run_verb(verb: str, args: Mapping[str, Any]) -> str:
         words = [v if isinstance(v, str) else json.dumps(v) for v in (value if isinstance(value, list) else [value])]
         if isinstance(p.type, click.File) and isinstance(value, Mapping):
             words, piped = ["-"], words[0]
+        elif cwd is not None and isinstance(p.type, click.File | click.Path):
+            words = [w if w == "-" else str(cwd / w) for w in words]
         if isinstance(p, click.Argument):
             tail += words
         elif p.is_flag:
             argv += [p.opts[0]] * bool(value)
         else:
             argv += [word for item in words for word in (p.opts[0], item)]
-    out, sys.stdin = io.StringIO(), io.StringIO(piped)
-    with contextlib.redirect_stdout(out):
-        cli.main.main([*argv, "--", *tail], standalone_mode=False)
+    out, src = io.StringIO(), NamedIO(piped)
+    if isinstance(sys.stdout, StreamProxy):
+        tok = CALL_IO.set((src, out))
+        try:
+            cli.main.main([*argv, "--", *tail], standalone_mode=False)
+        finally:
+            CALL_IO.reset(tok)
+    else:
+        sys.stdin = src
+        with contextlib.redirect_stdout(out):
+            cli.main.main([*argv, "--", *tail], standalone_mode=False)
     return clip(out.getvalue().rstrip(), DEFAULT_BUDGET)
+
+
+def invoke(name: str, args: Mapping[str, Any], verbs: Sequence[str], cwd: Path | None = None) -> str:
+    verb = {verb.replace(" ", "_"): verb for verb in verbs}[name]
+    if verb not in DESCRIPTIONS:
+        return run_verb(verb, args, cwd)
+    read = run_show if verb == "show" else run_log
+    return read(**args | {"budget": max(200, args.get("budget", DEFAULT_BUDGET))})
 
 
 def call_tool(name: str, args: Mapping[str, Any], verbs: Sequence[str]) -> tuple[str, bool]:
     try:
-        verb = {verb.replace(" ", "_"): verb for verb in verbs}[name]
-        if verb not in DESCRIPTIONS:
-            return run_verb(verb, args), False
-        read = run_show if verb == "show" else run_log
-        return read(**args | {"budget": max(200, args.get("budget", DEFAULT_BUDGET))}), False
+        return invoke(name, args, verbs), False
     except click.ClickException as error:
         return error.format_message(), True
     except Exception as error:
