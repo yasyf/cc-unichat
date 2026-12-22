@@ -1,6 +1,6 @@
 # cc-unichat Development Guide
 
-cc-unichat runs long work for one owner: it hears them in Slack and on a web dashboard, hands work to agents on the local machine and on remote machines, and shows them what waits on them. One daemon appends every input to one SQLite event log, and every post, card and page is drawn from the state folded out of that log. The CLI is `ccu`, run with `uv run ccu`.
+cc-unichat runs long work for one owner: it hears them in Slack and on a web dashboard, hands work to agents on the local machine and on remote machines, and shows them what waits on them. One daemon appends every input to one SQLite event log, and every post, card and page is drawn from the state folded out of that log. Use the installed `ccu` on PATH for live commands. Reserve `uv run ccu` for checkout development and simulations.
 
 It replaces three earlier versions (Go `lr`, Python `drive`, the lane supervisor). Each grew to 55k–108k lines, lagged, lost work and cost up to $96k a week. The rules below are what those versions taught, and each one names its reason.
 
