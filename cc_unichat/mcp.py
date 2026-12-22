@@ -38,9 +38,7 @@ READ_PROPS = {
     "fields": {"type": "array", "items": {"type": "string"}, "description": "Keys to print, each with more room."},
     "budget": {"type": "integer", "minimum": 200, "description": "Most characters to return (default 3000)."},
 }
-CALL_IO: contextvars.ContextVar[tuple[io.StringIO, io.StringIO] | None] = contextvars.ContextVar(
-    "ccu_io", default=None
-)
+CALL_IO: contextvars.ContextVar[tuple[io.StringIO, io.StringIO] | None] = contextvars.ContextVar("ccu_io", default=None)
 
 
 class NamedIO(io.StringIO):
@@ -189,9 +187,13 @@ def run_verb(verb: str, args: Mapping[str, Any], cwd: Path | None = None) -> str
         finally:
             CALL_IO.reset(tok)
     else:
+        saved = sys.stdin
         sys.stdin = src
-        with contextlib.redirect_stdout(out):
-            cli.main.main([*argv, "--", *tail], standalone_mode=False)
+        try:
+            with contextlib.redirect_stdout(out):
+                cli.main.main([*argv, "--", *tail], standalone_mode=False)
+        finally:
+            sys.stdin = saved
     return clip(out.getvalue().rstrip(), DEFAULT_BUDGET)
 
 

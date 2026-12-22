@@ -255,7 +255,7 @@ class FrameReader:
             self.buf.extend(chunk)
 
 
-@dataclass
+@dataclass(eq=False)
 class Connection:
     writer: asyncio.StreamWriter
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -369,15 +369,16 @@ class ToolServer:
         os.chmod(self.socket_path, 0o600)
         st = os.lstat(self.socket_path)
         self.bound_id = (st.st_dev, st.st_ino)
-        if self.pointer_path is not None:
-            self.pointer_id = write_pointer(self.pointer_path, self.socket_path)
-        saved_io = None if isinstance(sys.stdout, mcp.StreamProxy) else (sys.stdin, sys.stdout)
-        if saved_io is not None:
-            sys.stdin, sys.stdout = mcp.StreamProxy(0, saved_io[0]), mcp.StreamProxy(1, saved_io[1])
+        saved_io: tuple[Any, Any] | None = None
         try:
-            async with server:
-                yield self
+            if self.pointer_path is not None:
+                self.pointer_id = write_pointer(self.pointer_path, self.socket_path)
+            if not isinstance(sys.stdout, mcp.StreamProxy):
+                saved_io = (sys.stdin, sys.stdout)
+                sys.stdin, sys.stdout = mcp.StreamProxy(0, saved_io[0]), mcp.StreamProxy(1, saved_io[1])
+            yield self
         finally:
+            server.close()
             for conn in list(self.connections):
                 conn.closing = True
                 conn.writer.close()
@@ -385,6 +386,8 @@ class ToolServer:
                 task.cancel()
             if self.conn_tasks:
                 await asyncio.gather(*self.conn_tasks, return_exceptions=True)
+            server.close_clients()
+            await server.wait_closed()
             if saved_io is not None:
                 sys.stdin, sys.stdout = saved_io
             unlink_if_same(self.pointer_path, self.pointer_id)
@@ -408,10 +411,9 @@ class ToolServer:
             conn.closing = True
 
     async def serve_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        conn = Connection(writer)
-        self.connections.add(conn)
-        frames = FrameReader(reader)
+        conn, frames = Connection(writer), FrameReader(reader)
         try:
+            self.connections.add(conn)
             while not conn.closing:
                 try:
                     if (raw := await frames.next_line()) is None:
