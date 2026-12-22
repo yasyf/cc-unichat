@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import itertools
 import json
@@ -15,7 +16,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -42,6 +43,21 @@ DEFAULT_VERBS = (
     *"reply change show log ruling page check spend problem tell title".split(),
     *"context put|drive check|drive start|drive revise|drive stop".split("|"),
 )
+MCP_VERBS = (*DEFAULT_VERBS, "steer")
+CALL_CTX: contextvars.ContextVar[Any] = contextvars.ContextVar("ccu_call_ctx", default=None)
+
+
+def call_env() -> Mapping[str, str]:
+    return ctx.env if (ctx := CALL_CTX.get()) is not None else os.environ
+
+
+def run_cmd(
+    argv: Sequence[str], *, check: bool = False, capture_output: bool = False
+) -> subprocess.CompletedProcess[str]:
+    if (ctx := CALL_CTX.get()) is not None:
+        return ctx.run_cmd(argv, check=check, capture_output=capture_output)
+    return subprocess.run(argv, check=check, capture_output=capture_output, text=True)
+
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
@@ -90,15 +106,19 @@ class Eta(click.ParamType):
 
 
 def current_run() -> str | None:
-    if (p := os.environ.get("CCU_RUN_FILE")) and (path := Path(p)).is_file():
-        if rid := path.read_text().strip():
+    env, ctx = call_env(), CALL_CTX.get()
+    if p := env.get("CCU_RUN_FILE"):
+        path = Path(p) if Path(p).is_absolute() or ctx is None else ctx.cwd / p
+        if path.is_file() and (rid := path.read_text().strip()):
             return rid
-    return os.environ.get("CCU_RUN")
+    return env.get("CCU_RUN")
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     request = {"kind": kind, "subject": subject, "data": {"run": current_run(), **data}}
-    if url := os.environ.get("CCU_URL"):
+    if (ctx := CALL_CTX.get()) is not None:
+        line = ctx.rpc(request)
+    elif url := os.environ.get("CCU_URL"):
         r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
         line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
     else:
@@ -533,7 +553,7 @@ def steer(lane: str, text: str, **kw: Any) -> None:
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
     note = ["--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", f"{target}@ccu", text]
-    subprocess.run(["cci", "post", *note], check=True)
+    run_cmd(["cci", "post", *note], check=True)
 
 
 @main.command()
@@ -640,7 +660,7 @@ def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, 
     items = [{"name": name if f.name == "<stdin>" else Path(f.name).name, "text": f.read()} for f in files]
     if not read and files[0].name != "<stdin>":
         cmd = ("git", "-C", str(Path(files[0].name).resolve().parent), "rev-parse", "HEAD")
-        read = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+        read = run_cmd(cmd, capture_output=True).stdout.strip()
     extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
     send("context.put", lane_id, read=read, **extra)
 
@@ -696,13 +716,13 @@ def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
     """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any
     other lane, such as a background session's, whose reply comes back to your lane."""
     to = {"operator": True} if operator else {"to": lane} if lane else {}
-    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
+    send("tell", current_run() or call_env()["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
 
 
 @main.command()
 def inbox() -> None:
     """Print what reached this run since its last check, one `kind: text` line each, and mark it read."""
-    for item in rpc("inbox", current_run() or os.environ["CCU_RUN"])["items"]:
+    for item in rpc("inbox", current_run() or call_env()["CCU_RUN"])["items"]:
         click.echo(f"{item['kind']}: {item['text']}")
 
 
@@ -775,7 +795,18 @@ def mcp(verbs: tuple[str, ...]) -> None:
     """Serve ccu's verbs as MCP tools on stdio: every verb its usage lists, steer and change, or only VERBS."""
     from . import mcp as server
 
-    server.serve(verbs or (*DEFAULT_VERBS, "steer"))
+    server.serve(verbs or MCP_VERBS)
+
+
+@main.command(name="serve")
+@click.option("--socket", "socket_path", default="", help="Unix domain socket path (default: <tools-dir>/ccu.sock).")
+@click.option("--tools-dir", default="", help="Tools discovery directory (default: $AGENT_CORE_TOOLS_DIR).")
+@click.argument("verbs", nargs=-1)
+def serve_tools(socket_path: str, tools_dir: str, verbs: tuple[str, ...]) -> None:
+    """Serve ccu's verbs over Agent Core Protocol v1 on a Unix domain socket."""
+    from . import toolserver
+
+    asyncio.run(toolserver.serve_uds(verbs or MCP_VERBS, socket_path=socket_path, tools_dir=tools_dir))
 
 
 async def shown(scenario: Scenario, home: Path, port: int) -> None:
