@@ -41,6 +41,8 @@ git fetch -q --no-tags --no-write-fetch-head "$2" "+HEAD:refs/ccu/push-check-$$"
 trap 'git update-ref -d "refs/ccu/push-check-$$"' EXIT
 for root in $roots; do
   git merge-base --is-ancestor "$root" "refs/ccu/push-check-$$" && continue
+  [ -f "$shallow" ] && git fetch -q --no-tags --no-write-fetch-head --unshallow "$2" "+HEAD:refs/ccu/push-check-$$" \
+</dev/null 2>/dev/null && git merge-base --is-ancestor "$root" "refs/ccu/push-check-$$" && continue
   echo "ccu: refusing to push to $2: this push's history starts at $root, which that remote's default branch \
 does not hold. Branch from a fresh fetch of it instead." >&2
   exit 1

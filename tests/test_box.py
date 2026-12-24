@@ -119,6 +119,13 @@ def test_a_box_for_another_repos_ref_fetches_it_from_that_repo_in_a_fresh_clone(
             "git clone -q remote.git work && git -C work checkout -q -b feat", False, id="a-branch-of-its-main"
         ),
         pytest.param('git clone -q --depth 1 "file://$PWD/remote.git" work', False, id="a-branch-of-a-shallow-clone"),
+        pytest.param(
+            'git clone -q --depth 1 "file://$PWD/remote.git" work'
+            ' && git -C work fetch -q origin "$(git -C remote.git rev-parse main~)"'
+            " && git -C work checkout -q -b feat FETCH_HEAD",
+            False,
+            id="a-branch-of-an-older-main-fetched-into-a-shallow-clone",
+        ),
         pytest.param(UNRELATED, True, id="history-its-main-never-held"),
         pytest.param(MERGED, True, id="that-history-with-its-main-merged-in"),
     ],
