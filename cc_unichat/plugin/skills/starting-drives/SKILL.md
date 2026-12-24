@@ -77,13 +77,15 @@ ccu lane LANE --brief "<the human's words, the deliverable, the source paths>"
 ccu drive check LANE definition.json    # dry run; changes nothing
 ccu drive start LANE definition.json    # compiles and dispatches the first generation
 ccu show ASK --list                     # every item's task, checks and review
-ccu log --after SEQ --limit 500         # every event since the start's seq; 50 without --limit
+ccu log --after SEQ --limit 500         # the newest 500 after SEQ (50 without --limit), oldest first
 ccu steer LANE "<the human's new words>"
 ccu drive revise LANE change.json       # only what changes; applied at once
 ccu drive stop LANE "<why>"             # permanent for the lane
 ```
 
 `check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
+
+To read every event after SEQ, repeat the command with `--before FIRST` while pages come back full, where FIRST is the first seq the previous page printed; a short page means you have them all.
 
 Look once after starting. The graph shows every scouted item. Running workers equal the limit unless nothing more is ready. The first finished item shows its checks run and its review started. Where one of these is missing, revise the definition, since a steer to the coordinator fixes only one turn.
 
