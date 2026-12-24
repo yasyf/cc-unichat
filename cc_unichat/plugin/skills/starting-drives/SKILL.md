@@ -85,7 +85,7 @@ ccu drive stop LANE "<why>"             # permanent for the lane
 
 `check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
 
-To read every event after SEQ, repeat the command with `--before FIRST` while pages come back full, where FIRST is the first seq the previous page printed; a short page means you have them all.
+To read every event after SEQ that was present at the first request, repeat the command with `--before FIRST` while pages come back full, where FIRST is the first seq the previous page printed. Stop on a short page. Run the original command again for newer events.
 
 Look once after starting. The graph shows every scouted item. Running workers equal the limit unless nothing more is ready. The first finished item shows its checks run and its review started. Where one of these is missing, revise the definition, since a steer to the coordinator fixes only one turn.
 
