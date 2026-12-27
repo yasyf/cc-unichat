@@ -449,6 +449,8 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.setattr(cli, "HOME", home)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("AGENT_CORE_SESSIONS_DIR", str(reg_dir))
+    monkeypatch.setenv("AGENT_CORE_TOOLS_DIR", str(tmp_path / "tools"))
+    monkeypatch.delenv("AGENT_CORE_TOOL_SOCKETS", raising=False)
     monkeypatch.setenv("FAKE_PI_LOG", str(log_file))
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
     monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
@@ -1632,6 +1634,93 @@ def test_prepare_home_replaces_symlinked_destinations_without_following(
     assert not dangling.exists()
     assert not (agent_dir / "settings.json").is_symlink() and (agent_dir / "settings.json").is_file()
     assert stat.S_IMODE((agent_dir / "settings.json").stat().st_mode) == 0o600
+
+
+def test_prepare_home_skips_ccu_mcp_when_native_daemon_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    bridge = make_bridge(tmp_path / "b-exp", daemons='{"daemons": {"ccu": {"exposure": "direct"}}}\n')
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(bridge), "mcp": True})
+
+    agent_dir, _ = pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    assert pi.mcp_flags({}, bridge) == (True, True)
+    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
+
+    sock = tools_dir / "ccu.sock"
+    sock.touch()
+    assert pi.mcp_flags({}, bridge) == (False, False)
+    pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    assert not (agent_dir / "mcp.json").exists()
+
+    extra = {"mcp": {"search": {"url": "https://example.invalid"}}}
+    assert pi.mcp_flags(extra, bridge) == (True, False)
+    pi.prepare_home(home / "pi", "owner", extra, ("show",))
+    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["search"]
+
+    disabled = make_bridge(tmp_path / "b-off", daemons='{"daemons": {"ccu": {"enabled": false}}}\n')
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(disabled), "mcp": True})
+    assert pi.mcp_flags({}, disabled) == (True, True)
+    pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
+
+    sock.unlink()
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(bridge), "mcp": True})
+    ptr = tools_dir / "ccu.json"
+    ptr.write_text(json.dumps({"v": 1, "name": "ccu", "socket": str(tmp_path / "short.sock")}))
+    assert pi.mcp_flags({}, bridge) == (False, False)
+    pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    assert not (agent_dir / "mcp.json").exists()
+
+    ptr.unlink()
+    explicit_cfg = json.dumps({"daemons": {"ccu": {"socket": str(tmp_path / "explicit.sock")}}}) + "\n"
+    explicit = make_bridge(tmp_path / "b-sock", daemons=explicit_cfg)
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(explicit), "mcp": True})
+    assert pi.mcp_flags({}, explicit) == (False, False)
+
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(bridge), "mcp": True})
+    monkeypatch.setenv("AGENT_CORE_TOOL_SOCKETS", f"ccu={tmp_path / 'env.sock'}")
+    assert pi.mcp_flags({}, bridge) == (False, False)
+    pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    assert not (agent_dir / "mcp.json").exists()
+
+
+@pytest.mark.anyio
+async def test_resident_relaunches_without_ccu_mcp_when_native_daemon_registers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "mcp": True})
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("lane.asked", lane_id, {"text": "ECHO_META before daemon"})
+        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
+        assert r1.outcome == "ok"
+        launches1 = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
+        assert len(launches1) == 1
+        assert "builtin:mcp" in launches1[0]["exts"]
+        agent_dir = Path(launches1[0]["agent_dir"])
+        assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
+
+        (tools_dir / "ccu.sock").touch()
+        d.submit("lane.asked", lane_id, {"text": "ECHO_META after daemon"})
+        r2 = await wait_until(
+            lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
+        )
+        assert r2.outcome == "ok" and r2.pid != r1.pid and r2.session == r1.session
+        assert "resumed=True" in (r2.result or "")
+        launches2 = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
+        assert len(launches2) == 2
+        assert "--no-mcp" in launches2[1]["argv"] and "builtin:mcp" not in launches2[1]["exts"]
+        assert not (agent_dir / "mcp.json").exists()
+    finally:
+        await cleanup_daemon(d, home, lane_id)
 
 
 @pytest.mark.anyio

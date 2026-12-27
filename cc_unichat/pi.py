@@ -124,6 +124,34 @@ def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
         raise
 
 
+def ccu_daemon_registered(bridge: str | Path) -> bool:
+    cfg = parse_json(f.read_bytes()) if (f := Path(bridge) / TOOL_DAEMONS).is_file() else {}
+    entry = daemons.get("ccu") if isinstance(daemons := cfg.get("daemons"), Mapping) else {}
+    if isinstance(entry, Mapping):
+        if entry.get("enabled") is False:
+            return False
+        if isinstance(entry.get("socket"), str) and entry["socket"]:
+            return True
+    tdir = Path(e) if (e := os.environ.get("AGENT_CORE_TOOLS_DIR")) else Path.home() / ".local/state/agent-core/tools"
+    if (tdir / "ccu.sock").exists():
+        return True
+    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == PROTOCOL_VERSION:
+        if row.get("name") == "ccu" and isinstance(sock := row.get("socket"), str) and sock:
+            return True
+    return any(
+        (s.partition("=")[0].strip() if "=" in s and not s.startswith("=") else Path(s).name.removesuffix(".sock"))
+        == "ccu"
+        for part in os.environ.get("AGENT_CORE_TOOL_SOCKETS", "").split(",")
+        if (s := part.strip())
+    )
+
+
+def mcp_flags(profile: Mapping[str, Any], bridge: str | Path) -> tuple[bool, bool]:
+    want = bool(profile.get("pi_mcp", (PROFILES.get("pi") or {}).get("mcp", True)))
+    ccu = want and not ccu_daemon_registered(bridge)
+    return want and (ccu or bool(profile.get("mcp"))), ccu
+
+
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
@@ -133,7 +161,7 @@ def prepare_home(
         raise FileNotFoundError(f"missing pi extension {', '.join(missing)}")
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     exp, servers = pi_cfg.get("exposure", "direct"), {}
-    if profile.get("pi_mcp", pi_cfg.get("mcp", True)):
+    if mcp_flags(profile, bridge)[1]:
         servers["ccu"] = {
             "command": python,
             "args": ["-P", "-m", "cc_unichat", "mcp", *verbs],
