@@ -21,6 +21,8 @@ PICK_Q = (
 )
 NONE_OPT, URL = "None: no standing word conflicts with or constrains this post.", re.compile(r"https?:\S+")
 KINDS = {"say": "say", "decide": "decide", "page": "page", "ask": "lane.asked", "task": "task", "steer": "cci.record"}
+TOOLS = {f"mcp__ccu__{v}": k for v, k in KINDS.items()}
+MATCH = ch.Or(ch.Tool(*TOOLS), *(ch.Runs("ccu", v) for v in KINDS))
 R1, ENV = '{"seq":1,"at":0,"subject":"s","data":{"words":"local"}}\n', {"HOOKS_CCU": "ccu", "HOOKS_CCU_RUN": "r1"}
 P1, SUP = '{"data":"local"}', R1 + '{"seq":2,"at":0,"subject":"s","data":{"words":"local","supersedes":"ruling-1"}}\n'
 CMD = {"ccu log": "", "ccu log --kind ruling": R1, "ccu log --kind decide --after": P1, "ccu log --kind say --text": P1}
@@ -51,11 +53,13 @@ def pick(text: str, items: list[Row], evt: ch.BaseHookEvent) -> Row | None:
 
 @ch.on(
     ch.Event.PostToolUse,
-    only_if=[ch.Or(*(ch.Runs("ccu", v) for v in KINDS)), ch.LambdaCondition(lambda _: bool(getenv("HOOKS_CCU")))],
+    only_if=[MATCH, ch.LambdaCondition(lambda _: bool(getenv("HOOKS_CCU")))],
     skip_if=[ch.FromSubagent()],
     tests={
         ch.Input(command=D, output=S, env=ENV, commands=CMD, decide=HIT): ch.Warn(pattern="ruling-1"),
         ch.Input(command='ccu say a "$d"', env=ENV, commands=CMD, decide=HIT): ch.Warn(pattern="ruling-1"),
+        ch.Input(tool="mcp__ccu__decide", output=S, env=ENV, commands=CMD, decide=HIT): ch.Warn(pattern="ruling-1"),
+        ch.Input(tool="mcp__ccu__show", output=S, env=ENV, commands=CMD, decide=HIT): ch.Allow(),
         ch.Input(command=D, output=S, env=ENV, commands=CMD | {"ccu log --kind ruling": SUP}, decide=HIT): ch.Allow(),
         ch.Input(command=D, output=S, env=ENV, commands=CMD, decide=NO): ch.Allow(),
         ch.Input(command="ccu show ask-1", output=S, env=ENV, commands=CMD, decide=HIT): ch.Allow(),
@@ -66,7 +70,9 @@ def pick(text: str, items: list[Row], evt: ch.BaseHookEvent) -> Row | None:
 def surface_standing_words(evt: ch.PostToolUseEvent) -> ch.HookResult | None:
     ccu, run, resp, call = str(getenv("HOOKS_CCU")), getenv("HOOKS_CCU_RUN"), evt.tool_response, evt.ctx.call_cli
     out = str(resp["stdout"] if "stdout" in resp else json.dumps(resp)) if isinstance(resp, dict) else str(resp or "")
-    kind = next(KINDS[v] for c in reversed(evt.cmd.calls("ccu")) if (v := (c.verb_argv[1:2] or ("",))[0]) in KINDS)
+    kind = TOOLS.get(evt.tool_name or "") or next(
+        KINDS[v] for c in reversed(evt.cmd.calls("ccu")) if (v := (c.verb_argv[1:2] or ("",))[0]) in KINDS
+    )
     n = int(s[-1]) if (s := re.findall(r'"seq"\s*:\s*(\d+)', out)) else 0
     txt = f'"seq": {m[1]}' if kind == "cci.record" and (m := re.search(r"#(\d+)", out)) else f'"{run}"' if run else ""
     tail = ("--after", str(n - 1), "--before", str(n + 1)) if n else ("--text", txt) if txt else ()
