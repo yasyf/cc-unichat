@@ -326,7 +326,7 @@ def command(
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model):
         (prov, mod), extra = pi.resolve_model(role, profile, model), profile.get("args", ())
-        mcp, exts = bool(profile.get("pi_mcp", PROFILES["pi"].get("mcp", True))), pi.resolve_extensions(profile)
+        mcp = pi.mcp_flags(profile, (exts := pi.resolve_extensions(profile))[0])[0]
         return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extensions=exts, extra=extra)
     if codex.is_codex(picked := profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
@@ -942,10 +942,10 @@ async def start_pi_resident(
     watermark, pi_dir, mpath = int(head["read"]) if "read" in head else read, HOME / "pi", pi.meta_path(HOME, lane_id)
     tag, run_file = mpath.stem, mpath.with_suffix(".run")
     provider, model_id = pi.resolve_model(data["role"], profile, bound.model)
-    mcp = bool(profile.get("pi_mcp", PROFILES.get("pi", {}).get("mcp", True)))
     exts, sys_rules = pi.resolve_extensions(profile), role_rules(data["role"], rules)
-    extra_args, pi_env, rev = profile.get("args", ()), PROFILES["pi"].get("env", {}), PROFILES["pi"].get("bridge_rev")
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp, list(exts), list(extra_args), pi_env, rev)
+    flags, extra_args = pi.mcp_flags(profile, exts[0]), profile.get("args", ())
+    pi_env, rev = PROFILES["pi"].get("env", {}), PROFILES["pi"].get("bridge_rev")
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, list(exts), list(extra_args), pi_env, rev)
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
@@ -1039,7 +1039,7 @@ async def start_pi_resident(
                 session_dir=sess_dir,
                 session_id=new_sid,
                 sys_file=sys_file if sys_rules else None,
-                mcp=mcp,
+                mcp=flags[0],
                 extensions=exts,
                 extra=extra_args,
             )
