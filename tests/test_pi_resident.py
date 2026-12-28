@@ -2199,6 +2199,205 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == default_model
 
 
+@pytest.mark.anyio
+async def test_pi_args_override_isolates_roles_and_skill_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packaged = config.layers()[0][0]
+    assert "--no-skills" in packaged["pi"]["args"]
+    assert all("pi_args" not in prof for prof in packaged["role"].values())
+
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    xdg = tmp_path / "xdg"
+    roles_dir = xdg / "unichat" / "roles"
+    roles_dir.mkdir(parents=True)
+    (roles_dir / "skilled.md").write_text("Use configured skills.\n")
+    (roles_dir / "skilled_box.md").write_text("Use configured skills remotely.\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    skill_pkg = tmp_path / "skill-pkg"
+    skill_dir = skill_pkg / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: demo\ndescription: Demo skill\n---\nInstructions.\n")
+    pkg_entry = {"source": str(skill_pkg), "skills": ["skills/demo/SKILL.md"]}
+
+    allow_skills_args = [a for a in packaged["pi"]["args"] if a != "--no-skills"]
+    private_toml = (
+        "[role.skilled]\n"
+        'model = "pi:claude-haiku-5-5"\n'
+        'effort = "high"\n'
+        'host = "local"\n'
+        'help = "runs with skills"\n'
+        f"pi_args = {json.dumps(allow_skills_args)}\n"
+        f'args = ["--skill", {json.dumps(str(skill_dir))}]\n'
+    )
+    merged = config.merged(hosts.PROFILES, config.parsed("private.toml", private_toml))
+    assert pi.resolve_args(merged["role"]["skilled"]) == tuple(allow_skills_args)
+    assert "--no-skills" not in pi.resolve_args(merged["role"]["skilled"])
+    assert "--no-skills" in pi.resolve_args(merged["role"]["implement"])
+    assert "--no-skills" in pi.resolve_args({})
+    assert pi.resolve_args({"pi_args": []}) == ()
+
+    for bad in ("--no-approve", 123, ["--no-approve", 1]):
+        with pytest.raises(ValueError, match="pi args must be a list of strings"):
+            pi.resolve_args({"pi_args": bad})
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "args": "--no-approve"})
+    with pytest.raises(ValueError, match="pi args must be a list of strings"):
+        pi.resolve_args({})
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "args": list(packaged["pi"]["args"])})
+
+    skilled_prof = merged["role"]["skilled"] | {"pi_packages": [pkg_entry]}
+    find_prof = {
+        **hosts.PROFILES["role"]["find"],
+        "model": "pi:claude-haiku-5-5",
+        "pi_packages": [pkg_entry],
+        "args": ["--skill", str(skill_dir)],
+    }
+    monkeypatch.setitem(hosts.PROFILES["role"], "skilled", skilled_prof)
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_prof)
+
+    for is_local in (True, False):
+        cmd_skilled, _ = run.command("skilled", None, is_local)
+        assert "--no-skills" not in cmd_skilled and "-ns" not in cmd_skilled
+        assert "--no-approve" in cmd_skilled and "--skill" in cmd_skilled and str(skill_dir) in cmd_skilled
+        assert cmd_skilled[cmd_skilled.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion"
+        cmd_find, _ = run.command("find", None, is_local)
+        assert "--no-skills" in cmd_find
+    cmd_impl, _ = run.command("implement", None, False)
+    cmd_owner, _ = run.command("owner", None, True, "pi:claude-haiku-5-5")
+    assert "--no-skills" in cmd_impl and "--no-skills" in cmd_owner
+
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("owner.said", "C1/1.0", {"text": "ECHO_META boot", "channel": "C1"})
+        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
+        assert r1.outcome == "ok" and r1.pid is not None
+
+        ask_id = next(a.id for a in d.state.of(Ask))
+        d.submit("task", ask_id, {"brief": "skill run", "role": "skilled"})
+        r_skilled = await wait_until(
+            lambda: next((x for x in d.state.of(Run) if x.role == "skilled" and not x.open), None)
+        )
+        assert r_skilled.outcome == "ok"
+
+        d.submit("task", ask_id, {"brief": "default run", "role": "find"})
+        r_find = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "find" and not x.open), None))
+        assert r_find.outcome == "ok"
+
+        launches = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
+        by_role = {Path(row["agent_dir"]).name: row for row in launches}
+        assert "--no-skills" in by_role["owner"]["argv"]
+        assert "--no-skills" in by_role["find"]["argv"]
+        assert "--no-skills" not in by_role["skilled"]["argv"]
+        assert "--no-approve" in by_role["skilled"]["argv"]
+        assert "--skill" in by_role["skilled"]["argv"] and str(skill_dir) in by_role["skilled"]["argv"]
+        assert by_role["skilled"]["packages"] == [pkg_entry]
+        assert json.loads((Path(by_role["skilled"]["agent_dir"]) / "settings.json").read_text())["packages"] == [
+            pkg_entry
+        ]
+
+        pid1, sid1 = r1.pid, r1.session
+        await wait_until(lambda: d.state[lane_id].run is None and not d.running)
+        seen_owner = {x.id for x in d.state.of(Run) if x.role == "owner"}
+        monkeypatch.setitem(
+            hosts.PROFILES["role"], "owner", {**hosts.PROFILES["role"]["owner"], "pi_args": allow_skills_args}
+        )
+        d.submit("lane.asked", lane_id, {"text": "ECHO_META reload"})
+        r2 = await wait_until(
+            lambda: next(
+                (x for x in d.state.of(Run) if x.role == "owner" and x.id not in seen_owner and not x.open), None
+            )
+        )
+        assert r2.outcome == "ok" and r2.pid != pid1 and r2.session == sid1
+        assert not pi.pid_alive(pid1)
+        all_launches = [
+            row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"
+        ]
+        owner_launches = [row for row in all_launches if Path(row["agent_dir"]).name == "owner"]
+        assert len(owner_launches) == 2
+        assert "--no-skills" in owner_launches[0]["argv"]
+        assert "--no-skills" not in owner_launches[1]["argv"]
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setitem(hosts.PROFILES, "hosts", {**hosts.PROFILES["hosts"], "box_checkout": "", "box_repo": ""})
+    box_home, shm_dir = tmp_path / "box-home", tmp_path / "box-shm"
+    claims: list[str] = []
+    launched: list[list[str]] = []
+
+    async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        claims.append(args[0])
+        return {"type": "ccu.start", **kwargs, "host": "box-1", "workspace": "w-1", "step": args[0]}
+
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
+        if "python3" in argv and pi.REMOTE_PREP in argv:
+            assert stdin is not None
+            body = json.loads(stdin)
+            local_body = body | {"env_file": str(shm_dir / Path(body["env_file"]).name) if body["env_file"] else ""}
+            proc = subprocess.run(
+                [sys.executable, "-c", pi.REMOTE_PREP],
+                input=json.dumps(local_body),
+                capture_output=True,
+                text=True,
+                env=os.environ | {"HOME": str(box_home)},
+                timeout=15,
+            )
+            assert proc.returncode == 0, proc.stderr
+            return proc.stdout.encode()
+        if argv[1:3] == ("step", "--detach"):
+            launched.append(list(argv))
+            return json.dumps({"pid": "4242"}).encode()
+        return b""
+
+    async def no_op(*_: Any, **__: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "claim_box", fake_claim)
+    monkeypatch.setattr(run, "keyed", no_op)
+    monkeypatch.setattr(run, "remember_secrets", no_op)
+    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+
+    bad_box: dict[str, Any] = {
+        "model": "pi:google/gemini-4-neon",
+        "effort": "high",
+        "host": "remote",
+        "help": "remote skills",
+        "pi_args": "--no-approve",
+    }
+    monkeypatch.setitem(hosts.PROFILES["role"], "skilled_box", bad_box)
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "remote", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "bad pi_args", "role": "skilled_box"})
+    eff_bad = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "skilled_box")
+    kind, _, data = await run.start("3.0", eff_bad, s)
+    assert kind == "run.ended" and data["outcome"] == "unstarted"
+    assert "pi args must be a list of strings" in data["result"]
+    assert claims == []
+
+    monkeypatch.setitem(
+        hosts.PROFILES["role"],
+        "skilled_box",
+        bad_box | {"pi_args": allow_skills_args, "pi_packages": [pkg_entry]},
+    )
+    kind_ok, _, _ = await run.start("3.1", eff_bad, s)
+    assert kind_ok == "run.started"
+    assert "--no-skills" not in launched[-1] and "--no-approve" in launched[-1]
+    box_settings = box_home / ".local/state/cc-unichat/pi/agents/skilled_box/settings.json"
+    assert json.loads(box_settings.read_text())["packages"] == [pkg_entry]
+
+    s, effs_impl = step(s, 4, "task", "ask-1", {"brief": "default remote", "role": "implement", "repo": "o/r"})
+    eff_impl = next(e for e in effs_impl if e.kind == "run.start" and e.data["role"] == "implement")
+    kind_impl, _, _ = await run.start("4.0", eff_impl, s)
+    assert kind_impl == "run.started"
+    assert "--no-skills" in launched[-1]
+
+
 @pytest.mark.skipif(
     os.environ.get("LIVE_PI_TEST") != "1",
     reason="opt-in live pi + capt-hook test; set LIVE_PI_TEST=1",
