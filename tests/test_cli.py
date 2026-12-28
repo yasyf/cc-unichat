@@ -27,7 +27,7 @@ from cc_unichat.cli import main
 from cc_unichat.daemon import NAMELESS, STARTING, Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Task, Wait, until
 from tests.test_reduce import Story
 from tests.test_spend import lane
 
@@ -1997,4 +1997,84 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         await asyncio.gather(*pending, return_exceptions=True)
         if daemon.timer is not None:
             daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_direct_ask_show_matches_daemon_and_uses_indexed_plans(tmp_path: Path) -> None:
+    db_path = tmp_path / "log.db"
+    log = Log(db_path)
+    st, _ = log.append(State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+    st = st.put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="main ask", source="ask-1", lane="lane-a"),
+        Ask(id="ask-child-open", wait=OWNER, words="open child", source="ask-child-open", lane="lane-a", parent="ask-1"),
+        Ask(id="ask-child-closed", wait=None, words="closed child", source="ask-child-closed", lane="lane-a", parent="ask-1"),
+        Ask(id="ask-sub", wait=OWNER, words="derived", source="ask-1", lane="lane-a"),
+        Decision(id="dec-open", wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": "pick"}),
+        Decision(id="dec-withdrawn", wait=None, ask="ask-1", lane="lane-a", doc={"title": "drop"}, closed="withdrawn"),
+        Task(id="task-10", wait=until("run-10"), ask="ask-1", lane="lane-a", brief="running task", role="implement", needs={"eta": 1_700_009_000.0}),
+        Run(id="run-10", wait=Wait(deadline=1_700_005_000.0), role="implement", about="task-10", lane="lane-a", host="box-1", progress="working", started=1_700_000_100.0, stepped=1_700_000_200.0),
+        Task(id="task-11", wait=until("run-11"), ask="ask-1", lane="lane-a", brief="held task", role="implement"),
+        Run(id="run-11", wait=until("slot"), role="implement", about="task-11", lane="lane-a", held={"reason": "slot"}),
+        Task(id="task-12", wait=OWNER, ask="ask-child-open", lane="lane-a", brief="queued child task", role="implement"),
+        Task(id="task-13", wait=OWNER, ask="ask-child-closed", lane="lane-a", brief="closed child task", role="implement"),
+        Task(id="task-14", wait=OWNER, ask="ask-1", lane="lane-a", brief="parent task", role="parent"),
+        Task(id="task-15", wait=Wait(deadline=1_700_005_000.0), ask="ask-1", lane="lane-a", brief="scheduled task", role="implement"),
+        Task(id="task-16", wait=None, ask="ask-1", lane="lane-a", brief="failed dep", role="implement", outcome="failed"),
+        Task(id="task-17", wait=OWNER, ask="ask-1", lane="lane-a", brief="blocked on many", role="implement", after=("task-10", "task-12", "task-16", "dec-open", "dec-withdrawn")),
+        Task(id="task-18", wait=OWNER, ask="ask-1", lane="lane-a", brief="blocked on blocked", role="implement", after=("task-17",)),
+        *(Task(id=f"task-hist-{i}", wait=None, ask=f"ask-hist-{i // 5}", lane="lane-hist", brief="old", outcome="ok") for i in range(400)),
+        Post(id="post-1", wait=None, about="ask-1", channel="C1", doc={"title": "first", "blocks": [{"kind": "text", "text": "initial update"}]}, at=1_700_000_300.0, ref="r-1", lands=1_700_008_000.0),
+        Post(id="post-2", wait=None, about="ask-child-closed", channel="C1", doc={"title": "child update"}, at=1_700_000_400.0, ref="r-2"),
+        Post(id="post-3", wait=None, about="task-10", channel="C1", doc={"title": "task update", "blocks": [{"kind": "text", "text": "worker progress"}]}, at=1_700_000_500.0, ref="r-3", lands=1_700_009_500.0),
+        # Newer non-qualifying posts must all be skipped without losing post-3.
+        Post(id="post-3.thread", wait=None, about="ask-1", channel="C1", doc={"title": "thread"}, at=1_700_000_510.0, ref="r-t"),
+        Post(id="post-4", wait=None, about="ask-1", channel="C1", doc={"title": "draft"}, at=1_700_000_520.0, ref="r-d", draft=True),
+        Post(id="post-5", wait=None, about="ask-1", channel="C1", doc={"title": "gone"}, at=1_700_000_530.0, ref="r-g", gone=True),
+        Post(id="post-6", wait=None, about="ask-1", channel="C1", doc={"title": "returned"}, at=1_700_000_540.0, ref="r-r", returned=("redo",)),
+        Post(id="post-7", wait=None, about="ask-1", channel="C1", doc={"title": "unref"}, at=1_700_000_550.0, ref=None),
+        Post(id="post-8", wait=None, about="dec-open", channel="C1", doc={"title": "decision card"}, at=1_700_000_560.0, ref="r-dec"),
+    )
+    daemon = Daemon(log, {})
+    try:
+        daemon.finish(State(st.subjects, st.seq + 1))
+
+        def check_parity(sid: str) -> dict[str, Any]:
+            expected = json.loads(json.dumps(daemon.answer({"kind": "show", "subject": sid}), default=sorted))
+            actual = json.loads(json.dumps(ro.read_request(db_path, "show", sid, {}), default=sorted))
+            assert actual == expected
+            return actual
+
+        # 1. Recent-post path (< 256 trailing posts) matches daemon show exactly.
+        got = check_parity("ask-1")
+        assert [r["task"] for r in got["running"]] == ["task-10", "task-11", "task-12", "task-17", "task-18"]
+        assert got["last_told"]["post"] == "post-3" and "lands" in got["last_told"]
+        by_task = {r["task"]: r for r in got["running"]}
+        assert by_task["task-17"]["blocked_by"] == {
+            "task-10": "running",
+            "task-12": "queued",
+            "task-16": "failed",
+            "dec-open": "open",
+            "dec-withdrawn": "withdrawn",
+        }
+        assert by_task["task-18"]["blocked_by"] == {"task-17": "blocked"}
+        assert "running" not in check_parity("ask-sub")
+
+        # 2. Historical-post path (>= 256 trailing irrelevant posts on other asks) still finds post-3 without truncation.
+        st2 = st.put(
+            *(Post(id=f"post-other-{i}", wait=None, about=f"ask-hist-{i % 50}", channel="C2", doc={"title": "other"}, at=1_700_001_000.0 + i, ref=f"ro-{i}") for i in range(300))
+        )
+        daemon.finish(State(st2.subjects, st.seq + 2))
+        got2 = check_parity("ask-1")
+        assert got2["last_told"]["post"] == "post-3"
+
+        # 3. Verify actual query plans avoid full table / subjects_kind scans on open rows and ask posts.
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as qdb:
+            open_plan = " | ".join(r[3] for r in qdb.execute("explain query plan select data from subjects indexed by subjects_open where json_valid(data) and json_extract(data, '$.wait') is not null and kind = 'Task' and json_extract(data, '$.lane') = 'lane-a' and json_extract(data, '$.ask') in ('ask-1')"))
+            assert "subjects_open" in open_plan and "subjects_kind" not in open_plan and "SCAN subjects " not in open_plan
+            about_plan = " | ".join(r[3] for r in qdb.execute("explain query plan select rowid, id, data from subjects where json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = 'ask-1' and kind = 'Post' and rowid > 0 order by rowid desc"))
+            assert "subjects_about" in about_plan and "TEMP B-TREE" not in about_plan
+            join_plan = " | ".join(r[3] for r in qdb.execute("explain query plan select p.rowid, p.id, p.data from subjects s cross join subjects p on json_valid(p.data) and json_extract(p.data, '$.about') is not null and json_extract(p.data, '$.about') = '' || s.id and p.kind = 'Post' where json_valid(s.data) and json_extract(s.data, '$.ask') is not null and json_extract(s.data, '$.ask') = 'ask-1' and s.kind not in ('Decision','Approval','PastQueue','Raise') and p.rowid > 0 order by p.rowid desc"))
+            assert "subjects_ask" in join_plan and "subjects_about" in join_plan
+    finally:
         daemon.log.db.close()

@@ -107,13 +107,17 @@ def _by_ids(db: sqlite3.Connection, ids: Iterable[str], out: dict[str, tuple[str
             out[sid] = _row(kind, data)
 
 
+def _open_rows(db: sqlite3.Connection, cols: str, extra: str = "", params: Sequence[Any] = ()) -> sqlite3.Cursor:
+    where = f"where json_valid(data) and json_extract(data, '$.wait') is not null{extra}"
+    try:
+        return db.execute(f"select {cols} from subjects indexed by subjects_open {where}", params)
+    except sqlite3.OperationalError:
+        return db.execute(f"select {cols} from subjects {where}", params)
+
+
 def _open(db: sqlite3.Connection, kinds: Sequence[str] = ()) -> dict[str, tuple[str, dict[str, Any]]]:
-    if kinds:
-        q = f"select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null and kind in ({','.join('?' * len(kinds))}) order by rowid"
-        rows = db.execute(q, kinds)
-    else:
-        rows = db.execute("select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null order by rowid")
-    return {sid: _row(kind, data) for sid, kind, data in rows}
+    tail = f" and kind in ({','.join('?' * len(kinds))})" if kinds else ""
+    return {sid: _row(kind, data) for sid, kind, data in _open_rows(db, "id, kind, data", f"{tail} order by rowid", kinds)}
 
 
 def _budget(db: sqlite3.Connection, prof: Mapping[str, Any]) -> dict[str, Any]:
@@ -548,59 +552,87 @@ def _attention(db: sqlite3.Connection, prof: Mapping[str, Any], top: int = 10) -
     return "\n".join([*(_section(n, r, t, top) for n, r, t in parts), f"Quiet: {quiet}; `ccu show --all` lists every row."])
 
 
+def _open_ask_tasks(db: sqlite3.Connection, lane: str | None, ids: Sequence[str]) -> list[dict[str, Any]]:
+    if lane is None or not ids:
+        return []
+    out: list[dict[str, Any]] = []
+    for off in range(0, len(ids), 400):
+        chunk = ids[off : off + 400]
+        extra = f" and kind = 'Task' and json_extract(data, '$.lane') = ? and json_extract(data, '$.ask') in ({','.join('?' * len(chunk))})"
+        for (raw,) in _open_rows(db, "data", extra, (lane, *chunk)):
+            if ((t := dec(json.loads(raw))).get("wait") or {}).get("deadline") is None and t.get("role") != "parent":
+                out.append(t)
+    return sorted(out, key=lambda t: seq(t["id"]))
+
+
+def _pub_post(pid: str, raw: str) -> dict[str, Any] | None:
+    p = dec(json.loads(raw))
+    return p if p.get("ref") and not (p.get("returned") or p.get("draft") or p.get("gone") or pid.endswith(".thread")) else None
+
+
+def _last_post(db: sqlite3.Connection, aid: str, targets: Sequence[str]) -> dict[str, Any] | None:
+    best_rowid, best = 0, None
+    q_about = "select rowid, id, data from subjects where json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? and kind = 'Post' and rowid > ? order by rowid desc"
+    for tid in targets:
+        for rid, pid, raw in db.execute(q_about, (tid, best_rowid)):
+            if (p := _pub_post(pid, raw)) is not None:
+                best_rowid, best = rid, p
+                break
+    n_after = db.execute("select count(*) from (select 1 from subjects where kind = 'Post' and rowid > ? limit 256)", (best_rowid,)).fetchone()[0]
+    if not n_after:
+        return best
+    if n_after < 256:
+        for _, pid, raw in db.execute("select rowid, id, data from subjects where kind = 'Post' and rowid > ? order by rowid desc", (best_rowid,)):
+            if (p := _pub_post(pid, raw)) is None:
+                continue
+            ab = db.execute("select kind, case when json_valid(data) then json_extract(data, '$.ask') end from subjects where id = ?", (p["about"],)).fetchone()
+            if ab is not None and ab[0] not in DECISIONS and ab[1] == aid:
+                return p
+        return best
+    q_join = (
+        "select p.rowid, p.id, p.data from subjects s cross join subjects p "
+        "on json_valid(p.data) and json_extract(p.data, '$.about') is not null and json_extract(p.data, '$.about') = '' || s.id and p.kind = 'Post' "
+        "where json_valid(s.data) and json_extract(s.data, '$.ask') is not null and json_extract(s.data, '$.ask') = ? "
+        "and s.kind not in ('Decision','Approval','PastQueue','Raise') and p.rowid > ? order by p.rowid desc"
+    )
+    for _, pid, raw in db.execute(q_join, (aid, best_rowid)):
+        if (p := _pub_post(pid, raw)) is not None:
+            return p
+    return best
+
+
 def _ask_facts(db: sqlite3.Connection, ask: Mapping[str, Any], zone: str) -> dict[str, Any]:
     aid, src = ask["id"], ask["source"]
     if src != aid and db.execute("select 1 from subjects where id = ?", (src,)).fetchone() is not None:
         return {}
-    subs = _open(db, ("Ask", "Task", "Run"))
-    ids = {aid} | {s["id"] for k, s in subs.values() if k == "Ask" and s.get("parent") == aid}
-    live = sorted(
-        (s for k, s in subs.values() if k == "Task" and s.get("ask") in ids and s.get("lane") == ask.get("lane") and (s.get("wait") or {}).get("deadline") is None and s.get("role") != "parent"),
-        key=lambda t: seq(t["id"]),
-    )
-    _load_deps(db, live, subs)
-    runs_by = {s["about"]: s for k, s in subs.values() if k == "Run" and s["role"] != "judge"}
-    running_about = frozenset(s["about"] for k, s in subs.values() if k == "Run" and s.get("held") is None and s["role"] != "judge")
+    children = db.execute(
+        "select id, json_extract(data, '$.wait') is not null from subjects "
+        "where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null and json_extract(data, '$.parent') = ?",
+        (aid,),
+    ).fetchall()
+    live = _open_ask_tasks(db, ask.get("lane"), [aid, *(cid for cid, op in children if op)])
     rows = []
-    for t in live:
-        r = runs_by.get(t["id"])
-        blk = _blocked_by(subs, t, running_about) if r is None else {}
-        idle = "blocked" if blk else "held" if HOLD_BOX in ((t.get("wait") or {}).get("until") or ()) else "queued"
-        st = ("held" if r.get("held") is not None else "running") if r else idle
-        row: dict[str, Any] = {"task": t["id"], "role": t["role"], "title": t.get("title") or t["brief"][:160], "status": st}
-        row |= {"blocked_by": blk} if blk else {}
-        if r is not None:
-            row |= {"run": r["id"]} | ({"host": r["host"]} if r.get("host") else {}) | ({"progress": r["progress"]} if r.get("progress") else {})
-            row |= {k: _clock(zone, v) for k in ("started", "stepped") if (v := r.get(k)) is not None}
-        if isinstance(eta := (t.get("needs") or {}).get("eta"), int | float) and not isinstance(eta, bool):
-            row["lands"] = _clock(zone, float(eta))
-        rows.append(row)
-    tied = {aid}
-    tied.update(r[0] for r in db.execute("select id from subjects where json_valid(data) and json_extract(data, '$.ask') is not null and json_extract(data, '$.ask') = ?", (aid,)))
-    tied.update(r[0] for r in db.execute("select id from subjects where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null and json_extract(data, '$.parent') = ?", (aid,)))
-    tlist, posts = list(tied), []
-    for off in range(0, len(tlist), 400):
-        chunk = tlist[off : off + 400]
-        q = f"select rowid, id, data from subjects where json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') in ({','.join('?' * len(chunk))}) and kind = 'Post'"
-        posts.extend(db.execute(q, chunk))
-    posts.sort(key=lambda x: x[0])
-    abouts = {d["about"] for _, _, raw in posts if (d := dec(json.loads(raw)))}
-    about_kinds: dict[str, str] = {}
-    alist = list(abouts)
-    for off in range(0, len(alist), 400):
-        chunk = alist[off : off + 400]
-        about_kinds.update(db.execute(f"select id, kind from subjects where id in ({','.join('?' * len(chunk))})", chunk))
-    pub = [
-        p
-        for _, pid, raw in posts
-        if (p := dec(json.loads(raw)))
-        and p.get("ref")
-        and not (p.get("returned") or p.get("draft") or p.get("gone") or pid.endswith(".thread"))
-        and about_kinds.get(p["about"]) not in DECISIONS
-    ]
+    if live:
+        subs: dict[str, tuple[str, dict[str, Any]]] = {t["id"]: ("Task", t) for t in live}
+        _load_deps(db, live, subs)
+        open_runs = _open(db, ("Run",))
+        runs_by = {s["about"]: s for _, s in open_runs.values() if s["role"] != "judge"}
+        running_about = frozenset(s["about"] for _, s in open_runs.values() if s.get("held") is None and s["role"] != "judge")
+        for t in live:
+            r = runs_by.get(t["id"])
+            blk = _blocked_by(subs, t, running_about) if r is None else {}
+            idle = "blocked" if blk else "held" if HOLD_BOX in ((t.get("wait") or {}).get("until") or ()) else "queued"
+            st = ("held" if r.get("held") is not None else "running") if r else idle
+            row: dict[str, Any] = {"task": t["id"], "role": t["role"], "title": t.get("title") or t["brief"][:160], "status": st}
+            row |= {"blocked_by": blk} if blk else {}
+            if r is not None:
+                row |= {"run": r["id"]} | ({"host": r["host"]} if r.get("host") else {}) | ({"progress": r["progress"]} if r.get("progress") else {})
+                row |= {k: _clock(zone, v) for k in ("started", "stepped") if (v := r.get(k)) is not None}
+            if isinstance(eta := (t.get("needs") or {}).get("eta"), int | float) and not isinstance(eta, bool):
+                row["lands"] = _clock(zone, float(eta))
+            rows.append(row)
     last = None
-    if pub:
-        p = pub[-1]
+    if (p := _last_post(db, aid, [aid, *(cid for cid, _ in children)])) is not None:
         last = {"post": p["id"], "at": _clock(zone, p["at"]), "summary": _flat(p["doc"])[:200]}
         if p.get("lands") is not None:
             last["lands"] = _clock(zone, p["lands"])
