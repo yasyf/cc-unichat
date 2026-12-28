@@ -357,6 +357,11 @@ class Log:
         row_s = self.db.execute(f"select value from state where {on}key = 'seq'", d).fetchone()
         return int(json.loads(row_s[0])) if row_s is not None else 0
 
+    def spend_total(self) -> float:
+        on, d = self._on
+        q = f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null and json_extract(data, '$.dollars') > 0"
+        return float(sum((_dec(float(v)) for (v,) in _indexed(self.db, "subjects_kind", q, d) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0")))
+
     def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
         on, d = self._on
         ids, ordered = list(subs), list[tuple[int, str]]()

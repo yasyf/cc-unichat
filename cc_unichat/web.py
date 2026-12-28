@@ -13,6 +13,7 @@ import zlib
 from collections import defaultdict
 from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote
@@ -1109,6 +1110,13 @@ def _drive_progress(state: State) -> dict[str, int] | None:
     return {"proven": proven, "remaining": remaining} if proven or remaining else None
 
 
+def _spend_today(state: State, at: float) -> dict[str, Any]:
+    zone = spend.budget(state).zone
+    today_runs = spend.spent(state, at, zone)
+    usd = float(sum((Decimal(str(r.dollars)) for r in today_runs if r.held is None and r.dollars > 0), Decimal("0")))
+    return {"usd": usd, "window": "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}", "zone": zone}
+
+
 def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held = holders(state)
@@ -1129,8 +1137,6 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
     for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
         sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
         counts["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
-    zone = spend.budget(state).zone
-    today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
     past = [
         {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
         for d in sorted(
@@ -1152,7 +1158,7 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
         "running": running,
         "work": work,
         "counts": dict(counts),
-        "spend": {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None,
+        "spend": _spend_today(state, at),
         "progress": _drive_progress(state),
         "past_decisions": past,
         "history": list(hist["history"]),
@@ -1183,7 +1189,7 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         plan = subs.get(spend.BUDGET)
         zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
         subs.update(ro.open_subjects(("Run", "Undo")))
-        subs.update(ro.runs_finished(spend.bounds(at, zone)[0]))
+        subs.update(ro.runs_finished(*spend.bounds(at, zone)))
         dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
         if dec_ids:
             subs.update(ro.by_field("about", dec_ids, ("Post",)))
@@ -1202,6 +1208,16 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         _load_ref_pages(ro, subs, ref_payload)
         hist = _load_page(ro, seq_n, drive=drive_id, multi=True)
         return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert)
+
+
+def _load_drive_spend(ro: Log, at: float) -> dict[str, Any]:
+    with ro.snapshot() as seq_n:
+        subs = ro.by_ids((spend.BUDGET,))
+        plan = subs.get(spend.BUDGET)
+        zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
+        subs.update(ro.open_subjects(("Run",)))
+        subs.update(ro.runs_finished(*spend.bounds(at, zone)))
+        return _spend_today(ro.state(subs, seq_n), at) | {"all_time_usd": ro.spend_total()}
 
 
 def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
@@ -1737,7 +1753,7 @@ class Web:
             if loaded is None or loaded[1] != sha:
                 return no_store(404, {"error": "not_found"})
             return response(200, loaded[0], "application/json", accept, cache="private, max-age=31536000, immutable", headers=NOSNIFF)
-        if len(parts) != 1 or not parts[0]:
+        if len(parts) not in (1, 2) or not parts[0] or (len(parts) == 2 and parts[1] != "spend"):
             return no_store(404, {"error": "not_found"})
         drive_id = unquote(parts[0])
         if not drive_id or "/" in drive_id or "\x00" in drive_id:
@@ -1748,9 +1764,9 @@ class Web:
         if dm is not None and not dm.ready:
             return no_store(503, {"error": STARTING})
         with self._ro_drives() as ro_store:
-            inert = ro_store.inert(drive_id)
-            detail = _load_drive_detail(ro_store.of(drive_id), drive_id, self.daemon.now(), inert=inert)
-        body = SECRET.sub(r"\1…", json.dumps(detail, default=sorted)).encode()
+            ro = ro_store.of(drive_id)
+            out = _load_drive_spend(ro, self.daemon.now()) if len(parts) == 2 else _load_drive_detail(ro, drive_id, self.daemon.now(), inert=ro_store.inert(drive_id))
+        body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode()
         return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
 
     def page_html_api(self, path: str, qdrive: str | None, accept: str = "") -> bytes:

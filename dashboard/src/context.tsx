@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
 import { createRequestId, formatTimestampSec, isDriveActive, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, type DriveData } from "./types";
 
 type OptStr = string | null | undefined;
@@ -8,7 +8,9 @@ interface WorkerMeta {
   id?: OptStr; title?: OptStr; about?: OptStr; role?: OptStr; model?: OptStr;
   run?: OptStr; task?: OptStr; label?: OptStr; worker?: OptStr; lane?: OptStr;
 }
-export interface SpendValue { usd: number; window?: OptStr; }
+export interface SpendValue { usd?: number | null; window?: OptStr; zone?: OptStr; all_time_usd?: number | null; }
+export type NormalizedSpend = { usd: number | null; window: string; allTimeUsd: number | null };
+export type FetchDriveSpend = (driveId: string, signal?: AbortSignal) => Promise<SpendValue | null>;
 export interface DriveProgressInput { proven?: number | readonly string[] | null; remaining?: number | readonly string[] | null; }
 export interface ApprovalSummaryInput { id?: OptStr; title?: OptStr; head?: OptStr; checks?: OptStr; approval?: OptStr; lane?: OptStr; actions?: readonly string[] | null; }
 export interface BlockerInput { id?: OptStr; title?: OptStr; }
@@ -29,6 +31,7 @@ export interface DriveContextProps {
   drive: DriveContextData | null | undefined;
   loading?: boolean; error?: string | boolean | null; nowSec?: number;
   onApproval?: (route: ApprovalRoute) => void;
+  defaultSpendOpen?: boolean; fetchSpend?: FetchDriveSpend;
 }
 export interface ApprovalDetail {
   drive_id?: OptStr; drive_title?: OptStr; drive_name?: OptStr; lane_id?: OptStr; lane_title?: OptStr;
@@ -61,9 +64,17 @@ const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.sli
 export const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
   `#/drives/${encodeURIComponent(driveId)}/lanes/${encodeURIComponent(laneId)}/approval?id=${encodeURIComponent(approvalId)}`;
 
-export function normalizeSpend(raw: unknown): { usd: number; window: string } | null {
-  if (isRecord(raw)) return typeof raw.usd === "number" && Number.isFinite(raw.usd) && raw.usd >= 0 ? { usd: raw.usd, window: nonEmptyText(raw.window) || "today Pacific" } : null;
-  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? { usd: raw, window: "today Pacific" } : null;
+export const driveSpendUrl = (driveId: string): string => `/api/drives/${encodeURIComponent(driveId)}/spend`;
+export function normalizeSpend(raw: unknown): NormalizedSpend | null {
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null), r = isRecord(raw) ? raw : null;
+  const usd = r ? n(r.usd) : (typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : null), allTimeUsd = r ? n(r.all_time_usd) : null, z = r ? nonEmptyText(r.zone) : "";
+  return usd !== null || allTimeUsd !== null ? { usd, window: (r && nonEmptyText(r.window)) || (z === "America/Los_Angeles" ? "today Pacific" : z ? `today ${z}` : "today"), allTimeUsd } : null;
+}
+export async function fetchDriveSpend(driveId: string, signal?: AbortSignal): Promise<SpendValue | null> {
+  const res = await fetch(driveSpendUrl(driveId), { cache: "no-store", credentials: "same-origin", signal, headers: { Accept: "application/json" } });
+  if (!res.ok) return null;
+  const data: unknown = await res.json();
+  return isRecord(data) ? (data as SpendValue) : null;
 }
 export function normalizeProgress(raw: unknown): { proven: number; remaining: number } | null {
   if (!isRecord(raw)) return null;
@@ -163,7 +174,66 @@ function ContextGroup({ className = "", label, right, children }: { className?: 
   return <div className={`context-group flex flex-col gap-1.5 ${className}`.trim()}>{right ? <div className="approval-header flex items-center justify-between gap-2">{heading}{right}</div> : heading}{children}</div>;
 }
 
-export function DriveContext({ drive, loading = false, error = null, nowSec, onApproval }: DriveContextProps) {
+function SpendDisclosure({ driveId, spend, rawSpend, defaultOpen, fetchSpend = fetchDriveSpend }: {
+  driveId: string; spend: NormalizedSpend; rawSpend: unknown; defaultOpen?: boolean; fetchSpend?: FetchDriveSpend;
+}) {
+  const initOpen = defaultOpen ?? spend.allTimeUsd !== null;
+  const reset = (open = initOpen) => ({ driveId, open, loaded: null as NormalizedSpend | null, forRaw: null as unknown, loading: false, error: null as string | null });
+  const [st, setSt] = React.useState(reset);
+  const abortRef = React.useRef<AbortController | null>(null), reqRef = React.useRef(0);
+  const stop = () => { reqRef.current += 1; abortRef.current?.abort(); abortRef.current = null; };
+  React.useEffect(() => { setSt(reset()); return stop; }, [driveId]);
+
+  const same = st.driveId === driveId, open = same ? st.open : initOpen;
+  const loaded = same ? st.loaded : null, loading = same ? st.loading : false, error = same ? st.error : null;
+  const useLoaded = loaded !== null && st.forRaw === rawSpend;
+  const todayUsd = useLoaded && loaded.usd !== null ? loaded.usd : spend.usd;
+  const todayWin = useLoaded && loaded.window ? loaded.window : spend.window;
+  const allTimeUsd = loaded?.allTimeUsd ?? spend.allTimeUsd;
+
+  const loadTotal = async () => {
+    if (!driveId) return;
+    stop();
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null, seq = reqRef.current;
+    abortRef.current = ac;
+    setSt((p) => ({ ...(p.driveId === driveId ? p : reset(true)), open: true, loading: true, error: null }));
+    let res: SpendValue | null = null;
+    try { res = await fetchSpend(driveId, ac?.signal); }
+    catch (err) { if (err instanceof Error && err.name === "AbortError") return; }
+    if (seq !== reqRef.current) return;
+    const norm = normalizeSpend(res);
+    setSt((p) => p.driveId !== driveId ? p : norm && norm.allTimeUsd !== null
+      ? { ...p, loading: false, error: null, loaded: norm, forRaw: rawSpend }
+      : { ...p, loading: false, error: "Could not load all-time cost." });
+  };
+
+  const onToggle = (next: boolean) => {
+    if (!next) { stop(); setSt((p) => (p.driveId === driveId ? { ...p, open: false, loading: false } : reset(false))); return; }
+    if (spend.allTimeUsd !== null && !loaded) { setSt((p) => (p.driveId === driveId ? { ...p, open: true, error: null } : reset(true))); return; }
+    void loadTotal();
+  };
+
+  return (
+    <Collapsible open={open} onOpenChange={onToggle} className="context-spend-disclosure inline-flex flex-col items-end">
+      <CollapsibleTrigger asChild>
+        <Button type="button" variant="ghost" className="context-spend-toggle h-auto min-h-11 items-center gap-1.5 px-1.5 py-1 text-right hover:bg-secondary">
+          <span className="context-spend-item inline-flex flex-col items-end gap-0.5" data-kind={todayUsd !== null ? "today" : undefined}>
+            <span className="context-spend-amount text-sm font-semibold text-foreground tabular-nums">{todayUsd !== null ? usdFmt.format(todayUsd) : "Cost"}</span>
+            <span className="context-spend-window text-[0.6875rem] font-medium text-muted-foreground">{todayUsd !== null ? todayWin : "all-time"}</span>
+          </span>
+          <svg className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`} aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6l4 4 4-4" /></svg>
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="context-spend-details flex flex-col items-end gap-1 px-1.5 pt-1">
+        {allTimeUsd !== null && <span className="context-spend-item inline-flex flex-col items-end gap-0.5" data-kind="all-time"><span className="context-spend-total text-sm font-semibold text-foreground tabular-nums">{usdFmt.format(allTimeUsd)}</span><span className="context-spend-total-label text-[0.6875rem] font-medium text-muted-foreground">all-time</span></span>}
+        {loading && <span className="context-spend-status text-[0.6875rem] font-medium text-muted-foreground">Loading all-time…</span>}
+        {error && <span className="context-spend-error inline-flex items-center gap-1.5 text-[0.6875rem] text-destructive" role="alert"><span>{error}</span><Button type="button" variant="ghost" size="sm" className="h-auto px-1.5 py-0.5 text-[0.6875rem] font-semibold" onClick={() => void loadTotal()}>Retry</Button></span>}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+export function DriveContext({ drive, loading = false, error = null, nowSec, onApproval, defaultSpendOpen, fetchSpend }: DriveContextProps) {
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
   const running = normalizeRunning(drive), past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
@@ -173,11 +243,11 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
 
   return (
     <Card id="context-card" role="region" aria-labelledby="context-heading" hidden={!show} className="rail-card gap-3 py-4 shadow-xs">
-      <CardHeader className="rail-header flex flex-row items-center justify-between gap-2 px-4 py-0">
+      <CardHeader className="rail-header flex flex-row flex-wrap items-start justify-between gap-2 px-4 py-0">
         <CardTitle className="m-0"><h2 id="context-heading" className="rail-title m-0 text-sm font-semibold tracking-tight">Drive summary</h2></CardTitle>
-        <span id="context-spend" className="context-spend inline-flex flex-col items-end gap-0.5 leading-tight" hidden={!show || !spend}>
-          {show && spend && (<><span className="context-spend-amount text-sm font-semibold text-foreground tabular-nums">{usdFmt.format(spend.usd)}</span><span className="context-spend-window text-[0.6875rem] font-medium text-muted-foreground">{spend.window}</span></>)}
-        </span>
+        <div id="context-spend" className="context-spend inline-flex flex-col items-end leading-tight" hidden={!show || !spend}>
+          {show && drive && spend && <SpendDisclosure driveId={drive.id} spend={spend} rawSpend={drive.spend} defaultOpen={defaultSpendOpen} fetchSpend={fetchSpend} />}
+        </div>
       </CardHeader>
       <CardContent id="context-body" className="context-body flex flex-col gap-3 px-4">
         {show && drive && (<>
