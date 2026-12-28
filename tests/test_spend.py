@@ -1460,7 +1460,7 @@ def test_explicit_owner_answers_undo_and_replay_are_preserved(tmp_path: Path) ->
 
 def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     from cc_unichat.sim.grade import dangling, stalled
-    from cc_unichat.spend import brief
+    from ccu import brief
 
     story = Story()
     story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=10)

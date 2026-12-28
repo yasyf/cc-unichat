@@ -23,6 +23,8 @@ from typing import IO, Any
 import click
 import httpx
 
+from ccu import brief
+
 from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
 from .doc import Doc, check_options
@@ -118,7 +120,8 @@ def current_run() -> str | None:
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    request = {"kind": kind, "subject": subject, "data": {"run": current_run(), **data}}
+    drive = {"drive": d} if (d := call_env().get("CCU_DRIVE")) else {}
+    request = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
     if (ctx := CALL_CTX.get()) is not None:
         line = ctx.rpc(request)
     elif url := os.environ.get("CCU_URL"):
@@ -769,7 +772,7 @@ def logged(subject: str, kind: str, text: str, after: int, before: int, limit: i
 def spent(raw: bool) -> None:
     """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
     got = rpc("spend", "")
-    click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
+    click.echo(json.dumps(got, default=sorted) if raw else brief(got))
 
 
 @main.command()

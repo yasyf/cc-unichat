@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -834,6 +835,54 @@ async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest
     assert [e["subject"] for e in said] == ["run-0"]
     assert [e["data"]["error"] for e in ranged] == ["TimeoutError(3)", "TimeoutError(4)"]
     assert none == []
+
+
+@pytest.mark.anyio
+async def test_reads_print_what_the_program_prints_without_loading_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "cc-unichat"
+    home.mkdir()
+    monkeypatch.setattr(cli, "HOME", home)
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def started(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "sim"}
+
+    daemon = Daemon(Log(home / "log.db"), {"run.start": started})
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "review PR"})
+    for n in range(1, 4):
+        daemon.submit("reacted", f"run-{n % 2}", {"error": f"TimeoutError({n})"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    owner = next(r.id for r in daemon.state.live(Run) if r.lane == "lane-a" and r.role == "owner")
+    only = "import sys, ccu; ccu.main(); sys.exit(any(m.startswith('cc_unichat') for m in sys.modules))"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+    reads = [["show"], ["show", "--list"], ["show", "lane-a", "--json"], ["spend"], ["spend", "--json"], ["inbox"]]
+    reads += [["log", "--kind", "reacted", "--limit", "2"], ["log", "run-1", "--text", "TimeoutError(3)"]]
+    try:
+        async with await daemon.listen(home / "ccu.sock"):
+            await asyncio.to_thread(CliRunner().invoke, cli.main, ["inbox"], env={"CCU_RUN": owner})
+            for argv in reads:
+                thin = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-c", only, *argv],
+                    env=env | {"CCU_RUN": owner},
+                    capture_output=True,
+                    text=True,
+                )
+                full = await asyncio.to_thread(CliRunner().invoke, cli.main, argv, env={"CCU_RUN": owner})
+                assert (thin.returncode, thin.stdout) == (full.exit_code, full.stdout), (argv, thin.stderr)
+    finally:
+        for running_task in (pending := list(daemon.running)):
+            running_task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
 
 
 @pytest.mark.anyio
