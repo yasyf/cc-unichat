@@ -251,10 +251,10 @@ def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
     by_num = {row["number"]: row for row in payload["numbers"]}
     assert set(by_num) == {"0", "0.2", "1", "2", "4", "5", "100"}
     assert "blocks[1] (risk)" in by_num["4"]["where"] and "applet" in by_num["4"]["where"]
-    assert "applet code" in by_num["4"]["where"]
+    assert all("applet code" in by_num[n]["where"] for n in ("0", "1", "4"))
     assert all(row["source"] for row in payload["numbers"])
 
-    # CSS dimensions, identifiers, SVG/DOM attributes, comments, and trivial 0/1 code indices do not false-positive
+    # CSS dimensions, identifiers, SVG/DOM attributes, comments, and facts-listed code numbers do not false-positive
     noisy = copy.deepcopy(PAGE)
     applet(noisy)["css"] += "\n.extra{width:720px;font-size:15px;opacity:.45;z-index:99}\n"
     applet(noisy)["code"] += (

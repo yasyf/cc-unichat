@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     Json = dict[str, "Json"] | list["Json"] | str | int | float | bool | None
 
-SHOWN, STORY_WORDS, BADGE, CODE_TRIVIAL = 3, 40, "Recommended", frozenset(("0", "1"))
+SHOWN, STORY_WORDS, BADGE = 3, 40, "Recommended"
 ANSWER_PATHS = ("kit.answer", "kit.answers", "data-kit-answer", "kit.ask", "kit.open", "postMessage")
 NETWORK = re.compile(r"https?://|<script[^>]*\ssrc=|<link\b|@import|url\((?!\s*[\"']?data:)|\bfetch\(|\bimport\s*\(")
 INTERNAL = re.compile(
@@ -175,7 +175,7 @@ def number_audit(page: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[st
                 _, lits, code_nums = _scan_js(code)
                 hdr = [v for k in ("title", "text") if isinstance(v := b.get(k), str)]
                 pairs += [("applet", s) for s in (*hdr, *Applet(str(b.get("html", ""))).shown, *js_display(code, lits))]
-                found += [("applet code", n) for n in code_nums if n not in CODE_TRIVIAL]
+                found += [("applet code", n) for n in code_nums]
             else:
                 pairs += [(f"blocks[{i}] ({b.get('kind', 'block')})", s) for s in strings(b, data_nums=True)]
     shown: dict[str, list[str]] = {}
