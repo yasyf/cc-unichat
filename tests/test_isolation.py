@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from ccu import ro
-from cc_unichat import log, meta, spend, web
+from cc_unichat import config, log, meta, spend, web
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
 from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
@@ -636,27 +636,29 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
 
 
 @pytest.mark.anyio
-async def test_repeated_handler_error_outside_meta_routes_earned_defect_across_reopen_and_disposition(
-    tmp_path: Path,
-) -> None:
-    db_path, fault, started = tmp_path / "drives.db", "no.such.kind:KeyError", list[str]()
+async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_restart(tmp_path: Path) -> None:
+    db_path, fault = tmp_path / "drives.db", "no.such.kind:KeyError"
+    started, judged, sent = list[str](), list[dict[str, Any]](), list[tuple[str, dict[str, Any]]]()
+    send_gate = asyncio.Event()
 
     async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         started.append(rid := effect.data["run"])
         return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
 
-    async def publish(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
-        post = state[effect.data["post"]]
-        return "post.published", post.id, {"ref": f"web/{post.id}", "drawn": "d"}
+    async def fake_judge(_id: str, effect: Effect, _state: State) -> None:
+        judged.append(dict(effect.data))
+        return None
 
-    async def release(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
-        return "host.released", effect.data["release"], {}
+    async def fake_tell(eid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        await send_gate.wait()
+        sent.append((eid, dict(effect.data)))
+        return "operator.told", effect.data["about"], {}
 
     async def noop(*_: Any) -> None:
         return None
 
-    noops = ("run.follow", "run.steer", "judge", "title", "react", "hear", "cci.follow", "cci.reads", "operator.tell")
-    execs = dict.fromkeys(noops, noop) | {"run.start": start_run, "publish": publish, "host.release": release}
+    noops = ("run.follow", "run.steer", "publish", "host.release", "title", "react", "hear", "cci.follow", "cci.reads")
+    execs = dict.fromkeys(noops, noop) | {"run.start": start_run, "judge": fake_judge, "operator.tell": fake_tell}
 
     async def close_drives(dr: Drives, st: log.DriveLog) -> None:
         for d in dr.daemons.values():
@@ -671,73 +673,123 @@ async def test_repeated_handler_error_outside_meta_routes_earned_defect_across_r
         while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
             await asyncio.gather(*tasks)
 
-    store1 = log.DriveLog(db_path)
-    drives1 = Drives(store1, execs, now=lambda: 100.0)
+    def reload_cfg(xdg: str | None) -> None:
+        if xdg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = xdg
+        config.layers.cache_clear()
+        config.SETTINGS.clear()
+        config.settings()
+
+    before_xdg = os.environ.get("XDG_CONFIG_HOME")
     try:
-        dm1, da1 = drives1.open("drive-meta"), drives1.open("drive-a")
-        dm1.submit("lane.configured", meta.META, {"channel": "C0"})
-        da1.submit("lane.configured", "lane-a", {"channel": "C1"})
-        dm1.ready = False
+        # 1. Default mailbox (unset): repeated fault saves event without blocking on send, creates no lane, mails drive operator once.
+        store1 = log.DriveLog(db_path)
+        drives1 = Drives(store1, execs, now=lambda: 100.0)
+        try:
+            da1 = drives1.open("drive-a")
+            da1.submit("lane.configured", "lane-a", {"channel": "C1"})
+            da1.submit(
+                "drive.started",
+                "lane-a",
+                {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}},
+            )
+            await drain(drives1)
+            started.clear()
+            mail_a = next(a.mail for a in da1.state.live(Ask) if a.mail)
+            assert mail_a is not None
 
-        da1.submit("no.such.kind", "x", {})
-        assert da1.state.defects == {fault: 1} and store1.queued("drive-meta") == []
+            da1.submit("no.such.kind", "x", {})
+            assert da1.state.defects == {fault: 1} and store1.pending("drive-a", "operator.tell") == []
 
-        da1.submit("no.such.kind", "x", {})
-        assert da1.state.defects == {fault: 2} and meta.META not in da1.state.subjects
-        assert not any(t.lane == meta.META for t in da1.state.of(Task)) and store1.pending("drive-a") == []
-        assert len([e for e in store1.events("drive-a") if e.kind == "no.such.kind"]) == 2
-        [queued] = store1.queued("drive-meta")
-        assert queued[1] == meta.EARNED and queued[3]["signatures"] == [fault] and queued[3]["seen"] == 2
-    finally:
-        await close_drives(drives1, store1)
+            da1.submit("no.such.kind", "x", {})
+            assert da1.state.defects == {fault: 2} and meta.META not in da1.state.subjects
+            assert len([e for e in store1.events("drive-a") if e.kind == "no.such.kind"]) == 2
+            assert started == [] and judged == [] and sent == []
+            [queued] = store1.pending("drive-a", "operator.tell")
+            assert (queued[1].data["kind"], queued[1].data["mail"], queued[1].data["operator"]) == (
+                "fault",
+                mail_a,
+                f"operator@{mail_a}",
+            )
+        finally:
+            await close_drives(drives1, store1)
 
-    store2 = log.DriveLog(db_path)
-    drives2 = Drives(store2, execs, now=lambda: 110.0)
-    try:
-        drives2.resume()
-        await drain(drives2)
-        da2, dm2 = drives2.daemons["drive-a"], drives2.daemons["drive-meta"]
-        assert da2.state.defects == {fault: 2} and meta.META not in da2.state.subjects
-        assert store2.queued("drive-meta") == []
-        [task1] = [t for t in dm2.state.live(Task) if t.lane == meta.META]
-        ask1 = dm2.state[task1.ask]
-        [defect_m] = [d for d in dm2.state.of(meta.Defect) if fault in d.signatures]
-        assert ask1.lane == meta.META and defect_m.ask == ask1.id and defect_m.tasked == 2
-        assert store2.owner(meta.META) == "drive-meta" and store2.owner(task1.id) == "drive-meta"
-        run1 = next(r for r in dm2.state.live(Run) if r.about == task1.id)
-        assert started == [run1.id]
-
-        da2.submit("no.such.kind", "x", {})
-        da2.submit("no.such.kind", "x", {})
-        await drain(drives2)
-        assert da2.state.defects == {fault: 4} and dm2.state.defects == {fault: 4}
-        assert [t.id for t in dm2.state.of(Task) if t.lane == meta.META] == [task1.id]
-
-        dm2.submit("run.ended", run1.id, {"outcome": "ok", "result": "fixed"})
-        dm2.submit("say", ask1.id, {"doc": {"blocks": [{"kind": "text", "text": "Fixed."}]}, "done": True})
-        await drain(drives2)
-        if dm2.state[meta.META].run:
-            dm2.submit("run.ended", dm2.state[meta.META].run, {"outcome": "ok"})
+        # Restart before send finishes: outbox delivers once; further repeats record locally without re-sending.
+        send_gate.set()
+        store2 = log.DriveLog(db_path)
+        drives2 = Drives(store2, execs, now=lambda: 110.0)
+        try:
+            drives2.resume()
             await drain(drives2)
-        assert not dm2.state[task1.id].open and not dm2.state[ask1.id].open
-        assert (dm2.state[defect_m.id].ask, dm2.state[defect_m.id].tasked) == (None, 4)
-    finally:
-        await close_drives(drives2, store2)
+            da2 = drives2.daemons["drive-a"]
+            assert len(sent) == 1 and sent[0][1]["operator"] == f"operator@{mail_a}"
+            assert store2.pending("drive-a", "operator.tell") == []
 
-    store3 = log.DriveLog(db_path)
-    drives3 = Drives(store3, execs, now=lambda: 120.0)
-    try:
-        drives3.resume()
-        await drain(drives3)
-        da3, dm3 = drives3.daemons["drive-a"], drives3.daemons["drive-meta"]
-        assert store3.queued("drive-meta") == [] and [t.id for t in dm3.state.of(Task)] == [task1.id]
-        assert not dm3.state[ask1.id].open and dm3.state[defect_m.id].ask is None
+            da2.submit("no.such.kind", "x", {})
+            da2.submit("no.such.kind", "x", {})
+            await drain(drives2)
+            assert da2.state.defects == {fault: 4} and len(sent) == 1
+            assert meta.META not in da2.state.subjects and started == [] and judged == []
+        finally:
+            await close_drives(drives2, store2)
 
-        da3.submit("no.such.kind", "x", {})
-        da3.submit("no.such.kind", "x", {})
-        await drain(drives3)
-        tasks_m = [t for t in dm3.state.of(Task) if t.lane == meta.META]
-        assert len(tasks_m) == 2 and tasks_m[-1].open and dm3.state[defect_m.id].ask == tasks_m[-1].ask
-        assert meta.META not in da3.state.subjects
+        # 2. Private [faults] mailbox + explicit problem from a different drive reaches mailbox once with correlation, distinct from fault counting.
+        cfg_root = tmp_path / "cfg"
+        (cfg_root / "unichat").mkdir(parents=True)
+        (cfg_root / "unichat" / "config.toml").write_text('[faults]\nmailbox = "triage@ops"\n')
+        reload_cfg(str(cfg_root))
+        assert config.problems() == []
+
+        store3 = log.DriveLog(db_path)
+        drives3 = Drives(store3, execs, now=lambda: 120.0)
+        try:
+            drives3.resume()
+            await drain(drives3)
+            assert len(sent) == 1 and store3.pending("drive-a", "operator.tell") == []
+
+            db3 = drives3.open("drive-b")
+            db3.submit("lane.configured", "lane-b", {"channel": "C2"})
+            db3.submit("problem", "problem", {"words": "tool auth rejected", "run": "run-7"})
+            await drain(drives3)
+            assert db3.state.defects == {} and meta.META not in db3.state.subjects
+            assert started == [] and judged == [] and len(sent) == 2
+            prob = sent[1][1]
+            assert (prob["kind"], prob["operator"], prob["drive"], prob["lane"], prob["run"], prob["words"]) == (
+                "problem",
+                "triage@ops",
+                "drive-b",
+                "lane-b",
+                "run-7",
+                "tool auth rejected",
+            )
+            assert "drive=drive-b" in prob["text"] and "run=run-7" in prob["text"]
+
+            db3.submit("no.such.kind", "y", {})
+            await drain(drives3)
+            assert db3.state.defects == {fault: 1} and len(sent) == 2
+
+            db3.submit("no.such.kind", "y", {})
+            await drain(drives3)
+            assert db3.state.defects == {fault: 2} and len(sent) == 3
+            assert (sent[2][1]["kind"], sent[2][1]["operator"], sent[2][1]["drive"]) == (
+                "fault",
+                "triage@ops",
+                "drive-b",
+            )
+            assert meta.META not in db3.state.subjects and started == [] and judged == []
+        finally:
+            await close_drives(drives3, store3)
+
+        # Restart after all sends: nothing repeats.
+        store4 = log.DriveLog(db_path)
+        drives4 = Drives(store4, execs, now=lambda: 130.0)
+        try:
+            drives4.resume()
+            await drain(drives4)
+            assert len(sent) == 3 and store4.pending("drive-b", "operator.tell") == []
+        finally:
+            await close_drives(drives4, store4)
     finally:
-        await close_drives(drives3, store3)
+        reload_cfg(before_xdg)

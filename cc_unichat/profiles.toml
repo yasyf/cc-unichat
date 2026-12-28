@@ -163,6 +163,10 @@ unfurls = []
 # --live gives its front cases; with none they get no repo.
 [sim]
 
+# Private mailbox (LANE or LANE@DRIVE) for repeated faults and problem reports; empty defaults to that drive's operator.
+[faults]
+mailbox = ""
+
 [title]
 url = "https://api.cerebras.ai/v1"
 model = "gpt-oss-120b"
