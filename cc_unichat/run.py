@@ -1194,14 +1194,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not active_gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
-        wrun: Run | None = None
-        if isinstance(sub, Task):
-            if fresh and (w := sub.needs.get("work")):
-                wrun = hosts.latest_run(state, w)
-            elif sprite and is_pi and resuming and not head.get("kept"):
-                fallback = reduce.prior_pi(state, data["about"], kept_only=False)
-                if fallback and (fallback.about == sub.id or not sub.needs.get("ref")):
-                    wrun = fallback
+        wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
+        if wrun is None and isinstance(sub, Task) and sprite and is_pi and resuming and not head.get("kept"):
+            fb = reduce.prior_pi(state, data["about"], kept_only=False)
+            wrun = fb if fb and (fb.about == sub.id or not sub.needs.get("ref")) else None
         ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
         want_trees = head.get("host") == "local" and profile.get("checkout") and not gate.exists()
         trees = await checkouts(id, repo_name, ref) if want_trees else []
@@ -1217,11 +1213,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     if not baked or (ref and at):
                         prep = box_script(None, ref, repo_name)
                         if not baked and ref:
-                            fetch = (
-                                f"git fetch -q --filter=blob:none origin {shlex.quote(ref)}"
-                                " && git checkout -q FETCH_HEAD"
-                            )
-                            prep = f"if [ -d {at}/.git ]; then cd {at} && {fetch}; else {prep}; fi"
+                            got = f"cd {at} && git fetch -q --filter=blob:none origin {shlex.quote(ref)}"
+                            prep = f"if [ -d {at}/.git ]; then {got} && git checkout -q FETCH_HEAD; else {prep}; fi"
                         elif not baked:
                             prep = f"[ -d {at}/.git ] || ({prep})"
                         await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
@@ -1873,7 +1866,7 @@ class BoxHost(Host):
     async def release(
         self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
     ) -> dict[str, Any]:
-        host, workspace = head.get("host"), head.get("workspace")
+        workspace = head.get("workspace")
         shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and reduce.keep_box(state, run)
         if workspace and not shared:
             verb = ("suspend", workspace) if keep else ("destroy", workspace)
@@ -1884,7 +1877,7 @@ class BoxHost(Host):
                     raise
                 keep = False
         flag = {"shared": True} if shared else {"kept": True} if keep else {}
-        return {"host": host, "workspace": workspace} | flag
+        return {"host": head.get("host"), "workspace": workspace} | flag
 
 
 class PiHost(Host):

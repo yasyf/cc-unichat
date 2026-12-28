@@ -2337,7 +2337,9 @@ def test_same_batch_pi_followup_takes_over_box_without_emitting_release() -> Non
     assert (r3.host, r3.workspace, r3.session) == (None, None, None)
     assert workspace_held(story.state, "w-1")
 
-    story("run.started", r2.id, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1")
+    story(
+        "run.started", r2.id, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1"
+    )
     story.at += 10.0
     done = story("run.ended", r2.id, outcome="ok", session="pi-sess-1")
     assert [e for e in done if e.kind == "host.release"] == [
