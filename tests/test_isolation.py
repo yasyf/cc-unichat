@@ -335,17 +335,17 @@ async def test_question_receipt_correlates_across_restart_dedups_retries_and_blo
 
     async def boot() -> tuple[log.DriveLog, Drives, web.Web, asyncio.Server, int]:
         st = log.DriveLog(db_path)
-        dr = Drives(st, executors, now=lambda: clock[0])
+        dr = Drives(st, executors, now=lambda: clock[0], slots=PhysicalSlots(local=4, boxes=4))
         ch = web.Web(dr)
         srv = await asyncio.start_server(lambda r, w: ch.handle(r, w, True), "127.0.0.1", 0)
         return st, dr, ch, srv, srv.sockets[0].getsockname()[1]
 
     async def shutdown(st: log.DriveLog, dr: Drives, ch: web.Web, srv: asyncio.Server) -> None:
         for d in dr.daemons.values():
-            while d.running:
-                await asyncio.gather(*list(d.running))
             if d.timer is not None:
                 d.timer.cancel()
+            for task in list(d.running):
+                task.cancel()
         if ch.timer is not None:
             ch.timer.cancel()
         srv.close()
@@ -368,6 +368,8 @@ async def test_question_receipt_correlates_across_restart_dedups_retries_and_blo
         asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "req-orig-1", "doc": QUESTION}})
         dec_id = f"dec-{asked['seq']}"
         assert (da.state[dec_id].ask, da.state[dec_id].run, da.state[dec_id].request_id) == (da_ask, run_a, "req-orig-1")
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
     finally:
         await shutdown(st, dr, ch, srv)
 
