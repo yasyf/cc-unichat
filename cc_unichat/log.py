@@ -26,6 +26,7 @@ create table if not exists heard (frame text primary key) without rowid;
 """
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
+INBOX_INS = "insert into inbox (kind, subject, data) values (?, ?, ?)"
 SCALARS = (str, int, float, bool, type(None))
 
 Outbox = list[tuple[str, Effect]]
@@ -189,30 +190,32 @@ class Log:
         query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject, at"
         return {subject: seq for subject, at, seq in self.db.execute(query, (kind, *ats)) if at == ats[subject]}
 
-    def persist(
-        self,
-        before: State,
-        after: State,
-        sent: Sent,
-        *,
-        full: bool = False,
-        refresh: Mapping[str, Mapping[str, str]] | None = None,
-    ) -> None:
-        if full:
-            self.db.execute("delete from subjects")
-            self.db.execute("delete from state where key like 'sent:%'")
+    def _diff(
+        self, before: State, after: State, sent: Sent, full: bool = False, refresh: Mapping[str, Any] | None = None
+    ) -> tuple[list[tuple[str, str, str]], list[tuple[str]], list[tuple[str, str]]]:
+        upserts, deletes = [], []
         if full or after.subjects is not before.subjects:
             bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
             changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
-            if changed:
-                self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
+            upserts = [row(s) for s in changed]
             if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
+                deletes = [(i,) for i in bsub.keys() - asub.keys()]
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
             meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
         meta += [("defects", json.dumps(dict(after.defects)))] if full or after.defects is not before.defects else []
         meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
+        return upserts, deletes, meta
+
+    def persist(
+        self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Mapping[str, Any] | None = None
+    ) -> None:
+        upserts, deletes, meta = self._diff(before, after, sent, full, refresh)
+        if full:
+            self.db.execute("delete from subjects")
+            self.db.execute("delete from state where key like 'sent:%'")
+        upserts and self.db.executemany(UPSERT_SUB, upserts)
+        deletes and self.db.executemany("delete from subjects where id = ?", deletes)
         self.db.executemany(UPSERT_META, meta)
 
     def replay(self, *, rebuild: bool = False) -> State:
@@ -267,35 +270,36 @@ class Log:
         self.db.execute("begin immediate")
         with self.db:
             if self.db.execute("insert or ignore into heard values (?)", (frame,)).rowcount:
-                self.db.executemany(
-                    "insert into inbox (kind, subject, data) values (?, ?, ?)",
-                    [(kind, subject, json.dumps(data)) for kind, subject, data in rows],
-                )
+                self.db.executemany(INBOX_INS, [(k, s, json.dumps(d)) for k, s, d in rows])
 
-    def queued(self) -> list[tuple[int, str, str, dict[str, Any]]]:
-        rows = self.db.execute("select id, kind, subject, data from inbox order by id")
+    def replace_queued(self, row_id: int, rows: Sequence[Row] = ()) -> None:
+        self.db.execute("begin immediate")
+        with self.db:
+            self.db.execute("delete from inbox where id = ?", (row_id,))
+            self.db.executemany(INBOX_INS, [(k, s, json.dumps(d)) for k, s, d in rows])
+
+    def queued(self, *, limit: int | None = None, skip: str = "") -> list[tuple[int, str, str, dict[str, Any]]]:
+        sql = f"select id, kind, subject, data from inbox {'where kind != ? ' if skip else ''}order by id"
+        rows = self.db.execute(f"{sql}{f' limit {limit}' if limit else ''}", (skip,) if skip else ())
         return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
 
     def append(
-        self,
-        state: State,
-        at: float,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None = None,
-        queued: int | None = None,
+        self, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any],
+        done: str | None = None, queued: int | None = None,
     ) -> tuple[State, Outbox]:
-        encoded = json.dumps(data)
+        encoded, seq = json.dumps(data), (self.db.execute("select max(seq) from events").fetchone()[0] or 0) + 1
+        after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+        box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+        upserts, deletes, meta = self._diff(state, after, projected(began) if (began := owned(after, effects)) else {})
         self.db.execute("begin immediate")
         with self.db:
-            seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+            self.db.execute("insert into events values(?,?,?,?,?)", (seq, at, kind, subject, encoded))
             self.db.executemany("insert into outbox values(?,?,?)", [(i, e.kind, json.dumps(e.data)) for i, e in box])
             self.db.execute("delete from outbox where id = ?", (done,))
             self.db.execute("delete from inbox where id = ?", (queued,))
-            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+            upserts and self.db.executemany(UPSERT_SUB, upserts)
+            deletes and self.db.executemany("delete from subjects where id = ?", deletes)
+            self.db.executemany(UPSERT_META, meta)
         return after, box
 
     def pending(self, kind: str = "%") -> Outbox:

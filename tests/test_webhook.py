@@ -6,8 +6,12 @@ import hmac
 import json
 import os
 import signal
+import statistics
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +55,12 @@ class Recorder:
         self.submitted.append((kind, subject, data))
 
     def receive(self, frame: str, rows: list[tuple[str, str, dict[str, Any]]]) -> None:
-        self.submitted += rows
+        for kind, subject, data in rows:
+            if kind == "github.delivery":
+                body = {k: v for k, v in data.items() if k != "commit"}
+                self.submitted += webhook.deliveries(self.state, subject, body, data.get("commit"))
+            else:
+                self.submitted.append((kind, subject, data))
 
     def flush(self) -> None:
         pass
@@ -547,25 +556,31 @@ async def test_a_signed_delivery_is_answered_before_it_applies_and_applies_once_
             await writer.wait_closed()
             return line
 
+    started = asyncio.Event()
+
     async def hang(id: str, effect: Effect, state: State) -> None:
+        started.set()
         await asyncio.Event().wait()
 
     async def fetch(id: str, effect: Effect, state: State) -> None:
         fetched.append(effect.data)
 
-    held, flushed = Daemon(Log(tmp_path / "log.db"), {}), []
-    monkeypatch.setattr(held, "flush", lambda: flushed.append(1))
+    held, woken = Daemon(Log(tmp_path / "log.db"), {}), []
+    monkeypatch.setattr(held, "wake_inbox", lambda: woken.append(1))
     assert (await post(held, sig_key=b"wrong")).startswith(b"HTTP/1.1 401")
     await asyncio.sleep(0)
-    assert flushed == [] and held.log.queued() == []
+    assert woken == [] and held.log.queued() == []
     assert (await post(held)).startswith(b"HTTP/1.1 200")
     assert (await post(held)).startswith(b"HTTP/1.1 200")
-    assert held.log.queued() == [(1, "config.merged", "o/r", {"base": "main"})]
+    queued = held.log.queued()
+    assert len(queued) == 1 and queued[0][:3] == (1, "github.delivery", "o/r")
+    assert "raw-only-marker" not in json.dumps(queued)
     assert [e.kind for e in held.log.events()] == ["github.missed", "github.missed", "github.missed"]
     held.log.db.close()
 
     applied = Daemon(Log(tmp_path / "log.db"), {"config.fetch": hang})
     applied.resume()
+    await asyncio.wait_for(started.wait(), 5.0)
     for task in list(applied.running):
         task.cancel()
     await asyncio.gather(*applied.running, return_exceptions=True)
@@ -574,17 +589,164 @@ async def test_a_signed_delivery_is_answered_before_it_applies_and_applies_once_
     again = Daemon(Log(tmp_path / "log.db"), {"config.fetch": fetch})
     assert (await post(again)).startswith(b"HTTP/1.1 200")
     again.resume()
-    await asyncio.gather(*again.running)
+    while again.running:
+        await asyncio.gather(*list(again.running))
     assert [e.kind for e in again.log.events()].count("config.merged") == 1
     assert fetched == [{"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
     assert (await post(again, guid="g2")).startswith(b"HTTP/1.1 200")
-    await asyncio.sleep(0)
-    await asyncio.gather(*again.running)
+    while again.running or again.log.queued():
+        if again.running:
+            await asyncio.gather(*list(again.running))
+        else:
+            await asyncio.sleep(0)
     assert [e.kind for e in again.log.events()].count("config.merged") == 2
     assert fetched == [{"base": "main"}, {"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
     assert "raw-only-marker" not in json.dumps([e.data for e in again.log.events()])
     again.log.db.close()
     assert (tmp_path / "webhook-secret").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.anyio
+async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_apply_once_after_restart(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db, key = tmp_path / "log.db", secret(tmp_path)
+    seed, st = Log(db), State()
+    read_data = {
+        "asked": H1, "head": H1, "title": "t", "body": "", "state": "open",
+        "base": "main", "branch": "fix", "files": ["a.py"], "comments": [], "checks": {},
+    }
+    for kind, subj, data in (
+        ("owner.said", "C1/1.0", {"text": "fix the flake", "channel": "C1"}),
+        ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        ("task", "ask-1", {"brief": "fix it"}),
+        ("change.reported", "o/r#7", {"run": "run-3", "head": H1}),
+        ("change.read", "o/r#7", read_data),
+        ("change.graded", "o/r#7", {"head": H1, "read": H1, "kind": None, "verdict": "pending"}),
+    ):
+        st, _ = seed.append(st, 1.0, kind, subj, data)
+    seed.db.execute("delete from outbox")
+    seed.db.close()
+
+    def frame(guid: str, check: str, number: int = 7) -> bytes:
+        run = {
+            "name": check, "status": "completed", "conclusion": "success",
+            "head_sha": H1, "pull_requests": [{"number": number}],
+        }
+        payload = {
+            "action": "completed", "check_run": run,
+            "repository": {"full_name": "o/r"}, "sender": {"login": "raw-only-marker"},
+        }
+        body = json.dumps(payload).encode()
+        hdrs = headers(body, event="check_run", key=key, guid=guid)
+        head = b"".join(f"{k}: {v}\r\n".encode() for k, v in hdrs.items())
+        return b"POST /github HTTP/1.1\r\n" + head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+    async def send(addr: tuple[str, int], raw: bytes) -> tuple[bytes, float]:
+        t0 = time.perf_counter()
+        reader, writer = await asyncio.open_connection(*addr)
+        try:
+            writer.write(raw)
+            await writer.drain()
+            line = await reader.readline()
+            return line, (time.perf_counter() - t0) * 1000
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    stalled, release = threading.Event(), threading.Event()
+    ready: Future[tuple[asyncio.AbstractEventLoop, tuple[str, int]]] = Future()
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    def run_stalled() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        first = Daemon(Log(db), {"change.read": noop, "change.grade": noop})
+
+        def block_apply(*_: Any) -> None:
+            stalled.set()
+            release.wait()
+            raise asyncio.CancelledError
+
+        first._apply_row = block_apply  # type: ignore[method-assign]
+        srv = loop.run_until_complete(listen(first, key, port=0))
+        ready.set_result((loop, srv.sockets[0].getsockname()[:2]))
+        try:
+            loop.run_forever()
+            loop.run_until_complete(srv.wait_closed())
+            for task in list(first.running):
+                task.cancel()
+            if first.running:
+                loop.run_until_complete(asyncio.gather(*first.running, return_exceptions=True))
+            if first.timer:
+                first.timer.cancel()
+        finally:
+            first.log.db.close()
+            loop.close()
+
+    holder = threading.Thread(target=run_stalled, daemon=True)
+    holder.start()
+    first_loop, addr = await asyncio.wrap_future(ready)
+    frames = [frame(f"synth-{i:03d}", f"ci-{i:03d}") for i in range(100)]
+    try:
+        status, _ = await send(addr, frame("synth-stall", "ci-stall", number=999))
+        assert status.startswith(b"HTTP/1.1 200")
+        assert await asyncio.to_thread(stalled.wait, 5.0)
+
+        results = await asyncio.gather(*(send(addr, raw) for raw in frames))
+        assert all(line.startswith(b"HTTP/1.1 200") for line, _ in results)
+        latencies = [ms for _, ms in results]
+        med, mx, over = statistics.median(latencies), max(latencies), sum(ms > 100.0 for ms in latencies)
+        with capsys.disabled():
+            print(f"\ndelivery-100: count={len(latencies)} median={med:.1f}ms max={mx:.1f}ms over_100ms={over}")
+        assert mx < 1000.0
+
+        probe = Log(db, readonly=True)
+        assert len(probe.queued()) == 101
+        assert [e for e in probe.events() if e.kind == "github"] == []
+        assert "raw-only-marker" not in json.dumps(probe.queued())
+        probe.db.close()
+    finally:
+        release.set()
+        first_loop.call_soon_threadsafe(first_loop.stop)
+        await asyncio.to_thread(holder.join)
+
+    before_restart = Log(db, readonly=True)
+    assert [e for e in before_restart.events() if e.kind == "github"] == []
+    before_restart.db.close()
+
+    graded: list[str] = []
+
+    async def grade_exec(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        graded.append(id)
+        return "change.graded", effect.data["change"], {"head": H1, "read": H1, "kind": None, "verdict": "green"}
+
+    restarted = Daemon(Log(db), {"change.read": noop, "change.grade": grade_exec})
+    try:
+        async with await listen(restarted, key, port=0) as srv2:
+            addr2 = srv2.sockets[0].getsockname()[:2]
+            restarted.resume()
+            redelivered = await asyncio.gather(*(send(addr2, raw) for raw in frames))
+            assert all(line.startswith(b"HTTP/1.1 200") for line, _ in redelivered)
+            while restarted.running or restarted.log.queued():
+                if restarted.running:
+                    await asyncio.gather(*list(restarted.running))
+                else:
+                    restarted.wake_inbox()
+                    await asyncio.sleep(0)
+        guids = [e.data["guid"] for e in restarted.log.events() if e.kind == "github"]
+        assert len(guids) == 100 and set(guids) == {f"synth-{i:03d}" for i in range(100)}
+        assert len(graded) == 100
+        assert len([e for e in restarted.log.events() if e.kind == "change.graded"]) == 101
+        assert set(restarted.state["o/r#7"].checks) == {f"ci-{i:03d}" for i in range(100)}
+        assert restarted.log.queued() == [] and restarted.log.pending() == [] and restarted.state.defects == {}
+        assert "raw-only-marker" not in json.dumps([e.data for e in restarted.log.events()])
+    finally:
+        if restarted.timer:
+            restarted.timer.cancel()
+        restarted.log.db.close()
 
 
 @pytest.mark.anyio

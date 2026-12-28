@@ -341,12 +341,36 @@ class Daemon:
         self.drain()
         self.arm()
 
-    def flush(self) -> None:
-        for row_id, kind, subject, data in self.log.queued():
+    def _apply_row(self, row_id: int, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        if kind != "github.delivery":
             self.submit(kind, subject, data, queued=row_id)
+            return
+        from .webhook import deliveries
+
+        rows = deliveries(self.state, subject, {k: v for k, v in data.items() if k != "commit"}, data.get("commit"))
+        self.submit(*rows[0], queued=row_id) if len(rows) == 1 else self.log.replace_queued(row_id, rows)
+
+    def flush(self, *, skip: str = "") -> None:
+        while rows := self.log.queued(limit=1, skip=skip):
+            self._apply_row(*rows[0])
+
+    def wake_inbox(self) -> None:
+        if not self.ready or any(t.get_name() == "inbox" and not t.done() for t in self.running):
+            return
+
+        async def apply() -> None:
+            loop = asyncio.get_running_loop()
+            while rows := self.log.queued(limit=1):
+                self._apply_row(*rows[0])
+                loop.call_soon((fut := loop.create_future()).set_result, None)
+                await fut
+
+        self.running.add(task := asyncio.create_task(apply(), name="inbox"))
+        task.add_done_callback(self.running.discard)
 
     def resume(self) -> None:
-        self.flush()
+        self.flush(skip="github.delivery")
+        self.log.queued(limit=1) and self.wake_inbox()
         for id, effect in self.log.pending():
             self.spawn(id, effect)
         self.arm()
@@ -412,7 +436,7 @@ class Daemon:
         check = kind == "drive.check"
         ev_kind = "drive.started" if check else kind
         if not check:
-            self.flush()
+            self.flush(skip="github.delivery")
             self.drain()
             self.wake()
         if kind == "task" and (data.get("needs") or {}).get("fyi"):
