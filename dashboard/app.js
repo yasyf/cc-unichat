@@ -1469,7 +1469,16 @@ import { renderBlocks } from "./page-blocks.js";
     }
   });
 
-  function approveButton(url, head, status, route) {
+  function takeTestApprovalToken() {
+    if (window !== window.top) return "";
+    const raw = window.__ccuTestApprovalToken;
+    try {
+      delete window.__ccuTestApprovalToken;
+    } catch (_) {}
+    return typeof raw === "string" && raw.trim() && !/[\r\n]/.test(raw) ? raw.trim() : "";
+  }
+
+  function approveButton(url, head, status, route, token) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "option-btn approval-approve";
@@ -1480,7 +1489,11 @@ import { renderBlocks } from "./page-blocks.js";
       status.textContent = `Approving head ${head.slice(0, 12)}…`;
       let result;
       try {
-        result = await fetchJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        result = await fetchJson(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CCU-Token": token },
+          body: JSON.stringify(payload),
+        });
       } catch (_) {
         result = { status: 0, data: null };
       }
@@ -1491,12 +1504,17 @@ import { renderBlocks } from "./page-blocks.js";
         return;
       }
       if (result.status === 409) {
-        loadApproval(...route, "This pull request changed before your approval. Review the new head, then approve again.");
+        loadApproval(...route, "This pull request changed before your approval. Review the new head, then approve again.", token);
         return;
       }
       if (result.status === 404) {
         btn.remove();
         status.textContent = "No longer open in this lane; nothing was approved.";
+        return;
+      }
+      if (result.status === 401 || result.status === 403) {
+        btn.remove();
+        status.textContent = "Approval not authorized; nothing was approved.";
         return;
       }
       btn.disabled = false;
@@ -1506,7 +1524,7 @@ import { renderBlocks } from "./page-blocks.js";
     return btn;
   }
 
-  async function loadApproval(drive, lane, id, notice = "") {
+  async function loadApproval(drive, lane, id, notice = "", token = "") {
     document.querySelector(".drive-controls").hidden = true;
     document.getElementById("rail").hidden = true;
     const path = [drive, lane].map((s) => encodeURIComponent(decodeURIComponent(s)));
@@ -1547,10 +1565,13 @@ import { renderBlocks } from "./page-blocks.js";
     }
     wrap.appendChild(table);
     box.append(h2, wrap);
-    if (Array.isArray(a.actions) && a.actions.includes("approve") && typeof a.head === "string" && a.head) {
+    const canApprove = Array.isArray(a.actions) && a.actions.includes("approve") && typeof a.head === "string" && a.head;
+    if (canApprove && token) {
       p.setAttribute("role", "status");
       p.textContent = notice;
-      box.append(approveButton(url, a.head, p, [drive, lane, id]));
+      box.append(approveButton(url, a.head, p, [drive, lane, id], token));
+    } else if (canApprove) {
+      p.textContent = notice || "Read only: approval authorization is required.";
     } else {
       p.textContent = notice || "Read only: approving from here is not wired yet.";
     }
@@ -1558,9 +1579,10 @@ import { renderBlocks } from "./page-blocks.js";
     el.decisionContent.replaceChildren(box);
   }
 
+  const testApprovalToken = takeTestApprovalToken();
   const approvalRoute = location.hash.match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
   if (approvalRoute) {
-    loadApproval(...approvalRoute.slice(1));
+    loadApproval(...approvalRoute.slice(1), "", testApprovalToken);
   } else {
     loadDrivesList({ selectIfEmpty: true });
   }
