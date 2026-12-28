@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "build:css": "tailwindcss -i src/styles.css -o dist/styles.css --minify",
-    "build:js": "bun build src/app.tsx --outfile=dist/app.js --target=browser --format=esm --minify --define process.env.NODE_ENV='\"production\"'",
-    "build": "bun run build:css && bun run build:js",
+    "build:trial": "bun build src/trial.tsx --outfile=dist/trial-runtime.js --target=browser --format=iife --production --define process.env.NODE_ENV='\"production\"' --define __TRIAL_RUNTIME_MODE__=true --define __TRIAL_CSS__='\"\"' --define __TRIAL_RUNTIME_JS__='\"\"'",
+    "build:js": "bun -e 'const r=await Bun.build({entrypoints:[\"src/app.tsx\"],outdir:\"dist\",naming:\"app.js\",target:\"browser\",format:\"esm\",minify:true,define:{\"process.env.NODE_ENV\":\"\\\"production\\\"\",__TRIAL_RUNTIME_MODE__:\"false\",__TRIAL_CSS__:JSON.stringify(await Bun.file(\"dist/styles.css\").text()),__TRIAL_RUNTIME_JS__:JSON.stringify(await Bun.file(\"dist/trial-runtime.js\").text())}});if(!r.success){console.error(r.logs);process.exit(1)}'",
+    "build": "bun run build:css && bun run build:trial && bun run build:js",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },
