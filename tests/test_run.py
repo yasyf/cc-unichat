@@ -5250,7 +5250,16 @@ def test_projection_sends_ledger_and_context_index_only_to_coordinator() -> None
     )
     ask = Ask(id="ask-1", wait=until("run-1"), words="ship it", source="C1/1", lane="lane-a")
     dep = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", role="find", brief="check it", outcome="ok")
-    dep_run = Run(id="run-2", wait=None, role="find", about="task-1", lane="lane-a", outcome="ok", result="found it")
+    dep_run = Run(
+        id="run-2",
+        wait=None,
+        role="find",
+        about="task-1",
+        lane="lane-a",
+        outcome="ok",
+        finished=2.0,
+        result="found it",
+    )
     worker = Task(
         id="task-2",
         wait=until("run-3"),
