@@ -1,19 +1,19 @@
 """Synthetic concurrent daemon-event read/write performance eval.
 
-Reuses evals/perf.py's synthetic history fixture and timing utilities to measure real serving paths under
-arriving events inside an isolated loopback-only Linux network namespace with external effects disabled:
+Reuses evals/perf.py's synthetic history fixture and timing tools to measure real serving paths under
+arriving events in an isolated loopback-only Linux network namespace with external effects disabled:
   - event apply+save (isolated Log.append latency, cold/warm)
   - startup to first usable ccu show read (cold/warm)
   - end-to-end ccu show (subject + summary) under arriving events (cold/warm + overlap proof)
   - dashboard to first meaningful rendered screen via headless Chrome CDP (cold/warm + overlap proof)
-  - controlled paused writer before commit (readers must see last committed state immediately, then new
-    state after commit, not queue behind the paused writer)
+  - controlled paused writer before commit (readers immediately see last committed state, then new state
+    after commit, rather than queuing behind the paused writer)
 
 Commands:
-    TARGET_PY evals/concurrent.py fixture OUT.db [--scale 1]
-    TARGET_PY evals/concurrent.py apply-save [--scale 1] [--rounds 12] [--out OUT.json]
-    python3 evals/concurrent.py measure --ccu CCU --fixture OUT.db --out REPORT.json [--apply-save A.json]
-    python3 evals/concurrent.py report REPORT.json [--check]
+    TARGET_PY evals/concurrent_reads.py fixture OUT.db [--scale 1]
+    TARGET_PY evals/concurrent_reads.py apply-save [--scale 1] [--rounds 12] --out OUT.json
+    python3 evals/concurrent_reads.py measure --ccu CCU --fixture OUT.db --out REPORT.json [--apply-save A.json]
+    python3 evals/concurrent_reads.py report REPORT.json [--check]
 """
 
 from __future__ import annotations
@@ -47,8 +47,7 @@ WEBHOOK_PORT, COLD_STARTS, MISS_MS = 40990, 3, 100.0
 DEFAULT_ARRIVAL_HZ, DEFAULT_DURATION_S, DEFAULT_PAUSE_MS, MAX_IN_FLIGHT = 20.0, 15.0, 800.0, 8
 SYNTH_SECRET = b"0123456789abcdef" * 4
 DECISION_TITLE = "Synthetic concurrent read gate?"
-BEFORE_TITLE = "Synthetic committed baseline"
-AFTER_TITLE = "Synthetic post commit state"
+BEFORE_TITLE, AFTER_TITLE = "Synthetic committed baseline", "Synthetic post commit state"
 CHROME_APPS = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -61,11 +60,8 @@ ALL_SURFACES = ("event_apply_save", "startup_to_first_usable_read", *READ_SURFAC
 STUB_GH = """#!/bin/bash
 printf '%s gh %s\\n' "$EPOCHREALTIME" "$*" >> "$CONCURRENT_STUB_LOG"
 num=$(printf '%s\\n' "$*" | sed -n 's/.*number=\\([0-9][0-9]*\\).*/\\1/p' | head -1)
-num=${num:-1}
-head=$(printf '%040x' "$num")
-cat <<EOF
-{"data":{"pr":{"id":"PR_synth${num}","repository":{"nameWithOwner":"acme/repo"},"title":"Synthetic active PR ${num}","body":"","state":"OPEN","headRefOid":"${head}","baseRefName":"main","headRefName":"feat-${num}","comments":{"nodes":[]},"files":{"totalCount":1,"nodes":[{"path":"src/app.py"}]},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[]}}}}]}}}}
-EOF
+num=${num:-1}; head=$(printf '%040x' "$num")
+printf '{"data":{"pr":{"id":"PR_synth%s","repository":{"nameWithOwner":"acme/repo"},"title":"Synthetic active PR %s","body":"","state":"OPEN","headRefOid":"%s","baseRefName":"main","headRefName":"feat-%s","comments":{"nodes":[]},"files":{"totalCount":1,"nodes":[{"path":"src/app.py"}]},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[]}}}}]}}}}\\n' "$num" "$num" "$head" "$num"
 """
 STUB_SLACK = """#!/bin/bash
 printf '%s cc-slack %s\\n' "$EPOCHREALTIME" "$*" >> "$CONCURRENT_STUB_LOG"
@@ -74,6 +70,8 @@ echo '{"permalink": "https://slack.example/archives/C0/p1000000", "blocks": [], 
 
 
 def load_perf() -> ModuleType:
+    if (mod := sys.modules.get("perf_eval")) is not None:
+        return mod
     spec = importlib.util.spec_from_file_location("perf_eval", Path(__file__).with_name("perf.py"))
     assert spec and spec.loader
     sys.modules[spec.name] = (mod := importlib.util.module_from_spec(spec))
@@ -111,11 +109,8 @@ def stats(values: Sequence[float], miss_ms: float = MISS_MS) -> dict[str, Any]:
         return {"n": 0, "median_ms": None, "p99_ms": None, "max_ms": None, "misses_over_100ms": 0}
     perf = load_perf()
     return {
-        "n": len(values),
-        "median_ms": perf.percentile(values, 0.5),
-        "p99_ms": perf.percentile(values, 0.99),
-        "max_ms": max(values),
-        "misses_over_100ms": sum(1 for v in values if v > miss_ms),
+        "n": len(values), "median_ms": perf.percentile(values, 0.5), "p99_ms": perf.percentile(values, 0.99),
+        "max_ms": max(values), "misses_over_100ms": sum(v > miss_ms for v in values),
     }
 
 
@@ -132,51 +127,26 @@ def build_fixture(path: Path, scale: float) -> dict[str, Any]:
         sys.exit(3)
     try:
         _, ask0, _, _, _ = active[0]
-        opts = {
-            "kind": "options",
-            "options": [{"label": "Proceed"}, {"label": "Wait"}],
-            "recommended": "Proceed",
-            "reason": "Synthetic option for concurrent evaluation",
-        }
-        doc = {
-            "title": DECISION_TITLE,
-            "blocks": [{"kind": "text", "text": "Synthetic concurrent read check."}, opts],
-        }
-        at += perf.STEP
-        state, _ = log.append(state, at, "decide", ask0, {"doc": doc})
-        dec_seq = state.seq
-        dec_id = f"dec-{dec_seq}"
-        at += perf.STEP
-        ref = "https://slack.example/archives/C0000/p900001"
-        state, _ = log.append(state, at, "post.published", f"post-{dec_seq}", {"ref": ref})
+        opts = {"kind": "options", "options": [{"label": "Proceed"}, {"label": "Wait"}], "recommended": "Proceed", "reason": "Synthetic choice"}
+        doc = {"title": DECISION_TITLE, "blocks": [{"kind": "text", "text": "Synthetic concurrent read check."}, opts]}
+        state, _ = log.append(state, at + perf.STEP, "decide", ask0, {"doc": doc})
+        dec_id, ref = f"dec-{state.seq}", "https://slack.example/archives/C0000/p900001"
+        state, _ = log.append(state, at + 2 * perf.STEP, "post.published", f"post-{state.seq}", {"ref": ref})
         if state.defects:
             raise RuntimeError(f"concurrent fixture defects: {dict(state.defects)}")
         log.db.execute("delete from outbox")
         log.db.commit()
         log.db.execute("pragma wal_checkpoint(truncate)")
-        active_rows = []
-        for k, (lane, ask, pr_id, pr_run, branch) in enumerate(active):
-            task_id = state[pr_run].about
-            active_rows.append(
-                {
-                    "lane": lane,
-                    "ask": ask,
-                    "pr": pr_id,
-                    "number": k + 1,
-                    "head": f"{k + 1:040x}",
-                    "run": pr_run,
-                    "task": task_id,
-                    "branch": branch,
-                }
-            )
+        rows = [
+            {"lane": ln, "ask": ask, "pr": pr, "number": k + 1, "head": f"{k + 1:040x}", "run": r, "task": state[r].about, "branch": br}
+            for k, (ln, ask, pr, r, br) in enumerate(active)
+        ]
         meta = {
             "scale": scale,
             "history_events": int(log.db.execute("select count(*) from events").fetchone()[0]),
             "saved_subjects": int(log.db.execute("select count(*) from subjects").fetchone()[0]),
             "active_subjects": sum(s.open for s in state.subjects.values()),
-            "decision": dec_id,
-            "decision_title": DECISION_TITLE,
-            "active": active_rows,
+            "decision": dec_id, "decision_title": DECISION_TITLE, "active": rows,
         }
         meta_path(path).write_text(json.dumps(meta, indent=1))
         return meta
@@ -195,10 +165,7 @@ def measure_apply_save(scale: float, *, rounds: int | None = None, workdir: Path
         try:
             wall: dict[str, list[float]] = defaultdict(list)
             cpu: dict[str, list[float]] = defaultdict(list)
-            cold_wall: list[float] = []
-            warm_wall: list[float] = []
-            cold_cpu: list[float] = []
-            warm_cpu: list[float] = []
+            cold_w, warm_w, cold_c, warm_c = [], [], [], []
             in_cold = True
 
             def timed_append(kind: str, subject: str, data: Mapping[str, Any]) -> int:
@@ -209,14 +176,13 @@ def measure_apply_save(scale: float, *, rounds: int | None = None, workdir: Path
                 w_ms, c_ms = (time.perf_counter() - w0) * 1000, (time.process_time() - c0) * 1000
                 wall[kind].append(w_ms)
                 cpu[kind].append(c_ms)
-                (cold_wall if in_cold else warm_wall).append(w_ms)
-                (cold_cpu if in_cold else warm_cpu).append(c_ms)
+                (cold_w if in_cold else warm_w).append(w_ms)
+                (cold_c if in_cold else warm_c).append(c_ms)
                 return state.seq
 
             def end_owner(lane: str) -> None:
                 if owner_run := state[lane].run:
-                    end_o = {"outcome": "ok", "dollars": 0.01, "consumed": list(state[owner_run].inbox)}
-                    timed_append("run.ended", owner_run, end_o)
+                    timed_append("run.ended", owner_run, {"outcome": "ok", "dollars": 0.01, "consumed": list(state[owner_run].inbox)})
 
             for r in range(n_rounds):
                 in_cold = r == 0
@@ -224,44 +190,32 @@ def measure_apply_save(scale: float, *, rounds: int | None = None, workdir: Path
                 t_seq = timed_append("task", ask, {"brief": f"synth task {r}", "role": "builder", "repo": "acme/repo"})
                 timed_append("task.updated", f"task-{t_seq}", {"priority": (r % 5) + 1})
                 for step in range(8):
-                    alive = {"progress": f"step {r}.{step}", "pid": 1000 + r, "context": (step + 1) * 1000}
-                    timed_append("run.alive", f"run-{t_seq}", alive)
+                    timed_append("run.alive", f"run-{t_seq}", {"progress": f"step {r}.{step}", "pid": 1000 + r, "context": (step + 1) * 1000})
                 timed_append("run.ended", f"run-{t_seq}", {"outcome": "ok", "dollars": 0.01, "result": f"done {r}"})
                 end_owner(lane)
                 if r % 2 == 1:
-                    s_kw = {"brief": f"stopped task {r}", "role": "builder", "repo": "acme/repo"}
-                    s_seq = timed_append("task", ask, s_kw)
+                    s_seq = timed_append("task", ask, {"brief": f"stopped task {r}", "role": "builder", "repo": "acme/repo"})
                     timed_append("task.stopped", f"task-{s_seq}", {"why": "superseded"})
                     timed_append("run.ended", f"run-{s_seq}", {"outcome": "stopped", "dollars": 0.0})
                     end_owner(lane)
                 head = f"{r + 1:08x}" + "a" * 32
                 timed_append("change.reported", pr_id, {"run": pr_run, "head": head})
                 timed_append("change.read", pr_id, perf.read_payload(head, branch, f"Synthetic PR {r}", "in_progress"))
-                for tag, status in (("start", "in_progress"), ("done", "success")):
-                    gh = {"guid": f"gh-{tag}-{r}", "event": "check_run", "head": head, "check": {"ci/test": status}}
-                    timed_append("github", "acme/repo", gh)
-                graded = {"head": head, "read": head, "verdict": "green", "kind": "no approval"}
-                timed_append("change.graded", pr_id, graded)
+                for tag, st in (("start", "in_progress"), ("done", "success")):
+                    timed_append("github", "acme/repo", {"guid": f"gh-{tag}-{r}", "event": "check_run", "head": head, "check": {"ci/test": st}})
+                timed_append("change.graded", pr_id, {"head": head, "read": head, "verdict": "green", "kind": "no approval"})
 
-            all_wall = [x for k in perf.EVENT_KINDS for x in wall.get(k, ())]
-            all_cpu = [x for k in perf.EVENT_KINDS for x in cpu.get(k, ())]
+            all_w = [x for k in perf.EVENT_KINDS for x in wall.get(k, ())]
+            all_c = [x for k in perf.EVENT_KINDS for x in cpu.get(k, ())]
             by_kind = {
                 k: perf.summarize_samples(wall[k], cpu[k]) | {"misses_over_100ms": sum(x > MISS_MS for x in wall[k])}
-                for k in perf.EVENT_KINDS
-                if wall.get(k)
+                for k in perf.EVENT_KINDS if wall.get(k)
             }
             return {
-                "scale": scale,
-                "status": "ok",
-                "rounds": n_rounds,
-                "defects": dict(state.defects),
-                "cold": stats(cold_wall),
-                "warm": stats(warm_wall),
-                "all": stats(all_wall),
-                "cpu_cold": stats(cold_cpu),
-                "cpu_warm": stats(warm_cpu),
-                "overall": perf.summarize_samples(all_wall, all_cpu)
-                | {"misses_over_100ms": sum(x > MISS_MS for x in all_wall)},
+                "scale": scale, "status": "ok", "rounds": n_rounds, "defects": dict(state.defects),
+                "cold": stats(cold_w), "warm": stats(warm_w), "all": stats(all_w),
+                "cpu_cold": stats(cold_c), "cpu_warm": stats(warm_c),
+                "overall": perf.summarize_samples(all_w, all_c) | {"misses_over_100ms": sum(x > MISS_MS for x in all_w)},
                 "by_kind": by_kind,
             }
         finally:
@@ -291,27 +245,22 @@ class ArrivalSample:
 
 
 def compute_overlap(reads: Sequence[IntervalSample], arrivals: Sequence[ArrivalSample]) -> dict[str, Any]:
-    ok_reads = [r for r in reads if r.ok]
-    spans = [(a.sent_at, a.done_at) for a in arrivals]
-    overlapping_reads, pairs = 0, 0
+    ok_reads, spans = [r for r in reads if r.ok], [(a.sent_at, a.done_at) for a in arrivals]
+    overlapping, pairs = 0, 0
     for r in ok_reads:
-        hits = sum(1 for s, e in spans if s < r.end and r.start < e)
-        if hits:
-            overlapping_reads += 1
+        if hits := sum(1 for s, e in spans if s < r.end and r.start < e):
+            overlapping += 1
             pairs += hits
     total = len(ok_reads)
     return {
-        "total_reads": total,
-        "overlapping_reads": overlapping_reads,
-        "overlap_ratio": (overlapping_reads / total) if total else 0.0,
-        "overlapping_pairs": pairs,
+        "total_reads": total, "overlapping_reads": overlapping,
+        "overlap_ratio": (overlapping / total) if total else 0.0, "overlapping_pairs": pairs,
     }
 
 
 def db_max_seq(db_path: Path) -> int:
     with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)) as db:
-        row = db.execute("select max(seq) from events").fetchone()
-        return int(row[0] or 0)
+        return int((db.execute("select max(seq) from events").fetchone() or (0,))[0] or 0)
 
 
 def listening(port: int) -> bool:
@@ -344,22 +293,19 @@ def signed_webhook_frame(key: bytes, guid: str, pr_number: int, head: str, idx: 
     payload = {
         "action": "completed" if done else "created",
         "check_run": {
-            "name": f"ci/synth-{idx % 4}",
-            "status": "completed" if done else "in_progress",
-            "conclusion": "success" if done else None,
-            "head_sha": head,
-            "pull_requests": [{"number": pr_number}],
+            "name": f"ci/synth-{idx % 4}", "status": "completed" if done else "in_progress",
+            "conclusion": "success" if done else None, "head_sha": head, "pull_requests": [{"number": pr_number}],
         },
         "repository": {"full_name": "acme/repo"},
     }
     body = json.dumps(payload, separators=(",", ":")).encode()
     sig = f"sha256={hmac.new(key, body, hashlib.sha256).hexdigest()}"
-    head_bytes = (
+    hdr = (
         f"POST /github HTTP/1.1\r\nHost: 127.0.0.1:{WEBHOOK_PORT}\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\nX-GitHub-Event: check_run\r\n"
         f"X-GitHub-Delivery: {guid}\r\nX-Hub-Signature-256: {sig}\r\n\r\n"
     ).encode()
-    return head_bytes + body
+    return hdr + body
 
 
 def call_sock(sock: Path, kind: str, subject: str, *, timeout: float = 30.0, **data: Any) -> dict[str, Any] | None:
@@ -376,29 +322,16 @@ def call_sock(sock: Path, kind: str, subject: str, *, timeout: float = 30.0, **d
 class ArrivalDriver:
     """Drives real arriving events (signed GitHub webhooks + socket task.updated) concurrently."""
 
-    def __init__(
-        self,
-        sock: Path,
-        active: Sequence[Mapping[str, Any]],
-        *,
-        rate_hz: float,
-        tag: str,
-        max_in_flight: int = MAX_IN_FLIGHT,
-    ) -> None:
+    def __init__(self, sock: Path, active: Sequence[Mapping[str, Any]], *, rate_hz: float, tag: str) -> None:
         self.sock, self.active, self.rate_hz, self.tag = sock, list(active), rate_hz, tag
-        self.max_in_flight = max_in_flight
         self.samples: list[ArrivalSample] = []
-        self.scheduled = self.sent = self.completed = self.skipped = self.errors = 0
-        self.max_backlog = 0
-        self.max_lag_ms = 0.0
-        self._in_flight = 0
-        self._seq = 0
-        self._started_at = self._ended_at = 0.0
-        self._stop = threading.Event()
-        self._active_ev = threading.Event()
+        self.scheduled = self.sent = self.completed = self.skipped = self.errors = self.max_backlog = 0
+        self.max_lag_ms = self._started_at = self._ended_at = 0.0
+        self._in_flight = self._seq = 0
+        self._stop, self._active_ev = threading.Event(), threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._nudge_q: asyncio.Queue[None] | None = None
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=lambda: asyncio.run(self._async_run()), daemon=True)
 
     def start(self) -> None:
         self._thread.start()
@@ -418,45 +351,28 @@ class ArrivalDriver:
 
     def summary(self, db_seq_delta: int) -> dict[str, Any]:
         dur = max(self._ended_at - self._started_at, 1e-6)
-        acks = [s.ack_ms for s in self.samples if s.ok]
         return {
-            "target_rate_hz": self.rate_hz,
-            "window_s": dur,
-            "sent_rate_hz": self.sent / dur,
-            "completed_rate_hz": self.completed / dur,
-            "scheduled": self.scheduled,
-            "sent": self.sent,
-            "completed": self.completed,
-            "skipped": self.skipped,
-            "errors": self.errors,
-            "max_in_flight_backlog": self.max_backlog,
-            "max_schedule_lag_ms": self.max_lag_ms,
-            "db_seq_delta": db_seq_delta,
-            "ack": stats(acks),
+            "target_rate_hz": self.rate_hz, "window_s": dur,
+            "sent_rate_hz": self.sent / dur, "completed_rate_hz": self.completed / dur,
+            "scheduled": self.scheduled, "sent": self.sent, "completed": self.completed,
+            "skipped": self.skipped, "errors": self.errors,
+            "max_in_flight_backlog": self.max_backlog, "max_schedule_lag_ms": self.max_lag_ms,
+            "db_seq_delta": db_seq_delta, "ack": stats([s.ack_ms for s in self.samples if s.ok]),
         }
-
-    def _run(self) -> None:
-        asyncio.run(self._async_run())
 
     async def _send_one(self, idx: int, scheduled_at: float) -> None:
         self._in_flight += 1
         backlog = self._in_flight
-        if backlog > self.max_backlog:
-            self.max_backlog = backlog
+        self.max_backlog = max(self.max_backlog, backlog)
         sent_at = time.perf_counter()
         self.sent += 1
         self._active_ev.set()
-        lag = max(0.0, (sent_at - scheduled_at) * 1000)
-        if lag > self.max_lag_ms:
-            self.max_lag_ms = lag
-        item = self.active[(idx // 2) % len(self.active)]
-        kind = "webhook" if idx % 2 == 0 else "task.updated"
+        self.max_lag_ms = max(self.max_lag_ms, max(0.0, (sent_at - scheduled_at) * 1000))
+        item, kind = self.active[(idx // 2) % len(self.active)], "webhook" if idx % 2 == 0 else "task.updated"
         ok, err = False, ""
         try:
             if kind == "webhook":
-                frame = signed_webhook_frame(
-                    SYNTH_SECRET, f"conc-{self.tag}-{idx}", int(item["number"]), str(item["head"]), idx
-                )
+                frame = signed_webhook_frame(SYNTH_SECRET, f"conc-{self.tag}-{idx}", int(item["number"]), str(item["head"]), idx)
                 writer = None
                 try:
                     async with asyncio.timeout(30.0):
@@ -475,9 +391,7 @@ class ArrivalDriver:
                         with suppress(OSError):
                             await writer.wait_closed()
             else:
-                res = await asyncio.to_thread(
-                    call_sock, self.sock, "task.updated", str(item["task"]), priority=(idx % 5) + 1
-                )
+                res = await asyncio.to_thread(call_sock, self.sock, "task.updated", str(item["task"]), priority=(idx % 5) + 1)
                 ok = isinstance(res, dict) and "seq" in res and "refused" not in res
                 err = "" if ok else f"sock: {res!r}"[:120]
         except (OSError, TimeoutError) as exc:
@@ -489,27 +403,21 @@ class ArrivalDriver:
                 self.completed += 1
             else:
                 self.errors += 1
-            self.samples.append(
-                ArrivalSample(kind, scheduled_at, sent_at, done_at, (done_at - sent_at) * 1000, ok, backlog, err)
-            )
+            self.samples.append(ArrivalSample(kind, scheduled_at, sent_at, done_at, (done_at - sent_at) * 1000, ok, backlog, err))
 
     async def _async_run(self) -> None:
-        self._loop = asyncio.get_running_loop()
-        self._nudge_q = asyncio.Queue()
-        self._started_at = time.perf_counter()
-        period = 1.0 / max(self.rate_hz, 0.1)
-        next_at = self._started_at
-        tasks: set[asyncio.Task[None]] = set()
+        self._loop, self._nudge_q = asyncio.get_running_loop(), asyncio.Queue()
+        self._started_at = next_at = time.perf_counter()
+        period, tasks = 1.0 / max(self.rate_hz, 0.1), set()
 
         def dispatch(sched_at: float) -> None:
             nonlocal tasks
             tasks = {t for t in tasks if not t.done()}
             self.scheduled += 1
-            if len(tasks) >= self.max_in_flight:
+            if len(tasks) >= MAX_IN_FLIGHT:
                 self.skipped += 1
                 return
-            idx = self._seq
-            self._seq += 1
+            idx, self._seq = self._seq, self._seq + 1
             tasks.add(asyncio.create_task(self._send_one(idx, sched_at)))
 
         while not self._stop.is_set():
@@ -518,9 +426,8 @@ class ArrivalDriver:
                 dispatch(next_at)
                 next_at += period
                 continue
-            wait = min(next_at - now, 0.05)
             try:
-                await asyncio.wait_for(self._nudge_q.get(), timeout=wait)
+                await asyncio.wait_for(self._nudge_q.get(), timeout=min(next_at - now, 0.05))
                 if not self._stop.is_set():
                     dispatch(time.perf_counter())
             except TimeoutError:
@@ -553,12 +460,8 @@ class CDP(asyncio.Protocol):
     def _dispatch(self, msg: dict[str, Any]) -> None:
         if (mid := msg.get("id")) is not None:
             key: int | str = mid
-        elif msg.get("method") == "Page.lifecycleEvent" and (p := msg.get("params", {})).get("name") in (
-            "DOMContentLoaded",
-            "load",
-        ):
-            key = f"life:{p['loaderId']}"
-            self._events.add(key)
+        elif msg.get("method") == "Page.lifecycleEvent" and (p := msg.get("params", {})).get("name") in ("DOMContentLoaded", "load"):
+            self._events.add(key := f"life:{p['loaderId']}")
         else:
             return
         if (fut := self._pending.pop(key, None)) and not fut.done():
@@ -592,27 +495,24 @@ class CDP(asyncio.Protocol):
 
     async def wait_dom(self, loader_id: str) -> None:
         key = f"life:{loader_id}"
-        if key in self._events:
-            return
-        if self._closed:
-            raise EOFError("CDP closed")
-        await self._pending.setdefault(key, asyncio.get_running_loop().create_future())
+        if key not in self._events:
+            if self._closed:
+                raise EOFError("CDP closed")
+            await self._pending.setdefault(key, asyncio.get_running_loop().create_future())
 
     async def evaluate(self, expression: str, session: str) -> object:
-        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
-        reply = await self.call("Runtime.evaluate", params, session)
+        reply = await self.call("Runtime.evaluate", {"expression": expression, "awaitPromise": True, "returnByValue": True}, session)
         if details := reply.get("exceptionDetails"):
             raise RuntimeError(details.get("exception", {}).get("description") or details.get("text", "eval failed"))
         return reply["result"].get("value")
 
 
 class ChromeDashboard:
-    """Headless Chrome CDP driver measuring fresh-context dashboard load to first meaningful rendered screen."""
+    """Headless Chrome CDP runner measuring fresh-context dashboard load to first meaningful rendered screen."""
 
     def __init__(self, binary: str, profile: Path) -> None:
         self.binary, self.profile = binary, profile
-        self._loop = asyncio.new_event_loop()
-        self._ready = threading.Event()
+        self._loop, self._ready = asyncio.new_event_loop(), threading.Event()
         self._init_err: BaseException | None = None
         self._cdp: CDP | None = None
         self._proc: asyncio.subprocess.Process | None = None
@@ -638,17 +538,9 @@ class ChromeDashboard:
 
     async def _start(self) -> None:
         flags = (
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--no-first-run",
-            "--hide-scrollbars",
-            "--use-mock-keychain",
-            "--no-proxy-server",
-            f"--user-data-dir={self.profile}",
-            "--remote-debugging-pipe",
-            "--window-size=1280,900",
+            "--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-first-run",
+            "--hide-scrollbars", "--use-mock-keychain", "--no-proxy-server", f"--user-data-dir={self.profile}",
+            "--remote-debugging-pipe", "--window-size=1280,900",
         )
         (to_r, to_w), (from_r, from_w) = os.pipe(), os.pipe()
         argv = (sys.executable, "-IS", "-c", REMAP, str(to_r), str(from_w), self.binary, *flags)
@@ -659,12 +551,8 @@ class ChromeDashboard:
         os.close(to_r)
         os.close(from_w)
         self._cdp = CDP()
-        for fd, mode, connect in (
-            (from_r, "rb", self._loop.connect_read_pipe),
-            (to_w, "wb", self._loop.connect_write_pipe),
-        ):
-            stream = os.fdopen(fd, mode, buffering=0)
-            transport, _ = await connect(lambda: self._cdp, stream)
+        for fd, mode, connect in ((from_r, "rb", self._loop.connect_read_pipe), (to_w, "wb", self._loop.connect_write_pipe)):
+            transport, _ = await connect(lambda: self._cdp, os.fdopen(fd, mode, buffering=0))
             self._closables.append(transport)
 
     async def _shutdown(self) -> None:
@@ -681,21 +569,16 @@ class ChromeDashboard:
                 await asyncio.wait_for(self._proc.wait(), timeout=5.0)
 
     def render_once(self, url: str, marker: str, phase: str, timeout: float = 30.0) -> IntervalSample:
-        fut = asyncio.run_coroutine_threadsafe(self._render(url, marker, phase, timeout), self._loop)
-        return fut.result(timeout=timeout + 10.0)
+        return asyncio.run_coroutine_threadsafe(self._render(url, marker, phase, timeout), self._loop).result(timeout + 10.0)
 
     async def _render(self, url: str, marker: str, phase: str, timeout: float) -> IntervalSample:
         assert self._cdp is not None
-        ctx_id = ""
-        t0 = time.perf_counter()
+        ctx_id, t0 = "", time.perf_counter()
         try:
             async with asyncio.timeout(timeout):
-                ctx = await self._cdp.call("Target.createBrowserContext", {"disposeOnDetach": True})
-                ctx_id = ctx["browserContextId"]
-                target = await self._cdp.call("Target.createTarget", {"url": "about:blank", "browserContextId": ctx_id})
-                sess = (
-                    await self._cdp.call("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True})
-                )["sessionId"]
+                ctx_id = (await self._cdp.call("Target.createBrowserContext", {"disposeOnDetach": True}))["browserContextId"]
+                tid = (await self._cdp.call("Target.createTarget", {"url": "about:blank", "browserContextId": ctx_id}))["targetId"]
+                sess = (await self._cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
                 await self._cdp.call("Page.enable", session=sess)
                 await self._cdp.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=sess)
                 await self._cdp.call("Network.enable", session=sess)
@@ -706,33 +589,21 @@ class ChromeDashboard:
                     raise RuntimeError(f"navigate failed: {nav_err}")
                 await self._cdp.wait_dom(nav["loaderId"])
                 js = f"""new Promise((resolve) => {{
-                  const deadline = performance.now() + {int(timeout * 1000)};
-                  const marker = {json.dumps(marker)};
-                  const check = () => {{
-                    const screen = document.getElementById('screen');
-                    const nav = document.getElementById('navigation');
-                    const conn = document.getElementById('connection');
-                    const head = document.getElementById('page-heading');
-                    const txt = (screen?.innerText || '').trim();
-                    const rect = screen?.getBoundingClientRect();
-                    const ok = Boolean(
-                      conn && conn.textContent.includes('Connected')
-                      && nav && nav.children.length > 0
-                      && head && head.textContent.trim().length > 0
-                      && rect && rect.width > 0 && rect.height > 0
-                      && txt.includes(marker)
-                    );
-                    if (ok) {{
-                      requestAnimationFrame(() => resolve({{ok: true, len: txt.length}}));
-                      return;
+                  const dl = performance.now() + {int(timeout * 1000)}, marker = {json.dumps(marker)};
+                  const tick = () => {{
+                    const sc = document.getElementById('screen'), nav = document.getElementById('navigation');
+                    const conn = document.getElementById('connection'), head = document.getElementById('page-heading');
+                    const txt = (sc?.innerText || '').trim(), r = sc?.getBoundingClientRect();
+                    if (conn?.textContent.includes('Connected') && nav?.children.length > 0 && head?.textContent.trim()
+                        && r && r.width > 0 && r.height > 0 && txt.includes(marker)) {{
+                      return requestAnimationFrame(() => resolve({{ok: true, len: txt.length}}));
                     }}
-                    if (performance.now() > deadline) {{
-                      resolve({{ok: false, conn: conn?.textContent?.trim() || '', head: head?.textContent?.trim() || '', preview: txt.slice(0, 120)}});
-                      return;
+                    if (performance.now() > dl) {{
+                      return resolve({{ok: false, conn: conn?.textContent?.trim() || '', preview: txt.slice(0, 120)}});
                     }}
-                    requestAnimationFrame(check);
+                    requestAnimationFrame(tick);
                   }};
-                  check();
+                  tick();
                 }})"""
                 res = await self._cdp.evaluate(js, sess)
                 t1 = time.perf_counter()
@@ -760,18 +631,15 @@ def run_ccu_show_subject(ccu: Path, env: Mapping[str, str], ask_id: str, phase: 
         t1 = time.perf_counter()
         if r.returncode != 0:
             return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, r.stderr.strip()[-160:] or f"rc={r.returncode}")
-        data = json.loads(r.stdout)
-        if data.get("id") != ask_id:
-            return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, f"unexpected subject: {data.get('id')!r}")
+        if (got := json.loads(r.stdout).get("id")) != ask_id:
+            return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, f"unexpected subject: {got!r}")
         return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, True)
     except Exception as exc:
         t1 = time.perf_counter()
         return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, f"{type(exc).__name__}: {exc}"[:160])
 
 
-def run_ccu_show_summary(
-    ccu: Path, env: Mapping[str, str], expected_tokens: Sequence[str], phase: str
-) -> IntervalSample:
+def run_ccu_show_summary(ccu: Path, env: Mapping[str, str], tokens: Sequence[str], phase: str) -> IntervalSample:
     t0 = time.perf_counter()
     try:
         r = subprocess.run([ccu, "show"], env=env, capture_output=True, text=True, timeout=30.0)
@@ -779,7 +647,7 @@ def run_ccu_show_summary(
         if r.returncode != 0:
             return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, r.stderr.strip()[-160:] or f"rc={r.returncode}")
         out = r.stdout.strip()
-        if not out or not any(tok in out for tok in expected_tokens):
+        if not out or not any(tok in out for tok in tokens):
             return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, f"missing expected work: {out[:100]!r}")
         return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, True)
     except Exception as exc:
@@ -788,26 +656,15 @@ def run_ccu_show_summary(
 
 
 def classify_paused_reader(
-    *,
-    during_start: float,
-    during_end: float,
-    during_ms: float,
-    during_title: str | None,
-    after_title: str | None,
-    writer_start: float,
-    released_at: float,
-    writer_done: float,
-    before_title: str,
-    after_expected: str,
-    error: str = "",
+    *, during_start: float, during_end: float, during_ms: float, during_title: str | None, after_title: str | None,
+    writer_start: float, released_at: float, writer_done: float, before_title: str, after_expected: str, error: str = "",
 ) -> dict[str, Any]:
     if error:
         return {"verdict": "error", "error": error, "during_ms": during_ms}
     overlapped = during_start < released_at and writer_start < during_end
     before_release = during_end < released_at
-    saw_before = during_title == before_title
+    saw_before, saw_after = during_title == before_title, after_title == after_expected
     saw_uncommitted = during_title == after_expected and during_end < writer_done
-    saw_after = after_title == after_expected
     if not overlapped:
         verdict = "no_overlap"
     elif saw_uncommitted:
@@ -819,15 +676,10 @@ def classify_paused_reader(
     else:
         verdict = "stale_or_mismatch"
     return {
-        "verdict": verdict,
-        "overlapped_pause": overlapped,
-        "completed_before_release": before_release,
-        "saw_last_committed_during_pause": saw_before,
-        "saw_uncommitted_during_pause": saw_uncommitted,
-        "saw_new_state_after_commit": saw_after,
-        "during_ms": during_ms,
-        "during_title": during_title,
-        "after_title": after_title,
+        "verdict": verdict, "overlapped_pause": overlapped, "completed_before_release": before_release,
+        "saw_last_committed_during_pause": saw_before, "saw_uncommitted_during_pause": saw_uncommitted,
+        "saw_new_state_after_commit": saw_after, "during_ms": during_ms,
+        "during_title": during_title, "after_title": after_title,
     }
 
 
@@ -850,6 +702,8 @@ def run_paused_writer_probe(
 
     def read_http() -> tuple[float, float, float, str | None, str]:
         t0 = time.perf_counter()
+        if not token:
+            return t0, t0, 0.0, None, "dashboard token unavailable"
         try:
             code, body = perf.web("GET", f"/api/item/{ask_id}", token=token)
             t1 = time.perf_counter()
@@ -860,31 +714,26 @@ def run_paused_writer_probe(
             t1 = time.perf_counter()
             return t0, t1, (t1 - t0) * 1000, None, f"{type(exc).__name__}: {exc}"[:120]
 
-    base_reply = call_sock(sock, "ask.title", ask_id, title=BEFORE_TITLE)
-    if not isinstance(base_reply, dict) or "seq" not in base_reply:
-        return {"status": "error", "verdict": "error", "error": f"baseline ask.title failed: {base_reply!r}"}
-    _, _, _, pre_cli, pre_cli_err = read_cli()
-    _, _, _, pre_http, pre_http_err = read_http()
-    if pre_cli_err or pre_http_err or pre_cli != BEFORE_TITLE or pre_http != BEFORE_TITLE:
-        return {
-            "status": "error",
-            "verdict": "error",
-            "error": f"baseline mismatch: cli={pre_cli!r}({pre_cli_err}) http={pre_http!r}({pre_http_err})",
-        }
+    base = call_sock(sock, "ask.title", ask_id, title=BEFORE_TITLE)
+    if not isinstance(base, dict) or "seq" not in base:
+        return {"status": "error", "verdict": "error", "error": f"baseline ask.title failed: {base!r}"}
+    _, _, _, pre_c, pre_ce = read_cli()
+    _, _, _, pre_h, pre_he = read_http()
+    if pre_ce or pre_he or pre_c != BEFORE_TITLE or pre_h != BEFORE_TITLE:
+        return {"status": "error", "verdict": "error", "error": f"baseline mismatch: cli={pre_c!r}({pre_ce}) http={pre_h!r}({pre_he})"}
 
     blocker = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
     writer_out: dict[str, Any] = {}
-    released_at = 0.0
     cli_during: dict[str, Any] = {}
     http_during: dict[str, Any] = {}
+    released_at = 0.0
     try:
         blocker.execute("begin immediate")
         writer_start = time.perf_counter()
 
         def do_write() -> None:
-            reply = call_sock(sock, "ask.title", ask_id, title=AFTER_TITLE, timeout=30.0)
+            writer_out["reply"] = call_sock(sock, "ask.title", ask_id, title=AFTER_TITLE, timeout=30.0)
             writer_out["done"] = time.perf_counter()
-            writer_out["reply"] = reply
 
         w_thread = threading.Thread(target=do_write, daemon=True)
         w_thread.start()
@@ -893,32 +742,20 @@ def run_paused_writer_probe(
 
         def release() -> None:
             nonlocal released_at
-            rem = (writer_start + pause_ms / 1000.0) - time.perf_counter()
-            if rem > 0:
+            if (rem := (writer_start + pause_ms / 1000.0) - time.perf_counter()) > 0:
                 time.sleep(rem)
             released_at = time.perf_counter()
-            with suppress(sqlite3.Error):
-                blocker.execute("rollback")
-            with suppress(sqlite3.Error):
-                blocker.close()
+            for fn in (lambda: blocker.execute("rollback"), blocker.close):
+                with suppress(sqlite3.Error):
+                    fn()
 
-        rel_thread = threading.Thread(target=release, daemon=True)
-        rel_thread.start()
-
-        def probe_cli() -> None:
-            cli_during["got"] = read_cli()
-
-        def probe_http() -> None:
-            http_during["got"] = read_http()
-
-        t_cli = threading.Thread(target=probe_cli, daemon=True)
-        t_http = threading.Thread(target=probe_http, daemon=True)
-        t_cli.start()
-        t_http.start()
-        t_cli.join(timeout=35.0)
-        t_http.join(timeout=35.0)
-        rel_thread.join(timeout=35.0)
-        w_thread.join(timeout=35.0)
+        rel = threading.Thread(target=release, daemon=True)
+        t_cli = threading.Thread(target=lambda: cli_during.__setitem__("got", read_cli()), daemon=True)
+        t_http = threading.Thread(target=lambda: http_during.__setitem__("got", read_http()), daemon=True)
+        for th in (rel, t_cli, t_http):
+            th.start()
+        for th in (t_cli, t_http, rel, w_thread):
+            th.join(timeout=35.0)
     finally:
         with suppress(sqlite3.Error):
             if blocker.in_transaction:
@@ -926,76 +763,42 @@ def run_paused_writer_probe(
         with suppress(sqlite3.Error):
             blocker.close()
 
-    writer_reply = writer_out.get("reply")
-    writer_done = float(writer_out.get("done") or 0.0)
+    writer_reply, writer_done = writer_out.get("reply"), float(writer_out.get("done") or 0.0)
     writer_ok = isinstance(writer_reply, dict) and "seq" in writer_reply
-    _, _, post_cli_ms, post_cli_title, post_cli_err = read_cli()
-    _, _, post_http_ms, post_http_title, post_http_err = read_http()
+    _, _, post_c_ms, post_c_t, post_ce = read_cli()
+    _, _, post_h_ms, post_h_t, post_he = read_http()
 
-    def finish_reader(
-        got: tuple[float, float, float, str | None, str] | None, post_t: str | None, post_ms: float, post_err: str
-    ) -> dict[str, Any]:
+    def finish(got: tuple[float, float, float, str | None, str] | None, post_t: str | None, post_ms: float, post_e: str) -> dict[str, Any]:
         if got is None:
             return {"verdict": "error", "error": "reader timed out"}
         s, e, ms, title, err = got
-        res = classify_paused_reader(
-            during_start=s,
-            during_end=e,
-            during_ms=ms,
-            during_title=title,
-            after_title=post_t,
-            writer_start=writer_start,
-            released_at=released_at,
-            writer_done=writer_done,
-            before_title=BEFORE_TITLE,
-            after_expected=AFTER_TITLE,
-            error=err or post_err,
-        )
-        return res | {"after_ms": post_ms}
+        return classify_paused_reader(
+            during_start=s, during_end=e, during_ms=ms, during_title=title, after_title=post_t,
+            writer_start=writer_start, released_at=released_at, writer_done=writer_done,
+            before_title=BEFORE_TITLE, after_expected=AFTER_TITLE, error=err or post_e,
+        ) | {"after_ms": post_ms}
 
-    r_cli = finish_reader(cli_during.get("got"), post_cli_title, post_cli_ms, post_cli_err)
-    r_http = finish_reader(http_during.get("got"), post_http_title, post_http_ms, post_http_err)
+    r_cli, r_http = finish(cli_during.get("got"), post_c_t, post_c_ms, post_ce), finish(http_during.get("got"), post_h_t, post_h_ms, post_he)
     verdicts = (r_cli["verdict"], r_http["verdict"])
-    if not writer_ok:
-        overall = "writer_failed"
-    elif not writer_paused:
-        overall = "no_overlap"
-    elif all(v == "pass_non_blocking" for v in verdicts):
-        overall = "pass_non_blocking"
-    elif "uncommitted_leak" in verdicts:
-        overall = "uncommitted_leak"
-    elif "queued_behind_writer" in verdicts:
-        overall = "queued_behind_writer"
-    elif "no_overlap" in verdicts:
-        overall = "no_overlap"
-    elif "error" in verdicts:
-        overall = "error"
-    else:
-        overall = "slow_non_blocking"
+    overall = (
+        "writer_failed" if not writer_ok else "no_overlap" if not writer_paused
+        else "pass_non_blocking" if all(v == "pass_non_blocking" for v in verdicts)
+        else next((v for v in ("uncommitted_leak", "queued_behind_writer", "no_overlap", "error") if v in verdicts), "slow_non_blocking")
+    )
     return {
         "status": "ok" if writer_ok and writer_paused and "error" not in verdicts else "error",
-        "verdict": overall,
-        "pause_target_ms": pause_ms,
+        "verdict": overall, "pause_target_ms": pause_ms,
         "pause_actual_ms": (released_at - writer_start) * 1000 if released_at else 0.0,
         "writer_ms": (writer_done - writer_start) * 1000 if writer_done else 0.0,
-        "writer_paused": writer_paused,
-        "writer_ok": writer_ok,
-        "ccu_show": r_cli,
-        "dashboard_api": r_http,
+        "writer_paused": writer_paused, "writer_ok": writer_ok, "ccu_show": r_cli, "dashboard_api": r_http,
     }
 
 
 def surface_block(
-    samples: Sequence[IntervalSample],
-    arrivals: Sequence[ArrivalSample],
-    db_delta: int,
-    *,
-    require_overlap: bool = True,
+    samples: Sequence[IntervalSample], arrivals: Sequence[ArrivalSample], db_delta: int, *, require_overlap: bool = True
 ) -> dict[str, Any]:
-    cold = [s.ms for s in samples if s.ok and s.phase == "cold"]
-    warm = [s.ms for s in samples if s.ok and s.phase == "warm"]
-    all_ok = [s.ms for s in samples if s.ok]
-    errs = [s.error for s in samples if not s.ok]
+    cold, warm = [s.ms for s in samples if s.ok and s.phase == "cold"], [s.ms for s in samples if s.ok and s.phase == "warm"]
+    all_ok, errs = [s.ms for s in samples if s.ok], [s.error for s in samples if not s.ok]
     ov = compute_overlap(samples, arrivals) | {"db_events_committed_during_reads": db_delta} if require_overlap else None
     if not all_ok or not cold or not warm:
         status = "error" if errs else "missing"
@@ -1006,73 +809,52 @@ def surface_block(
     else:
         status = "ok"
     return {
-        "status": status,
-        "cold": stats(cold),
-        "warm": stats(warm),
-        "all": stats(all_ok),
-        "errors": errs[:10],
-        "error_count": len(errs),
-        **({"overlap": ov} if ov is not None else {}),
+        "status": status, "cold": stats(cold), "warm": stats(warm), "all": stats(all_ok),
+        "errors": errs[:10], "error_count": len(errs), **({"overlap": ov} if ov is not None else {}),
     }
 
 
 def measure_concurrent(
-    ccu: Path,
-    fix: Path,
-    *,
-    apply_save: Mapping[str, Any] | None = None,
-    scale: float = 1.0,
-    arrival_hz: float = DEFAULT_ARRIVAL_HZ,
-    duration_s: float = DEFAULT_DURATION_S,
-    pause_ms: float = DEFAULT_PAUSE_MS,
-    target_ref: str = "",
-    target_sha: str = "",
-    workflow_sha: str = "",
+    ccu: Path, fix: Path, *, apply_save: Mapping[str, Any] | None = None, scale: float = 1.0,
+    arrival_hz: float = DEFAULT_ARRIVAL_HZ, duration_s: float = DEFAULT_DURATION_S, pause_ms: float = DEFAULT_PAUSE_MS,
+    target_ref: str = "", target_sha: str = "", workflow_sha: str = "",
 ) -> dict[str, Any]:
     perf = load_perf()
     meta = json.loads(meta_path(fix).read_text())
     active = meta["active"]
     ask0, lane0, dec_id, dec_title = active[0]["ask"], active[0]["lane"], meta["decision"], meta["decision_title"]
-    expected_summary_tokens = (dec_id, dec_title, lane0, ask0)
+    summary_tokens = (dec_id, dec_title, lane0, ask0)
     chrome_bin = find_chrome()
 
-    startup_samples: list[IntervalSample] = []
-    subj_samples: list[IntervalSample] = []
-    sum_samples: list[IntervalSample] = []
-    dash_samples: list[IntervalSample] = []
-    all_arrivals: list[ArrivalSample] = []
+    startup_s: list[IntervalSample] = []
+    subj_s: list[IntervalSample] = []
+    sum_s: list[IntervalSample] = []
+    dash_s: list[IntervalSample] = []
+    arrivals: list[ArrivalSample] = []
     arrivals_summary: dict[str, Any] = {}
     paused_result: dict[str, Any] = {"status": "missing", "verdict": "missing"}
     unavailable: dict[str, str] = {}
     procs: list[subprocess.Popen[bytes]] = []
     chrome: ChromeDashboard | None = None
     stub_calls: list[str] = []
-    build = ""
-    read_seq_delta = 0
+    build, read_seq_delta = "", 0
 
     with tempfile.TemporaryDirectory(prefix="ccu-conc-") as tmp:
         root = Path(tmp)
         (stubs := root / "stubs").mkdir()
         stub_log = root / "stubs.log"
-        inert_body = '#!/bin/sh\nprintf \'%s %s\\n\' "$(basename "$0")" "$*" >> "$CONCURRENT_STUB_LOG"\nexit 1\n'
-        for name, body in [
-            ("cc-slack", STUB_SLACK),
-            ("gh", STUB_GH),
-            *((n, inert_body) for n in perf.STUBS if n != "gh"),
-        ]:
+        inert = '#!/bin/sh\nprintf \'%s %s\\n\' "$(basename "$0")" "$*" >> "$CONCURRENT_STUB_LOG"\nexit 1\n'
+        for name, body in [("cc-slack", STUB_SLACK), ("gh", STUB_GH), *((n, inert) for n in perf.STUBS if n != "gh")]:
             (stub := stubs / name).write_text(body)
             stub.chmod(0o755)
         (home := root / "state" / "cc-unichat").mkdir(parents=True)
-        db_path = home / "log.db"
-        shutil.copy(fix, db_path)
+        shutil.copy(fix, db_path := home / "log.db")
         (home / "config.toml").write_text(perf.CONFIG)
-        sec = home / "webhook-secret"
-        sec.write_bytes(SYNTH_SECRET)
+        (sec := home / "webhook-secret").write_bytes(SYNTH_SECRET)
         sec.chmod(0o600)
         sock, closed = home / "ccu.sock", "http://127.0.0.1:9"
         env = {"PATH": f"{stubs}:{ccu.parent}:/usr/bin:/bin", "HOME": str(root), "LANG": "C.UTF-8"}
-        env |= {"XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config")}
-        env |= {"CONCURRENT_STUB_LOG": str(stub_log)}
+        env |= {"XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"), "CONCURRENT_STUB_LOG": str(stub_log)}
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
         build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True).stdout.strip()
 
@@ -1081,7 +863,6 @@ def measure_concurrent(
                 chrome = ChromeDashboard(chrome_bin, root / "chrome-profile")
             except Exception as exc:
                 unavailable["dashboard_render"] = f"chrome unavailable: {exc}"
-                chrome = None
         else:
             unavailable["dashboard_render"] = "chrome binary not found"
 
@@ -1102,90 +883,76 @@ def measure_concurrent(
                     raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
                 r = subprocess.run([ccu, "show", ask0], env=env, capture_output=True, text=True, timeout=30.0)
                 if r.returncode == 0:
-                    try:
+                    with suppress(json.JSONDecodeError):
                         if json.loads(r.stdout).get("id") == ask0:
                             break
-                    except json.JSONDecodeError:
-                        pass
                 if time.perf_counter() > deadline:
                     raise RuntimeError(f"daemon never answered usable ccu show: {r.stderr.strip()[-200:]}")
                 time.sleep(0.01)
             t1 = time.perf_counter()
-            startup_samples.append(IntervalSample(phase, t0, t1, (t1 - t0) * 1000, True))
-            port_deadline = time.perf_counter() + 20.0
-            while time.perf_counter() < port_deadline:
-                if listening(perf.PORT) and listening(WEBHOOK_PORT):
-                    break
+            startup_s.append(IntervalSample(phase, t0, t1, (t1 - t0) * 1000, True))
+            port_dl = time.perf_counter() + 20.0
+            while time.perf_counter() < port_dl and not (listening(perf.PORT) and listening(WEBHOOK_PORT)):
                 time.sleep(0.02)
             return proc
 
         try:
-            proc: subprocess.Popen[bytes] | None = None
-            dash_url = f"http://127.0.0.1:{perf.PORT}/#/queue"
+            proc, dash_url = None, f"http://127.0.0.1:{perf.PORT}/#/queue"
             for i in range(COLD_STARTS):
                 proc = start_daemon("cold" if i == 0 else "warm")
                 if not listening(WEBHOOK_PORT):
                     unavailable["arriving_events"] = f"webhook port {WEBHOOK_PORT} not listening"
                 if not listening(perf.PORT):
                     unavailable["dashboard_render"] = f"dashboard port {perf.PORT} not listening"
-                cold_driver = ArrivalDriver(sock, active, rate_hz=arrival_hz, tag=f"cold-{i}")
-                seq_c0 = db_max_seq(db_path)
-                cold_driver.start()
-                cold_driver.wait_active(timeout=5.0)
-                cold_driver.nudge()
-                subj_samples.append(run_ccu_show_subject(ccu, env, ask0, "cold"))
-                cold_driver.nudge()
-                sum_samples.append(run_ccu_show_summary(ccu, env, expected_summary_tokens, "cold"))
+                cdrv, seq_c0 = ArrivalDriver(sock, active, rate_hz=arrival_hz, tag=f"cold-{i}"), db_max_seq(db_path)
+                cdrv.start()
+                cdrv.wait_active(timeout=5.0)
+                cdrv.nudge()
+                subj_s.append(run_ccu_show_subject(ccu, env, ask0, "cold"))
+                cdrv.nudge()
+                sum_s.append(run_ccu_show_summary(ccu, env, summary_tokens, "cold"))
                 if chrome is not None and "dashboard_render" not in unavailable:
-                    cold_driver.nudge()
-                    dash_samples.append(chrome.render_once(dash_url, dec_title, "cold"))
-                cold_driver.stop()
+                    cdrv.nudge()
+                    dash_s.append(chrome.render_once(dash_url, dec_title, "cold"))
+                cdrv.stop()
                 read_seq_delta += max(0, db_max_seq(db_path) - seq_c0)
-                all_arrivals.extend(cold_driver.samples)
+                arrivals.extend(cdrv.samples)
                 if i < COLD_STARTS - 1:
                     stop_proc(proc)
                     proc = None
 
-            assert proc is not None
-            token = re.search(rb'name="ccu-token" content="([^"]+)"', perf.web("GET", "/")[1])[1].decode()
+            token = ""
+            if listening(perf.PORT):
+                if m := re.search(rb'name="ccu-token" content="([^"]+)"', perf.web("GET", "/")[1]):
+                    token = m[1].decode()
 
-            warm_driver = ArrivalDriver(sock, active, rate_hz=arrival_hz, tag="warm")
-            seq_w0 = db_max_seq(db_path)
-            warm_driver.start()
-            warm_driver.wait_active(timeout=5.0)
+            wdrv, seq_w0 = ArrivalDriver(sock, active, rate_hz=arrival_hz, tag="warm"), db_max_seq(db_path)
+            wdrv.start()
+            wdrv.wait_active(timeout=5.0)
             stop_warm = time.perf_counter() + duration_s
 
-            def subj_worker() -> None:
+            def loop_into(fn: Any, out: list[IntervalSample]) -> None:
                 while time.perf_counter() < stop_warm:
-                    subj_samples.append(run_ccu_show_subject(ccu, env, ask0, "warm"))
-
-            def sum_worker() -> None:
-                while time.perf_counter() < stop_warm:
-                    sum_samples.append(run_ccu_show_summary(ccu, env, expected_summary_tokens, "warm"))
-
-            def dash_worker() -> None:
-                assert chrome is not None
-                while time.perf_counter() < stop_warm:
-                    dash_samples.append(chrome.render_once(dash_url, dec_title, "warm"))
+                    out.append(fn())
 
             workers = [
-                threading.Thread(target=subj_worker, daemon=True),
-                threading.Thread(target=sum_worker, daemon=True),
+                threading.Thread(target=loop_into, args=(lambda: run_ccu_show_subject(ccu, env, ask0, "warm"), subj_s), daemon=True),
+                threading.Thread(target=loop_into, args=(lambda: run_ccu_show_summary(ccu, env, summary_tokens, "warm"), sum_s), daemon=True),
             ]
             if chrome is not None and "dashboard_render" not in unavailable:
-                workers.append(threading.Thread(target=dash_worker, daemon=True))
+                workers.append(threading.Thread(target=loop_into, args=(lambda: chrome.render_once(dash_url, dec_title, "warm"), dash_s), daemon=True))
             for w in workers:
                 w.start()
             for w in workers:
                 w.join(timeout=duration_s + 60.0)
-            warm_driver.stop()
-            warm_seq_delta = max(0, db_max_seq(db_path) - seq_w0)
-            read_seq_delta += warm_seq_delta
-            all_arrivals.extend(warm_driver.samples)
-            arrivals_summary = warm_driver.summary(warm_seq_delta)
+            wdrv.stop()
+            warm_delta = max(0, db_max_seq(db_path) - seq_w0)
+            read_seq_delta += warm_delta
+            arrivals.extend(wdrv.samples)
+            arrivals_summary = wdrv.summary(warm_delta)
 
-            drain_until = time.perf_counter() + 15.0
-            while time.perf_counter() < drain_until:
+            drain_dl = time.perf_counter() + 15.0
+            while time.perf_counter() < drain_dl:
                 with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as db:
                     if db.execute("select count(*) from outbox where kind = 'change.grade'").fetchone()[0] == 0:
                         break
@@ -1200,39 +967,25 @@ def measure_concurrent(
             for p in procs:
                 stop_proc(p)
 
-    unavail_dash = {
-        "status": "unavailable",
-        "error": unavailable.get("dashboard_render", ""),
-        "cold": stats([]),
-        "warm": stats([]),
-        "all": stats([]),
-    }
     dash_block = (
-        unavail_dash
+        {"status": "unavailable", "error": unavailable["dashboard_render"], "cold": stats([]), "warm": stats([]), "all": stats([])}
         if "dashboard_render" in unavailable
-        else surface_block(dash_samples, all_arrivals, read_seq_delta, require_overlap=True)
+        else surface_block(dash_s, arrivals, read_seq_delta, require_overlap=True)
     )
     surfaces = {
         "event_apply_save": dict(apply_save) if apply_save is not None else {"status": "missing"},
-        "startup_to_first_usable_read": surface_block(startup_samples, (), 0, require_overlap=False),
-        "ccu_show_subject": surface_block(subj_samples, all_arrivals, read_seq_delta, require_overlap=True),
-        "ccu_show_summary": surface_block(sum_samples, all_arrivals, read_seq_delta, require_overlap=True),
+        "startup_to_first_usable_read": surface_block(startup_s, (), 0, require_overlap=False),
+        "ccu_show_subject": surface_block(subj_s, arrivals, read_seq_delta, require_overlap=True),
+        "ccu_show_summary": surface_block(sum_s, arrivals, read_seq_delta, require_overlap=True),
         "dashboard_render": dash_block,
     }
     arr_extra = {"unavailable": unavailable["arriving_events"]} if "arriving_events" in unavailable else {}
     return {
-        "build": build,
-        "scale": scale,
-        "workflow_pin": workflow_sha,
-        "target_ref": target_ref,
-        "target_sha": target_sha,
+        "build": build, "scale": scale, "workflow_pin": workflow_sha, "target_ref": target_ref, "target_sha": target_sha,
         "isolated_netns": isolated(),
         "fixture": {k: meta[k] for k in ("history_events", "saved_subjects", "active_subjects", "decision")},
-        "arriving_events": arrivals_summary | arr_extra,
-        "surfaces": surfaces,
-        "paused_writer": paused_result,
-        "unavailable_surfaces": unavailable,
-        "stub_calls_sample": stub_calls,
+        "arriving_events": arrivals_summary | arr_extra, "surfaces": surfaces, "paused_writer": paused_result,
+        "unavailable_surfaces": unavailable, "stub_calls_sample": stub_calls,
     }
 
 
@@ -1244,8 +997,7 @@ def validate_report(report: Mapping[str, Any]) -> list[str]:
         if not isinstance(entry, Mapping):
             issues.append(f"{name}: missing")
             continue
-        status = entry.get("status", "missing")
-        if status != "ok":
+        if (status := entry.get("status", "missing")) != "ok":
             detail = entry.get("error") or (entry.get("errors") or [""])[0]
             issues.append(f"{name}: {status}" + (f" ({detail})" if detail else ""))
             continue
@@ -1284,11 +1036,9 @@ def grade_report(report: Mapping[str, Any]) -> list[str]:
         if ov["wall_max_ms"] >= perf.EVENT_MAX_MS:
             failures.append(f"event_apply_save wall max {ov['wall_max_ms']:.2f} ms >= {perf.EVENT_MAX_MS:g} ms")
     for name in READ_SURFACES:
-        entry = surfaces.get(name) or {}
-        if entry.get("status") == "ok":
+        if (entry := surfaces.get(name) or {}).get("status") == "ok":
             for bucket in ("cold", "warm"):
-                b = entry.get(bucket) or {}
-                if b.get("misses_over_100ms", 0) > 0:
+                if (b := entry.get(bucket) or {}).get("misses_over_100ms", 0) > 0:
                     failures.append(f"{name}.{bucket}: {b['misses_over_100ms']}/{b['n']} misses > 100 ms (max {b['max_ms']:.1f} ms)")
     pw = report.get("paused_writer") or {}
     if pw.get("status") == "ok" and pw.get("verdict") != "pass_non_blocking":
@@ -1312,34 +1062,19 @@ def format_report(report: Mapping[str, Any]) -> list[str]:
     lines = [
         f"Concurrent eval: scale={report.get('scale')}x  build={report.get('build', '')}",
         f"  workflow_pin={w_pin}  target_ref={t_ref}  target_sha={t_sha}  isolated_netns={iso}",
-        (
-            f"  fixture: events={fx.get('history_events', 0):,}  saved_subjects={fx.get('saved_subjects', 0):,}"
-            f"  active_subjects={fx.get('active_subjects', 0)}"
-        ),
-        (
-            f"{'surface':30} {'split':5} {'status':11} {'n':>4} {'med ms':>8} {'p99 ms':>8}"
-            f" {'max ms':>8} {'>100m':>5}  overlap"
-        ),
+        f"  fixture: events={fx.get('history_events', 0):,}  saved_subjects={fx.get('saved_subjects', 0):,}  active_subjects={fx.get('active_subjects', 0)}",
+        f"{'surface':30} {'split':5} {'status':11} {'n':>4} {'med ms':>8} {'p99 ms':>8} {'max ms':>8} {'>100m':>5}  overlap",
     ]
     for name in ALL_SURFACES:
         entry = (report.get("surfaces") or {}).get(name) or {"status": "missing"}
-        status = str(entry.get("status", "missing"))
-        ov = entry.get("overlap")
-        ov_s = (
-            f"{ov['overlapping_reads']}/{ov['total_reads']} ({ov['overlap_ratio']:.0%},"
-            f" db+{ov['db_events_committed_during_reads']})"
-            if ov
-            else "-"
-        )
+        status, ov = str(entry.get("status", "missing")), entry.get("overlap")
+        ov_s = f"{ov['overlapping_reads']}/{ov['total_reads']} ({ov['overlap_ratio']:.0%}, db+{ov['db_events_committed_during_reads']})" if ov else "-"
         if status in ("unavailable", "missing", "disk_limited"):
-            row = f"{name:30} {'-':5} {status:11} {'-':>4} {'-':>8} {'-':>8} {'-':>8} {'-':>5}  {entry.get('error', '')}"
-            lines.append(row.rstrip())
+            lines.append(f"{name:30} {'-':5} {status:11} {'-':>4} {'-':>8} {'-':>8} {'-':>8} {'-':>5}  {entry.get('error', '')}".rstrip())
             continue
         for split in ("cold", "warm"):
-            tail = ov_s if split == "warm" else ""
-            lines.append(f"{name:30} {split:5} {status:11} {fmt_bucket(entry.get(split) or {})}  {tail}".rstrip())
-    arr = report.get("arriving_events") or {}
-    ack = arr.get("ack") or {}
+            lines.append(f"{name:30} {split:5} {status:11} {fmt_bucket(entry.get(split) or {})}  {ov_s if split == 'warm' else ''}".rstrip())
+    arr, ack = report.get("arriving_events") or {}, (report.get("arriving_events") or {}).get("ack") or {}
     lines.append(
         f"arriving_events: target={arr.get('target_rate_hz', 0):.1f}Hz sent={arr.get('sent_rate_hz', 0):.1f}Hz "
         f"done={arr.get('completed_rate_hz', 0):.1f}Hz n={arr.get('completed', 0)}/{arr.get('scheduled', 0)} "
@@ -1348,21 +1083,12 @@ def format_report(report: Mapping[str, Any]) -> list[str]:
         f"ack(med/p99/max)={ack.get('median_ms') or 0:.1f}/{ack.get('p99_ms') or 0:.1f}/{ack.get('max_ms') or 0:.1f}ms"
     )
     pw = report.get("paused_writer") or {}
-    cli_pw, http_pw = pw.get("ccu_show") or {}, pw.get("dashboard_api") or {}
-    cli_s = (
-        f"{cli_pw.get('verdict')}({cli_pw.get('during_ms', 0):.1f}ms,"
-        f" before={cli_pw.get('saw_last_committed_during_pause')},"
-        f" after={cli_pw.get('saw_new_state_after_commit')})"
-    )
-    http_s = (
-        f"{http_pw.get('verdict')}({http_pw.get('during_ms', 0):.1f}ms,"
-        f" before={http_pw.get('saw_last_committed_during_pause')},"
-        f" after={http_pw.get('saw_new_state_after_commit')})"
-    )
+    c_pw, h_pw = pw.get("ccu_show") or {}, pw.get("dashboard_api") or {}
+    c_s = f"{c_pw.get('verdict')}({c_pw.get('during_ms', 0):.1f}ms, before={c_pw.get('saw_last_committed_during_pause')}, after={c_pw.get('saw_new_state_after_commit')})"
+    h_s = f"{h_pw.get('verdict')}({h_pw.get('during_ms', 0):.1f}ms, before={h_pw.get('saw_last_committed_during_pause')}, after={h_pw.get('saw_new_state_after_commit')})"
     lines.append(
         f"paused_writer: status={pw.get('status')} verdict={pw.get('verdict')} "
-        f"pause={pw.get('pause_actual_ms', 0):.1f}ms writer={pw.get('writer_ms', 0):.1f}ms "
-        f"ccu_show={cli_s} dashboard_api={http_s}"
+        f"pause={pw.get('pause_actual_ms', 0):.1f}ms writer={pw.get('writer_ms', 0):.1f}ms ccu_show={c_s} dashboard_api={h_s}"
     )
     val, gate = validate_report(report), grade_report(report)
     lines.append(f"VALIDITY: {'PASS' if not val else 'FAIL: ' + '; '.join(val)}")
@@ -1382,17 +1108,15 @@ def main() -> None:
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--out", type=Path, required=True)
     ms = sub.add_parser("measure")
-    ms.add_argument("--ccu", type=Path, required=True)
-    ms.add_argument("--fixture", type=Path, required=True)
-    ms.add_argument("--out", type=Path, required=True)
+    for flag in ("--ccu", "--fixture", "--out"):
+        ms.add_argument(flag, type=Path, required=True)
     ms.add_argument("--apply-save", type=Path, default=None)
     ms.add_argument("--scale", type=float, default=1.0)
     ms.add_argument("--arrival-hz", type=float, default=DEFAULT_ARRIVAL_HZ)
     ms.add_argument("--duration-s", type=float, default=DEFAULT_DURATION_S)
     ms.add_argument("--pause-ms", type=float, default=DEFAULT_PAUSE_MS)
-    ms.add_argument("--target-ref", default="")
-    ms.add_argument("--target-sha", default="")
-    ms.add_argument("--workflow-sha", default="")
+    for flag in ("--target-ref", "--target-sha", "--workflow-sha"):
+        ms.add_argument(flag, default="")
     ms.add_argument("--no-isolate", action="store_true")
     ms.add_argument("--check", action="store_true")
     rp = sub.add_parser("report")
@@ -1402,8 +1126,7 @@ def main() -> None:
     a = parser.parse_args()
     match a.command:
         case "fixture":
-            meta = build_fixture(a.out, a.scale)
-            print(json.dumps(meta))
+            print(json.dumps(build_fixture(a.out, a.scale)))
         case "apply-save":
             got = measure_apply_save(a.scale, rounds=a.rounds, workdir=a.workdir)
             a.out.write_text(json.dumps(got, indent=1))
@@ -1414,27 +1137,18 @@ def main() -> None:
                 ensure_isolated(sys.argv)
             ap_data = json.loads(a.apply_save.read_text()) if a.apply_save and a.apply_save.is_file() else None
             report = measure_concurrent(
-                a.ccu.absolute(),
-                a.fixture.absolute(),
-                apply_save=ap_data,
-                scale=a.scale,
-                arrival_hz=a.arrival_hz,
-                duration_s=a.duration_s,
-                pause_ms=a.pause_ms,
-                target_ref=a.target_ref,
-                target_sha=a.target_sha,
-                workflow_sha=a.workflow_sha,
+                a.ccu.absolute(), a.fixture.absolute(), apply_save=ap_data, scale=a.scale,
+                arrival_hz=a.arrival_hz, duration_s=a.duration_s, pause_ms=a.pause_ms,
+                target_ref=a.target_ref, target_sha=a.target_sha, workflow_sha=a.workflow_sha,
             )
             a.out.write_text(json.dumps(report, indent=1))
             print(*format_report(report), sep="\n")
-            issues = grade_report(report) if a.check else validate_report(report)
-            if issues:
+            if issues := (grade_report(report) if a.check else validate_report(report)):
                 sys.exit(f"failed: {'; '.join(issues)}")
         case "report":
             report = json.loads(a.path.read_text())
             print(*format_report(report), sep="\n")
-            issues = grade_report(report) if a.check else validate_report(report)
-            if issues:
+            if issues := (grade_report(report) if a.check else validate_report(report)):
                 sys.exit(f"failed: {'; '.join(issues)}")
 
 

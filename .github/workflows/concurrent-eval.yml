@@ -4,7 +4,7 @@ on:
   push:
     paths:
       - cc_unichat/**
-      - evals/concurrent.py
+      - evals/concurrent_reads.py
       - evals/perf.py
       - .github/workflows/concurrent-eval.yml
       - pyproject.toml
@@ -97,17 +97,17 @@ jobs:
             out="$RUNNER_TEMP/concurrent-$scale.txt"
             : > "$out"
             rc=0
-            "$RUNNER_TEMP/target-env/bin/python" evals/concurrent.py apply-save \
+            "$RUNNER_TEMP/target-env/bin/python" evals/concurrent_reads.py apply-save \
               --scale "$scale" --workdir "$RUNNER_TEMP" --out "$ap" >> "$out" 2>&1 || rc=$?
             if [ "$rc" != 0 ]; then
               echo "scale ${scale}x: apply-save failed (exit $rc)" >> "$out"
               failed=1
             fi
             rc=0
-            "$RUNNER_TEMP/target-env/bin/python" evals/concurrent.py fixture \
+            "$RUNNER_TEMP/target-env/bin/python" evals/concurrent_reads.py fixture \
               "$fix" --scale "$scale" >> "$out" 2>&1 || rc=$?
             if [ "$rc" = 0 ]; then
-              python3 evals/concurrent.py measure \
+              python3 evals/concurrent_reads.py measure \
                 --ccu "$RUNNER_TEMP/target-env/bin/ccu" \
                 --fixture "$fix" \
                 --apply-save "$ap" \

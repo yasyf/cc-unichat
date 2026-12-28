@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 def load_concurrent():
-    spec = importlib.util.spec_from_file_location("concurrent_eval", Path(__file__).parent.parent / "evals" / "concurrent.py")
+    spec = importlib.util.spec_from_file_location("concurrent_reads_eval", Path(__file__).parent.parent / "evals" / "concurrent_reads.py")
     assert spec and spec.loader
     spec.loader.exec_module(mod := importlib.util.module_from_spec(spec))
     return mod
