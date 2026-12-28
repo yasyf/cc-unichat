@@ -106,64 +106,157 @@ FALLBACK_TIMING_OBSERVER_JS = """
 })();
 """
 
-# Eval-only browser observer: measures real drive click -> first useful painted screen across host + srcdoc iframe.
+# Measures click -> useful first painted viewport (no auto-scroll) and separate trial viewport/clipping state.
 EVAL_OBSERVER_JS = """
 (() => {
-  const visible = (el) => {
+  const rectOverlap = (a, b) => {
+    const left = Math.max(a.left, b.left);
+    const right = Math.min(a.right, b.right);
+    const top = Math.max(a.top, b.top);
+    const bottom = Math.min(a.bottom, b.bottom);
+    const width = Math.max(0, right - left);
+    const height = Math.max(0, bottom - top);
+    return { left, top, right, bottom, width, height, intersects: width > 0 && height > 0 };
+  };
+  const viewportRect = () => ({ left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight });
+  const isRendered = (el) => {
     if (!el || !el.isConnected || !el.getClientRects().length) return false;
     const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none" && s.opacity !== "0";
   };
+  const visibleClipRect = (el, bounds) => {
+    if (!isRendered(el)) return null;
+    const b = el.getBoundingClientRect();
+    let cur = rectOverlap({ left: b.left, top: b.top, right: b.right, bottom: b.bottom }, bounds);
+    if (!cur.intersects) return null;
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      const ps = getComputedStyle(p);
+      const clipX = /^(?:hidden|clip|scroll|auto)$/.test(ps.overflowX || "");
+      const clipY = /^(?:hidden|clip|scroll|auto)$/.test(ps.overflowY || "");
+      if (clipX || clipY) {
+        const pr = p.getBoundingClientRect();
+        cur = rectOverlap(cur, {
+          left: clipX ? pr.left : cur.left,
+          right: clipX ? pr.right : cur.right,
+          top: clipY ? pr.top : cur.top,
+          bottom: clipY ? pr.bottom : cur.bottom,
+        });
+        if (!cur.intersects) return null;
+      }
+    }
+    return cur;
+  };
+  const isPlaceholder = (text) => /^(?:loading|opening|private preview)\\b/i.test(text);
+  const toPlainRect = (r) => ({
+    left: r.left,
+    top: r.top,
+    right: r.right,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  });
 
   if (window !== window.top) {
-    let sent = false;
-    const meaningfulContent = () => {
-      const liveRegions = Array.from(document.querySelectorAll("[aria-live]")).filter(visible);
+    let sentReady = false;
+    const collectTrial = () => {
+      const vp = viewportRect();
+      const liveRegions = Array.from(document.querySelectorAll("[aria-live]")).filter(isRendered);
       const scopes = liveRegions.length ? liveRegions : [document.body];
-      let textChars = 0, svgCount = 0;
+      const contentRects = [];
+      let clippedTextChars = 0, clippedSvgCount = 0;
+      let rawTextChars = 0, rawSvgCount = 0;
       for (const root of scopes) {
         if (!root) continue;
-        for (const svg of root.querySelectorAll("svg, canvas, img")) {
-          if (!visible(svg)) continue;
-          const r = svg.getBoundingClientRect();
-          if (r.width >= 20 && r.height >= 10) svgCount += 1;
+        for (const vis of root.querySelectorAll("svg, canvas, img")) {
+          if (!isRendered(vis)) continue;
+          const vr = vis.getBoundingClientRect();
+          if (vr.width >= 20 && vr.height >= 10) rawSvgCount += 1;
+          const cr = visibleClipRect(vis, vp);
+          if (!cr || cr.width < 20 || cr.height < 10) continue;
+          clippedSvgCount += 1;
+          contentRects.push({ ...toPlainRect(cr), kind: "visual", chars: 0 });
         }
-        const clone = root.cloneNode(true);
-        for (const el of clone.querySelectorAll("button, summary, input, select, textarea, script, style")) el.remove();
-        const text = (clone.textContent || "").replace(/\\s+/g, " ").trim();
-        if (text && !/^loading\\b/i.test(text)) textChars = Math.max(textChars, text.length);
+        if (typeof document.createTreeWalker === "function" && typeof document.createRange === "function") {
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const parent = node.parentElement;
+            if (!parent || parent.closest("button, summary, input, select, textarea, script, style")) continue;
+            if (!isRendered(parent)) continue;
+            const text = (node.nodeValue || "").replace(/\\s+/g, " ").trim();
+            if (!text || isPlaceholder(text)) continue;
+            rawTextChars += text.length;
+            const parentClip = visibleClipRect(parent, vp);
+            if (!parentClip) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rr = range.getBoundingClientRect();
+            const cr = rectOverlap({ left: rr.left, top: rr.top, right: rr.right, bottom: rr.bottom }, parentClip);
+            if (!cr.intersects || cr.width < 8 || cr.height < 6) continue;
+            clippedTextChars += text.length;
+            contentRects.push({ ...toPlainRect(cr), kind: "text", chars: text.length });
+          }
+        } else {
+          for (const el of root.querySelectorAll("p, div, span, li, td, figcaption, dd, blockquote, pre")) {
+            if (el.closest("button, summary, input, select, textarea, script, style")) continue;
+            if (el.querySelector("p, div, li, td, button, svg, canvas, img")) continue;
+            if (!isRendered(el)) continue;
+            const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+            if (!text || isPlaceholder(text)) continue;
+            rawTextChars += text.length;
+            const cr = visibleClipRect(el, vp);
+            if (!cr || cr.width < 8 || cr.height < 6) continue;
+            clippedTextChars += text.length;
+            contentRects.push({ ...toPlainRect(cr), kind: "text", chars: text.length });
+          }
+        }
       }
-      return { ok: textChars >= 10 || svgCount > 0, textChars, svgCount };
+      const controlRects = [];
+      let rawControls = 0;
+      for (const el of document.querySelectorAll("button, input, select, textarea, summary, [role='button']")) {
+        if (el.disabled || !isRendered(el)) continue;
+        rawControls += 1;
+        const cr = visibleClipRect(el, vp);
+        if (!cr || cr.width < 16 || cr.height < 12) continue;
+        controlRects.push(toPlainRect(cr));
+      }
+      return {
+        hasContent: clippedTextChars >= 10 || clippedSvgCount > 0,
+        hasControl: controlRects.length > 0,
+        unclippedHasContent: rawTextChars >= 10 || rawSvgCount > 0,
+        unclippedHasControl: rawControls > 0,
+        textChars: clippedTextChars,
+        svgCount: clippedSvgCount,
+        contentRects,
+        controlRects,
+        frameWidth: vp.right,
+        frameHeight: vp.bottom,
+        openedMs: Number(document.documentElement.dataset.openedMs) || null,
+      };
     };
-    const usableControl = () =>
-      Array.from(document.querySelectorAll("button, input, select, textarea, summary, [role='button']")).some(
-        (el) => !el.disabled && visible(el)
-      );
+
+    window.addEventListener("message", (event) => {
+      if (event.source !== window.parent || !event.data || event.data.type !== "ccu-eval:measure-trial") return;
+      requestAnimationFrame(() => {
+        window.parent.postMessage({ type: "ccu-eval:trial-measured", ...collectTrial() }, "*");
+      });
+    });
+
     const tick = () => {
-      if (sent) return;
+      if (sentReady) return;
       if (document.documentElement.dataset.kitState === "failed") {
-        sent = true;
+        sentReady = true;
         window.parent.postMessage(
-          { type: "ccu-eval:useful-paint", failed: document.documentElement.dataset.kitError || "failed" },
+          { type: "ccu-eval:trial-ready", failed: document.documentElement.dataset.kitError || "failed" },
           "*"
         );
         return;
       }
-      const content = meaningfulContent();
-      if (content.ok && usableControl()) {
-        sent = true;
+      const snap = collectTrial();
+      if (snap.unclippedHasContent && snap.unclippedHasControl) {
+        sentReady = true;
         requestAnimationFrame(() => {
-          window.parent.postMessage(
-            {
-              type: "ccu-eval:useful-paint",
-              hasControl: true,
-              hasContent: true,
-              textChars: content.textChars,
-              svgCount: content.svgCount,
-              openedMs: Number(document.documentElement.dataset.openedMs) || null,
-            },
-            "*"
-          );
+          window.parent.postMessage({ type: "ccu-eval:trial-ready", ...collectTrial() }, "*");
         });
         return;
       }
@@ -173,18 +266,174 @@ EVAL_OBSERVER_JS = """
     return;
   }
 
+  const inspectFirstViewport = (expectedTitle) => {
+    const vp = viewportRect();
+    const content = document.getElementById("decision-content");
+    const empty = {
+      rightQuestion: false,
+      meaningfulInfo: false,
+      infoSources: [],
+      infoTextChars: 0,
+      scrollY: Math.round(window.scrollY || 0),
+    };
+    if (!content || content.querySelector(".error-state")) return empty;
+    const titleEl = content.querySelector(".decision-title:not(.approval-title)");
+    const titleText = titleEl ? (titleEl.textContent || "").trim() : "";
+    const titleClip = titleEl ? visibleClipRect(titleEl, vp) : null;
+    if (!titleClip || titleText !== expectedTitle) return empty;
+    const infoSelectors = [
+      ["story", ".decision-lead .pb-story-beat p"],
+      ["story_step", ".decision-lead .pb-step-body p"],
+      ["summary", ".decision-lead .pb-prose p, .decision-lead .pb-prose li"],
+      ["glance", ".decision-glance .decision-glance-row p"],
+      ["recommendation", ".decision-recommendation .recommendation-reason"],
+      ["option", ".options-section .option-btn:not([disabled]) .option-label"],
+      ["consequence", ".options-section .option-consequence"],
+      ["explanation", ".decision-explanation"],
+      ["evidence", ".evidence-table tbody td, .decision-blocks .pb-prose p"],
+    ];
+    const sources = new Set();
+    let nonOptionChars = 0, totalChars = 0, visibleOptions = 0;
+    for (const [kind, sel] of infoSelectors) {
+      for (const el of content.querySelectorAll(sel)) {
+        const cr = visibleClipRect(el, vp);
+        if (!cr || cr.width < 10 || cr.height < 8) continue;
+        const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+        if (!text || isPlaceholder(text) || text === expectedTitle) continue;
+        sources.add(kind);
+        totalChars += text.length;
+        if (kind === "option") visibleOptions += 1;
+        else nonOptionChars += text.length;
+      }
+    }
+    return {
+      rightQuestion: true,
+      meaningfulInfo: nonOptionChars >= 12 || (visibleOptions >= 2 && totalChars >= 10),
+      infoSources: Array.from(sources),
+      infoTextChars: totalChars,
+      scrollY: Math.round(window.scrollY || 0),
+    };
+  };
+
+  const evaluateTrialViewport = (iframe, frameData) => {
+    const vp = viewportRect();
+    const trialSection = document.querySelector("#decision-content .decision-trial");
+    const trialTopY = trialSection && isRendered(trialSection)
+      ? Math.round(trialSection.getBoundingClientRect().top * 10) / 10
+      : null;
+    const headingEl = trialSection
+      ? trialSection.querySelector(".decision-trial-head, .pb-block-title")
+      : null;
+    const headingClip = headingEl ? visibleClipRect(headingEl, vp) : null;
+    const headingInFirstViewport = Boolean(headingClip && headingClip.height >= 8);
+
+    const fr = iframe.getBoundingClientRect();
+    const cs = getComputedStyle(iframe);
+    const contentBox = {
+      left: fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0),
+      top: fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0),
+      right: fr.right - (parseFloat(cs.borderRightWidth) || 0) - (parseFloat(cs.paddingRight) || 0),
+      bottom: fr.bottom - (parseFloat(cs.borderBottomWidth) || 0) - (parseFloat(cs.paddingBottom) || 0),
+    };
+    const frameClip = visibleClipRect(iframe, vp);
+    const visibleFrameBox = frameClip ? rectOverlap(frameClip, contentBox) : null;
+    const iframeIntersectsFirstViewport = Boolean(
+      visibleFrameBox && visibleFrameBox.intersects && visibleFrameBox.width >= 10 && visibleFrameBox.height >= 10
+    );
+
+    let visibleContentChars = 0, visibleVisuals = 0, usableControlInFirstViewport = false;
+    if (visibleFrameBox && visibleFrameBox.intersects) {
+      for (const r of frameData.contentRects || []) {
+        const mapped = {
+          left: contentBox.left + r.left,
+          top: contentBox.top + r.top,
+          right: contentBox.left + r.right,
+          bottom: contentBox.top + r.bottom,
+        };
+        const hit = rectOverlap(mapped, visibleFrameBox);
+        if (r.kind === "visual") {
+          if (hit.intersects && hit.width >= 20 && hit.height >= 10) visibleVisuals += 1;
+        } else if (hit.intersects && hit.width >= 10 && hit.height >= 8) {
+          visibleContentChars += Number(r.chars) || 0;
+        }
+      }
+      for (const r of frameData.controlRects || []) {
+        const mapped = {
+          left: contentBox.left + r.left,
+          top: contentBox.top + r.top,
+          right: contentBox.left + r.right,
+          bottom: contentBox.top + r.bottom,
+        };
+        const hit = rectOverlap(mapped, visibleFrameBox);
+        if (hit.intersects && hit.width >= 16 && hit.height >= 12) {
+          usableControlInFirstViewport = true;
+          break;
+        }
+      }
+    }
+    const usableContentInFirstViewport = visibleContentChars >= 10 || visibleVisuals > 0;
+    const inFirstViewport = usableContentInFirstViewport && usableControlInFirstViewport;
+    return {
+      ready: Boolean(frameData.unclippedHasContent && frameData.unclippedHasControl),
+      usableContentReady: Boolean(frameData.unclippedHasContent),
+      usableControlReady: Boolean(frameData.unclippedHasControl),
+      placement: inFirstViewport ? "in_first_viewport" : "below_fold",
+      belowFold: !inFirstViewport,
+      headingInFirstViewport,
+      iframeIntersectsFirstViewport,
+      usableContentInFirstViewport,
+      usableControlInFirstViewport,
+      visibleContentChars,
+      visibleVisuals,
+      trialTopY,
+      iframeTopY: Math.round(fr.top * 10) / 10,
+      viewportHeight: Math.round(vp.bottom),
+      scrollY: Math.round(window.scrollY || 0),
+    };
+  };
+
   let run = null;
+  const finishIfReady = () => {
+    const cur = run;
+    if (!cur || cur.done || cur.error) return;
+    if (cur.usefulPaintMs !== null && cur.trialViewport !== null) cur.done = true;
+  };
+
   window.addEventListener("message", (event) => {
-    if (!run || !event.data || event.data.type !== "ccu-eval:useful-paint") return;
+    const cur = run;
+    if (!cur || !event.data) return;
+    if (event.data.type !== "ccu-eval:trial-ready" && event.data.type !== "ccu-eval:trial-measured") return;
     const frames = Array.from(document.querySelectorAll("iframe.pb-custom-frame"));
     const match = frames.find((f) => f.isConnected && f.contentWindow === event.source);
     if (!match) return;
     if (event.data.failed) {
-      run.error = String(event.data.failed);
-      run.done = true;
+      cur.error = String(event.data.failed);
+      cur.done = true;
       return;
     }
-    run.frameInfo = event.data;
+    const elapsed = cur.clickAt !== null ? performance.now() - cur.clickAt : null;
+    cur.frameInfo = event.data;
+    if (event.data.type === "ccu-eval:trial-ready" && cur.trialReadyMs === null && elapsed !== null) {
+      cur.trialReadyMs = elapsed;
+    }
+    if (event.data.type === "ccu-eval:trial-measured") {
+      if (cur.trialReadyMs === null && event.data.unclippedHasContent && event.data.unclippedHasControl) {
+        cur.trialReadyMs = cur.kitReadyMs !== null ? cur.kitReadyMs : elapsed;
+      }
+      cur.trialViewport = evaluateTrialViewport(match, event.data);
+      if (cur.usefulPaintMs === null && cur.questionMs !== null && cur.trialViewport.usableContentInFirstViewport) {
+        cur.usefulPaintMs = elapsed;
+        const prevSources = (cur.firstViewport && cur.firstViewport.infoSources) || [];
+        cur.firstViewport = {
+          ...(cur.firstViewport || {}),
+          rightQuestion: true,
+          meaningfulInfo: true,
+          infoSources: Array.from(new Set([...prevSources, "trial_content"])),
+          scrollY: Math.round(window.scrollY || 0),
+        };
+      }
+      finishIfReady();
+    }
   });
 
   const poll = () => {
@@ -192,12 +441,28 @@ EVAL_OBSERVER_JS = """
     if (!cur || cur.done) return;
     if (cur.clickAt !== null) {
       const elapsed = performance.now() - cur.clickAt;
-      const titleEl = document.querySelector("#decision-content .decision-title:not(.approval-title)");
-      const rightQ = Boolean(titleEl && visible(titleEl) && titleEl.textContent.trim() === cur.expectedTitle);
-      if (rightQ && cur.questionMs === null) cur.questionMs = elapsed;
+      const fv = inspectFirstViewport(cur.expectedTitle);
+      if (fv.rightQuestion && cur.questionMs === null) cur.questionMs = elapsed;
+      if (fv.rightQuestion && fv.meaningfulInfo && !cur.usefulPaintScheduled && cur.usefulPaintMs === null) {
+        cur.usefulPaintScheduled = true;
+        requestAnimationFrame(() => {
+          if (!run || run !== cur || cur.usefulPaintMs !== null) return;
+          const painted = inspectFirstViewport(cur.expectedTitle);
+          if (painted.rightQuestion && painted.meaningfulInfo) {
+            cur.usefulPaintMs = performance.now() - cur.clickAt;
+            cur.firstViewport = painted;
+            finishIfReady();
+          } else {
+            cur.usefulPaintScheduled = false;
+          }
+        });
+      }
       const nativeBtn = document.querySelector("#decision-content .options-section .option-btn:not([disabled])");
-      if (rightQ && visible(nativeBtn) && cur.nativeControlMs === null) cur.nativeControlMs = elapsed;
-      const frames = Array.from(document.querySelectorAll("iframe.pb-custom-frame")).filter(visible);
+      if (fv.rightQuestion && isRendered(nativeBtn) && cur.nativeControlMs === null) {
+        cur.nativeControlMs = elapsed;
+        cur.nativeControlInFirstViewport = Boolean(visibleClipRect(nativeBtn, viewportRect()));
+      }
+      const frames = Array.from(document.querySelectorAll("iframe.pb-custom-frame")).filter(isRendered);
       for (const f of frames) {
         if (f.dataset.kitState === "failed") {
           cur.error = f.dataset.kitError || "failed";
@@ -205,15 +470,16 @@ EVAL_OBSERVER_JS = """
           return;
         }
       }
-      if (rightQ && frames.length && frames.every((f) => f.dataset.kitState === "ready") && cur.kitReadyMs === null) {
-        cur.kitReadyMs = elapsed;
-      }
-      if (cur.questionMs !== null && cur.nativeControlMs !== null && cur.frameInfo && cur.usefulPaintMs === null) {
-        cur.usefulPaintMs = elapsed;
-      }
-      if (cur.usefulPaintMs !== null && cur.kitReadyMs !== null) {
-        cur.done = true;
-        return;
+      if (fv.rightQuestion && frames.length && frames.every((f) => f.dataset.kitState === "ready")) {
+        if (cur.kitReadyMs === null) cur.kitReadyMs = elapsed;
+        if (!cur.measureRequested) {
+          cur.measureRequested = true;
+          requestAnimationFrame(() => {
+            if (!run || run !== cur || cur.done) return;
+            const target = frames.find((f) => f.isConnected && f.contentWindow);
+            if (target) target.contentWindow.postMessage({ type: "ccu-eval:measure-trial" }, "*");
+          });
+        }
       }
     }
     requestAnimationFrame(poll);
@@ -226,8 +492,14 @@ EVAL_OBSERVER_JS = """
         clickAt: null,
         questionMs: null,
         nativeControlMs: null,
+        nativeControlInFirstViewport: false,
         kitReadyMs: null,
+        trialReadyMs: null,
         usefulPaintMs: null,
+        usefulPaintScheduled: false,
+        measureRequested: false,
+        firstViewport: null,
+        trialViewport: null,
         frameInfo: null,
         error: null,
         done: false,
@@ -510,22 +782,37 @@ def summarize_samples(samples: list[dict[str, Any]], *, warm_goal_ms: float = WA
             if not group:
                 continue
             useful = [float(s["timing_ms"]["drive_click_to_useful_paint"]) for s in group]
+            trial_ready = [
+                float(s["timing_ms"]["drive_click_to_trial_ready"])
+                for s in group
+                if s["timing_ms"].get("drive_click_to_trial_ready") is not None
+            ]
             kit = [
                 float(s["timing_ms"]["drive_click_to_kit_ready"])
                 for s in group
-                if s["timing_ms"]["drive_click_to_kit_ready"] is not None
+                if s["timing_ms"].get("drive_click_to_kit_ready") is not None
             ]
             click_bytes = [int(s["transfer"]["drive_click"]["wire_bytes"]) for s in group]
             total_bytes = [int(s["transfer"]["total_load"]["wire_bytes"]) for s in group]
             cached = [int(s["transfer"]["total_load"]["cached_requests"]) for s in group]
+            trial_states = [s["trial"] for s in group if isinstance(s.get("trial"), dict)]
             row: dict[str, Any] = {
                 "sample_count": len(group),
                 "median_useful_paint_ms": round(float(statistics.median(useful)), 2),
+                "median_trial_ready_ms": round(float(statistics.median(trial_ready)), 2) if trial_ready else None,
                 "median_kit_ready_ms": round(float(statistics.median(kit)), 2) if kit else None,
                 "median_drive_click_wire_bytes": round(float(statistics.median(click_bytes))),
                 "median_total_wire_bytes": round(float(statistics.median(total_bytes))),
                 "median_cached_requests": round(float(statistics.median(cached)), 2),
             }
+            if trial_states:
+                in_vp = sum(1 for t in trial_states if not t.get("below_fold"))
+                below = sum(1 for t in trial_states if t.get("below_fold"))
+                row |= {
+                    "trial_in_first_viewport_count": in_vp,
+                    "trial_below_fold_count": below,
+                    "trial_placement": "in_first_viewport" if below == 0 else "below_fold" if in_vp == 0 else "mixed",
+                }
             if load == "warm":
                 med = row["median_useful_paint_ms"]
                 row |= {
@@ -592,8 +879,27 @@ def _measure_drive_click(
     )
 
     frame_info = snap.get("frameInfo") or {}
+    first_vp = snap.get("firstViewport") or {}
+    trial_vp = snap.get("trialViewport") or {}
     marks = shell_res.get("marks") or {}
     kit_ready_ms = round(float(snap["kitReadyMs"]), 2) if snap.get("kitReadyMs") is not None else None
+    trial_ready_ms = round(float(snap["trialReadyMs"]), 2) if snap.get("trialReadyMs") is not None else None
+    native_ms = round(float(snap["nativeControlMs"]), 2) if snap.get("nativeControlMs") is not None else None
+    trial_report = {
+        "ready": bool(trial_vp.get("ready")),
+        "usable_content_ready": bool(trial_vp.get("usableContentReady")),
+        "usable_control_ready": bool(trial_vp.get("usableControlReady")),
+        "placement": str(trial_vp.get("placement") or "below_fold"),
+        "below_fold": bool(trial_vp.get("belowFold", True)),
+        "heading_in_first_viewport": bool(trial_vp.get("headingInFirstViewport")),
+        "iframe_intersects_first_viewport": bool(trial_vp.get("iframeIntersectsFirstViewport")),
+        "usable_content_in_first_viewport": bool(trial_vp.get("usableContentInFirstViewport")),
+        "usable_control_in_first_viewport": bool(trial_vp.get("usableControlInFirstViewport")),
+        "trial_top_y": trial_vp.get("trialTopY"),
+        "iframe_top_y": trial_vp.get("iframeTopY"),
+        "viewport_height": trial_vp.get("viewportHeight", viewport["height"]),
+        "scroll_y": trial_vp.get("scrollY", 0),
+    }
     sample = {
         "viewport": viewport_label,
         "width": viewport["width"],
@@ -601,15 +907,29 @@ def _measure_drive_click(
         "load": load,
         "sample_index": sample_index,
         "entry": "drive_switcher_click",
-        "right_question": snap["questionMs"] is not None,
-        "useful_trial_content": bool(frame_info.get("hasContent")),
-        "usable_trial_control": bool(frame_info.get("hasControl")),
-        "native_control_ready": snap["nativeControlMs"] is not None,
+        "right_question": bool(first_vp.get("rightQuestion")),
+        "useful_first_viewport": bool(first_vp.get("rightQuestion") and first_vp.get("meaningfulInfo")),
+        "first_viewport": {
+            "right_question": bool(first_vp.get("rightQuestion")),
+            "meaningful_info": bool(first_vp.get("meaningfulInfo")),
+            "info_sources": list(first_vp.get("infoSources") or []),
+            "info_text_chars": int(first_vp.get("infoTextChars") or 0),
+            "scroll_y": int(first_vp.get("scrollY") or 0),
+            "auto_scrolled": False,
+        },
+        "trial_ready": trial_report["ready"],
+        "trial_below_fold": trial_report["below_fold"],
+        "usable_trial_content_in_first_viewport": trial_report["usable_content_in_first_viewport"],
+        "usable_trial_control_in_first_viewport": trial_report["usable_control_in_first_viewport"],
+        "trial": trial_report,
+        "native_control_ready": native_ms is not None,
+        "native_control_in_first_viewport": bool(snap.get("nativeControlInFirstViewport")),
         "timing_ms": {
             "drive_click_to_question": round(float(snap["questionMs"]), 2),
-            "drive_click_to_native_control": round(float(snap["nativeControlMs"]), 2),
-            "drive_click_to_kit_ready": kit_ready_ms,
             "drive_click_to_useful_paint": round(float(snap["usefulPaintMs"]), 2),
+            "drive_click_to_trial_ready": trial_ready_ms,
+            "drive_click_to_kit_ready": kit_ready_ms,
+            "drive_click_to_native_control": native_ms,
             "applet_internal_opened_ms": frame_info.get("openedMs"),
             "shell_nav_milestones": {
                 f"{k}_ms": round(float(marks[k]), 2)
