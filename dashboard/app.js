@@ -1,0 +1,1523 @@
+import { renderBlocks } from "./page-blocks.js";
+
+(() => {
+  "use strict";
+
+  const el = {
+    driveName: document.getElementById("drive-name"),
+    driveState: document.getElementById("drive-state"),
+    driveWaiting: document.getElementById("drive-waiting"),
+    switcherField: document.querySelector(".switcher-field"),
+    driveSwitcher: document.getElementById("drive-switcher"),
+    driveSwitcherText: document.getElementById("drive-switcher-text"),
+    driveSwitcherMenu: document.getElementById("drive-switcher-menu"),
+    refreshBtn: document.getElementById("refresh-btn"),
+    statusBanner: document.getElementById("status-banner"),
+    decisionContent: document.getElementById("decision-content"),
+    waitingCard: document.getElementById("waiting-card"),
+    waitingCount: document.getElementById("waiting-count"),
+    waitingList: document.getElementById("waiting-list"),
+    contextCard: document.getElementById("context-card"),
+    contextSpend: document.getElementById("context-spend"),
+    contextBody: document.getElementById("context-body"),
+  };
+
+  const summaryMod = window.DriveSummary;
+
+  const AUTO_ADVANCE_GUARD_MS = 500;
+
+  const state = {
+    drives: [],
+    drivesLoading: true,
+    drivesError: null,
+    selectedDriveId: null,
+    switcherOpen: false,
+    showOlderDrives: false,
+    driveData: null,
+    driveLoading: false,
+    driveError: null,
+    rowOrder: [],
+    selectedDecisionId: null,
+    inFlightSubmit: null,
+    optionGuardDecisionId: null,
+    optionGuardUntil: 0,
+    optionGuardTimer: null,
+    pendingRetry: null,
+    notice: null,
+    drivesListSeq: 0,
+    driveFetchSeq: 0,
+    driveAbort: null,
+  };
+
+  function clearOptionGuard() {
+    if (state.optionGuardTimer !== null) {
+      clearTimeout(state.optionGuardTimer);
+      state.optionGuardTimer = null;
+    }
+    state.optionGuardDecisionId = null;
+    state.optionGuardUntil = 0;
+  }
+
+  function isOptionGuarded(decision) {
+    return Boolean(
+      decision &&
+        state.optionGuardDecisionId === decision.id &&
+        Date.now() < state.optionGuardUntil
+    );
+  }
+
+  function armOptionGuard(decisionId) {
+    clearOptionGuard();
+    if (!decisionId) return;
+    state.optionGuardDecisionId = decisionId;
+    state.optionGuardUntil = Date.now() + AUTO_ADVANCE_GUARD_MS;
+    state.optionGuardTimer = setTimeout(() => {
+      state.optionGuardTimer = null;
+      state.optionGuardDecisionId = null;
+      state.optionGuardUntil = 0;
+      renderDecisionCard();
+    }, AUTO_ADVANCE_GUARD_MS);
+  }
+
+  function finishSubmit(payload, refreshed = false) {
+    if (state.inFlightSubmit !== payload) return;
+    if (
+      refreshed &&
+      state.selectedDriveId === payload.drive &&
+      state.selectedDecisionId &&
+      state.selectedDecisionId !== payload.id
+    ) {
+      armOptionGuard(state.selectedDecisionId);
+    }
+    state.inFlightSubmit = null;
+    render();
+  }
+
+  const dateTimeFormat = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+  function createRequestId() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function isPositiveInt(v) {
+    return typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v > 0;
+  }
+
+  function isKnownSince(v) {
+    return typeof v === "number" && Number.isFinite(v) && v > 0;
+  }
+
+  function formatSince(sinceSec) {
+    if (!isKnownSince(sinceSec)) return "";
+    const d = new Date(sinceSec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    return dateTimeFormat.format(d);
+  }
+
+  function formatSinceIso(sinceSec) {
+    if (!isKnownSince(sinceSec)) return "";
+    const d = new Date(sinceSec * 1000);
+    return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+  }
+
+  function nonEmptyText(v) {
+    return typeof v === "string" ? v.trim() : "";
+  }
+
+  function isDriveActive(drv) {
+    return Boolean(drv) && (typeof drv.active === "boolean" ? drv.active : true);
+  }
+
+  // Same-origin relative path only; the daemon sends null when a decision has no page.
+  function isValidPageUrl(url) {
+    return (
+      typeof url === "string" &&
+      /^\/[A-Za-z0-9][A-Za-z0-9._~\/-]*$/.test(url) &&
+      !url.split("/").includes("..")
+    );
+  }
+
+  // The card's story, or else its first line, leads above the choices whether or not a page follows.
+  function pickLeadBlock(decision) {
+    const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
+    return card.find((b) => b && b.kind === "story") || card.find((b) => b && b.kind === "text") || null;
+  }
+
+  function blockKey(b) {
+    return JSON.stringify([b.kind, b.text, b.happened, b.matters, b.beats]);
+  }
+
+  // The native daemon sends ordered card_blocks and page_blocks. The page is the
+  // interactive form, so it wins; the rest of the card is its summary and would only repeat it.
+  // Options blocks are dropped because the answer buttons are the choices, and the lead is not repeated.
+  function pickDecisionBlocks(decision, lead) {
+    const leadKey = lead ? blockKey(lead) : null;
+    for (const source of ["page_blocks", "card_blocks", "blocks"]) {
+      const raw = decision[source];
+      const blocks = Array.isArray(raw)
+        ? raw.filter(
+            (b) =>
+              b &&
+              typeof b === "object" &&
+              typeof b.kind === "string" &&
+              b.kind !== "options" &&
+              blockKey(b) !== leadKey
+          )
+        : [];
+      if (blocks.length > 0) return { source, blocks };
+    }
+    return { source: "", blocks: [] };
+  }
+
+  function findOptionsBlock(decision) {
+    for (const source of ["card_blocks", "page_blocks"]) {
+      const raw = decision[source];
+      if (!Array.isArray(raw)) continue;
+      const found = raw.find((b) => b && typeof b === "object" && b.kind === "options");
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const PAGE_LINK_RE = /\{page-dec-([0-9]+)\|([^{}|\r\n]+)\}/g;
+
+  function appendRichText(container, text) {
+    if (typeof text !== "string" || text.length === 0) return;
+    let lastIndex = 0;
+    PAGE_LINK_RE.lastIndex = 0;
+    let match;
+    while ((match = PAGE_LINK_RE.exec(text)) !== null) {
+      const label = match[2].trim();
+      if (!label) continue;
+      if (match.index > lastIndex) {
+        container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      const link = document.createElement("a");
+      link.className = "inline-page-link";
+      link.href = `/api/pages/page-dec-${match[1]}`;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = label;
+      container.appendChild(link);
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < text.length) {
+      container.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  function partitionDrives(drives) {
+    const waiting = [];
+    const active = [];
+    const older = [];
+    for (const drv of drives) {
+      if (isPositiveInt(drv.waiting)) {
+        waiting.push(drv);
+      } else if (isDriveActive(drv)) {
+        active.push(drv);
+      } else {
+        older.push(drv);
+      }
+    }
+    return { waiting, active, older };
+  }
+
+  function pickDefaultDriveId(drives) {
+    if (!Array.isArray(drives) || drives.length === 0) return null;
+    const { waiting, active, older } = partitionDrives(drives);
+    if (waiting.length > 0) return waiting[0].id;
+    if (active.length > 0) return active[0].id;
+    return older.length > 0 ? older[0].id : drives[0].id;
+  }
+
+  function getConsequence(decision, option) {
+    const map = decision && decision.consequences;
+    if (!map || typeof map !== "object" || Array.isArray(map)) return "";
+    if (!Object.prototype.hasOwnProperty.call(map, option)) return "";
+    return nonEmptyText(map[option]);
+  }
+
+  function normalizeTables(tables) {
+    if (!Array.isArray(tables)) return [];
+    const valid = [];
+    for (const tbl of tables) {
+      if (!tbl || typeof tbl !== "object" || Array.isArray(tbl)) continue;
+      const cols = Array.isArray(tbl.columns)
+        ? tbl.columns.map((c) => (typeof c === "string" ? c : ""))
+        : [];
+      const hasCols = cols.some((c) => c.trim().length > 0);
+      const rows = Array.isArray(tbl.rows)
+        ? tbl.rows
+            .filter((r) => Array.isArray(r))
+            .map((r) => r.map((cell) => (typeof cell === "string" ? cell : "")))
+            .filter((r) => r.some((cell) => cell.trim().length > 0))
+        : [];
+      if (rows.length === 0) continue;
+      const colCount = Math.max(cols.length, ...rows.map((r) => r.length), 0);
+      if (colCount === 0) continue;
+      valid.push({ cols, hasCols, rows, colCount });
+    }
+    return valid;
+  }
+
+  function createChevronIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "switcher-chevron");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.6");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M4 6l4 4 4-4");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function pickOldestKnownDecisionId(decisions) {
+    if (!Array.isArray(decisions) || decisions.length === 0) return null;
+    let oldest = null;
+    for (const dec of decisions) {
+      if (isKnownSince(dec.since)) {
+        if (oldest === null || dec.since < oldest.since) {
+          oldest = dec;
+        }
+      }
+    }
+    return oldest ? oldest.id : decisions[0].id;
+  }
+
+  function stabilizeOrder(decisions, prevOrder) {
+    if (!Array.isArray(decisions)) return { ordered: [], order: [] };
+    if (!Array.isArray(prevOrder) || prevOrder.length === 0) {
+      return { ordered: decisions.slice(), order: decisions.map((d) => d.id) };
+    }
+    const byId = new Map();
+    for (const dec of decisions) {
+      byId.set(dec.id, dec);
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (const id of prevOrder) {
+      if (byId.has(id)) {
+        ordered.push(byId.get(id));
+        seen.add(id);
+      }
+    }
+    for (const dec of decisions) {
+      if (!seen.has(dec.id)) {
+        ordered.push(dec);
+        seen.add(dec.id);
+      }
+    }
+    return { ordered, order: ordered.map((d) => d.id) };
+  }
+
+  function getSelectedDecision() {
+    if (!state.driveData || !Array.isArray(state.driveData.decisions)) return null;
+    return state.driveData.decisions.find((d) => d.id === state.selectedDecisionId) || null;
+  }
+
+  function sameOptions(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  async function fetchJson(url, options) {
+    const res = await fetch(url, {
+      cache: "no-store",
+      credentials: "same-origin",
+      ...options,
+      headers: {
+        Accept: "application/json",
+        ...(options && options.headers ? options.headers : {}),
+      },
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    return { status: res.status, ok: res.ok, data };
+  }
+
+  async function loadDrivesList({ selectIfEmpty = false } = {}) {
+    const seq = ++state.drivesListSeq;
+    if (selectIfEmpty && state.drives.length === 0) {
+      state.drivesLoading = true;
+      state.drivesError = null;
+      render();
+    }
+
+    let result;
+    try {
+      result = await fetchJson("/api/drives");
+    } catch (_) {
+      if (seq !== state.drivesListSeq) return;
+      state.drivesLoading = false;
+      if (state.drives.length === 0) {
+        state.drivesError = "Could not reach /api/drives.";
+      }
+      render();
+      return;
+    }
+
+    if (seq !== state.drivesListSeq) return;
+    state.drivesLoading = false;
+
+    if (!result.ok || !result.data || !Array.isArray(result.data.drives)) {
+      if (state.drives.length === 0) {
+        state.drivesError = `Could not load drives (HTTP ${result.status}).`;
+      }
+      render();
+      return;
+    }
+
+    state.drivesError = null;
+    state.drives = result.data.drives.filter(
+      (d) => d && typeof d.id === "string" && d.id.length > 0
+    );
+
+    if (state.drives.length === 0) {
+      state.selectedDriveId = null;
+      state.driveData = null;
+      state.selectedDecisionId = null;
+      state.rowOrder = [];
+      render();
+      return;
+    }
+
+    if (selectIfEmpty && !state.selectedDriveId) {
+      const nextId = pickDefaultDriveId(state.drives);
+      await selectDrive(nextId);
+      return;
+    }
+
+    if (state.selectedDriveId && !state.drives.some((d) => d.id === state.selectedDriveId)) {
+      const nextId = pickDefaultDriveId(state.drives);
+      await selectDrive(nextId);
+      return;
+    }
+
+    renderHeader();
+  }
+
+  async function selectDrive(driveId) {
+    if (!driveId || typeof driveId !== "string") return;
+
+    if (state.driveAbort) {
+      state.driveAbort.abort();
+      state.driveAbort = null;
+    }
+
+    state.selectedDriveId = driveId;
+    state.switcherOpen = false;
+    state.showOlderDrives = false;
+    state.driveData = null;
+    state.driveError = null;
+    state.driveLoading = true;
+    state.rowOrder = [];
+    state.selectedDecisionId = null;
+    clearOptionGuard();
+    state.pendingRetry = null;
+    state.notice = null;
+    render();
+
+    await fetchDrive(driveId, { preserveOrder: false, preserveScroll: false, preserveNotice: false });
+  }
+
+  async function fetchDrive(
+    driveId,
+    {
+      preserveOrder = true,
+      preserveScroll = true,
+      preserveNotice = false,
+      keepDecisionId = null,
+      scrollOnAdvance = false,
+    } = {}
+  ) {
+    if (!driveId) return;
+
+    if (state.driveAbort) {
+      state.driveAbort.abort();
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.driveAbort = controller;
+    const seq = ++state.driveFetchSeq;
+    const prevScrollY = preserveScroll ? window.scrollY : 0;
+    const prevDecision = getSelectedDecision();
+
+    let result;
+    try {
+      result = await fetchJson(`/api/drives/${encodeURIComponent(driveId)}`, {
+        signal: controller ? controller.signal : undefined,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq !== state.driveFetchSeq || driveId !== state.selectedDriveId) return;
+      state.driveLoading = false;
+      if (!preserveNotice) {
+        clearOptionGuard();
+        state.pendingRetry = null;
+        state.notice = null;
+      }
+      state.driveError = "Could not load this drive. Check the preview server and try again.";
+      render();
+      return;
+    }
+
+    if (seq !== state.driveFetchSeq || driveId !== state.selectedDriveId) return;
+    state.driveLoading = false;
+    if (!preserveNotice) {
+      clearOptionGuard();
+      state.pendingRetry = null;
+      state.notice = null;
+    }
+
+    if (!result.ok || !result.data || typeof result.data !== "object") {
+      state.driveError =
+        result.status === 404
+          ? "This drive was not found in the preview."
+          : `Could not load this drive (HTTP ${result.status}).`;
+      render();
+      return;
+    }
+
+    const rawDecisions = Array.isArray(result.data.decisions) ? result.data.decisions : [];
+    const { ordered, order } = stabilizeOrder(rawDecisions, preserveOrder ? state.rowOrder : []);
+    state.driveError = null;
+    state.driveData = { ...result.data, decisions: ordered };
+    state.rowOrder = order;
+
+    const targetId = keepDecisionId || state.selectedDecisionId;
+    const stillPresent = targetId ? ordered.find((d) => d.id === targetId) : null;
+    const stayedOnSameDecision = Boolean(stillPresent);
+
+    if (stillPresent) {
+      state.selectedDecisionId = stillPresent.id;
+      if (
+        !preserveNotice &&
+        prevDecision &&
+        prevDecision.id === stillPresent.id &&
+        (prevDecision.revision !== stillPresent.revision ||
+          prevDecision.title !== stillPresent.title ||
+          !sameOptions(prevDecision.options, stillPresent.options))
+      ) {
+        state.notice = {
+          kind: "updated",
+          text: "This decision updated on refresh — review the latest choices before answering.",
+        };
+      }
+    } else {
+      state.selectedDecisionId = pickOldestKnownDecisionId(ordered);
+    }
+
+    render();
+
+    if (preserveScroll && stayedOnSameDecision) {
+      window.scrollTo(0, prevScrollY);
+    } else if (scrollOnAdvance && !stayedOnSameDecision) {
+      window.scrollTo(0, 0);
+    }
+  }
+
+  async function refreshCurrentDrive(driveId, opts = {}) {
+    await Promise.all([
+      fetchDrive(driveId, {
+        preserveOrder: true,
+        preserveScroll: opts.preserveScroll !== false,
+        preserveNotice: Boolean(opts.preserveNotice),
+        keepDecisionId: opts.keepDecisionId || null,
+        scrollOnAdvance: Boolean(opts.scrollOnAdvance),
+      }),
+      loadDrivesList({ selectIfEmpty: false }),
+    ]);
+  }
+
+  async function submitAnswer(decision, choice, existingPayload = null) {
+    if (state.inFlightSubmit) return;
+    if (!existingPayload && isOptionGuarded(decision)) return;
+
+    const driveId = state.selectedDriveId;
+    const payload = existingPayload
+      ? { ...existingPayload }
+      : {
+          drive: driveId,
+          id: decision && decision.id,
+          revision: decision && decision.revision,
+          choice,
+          request_id: createRequestId(),
+        };
+
+    const allNonEmptyStrings =
+      payload.drive &&
+      payload.id &&
+      payload.revision &&
+      payload.choice &&
+      payload.request_id &&
+      [payload.drive, payload.id, payload.revision, payload.choice, payload.request_id].every(
+        (v) => typeof v === "string" && v.length > 0
+      );
+
+    if (!allNonEmptyStrings) {
+      state.notice = {
+        kind: "error",
+        text: "Cannot submit this decision because required fields are missing.",
+      };
+      render();
+      return;
+    }
+
+    const sourceDecision =
+      decision ||
+      (state.driveData && Array.isArray(state.driveData.decisions)
+        ? state.driveData.decisions.find((d) => d.id === payload.id) || null
+        : null);
+    const question =
+      sourceDecision && typeof sourceDecision.title === "string" && sourceDecision.title
+        ? sourceDecision.title
+        : payload.id;
+
+    clearOptionGuard();
+    state.inFlightSubmit = payload;
+    state.switcherOpen = false;
+    state.showOlderDrives = false;
+    state.pendingRetry = null;
+    state.notice = {
+      kind: "pending",
+      text: `Saving “${payload.choice}” privately…`,
+    };
+    render();
+
+    let result;
+    try {
+      result = await fetchJson("/api/answers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (_) {
+      if (state.selectedDriveId !== payload.drive) {
+        finishSubmit(payload);
+        return;
+      }
+      state.pendingRetry = payload;
+      state.notice = {
+        kind: "error",
+        text: `Could not confirm private save for “${payload.choice}”. Retry uses the same request ID so it will not double-save.`,
+      };
+      finishSubmit(payload);
+      return;
+    }
+
+    if (state.selectedDriveId !== payload.drive) {
+      finishSubmit(payload);
+      return;
+    }
+
+    if (result.status === 200) {
+      const ack =
+        result.data &&
+        result.data.saved === true &&
+        result.data.private === true &&
+        Number.isInteger(result.data.receipt);
+
+      if (ack) {
+        state.pendingRetry = null;
+        state.notice = {
+          kind: "saved",
+          text: `Saved privately for “${question}” — “${payload.choice}” (receipt #${result.data.receipt})`,
+          receipt: result.data.receipt,
+          choice: payload.choice,
+        };
+        render();
+        await refreshCurrentDrive(payload.drive, {
+          preserveNotice: true,
+          preserveScroll: true,
+          scrollOnAdvance: true,
+        });
+        finishSubmit(payload, true);
+        return;
+      }
+
+      state.pendingRetry = payload;
+      state.notice = {
+        kind: "error",
+        text: `Private save acknowledgement was missing for “${payload.choice}”. Retry uses the same request ID.`,
+      };
+      finishSubmit(payload);
+      return;
+    }
+
+    if (result.status === 409) {
+      state.pendingRetry = null;
+      const errCode = result.data && result.data.error;
+      state.notice = {
+        kind: "conflict",
+        text:
+          errCode === "conflict"
+            ? "That request conflicted with a different answer. Refreshed — please review and choose again."
+            : "This decision changed before your answer was saved. Latest version loaded — please choose again.",
+      };
+      render();
+      await refreshCurrentDrive(payload.drive, {
+        preserveNotice: true,
+        preserveScroll: true,
+        keepDecisionId: payload.id,
+      });
+      finishSubmit(payload, true);
+      return;
+    }
+
+    if (result.status === 404) {
+      state.pendingRetry = null;
+      state.notice = {
+        kind: "missing",
+        text: "This decision is no longer waiting or could not be found. Drive refreshed.",
+      };
+      render();
+      await refreshCurrentDrive(payload.drive, {
+        preserveNotice: true,
+        preserveScroll: true,
+      });
+      finishSubmit(payload, true);
+      return;
+    }
+
+    if (result.status >= 400 && result.status < 500) {
+      state.pendingRetry = null;
+      state.notice = {
+        kind: "error",
+        text: `Answer was rejected (HTTP ${result.status}). Refresh and try again.`,
+      };
+      finishSubmit(payload);
+      return;
+    }
+
+    state.pendingRetry = payload;
+    state.notice = {
+      kind: "error",
+      text: `Server returned HTTP ${result.status} — private save not confirmed for “${payload.choice}”. Retry uses the same request ID.`,
+    };
+    finishSubmit(payload);
+  }
+
+  function buildSwitcherOption(drv, { isOlderTag = false } = {}) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "switcher-option";
+    btn.dataset.driveId = drv.id;
+    if (drv.id === state.selectedDriveId) {
+      btn.setAttribute("aria-current", "true");
+    }
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "switcher-option-name";
+    nameSpan.textContent = nonEmptyText(drv.name) || drv.id;
+    btn.appendChild(nameSpan);
+
+    const hasWaiting = isPositiveInt(drv.waiting);
+    const isFinished = !isDriveActive(drv);
+    if (hasWaiting || isOlderTag) {
+      const meta = document.createElement("span");
+      meta.className = "switcher-option-meta";
+      if (hasWaiting && isFinished) {
+        const fin = document.createElement("span");
+        fin.className = "badge badge-secondary";
+        fin.textContent = nonEmptyText(drv.state) || "Finished";
+        meta.appendChild(fin);
+      }
+      if (hasWaiting) {
+        const badge = document.createElement("span");
+        badge.className = "badge badge-waiting";
+        badge.textContent = `${drv.waiting} waiting`;
+        meta.appendChild(badge);
+      } else if (isOlderTag) {
+        const badge = document.createElement("span");
+        badge.className = "badge badge-secondary";
+        badge.textContent = "Older";
+        meta.appendChild(badge);
+      }
+      btn.appendChild(meta);
+    }
+
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.switcherOpen = false;
+      state.showOlderDrives = false;
+      if (drv.id !== state.selectedDriveId) {
+        selectDrive(drv.id);
+      } else {
+        renderHeader();
+      }
+      el.driveSwitcher.focus();
+    });
+    return btn;
+  }
+
+  function renderHeader() {
+    const activeSummary = state.drives.find((d) => d.id === state.selectedDriveId) || null;
+    const driveName =
+      nonEmptyText(state.driveData && state.driveData.name) ||
+      nonEmptyText(activeSummary && activeSummary.name) ||
+      (state.drivesLoading ? "Loading drive…" : "Private preview");
+
+    el.driveName.textContent = driveName;
+
+    if (summaryMod) {
+      summaryMod.formatHeaderState(el.driveState, state.driveData, activeSummary);
+    }
+
+    const waitingNum =
+      state.driveData && Array.isArray(state.driveData.decisions)
+        ? state.driveData.decisions.length
+        : activeSummary && typeof activeSummary.waiting === "number"
+          ? activeSummary.waiting
+          : null;
+
+    if (typeof waitingNum === "number" && Number.isFinite(waitingNum)) {
+      el.driveWaiting.textContent =
+        waitingNum === 0 ? "0 waiting" : `${waitingNum} waiting`;
+      el.driveWaiting.className =
+        waitingNum > 0 ? "badge badge-waiting" : "badge badge-secondary";
+      el.driveWaiting.hidden = false;
+    } else {
+      el.driveWaiting.textContent = "";
+      el.driveWaiting.hidden = true;
+    }
+
+    el.driveSwitcherMenu.replaceChildren();
+    if (state.drives.length === 0) {
+      state.switcherOpen = false;
+      state.showOlderDrives = false;
+      el.driveSwitcherText.textContent = state.drivesLoading ? "Loading…" : "No drives";
+      el.driveSwitcher.disabled = true;
+      el.driveSwitcher.setAttribute("aria-expanded", "false");
+      el.driveSwitcherMenu.hidden = true;
+    } else {
+      const currentDrv = activeSummary || state.drives[0];
+      const labelName = nonEmptyText(currentDrv.name) || currentDrv.id;
+      const w =
+        typeof waitingNum === "number" && Number.isFinite(waitingNum)
+          ? waitingNum
+          : isPositiveInt(currentDrv.waiting)
+            ? currentDrv.waiting
+            : 0;
+      el.driveSwitcherText.textContent = w > 0 ? `${labelName} (${w} waiting)` : labelName;
+
+      const disabled = Boolean(state.inFlightSubmit);
+      if (disabled) {
+        state.switcherOpen = false;
+        state.showOlderDrives = false;
+      }
+      el.driveSwitcher.disabled = disabled;
+      el.driveSwitcher.setAttribute("aria-expanded", state.switcherOpen ? "true" : "false");
+      el.driveSwitcherMenu.hidden = !state.switcherOpen;
+
+      if (state.switcherOpen) {
+        const { waiting, active, older } = partitionDrives(state.drives);
+        for (const drv of waiting) {
+          el.driveSwitcherMenu.appendChild(buildSwitcherOption(drv));
+        }
+        for (const drv of active) {
+          el.driveSwitcherMenu.appendChild(buildSwitcherOption(drv));
+        }
+
+        const selectedOlder = older.find((d) => d.id === state.selectedDriveId) || null;
+        if (!state.showOlderDrives) {
+          if (selectedOlder) {
+            el.driveSwitcherMenu.appendChild(
+              buildSwitcherOption(selectedOlder, { isOlderTag: true })
+            );
+          }
+          const hiddenOlder = older.filter((d) => d.id !== state.selectedDriveId);
+          if (hiddenOlder.length > 0) {
+            const olderBtn = document.createElement("button");
+            olderBtn.id = "switcher-older-btn";
+            olderBtn.type = "button";
+            olderBtn.className = "switcher-older-btn";
+            olderBtn.setAttribute("aria-expanded", "false");
+            const label = document.createElement("span");
+            label.textContent = `Older (${hiddenOlder.length})`;
+            olderBtn.append(label, createChevronIcon());
+            olderBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              state.showOlderDrives = true;
+              renderHeader();
+              const nextBtn = document.getElementById("switcher-older-btn");
+              if (nextBtn) nextBtn.focus();
+            });
+            el.driveSwitcherMenu.appendChild(olderBtn);
+          }
+        } else if (older.length > 0) {
+          const olderBtn = document.createElement("button");
+          olderBtn.id = "switcher-older-btn";
+          olderBtn.type = "button";
+          olderBtn.className = "switcher-older-btn";
+          olderBtn.setAttribute("aria-expanded", "true");
+          const label = document.createElement("span");
+          label.textContent = `Older (${older.length})`;
+          olderBtn.append(label, createChevronIcon());
+          olderBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            state.showOlderDrives = false;
+            renderHeader();
+            const nextBtn = document.getElementById("switcher-older-btn");
+            if (nextBtn) {
+              nextBtn.focus();
+            } else {
+              el.driveSwitcher.focus();
+            }
+          });
+          el.driveSwitcherMenu.appendChild(olderBtn);
+
+          const olderList = document.createElement("div");
+          olderList.id = "switcher-older-list";
+          olderList.className = "switcher-older-list";
+          for (const drv of older) {
+            olderList.appendChild(buildSwitcherOption(drv));
+          }
+          el.driveSwitcherMenu.appendChild(olderList);
+        }
+      }
+    }
+
+    el.refreshBtn.disabled = Boolean(state.inFlightSubmit) || state.drivesLoading;
+  }
+
+  function renderStatusBanner() {
+    el.statusBanner.replaceChildren();
+    if (!state.notice) {
+      el.statusBanner.hidden = true;
+      el.statusBanner.removeAttribute("data-kind");
+      return;
+    }
+
+    el.statusBanner.hidden = false;
+    el.statusBanner.setAttribute("data-kind", state.notice.kind);
+    el.statusBanner.setAttribute(
+      "role",
+      state.notice.kind === "error" || state.notice.kind === "conflict" ? "alert" : "status"
+    );
+
+    const p = document.createElement("p");
+    p.className = "status-text";
+    p.textContent = state.notice.text;
+    el.statusBanner.appendChild(p);
+
+    if (state.pendingRetry && state.pendingRetry.drive === state.selectedDriveId) {
+      const actions = document.createElement("div");
+      actions.className = "status-actions";
+
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-primary btn-sm";
+      retryBtn.textContent = "Retry same answer";
+      retryBtn.disabled = Boolean(state.inFlightSubmit);
+      retryBtn.addEventListener("click", () => {
+        if (state.pendingRetry) {
+          submitAnswer(null, null, state.pendingRetry);
+        }
+      });
+
+      const refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "btn btn-outline btn-sm";
+      refreshBtn.textContent = "Refresh drive";
+      refreshBtn.disabled = Boolean(state.inFlightSubmit);
+      refreshBtn.addEventListener("click", () => {
+        state.pendingRetry = null;
+        state.notice = null;
+        refreshCurrentDrive(state.selectedDriveId, { preserveNotice: false });
+      });
+
+      actions.appendChild(retryBtn);
+      actions.appendChild(refreshBtn);
+      el.statusBanner.appendChild(actions);
+    }
+  }
+
+  function renderDecisionCard() {
+    el.decisionContent.replaceChildren();
+
+    if (state.drivesError) {
+      const box = document.createElement("div");
+      box.className = "error-state";
+      const h2 = document.createElement("h2");
+      h2.className = "state-title";
+      h2.textContent = "Unable to load drives";
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = state.drivesError;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary";
+      btn.textContent = "Try again";
+      btn.addEventListener("click", () => loadDrivesList({ selectIfEmpty: true }));
+      box.append(h2, p, btn);
+      el.decisionContent.appendChild(box);
+      return;
+    }
+
+    if (state.drivesLoading || state.driveLoading) {
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = "Loading drive…";
+      el.decisionContent.appendChild(p);
+      return;
+    }
+
+    if (state.drives.length === 0) {
+      const box = document.createElement("div");
+      box.className = "empty-state";
+      const h2 = document.createElement("h2");
+      h2.className = "state-title";
+      h2.textContent = "No drives available";
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = "No drives are reported by this preview server yet.";
+      box.append(h2, p);
+      el.decisionContent.appendChild(box);
+      return;
+    }
+
+    if (state.driveError) {
+      const box = document.createElement("div");
+      box.className = "error-state";
+      const h2 = document.createElement("h2");
+      h2.className = "state-title";
+      h2.textContent = "Could not load drive";
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = state.driveError;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary";
+      btn.textContent = "Try again";
+      btn.addEventListener("click", () =>
+        fetchDrive(state.selectedDriveId, { preserveOrder: false, preserveNotice: false })
+      );
+      box.append(h2, p, btn);
+      el.decisionContent.appendChild(box);
+      return;
+    }
+
+    const decision = getSelectedDecision();
+    if (!decision) {
+      const box = document.createElement("div");
+      box.className = "empty-state";
+      const h2 = document.createElement("h2");
+      h2.className = "state-title";
+      h2.textContent = "No decisions waiting";
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      const otherWaiting = state.drives.filter(
+        (d) => d.id !== state.selectedDriveId && isPositiveInt(d.waiting)
+      );
+      p.textContent =
+        otherWaiting.length > 0
+          ? "This drive has no open decisions right now. Use the drive switcher above to check another drive."
+          : "This drive has no open decisions waiting on you.";
+      box.append(h2, p);
+      el.decisionContent.appendChild(box);
+      return;
+    }
+
+    const blockingCount = summaryMod
+      ? summaryMod.getBlockingCount(decision)
+      : isPositiveInt(decision.blocking)
+        ? decision.blocking
+        : 0;
+    const hasBlocking = blockingCount > 0;
+    const sinceLabel = formatSince(decision.since);
+    if (hasBlocking || sinceLabel) {
+      const meta = document.createElement("div");
+      meta.className = "decision-meta";
+      if (hasBlocking) {
+        const blk = document.createElement("span");
+        blk.className = "badge badge-blocking";
+        blk.textContent = `Blocking ${blockingCount}`;
+        meta.appendChild(blk);
+      }
+      if (sinceLabel) {
+        const timeEl = document.createElement("time");
+        timeEl.className = "decision-since";
+        timeEl.dateTime = formatSinceIso(decision.since);
+        timeEl.textContent = `Waiting since ${sinceLabel}`;
+        meta.appendChild(timeEl);
+      }
+      el.decisionContent.appendChild(meta);
+    }
+
+    const title = document.createElement("h2");
+    title.className = "decision-title";
+    title.textContent =
+      typeof decision.title === "string" && decision.title ? decision.title : decision.id;
+    el.decisionContent.appendChild(title);
+
+    const lead = pickLeadBlock(decision);
+    if (lead) {
+      const leadEl = document.createElement("div");
+      leadEl.className = "decision-lead";
+      leadEl.appendChild(renderBlocks([lead]));
+      el.decisionContent.appendChild(leadEl);
+    }
+
+    const optionsBlock = findOptionsBlock(decision);
+    const recommended =
+      typeof decision.recommended === "string" && decision.recommended.length > 0
+        ? decision.recommended
+        : optionsBlock && nonEmptyText(optionsBlock.recommended)
+          ? optionsBlock.recommended
+          : null;
+
+    const options = Array.isArray(decision.options)
+      ? decision.options.filter((o) => typeof o === "string" && o.length > 0)
+      : [];
+
+    if (options.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = "No answer options are available for this decision.";
+      el.decisionContent.appendChild(p);
+    } else {
+      const section = document.createElement("div");
+      section.className = "options-section";
+
+      const prompt = document.createElement("p");
+      prompt.className = "options-prompt";
+      prompt.id = "options-prompt";
+      prompt.textContent = "Tap an option to answer";
+      section.appendChild(prompt);
+
+      const group = document.createElement("div");
+      group.className = "options-group";
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-labelledby", "options-prompt");
+
+      const lockedForRetry = Boolean(
+        state.pendingRetry &&
+          state.pendingRetry.drive === state.selectedDriveId &&
+          state.pendingRetry.id === decision.id
+      );
+      const submittingThis = Boolean(
+        state.inFlightSubmit &&
+          state.inFlightSubmit.drive === state.selectedDriveId &&
+          state.inFlightSubmit.id === decision.id
+      );
+      const guarded = isOptionGuarded(decision);
+
+      for (let idx = 0; idx < options.length; idx += 1) {
+        const option = options[idx];
+        const item = document.createElement("div");
+        item.className = "option-item";
+        item.dataset.choice = option;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "option-btn";
+        btn.dataset.choice = option;
+        btn.setAttribute("aria-pressed", "false");
+
+        const isRecommended = recommended !== null && option === recommended;
+        if (isRecommended) {
+          item.dataset.recommended = "true";
+          btn.dataset.recommended = "true";
+        }
+
+        const isPendingThisOption =
+          submittingThis &&
+          state.notice &&
+          state.notice.kind === "pending" &&
+          state.inFlightSubmit.choice === option;
+        if (isPendingThisOption) {
+          btn.dataset.pending = "true";
+        }
+
+        btn.disabled = Boolean(state.inFlightSubmit) || lockedForRetry || guarded;
+
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "option-label";
+        labelSpan.textContent = option;
+        btn.appendChild(labelSpan);
+
+        if (isRecommended || isPendingThisOption) {
+          const tags = document.createElement("span");
+          tags.className = "option-tags";
+          if (isRecommended) {
+            const recBadge = document.createElement("span");
+            recBadge.className = "badge badge-recommended";
+            recBadge.textContent = "Recommended";
+            tags.appendChild(recBadge);
+          }
+          if (isPendingThisOption) {
+            const pend = document.createElement("span");
+            pend.className = "option-pending-label";
+            pend.textContent = "Saving…";
+            tags.appendChild(pend);
+          }
+          btn.appendChild(tags);
+        }
+
+        btn.addEventListener("click", () => submitAnswer(decision, option));
+        item.appendChild(btn);
+
+        const consequence = getConsequence(decision, option);
+        if (consequence) {
+          const cId = `option-consequence-${idx}`;
+          btn.setAttribute("aria-describedby", cId);
+          const cEl = document.createElement("p");
+          cEl.id = cId;
+          cEl.className = "option-consequence";
+          appendRichText(cEl, consequence);
+          item.appendChild(cEl);
+        }
+
+        group.appendChild(item);
+      }
+
+      section.appendChild(group);
+      el.decisionContent.appendChild(section);
+    }
+
+    const blockersEl = summaryMod ? summaryMod.renderDecisionBlockers(decision) : null;
+    if (blockersEl) {
+      el.decisionContent.appendChild(blockersEl);
+    }
+
+    const picked = pickDecisionBlocks(decision, lead);
+    let blocksWrap = null;
+    if (picked.blocks.length > 0) {
+      const blocksFrag = renderBlocks(picked.blocks);
+      if (blocksFrag && blocksFrag.childNodes.length > 0) {
+        blocksWrap = document.createElement("div");
+        blocksWrap.className = "decision-blocks";
+        blocksWrap.dataset.source = picked.source;
+        blocksWrap.appendChild(blocksFrag);
+      }
+    }
+
+    // Rendered blocks carry the explanation and evidence; the legacy fields would repeat them.
+    const native = Boolean(blocksWrap || lead);
+    const explanation = native ? "" : nonEmptyText(decision.explanation);
+    if (explanation) {
+      const expEl = document.createElement("p");
+      expEl.className = "decision-explanation";
+      appendRichText(expEl, explanation);
+      el.decisionContent.appendChild(expEl);
+    }
+
+    if (blocksWrap) el.decisionContent.appendChild(blocksWrap);
+
+    const tables = native ? [] : normalizeTables(decision.tables);
+    if (tables.length > 0) {
+      const tablesWrap = document.createElement("div");
+      tablesWrap.className = "evidence-tables";
+      for (const tbl of tables) {
+        const scroller = document.createElement("div");
+        scroller.className = "evidence-table-wrap";
+        scroller.tabIndex = 0;
+        scroller.setAttribute("role", "region");
+        scroller.setAttribute("aria-label", "Decision evidence table");
+
+        const tableEl = document.createElement("table");
+        tableEl.className = "evidence-table";
+
+        if (tbl.hasCols) {
+          const thead = document.createElement("thead");
+          const tr = document.createElement("tr");
+          for (let i = 0; i < tbl.colCount; i += 1) {
+            const th = document.createElement("th");
+            th.scope = "col";
+            th.textContent = tbl.cols[i] || "";
+            tr.appendChild(th);
+          }
+          thead.appendChild(tr);
+          tableEl.appendChild(thead);
+        }
+
+        const tbody = document.createElement("tbody");
+        for (const row of tbl.rows) {
+          const tr = document.createElement("tr");
+          for (let i = 0; i < tbl.colCount; i += 1) {
+            const td = document.createElement("td");
+            const colLabel = tbl.hasCols ? nonEmptyText(tbl.cols[i]) : "";
+            if (colLabel) {
+              const lbl = document.createElement("span");
+              lbl.className = "evidence-cell-label";
+              lbl.textContent = colLabel;
+              td.appendChild(lbl);
+            }
+            const val = document.createElement("span");
+            val.className = "evidence-cell-value";
+            appendRichText(val, row[i] || "");
+            td.appendChild(val);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        tableEl.appendChild(tbody);
+        scroller.appendChild(tableEl);
+        tablesWrap.appendChild(scroller);
+      }
+      el.decisionContent.appendChild(tablesWrap);
+    }
+
+    const reason =
+      nonEmptyText(decision.reason) || (optionsBlock ? nonEmptyText(optionsBlock.reason) : "");
+    if (reason) {
+      const recBox = document.createElement("div");
+      recBox.className = "decision-recommendation";
+      const recHeader = document.createElement("div");
+      recHeader.className = "recommendation-header";
+      const recTag = document.createElement("span");
+      recTag.className = "badge badge-recommended";
+      recTag.textContent = "Recommended";
+      recHeader.appendChild(recTag);
+      if (recommended) {
+        const recChoice = document.createElement("span");
+        recChoice.className = "recommendation-choice";
+        recChoice.textContent = recommended;
+        recHeader.appendChild(recChoice);
+      }
+      const recReason = document.createElement("p");
+      recReason.className = "recommendation-reason";
+      appendRichText(recReason, reason);
+      recBox.append(recHeader, recReason);
+      el.decisionContent.appendChild(recBox);
+    }
+
+    if (isValidPageUrl(decision.page_url)) {
+      const links = document.createElement("div");
+      links.className = "decision-links";
+      const link = document.createElement("a");
+      link.className = "decision-page-link";
+      link.href = decision.page_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open read-only decision page";
+      links.appendChild(link);
+      el.decisionContent.appendChild(links);
+    }
+  }
+
+  function renderWaitingList() {
+    el.waitingList.replaceChildren();
+
+    if (state.drivesError || state.driveError || (!state.drivesLoading && state.drives.length === 0)) {
+      el.waitingCard.hidden = true;
+      return;
+    }
+
+    el.waitingCard.hidden = false;
+    const decisions =
+      state.driveData && Array.isArray(state.driveData.decisions) ? state.driveData.decisions : [];
+    el.waitingCount.textContent = String(decisions.length);
+
+    if (state.drivesLoading || state.driveLoading) {
+      const li = document.createElement("li");
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = "Loading…";
+      li.appendChild(p);
+      el.waitingList.appendChild(li);
+      return;
+    }
+
+    if (decisions.length === 0) {
+      const li = document.createElement("li");
+      const p = document.createElement("p");
+      p.className = "muted-state";
+      p.textContent = "None waiting.";
+      li.appendChild(p);
+      el.waitingList.appendChild(li);
+      return;
+    }
+
+    for (const dec of decisions) {
+      const li = document.createElement("li");
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "waiting-item";
+      item.dataset.decisionId = dec.id;
+      const isSelected = dec.id === state.selectedDecisionId;
+      if (isSelected) {
+        item.setAttribute("aria-current", "true");
+      }
+      item.disabled = Boolean(state.inFlightSubmit);
+
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "waiting-item-title";
+      titleSpan.textContent = typeof dec.title === "string" && dec.title ? dec.title : dec.id;
+      item.appendChild(titleSpan);
+
+      const blockingCount = summaryMod
+        ? summaryMod.getBlockingCount(dec)
+        : isPositiveInt(dec.blocking)
+          ? dec.blocking
+          : 0;
+      const hasBlocking = blockingCount > 0;
+      const sinceText = formatSince(dec.since);
+      if (hasBlocking || sinceText) {
+        const meta = document.createElement("span");
+        meta.className = "waiting-item-meta";
+        if (hasBlocking) {
+          const b = document.createElement("span");
+          b.className = "waiting-item-blocking";
+          b.textContent = `Blocking ${blockingCount}`;
+          meta.appendChild(b);
+        }
+        if (sinceText) {
+          const s = document.createElement("span");
+          s.textContent = sinceText;
+          meta.appendChild(s);
+        }
+        item.appendChild(meta);
+      }
+
+      item.addEventListener("click", () => {
+        if (state.inFlightSubmit || dec.id === state.selectedDecisionId) return;
+        clearOptionGuard();
+        state.selectedDecisionId = dec.id;
+        state.pendingRetry = null;
+        state.notice = null;
+        render();
+      });
+
+      li.appendChild(item);
+      el.waitingList.appendChild(li);
+    }
+  }
+
+  function renderContextCard() {
+    if (!summaryMod) return;
+    summaryMod.renderDriveSummary({
+      cardEl: el.contextCard,
+      spendEl: el.contextSpend,
+      bodyEl: el.contextBody,
+      driveData: state.driveData,
+      loading: state.driveLoading,
+      error: state.driveError,
+    });
+  }
+
+  function render() {
+    renderHeader();
+    renderStatusBanner();
+    renderDecisionCard();
+    renderWaitingList();
+    renderContextCard();
+  }
+
+  el.driveSwitcher.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (el.driveSwitcher.disabled) return;
+    state.switcherOpen = !state.switcherOpen;
+    if (!state.switcherOpen) {
+      state.showOlderDrives = false;
+    }
+    renderHeader();
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (!state.switcherOpen) return;
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    const inside =
+      el.switcherField &&
+      (path.includes(el.switcherField) ||
+        (ev.target instanceof Node && el.switcherField.contains(ev.target)));
+    if (!inside) {
+      state.switcherOpen = false;
+      state.showOlderDrives = false;
+      renderHeader();
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.switcherOpen) {
+      state.switcherOpen = false;
+      state.showOlderDrives = false;
+      renderHeader();
+      el.driveSwitcher.focus();
+    }
+  });
+
+  el.refreshBtn.addEventListener("click", () => {
+    if (state.inFlightSubmit) return;
+    clearOptionGuard();
+    state.switcherOpen = false;
+    state.showOlderDrives = false;
+    if (!state.selectedDriveId) {
+      loadDrivesList({ selectIfEmpty: true });
+    } else {
+      refreshCurrentDrive(state.selectedDriveId, { preserveNotice: false });
+    }
+  });
+
+  async function loadApproval(drive, lane, id) {
+    document.querySelector(".drive-controls").hidden = true;
+    document.getElementById("rail").hidden = true;
+    const path = [drive, lane].map((s) => encodeURIComponent(decodeURIComponent(s)));
+    const url = `/api/drives/${path[0]}/lanes/${path[1]}/approval?id=${encodeURIComponent(decodeURIComponent(id))}`;
+    let result;
+    try {
+      result = await fetchJson(url);
+    } catch (_) {
+      result = { ok: false, status: 0, data: null };
+    }
+    const box = document.createElement("div");
+    const h2 = document.createElement("h2");
+    const p = document.createElement("p");
+    p.className = "muted-state";
+    if (!result.ok || !result.data) {
+      box.className = "empty-state";
+      h2.className = "state-title";
+      el.driveName.textContent = "Approval";
+      h2.textContent = result.status === 404 ? "Not open in this lane" : "Could not load this approval";
+      p.textContent = result.status === 404 ? "It may be closed, or belong to another lane." : `HTTP ${result.status || "unreachable"}`;
+      box.append(h2, p);
+      el.decisionContent.replaceChildren(box);
+      return;
+    }
+    const a = result.data;
+    el.driveName.textContent = a.lane_title;
+    h2.className = "decision-title approval-title";
+    h2.textContent = a.title;
+    const wrap = document.createElement("div");
+    wrap.className = "evidence-table-wrap";
+    const table = document.createElement("table");
+    table.className = "evidence-table approval-facts";
+    const tbody = table.createTBody();
+    for (const [k, v] of [["Pull request", a.id], ["Head", a.head.slice(0, 12)], ["Checks", a.checks], ["Approval", a.approval]]) {
+      const row = tbody.insertRow();
+      row.insertCell().textContent = k;
+      row.insertCell().textContent = v;
+    }
+    wrap.appendChild(table);
+    p.textContent = "Read only: approving from here is not wired yet.";
+    box.append(h2, wrap, p);
+    el.decisionContent.replaceChildren(box);
+  }
+
+  const approvalRoute = location.hash.match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
+  if (approvalRoute) {
+    loadApproval(...approvalRoute.slice(1));
+  } else {
+    loadDrivesList({ selectIfEmpty: true });
+  }
+})();
