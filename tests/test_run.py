@@ -8030,15 +8030,33 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         pi_log4 = (fakes / "pi").read_text().splitlines()
         assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
         assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
+
+        t4 = f"task-{server.submit('task', 'ask-1', {'brief': 'chain 1', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        t5_data = {"brief": "chain 2", "role": "implement", "repo": "o/r", "after": [t4]}
+        t5 = f"task-{server.submit('task', 'ask-1', t5_data).seq}"
+        await settle(server)
+        [r4] = [r for r in server.state.of(Run) if r.about == t4]
+        [r5] = [r for r in server.state.of(Run) if r.about == t5]
+        assert (r4.outcome, r4.host, r4.workspace, r4.session, r4.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
+        assert (r5.outcome, r5.host, r5.workspace, r5.session, r5.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
+        assert r5.head != r4.head
+        calls5 = (fakes / "cc-remote").read_text().splitlines()
+        assert calls5.count("resume w-2 --config c.yaml") == 1
+        assert calls5.count("suspend w-2 --config c.yaml") == 2
+        pi_log5 = (fakes / "pi").read_text().splitlines()
+        assert pi_log5[5].startswith(f"{fakes / 'bx_2'}|step-3|") and "--session pi-sess-2" in pi_log5[5]
+        assert pi_log5[6].startswith(f"{fakes / 'bx_2'}|step-6|") and "--session pi-sess-2" in pi_log5[6]
         assert (fakes / "grant-signer").read_text().splitlines() == [
             f"--run {r1.id} --box bx_1 --repo o/r --ttl 24h",
             f"--run {r2.id} --box bx_1 --repo o/r --ttl 24h",
             f"--run {r3.id} --box bx_2 --repo o/r --ttl 24h",
             f"--run {wruns[0].id} --box bx_3 --repo o/r --ttl 24h",
             f"--run {wruns[1].id} --box bx_3 --repo o/r --ttl 24h",
+            f"--run {r4.id} --box bx_2 --repo o/r --ttl 24h",
+            f"--run {r5.id} --box bx_2 --repo o/r --ttl 24h",
         ]
-        assert (fakes / "keys-stdin").read_text().splitlines() == ["grant-token-1"] * 5
-        assert "grant-token-1" not in "\n".join(calls4)
+        assert (fakes / "keys-stdin").read_text().splitlines() == ["grant-token-1"] * 7
+        assert "grant-token-1" not in "\n".join(calls5)
     finally:
         if server.timer:
             server.timer.cancel()
