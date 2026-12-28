@@ -2133,12 +2133,12 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert (data["driver"], data["host"], data["workspace"]) == (pi.DRIVER, "box-1", "w-1")
     assert claims[-1] == (("ccu-4-0",), {"driver": pi.DRIVER})
     assert any("https://github.com/o/r" in c and "~/box/r" in c for c in shell_cmds)
-    assert "export ANTHROPIC_API_KEY=sk-ant-impl\n" in prep_seen[-1]["env_body"]
+    assert "ANTHROPIC_API_KEY" not in prep_seen[-1]["env_body"]
     assert "export GEMINI_API_KEY=gem-impl-key\n" in prep_seen[-1]["env_body"]
     assert "OPENAI_API_KEY" not in prep_seen[-1]["env_body"]
     argv = launched[-1][0]
-    assert argv[argv.index("--provider") + 1] == "anthropic"
-    assert argv[argv.index("--model") + 1] == "claude-opus-5-6"
+    assert argv[argv.index("--provider") + 1] == "google"
+    assert argv[argv.index("--model") + 1] == "gemini-4-neon"
     assert argv[argv.index("--thinking") + 1] == "high"
     sh_script = argv[argv.index("-c") + 1]
     assert 'cd "$HOME/"box/r' in sh_script and "refs/heads/ccu/4.0" in sh_script and "ccu.head" in sh_script
@@ -2147,6 +2147,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         ("implement", "openai/gpt-6.3-astra", "openai", "gpt-6.3-astra", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
         ("implement", "google/gemini-2.5-pro", "google", "gemini-2.5-pro", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"),
         ("implement", "sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        ("implement", "pi:opus", "anthropic", "claude-opus-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
         ("builder", "pi:sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
     )
     seq_no = 5
