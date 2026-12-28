@@ -961,6 +961,7 @@ async def test_saved_state_schema_detects_field_type_changes_and_keeps_saved_fie
         why: str | None = None
         advances: str = ""
         pick: str = ""
+        working = True
 
     with monkeypatch.context() as mp:
         mp.setattr(log, "kinds", lambda cls=Subject: base_kinds | {"Task": RenamedTask})
@@ -1034,6 +1035,7 @@ def test_migrate_hook_converts_changed_field_on_load_without_refolding(
             why: str | None = None
             advances: str = ""
             pick: str = ""
+            working = True
 
         return Task
 

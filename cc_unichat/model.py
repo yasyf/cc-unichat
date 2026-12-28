@@ -395,12 +395,12 @@ class Subjects(Ordered[str, Subject]):
     __slots__ = ("active", "links")
 
     def __init__(self, subjects: Mapping[str, Subject] = EMPTY) -> None:
-        super().__init__(subjects.items())
+        super().__init__(pairs := [*subjects.items()])
         ties: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
-        for id, s in subjects.items():
+        for id, s in pairs:
             for e in edges(s):
                 ties[e].add(id)
-        self.active = Ordered((id, s) for id, s in subjects.items() if s.working)
+        self.active = Ordered((id, s) for id, s in pairs if s.working)
         self.links = Ordered((e, frozenset(ids)) for e, ids in ties.items())
 
     def set(self, id: str, s: Subject | None) -> Subjects:
