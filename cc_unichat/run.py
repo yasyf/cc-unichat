@@ -817,7 +817,7 @@ def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
     pre, nb = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if ref and base else ("", "")
     push = (
         f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {nb}--remotes=origin 2>/dev/null); '
-        f'[ "${{ccu_n:-0}}" -gt 0 ] && git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2; '
+        f'[ "${{ccu_n:-0}}" -gt 0 ] && {{ git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2 || ccu_f=1; }}; '
     )
     post = (
         f'ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then {push if ref else ""}'
@@ -1217,7 +1217,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if at:
                 want_head = node == "work" or (role == "implement" and not fresh)
                 hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if want_head else None
-                none = '[ "$rc" = 0 ] && [ "$ccu_h" = "$ccu_b" ] && rc=1; ' * (role == "implement")
+                none = '[ "$rc" = 0 ] && { [ "$ccu_h" = "$ccu_b" ] || [ "$ccu_f" ]; } && rc=1; ' * (role == "implement")
                 cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
                 argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
             elif load:
