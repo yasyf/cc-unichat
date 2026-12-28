@@ -1516,10 +1516,13 @@ def write_step(stream: Path, pid: str, offset: int) -> None:
     pi.write_atomic(stream.with_suffix(".step"), json.dumps({"pid": pid, "offset": offset}) + "\n")
 
 
-def exit_code(ev: Mapping[str, Any]) -> int:
-    if isinstance(code := ev.get("exitCode"), int):
+def exit_code(ev: Mapping[str, Any], saved: int | None = None) -> int | None:
+    off = ev.get("offset")
+    if saved is not None and (not isinstance(off, int) or isinstance(off, bool) or off != saved):
+        return None
+    if isinstance(code := ev.get("exitCode"), int) and not isinstance(code, bool):
         return code
-    return 128 if ev.get("signal") or ev.get("oomKilled") else 0
+    return 128 if ev.get("signal") or ev.get("oomKilled") else None
 
 
 def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
@@ -1637,35 +1640,40 @@ class StepWatcher:
         if not self.entries:
             self._retire(proc)
 
-    def _handle(self, ev: Mapping[str, Any]) -> None:
+    def _handle(self, ev: Mapping[str, Any]) -> bool:
         kind, machine, step = ev.get("type"), ev.get("machine"), ev.get("step")
         if not (isinstance(machine, str) and isinstance(step, str)):
-            return
+            return True
         if kind == "output":
             if (entry := self.entries.get((machine, step))) is None:
-                return
+                return True
             self._crashes, entry.pid = 0, str(ev.get("pid") or entry.pid)
-            if (ev_off := int(ev["offset"])) > entry.offset:
+            if isinstance(ev_off := ev.get("offset"), int) and not isinstance(ev_off, bool) and ev_off > entry.offset:
                 raw = (ev.get("data") or "").encode("utf-8")
                 if part := raw[max(0, entry.offset - max(0, ev_off - len(raw))) :]:
                     write_private(entry.stream, part, "ab")
                     entry.offset = min(ev_off, entry.offset + len(part))
                     write_step(entry.stream, entry.pid, entry.offset)
                     entry.changed.set()
-            return
-        if kind not in ("exit", "lost", "error") or (entry := self.entries.pop((machine, step), None)) is None:
-            return
+            return True
+        if kind not in ("exit", "lost", "error") or (entry := self.entries.get((machine, step))) is None:
+            return True
+        code = exit_code(ev, entry.offset) if kind == "exit" else None
+        if kind == "exit" and code is None:
+            return False
+        self.entries.pop((machine, step), None)
         self._crashes = 0
         if kind == "exit":
-            entry.pid, entry.offset = str(ev.get("pid") or entry.pid), max(entry.offset, int(ev.get("offset", 0)))
+            entry.pid = str(ev.get("pid") or entry.pid)
             write_step(entry.stream, entry.pid, entry.offset)
-            append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(ev)})
+            append_exit(entry.stream, {"type": "ccu.exit", "code": code})
         else:
             detail = ev.get("error") or f"step {step} on {machine} lost"
             append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
         entry.changed.set()
         if not self.entries:
             self._retire(self._proc)
+        return True
 
     @staticmethod
     async def _kill(proc: asyncio.subprocess.Process) -> None:
@@ -1678,8 +1686,8 @@ class StepWatcher:
         assert proc.stdout is not None
         try:
             while self._proc is proc and (raw := await proc.stdout.readline()):
-                if self._proc is proc and (ev := parse_json(raw)):
-                    self._handle(ev)
+                if self._proc is proc and (ev := parse_json(raw)) and not self._handle(ev):
+                    break
         finally:
             if proc.returncode is None:
                 self._close_in(proc)
@@ -1816,16 +1824,20 @@ class BoxHost(Host):
                 if existing is None or WATCHER._proc is None or WATCHER._proc.returncode is not None:
                     await WATCHER.add(*key, step_pid, stream, max(saved, existing.offset) if existing else saved)
                 return "run.alive", run.id, step_meta
+            if done := ended_from(run, cur := inspect_stream(stream), stream):
+                WATCHER.remove(*key)
+                return done
+            saved = max(saved, read_step(stream, cur[1], cur[6])[1])
             if existing := WATCHER.entries.get(key):
                 saved = max(saved, existing.offset)
             if (pid := str(st.get("pid") or step_pid)) and pid != step_pid:
                 write_step(stream, pid, saved)
-            state_val, off = st.get("state"), st.get("offset")
-            if state_val == "running" or (state_val == "exited" and isinstance(off, int) and off > saved):
+            state_val, code = st.get("state"), exit_code(st, saved)
+            if state_val == "running" or (state_val == "exited" and code is None):
                 await WATCHER.add(*key, pid, stream, saved)
                 return "run.alive", run.id, step_meta
             if state_val == "exited":
-                append_exit(stream, {"type": "ccu.exit", "code": exit_code(st)})
+                append_exit(stream, {"type": "ccu.exit", "code": code})
             WATCHER.remove(*key)
             if done := ended_from(run, fresh := inspect_stream(stream), stream):
                 return done

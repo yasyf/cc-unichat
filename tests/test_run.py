@@ -8531,6 +8531,199 @@ async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunk
     assert overlap.read_bytes() == "aé中😀b\n".encode()
 
 
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_follower_eof_missing_exit_and_shutdown_race_never_synthesize_exit(
+    fakes: Path, tmp_path: Path
+) -> None:
+    turn_mid = json.dumps(
+        {"type": "assistant", "message": {"id": "m-mid", "content": [{"type": "text", "text": "checking"}]}}
+    )
+    turn_done = json.dumps({"type": "result", "subtype": "success", "session_id": "s-ok", "result": "approved"})
+    mid_bytes = (turn_mid + "\n").encode()
+
+    # 1. Direct exit_code and StepWatcher checks: missing exit data or undrained output never writes ccu.exit;
+    # real lost events still close with code=None.
+    assert run.exit_code({}) is None and run.exit_code({"exitCode": None}) is None
+    assert run.exit_code({"exitCode": False}) is None and run.exit_code({"exitCode": 0, "offset": 5}, 3) is None
+    assert run.exit_code({"exitCode": 0}, 3) is None and run.exit_code({"exitCode": 0, "offset": 3}, 3) == 0
+    assert run.exit_code({"signal": "SIGTERM"}) == 128 and run.exit_code({"oomKilled": True}) == 128
+
+    unit_stream = spool(tmp_path, {"type": "ccu.start", "host": "m-u", "workspace": "w-u", "step": "s-u"}, b"")
+    watcher = run.StepWatcher()
+    entry = watcher.entries[("m-u", "s-u")] = run.WatchEntry(unit_stream, "p1", 0)
+    out_ev = {
+        "type": "output",
+        "machine": "m-u",
+        "step": "s-u",
+        "pid": "p1",
+        "offset": len(mid_bytes),
+        "data": turn_mid + "\n",
+    }
+    assert watcher._handle(out_ev)
+    assert not watcher._handle({"type": "exit", "machine": "m-u", "step": "s-u", "pid": "p1", "offset": len(mid_bytes)})
+    undrained = {"type": "exit", "machine": "m-u", "step": "s-u", "pid": "p1", "offset": len(mid_bytes) + 10}
+    assert not watcher._handle(undrained | {"exitCode": 0})
+    assert ("m-u", "s-u") in watcher.entries and entry.offset == len(mid_bytes)
+    assert run.read_step(unit_stream, 0, 0)[1] == len(mid_bytes) and '"ccu.exit"' not in unit_stream.read_text()
+    assert watcher._handle({"type": "lost", "machine": "m-u", "step": "s-u", "error": "box gone"})
+    assert ("m-u", "s-u") not in watcher.entries and run.inspect_stream(unit_stream)[3] == {
+        "type": "ccu.exit",
+        "code": None,
+        "why": "lost: box gone",
+    }
+
+    # 2. Restart with one remote worker mid-turn at shutdown (plus missing-exit status & follower EOF on reopen)
+    # and a second remote worker whose completion races log close.
+    wrap_cc_remote(
+        fakes,
+        "if args[:2] == ['step', 'status'] and (bf := log / f'bad_status.{args[3]}').is_file():\n"
+        "    bf.unlink(missing_ok=True)\n"
+        "    sd = log / 'steps' / args[3]\n"
+        "    out_sz = (sd / 'out').stat().st_size if (sd / 'out').is_file() else 0\n"
+        "    pid = (sd / 'pid').read_text().strip() if (sd / 'pid').is_file() else ''\n"
+        "    row = {'machine': args[2], 'step': args[3], 'pid': pid, 'state': 'exited', 'offset': out_sz}\n"
+        "    print(json.dumps(row))\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['step', 'watch']:\n"
+        "    _orig = sys.stdin\n"
+        "    def _tap():\n"
+        "        for line in _orig:\n"
+        "            if line.strip():\n"
+        "                with (log / 'watch-adds.jsonl').open('a') as wf:\n"
+        "                    wf.write(line)\n"
+        "                req = json.loads(line)\n"
+        "                ef = log / f\"eof_watch.{req.get('step', '')}\"\n"
+        "                if req.get('op') == 'add' and ef.is_file():\n"
+        "                    ef.unlink(missing_ok=True)\n"
+        "                    print(json.dumps({\n"
+        "                        'type': 'exit', 'machine': req['machine'], 'step': req['step'],\n"
+        "                        'pid': str(req.get('pid') or ''), 'offset': int(req.get('offset', 0)),\n"
+        "                    }), flush=True)\n"
+        "                    sys.exit(0)\n"
+        "            yield line\n"
+        "    sys.stdin = _tap()\n",
+    )
+    claude_bin = fakes.parent / "bin" / "claude"
+    claude_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "log = pathlib.Path(os.environ['FAKE_LOG'])\n"
+        "with (log / 'claude').open('a') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "sys.stdin.buffer.read()\n"
+        f"print({turn_mid!r}, flush=True)\n"
+        "gate = log / f\"go.{os.environ['CCU_RUN']}\"\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"print({turn_done!r}, flush=True)\n"
+    )
+    claude_bin.chmod(0o755)
+
+    first = daemon(run.HOME)
+    second: Daemon | None = None
+    gates: list[Path] = []
+    try:
+        first.submit("budget.configured", BUDGET, DEFAULT | {"caps": 5})
+        ask_id = f"ask-{first.submit('owner.said', 'C1/1.0', {'text': 'review both', 'channel': 'C1'}).seq}"
+        await settle(first)
+        seq_mid = first.submit("task", ask_id, {"brief": "mid-turn review", "role": "builder"}).seq
+        seq_race = first.submit("task", ask_id, {"brief": "racing review", "role": "builder"}).seq
+        await until_true(
+            lambda: all(
+                any(
+                    r.about == f"task-{s}"
+                    and r.stream is not None
+                    and run.read_step(Path(r.stream), 0, 0)[1] == len(mid_bytes)
+                    for r in first.state.live(Run)
+                )
+                for s in (seq_mid, seq_race)
+            )
+        )
+        [r_mid] = [r for r in first.state.live(Run) if r.about == f"task-{seq_mid}"]
+        [r_race] = [r for r in first.state.live(Run) if r.about == f"task-{seq_race}"]
+        assert r_mid.stream is not None and r_race.stream is not None
+        s_mid, s_race = Path(r_mid.stream), Path(r_race.stream)
+        step_mid, step_race = run.header(s_mid)[0]["step"], run.header(s_race)[0]["step"]
+        go_mid, go_race = fakes / f"go.{r_mid.id}", fakes / f"go.{r_race.id}"
+        gates.extend((go_mid, go_race))
+
+        race_hit = asyncio.Event()
+        real_submit = first.submit
+
+        def racing_submit(
+            kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+        ) -> State:
+            if kind == "run.ended" and subject == r_race.id:
+                race_hit.set()
+                first.log.db.close()
+            return real_submit(kind, subject, data, done, queued)
+
+        first.submit = racing_submit  # type: ignore[method-assign]
+        go_race.write_text("")
+        await asyncio.wait_for(race_hit.wait(), 10.0)
+        for task in list(first.running):
+            task.cancel()
+        await asyncio.gather(*first.running, return_exceptions=True)
+        if first.timer:
+            first.timer.cancel()
+        await run.WATCHER.close()
+
+        assert '"ccu.exit"' not in s_mid.read_text() and run.read_step(s_mid, 0, 0)[1] == len(mid_bytes)
+        assert '"ccu.exit"' in s_race.read_text()
+
+        bad_status, eof_watch = fakes / f"bad_status.{step_mid}", fakes / f"eof_watch.{step_mid}"
+        bad_status.write_text("")
+        eof_watch.write_text("")
+
+        second = daemon(run.HOME)
+        assert second.state[r_mid.id].open and second.state[r_race.id].open
+        second.started()
+        second.resume()
+
+        def reattached_mid() -> bool:
+            if second is None or second.state[r_race.id].open or bad_status.exists() or eof_watch.exists():
+                return False
+            adds_p = fakes / "watch-adds.jsonl"
+            if not adds_p.is_file():
+                return False
+            adds = [json.loads(line) for line in adds_p.read_text().splitlines() if line.strip()]
+            return len([a for a in adds if a.get("op") == "add" and a.get("step") == step_mid]) >= 3
+
+        await until_true(reattached_mid)
+        assert second.state[r_mid.id].open and '"ccu.exit"' not in s_mid.read_text()
+        adds = [json.loads(line) for line in (fakes / "watch-adds.jsonl").read_text().splitlines() if line.strip()]
+        mid_adds = [a["offset"] for a in adds if a.get("op") == "add" and a.get("step") == step_mid]
+        assert mid_adds[0] == 0 and all(off == len(mid_bytes) for off in mid_adds[1:])
+
+        go_mid.write_text("")
+        await settle(second)
+
+        assert len(kinds(second, "run.ended", r_mid.id)) == 1
+        assert second.state[r_mid.id].outcome == "ok" and second.state[r_mid.id].result == "approved"
+        assert s_mid.read_text().splitlines()[1:-1] == [turn_mid, turn_done]
+        assert len(kinds(second, "run.ended", r_race.id)) == 1
+        assert second.state[r_race.id].outcome == "ok" and second.state[r_race.id].result == "approved"
+        assert s_race.read_text().splitlines()[1:-1] == [turn_mid, turn_done]
+    finally:
+        for g in gates:
+            g.write_text("")
+        for srv in (first, second):
+            if srv is not None:
+                for task in list(srv.running):
+                    task.cancel()
+                if srv.running:
+                    await asyncio.gather(*srv.running, return_exceptions=True)
+                if srv.timer:
+                    srv.timer.cancel()
+                srv.log.db.close()
+        await run.WATCHER.close()
+
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    detached = [c.split()[c.split().index("--id") + 1] for c in calls if c.startswith("step --detach")]
+    assert detached.count(step_mid) == 1 and detached.count(step_race) == 1
+    assert len((fakes / "claude").read_text().splitlines()) == 2
+
+
 async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fakes: Path, tmp_path: Path) -> None:
     line1 = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "working"}]}})
     line2 = json.dumps({"type": "result", "subtype": "success", "session_id": "s-old", "result": "old done"})
