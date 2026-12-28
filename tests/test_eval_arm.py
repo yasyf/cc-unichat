@@ -340,14 +340,16 @@ async def test_eval_arm_coordinator_config_wakes_inbox_and_subsequent_turn(tmp_p
             daemon.submit("cci.record", "cci:ccu", {"seq": 1, "to": [lid], "text": "report ready"})
             seen["wakes"].append(daemon.state.seq)
             tok = {"claude-opus-5-6/input": 100, "claude-opus-5-6/output": 20}
-            return (
-                "run.ended",
-                rid,
-                {"outcome": "ok", "model": "claude-opus-5-6", "result": "turn 1", "dollars": 0.01, "tokens": tok},
-            )
+            out = {"outcome": "ok", "model": "claude-opus-5-6", "result": "turn 1", "scoped": True}
+            return "run.ended", rid, out | {"dollars": 0.01, "tokens": tok}
         if kind == "pi" and turn == 2:
             tok = {"claude-opus-5-6/input": 200, "claude-opus-5-6/output": 40}
-            out = {"outcome": "ok", "model": "claude-opus-5-6", "result": "pi coordinator final synthesis"}
+            out = {
+                "outcome": "ok",
+                "model": "claude-opus-5-6",
+                "result": "pi coordinator final synthesis",
+                "scoped": True,
+            }
             return "run.ended", rid, out | {"dollars": 0.015, "tokens": tok}
         if kind == "astra" and turn == 1:
             ask_id = next(iter(state[rid].asks))
