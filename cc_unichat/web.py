@@ -45,6 +45,13 @@ CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
 ANSWER_FIELDS = frozenset("drive id option_id revision request_id".split())
+CARD_FIELDS = {
+    "text": ("text",), "story": ("happened", "matters", "rulings"), "options": ("options", "recommended", "reason"),
+    "table": ("title", "text", "columns", "rows"), "visual": ("visual", "source", "caption"),
+    "status": ("state", "text"), "change": ("change",),
+}
+RAW_ID = re.compile(r"\b(?:ask|task|dec|run|page|lane|post|ruling|apr|chg|hold|undo)-[A-Za-z0-9._-]+\b|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b|\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,40}\b")
+RAW_PATH = re.compile(r"(?:^|[\s(`\"'\[])(?:~/|\.\.?/|\.[A-Za-z0-9_-]+/|/(?:Users|home|tmp|var|private|etc|opt|srv|mnt|Volumes|root)(?:/|$)|/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,6}\b|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\b|\$[A-Z_][A-Z0-9_]*")
 SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
@@ -239,6 +246,173 @@ def drives(state: State, live_asks: Sequence[Ask], works: set[str], memo: dict[s
     ordered = sorted({*works, ""}, key=lambda d: (not d, -recent.get(d, 0), -seq(d) if d else 0))
     rows = [{"id": d, "title": pages.ask_heading(state, state[d], 72) if d else "Outside drives"} for d in ordered]
     return homes, rows
+
+
+def _short_authored(val: Any) -> str | None:
+    if not isinstance(val, str) or "\n" in val or "\r" in val:
+        return None
+    t = " ".join(REF.sub(r"\2", val).split())
+    return None if not t or len(t) > 60 or t.endswith(("…", "...")) or RAW_ID.search(t) or RAW_PATH.search(t) else t
+
+
+def _human_slug(val: Any) -> str | None:
+    s = val.strip() if isinstance(val, str) else ""
+    if not s or s in (MAIN, META) or s.startswith("lane-") or RAW_ID.search(s) or not any(c.isalpha() for c in s):
+        return None
+    lbl = " ".join(s.replace("-", " ").replace("_", " ").split())
+    return (lbl[:1].upper() + lbl[1:] if lbl.islower() else lbl) if lbl and len(lbl) <= 60 else None
+
+
+def _drive_root(state: State, drive_id: str) -> Ask | None:
+    if isinstance(s := state.subjects.get(drive_id), Ask):
+        return s
+    asks = [a for a in state.of(Ask) if not a.deleted]
+    roots = [a for a in asks if a.parent is None]
+    pool = next((p for p in ([a for a in roots if a.mail], [a for a in roots if a.deliverable], roots, asks) if p), ())
+    return min(pool, key=lambda a: (seq(a.id), a.id), default=None)
+
+
+def _drive_name(state: State, drive_id: str, root: Ask | None) -> str:
+    if root is None:
+        return _human_slug(drive_id) or drive_id
+    if root.title_digest == "manual" and (t := pages.short(root.title or "", 60)) and not RAW_ID.fullmatch(t):
+        return t
+    ln = state.subjects.get(root.lane) if root.lane else None
+    pa, pl = state.subjects.get(f"page-{root.id}"), state.subjects.get(f"page-{root.lane}") if root.lane else None
+    proj = None if isinstance(root.project, str) and root.project.startswith("lane-") else root.project
+    ctx = ln.context.partition(":")[2].strip("/").rsplit("/", 1)[-1] if isinstance(ln, Lane) and ln.context and ":" in ln.context else None
+    cands = (
+        *map(_short_authored, (root.title, getattr(pa, "title", None) if isinstance(pa, pages.Page) else None, getattr(pl, "title", None) if isinstance(pl, pages.Page) else None, ln.title if isinstance(ln, Lane) else None, proj, root.deliverable)),
+        _human_slug(ctx), _human_slug(root.lane),
+        *(t for raw in (root.title, root.deliverable, root.words) if raw and (t := pages.short(raw, 60)) and not RAW_ID.fullmatch(t)),
+    )
+    return next((c for c in cands if c), "Untitled drive")
+
+
+def _drive_core(drive_id: str, state: State) -> tuple[Any, ...]:
+    root, posts = _drive_root(state, drive_id), pages.posts_by(state)
+    decs = sorted((d for d in state.of(Decision) if d.open and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)), key=lambda d: (seq(d.id), d.id))
+    apps = [(c, a) for c in state.live(Change) if c.approval and isinstance(a := state.subjects.get(c.approval), Approval) and a.open and not pages.rejected(state, a, posts)]
+    has_ctrl = bool(apps) or any(d.open for d in state.of(PastQueue))
+    open_runs = [r for r in state.live(Run) if r.role != "judge"]
+    running, open_tasks, ctrl_ids = [r for r in open_runs if r.held is None], list(state.live(Task)), {c.id for c, _ in apps}
+    has_work = bool(open_tasks or open_runs or any(c.id not in ctrl_ids for c in state.live(Change)))
+    root_open = bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
+    st = "waiting on you" if decs or has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
+    return _drive_name(state, drive_id, root), posts, decs, apps, running, open_tasks, st, bool(decs or has_ctrl or has_work or root_open)
+
+
+def drive_summary(drive_id: str, state: State) -> dict[str, Any]:
+    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state)
+    return {"id": drive_id, "name": name, "state": st, "waiting": len(decs), "running_count": len(running), "active": active}
+
+
+def _decision_detail(state: State, d: Decision, posts: Mapping[str, Sequence[Post]], held: Mapping[str, set[str]]) -> dict[str, Any]:
+    cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
+    norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
+    texts, tables, opt_items, card_blks, rec, reason, seen_opts = [], [], [], [], None, None, False
+    for b in (b for b in d.doc.get("blocks") or () if isinstance(b, Mapping)):
+        if fields := CARD_FIELDS.get(kind := b.get("kind") or ""):
+            blk = {k: b[k] for k in ("kind", *fields) if k in b}
+            if "options" in blk:
+                blk["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in blk["options"] if isinstance(o, Mapping)]
+            card_blks.append(blk)
+        if kind == "text" and isinstance(t := b.get("text"), str) and t.strip():
+            texts.append(t.strip())
+        elif kind == "options" and not seen_opts:
+            seen_opts, opt_items = True, [o for o in b.get("options") or () if isinstance(o, Mapping) and isinstance(o.get("label"), str)]
+            rec, reason = b.get("recommended"), r.strip() if isinstance(r := b.get("reason"), str) and r.strip() else None
+        elif kind == "table":
+            cols, rows = [cell(c) for c in b.get("columns") or ()], [[cell(c) for c in r] for r in b.get("rows") or () if isinstance(r, list | tuple) and r]
+            if cols or rows:
+                tables.append({"columns": cols, "rows": rows})
+    options, notes = decision_options(d), defaultdict(list)
+    for tbl in tables:
+        for row in tbl["rows"]:
+            if k := norm(row[0]):
+                notes[k].extend(f"{tbl['columns'][i]}: {v}" if i < len(tbl["columns"]) and tbl["columns"][i] else v for i, v in enumerate(row[1:], 1) if v)
+    consequences = {
+        o["label"]: "; ".join([
+            *(v.strip() for v in (o.get("detail"),) if isinstance(v, str) and v.strip()),
+            *(f"Cost: {c.strip()}" for c in (o.get("cost"),) if isinstance(c, str) and c.strip()),
+            *notes.get(norm(o["label"]), ()),
+        ]) or None
+        for o in opt_items
+    }
+    pg = p if isinstance(p := state.subjects.get(f"page-{d.id}"), pages.Page) and not pages.withdrawn(state, p, posts) else None
+    head = (pg.head or {}) if pg else {}
+    story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
+    rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
+    glance = {k: v.strip() for k in ("status", "next") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
+    page_blks, since = list(pg.blocks) if pg else [], int(min(p.at for p in ps)) if (ps := posts.get(d.id)) else None
+    bkinds = (
+        (Change, 0, lambda s: s.title or "A pull request"),
+        (Task, 1, lambda s: pages.heading(s.advances or s.title, s.advances or s.brief, 60) or "A task"),
+        (Decision, 2, lambda s: title(s.doc) or s.title or ("A pull request approval" if isinstance(s, Approval) else "A decision")),
+    )
+    blockers = [
+        {"id": i, "title": lbl}
+        for _, i, lbl in sorted((n, s.id, fn(s)) for i in blocking(held, d.id) for cls, n, fn in bkinds if isinstance(s := state.subjects.get(i), cls))
+    ]
+    links = {
+        t: (t if t.startswith("https://") else f"/api/pages/{pid}" if isinstance(p := state.subjects.get(pid := t if t.startswith("page-") else f"page-{t}"), pages.Page) and not pages.withdrawn(state, p, posts) else None)
+        for t, _ in REF.findall(json.dumps([card_blks, page_blks, story, glance], ensure_ascii=False, default=sorted))
+    }
+    return {
+        "id": d.id, "ask": d.ask, "title": title(d.doc) or d.title or "", "since": since, "options": options,
+        "recommended": rec if isinstance(rec, str) and rec in {o["label"] for o in options} else None,
+        "revision": decision_revision(d), "blockers": blockers, "bundle": None,
+        "explanation": "\n\n".join(texts) or None, "reason": reason, "consequences": consequences, "tables": tables,
+        "page_url": f"/api/pages/{pg.id}" if pg else None, "story": story, "glance": glance,
+        "card_blocks": card_blks, "page_blocks": page_blks, "links": links,
+    }
+
+
+def _drive_progress(state: State) -> dict[str, list[str]] | None:
+    tasks = [t for t in state.of(Task) if t.needs.get("node") in ("work", "check", "review")]
+    passed = {(t.ask, t.needs.get("work"), t.needs.get("node"), t.needs.get("check_id")) for t in tasks if t.outcome == "ok"}
+    proven, remaining = [], []
+    for t in sorted((t for t in tasks if t.needs.get("node") == "work" and not t.needs.get("dropped")), key=lambda t: (t.needs.get("order") or 0, seq(t.id))):
+        lbl = next((pages.short(v, 60) for v in (t.advances, t.title) if isinstance(v, str) and (c := " ".join(REF.sub(r"\2", v).split())) and not RAW_ID.search(c) and not RAW_PATH.search(c)), None)
+        for c in t.needs.get("criteria") or ():
+            proof = (t.ask, t.id, "check", c["check"]) if "check" in c else (t.ask, t.id, "review", None)
+            out = pages.short(c.get("text") or "", 90) or ("automated check" if "check" in c else "independent review")
+            (proven if proof in passed else remaining).append((lbl if out.casefold() == lbl.casefold() else f"{lbl} — {out}") if lbl else out)
+    return {"proven": proven, "remaining": remaining} if proven or remaining else None
+
+
+def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]) -> dict[str, Any]:
+    name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state)
+    held = holders(state)
+    decisions = [_decision_detail(state, d, posts, held) for d in decs]
+    approvals = [{"id": c.id, "title": c.title or c.id, "head": c.head, "checks": c.verdict or "pending", "approval": a.id, "lane": c.lane, "actions": []} for c, a in apps]
+    running = [
+        {
+            "id": r.id, "worker": pages.role_name(r.role), "role": r.role, "lane": r.lane or spend.lane_of(state, r.id), "about": r.about, "progress": r.progress,
+            "title": next((pages.short(v, 120) for v in (r.title, *((t.title, t.advances, t.needs.get("item"), t.brief) if isinstance(t := state.subjects.get(r.about), Task) else ()), pages.role_name(r.role)) if isinstance(v, str) and v.strip()), "A run"),
+        }
+        for r in running_runs
+    ]
+    work = [{"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "worker": pages.role_name(t.role), "role": t.role, "lane": t.lane, "ask": t.ask, "status": "working"} for t in open_tasks]
+    counts: dict[str, int] = defaultdict(int)
+    for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
+        sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
+        counts["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
+    zone = spend.budget(state).zone
+    today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
+    past = [
+        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
+        for d in sorted(
+            (d for d in state.of(Decision) if not d.open and d.answer is not None and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
+            key=lambda d: (d.answered_at or 0.0, d.answer_seq or 0, d.id), reverse=True,
+        )[:PAGE]
+    ]
+    return {
+        "id": drive_id, "name": name, "state": st, "active": active, "waiting": len(decisions), "running_count": len(running),
+        "position": state.seq, "decisions": decisions, "approvals": approvals, "running": running, "work": work,
+        "counts": dict(counts), "spend": {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None,
+        "progress": _drive_progress(state), "past_decisions": past, "history": list(hist["history"]), "history_more": hist["more"],
+    }
 
 
 def project(state: State, at: float, drive: str | None = None, about: str | None = None, *, isolated: bool = False) -> dict[str, Any]:
@@ -720,6 +894,8 @@ class Web:
             elif method == "GET" and path == "/history":
                 b = qs["before"][0] if "before" in qs else None
                 reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=qdrive)).encode())
+            elif method == "GET" and self.multi and (path == "/api/drives" or path.startswith("/api/drives/")):
+                reply = self.drives_api(path)
             elif method == "GET" and api:
                 s, out = dm.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
@@ -767,6 +943,24 @@ class Web:
             pass
         finally:
             writer.close()
+
+    def drives_api(self, path: str) -> bytes:
+        assert isinstance(self.daemon, Drives)
+        if path == "/api/drives":
+            if not all(d.ready for d in self.daemon.daemons.values()):
+                return response(503, json.dumps({"error": STARTING}).encode())
+            items = sorted((drive_summary(did, dm.state) for did, dm in self.daemon.daemons.items()), key=lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"]))
+            return response(200, SECRET.sub(r"\1…", json.dumps({"drives": items}, default=sorted)).encode())
+        tail = path[12:]
+        drive_id = unquote(tail) if tail and "/" not in tail else ""
+        if not drive_id or "/" in drive_id or "\x00" in drive_id:
+            return response(404, json.dumps({"error": "not_found"}).encode())
+        dm, err = self._dm(drive_id)
+        if err or dm is None:
+            return err
+        if not dm.ready:
+            return response(503, json.dumps({"error": STARTING}).encode())
+        return response(200, SECRET.sub(r"\1…", json.dumps(drive_detail(drive_id, dm.state, dm.now(), self.page(drive=drive_id)), default=sorted)).encode())
 
     def answer_api(self, raw: bytes, allowed: bool) -> tuple[int, bytes]:
         def out(code: int, payload: Mapping[str, Any]) -> tuple[int, bytes]:

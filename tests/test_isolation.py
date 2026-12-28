@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -673,5 +674,100 @@ async def test_approval_stays_head_bound_and_refused_on_api_answers(tmp_path: Pa
         assert da.state[app_id].open
         assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{app_id}", "value": "Merge", "head": head}, ch.token))[0] == 200
         assert not da.state[app_id].open and da.state[app_id].answer == "Merge"
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_scoped_drive_get_endpoints_group_asks_isolate_drives_and_stay_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    boot, shutdown, _ = await _option_env(tmp_path)
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, db, da_ask, run_a = _seed_two_drives(dr)
+        db_ask = next(a.id for a in db.state.live(Ask) if a.mail)
+        da.state = da.state.put(
+            replace(da.state[da_ask], title="Alpha storage", kinds={"work": {}}),
+            Ask(id="ask-sub-a", wait=OWNER, words="Subordinate ask", source="C1/2.0", lane="lane-a", parent=da_ask, title="Follow-up", kinds={"work": {}}),
+        )
+        db.state = db.state.put(replace(db.state[db_ask], title="Beta ranking", kinds={}))
+        doc1 = {
+            "title": "Strategy?",
+            "blocks": [
+                {"kind": "text", "text": "Choose the storage path."},
+                {"kind": "options", "recommended": "Keep fast", "reason": "Lower risk", "options": [{"label": "Keep fast", "detail": "Low latency"}, {"label": "Rewrite", "cost": "2 days"}]},
+            ],
+        }
+        q1 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-a1", "doc": doc1}}, local=False)
+        q2 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": "ask-sub-a", "data": {"run": run_a, "request_id": "q-a2", "doc": _choice_doc("Sub question?", ["Option X", "Option Y"])}}, local=False)
+        d1, d2 = f"dec-{q1['seq']}", f"dec-{q2['seq']}"
+        da.state = da.state.put(Task(id="task-blocked", wait=until(d1, d2), ask=da_ask, lane="lane-a", brief="Blocked work", title="Ship index", role="implement"))
+        head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+        app_id = f"o/r#1@{head[:7]}"
+        da.state = da.state.put(
+            Change(id="o/r#1", wait=OWNER, repo="o/r", number=1, ask=da_ask, lane="lane-a", head=head, active=100.0, read=head, title="Fix bug", approval=app_id),
+            Approval(id=app_id, wait=OWNER, ask=da_ask, lane="lane-a", doc=_choice_doc("Approve", ["Merge", "Hold"]), change="o/r#1"),
+        )
+        run_b = next(r.id for r in db.state.live(Run) if r.role == "builder")
+        qb = dr.answer({"drive": "drive-b", "kind": "decide", "subject": db_ask, "data": {"run": run_b, "request_id": "q-b1", "doc": _choice_doc("Beta choice?", ["Beta 1", "Beta 2"])}}, local=False)
+        db_dec = f"dec-{qb['seq']}"
+
+        paged: list[str] = []
+        orig_a, orig_b = da.log.page, db.log.page
+        monkeypatch.setattr(da.log, "page", lambda *a, **kw: (paged.append("drive-a"), orig_a(*a, **kw))[1])
+        monkeypatch.setattr(db.log, "page", lambda *a, **kw: (paged.append("drive-b"), orig_b(*a, **kw))[1])
+
+        code, raw = await http_get(port, "/api/drives")
+        assert code == 200 and paged == []
+        listed = json.loads(raw)["drives"]
+        assert [d["id"] for d in listed] == ["drive-a", "drive-b"]
+        by_id = {d["id"]: d for d in listed}
+        assert by_id["drive-a"] == {"id": "drive-a", "name": "Alpha storage", "state": "waiting on you", "waiting": 2, "running_count": 1, "active": True}
+        assert by_id["drive-b"]["name"] == "Beta ranking" and by_id["drive-b"]["waiting"] == 1
+        assert not ({"decisions", "approvals", "history", "past_decisions"} & set(by_id["drive-a"]))
+
+        code_a, raw_a = await http_get(port, "/api/drives/drive-a")
+        assert code_a == 200 and set(paged) == {"drive-a"}
+        det_a = json.loads(raw_a)
+        assert det_a["id"] == "drive-a" and det_a["name"] == "Alpha storage" and det_a["waiting"] == 2
+        assert [d["id"] for d in det_a["decisions"]] == [d1, d2]
+        dec1, dec2 = det_a["decisions"]
+        assert dec1["recommended"] == "Keep fast" and dec1["reason"] == "Lower risk"
+        assert dec1["consequences"] == {"Keep fast": "Low latency", "Rewrite": "Cost: 2 days"}
+        assert dec1["options"] == web.decision_options(da.state[d1]) and dec1["revision"] == web.decision_revision(da.state[d1])
+        assert [b["id"] for b in dec1["blockers"]] == ["task-blocked"]
+        assert [a["id"] for a in det_a["approvals"]] == ["o/r#1"] and det_a["approvals"][0]["approval"] == app_id
+        assert any(r["worker"] == "Builder" and r["role"] == "builder" for r in det_a["running"])
+        assert any(w["worker"] == "Implementer" and w["role"] == "implement" for w in det_a["work"])
+        assert all(m["subject"] not in (db_ask, db_dec, run_b) for m in det_a["history"])
+
+        paged.clear()
+        code_b, raw_b = await http_get(port, "/api/drives/drive-b")
+        assert code_b == 200 and set(paged) == {"drive-b"}
+        det_b = json.loads(raw_b)
+        assert [d["id"] for d in det_b["decisions"]] == [db_dec] and det_b["approvals"] == []
+        assert (await http_get(port, "/api/drives/missing"))[0] == 404
+        assert (await http_get(port, "/api/drives/"))[0] == 404
+        assert (await http_get(port, "/api/drives/drive-a/extra"))[0] == 404
+
+        opt_keep = next(o["id"] for o in dec1["options"] if o["label"] == "Keep fast")
+        code_ans, raw_ans = await http_post(port, "/api/answers", {"drive": "drive-a", "id": d1, "option_id": opt_keep, "revision": dec1["revision"], "request_id": "ans-board-1"}, ch.token)
+        assert code_ans == 200
+        receipt = json.loads(raw_ans)["receipt"]
+
+        assert {d["id"]: d["waiting"] for d in json.loads((await http_get(port, "/api/drives"))[1])["drives"]} == {"drive-a": 1, "drive-b": 1}
+        d2_ids_before = {o["label"]: o["id"] for o in dec2["options"]}
+        da.submit("decide", "ask-sub-a", {"replaces": d2, "doc": _choice_doc("Sub question?", ["Option Y", "Option X"])})
+        det_after = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert [d["id"] for d in det_after["decisions"]] == [d2]
+        d2_after = det_after["decisions"][0]
+        assert {o["label"]: o["id"] for o in d2_after["options"]} == d2_ids_before and d2_after["revision"] != dec2["revision"]
+        assert det_after["past_decisions"] == [{"id": d1, "title": "Strategy?", "answer": "Keep fast", "answer_seq": receipt, "undo_until": 700.0}]
+        assert any(m["kind"] == "decision.answered" and m["subject"] == d1 for m in det_after["history"])
+
+        monkeypatch.setattr(web, "PAGE", 2)
+        det_bounded = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert len(det_bounded["history"]) == 2 and det_bounded["history_more"] is not None
     finally:
         await shutdown(st, dr, ch, srv)
