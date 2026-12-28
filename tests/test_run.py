@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -441,7 +441,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
 
 
-def daemon(home: Path) -> Daemon:
+def daemon(home: Path, *, now: Callable[[], float] = time.time) -> Daemon:
     executors = {
         **EXECUTORS,
         "judge": judge,
@@ -449,7 +449,7 @@ def daemon(home: Path) -> Daemon:
         "publish": publish,
         "title": title,
     }
-    return Daemon(Log(home / "log.db"), executors)
+    return Daemon(Log(home / "log.db"), executors, now=now)
 
 
 async def settle(daemon: Daemon) -> None:
@@ -7988,7 +7988,15 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         "    sys.exit(0)\n",
     )
 
-    server = daemon(run.HOME)
+    clock = [10_000.0]
+    server = daemon(run.HOME, now=lambda: clock[0])
+
+    async def advance(seconds: float) -> None:
+        clock[0] += seconds
+        server.drift = clock[0] - time.monotonic()
+        server.drain()
+        await settle(server)
+
     try:
         server.submit("owner.said", "C1/1.0", {"text": "implement feature", "channel": "C1"})
         await settle(server)
@@ -7998,11 +8006,11 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         [r1] = [r for r in server.state.of(Run) if r.about == t1]
         assert (r1.outcome, r1.host, r1.workspace, r1.session, r1.released) == ("ok", "bx_1", "w-1", "pi-sess-1", False)
         assert r1.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
-        assert f"release-{r1.id}" not in server.state.subjects
+        assert server.state[f"release-{r1.id}"].release_after == r1.finished + reduce.WARM_BOX
         calls1 = (fakes / "cc-remote").read_text().splitlines()
-        assert "suspend w-1 --config c.yaml" in calls1
-        assert not any(c.startswith(("destroy ", "extend ")) for c in calls1)
+        assert not any(c.startswith(("suspend ", "destroy ", "extend ")) for c in calls1)
 
+        await advance(300.0)
         t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'follow up', 'role': 'implement', 'repo': 'o/r'}).seq}"
         await settle(server)
         [r2] = [r for r in server.state.of(Run) if r.about == t2]
@@ -8010,15 +8018,23 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert r2.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
         assert r2.head != r1.head
         assert kinds(server, "run.started", r2.id)[0].data["session"] == "pi-sess-1"
+        assert f"release-{r1.id}" not in server.state.subjects
+        assert server.state[f"release-{r2.id}"].release_after == r2.finished + reduce.WARM_BOX
         calls2 = (fakes / "cc-remote").read_text().splitlines()
-        assert "resume w-1 --config c.yaml" in calls2
+        assert not any(c.startswith(("resume ", "suspend ", "destroy ", "extend ")) for c in calls2)
         assert len([c for c in calls2 if c.startswith("pool claim ")]) == 1
         assert len((fakes / "uv").read_text().splitlines()) == 1
-        assert calls2.count("suspend w-1 --config c.yaml") == 2
-        assert not any(c.startswith(("destroy ", "extend ")) for c in calls2)
         pi_log = (fakes / "pi").read_text().splitlines()
         assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session" not in pi_log[0]
         assert pi_log[1].startswith(f"{fakes / 'bx_1'}|step-1|") and "--session pi-sess-1" in pi_log[1]
+
+        await advance(605.0)
+        assert f"release-{r2.id}" in server.state.subjects
+        assert not any(c.startswith("suspend ") for c in (fakes / "cc-remote").read_text().splitlines())
+
+        await advance(295.0)
+        assert f"release-{r2.id}" not in server.state.subjects and server.state[r2.id].released is False
+        assert (fakes / "cc-remote").read_text().splitlines().count("suspend w-1 --config c.yaml") == 1
 
         monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
         t3 = f"task-{server.submit('task', 'ask-1', {'brief': 'after expiry', 'role': 'implement', 'repo': 'o/r'}).seq}"
@@ -8028,8 +8044,9 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert server.state[r1.id].released is True and server.state[r2.id].released is True
         assert r3.head == git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD")
         assert git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD^") == r2.head
+        await advance(reduce.WARM_BOX)
         calls3 = (fakes / "cc-remote").read_text().splitlines()
-        assert calls3.count("resume w-1 --config c.yaml") == 2
+        assert calls3.count("resume w-1 --config c.yaml") == 1
         assert "destroy w-1 --config c.yaml" in calls3
         assert len([c for c in calls3 if c.startswith("pool claim ")]) == 2
         assert "suspend w-2 --config c.yaml" in calls3
@@ -8066,9 +8083,12 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
             ("ok", "bx_3", "w-3", "pi-sess-3", False),
         ]
         assert server.state[f"{wid}.check.c"].outcome == "ok"
+        assert f"release-{wruns[0].id}" not in server.state.subjects
+        assert server.state[f"release-{wruns[1].id}"].release_after == wruns[1].finished + reduce.WARM_BOX
+        await advance(reduce.WARM_BOX)
         calls4 = (fakes / "cc-remote").read_text().splitlines()
-        assert "resume w-3 --config c.yaml" in calls4
-        assert calls4.count("suspend w-3 --config c.yaml") == 2
+        assert "resume w-3 --config c.yaml" not in calls4
+        assert calls4.count("suspend w-3 --config c.yaml") == 1
         assert len([c for c in calls4 if c.startswith("pool claim ")]) == 3
         assert len((fakes / "uv").read_text().splitlines()) == 3
         assert [c for c in calls4 if c.startswith("destroy ")] == ["destroy w-1 --config c.yaml"]
@@ -8086,6 +8106,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert (r4.outcome, r4.host, r4.workspace, r4.session, r4.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
         assert (r5.outcome, r5.host, r5.workspace, r5.session, r5.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
         assert r5.head != r4.head
+        await advance(reduce.WARM_BOX)
         calls5 = (fakes / "cc-remote").read_text().splitlines()
         assert calls5.count("resume w-2 --config c.yaml") == 1
         assert calls5.count("suspend w-2 --config c.yaml") == 2
@@ -8109,9 +8130,12 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         server.log.db.close()
 
 
-async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_resets(fakes: Path, tmp_path: Path) -> None:
+async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_resets(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     story = routed()
-    story.at = time.time()
+    story.at = 1_700_049_600.0
+    monkeypatch.setattr(time, "time", lambda: story.at)
     story("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone="UTC")
     (d1 := tmp_path / "s1").mkdir()
     h1 = {"type": "ccu.start", "host": "bx_1", "workspace": "w-1", "step": "ccu-3-0", "driver": pi.DRIVER}
@@ -8132,7 +8156,11 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     held_effs = story(outcome[0], outcome[1], **outcome[2])
     assert story.state[r2].held == start2.data and story.state[r2].wait == until(BUDGET)
     assert (story.state[r2].host, story.state[r2].workspace, story.state[r2].session) == (None, None, None)
-    [rel1] = [e for e in held_effs if e.kind == "host.release"]
+    assert not any(e.kind == "host.release" for e in held_effs)
+    due1 = story.state[f"release-{r1}"].release_after
+    assert due1 == story.state[r1].finished + reduce.WARM_BOX
+    story.at = due1
+    [rel1] = [e for e in story("deadline.fired", f"release-{r1}", deadline=story.at) if e.kind == "host.release"]
     assert rel1 == Effect("host.release", {"release": f"release-{r1}", "stream": str(s1)})
     rk1, rs1, rd1 = await run.release("10.0", rel1, story.state)
     assert (rk1, rs1, rd1) == ("host.released", f"release-{r1}", {"host": "bx_1", "workspace": "w-1", "kept": True})
@@ -8156,11 +8184,42 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     [r4] = [r for r in story.state.live(Run) if r.about == t4]
     assert r4.held is not None and r4.wait == until(BUDGET) and r4.workspace is None
     assert not any(e.kind == "run.start" and e.data["run"] == r4.id for e in ended3)
-    [rel3] = [e for e in ended3 if e.kind == "host.release"]
+    assert not any(e.kind == "host.release" for e in ended3)
+    due3 = story.state[f"release-{r3}"].release_after
+    assert due3 == story.state[r3].finished + reduce.WARM_BOX
+    story.at = due3
+    [rel3] = [e for e in story("deadline.fired", f"release-{r3}", deadline=story.at) if e.kind == "host.release"]
     assert rel3 == Effect("host.release", {"release": f"release-{r3}", "stream": str(s3)})
     rk3, rs3, rd3 = await run.release("11.0", rel3, story.state)
     assert (rk3, rs3, rd3) == ("host.released", f"release-{r3}", {"host": "bx_2", "workspace": "w-2", "kept": True})
     assert "suspend w-2 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
+    story(rk3, rs3, **rd3)
+
+    (d5 := tmp_path / "s5").mkdir()
+    h5 = {"type": "ccu.start", "host": "bx_3", "workspace": "w-3", "step": "ccu-15-0", "driver": pi.DRIVER}
+    s5 = spool(d5, h5, b"")
+    s_idle = routed()
+    s_idle.at = 1_700_049_600.0
+    s_idle("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone="UTC")
+    s_idle("task", "ask-1", brief="fifth", role="implement", repo="o/r")
+    t5, r5 = f"task-{s_idle.state.seq}", f"run-{s_idle.state.seq}"
+    s_idle("run.started", r5, host="bx_3", workspace="w-3", stream=str(s5), driver=pi.DRIVER)
+    ended5 = s_idle("run.ended", r5, outcome="ok", session="pi-sess-3", dollars=1.2)
+    assert not any(e.kind == "host.release" for e in ended5)
+    due5 = s_idle.state[f"release-{r5}"].release_after
+    assert due5 == s_idle.state[r5].finished + reduce.WARM_BOX
+    s_idle.at += 300.0
+    s_idle("task", "ask-1", brief="minute-5 held", role="implement", repo="o/r", after=[t5])
+    t6 = f"task-{s_idle.state.seq}"
+    [r6] = [r for r in s_idle.state.live(Run) if r.about == t6]
+    assert r6.held is not None and r6.wait == until(BUDGET) and r6.workspace is None
+    assert s_idle.state[f"release-{r5}"].release_after == due5
+    s_idle.at = due5
+    [rel5] = [e for e in s_idle("deadline.fired", f"release-{r5}", deadline=s_idle.at) if e.kind == "host.release"]
+    assert rel5 == Effect("host.release", {"release": f"release-{r5}", "stream": str(s5)})
+    rk5, rs5, rd5 = await run.release("12.0", rel5, s_idle.state)
+    assert (rk5, rs5, rd5) == ("host.released", f"release-{r5}", {"host": "bx_3", "workspace": "w-3", "kept": True})
+    assert "suspend w-3 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
 
 
 async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
