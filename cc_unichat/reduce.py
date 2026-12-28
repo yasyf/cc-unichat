@@ -1341,15 +1341,41 @@ def stop_task(state: State, event: Event) -> Result:
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    state = state.put(replace(task, wait=None, outcome="stopped", why=event.data["why"]), *stopped)
     state, ce = close_children(state, event, task, "stopped", event.data["why"])
     state, more = schedule(state, event)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
-    if parent_task or (state[task.lane].run is None and left):
+    if state[task.lane].run is None and left:
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
     return state, [*effects, *ce, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+
+
+def reads_mail(run: Run) -> bool:
+    return bool(hosts.PROFILES["role"].get(run.role, {}).get("plugin")) and hosts.local(run)
+
+
+def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if not (isinstance(t := subjects.get(subject), Task) and t.open):
+        return f"{subject} is not an open task"
+    runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id)
+    if t.role == "parent" or any(reads_mail(r) for r in runs):
+        return None
+    return f"{subject} has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
+
+
+RULES["task.answered"] = answer_rule
+
+
+@on("task.answered")
+def answer_task(state: State, event: Event) -> Result:
+    if (task := state[event.subject]).role != "parent":
+        run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r))
+        return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
+    state = state.put(replace(task, wait=None, outcome="answered", why=event.data["text"]))
+    state, more = schedule(state, event)
+    state, effects = settle(deliver(state, task.lane, event, task.ask), task.lane, event)
+    return state, [*effects, *more]
 
 
 @on("judge:checkback")
