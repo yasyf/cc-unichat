@@ -34,7 +34,7 @@ from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, runs_by, slotless
-from .speak import ROLES, flat, prefix, system, told
+from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -47,7 +47,7 @@ ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 STEERING: dict[str, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
-CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset result".split())
+CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset("pending held run wait asks session driver".split())
@@ -181,8 +181,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     live = live_runs(state) if (is_lane := isinstance(subject, Lane)) else None
-    summaries = ask_summaries(state, runs_by(state))
-    rows = [open_row(state, s, live, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
+    summaries, is_task = ask_summaries(state, runs_by(state)), isinstance(subject, Task)
+    shown = [s for s in work if isinstance(s, Change) and s.repo == subject.repo] if isinstance(subject, Task) else work
+    rows = [open_row(state, s, live, summaries) for s in shown if s.id not in seen and not isinstance(s, Task | Run)]
     gens = hosts.generations(state)
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
@@ -200,28 +201,25 @@ def projection(state: State, about: str) -> dict[str, Any]:
         for h in state.live(Hold)
         if h.wait.deadline is not None
     ]
-    out |= {"open": rows, "tasks": told, "runs": slim} | ({"holds": holds} if holds else {})
+    out |= {"open": rows} | ({} if is_task else {"tasks": told, "runs": slim}) | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}
-    n = subject.needs if (is_task := isinstance(subject, Task)) else {}
+    n = subject.needs if isinstance(subject, Task) else {}
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None] if is_task else []
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if any(e.get("kind") == "task" and "result" not in e for e in ev):
         out["evidence_read"] = (
-            "Dependency results were omitted to stay within the prompt limit; "
-            "read any run's full result (`run`, `gate_run`, or check `run`) with "
-            "`ccu show <run> --json` (or `ccu show <id> --json` when a run is null)."
+            "Dependency results were omitted to stay within the prompt limit; read any run's full result (`run`, "
+            "`gate_run`, or check `run`) with `ccu show <run> --json` (or `ccu show <id> --json` when a run is null)."
         )
     if n.get("node") == "work":
         out["result"] = (
             "Your final message is the item result: include the deliverable itself,"
             " never a pointer to a file on your machine."
         )
-        if sw := n.get("shared_work"):
-            out["work"] = sw
-        if crit := n.get("criteria"):
-            out["criteria"] = list(crit)
+        out |= {"work": sw} if (sw := n.get("shared_work")) else {}
+        out |= {"criteria": list(crit)} if (crit := n.get("criteria")) else {}
         if chks := [
             {"id": c.needs.get("check_id", c.id), "command": c.needs["command"], "host": c.needs.get("host", BOX)}
             for c in reduce.child_nodes(state, subject)
@@ -231,7 +229,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     if n.get("failures") or n.get("history"):
         out["rework"] = {"round": (r := n.get("reworks", 0)), "reworks": r, "max_rework": n.get("max_rework", 2)}
         out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
-    out |= {"rulings": [asdict(r) for r in applying]}
+    out |= {"rulings": [{"id": r.id, "words": r.words, "scope": r.scope} for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome} for r in done]
@@ -293,15 +291,15 @@ def live_session(live: Run) -> str:
     raise RuntimeError(f"{live.id} has no thread_id in {live.stream}")
 
 
-def role_rules(role: str, project_rules: str = "") -> str:
+def role_rules(role: str, project_rules: str = "", *, repo: str | None = None) -> str:
     from .cli import usage
 
     profile = PROFILES["role"][role]
-    lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
+    lead = system(role) if role in ROLES else "\n\n".join([*map(config.text, profile.get("voice", ())), told(role)])
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
     verbs = profile.get("verbs", ["show", "problem", "tell"])
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
-    return "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
+    return "\n\n".join(filter(None, (lead, *(r.rules() for n, r in REPOS.items() if repo in (None, n)), project_rules)))
 
 
 def command(
@@ -314,12 +312,13 @@ def command(
     fork: str | None = None,
     effort: str | None = None,
     task_model: str | None = None,
+    repo: str | None = None,
 ) -> tuple[list[str], bytes]:
     if fork is not None:
         base = command("owner", None, local, model, project_rules, root=root, effort=effort)[0][:-1]
         return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"], b""
     session, profile = PROFILES["session"], PROFILES["role"][role]
-    rules = role_rules(role, project_rules)
+    rules = role_rules(role, project_rules, repo=repo)
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
@@ -1166,8 +1165,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         elif is_pi and head.get("kept") and head.get("session"):
             resume = head["session"]
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
+        repo_name = sub.repo if isinstance(sub, Task) else None
         argv, lead = command(
-            role, resume, not sprite, picked, rules, root=root, fork=fork, effort=effort, task_model=task_model
+            role, resume, not sprite, picked, rules, root, fork, effort=effort, task_model=task_model, repo=repo_name
         )
         if not sprite:
             chosen = task_model or profile["model"]
@@ -1184,7 +1184,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
-        repo_name = sub.repo if isinstance(sub, Task) else None
         wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
         ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
         want_trees = head.get("host") == "local" and profile.get("checkout") and not gate.exists()
