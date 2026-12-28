@@ -4509,7 +4509,7 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
         n = len(claims)
         return {"type": "ccu.start", **kw, "host": f"bx_{n}", "workspace": f"w-{n}", "step": step}
 
-    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+    async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
@@ -6737,6 +6737,7 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
     for k, v in (
         ("GIT_AUTHOR_NAME", "t"),
@@ -7156,7 +7157,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
-    monkeypatch.setattr(run, "KEYS", {})
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     for k, v in (
         ("GIT_AUTHOR_NAME", "t"),
         ("GIT_AUTHOR_EMAIL", "t@t"),
@@ -7357,7 +7358,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
         await asyncio.Future()
 
     raw = stream.read_bytes()
-    before_exit = raw.rindex(b'{"type":"ccu.exit"')
+    before_exit = raw.rindex(b"\n", 0, raw.rindex(b'"ccu.exit"')) + 1
     for off in (0, before_exit):
         with stream.open("rb") as fh:
             ak, _, adata = await run.appended(fh, st.state[live_run(st.state, wid)], off, never)
@@ -7468,7 +7469,7 @@ async def test_only_box_drive_work_items_record_and_push_head(
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
-    monkeypatch.setattr(run, "KEYS", {})
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     for k, v in (
         ("GIT_AUTHOR_NAME", "t"),
         ("GIT_AUTHOR_EMAIL", "t@t"),

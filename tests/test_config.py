@@ -124,14 +124,14 @@ def test_this_machines_layer_wins_over_the_repo_and_names_which_repo_is_the_targ
     assert config.settings()["hosts"]["boxes"] == 1
     assert config.problems() == [f"{state} lists 2 [repos]: name one as repo in {machine}/config.toml"]
     (machine / "config.toml").write_text(
-        'repo = "o/two"\n\n[hosts]\nboxes = 30\nbox_keys = ["github", "npm"]\n\n[budget]\nzone = "Asia/Tokyo"\n'
+        'repo = "o/two"\n\n[hosts]\nboxes = 30\nbox_repo = "o/two"\n\n[budget]\nzone = "Asia/Tokyo"\n'
         '[secrets]\nSEARCH_KEY = ["keychain", "read", "search"]\n'
     )
     (machine / "voice").mkdir()
     (machine / "voice/gold.md").write_text("# This machine's gold\n")
     fresh()
     hosts = config.settings()["hosts"]
-    assert (hosts["boxes"], hosts["box_checkout"], hosts["box_keys"]) == (30, "~/two", ["github", "npm"])
+    assert (hosts["boxes"], hosts["box_checkout"], hosts["box_repo"]) == (30, "~/two", "o/two")
     assert config.settings()["budget"]["zone"] == "Asia/Tokyo"
     assert config.settings()["secrets"] == {"SEARCH_KEY": ["keychain", "read", "search"]}
     assert "repo" not in config.settings() and config.problems() == []

@@ -286,7 +286,7 @@ def tail(out: bytes, err: bytes, limit: int = TAIL) -> str:
 
 
 async def spawned(
-    *argv: str, stdin: str | bytes | None = None, warned: bool = False, env: Any = None
+    *argv: str, stdin: str | bytes | None = None, warned: bool = False, env: Any = None, err_only: bool = False
 ) -> tuple[int, str]:
     pipe = asyncio.subprocess.PIPE
     inp = pipe if stdin is not None else None
@@ -299,7 +299,7 @@ async def spawned(
             await p.wait()
         raise
     code = p.returncode or 0
-    return code, (err if warned else out).decode() if code == 0 else tail(out, err)
+    return code, (err if warned else out).decode() if code == 0 else tail(b"" if err_only else out, err)
 
 
 async def gh(*argv: str) -> str:

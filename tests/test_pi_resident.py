@@ -1781,7 +1781,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     async def no_secrets(*, fresh: bool = False) -> list[str]:
         return []
 
-    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+    async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
     prep_seen: list[dict[str, Any]] = []
@@ -1834,7 +1834,6 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     head = run.header(stream)[0]
     assert head["driver"] == pi.DRIVER and head["step"] == "ccu-3-1"
     assert run.host_driver(head) is run.BOX_HOST
-    assert run.scope(head) is None
 
     assert len(prep_seen) == 1
     assert prep_seen[0]["env_file"] == "/dev/shm/ccu-3-1.env"
@@ -1974,7 +1973,7 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
     async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
         return {"type": "ccu.start", **kwargs, "host": "box-cc", "workspace": "w-cc", "step": args[0]}
 
-    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+    async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
@@ -2064,7 +2063,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         claims.append((args, kwargs))
         return {"type": "ccu.start", **kwargs, "host": "box-1", "workspace": "w-1", "step": args[0]}
 
-    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+    async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:

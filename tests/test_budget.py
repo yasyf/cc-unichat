@@ -8,7 +8,7 @@ SOURCES = [path for name in ("cc_unichat", "ccu") for path in (ROOT / name).rglo
 
 
 def test_the_package_stays_within_its_line_budget() -> None:
-    assert sum(len(path.read_text().splitlines()) for path in SOURCES) <= 16793
+    assert sum(len(path.read_text().splitlines()) for path in SOURCES) <= 16736
 
 
 def test_nothing_sleeps_or_polls() -> None:

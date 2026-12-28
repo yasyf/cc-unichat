@@ -501,6 +501,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
     monkeypatch.setattr(web, "tailscale", slow_tailscale)
     monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "detach", fake_detach)
     monkeypatch.setattr(asyncio, "start_server", start_server)
 

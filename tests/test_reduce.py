@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import pages
+from cc_unichat import pages, pi
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, prepare
 from cc_unichat.hosts import CAPS, META
@@ -23,6 +23,7 @@ from cc_unichat.reduce import (
     RUN_LEASE,
     deliver,
     place,
+    prior_pi,
     reduce,
     workspace_held,
 )
@@ -2314,6 +2315,105 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
     f_end = story("deadline.fired", r_f2, deadline=story.at)
     assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
     assert not workspace_held(story.state, "w-2")
+
+
+def test_same_batch_pi_followup_takes_over_box_without_emitting_release() -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2 = f"task-{story.state.seq}"
+    story("task", "ask-1", brief="sibling", role="implement", repo="o/r", after=[t1])
+    t3 = f"task-{story.state.seq}"
+    story.at += 10.0
+    ended = story("run.ended", r1, outcome="ok", session="pi-sess-1")
+    assert [e for e in ended if e.kind == "host.release"] == []
+    assert f"release-{r1}" not in story.state.subjects
+    assert story.state[r1].released is False
+    starts = {e.data["about"]: e.data["run"] for e in ended if e.kind == "run.start" and e.data["role"] == "implement"}
+    assert set(starts) == {t2, t3}
+    r2, r3 = story.state[starts[t2]], story.state[starts[t3]]
+    assert (r2.host, r2.workspace, r2.session, r2.driver) == ("bx_1", "w-1", "pi-sess-1", pi.DRIVER)
+    assert (r3.host, r3.workspace, r3.session) == (None, None, None)
+    assert workspace_held(story.state, "w-1")
+
+    story(
+        "run.started", r2.id, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1"
+    )
+    story.at += 10.0
+    done = story("run.ended", r2.id, outcome="ok", session="pi-sess-1")
+    assert [e for e in done if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})
+    ]
+
+    story("run.started", r3.id, host="bx_2", workspace="w-2", stream="/s/3.jsonl", driver=pi.DRIVER)
+    story("task", "ask-1", brief="dies before start", role="implement", repo="o/r", after=[t3])
+    t4 = f"task-{story.state.seq}"
+    story.at += 10.0
+    handed = story("run.ended", r3.id, outcome="ok", session="pi-sess-2")
+    assert [e for e in handed if e.kind == "host.release"] == []
+    [r4] = [r for r in story.state.live(Run) if r.about == t4]
+    assert (r4.host, r4.workspace, r4.session) == ("bx_2", "w-2", "pi-sess-2")
+    story("lane.stopped", "lane-a", why="done")
+    story.at = story.state[r4.id].wait.deadline
+    stopped = story("deadline.fired", r4.id, deadline=story.at)
+    assert [e for e in stopped if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r3.id}", "stream": "/s/3.jsonl"})
+    ]
+
+
+def test_prior_pi_skips_runs_with_in_flight_release_until_released() -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story.at += 10.0
+    ended1 = story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
+    assert Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"}) in ended1
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    assert story.state[r1].released is False
+
+    story("task", "ask-1", brief="second", role="implement", repo="o/r", after=[t1])
+    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r2, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1")
+    story.at += 10.0
+    ended2 = story("run.ended", r2, outcome="ok", session="pi-sess-1", head="b" * 40)
+    assert Effect("host.release", {"release": f"release-{r2}", "stream": "/s/2.jsonl"}) in ended2
+    assert story.state[f"release-{r2}"].open
+
+    story("task", "ask-1", brief="next batch follow up", role="implement", repo="o/r", after=[t2])
+    t3 = f"task-{story.state.seq}"
+    assert prior_pi(story.state, t3) is None
+    assert prior_pi(story.state, t3, kept_only=False) == story.state[r2]
+
+    story("host.released", f"release-{r2}", host="bx_1", workspace="w-1", kept=True)
+    assert prior_pi(story.state, t3) == story.state[r2]
+
+
+def test_handed_off_followup_lost_before_start_releases_box_on_retry() -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2 = f"task-{story.state.seq}"
+    story.at += 10.0
+    handed = story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
+    assert not any(e.kind == "host.release" for e in handed)
+    [r2] = [r for r in story.state.live(Run) if r.about == t2]
+    assert (r2.workspace, r2.stream) == ("w-1", None)
+
+    story.at = r2.wait.deadline
+    lost = story("deadline.fired", r2.id, deadline=story.at)
+    assert Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"}) in lost
+    [r3] = [r for r in story.state.live(Run) if r.about == t2]
+    assert r3.id != r2.id and r3.workspace is None
+    assert prior_pi(story.state, t2) is None
+    assert prior_pi(story.state, t2, kept_only=False) == story.state[r1]
+
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    assert prior_pi(story.state, t2) == story.state[r1]
 
 
 class WorkGrew(AssertionError):

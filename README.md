@@ -9,6 +9,16 @@
 
 Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`, `find`, `research`, `review`), and `remote` claims a remote box through `cc-remote` (`builder`, `rote`, `implement`).
 
+Remote boxes refresh their own credentials from a signed grant configured under `[remote]` in `~/.local/state/cc-unichat/config.toml`. Both `credential_url` and `credential_grant` are required before starting any remote run:
+
+```toml
+[remote]
+command = ["cc-remote"]
+flags = ["--config", "~/.config/cc-remote/config.yaml"]
+credential_url = "https://creds.example.com"
+credential_grant = ["box-grant-sign"]
+```
+
 ## Renamed repos and merge methods
 
 A change is reported as `owner/repo#number`, but its first read records the pull request's GitHub node id, and every later read asks for that id. A renamed, transferred or archived repo needs no configuration, and a new repo that takes an old name cannot shadow an earlier change. Links and `gh` calls follow the repo the last read found the pull request in. A pull request GitHub no longer serves closes its change.
@@ -51,7 +61,6 @@ zone = "America/New_York"   # the package default is UTC
 boxes = 30
 box_checkout = "~/app"
 box_repo = "owner/app"
-box_keys = ["github"]       # [] pushes no keys to a box
 
 [secrets]
 SEARCH_KEY = ["security", "find-generic-password", "-s", "search-key", "-w"]

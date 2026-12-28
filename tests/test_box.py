@@ -4,9 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
-import time
 from collections.abc import Iterator
-from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -36,59 +34,51 @@ MERGED = (
 
 
 @pytest.mark.parametrize(
-    ("keys", "pushed"),
+    "extra",
     [
-        pytest.param(["github"], [("keys", "push", "--only", "github", "bx_1")], id="only-the-named-keys"),
-        pytest.param([], [], id="an-empty-list-pushes-no-keys"),
-        pytest.param(None, [("keys", "push", "bx_1")], id="no-list-pushes-every-key"),
+        pytest.param("", id="neither-set"),
+        pytest.param('credential_url = "https://creds.example.test"\n', id="url-without-grant"),
+        pytest.param('credential_grant = ["/opt/signer", "sign"]\n', id="grant-without-url"),
+        pytest.param('credential_url = "https://creds.example.test"\ncredential_grant = []\n', id="empty-grant-argv"),
+        pytest.param('credential_url = " "\ncredential_grant = ["/opt/signer"]\n', id="blank-url"),
     ],
 )
-async def test_a_box_gets_only_the_keys_its_config_names(
-    monkeypatch: pytest.MonkeyPatch, keys: list[str] | None, pushed: list[tuple[str, ...]]
+async def test_keyed_rejects_incomplete_credential_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra: str
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    async def output(*argv: str) -> bytes:
-        calls.append(argv)
-        return b""
-
-    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
-    monkeypatch.setattr(run, "output", output)
-    monkeypatch.setattr(run, "KEYS", {})
-    await run.keyed("bx_1", keys)
-    assert calls == pushed
-    assert ("bx_1" in run.KEYS) == bool(pushed), "a pushed box renews its keys only once they near expiry"
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n' + extra)
+    with pytest.raises(RuntimeError, match="credential_url and credential_grant"):
+        await run.keyed("bx_1", "run-1", "o/r")
 
 
-@pytest.mark.parametrize("keys", [["github", "github_app"], []])
-async def test_a_box_renews_only_its_configured_keys(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keys: list[str]
+async def test_keyed_rejects_empty_grant_and_missing_keys_without_leaking_secrets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-    hour = datetime.fromtimestamp(time.time() + 3600, UTC).isoformat()
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    (tmp_path / "config.toml").write_text(
+        '[remote]\ncommand = ["cc-remote"]\n'
+        'credential_url = "https://creds.example.test"\n'
+        'credential_grant = ["/opt/signer", "sign"]\n'
+    )
 
-    async def output(*argv: str) -> bytes:
-        calls.append(argv)
-        return json.dumps({"machine": "bx_1", "expires": hour}).encode()
+    async def empty_signer(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
+        return b"   \n"
 
-    async def alive(*args: object) -> tuple[str, str, dict]:
-        return "run.alive", "run-1", {}
+    monkeypatch.setattr(run, "output", empty_signer)
+    with pytest.raises(RuntimeError, match="empty output"):
+        await run.keyed("bx_1", "run-1", "o/r")
 
-    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
-    monkeypatch.setattr(run, "output", output)
-    monkeypatch.setitem(run.PROFILES["hosts"], "box_keys", keys)
-    for name in ("KEYS", "RENEWING"):
-        monkeypatch.setattr(run, name, {})
-    monkeypatch.setattr(run.BoxHost, "sync", alive)
-    box = Run(id="run-1", wait=Wait(deadline=1.0), role="builder", about="a", host="bx_1")
-    head = {"driver": run.BOX, "host": "bx_1", "step": "ccu-1"}
-    await run.keyed("bx_1", run.scope(head))
-    if keys:
-        run.KEYS["bx_1"] = time.time() + run.RENEW - 1
-    await run.BOX_HOST.probe(box, tmp_path / "s.jsonl", (head, 0, None, None, None, {}, 0, None), "1.0", State())
-    await asyncio.gather(*list(run.RENEWING.values()))
-    scoped = ("keys", "push", "--only", "github,github_app", "bx_1")
-    assert calls == ([scoped, scoped] if keys else []), "a box's renewals push only its box_keys"
+    async def missing_keys(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
+        if argv[0] == "/opt/signer":
+            return b"grant-secret-xyz\n"
+        return json.dumps({"machine": "bx_1", "missing": {"claude": "secret-val"}}).encode()
+
+    monkeypatch.setattr(run, "output", missing_keys)
+    with pytest.raises(RuntimeError) as exc:
+        await run.keyed("bx_1", "run-1", "o/r")
+    assert "bx_1 missing required keys: claude" in str(exc.value)
+    assert "secret-val" not in str(exc.value) and "grant-secret-xyz" not in str(exc.value)
 
 
 def test_an_old_logs_box_that_broke_before_its_command_exited_still_replays_as_a_defect() -> None:

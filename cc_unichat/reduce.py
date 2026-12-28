@@ -81,7 +81,7 @@ def workspace_held(state: State, ws: str | None) -> bool:
     for r in state.of(Run) if ws else ():
         if r.workspace == ws and r.open:
             return True
-        if r.workspace == ws and r.outcome == "lost" and r.released is not True and host(r) == "remote":
+        if r.workspace == ws and r.outcome == "lost" and r.stream and r.released is not True and host(r) == "remote":
             if isinstance(t := state.subjects.get(r.about), Task) and t.open and not lane_stopped(state, t.lane):
                 later = (o for o in state.of(Run) if o.about == t.id and o.workspace and o.outcome != "lost")
                 if not run_fenced(state, r) and not any(seq(o.id) > seq(r.id) for o in later):
@@ -89,15 +89,78 @@ def workspace_held(state: State, ws: str | None) -> bool:
     return False
 
 
+def keep_box(state: State, r: Subject | None) -> bool:
+    if not (isinstance(r, Run) and r.driver == pi.DRIVER and r.outcome in ("ok", "failed") and r.session):
+        return False
+    prof = hosts.PROFILES["role"].get(r.role, {})
+    review = isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review"
+    return not lane_stopped(state, lane_of_run(state, r)) and prof.get("resume", True) and not review
+
+
+def releasing_workspaces(state: State) -> set[str]:
+    rels = (state.subjects.get(x.id.removeprefix("release-")) for x in state.live(model.Release))
+    return {r.workspace for r in rels if isinstance(r, Run) and r.workspace}
+
+
+def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
+    if not isinstance(task := state.subjects.get(about), Task):
+        return None
+    busy = releasing_workspaces(state) if kept_only else set()
+
+    def ok(r: Run) -> bool:
+        if r.driver != pi.DRIVER or r.finished is None or r.outcome not in ("ok", "failed"):
+            return False
+        kept = bool(r.host and r.workspace and r.session and r.released is not True) and r.workspace not in busy
+        return kept and not workspace_held(state, r.workspace) if kept_only else bool(r.head)
+
+    def pick(runs: list[Run]) -> Run | None:
+        return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+
+    pool = [r for r in state.of(Run) if ok(r)]
+    if same := pick([r for r in pool if r.about == task.id]):
+        return same
+    if not pool or task.needs.get("node") is not None:
+        return None
+    after = {
+        *task.after,
+        *(w for d in task.after if isinstance(dt := state.subjects.get(d), Task) and (w := dt.needs.get("work"))),
+    }
+    matched = [
+        (r, pt)
+        for r in pool
+        if isinstance(pt := state.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
+    ]
+    dep = pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
+    return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+
+
+def handoff_box(state: State, run: Run, effects: list[Effect]) -> State:
+    if not (run.host and run.workspace and run.released is not True and keep_box(state, run)):
+        return state
+    prof = hosts.PROFILES["role"].get(run.role, {})
+    if prof.get("host") != "remote":
+        return state
+    for eff in effects:
+        if eff.kind == "run.start" and prior_pi(state, eff.data["about"]) == run:
+            task = state[eff.data["about"]]
+            if pi.is_pi(task.role, prof, task_model=task.model):
+                nxt = state[eff.data["run"]]
+                nxt = replace(nxt, host=run.host, workspace=run.workspace, session=run.session, driver=pi.DRIVER)
+                return state.put(nxt)
+    return state
+
+
 def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) -> Result:
     targets = [run] if run.stream is not None and boxed(run) else []
+    if run.stream is None and run.workspace and boxed(run):
+        owned = (r for r in state.of(Run) if r.workspace == run.workspace and r.stream and r.released is False)
+        targets += sorted(owned, key=lambda r: (r.finished or 0.0, seq(r.id)), reverse=True)
     if drain and seq(run.id) >= fence and host(run) == "remote":
         live = any(r.about == run.about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
         prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
         prev = (r for r in prev if not r.open and r.workspace and r.released is not True and seq(r.id) >= fence)
         targets += sorted(prev, key=lambda r: (r.finished or 0.0, seq(r.id), r.id), reverse=True)
-    rels = (state.subjects.get(x.id.removeprefix("release-")) for x in (state.live(model.Release) if targets else ()))
-    seen, effects = {r.workspace for r in rels if isinstance(r, Run) and r.workspace}, []
+    seen, effects = releasing_workspaces(state) if targets else set(), []
     for t in targets:
         if t.stream and f"release-{t.id}" not in state.subjects and t.workspace not in seen:
             if t.workspace and (seen.add(t.workspace) or workspace_held(state, t.workspace)):
@@ -814,7 +877,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         run = replace(run, read=advance_read(run, consumed))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session") or run.session, result=text)
-    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
+    run = replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head"))
+    state = state.put(run)
     if holding:
         prev, cap = state.subjects.get(hosts.HOLD_BOX), min(until_at, event.at + HOLD_MAX)
         due = max(cap, prev.wait.deadline) if isinstance(prev, Hold) and prev.open and prev.wait.deadline else cap
@@ -862,6 +926,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     else:
                         state, effects = finish_task_run(state, event, task, run, outcome, text)
             state, more = schedule(state, event)
+            state = handoff_box(state, run, [*effects, *more])
             lid = lane_of_run(state, run)
             ls = lane_stopped(state, lid)
             if ls and outcome == "lost" and host(run) == "local" and "stop did not finish" in (text or ""):

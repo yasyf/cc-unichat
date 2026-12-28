@@ -309,13 +309,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)) and reduce.task_stopped(state, run):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")
-            state, stopping = state.put(done := replace(done, finished=event.at)), stopping | {run.id}
+            state = state.put(done := replace(done, finished=event.at))
             tally(state, (done,), works, by_key)
-            continue
-        if isinstance(t := state.subjects.get(run.about), Task) and not host.runnable(state, t):
-            state, stopping = reduce.sync_waits(state.drop(run.id))[0], stopping | {run.id}
-            continue
-        if (why := stopped(state, run, event.at, book)) is None:
+        elif isinstance(t := state.subjects.get(run.about), Task) and not host.runnable(state, t):
+            state = reduce.sync_waits(state.drop(run.id))[0]
+        elif (why := stopped(state, run, event.at, book)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
                 if about is not None and about.wait == until(run.id):
@@ -328,13 +326,19 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                 tally(state, (launched,), works, by_key)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
-        key, wait = why
-        if wait.until == {BUDGET} and BUDGET not in state.subjects:
-            state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, z)[1])))
-        state, stopping = state if run.wait == wait else state.put(replace(run, wait=wait)), stopping | {run.id}
-        if wait.until == {BUDGET} and key not in blocked:
-            state, told = tell(state, event, run, key, day, book)
-            released, blocked = released + told, blocked | ({key} if told else set())
+        else:
+            key, wait = why
+            if wait.until == {BUDGET} and BUDGET not in state.subjects:
+                state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, z)[1])))
+            drop = {"host": None, "workspace": None, "session": None} if run.stream is None and run.workspace else {}
+            state = state if run.wait == wait and not drop else state.put(replace(run, wait=wait, **drop))
+            if wait.until == {BUDGET} and key not in blocked:
+                state, told = tell(state, event, run, key, day, book)
+                released, blocked = released + told, blocked | ({key} if told else set())
+        stopping |= {run.id}
+        if run.stream is None and run.workspace:
+            state, rel = reduce.release_runs(state, event, run, 0, True)
+            released += rel
     effects = [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
     for r in raises:
         if r.day == day and (usd := by_key.get(r.key, 0.0)) >= (cap := ceiling(state, r.key, event.at, adds)):
