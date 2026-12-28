@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -450,9 +450,14 @@ def waiting(state: State, ask: Ask) -> set[str]:
     return set(state.linked("child", ask.id))
 
 
-def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
+def live_by(state: State, asks: Iterable[str] | None = None) -> tuple[dict[str, list[Subject]], set[str]]:
     raw, kids, seen = {}, {}, set()
-    for stack in ([(a.id, False)] for a in state.live(Ask)):
+    roots = (
+        (a.id for a in state.live(Ask))
+        if asks is None
+        else (i for i in asks if isinstance(a := state.subjects.get(i), Ask) and a.open)
+    )
+    for stack in ([(aid, False)] for aid in roots):
         while stack:
             aid, done = stack.pop()
             if done:
@@ -486,9 +491,10 @@ def task_eta(needs: Mapping[str, Any]) -> float | None:
 
 
 def live_tasks(state: State, ask: Ask) -> list[Task]:
-    ids = {ask.id} | {a.id for a in state.live(Ask) if a.parent == ask.id}
-    tasks = (t for t in state.live(Task) if t.ask in ids and t.lane == ask.lane)
-    return [t for t in tasks if t.wait.deadline is None and t.role != "parent"]
+    ids = {ask.id} | {aid for aid in state.linked("ask_parent", ask.id) if state[aid].open}
+    tids = {tid for aid in ids for tid in state.linked("ask", aid)}
+    tasks = (state[tid] for tid in sorted(tids, key=state.subjects.ordinal))
+    return [t for t in tasks if t.lane == ask.lane and t.wait.deadline is None and t.role != "parent"]
 
 
 def owner_ask(state: State, ask: Ask) -> bool:
@@ -502,8 +508,9 @@ def updates_for(state: State, ask: Ask) -> list[Post]:
 
 
 def told(state: State, ask: Ask) -> list[Post]:
-    tied = {s.id for s in state.subjects.values() if ask.id in (getattr(s, "ask", 0), getattr(s, "parent", 0))}
-    return [p for p in state.of(Post) if p.about in tied | {ask.id}]
+    tied = {ask.id, *(i for link in ("of_ask", "ask_parent", "lane_parent") for i in state.linked(link, ask.id))}
+    ids = {pid for t in tied for link in ("post_ok", "post_ret") for pid in state.linked(link, t)}
+    return [state[pid] for pid in sorted(ids, key=state.subjects.ordinal)]
 
 
 def unanswered(state: State, post: Post) -> list[Ask]:

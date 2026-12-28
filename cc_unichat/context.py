@@ -205,8 +205,7 @@ def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[st
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
-    prefix = f"{project_of(ctx)}/"
-    kept = (r for r in state.of(Record) if r.commit and r.id.startswith(prefix) and r.kind != "ruling")
+    kept = (state[rid] for rid in state.linked("ctx_rec", f"{project_of(ctx)}/"))
     out = (f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "") for r in kept)
     return sorted(row if len(row) <= 120 else f"{row[:119]}…" for row in out)
 
