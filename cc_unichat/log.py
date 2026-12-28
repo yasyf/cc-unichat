@@ -34,7 +34,7 @@ create table if not exists outbox (drive text not null check (drive != ''), id t
 create table if not exists subjects (drive text not null check (drive != ''), id text not null, kind text not null,
     data text not null, primary key (drive, id));
 create index if not exists subjects_id on subjects (id);
-create trigger if not exists one_drive before insert on subjects when new.kind != 'Lane'
+create trigger if not exists one_drive before insert on subjects when new.kind not in ('Lane', 'Budget')
     and exists (select 1 from subjects where id = new.id and drive != new.drive)
     begin select raise(abort, 'subject id belongs to another drive'); end;
 create table if not exists carried (drive text not null check (drive != ''), row text not null, why text not null,
@@ -48,7 +48,8 @@ DRIVE_SUB = (
     "insert into subjects values(?,?,?,?) on conflict(drive, id) do update set kind=excluded.kind, data=excluded.data"
 )
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
-OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record", "target", "lane")
+OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record", "target", "source", "lane", "scope")
+RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
@@ -175,22 +176,32 @@ def owning(state: State, assign: Mapping[str, str]) -> Callable[[Iterable[Any]],
     roots = {t.ask for t in state.of(Task) if t.needs.get("node") == "work"} | {
         a.id for a in state.of(Ask) if a.parent is None
     }
-    memo = dict[str, frozenset[str]]()
 
-    def of(id: str) -> frozenset[str]:
-        if id in assign or id in roots:
-            return frozenset({assign.get(id, id)})
-        if id not in memo:
-            memo[id] = frozenset()
-            memo[id] = first(getattr(s, f, None) for f in OWNING) if (s := state.subjects.get(id)) else frozenset()
-        return memo[id]
-
-    def first(refs: Iterable[Any]) -> frozenset[str]:
+    def pick(resolve: Callable[[str], frozenset[str]], refs: Iterable[Any]) -> frozenset[str]:
         groups = ((r,) if isinstance(r, str) else r if isinstance(r, frozenset | tuple | list) else () for r in refs)
-        found = (frozenset().union(*(of(i) for i in group if isinstance(i, str))) for group in groups)
+        found = (frozenset().union(*(resolve(i) for i in group if isinstance(i, str))) for group in groups)
         return next((d for d in found if d), frozenset())
 
-    return first
+    def walker(memo: dict[str, frozenset[str]], *, skip_lanes: bool = False) -> Callable[[str], frozenset[str]]:
+        def of(id: str) -> frozenset[str]:
+            if id in assign or id in roots:
+                return frozenset({assign.get(id, id)})
+            if not (s := state.subjects.get(id)) or (skip_lanes and isinstance(s, Lane)):
+                return frozenset()
+            if id not in memo:
+                memo[id] = frozenset()
+                memo[id] = pick(of, (getattr(s, f, None) for f in OWNING))
+            return memo[id]
+
+        return of
+
+    direct = walker({}, skip_lanes=True)
+    lanes = {ln.id: set[str]().union(*(direct(a) for a in ln.asks)) for ln in state.of(Lane)}
+    for s in state.subjects.values():
+        if not isinstance(s, Lane) and (ln := getattr(s, "lane", None)) in lanes:
+            lanes[ln].update(direct(s.id))
+    of = walker({id: frozenset(ds) for id, ds in lanes.items() if ds})
+    return lambda refs: pick(of, refs)
 
 
 def why(found: frozenset[str]) -> str:
@@ -202,6 +213,9 @@ def split(lane: Lane, drive: str, homes: Mapping[str, str], of: Callable[[int], 
         lane,
         run=None,
         session=None,
+        brief="",
+        ledger=(),
+        briefed=0,
         pending=tuple(q for q in lane.pending if of(q) == drive),
         held=tuple(q for q in lane.held if of(q) == drive),
         asks=frozenset(a for a in lane.asks if homes.get(a) == drive),
@@ -474,7 +488,9 @@ def carry(
             made.setdefault(int(m[1]), []).append(id)
 
     def one(label: str, seq: int | None, subject: str, data: Mapping[str, Any], original: str) -> str:
-        if len(found := first([subject, *(data.get(f) for f in OWNING), made.get(seq or 0, ())])) == 1:
+        extra = [*(data.get(f) for f in OWNING), f"ask-{seq}" if seq else None, made.get(seq or 0, ())]
+        refs = [*extra, subject] if isinstance(state.subjects.get(subject), Lane) else [subject, *extra]
+        if len(found := first(refs)) == 1:
             used.update(found)
             return next(iter(found))
         if maintenance is None:
@@ -487,6 +503,8 @@ def carry(
     def of(seq: int) -> str:
         return store.db.execute("select drive from events where seq = ?", (seq,)).fetchone()[0]
 
+    budget: Any = s if type(s := state.subjects.get("budget")).__name__ == "Budget" else None
+    live_about = {r.about for r in state.live(Run)}
     store.db.execute("begin immediate")
     with store.db:
         for seq, at, kind, subject, data in legacy.db.execute("select seq, at, kind, subject, data from events"):
@@ -497,26 +515,47 @@ def carry(
         for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
             values = (id, one(f"queued {id}", None, subject, json.loads(data), data), kind, subject, data, frame)
             store.db.execute("insert into inbox values(?,?,?,?,?,?)", values)
-        homes = {id: one(id, None, id, {}, raw[id]) for id, s in state.subjects.items() if not isinstance(s, Lane)}
+        plain = [s for s in state.subjects.values() if not isinstance(s, Lane) and s is not budget]
+        homes = {s.id: one(s.id, None, s.id, {}, raw[s.id]) for s in plain}
         users, lanes = dict[str, set[str]](), dict[tuple[str, str], Lane]()
-        for id, s in state.subjects.items():
+        splits, open_lanes = dict[str, list[str]](), list[str]()
+        for s in plain:
             if name := getattr(s, "lane", None):
-                users.setdefault(name, set()).add(homes[id])
+                users.setdefault(name, set()).add(homes[s.id])
         for lane in state.of(Lane):
             on = users.get(lane.id, set()) | {homes[a] for a in lane.asks if a in homes}
             if len(on := on | {of(q) for q in lane.pending + lane.held}) > 1:
-                kept += [(d, lane.id, f"split across {' '.join(sorted(on))}", raw[lane.id]) for d in on]
+                if lane.run or lane.id in live_about:
+                    open_lanes.append(lane.id)
+                splits[lane.id] = (names := sorted(on))
+                if maintenance is not None:
+                    kept.append((maintenance, lane.id, f"split across {' '.join(names)}", raw[lane.id]))
+                elif lane.brief or lane.ledger or lane.briefed:
+                    bad[lane.id] = frozenset(on)
                 lanes |= {(d, lane.id): split(lane, d, homes, of) for d in on}
             else:
                 homes[lane.id] = on.pop() if on else one(lane.id, None, lane.id, {}, raw[lane.id])
-        sent = {a: (one(f"sent:{a}", None, a, {}, meta[f"sent:{a}"]), pair) for a, pair in legacy.sent().items()}
+        sent: dict[str, tuple[str, tuple[str, dict[str, Any]]]] = {}
+        for a, pair in legacy.sent().items():
+            if names := splits.get(a):
+                if maintenance is None:
+                    bad[f"sent:{a}"] = frozenset(names)
+                else:
+                    kept.append((maintenance, f"sent:{a}", f"split across {' '.join(names)}", meta[f"sent:{a}"]))
+            else:
+                sent[a] = (homes[a] if a in homes else one(f"sent:{a}", None, a, {}, meta[f"sent:{a}"]), pair)
         keep = one("defects", None, "defects", {}, meta["defects"]) if state.defects else None
+        if open_lanes:
+            raise StateError(f"shared lanes have open turns; drain before carry: {', '.join(sorted(open_lanes))}")
         if bad:
             shown = ", ".join(f"{k} ({why(d)})" for k, d in bad.items())
             raise StateError(f"{len(bad)} rows have no single owning drive: {shown[:4000]}")
         for drive in sorted(used):
             subs = {id: s for id, s in state.subjects.items() if homes.get(id) == drive}
             subs |= {id: lane for (d, id), lane in lanes.items() if d == drive}
+            if budget is not None:
+                ceilings = {k: v for k, v in budget.ceilings.items() if k in RANKS or homes.get(k) == drive}
+                subs[budget.id] = dataclasses.replace(budget, ceilings=ceilings)
             defects = state.defects if drive == keep else MappingProxyType({})
             mine = sync_lanes(State(), State(MappingProxyType(subs), state.seq, defects))
             store.persist(drive, State(), mine, {a: p for a, (d, p) in sent.items() if d == drive})
