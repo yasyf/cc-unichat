@@ -1,12 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections import defaultdict
+from collections.abc import Callable, ItemsView, Iterable, Iterator, Mapping, ValuesView
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, reduce
+from itertools import chain
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 WEB = "web/"
+LEAF, TOP = 32, 30
+EMPTY: Mapping[Any, Any] = MappingProxyType({})
+
+type Row = tuple[int, Any]
+type Node = tuple[Node, ...] | Mapping[Any, Any]
+type Links = Ordered[tuple[str, str], frozenset[str]]
 
 
 class Stall(Exception):
@@ -251,16 +259,167 @@ class Effect:
     data: Mapping[str, Any]
 
 
+def found(node: Node, key: object) -> Row | None:
+    h, shift = hash(key), TOP
+    while type(node) is tuple:
+        node, shift = node[h >> shift & 31], shift - 5
+    return node.get(key)
+
+
+def placed(node: Node, key: Any, value: Any, h: int, bits: Callable[[Any], int], shift: int = TOP) -> Node:
+    if type(node) is tuple:
+        i = h >> shift & 31
+        node = (*node[:i], placed(node[i], key, value, h, bits, shift - 5), *node[i + 1 :])
+        return node if any(node) else EMPTY
+    return split({k: v for k, v in node.items() if k != key} if value is None else {**node, key: value}, shift, bits)
+
+
+def split(leaf: dict[Any, Any], shift: int, bits: Callable[[Any], int]) -> Node:
+    if len(leaf) <= LEAF or shift < 0:
+        return leaf
+    kids: list[dict[Any, Any]] = [{} for _ in range(32)]
+    for key, value in leaf.items():
+        kids[bits(key) >> shift & 31][key] = value
+    return tuple(split(kid, shift - 5, bits) for kid in kids)
+
+
+def leaves(node: Node) -> Iterable[Mapping[Any, Any]]:
+    return (leaf for kid in node if kid for leaf in leaves(kid)) if type(node) is tuple else (node,)
+
+
+def differ(a: Node, b: Node) -> Iterable[tuple[Any, Row | None, Row | None]]:
+    if type(a) is tuple and type(b) is tuple:
+        return (d for x, y in zip(a, b) if x is not y for d in differ(x, y))
+    old, new = ({k: r for leaf in leaves(n) for k, r in leaf.items()} for n in (a, b))
+    rows = ((k, old.get(k), new.get(k)) for k in old.keys() | new.keys())
+    return ((k, o, n) for k, o, n in rows if not (o and n and o[1] is n[1]))
+
+
+class Ordered[K, V](Mapping[K, V]):
+    """An immutable mapping in insertion order whose set copies O(log n) small nodes, leaving the old map whole.
+
+    Values are never None. `at` finds each key's (ordinal, value) by hash; `rows` files the values by ordinal in dict
+    leaves, so iterating the map iterates those dicts.
+
+    Example:
+        >>> list(Ordered([("a", 1), ("b", 2)]).set("a", 3).set("b", None).items())
+        [('a', 3)]
+    """
+
+    __slots__ = ("at", "rows", "size", "end")
+
+    def __init__(self, pairs: Iterable[tuple[K, V]] = ()) -> None:
+        values = dict(pairs)
+        where = {k: n for n, k in enumerate(values)}
+        self.at = split({k: (where[k], v) for k, v in values.items()}, TOP, hash)
+        self.rows, self.size, self.end = split(values, TOP, where.__getitem__), len(values), len(values)
+
+    def __getitem__(self, key: K) -> V:
+        if (row := found(self.at, key)) is None:
+            raise KeyError(key)
+        return row[1]
+
+    def __contains__(self, key: object) -> bool:
+        return found(self.at, key) is not None
+
+    def __iter__(self) -> Iterator[K]:
+        return chain.from_iterable(leaves(self.rows))
+
+    def __len__(self) -> int:
+        return self.size
+
+    def get(self, key: K, default: Any = None) -> Any:
+        return default if (row := found(self.at, key)) is None else row[1]
+
+    def values(self) -> ValuesView[V]:
+        return Values(self)
+
+    def items(self) -> ItemsView[K, V]:
+        return Items(self)
+
+    def ordinal(self, key: K) -> int:
+        """Where key sits in this map's order: a larger ordinal iterates later."""
+        return found(self.at, key)[0]
+
+    def set(self, key: K, value: V | None) -> Self:
+        """This map with key set to value, kept in its place if present and last if new, or without key for None."""
+        if ((old := found(self.at, key)) and old[1]) is value:
+            return self
+        n = self.end if old is None else old[0]
+        at = placed(self.at, key, None if value is None else (n, value), hash(key), hash)
+        new = object.__new__(type(self))
+        new.at, new.rows = at, placed(self.rows, key, value, n, lambda k: found(at, k)[0])
+        new.size, new.end = self.size + (old is None) - (value is None), self.end + (old is None)
+        return new
+
+    def changed(self, before: Ordered[K, V]) -> list[K]:
+        """Keys whose values differ from before's: this map's in its order, then the ones only before holds."""
+        pairs = list(differ(before.at, self.at))
+        now, gone = sorted((n[0], k) for k, _, n in pairs if n), sorted((o[0], k) for k, o, n in pairs if not n)
+        return [k for _, k in (*now, *gone)]
+
+
+class Values(ValuesView[Any]):
+    def __iter__(self) -> Iterator[Any]:
+        return chain.from_iterable(leaf.values() for leaf in leaves(self._mapping.rows))
+
+
+class Items(ItemsView[Any, Any]):
+    def __iter__(self) -> Iterator[tuple[Any, Any]]:
+        return chain.from_iterable(leaf.items() for leaf in leaves(self._mapping.rows))
+
+
+def edges(s: Subject | None) -> set[tuple[str, str]]:
+    match s:
+        case Ask(wait=Wait(until=until), source=source):
+            return {("source", source), *(("wait", i) for i in until)}
+        case Task(wait=Wait(until=until), ask=ask):
+            return {("ask", ask), *(("wait", i) for i in until)}
+        case Post(about=about, done=True) if s.ref:
+            return {("reply", about)}
+    return set()
+
+
+def tied(links: Links, id: str, old: Subject | None, new: Subject | None) -> Links:
+    was, now = edges(old), edges(new)
+    for e in was - now:
+        links = links.set(e, (links[e] - {id}) or None)
+    for e in now - was:
+        links = links.set(e, links.get(e, frozenset()) | {id})
+    return links
+
+
+class Subjects(Ordered[str, Subject]):
+    """The subjects by id, with the working ones and the links marks follow kept current beside them on each set."""
+
+    __slots__ = ("active", "links")
+
+    def __init__(self, subjects: Mapping[str, Subject] = EMPTY) -> None:
+        super().__init__(subjects.items())
+        ties: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+        for id, s in subjects.items():
+            for e in edges(s):
+                ties[e].add(id)
+        self.active = Ordered((id, s) for id, s in subjects.items() if s.working)
+        self.links = Ordered((e, frozenset(ids)) for e, ids in ties.items())
+
+    def set(self, id: str, s: Subject | None) -> Subjects:
+        if (old := self.get(id)) is s:
+            return self
+        new = super().set(id, s)
+        new.active, new.links = self.active.set(id, s if s and s.working else None), tied(self.links, id, old, s)
+        return new
+
+
 @dataclass(frozen=True)
 class State:
-    subjects: Mapping[str, Subject] = MappingProxyType({})
+    subjects: Subjects = field(default_factory=Subjects)
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
-    # (seq, base, ids, subjects): this event's puts and drops changed only ids since base, so a save skips the rest.
-    trail: tuple[int, Mapping[str, Subject], Mapping[str, None], Mapping[str, Subject]] | None = field(
-        default=None, compare=False, repr=False
-    )
-    index: dict[str, Subject] | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.subjects) is not Subjects:
+            object.__setattr__(self, "subjects", Subjects(self.subjects))
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
@@ -268,43 +427,26 @@ class State:
     @property
     def active(self) -> Mapping[str, Subject]:
         """The working subjects, kept current by each put and drop so a scheduling pass never reads history."""
-        if (idx := self.index) is None:
-            idx = {k: s for k, s in self.subjects.items() if s.working}
-            object.__setattr__(self, "index", idx)
-        return idx
+        return self.subjects.active
 
     @property
     def opened(self) -> Mapping[str, Subject]:
         return {k: s for k, s in self.active.items() if s.open}
 
     def put(self, *subjects: Subject) -> State:
-        new, act = {s.id: s for s in subjects}, dict(self.active)
-        for s in subjects:
-            if s.working:
-                act[s.id] = s
-            else:
-                act.pop(s.id, None)
-        return self.moved(MappingProxyType({**self.subjects, **new}), new, act)
+        return replace(self, subjects=reduce(lambda sub, s: sub.set(s.id, s), subjects, self.subjects))
 
     def drop(self, *ids: str) -> State:
-        kept = MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids})
-        return self.moved(kept, ids, {k: v for k, v in self.active.items() if k not in ids})
+        return replace(self, subjects=reduce(lambda sub, id: sub.set(id, None), ids, self.subjects))
 
-    def moved(self, subjects: Mapping[str, Subject], ids: Iterable[str], index: dict[str, Subject]) -> State:
-        seq, base, seen, at = self.trail or (self.seq, self.subjects, {}, self.subjects)
-        if seq != self.seq or at is not self.subjects:
-            base, seen = self.subjects, {}
-        seen = dict(seen)
-        for id in ids:
-            if id not in self.subjects:
-                seen.pop(id, None)
-            seen[id] = None
-        return replace(self, subjects=subjects, trail=(self.seq, base, seen, subjects), index=index)
+    def changed(self, before: State) -> list[str]:
+        """Ids whose subjects differ from before's: this state's in its order, then the ones it dropped."""
+        return self.subjects.changed(before.subjects)
 
-    def changed(self, before: State) -> Mapping[str, None] | None:
-        """Ids whose subjects may differ from before's, or None when puts and drops did not lead here from it."""
-        t = self.trail
-        return t[2] if t is not None and t[1] is before.subjects and t[3] is self.subjects else None
+    def linked(self, link: str, id: str) -> frozenset[str]:
+        """Ids tied to id by link: "wait" for open asks and tasks waiting on it, "ask" for its open tasks, "source" for
+        open asks it sourced, and "reply" for done posts with a ref about it."""
+        return self.subjects.links.get((link, id), frozenset())
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))

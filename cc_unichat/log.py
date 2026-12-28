@@ -236,16 +236,9 @@ class Log:
             self.db.execute("delete from subjects")
             self.db.execute("delete from state where key like 'sent:%'")
         if full or after.subjects is not before.subjects:
-            bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            if full:
-                changed, gone = list(asub.values()), []
-            elif (ids := after.changed(before)) is not None:
-                changed = [s for i in ids if (s := asub.get(i)) is not None and s is not bget(i)]
-                gone = [i for i in ids if i in bsub and i not in asub]
-            else:
-                changed = [s for k, s in asub.items() if s is not bget(k)]
-                dropped = len(bsub) - len(asub) + sum(s.id not in bsub for s in changed)
-                gone = list(bsub.keys() - asub.keys()) if dropped else []
+            asub, ids = after.subjects, () if full else after.changed(before)
+            changed = list(asub.values()) if full else [s for i in ids if (s := asub.get(i)) is not None]
+            gone = [i for i in ids if i not in asub]
             if changed:
                 self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
             if gone:

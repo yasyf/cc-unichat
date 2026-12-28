@@ -386,7 +386,7 @@ def test_append_saves_only_the_subjects_its_event_touched(tmp_path: Path, monkey
     first, _ = events.append(history, 1.0, "owner.said", "C1/1.0", {"text": "first", "channel": "C1", "frame": "f1"})
     later, _ = events.append(first, 20000.0, "owner.said", "C1/2.0", {"text": "later", "channel": "C1", "frame": "f2"})
     one, two = first.changed(history), later.changed(first)
-    assert one is not None and two is not None and "heard:f1" in two
+    assert "heard:f1" in two
     assert not any(i.startswith("hold-") for i in (*one, *two))
     assert written and set(written) <= {*one, *two}
     assert log.load_state(Log(db_path).db)[0] == later
