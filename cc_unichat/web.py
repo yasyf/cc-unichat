@@ -350,10 +350,8 @@ def _decision_detail(state: State, d: Decision, posts: Mapping[str, Sequence[Pos
         (Task, 1, lambda s: pages.heading(s.advances or s.title, s.advances or s.brief, 60) or "A task"),
         (Decision, 2, lambda s: title(s.doc) or s.title or ("A pull request approval" if isinstance(s, Approval) else "A decision")),
     )
-    blockers = [
-        {"id": i, "title": lbl}
-        for _, i, lbl in sorted((n, s.id, fn(s)) for i in blocking(held, d.id) for cls, n, fn in bkinds if isinstance(s := state.subjects.get(i), cls))
-    ]
+    b_rows = sorted((n, s.id, fn(s)) for i in blocking(held, d.id) for cls, n, fn in bkinds if isinstance(s := state.subjects.get(i), cls))
+    blockers = [{"id": i, "title": lbl} for _, i, lbl in b_rows]
     links = {
         t: (t if t.startswith("https://") else f"/api/pages/{pid}" if isinstance(p := state.subjects.get(pid := t if t.startswith("page-") else f"page-{t}"), pages.Page) and not pages.withdrawn(state, p, posts) else None)
         for t, _ in REF.findall(json.dumps([card_blks, page_blks, story, glance], ensure_ascii=False, default=sorted))
@@ -386,13 +384,11 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
     held = holders(state)
     decisions = [_decision_detail(state, d, posts, held) for d in decs]
     approvals = [{"id": c.id, "title": c.title or c.id, "head": c.head, "checks": c.verdict or "pending", "approval": a.id, "lane": c.lane, "actions": []} for c, a in apps]
-    running = [
-        {
-            "id": r.id, "worker": pages.role_name(r.role), "role": r.role, "lane": r.lane or spend.lane_of(state, r.id), "about": r.about, "progress": r.progress,
-            "title": next((pages.short(v, 120) for v in (r.title, *((t.title, t.advances, t.needs.get("item"), t.brief) if isinstance(t := state.subjects.get(r.about), Task) else ()), pages.role_name(r.role)) if isinstance(v, str) and v.strip()), "A run"),
-        }
-        for r in running_runs
-    ]
+    def run_label(r: Run) -> str:
+        t = state.subjects.get(r.about)
+        tc = (t.title, t.advances, t.needs.get("item"), t.brief) if isinstance(t, Task) else ()
+        return next((pages.short(v, 120) for v in (r.title, *tc, pages.role_name(r.role)) if isinstance(v, str) and v.strip()), "A run")
+    running = [{"id": r.id, "title": run_label(r), "worker": pages.role_name(r.role), "role": r.role, "lane": r.lane or spend.lane_of(state, r.id), "about": r.about, "progress": r.progress} for r in running_runs]
     work = [{"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "worker": pages.role_name(t.role), "role": t.role, "lane": t.lane, "ask": t.ask, "status": "working"} for t in open_tasks]
     counts: dict[str, int] = defaultdict(int)
     for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
