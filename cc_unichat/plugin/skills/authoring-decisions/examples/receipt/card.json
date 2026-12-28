@@ -1,0 +1,13 @@
+{
+  "title": "Send the upload receipt before the picture check finishes?",
+  "blocks": [
+    {"kind": "story", "happened": "Testers on slow phones sent pictures twice during the 4 s picture check, thinking the first upload had failed.", "matters": "The pick sets what a sender sees in those 4 s, and what a failed check costs them."},
+    {"kind": "table", "columns": ["Option", "Receipt shows", "If the check fails", "New code"], "rows": [
+      ["Update in place", "at 0.2 s, marked checking", "the same receipt turns red", "~40 lines"],
+      ["Progress bar", "a bar at 0.2 s, receipt at 4 s", "the bar ends in a rejection", "~25 lines"],
+      ["Two messages", "at 0.2 s", "a second ping retracts it", "~15 lines"],
+      ["Wait for the check", "at 4 s, final", "a rejection, no receipt", "none"]
+    ]},
+    {"kind": "options", "options": [{"label": "Update in place"}, {"label": "Progress bar"}, {"label": "Two messages"}, {"label": "Wait for the check"}], "recommended": "Update in place", "reason": "Senders see the upload land at once, with no second ping."}
+  ]
+}
