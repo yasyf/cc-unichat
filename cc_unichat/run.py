@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import re
 import select
@@ -38,10 +37,7 @@ from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
-KEYS: dict[str, float] = {}
-RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 STEERING: dict[str, asyncio.Lock] = {}
@@ -634,17 +630,22 @@ def box_script(command: str | None, ref: str | None = None, repo: str | None = N
     return f"{got} && {command}" if command is not None else got
 
 
-def push_keys(machine: str, only: list[str] | None) -> list[str]:
-    return remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine)
-
-
-async def keyed(machine: str, only: list[str] | None = None) -> None:
-    if only != []:
-        said = await output(*push_keys(machine, only))
-        try:
-            pushed(machine, said)
-        except (AttributeError, TypeError, ValueError):
-            KEYS.pop(machine, None)
+async def keyed(machine: str, run_id: str, repo_name: str | None = None) -> None:
+    cc = remote_config()
+    url, signer = cc.get("credential_url"), cc.get("credential_grant")
+    if url is None and signer is None:
+        return
+    valid_signer = isinstance(signer, list) and bool(signer) and all(isinstance(a, str) and a for a in signer)
+    if not (isinstance(url, str) and url.strip() and valid_signer):
+        raise RuntimeError("remote credential_url and credential_grant must both be configured")
+    grant_repo = repo_name or PROFILES["hosts"].get("box_repo") or ""
+    ttl = str(cc.get("credential_ttl") or STEP_TTL)
+    argv = [*signer, "--run", run_id, "--box", machine, *(["--repo", grant_repo] if grant_repo else []), "--ttl", ttl]
+    if not (grant := (await output(*argv)).decode().strip()):
+        raise RuntimeError(f"credential grant command returned empty output for {machine}")
+    push = remote("keys", "push", "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
+    if missing := parse_json(await output(*push, stdin=f"{grant}\n")).get("missing"):
+        raise RuntimeError(f"{machine} missing required keys: {', '.join(sorted(missing))}")
 
 
 Read = dict[str, tuple[int, list[str], int | None]]
@@ -674,8 +675,12 @@ def box_lines(state: State, task: str, seen: Read) -> tuple[list[str], int | Non
     return lines, None if not isinstance(t := state.subjects.get(task), Task) or t.open else 1
 
 
+def remote_config() -> dict[str, Any]:
+    return tomllib.loads((HOME / "config.toml").read_text())["remote"]
+
+
 def remote(*verb: str) -> list[str]:
-    cc = tomllib.loads((HOME / "config.toml").read_text())["remote"]
+    cc = remote_config()
     return [*cc["command"], *verb, *cc.get("flags", [])]
 
 
@@ -911,8 +916,8 @@ async def start_job(
         head = head or await claim_box(step, driver=BOX)
         if not step_gate.exists():
             write_private(stream, json.dumps(head) + "\n")
-            await keyed(head["host"], scope(head))
-            spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
+            await keyed(head["host"], data["run"], task.repo)
+            spec = remote_config().get("ccu", CCU)
             await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
             args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
             await detach_step(stream, head, ["python3", "-c", JOB_PY, *args], stdin if check else None)
@@ -1200,11 +1205,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         trees = await checkouts(id, repo_name, ref) if want_trees else []
         if sprite:
             if not step_gate.exists():
-                await keyed(head["host"])
+                await keyed(head["host"], data["run"], repo_name)
                 tree, baked = box_tree(repo_name)
                 at = shell_path(tree) if tree else ""
                 if not head.get("kept"):
-                    spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
+                    spec = remote_config().get("ccu", CCU)
                     await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                     await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
                     if not baked or (ref and at):
@@ -1815,34 +1820,6 @@ class Host:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
 
 
-def pushed(host: str, said: bytes) -> None:
-    reply = json.loads(said or b"{}") or {}
-    if missing := reply.get("missing"):
-        raise RuntimeError(f"{host} missing required keys: {', '.join(sorted(missing))}")
-    expiry = datetime.fromisoformat(at).timestamp() if (at := reply.get("expires")) else math.inf
-    KEYS[host] = max(expiry, time.time() + RENEW + 60)
-
-
-async def renewing(host: str, only: list[str] | None) -> None:
-    try:
-        pushed(host, await asyncio.wait_for(output(*push_keys(host, only)), RENEW_TIMEOUT))
-    except Exception:
-        KEYS[host] = time.time() + RENEW + 60
-
-
-def scope(head: Mapping[str, Any]) -> list[str] | None:
-    return PROFILES["hosts"].get("box_keys") if head.get("driver") == BOX else None
-
-
-def renew(host: str | None, only: list[str] | None = None) -> asyncio.Task[None] | None:
-    if not host or only == [] or host in RENEWING or KEYS.get(host, 0.0) - time.time() > RENEW:
-        return None
-    KEYS[host] = time.time() + RENEW + 60
-    task = RENEWING[host] = asyncio.create_task(renewing(host, only))
-    task.add_done_callback(lambda t: RENEWING.pop(host, None) if RENEWING.get(host) is t else None)
-    return task
-
-
 class BoxHost(Host):
     async def sync(self, run: Run, stream: Path, info: Spool) -> Outcome:
         key = (info[0]["host"], info[0]["step"])
@@ -1888,12 +1865,9 @@ class BoxHost(Host):
         return await asyncio.shield(task)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
-        renew(info[0].get("host") or run.host, scope(info[0]))
         return await self.sync(run, stream, info)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
-        renew(host := head.get("host") or run.host, only := scope(head))
-        tok = PROGRESS.set(lambda r, d: (renew(host, only), emit(r, d))[1]) if (emit := PROGRESS.get()) else None
         key = (head["host"], head["step"])
         done_watching = False
         try:
@@ -1925,8 +1899,6 @@ class BoxHost(Host):
         finally:
             if done_watching:
                 WATCHER.remove(*key)
-            if tok is not None:
-                PROGRESS.reset(tok)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         host, step = head["host"], head["step"]

@@ -795,7 +795,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     async def fake_claim(step: str, **kw: Any) -> dict[str, Any]:
         return {"type": "ccu.start", **kw, "host": "bx_1", "workspace": "w-1", "step": step}
 
-    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+    async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
