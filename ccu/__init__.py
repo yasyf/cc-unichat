@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sys
-import urllib.error
-import urllib.request
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Any
 
 HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "cc-unichat"
 LOCAL_READS = frozenset(("show", "spend", "log"))
@@ -56,6 +56,9 @@ def current_run(env: Mapping[str, str] = os.environ, cwd: Path | None = None) ->
 def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) -> str:
     body = json.dumps(request).encode()
     if url:
+        import urllib.error
+        import urllib.request
+
         posted = urllib.request.Request(f"{url.rstrip('/')}/ccu", body, {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(posted, timeout=30.0) as r:
@@ -64,6 +67,8 @@ def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) 
             if error.code != 403:
                 raise
             return error.read().decode().strip()
+    import socket
+
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(home / "ccu.sock"))
         client.sendall(body + b"\n")

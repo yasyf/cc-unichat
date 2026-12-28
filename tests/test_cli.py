@@ -1998,3 +1998,75 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         if daemon.timer is not None:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_local_cli_reads_defer_remote_transport_imports_and_keep_http_wire(tmp_path: Path) -> None:
+    home = tmp_path / "cc-unichat"
+    home.mkdir()
+    log = Log(home / "log.db")
+    st, _ = log.append(State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+    st, _ = log.append(st, 2.0, "lane.configured", "lane-a", {"model": "opus"})
+    st, _ = log.append(st, 3.0, "lane.asked", "lane-a", {"text": "check deferred imports"})
+    ask_id = next(a.id for a in st.of(Ask) if a.lane == "lane-a")
+    log.db.close()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+    guard = (
+        "import sys, ccu; ccu.main(); "
+        "bad = {'urllib.request', 'urllib.error', 'http.client', 'ssl', 'socket'}; "
+        "hit = sorted((bad & sys.modules.keys()) | {m for m in sys.modules if m.startswith('cc_unichat')}); "
+        "sys.exit(f'unexpected imports: {hit}' if hit else 0)"
+    )
+    for argv in (("show",), ("show", ask_id), ("spend",), ("log", "--limit", "2")):
+        res = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-c", guard, *argv], env=env, capture_output=True, text=True, timeout=15.0
+        )
+        assert res.returncode == 0, (argv, res.stderr)
+
+    replies = [
+        (200, json.dumps({"id": ask_id, "words": "from-http"}).encode()),
+        (403, json.dumps({"refused": "remote-denied"}).encode()),
+    ]
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        clen = 0
+        while (line := await reader.readline()) and line not in (b"\r\n", b"\n"):
+            if line.lower().startswith(b"content-length:"):
+                clen = int(line.split(b":", 1)[1].strip())
+        if clen:
+            await reader.readexactly(clen)
+        code, body = replies.pop(0)
+        head = (
+            f"HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        )
+        writer.write(head.encode() + body)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        ok = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", "import ccu; ccu.main()", "show", ask_id],
+            env=env | {"CCU_URL": url},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert ok.returncode == 0 and json.loads(ok.stdout) == {"id": ask_id, "words": "from-http"}
+        denied = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", "import ccu; ccu.main()", "show", ask_id],
+            env=env | {"CCU_URL": url},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert denied.returncode != 0 and "Error: remote-denied" in denied.stderr
+    finally:
+        server.close()
+        await server.wait_closed()

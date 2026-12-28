@@ -250,8 +250,17 @@ jobs:
               for args in (["show", ask0], ["show"]):
                   r = subprocess.run([str(py), "-c", MODCOUNT_CODE, *args], env=env, capture_output=True, text=True, check=True)
                   print(f"modules ({' '.join(args)}): {r.stderr.strip()}")
-              # In-process breakdown (warm median of 15)
+              # In-process breakdown (cold & warm median of 15)
               for args in (["show", ask0], ["show"], ["log", "--limit", "5"]):
+                  clear_ccu_pyc(venv)
+                  t0 = time.perf_counter()
+                  rc = subprocess.run([str(py), "-c", BREAKDOWN_CODE, *args], env=env, capture_output=True, text=True, check=True)
+                  cwall = (time.perf_counter() - t0) * 1000.0
+                  cd = json.loads(rc.stdout)
+                  cd["wall_ms"] = cwall
+                  cd["py_startup_est_ms"] = cwall - cd["in_proc_total_ms"]
+                  keys = ["wall_ms", "py_startup_est_ms", "import_ccu_ms", "parse_ms", "import_ro_ms", "sqlite_connect_ms", "snapshot_ms", "profiles_ms", "query_ms", "format_ms"]
+                  print(f"breakdown-cold ({' '.join(args)}): {json.dumps({k: round(cd[k], 2) for k in keys})}")
                   samples = []
                   for _ in range(15):
                       t0 = time.perf_counter()
@@ -261,9 +270,8 @@ jobs:
                       d["wall_ms"] = wall
                       d["py_startup_est_ms"] = wall - d["in_proc_total_ms"]
                       samples.append(d)
-                  keys = ["wall_ms", "py_startup_est_ms", "import_ccu_ms", "parse_ms", "import_ro_ms", "sqlite_connect_ms", "snapshot_ms", "profiles_ms", "query_ms", "format_ms"]
                   med = {k: round(statistics.median(s[k] for s in samples), 2) for k in keys}
-                  print(f"breakdown ({' '.join(args)}): {json.dumps(med)}")
+                  print(f"breakdown-warm ({' '.join(args)}): {json.dumps(med)}")
               print()
               print("top imports (-X importtime 'import ccu'):")
               for cum, slf, mod in top_imports(py, "import ccu", 15):
