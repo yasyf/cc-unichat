@@ -112,7 +112,7 @@ help = "a mechanical remote task, such as opening a branch's PR"
 model = "pi:neon"
 effort = "high"
 host = "remote"
-help = "code on a remote machine, pushed to a branch"
+help = "code on a remote box running pi, pushed to a branch"
 
 [role.operator]
 model = "opus"
