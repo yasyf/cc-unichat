@@ -239,17 +239,13 @@ jobs:
           p = ccu.HOME / "log.db"
           esc = os.path.realpath(p).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
 
-          class TracingCursor(sqlite3.Cursor):
-              def execute(self, sql, params=()):
-                  self.connection._trace.append((sql, params))
-                  return super().execute(sql, params)
-
           class TracingConn(sqlite3.Connection):
               def __init__(self, *a, **kw):
                   super().__init__(*a, **kw)
                   self._trace = []
-              def cursor(self, factory=TracingCursor):
-                  return super().cursor(factory)
+              def execute(self, sql, params=()):
+                  self._trace.append((sql, params))
+                  return super().execute(sql, params)
 
           db = sqlite3.connect(f"file://{esc}?mode=ro", uri=True, isolation_level=None, timeout=30.0, factory=TracingConn)
           prof = ro.profiles()
