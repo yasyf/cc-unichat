@@ -537,7 +537,7 @@ function FoldBlock({ title, sub, blockKind, blockId, className, children }: { ti
     <Collapsible open={open} onOpenChange={setOpen} asChild>
       <details open={open} onToggle={(e) => setOpen(e.currentTarget.open)} className={cn("pb-fold overflow-hidden rounded-lg border border-border bg-secondary open:bg-card", className)} data-block-kind={blockKind} data-block-id={blockId}>
         <CollapsibleTrigger asChild>
-          <summary onClick={(e) => { e.preventDefault(); setOpen((w) => !w); }} className={FOLD_SUMMARY_CLS}>
+          <summary onClick={(e) => e.preventDefault()} className={FOLD_SUMMARY_CLS}>
             <span className="pb-fold-head flex min-w-0 flex-col gap-0.5"><strong>{title}</strong>{sub && <span className="pb-fold-sub text-[0.8125rem] text-muted-foreground">{sub}</span>}</span>
             <Badge variant="outline" className="pb-fold-cue gap-1 bg-card text-primary" aria-hidden="true">
               {open ? "Hide" : "Show"}
@@ -622,7 +622,7 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
       if (!happened && !matters) return null;
       const rulings = Array.isArray(block.rulings) ? block.rulings.filter((r): r is string => typeof r === "string" && r.trim().length > 0) : [];
       return (
-        <Card className="pb-story-doc gap-2.5 p-3.5 shadow-none">
+        <Card className="pb-story-doc gap-1! px-2.5! py-1.5! shadow-none sm:gap-1.5! sm:px-3! sm:py-2!">
           {happened && <div className="pb-story-beat flex flex-col gap-1"><span className={EYEBROW_CLS}>What happened</span><p className="m-0 text-sm leading-relaxed"><InlineMultiline text={happened} links={links} /></p></div>}
           {matters && <div className="pb-story-beat pb-story-matters flex flex-col gap-1 border-t border-border pt-2.5"><span className={EYEBROW_CLS}>Why it matters</span><p className="m-0 text-sm leading-relaxed"><InlineMultiline text={matters} links={links} /></p></div>}
           {rulings.length > 0 && <FoldBlock title={`Your standing words (${rulings.length})`}>{rulings.map((r, i) => <blockquote key={i} className="pb-quote m-0 border-l-2 border-border pl-3 text-sm text-muted-foreground"><InlineMultiline text={r} links={links} /></blockquote>)}</FoldBlock>}
@@ -718,7 +718,7 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
         const tone = nonEmptyText(block.tone) ? normalizeTone(block.tone) : statusTone(state || st);
         const rows = [["Status", st, "glance-status"], ["What changed", ch, "glance-changed"], ["Next", nx ? (why ? `${nx} — ${why}` : nx) : "", "glance-next"], ["Note", pt && pt !== st && pt !== nx ? pt : "", "glance-note"]].filter(([, txt]) => Boolean(txt));
         return (
-          <Card className={cn("pb-glance gap-2 p-3 shadow-none", TONE_BOX[tone])} data-tone={tone}>
+          <Card className={cn("pb-glance gap-1! px-2.5! py-1.5! shadow-none sm:grid sm:grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] sm:gap-x-3.5! sm:px-3! sm:py-2!", TONE_BOX[tone])} data-tone={tone}>
             {rows.map(([l, txt, cls]) => <div key={cls} className={cn("decision-glance-row flex flex-col gap-0.5", cls)}><span className={EYEBROW_CLS}>{l}</span><p className="m-0 text-sm"><InlineText text={txt} links={links} /></p></div>)}
           </Card>
         );

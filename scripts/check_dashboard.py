@@ -685,7 +685,8 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 return
 
             rel = "index.html" if path == "/" else unquote(path[1:])
-            target = (assets_root / rel).resolve()
+            built_map = {"app.js": "dist/app.js", "styles.css": "dist/styles.css"}
+            target = (assets_root / built_map.get(rel, rel)).resolve()
             if target == assets_root or not target.is_relative_to(assets_root) or not target.is_file():
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -1018,7 +1019,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert page.locator(".decision-recommendation").count() == 0
     assert page.locator(".decision-page-link").count() == 0
     assert page.locator(".badge-blocking").count() == 0
-    assert page.locator("script").count() == 2
+    assert page.locator("script").count() == 1
     assert page.locator("script:not([src])").count() == 0
     assert page.locator("img").count() == 0
     assert page.locator(".option-consequence em").count() == 0
@@ -1249,7 +1250,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     assert "Keep <script>alert(1)</script> literal?" in last_saved
     assert "Keep literal" in last_saved
     assert "receipt #2" in last_saved
-    assert page.locator("script").count() == 2
+    assert page.locator("script").count() == 1
     assert page.locator("script:not([src])").count() == 0
     _switch_drive(page, "quiet", via_older=True)
     page.locator("#drive-name", has_text="Quiet").wait_for(timeout=5000)
@@ -1799,7 +1800,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         # Direct module contract: renderBlocks(blocks) returns a DocumentFragment in order
         module_check = page.evaluate(
             """async () => {
-              const mod = await import('/page-blocks.js');
+              const mod = await import('/app.js');
               const frag = mod.renderBlocks([
                 { kind: 'text', text: 'First block' },
                 { kind: 'table', columns: ['K', 'V'], rows: [['a', '1']] },
@@ -1840,7 +1841,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert overview.locator("a[href='/api/pages/page-dec-88']").inner_text() == "synthetic spec"
         assert overview.locator("a[href='https://docs.example/guide']").inner_text() == "safe guide"
         assert page.locator("img").count() == 0
-        assert page.locator("script").count() == 2
+        assert page.locator("script").count() == 1
         assert page.locator("a[href^='javascript:']").count() == 0
 
         # Explicit links block

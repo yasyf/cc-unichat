@@ -14,6 +14,30 @@
   --warn-fg: oklch(0.94 0.05 80);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root {
+    --warn-bg: oklch(0.26 0.045 70);
+    --warn-border: oklch(0.46 0.09 70);
+    --warn-fg: oklch(0.94 0.05 80);
+  }
+}
+
+body {
+  margin: 0;
+  overflow-x: hidden;
+}
+
+.pb-custom-host {
+  min-width: 0;
+}
+
+.pb-custom-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
 [hidden] {
   display: none !important;
 }

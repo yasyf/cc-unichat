@@ -49,6 +49,13 @@ jobs:
         with:
           bun-version: '1.3.14'
 
+      - name: Build shared dashboard assets
+        if: matrix.shard == 'rest'
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
       - name: Type check (ty, warnings only)
         if: matrix.shard == 'rest'
         continue-on-error: true
@@ -96,6 +103,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
+
+      - name: Build shared dashboard assets
+        if: matrix.shard == 'rest'
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run build
 
       - name: Test (pytest)
         timeout-minutes: 10

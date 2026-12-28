@@ -1,7 +1,9 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
+import { DecisionBlockers } from "./context";
 import { isPositiveInt, nonEmptyText } from "./types";
 
+export type DecisionLinkMap = Readonly<Record<string, string | null | undefined>>;
 export interface DecisionOption { id: string; label: string }
 export interface DecisionBlocker { id?: string | null; title?: string | null }
 export interface DecisionTable { columns?: readonly unknown[] | null; rows?: readonly unknown[] | null }
@@ -18,25 +20,25 @@ export interface DecisionItem {
   story?: string | null; status?: string | null; next?: string | null; glance?: DecisionGlance | null;
   recommended?: string | null; reason?: string | null; options?: readonly DecisionOption[] | null;
   consequences?: Readonly<Record<string, string>> | null; explanation?: string | null;
-  tables?: readonly DecisionTable[] | null; page_url?: string | null; links?: Readonly<Record<string, string>> | null;
+  tables?: readonly DecisionTable[] | null; page_url?: string | null; links?: DecisionLinkMap | null;
   card_blocks?: readonly DecisionBlock[] | null; page_blocks?: readonly DecisionBlock[] | null; blocks?: readonly DecisionBlock[] | null;
 }
 export interface RetainedAnswer {
   id: string; title?: string | null; label: string; answer_seq: number | null;
   undo_until?: number | null; decision?: DecisionItem | null;
 }
-export type DecisionNoticeKind = "pending" | "saved" | "undone" | "conflict" | "error";
+export type DecisionNoticeKind = "pending" | "saved" | "undone" | "conflict" | "updated" | "missing" | "error";
 export interface DecisionNotice { kind: DecisionNoticeKind; text: string }
 export interface PendingRetry { decisionId: string; optionId?: string | null }
 export type InFlightAction =
   | { kind: "answer"; decisionId: string; optionId: string }
   | { kind: "undo"; decisionId: string; answerSeq: number };
 export interface RenderBlocksOptions {
-  links?: Readonly<Record<string, string>> | null;
+  links?: DecisionLinkMap | null;
   section?: "lead" | "glance" | "trial" | "comparison" | "details";
 }
 export type RenderBlocksFn = (blocks: readonly DecisionBlock[], options?: RenderBlocksOptions) => React.ReactNode;
-export type RenderRichTextFn = (text: string, links?: Readonly<Record<string, string>> | null) => React.ReactNode;
+export type RenderRichTextFn = (text: string, links?: DecisionLinkMap | null) => React.ReactNode;
 
 export interface DecisionPanelProps {
   decision: DecisionItem | null;
@@ -92,6 +94,8 @@ const BANNER_CLS: Record<DecisionNoticeKind, string> = {
   undone: "border-input bg-secondary text-foreground",
   saved: CLS.savedBox,
   conflict: "border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]",
+  updated: "border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]",
+  missing: "border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]",
   error: "border-red-200 bg-red-50 text-red-950 dark:border-red-800/70 dark:bg-red-950/40 dark:text-red-100",
 };
 
@@ -295,7 +299,7 @@ function normalizeTables(tables: DecisionItem["tables"]): NormalizedTable[] {
   });
 }
 
-function LegacyTables({ tables, links, renderRichText }: { tables: readonly NormalizedTable[]; links: Readonly<Record<string, string>> | null; renderRichText: RenderRichTextFn }) {
+function LegacyTables({ tables, links, renderRichText }: { tables: readonly NormalizedTable[]; links: DecisionLinkMap | null; renderRichText: RenderRichTextFn }) {
   return (
     <div className="evidence-tables flex min-w-0 flex-col gap-3">
       {tables.map((tbl, tIdx) => (
@@ -524,22 +528,7 @@ export function DecisionPanel({
             </>
           )}
         </div>
-        {blockers.length > 0 && (
-          <section className="decision-blockers flex flex-col gap-2 rounded-lg border border-border bg-secondary/50 p-3" aria-label="Waiting for this decision">
-            <div className="blockers-header flex items-center justify-between gap-2">
-              <span className="blockers-title text-xs font-semibold tracking-wide text-muted-foreground uppercase">Waiting for this decision</span>
-              <Badge variant="waiting" className="badge badge-warn">{blockingCount}</Badge>
-            </div>
-            <ul className="blockers-list m-0 flex list-none flex-col gap-1 p-0">
-              {blockers.map((item, idx) => (
-                <li key={item.id || idx} className="blocker-item text-sm text-foreground" data-blocker-id={item.id || undefined}>
-                  <span className="blocker-title break-words">{item.title}</span>
-                </li>
-              ))}
-            </ul>
-            {blockingCount > blockers.length && <p className="blockers-more m-0 text-xs text-muted-foreground">+{blockingCount - blockers.length} more</p>}
-          </section>
-        )}
+        <DecisionBlockers decision={activeDecision} />
         {slots.comparison && (
           <section className="decision-comparison flex min-w-0 flex-col gap-2 rounded-lg border border-border bg-secondary/40 p-3" aria-label={view.comparisonTitle}>
             <div className="decision-comparison-head flex flex-col gap-0.5">

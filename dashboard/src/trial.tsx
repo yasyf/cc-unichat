@@ -21,7 +21,7 @@ const KIT_COMPAT_CSS = `:root{--bg:#ffffff;--panel:#f4f4f5;--ink:#18181b;--ink-2
 @media(prefers-color-scheme:dark){:root{--bg:#18181b;--panel:#27272a;--ink:#fafafa;--ink-2:#d4d4d8;--muted:#a1a1aa;--line:rgba(255,255,255,.14);--accent:#4fd1a5;--accent-soft:rgba(79,209,165,.14);--warn:#f59e0b;--bad:#f87171;--good:#34d399}}
 [data-trial-ui],[data-slot]{--muted:oklch(0.97 0 0);--accent:oklch(0.97 0 0)}
 .dark [data-trial-ui],.dark [data-slot],[data-theme="dark"] [data-trial-ui],[data-theme="dark"] [data-slot]{--muted:oklch(0.269 0 0);--accent:oklch(0.371 0 0)}
-@layer base{*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;color:var(--ink);overflow-x:hidden;max-width:100%}body{padding:8px;min-width:0}button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer}}
+@layer base{*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;color:var(--ink);overflow-x:hidden;max-width:100%}body{padding:8px;min-width:0}p:last-child{margin-bottom:0}button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer}}
 @layer components{.kit-btn{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-weight:600}.kit-btn.primary{border-color:var(--accent);background:var(--accent);color:#fff}.kit-card{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}.kit-ring{display:inline-grid;justify-items:center;gap:4px;margin:0}.kit-ring svg{width:64px;height:64px;transform:rotate(-90deg)}.kit-ring circle{fill:none;stroke:var(--line);stroke-width:6}.kit-ring circle.done{stroke:var(--accent);stroke-linecap:round;transition:stroke-dasharray .4s ease}.kit-ring figcaption{color:var(--muted);font-size:12px}.kit-ring b{color:var(--ink);font-size:15px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}`;
 
@@ -53,7 +53,26 @@ function handleFrameMessage(event: MessageEvent): void {
   const h = typeof msg.height === "number" && Number.isFinite(msg.height) && msg.height > 0 ? clampH(msg.height, entry.minHeight) : 0;
   if (msg.type === "cc-ui:ready") entry.iframe.contentWindow?.postMessage({ type: "cc-ui:rows", scope: "isolated", rows: {}, now: Date.now() }, "*");
   else if (msg.type === "cc-ui:height" && h) entry.iframe.style.height = `${h}px`;
-  else if (msg.type === "cc-ui:state") {
+  else if (msg.type === "cc-ui:reveal") {
+    if (h) entry.iframe.style.height = `${h}px`;
+    const top = msg.top, bottom = msg.bottom;
+    if (typeof top === "number" && typeof bottom === "number" && Number.isFinite(top) && Number.isFinite(bottom) && bottom > top) {
+      const rect = entry.iframe.getBoundingClientRect();
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      if (vh > 0) {
+        const pad = 16;
+        const resTop = rect.top + Math.max(0, Math.min(rect.height, top));
+        const resBottom = rect.top + Math.max(0, Math.min(rect.height, bottom));
+        if (resBottom > vh - pad) {
+          const delta = Math.min(Math.ceil(resBottom - (vh - pad)), Math.max(0, Math.floor(resTop - pad)));
+          if (delta > 0) window.scrollBy({ top: delta, behavior: "auto" });
+        } else if (resTop < pad) {
+          const delta = Math.floor(resTop - pad);
+          if (delta < 0) window.scrollBy({ top: delta, behavior: "auto" });
+        }
+      }
+    }
+  } else if (msg.type === "cc-ui:state") {
     if (typeof msg.state === "string") entry.iframe.dataset.kitState = msg.state;
     if (typeof msg.error === "string" && msg.error) entry.iframe.dataset.kitError = msg.error;
     if (typeof msg.overflow === "boolean") entry.iframe.dataset.kitOverflow = String(msg.overflow);
@@ -70,7 +89,10 @@ export function TrialFrame({ block, frameId, assets }: TrialFrameProps) {
   const minHeight = Number.isFinite(rawH) && rawH > 0 ? clampH(rawH, MIN_H) : MIN_H;
   const initialHeight = Number.isFinite(rawH) && rawH > 0 ? minHeight : DEFAULT_H;
   const title = typeof block.title === "string" && block.title.trim() ? block.title.trim() : "Custom interactive view";
-  const srcdoc = React.useMemo(() => trialDocument(id, block, assets), [id, block, assets]);
+  const srcdoc = React.useMemo(
+    () => trialDocument(id, { html: block.html, css: block.css, code: block.code }, assets),
+    [id, block.html, block.css, block.code, assets?.css, assets?.runtimeJs],
+  );
 
   React.useEffect(() => {
     if (!listenerBound && typeof window !== "undefined") { listenerBound = true; window.addEventListener("message", handleFrameMessage); }
@@ -171,7 +193,67 @@ function installTrialRuntime(): void {
     lastPayload = e.data as Record<string, unknown>;
     runDrawers(lastPayload);
   });
-  if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => window.parent.postMessage({ type: "cc-ui:height", id: frameId, height: measureHeight() }, "*")).observe(document.documentElement);
+  const CTRL_SEL = "button,input,select,textarea,[role='button'],[role='tab'],[role='radio'],[role='checkbox']";
+  const isControl = (n: Node | null): boolean => Boolean(n && n.nodeType === 1 && (n as Element).matches(CTRL_SEL));
+  let interactTrigger: Element | null = null, revealTimer = 0, revealRaf = 0;
+  const changedNodes = new Set<Element>();
+  const collectMutation = (m: MutationRecord) => {
+    if (!revealTimer) return;
+    if (m.type === "characterData") {
+      const p = m.target.parentElement;
+      if (p && (!interactTrigger || !interactTrigger.contains(p))) changedNodes.add(p);
+      return;
+    }
+    if (m.type === "childList") {
+      let added = false;
+      for (const n of Array.from(m.addedNodes)) {
+        if (n.nodeType === 1 && (!interactTrigger || !interactTrigger.contains(n))) { changedNodes.add(n as Element); added = true; }
+        else if (n.nodeType === 3 && n.textContent?.trim() && m.target.nodeType === 1 && (!interactTrigger || !interactTrigger.contains(m.target))) {
+          changedNodes.add(m.target as Element); added = true;
+        }
+      }
+      if (!added && m.removedNodes.length && m.target.nodeType === 1 && !isControl(m.target)) changedNodes.add(m.target as Element);
+      return;
+    }
+    if (m.type === "attributes" && m.target.nodeType === 1 && m.target !== document.documentElement && m.target !== document.body && !isControl(m.target)) {
+      changedNodes.add(m.target as Element);
+    }
+  };
+  const flushReveal = () => {
+    revealRaf = 0;
+    if (revealObs) for (const m of revealObs.takeRecords()) collectMutation(m);
+    const list = Array.from(changedNodes).filter((n) => n.isConnected);
+    const nonCtrl = list.filter((n) => !isControl(n));
+    const sy = window.scrollY || 0;
+    let top = Infinity, bottom = -Infinity;
+    for (const n of nonCtrl.length ? nonCtrl : list) {
+      const r = n.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) { if (r.top + sy < top) top = r.top + sy; if (r.bottom + sy > bottom) bottom = r.bottom + sy; }
+    }
+    if (bottom > top) {
+      window.parent.postMessage({ type: "cc-ui:reveal", id: frameId, top: Math.floor(top), bottom: Math.ceil(bottom), height: measureHeight() }, "*");
+      changedNodes.clear();
+    }
+  };
+  const revealObs = typeof MutationObserver !== "undefined" ? new MutationObserver((list) => {
+    for (const m of list) collectMutation(m);
+    if (revealTimer && changedNodes.size && !revealRaf) revealRaf = requestAnimationFrame(flushReveal);
+  }) : null;
+  const onInteract = (e: Event) => {
+    const t = e.target instanceof Element ? e.target : null;
+    interactTrigger = t ? t.closest(CTRL_SEL) || t : null;
+    changedNodes.clear();
+    if (revealObs && document.body) revealObs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    if (revealTimer) window.clearTimeout(revealTimer);
+    revealTimer = window.setTimeout(() => { revealTimer = 0; interactTrigger = null; revealObs?.disconnect(); }, 250);
+    if (!revealRaf) revealRaf = requestAnimationFrame(flushReveal);
+  };
+  for (const ev of ["click", "change", "input"] as const) document.addEventListener(ev, onInteract, true);
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => window.parent.postMessage({ type: "cc-ui:height", id: frameId, height: measureHeight() }, "*"));
+    ro.observe(document.documentElement);
+    if (document.body) ro.observe(document.body);
+  }
   window.addEventListener("load", () => { window.parent.postMessage({ type: "cc-ui:ready", id: frameId }, "*"); if (!drawers.size) setState("ready"); });
 }
 

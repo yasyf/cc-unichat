@@ -185,7 +185,14 @@ async def test_chrome_draws_the_shipped_dashboard_story_first_with_its_lane_appr
         picture.chrome()
     except picture.PictureError as error:
         pytest.skip(str(error))
-    with _serving(DASHBOARD, _Store([DRIVE])) as port:
+    shipped = DASHBOARD
+    if (DASHBOARD / "dist" / "app.js").is_file() and (DASHBOARD / "dist" / "styles.css").is_file():
+        shipped = tmp_path / "shipped"
+        shipped.mkdir()
+        (shipped / "index.html").write_bytes((DASHBOARD / "index.html").read_bytes())
+        (shipped / "app.js").write_bytes((DASHBOARD / "dist" / "app.js").read_bytes())
+        (shipped / "styles.css").write_bytes((DASHBOARD / "dist" / "styles.css").read_bytes())
+    with _serving(shipped, _Store([DRIVE])) as port:
         dom, _ = await picture.capture(f"http://127.0.0.1:{port}/", tmp_path / "profile", wait=_wait("document.querySelector('.approval-open')"))
     assert re.search(r'id="drive-name"[^>]*>Faster reads<', dom), dom[:2000]
     assert (

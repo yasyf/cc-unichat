@@ -223,10 +223,10 @@ export function DriveHeader({
 
   return (
     <header className="drive-header border-b border-border bg-card">
-      <div className="container mx-auto flex w-full max-w-[66rem] flex-col gap-3 px-4 py-3.5 md:flex-row md:items-center md:justify-between">
+      <div className="container mx-auto flex w-full max-w-[66rem] flex-col gap-1 px-2.5 py-1.5 sm:gap-2 sm:px-4 sm:py-2 md:flex-row md:items-center md:justify-between">
         <div className="drive-identity min-w-0">
-          <div className="drive-title-row flex min-w-0 flex-wrap items-center gap-2">
-            <h1 id="drive-name" className="drive-name m-0 text-[1.1875rem] font-semibold leading-tight tracking-tight break-words">
+          <div className="drive-title-row flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+            <h1 id="drive-name" className="drive-name m-0 text-[0.9375rem] font-semibold leading-tight tracking-tight break-words sm:text-[1.1875rem]">
               {driveName}
             </h1>
             <Badge
@@ -247,9 +247,9 @@ export function DriveHeader({
           </div>
         </div>
 
-        <div className="drive-controls relative flex w-full items-center gap-2 md:w-auto">
+        <div className="drive-controls relative flex w-full items-center gap-2 md:w-auto" hidden={hideStatusBadges}>
           <div ref={fieldRef} className="switcher-field flex min-w-0 flex-1 items-center gap-2">
-            <span id="switcher-label" className="switcher-label shrink-0 text-[0.8125rem] font-medium text-muted-foreground">
+            <span id="switcher-label" className="switcher-label sr-only shrink-0 text-[0.8125rem] font-medium text-muted-foreground sm:not-sr-only">
               Drive
             </span>
             <div className="switcher-wrap min-w-0 flex-1 md:min-w-64">
