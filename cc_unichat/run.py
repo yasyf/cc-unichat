@@ -637,6 +637,7 @@ async def keyed(machine: str, run_id: str, repo_name: str | None = None, *, only
     url, signer = cc.get("credential_url"), cc.get("credential_grant")
     scoped = ["--only", ",".join(only)] if only else []
     if url is None and signer is None:
+        # TODO: delete when the live config carries a credential grant (needs monorepo #67053)
         if missing := parse_json(await output(*remote("keys", "push", *scoped, machine))).get("missing"):
             raise RuntimeError(f"{machine} missing required keys: {', '.join(sorted(missing))}")
         return
@@ -1733,7 +1734,11 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
     try:
         await output(*remote("resume", prior.workspace))
     except RuntimeError:
-        await park_box(prior.workspace, suspend=False)
+        try:
+            await output(*remote("destroy", prior.workspace))
+        except RuntimeError:
+            if any(w.get("name") == prior.workspace for w in await box_workspaces()):
+                return None
         if emit := EMIT.get():
             emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
         return None
@@ -1930,6 +1935,7 @@ LOCAL_HOST, BOX_HOST, PI_HOST = Host(), BoxHost(), PiHost()
 def host_driver(head: Mapping[str, Any], stream: Path | None = None) -> Host:
     if head.get("driver") == pi.DRIVER and "resident" in head:
         return PI_HOST
+    # TODO: delete once no pre-swap runs remain after the install
     legacy = stream is not None and not stream.with_suffix(".step").is_file() and stream.with_suffix(".pid").is_file()
     return BOX_HOST if "step" in head and not legacy else LOCAL_HOST
 
