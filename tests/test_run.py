@@ -3577,7 +3577,7 @@ def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_
     ]
     assert delta["runs"] == [{"id": "run-12", "role": "research"}, {"id": "run-10", "removed": True}]
     assert delta["rulings"] == [
-        {"id": "ruling-2", "words": "new rule", "supersedes": "ruling-1"},
+        {"id": "ruling-2", "words": "new rule"},
         {"id": "ruling-1", "removed": True},
     ]
     assert len(json.dumps(delta)) < len(json.dumps(after, default=sorted)) / 2
@@ -4354,7 +4354,7 @@ def test_preexisting_ruling_history_omits_superseded_rulings_across_log_replay_a
     assert [r["id"] for r in run.projection(after_state, "lane-a")["rulings"]] == [r_direct_2, r_unrelated, r_chain_4]
     assert run.projection_diff(before, run.projection(after_state, "lane-a")) == {
         "rulings": [
-            {"id": r_chain_4, "words": "chain 4", "supersedes": r_chain_3},
+            {"id": r_chain_4, "words": "chain 4"},
             {"id": r_chain_3, "removed": True},
         ]
     }
