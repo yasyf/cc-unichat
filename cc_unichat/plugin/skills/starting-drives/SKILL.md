@@ -5,13 +5,13 @@ description: Designs and starts a ccu drive, an agent task graph held to accepta
 
 # Starting a drive
 
-Use when opening a body of work with many units on a ccu lane (research, a set of decisions, a migration), when writing or revising a drive definition or a coordinator's brief, when running `ccu drive check`, `start`, `revise` or `stop`, and when a running drive works one item at a time, sits idle behind an open card, or produces work someone has to review by hand.
+Use when opening multi-unit work on a ccu lane (research, decisions, migration), writing or revising a drive definition or coordinator brief, running `ccu drive check`, `start`, `revise` or `stop`, scheduling recurring updates with `ccu task ... --at`, or when a drive works serially, idles behind an open card or needs hand review.
 
-A drive is a definition that ccu runs, and three parties act on it. Code starts every item the graph makes ready, up to the worker limit. It runs each finished item's checks, starts its verifier, and returns a failure to the worker that produced it. The coordinator, the lane's LLM, owns the definition once the drive starts: it adds and drops items, reprioritizes, amends a kind's `work` or criteria when results show a gap or show two of them cannot both be met, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it. Afterwards you pass the human's words on and leave the work alone.
+A drive is a definition ccu runs, with three parties. Code starts every ready item up to the worker limit, runs each finished item's checks, starts its verifier, and returns failures to the worker. The coordinator, the lane's LLM, owns the definition once started: it adds and drops items, reprioritizes, amends a kind's `work` or criteria when results show a gap or conflict, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it, then pass the human's words on and leave it alone.
 
 Structure a drive needs therefore goes in the definition, where code enforces it on every item. The brief carries the goal and leaves the route to the coordinator's judgment.
 
-Before writing or revising a definition, a kind, its criteria or checks, or the brief, read [design.md](design.md): the definition's shape with a worked example, and the design principles that keep every item testable and the graph as wide as the worker limit.
+Before writing or revising a definition, kind, criteria, checks or brief, read [design.md](design.md): the shape, a worked example, and principles keeping every item testable and the graph as wide as the worker limit.
 
 ## Commands
 
@@ -24,6 +24,7 @@ ccu log --after SEQ --limit 500         # the newest 500 after SEQ (50 without -
 ccu steer LANE "<the human's new words>"
 ccu drive revise LANE change.json       # only what changes; applied at once
 ccu drive stop LANE "<why>"             # permanent for the lane
+ccu task ASK "<what>" --at 1h           # one-shot wake; never a cron
 ```
 
 `check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
@@ -36,6 +37,7 @@ A drive that finishes needs no stop. `stop` abandons the lane. It cancels the wo
 
 ## More
 
-- [examples.md](examples.md): a research drive, a decision drive and a migration drive, each with a definition file that passes `ccu drive check`. Read the one nearest your drive before writing a definition.
+- [examples.md](examples.md): research, decision and migration drives that pass `ccu drive check`. Read the nearest one before writing a definition.
 - [item.md](item.md): every field, how checks and verifiers run, each command's output, what a revision may change, and what `check` refuses.
 - [faults.md](faults.md): what a mis-designed drive looks like while running and which part of the definition to change.
+- [recurring.md](recurring.md): recurring updates via self-re-arming `ccu task ... --at` wakes; never a cron.

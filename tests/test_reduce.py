@@ -2356,9 +2356,7 @@ def test_same_batch_pi_followup_takes_over_box_without_emitting_release() -> Non
     )
     story.at += 10.0
     done = story("run.ended", r2.id, outcome="ok", session="pi-sess-1")
-    assert [e for e in done if e.kind == "host.release"] == [
-        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})
-    ]
+    assert [e for e in done if e.kind == "host.release"] == []
 
     story("run.started", r3.id, host="bx_2", workspace="w-2", stream="/s/3.jsonl", driver=pi.DRIVER)
     story("task", "ask-1", brief="dies before start", role="implement", repo="o/r", after=[t3])
@@ -2383,7 +2381,11 @@ def test_prior_pi_skips_runs_with_in_flight_release_until_released() -> None:
     story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
     story.at += 10.0
     ended1 = story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
-    assert Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"}) in ended1
+    assert [e for e in ended1 if e.kind == "host.release"] == []
+    story.at = story.state[f"release-{r1}"].release_after
+    assert Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"}) in story(
+        "deadline.fired", f"release-{r1}", deadline=story.at
+    )
     story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
     assert story.state[r1].released is False
 
@@ -2392,8 +2394,12 @@ def test_prior_pi_skips_runs_with_in_flight_release_until_released() -> None:
     story("run.started", r2, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1")
     story.at += 10.0
     ended2 = story("run.ended", r2, outcome="ok", session="pi-sess-1", head="b" * 40)
-    assert Effect("host.release", {"release": f"release-{r2}", "stream": "/s/2.jsonl"}) in ended2
-    assert story.state[f"release-{r2}"].open
+    assert [e for e in ended2 if e.kind == "host.release"] == []
+    story.at = story.state[f"release-{r2}"].release_after
+    assert Effect("host.release", {"release": f"release-{r2}", "stream": "/s/2.jsonl"}) in story(
+        "deadline.fired", f"release-{r2}", deadline=story.at
+    )
+    assert story.state[f"release-{r2}"].open and story.state[f"release-{r2}"].release_after is None
 
     story("task", "ask-1", brief="next batch follow up", role="implement", repo="o/r", after=[t2])
     t3 = f"task-{story.state.seq}"

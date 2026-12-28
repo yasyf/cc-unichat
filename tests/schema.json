@@ -1220,6 +1220,10 @@
       "default": false,
       "type": "str"
     },
+    "release_after": {
+      "default": true,
+      "type": "float | None"
+    },
     "stream": {
       "default": false,
       "type": "str"

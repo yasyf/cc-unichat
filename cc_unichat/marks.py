@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import replace
+from collections.abc import Iterable, Iterator
 
 from . import slack
 from .effects import Outcome, executor
@@ -25,12 +24,14 @@ def mark(state: State, ask: Ask | None) -> str | None:
 def note(state: State, ask: Ask | None) -> str:
     if ask is None or ask.deleted or not ask.open:
         return ""
-    get, on = state.subjects.get, [state.subjects.get(i) for i in ask.wait.until]
-    own = [r for r in on if isinstance(r, Run) and r.open and ask.id in (r.asks if r.role == "owner" else (r.about,))]
-    tasks = (state[t] for t in state.linked("ask", ask.id))
-    work = [r for t in tasks for i in t.wait.until if isinstance(r := get(i), Run) and r.open]
-    seen = [(r.wait.deadline or r.started or 0.0, seq(r.id), r.progress) for r in (*own, *work) if r.progress]
-    return max(seen)[2] if seen else (ask.doing or "Reading your message") if own else ""
+    if work := [t for i in state.linked("ask", ask.id) if live(state, (t := state[i]).wait.until)]:
+        return f"Working on: {title}" if (title := max(work, key=lambda t: seq(t.id)).title) else "Working on it"
+    own = [r for r in live(state, ask.wait.until) if ask.id in (r.asks if r.role == "owner" else (r.about,))]
+    return "Reading your message" if own else ""
+
+
+def live(state: State, ids: Iterable[str]) -> list[Run]:
+    return [r for i in ids if isinstance(r := state.subjects.get(i), Run) and r.open]
 
 
 def near(state: State, id: str) -> Iterator[str]:
@@ -58,7 +59,6 @@ def marked(before: State, after: State, event: Event, effects: list[Effect]) -> 
             shown += [Effect("react", {"ref": ask.source, "emoji": old, "remove": True})] if old else []
         if ask.source.startswith("https://") and note(before, was) != (line := note(after, ask)):
             shown.append(Effect("status", {"ref": ask.source, "text": line}))
-            after = after.put(replace(ask, doing=line))
     return after, [*shown, *effects]
 
 

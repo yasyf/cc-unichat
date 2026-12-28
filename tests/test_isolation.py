@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from ccu import ro
-from cc_unichat import cli, log, meta, pages, spend, web
+from cc_unichat import cli, log, meta, pages, pi, reduce, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
@@ -1274,3 +1274,62 @@ print("GIT_TOOL_OK")
         text=True,
     )
     assert ran.stdout.strip() == "GIT_TOOL_OK"
+
+
+@pytest.mark.anyio
+async def test_warm_box_release_carries_restarts_and_hands_off_within_drive_isolation(tmp_path: Path) -> None:
+    link_a, link_b = "https://acme.slack.com/archives/C1/p1", "https://acme.slack.com/archives/C2/p2"
+    legacy, st = Log(tmp_path / "legacy.db"), State()
+    st, _ = legacy.append(st, 10.0, "owner.said", link_a, {"text": "drive a", "channel": "C1"})
+    ask_a = f"ask-{st.seq}"
+    st, _ = legacy.append(st, 11.0, "judge.answered", ask_a, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    st, _ = legacy.append(st, 12.0, "task", ask_a, {"brief": "first", "role": "implement", "repo": "o/r"})
+    r1 = f"run-{st.seq}"
+    st, _ = legacy.append(
+        st, 13.0, "run.started", r1, {"host": "bx_1", "workspace": "w-1", "stream": "/s/1.jsonl", "driver": pi.DRIVER}
+    )
+    st, _ = legacy.append(st, 20.0, "run.ended", r1, {"outcome": "ok", "session": "pi-sess-1", "head": "a" * 40})
+    assert st[f"release-{r1}"].release_after == 20.0 + reduce.WARM_BOX
+
+    st, _ = legacy.append(st, 21.0, "owner.said", link_b, {"text": "drive b", "channel": "C2"})
+    ask_b = f"ask-{st.seq}"
+    st, _ = legacy.append(st, 22.0, "judge.answered", ask_b, {"question": "route", "lane": "lane-b", "channel": "C2"})
+    legacy.db.close()
+
+    store = log.DriveLog(tmp_path / "drives.db")
+    log.carry(Log(tmp_path / "legacy.db", readonly=True), store, {"lane-a": ask_a, "lane-b": ask_b})
+    store.db.close()
+
+    reopened = log.DriveLog(tmp_path / "drives.db")
+    seen: list[Effect] = []
+
+    async def noop(_id: str, effect: Effect, _state: State) -> None:
+        seen.append(effect)
+        return None
+
+    execs = dict.fromkeys(("react", "status", "judge", "run.start", "publish", "title", "host.release"), noop)
+    drives = Drives(reopened, execs, now=lambda: 100.0)
+    try:
+        da, db = drives.daemons[ask_a], drives.daemons[ask_b]
+        assert da.state[f"release-{r1}"].release_after == 20.0 + reduce.WARM_BOX
+        assert f"release-{r1}" not in db.state.subjects
+
+        tb_seq = db.submit("task", ask_b, {"brief": "other drive", "role": "implement", "repo": "o/r"}).seq
+        assert db.state[f"run-{tb_seq}"].workspace is None
+        assert da.state[f"release-{r1}"].release_after == 20.0 + reduce.WARM_BOX
+
+        ta_seq = da.submit("task", ask_a, {"brief": "follow up", "role": "implement", "repo": "o/r"}).seq
+        assert (da.state[f"run-{ta_seq}"].workspace, da.state[f"run-{ta_seq}"].session) == ("w-1", "pi-sess-1")
+        assert f"release-{r1}" not in da.state.subjects
+
+        da.submit("titled", f"task-{ta_seq}", {"title": "Follow up fix"})
+        for dm in drives.daemons.values():
+            if dm.running:
+                await asyncio.gather(*list(dm.running), return_exceptions=True)
+        want = Effect("status", {"ref": link_a, "text": "Working on: Follow up fix"})
+        assert want in seen and not hasattr(da.state[ask_a], "doing")
+    finally:
+        for dm in drives.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+        reopened.db.close()

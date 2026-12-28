@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from cc_unichat import marks, reduce
 from cc_unichat.intake import event_of
-from cc_unichat.marks import mark, note
+from cc_unichat.marks import mark
 from cc_unichat.model import OWNER, Ask, Effect, Event, Post, State, Subjects, Task
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
@@ -51,32 +50,6 @@ def test_a_loader_line_shows_in_his_thread_while_his_lane_composes_and_clears_wi
     assert Effect("status", {"ref": LINK, "text": ""}) in effects
     assert Effect("publish", {"post": "post-3"}) in effects
     assert Effect("judge", {"question": "advice", "about": "post-3"}) in effects
-
-
-def test_a_loader_line_follows_the_lane_owners_progress_and_clears_when_its_run_ends_without_an_answer() -> None:
-    story = slack()
-    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
-    assert Effect("status", {"ref": LINK, "text": "Reading your message"}) in story.effects
-    owner = "run-2"
-    effects = story("run.alive", owner, progress="Reading the upload fix's CI log")
-    assert Effect("status", {"ref": LINK, "text": "Reading the upload fix's CI log"}) in effects
-    assert not [e for e in story("run.alive", owner, progress="Reading the upload fix's CI log") if e.kind == "status"]
-    story("decide", "ask-1", doc=ASKED)
-    effects = story("run.ended", owner, outcome="ok")
-    assert [e for e in effects if e.kind == "status"] == [Effect("status", {"ref": LINK, "text": ""})]
-
-
-def test_his_open_ask_shows_its_runs_last_step_until_a_new_run_takes_one_and_never_shows_a_title() -> None:
-    story = slack()
-    story("titled", "ask-1", title="Status update: missing item", text="where is the upload fix?")
-    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
-    assert [e.data["text"] for e in story.effects if e.kind == "status"] == ["Reading your message"]
-    (first,) = story.state["ask-1"].wait.until
-    story("run.alive", first, progress="Reading the upload fix's CI log")
-    ask = story.state["ask-1"]
-    assert ask.doing == "Reading the upload fix's CI log"
-    fresh = story.state.put(replace(story.state[first], progress=None))
-    assert note(fresh, ask) == "Reading the upload fix's CI log"
 
 
 def test_a_deleted_ask_gets_no_reactions_or_loader_lines_even_while_its_lane_hears_the_delete() -> None:
@@ -135,14 +108,13 @@ def test_a_lane_run_marks_only_the_ask_whose_event_started_it_while_other_open_a
     story("run.ended", "run-13", outcome="ok")
 
     undone = story("decision.undone", "dec-11")
-    assert [e for e in undone if e.kind in ("react", "status")] == [
-        Effect("status", {"ref": LINK, "text": "Reading your message"}),
-    ]
+    assert [e for e in undone if e.kind in ("react", "status")] == []
     assert all("run-16" in story.state[id].wait.until for id in ("ask-1", "ask-5", "ask-9"))
     stopped = story("task.stopped", "task-14", why="You undid your pick")
     assert [e for e in stopped if e.kind in ("react", "status")] == [
         Effect("react", {"ref": LINK, "emoji": "eyes"}),
         Effect("react", {"ref": LINK, "emoji": "construction", "remove": True}),
+        Effect("status", {"ref": LINK, "text": "Reading your message"}),
     ]
     finished = story("run.ended", "run-16", outcome="ok")
     assert [e for e in finished if e.kind in ("react", "status")] == [
@@ -171,32 +143,20 @@ def test_his_reply_keeps_its_eyes_while_the_drive_waits_on_a_check_back() -> Non
     assert removed not in effects
 
 
-def test_loader_line_and_ask_progress_follow_live_task_runs_and_keep_step_across_silent_alive() -> None:
-    from cc_unichat import web
-
+def test_his_loader_line_names_the_work_and_holds_while_a_job_prints_rec_lines() -> None:
     story = slack()
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
-    story("task", "ask-1", brief="Fix upload retry")
-    story("run.ended", "run-2", outcome="ok")
-    assert note(story.state, story.state["ask-1"]) == ""
-
-    effects = story("run.alive", "run-3", progress="Bash: uv run pytest")
-    assert Effect("status", {"ref": LINK, "text": "Bash: uv run pytest"}) in effects
-    assert web.project(story.state, 0.0)["asks"]["ask-1"]["progress"] == "Bash: uv run pytest"
-
-    silent = story("run.alive", "run-3", offset=100)
-    assert not [e for e in silent if e.kind == "status"]
-    assert story.state["run-3"].progress == "Bash: uv run pytest"
-    assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
-    assert web.project(story.state, 0.0)["asks"]["ask-1"]["progress"] == "Bash: uv run pytest"
-
-    story("task", "ask-1", brief="Verify retry logs")
-    newer = story("run.alive", "run-7", progress="Read: upload.py")
-    assert Effect("status", {"ref": LINK, "text": "Read: upload.py"}) in newer
-    assert web.project(story.state, 0.0)["asks"]["ask-1"]["progress"] == "Read: upload.py"
-
-    story("run.ended", "run-7", outcome="ok")
-    assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
+    story("run.alive", "run-2", progress="Bash: gh pr view 553")
+    story("task", "ask-1", brief="Time CDN loads per arm in a browser")
+    story("titled", "task-4", title="CDN reliability browser loads")
+    (run,) = story.state["task-4"].wait.until
+    for r, arm in ((28, "jsdelivr"), (29, "cdnjs(partial)"), (29, "fastly.jsdelivr")):
+        story("run.alive", run, progress=f'REC {{"r": {r}, "arm": "{arm}", "ok": true, "ms": 721, "req": 66}}')
+    assert [e.data["text"] for e in story.effects if e.kind == "status"] == [
+        "Reading your message",
+        "Working on it",
+        "Working on: CDN reliability browser loads",
+    ]
 
 
 def walked(state: State) -> dict[tuple[str, str], frozenset[str]]:
@@ -235,7 +195,7 @@ def test_marks_read_only_the_asks_an_event_reaches_and_show_what_reading_every_a
     assert {e.kind for e in compared} == {"react", "status"}
 
 
-def test_a_progress_update_marks_its_ask_without_reading_the_history_beside_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_title_update_marks_its_ask_without_reading_the_history_beside_it(monkeypatch: pytest.MonkeyPatch) -> None:
     story = slack()
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
     story("task", "ask-1", brief="Fix upload retry")
@@ -243,10 +203,10 @@ def test_a_progress_update_marks_its_ask_without_reading_the_history_beside_it(m
     old = [Ask(id=f"ask-h{i}", wait=OWNER, words="old", source=f"{LINK}{i}", lane="lane-b") for i in range(2000)]
     done = [Task(id=f"task-h{i}", wait=None, ask=f"ask-h{i}", lane="lane-b", brief="old") for i in range(2000)]
     before = story.state.put(*old, *done)
-    event = Event(before.seq + 1, story.at, "run.alive", "run-3", {"progress": "Bash: uv run pytest"})
-    after, _ = reduce.HANDLERS["run.alive"](before, event)
+    event = Event(before.seq + 1, story.at, "titled", "task-3", {"title": "Fix upload retry"})
+    after, _ = reduce.HANDLERS["titled"](before, event)
 
     monkeypatch.setattr(State, "of", lambda *_: pytest.fail("marks read every subject"))
     later, effects = marks.marked(before, after, event, [])
-    assert effects == [Effect("status", {"ref": LINK, "text": "Bash: uv run pytest"})]
-    assert later["ask-1"].doing == "Bash: uv run pytest" and later["ask-h7"] is before["ask-h7"]
+    assert effects == [Effect("status", {"ref": LINK, "text": "Working on: Fix upload retry"})]
+    assert later is after and later["ask-h7"] is before["ask-h7"]

@@ -181,11 +181,6 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 "gpt-6.2-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
 "gpt-6.3-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
 
-[repos."yasyf/*"]
-approval = false
-admin_merge = true
-email = "709645+yasyf@users.noreply.github.com"
-
 [pi]
 args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools", "enter_plan_mode,exit_plan_mode,AskUserQuestion"]
 packages = []

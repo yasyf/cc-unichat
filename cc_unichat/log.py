@@ -107,7 +107,7 @@ DRIVE_SUB = (
     "insert into subjects values(?,?,?,?) on conflict(drive, id) do update set kind=excluded.kind, data=excluded.data"
 )
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
-OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record", "target", "source", "lane", "scope")
+OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -941,6 +941,8 @@ def carry(
             return frozenset({assign_map.get(id, lane_drive.get(id, id))})
         if id in memo:
             return memo[id]
+        if id.startswith("release-"):
+            return resolve_id(id.removeprefix("release-"))
         if not (s := state.subjects.get(id)) or isinstance(s, Lane | Ruling) or s is budget_sub:
             return frozenset()
         memo[id] = frozenset()
