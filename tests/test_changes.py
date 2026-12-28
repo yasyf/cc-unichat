@@ -2589,6 +2589,22 @@ async def test_daemon_validates_ready_and_holds_against_applied_inbox_and_deadli
 
 
 @pytest.mark.anyio
+async def test_a_cancelled_run_from_another_branch_at_the_same_head_leaves_the_prs_own_run_green(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def check(conclusion: str, run: int, branch: str) -> dict:
+        found = {"name": "test (3.13, web)", "conclusion": conclusion, "status": "COMPLETED"}
+        return found | {"detailsUrl": f"{ACTIONS}/{run}/job/1", "checkSuite": {"branch": {"name": branch}}}
+
+    rollup = [check("CANCELLED", 52326126363, "approval-back-to-drive"), check("SUCCESS", 52315677496, "fix")]
+    rollup_gh(monkeypatch, rollup, {})
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    await read_and_grade(story)
+    assert (story.state[FREE].checks, story.state[FREE].verdict) == ({"test (3.13, web)": "success"}, "green")
+
+
+@pytest.mark.anyio
 async def test_a_red_check_run_already_recorded_unrun_at_this_head_skips_rereading(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
