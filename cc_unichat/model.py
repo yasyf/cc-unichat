@@ -271,6 +271,10 @@ class State:
             object.__setattr__(self, "index", idx)
         return idx
 
+    @property
+    def opened(self) -> Mapping[str, Subject]:
+        return {k: s for k, s in self.active.items() if s.open}
+
     def put(self, *subjects: Subject) -> State:
         new, act = {s.id: s for s in subjects}, dict(self.active)
         for s in subjects:

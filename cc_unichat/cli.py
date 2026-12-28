@@ -719,12 +719,13 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.argument("subject", required=False, default="")
 @click.option("--list", "listed", is_flag=True, help="List the ids that belong to SUBJECT, or every lane with none.")
 @click.option("--json", "raw", is_flag=True, help="Print raw JSON instead of the live summary.")
-def show(subject: str, listed: bool, raw: bool) -> None:
-    """Print a live summary, or one subject as JSON."""
+@click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
+def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
+    """Print what waits on someone and a count of quiet work, or one subject as JSON."""
     if subject or listed or raw:
         send("show", subject, list=listed, **({"json": True} if raw else {}))
     else:
-        click.echo(rpc("show", "")["text"])
+        click.echo(rpc("show", "", **({"full": True} if full else {}))["text"])
 
 
 @main.command()

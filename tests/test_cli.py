@@ -656,7 +656,7 @@ async def test_context_put_by_overrides_caller_run(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.anyio
-async def test_cli_show_prints_live_summary_and_json_returns_raw_hosts(
+async def test_cli_show_prints_attention_all_prints_every_row_and_json_returns_raw_hosts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
@@ -734,23 +734,30 @@ async def test_cli_show_prints_live_summary_and_json_returns_raw_hosts(
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+            full = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "--all"])
             raw = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "--json"])
             one = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "dec-6"])
             listed = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "--list"])
     finally:
         daemon.log.db.close()
 
-    assert bare.exit_code == 0 and not bare.output.lstrip().startswith("{")
+    assert bare.exit_code == 0 and bare.output == (
+        "Waiting on you (2):\n  dec-6  decision  lane-a  Pick runner\n"
+        "  yasyf/cc-unichat#42  pr  lane-a  Fix show output\n"
+        "Holds (1):\n  1 run held for spend\nBlocked: none\nFaults: none\n"
+        "Quiet: 1 running, 1 ready to start, 0 waiting on other work, 2 open lanes; `ccu show --all` lists every row.\n"
+    )
+    assert full.exit_code == 0 and not full.output.lstrip().startswith("{")
     for absent in ("run-1", "run-2", "dec-7", "Old choice", "lane-idle"):
-        assert absent not in bare.output
-    assert "Lanes (1):\n  lane-a  waiting:" in bare.output
-    assert "Running (1):\n  run-3  builder  lane-a  5m  sprite-7 (pool-7)" in bare.output
-    assert "Queued (2):" in bare.output
-    assert "  task-4  implement  lane-a  Add live summary" in bare.output
-    assert "  run-5  research  lane-a  held (spend, task-5)" in bare.output
-    assert "Open cards (2):" in bare.output
-    assert "  dec-6  decision  lane-a  Pick runner" in bare.output
-    assert "  yasyf/cc-unichat#42  pr  lane-a  Fix show output" in bare.output
+        assert absent not in full.output
+    assert "Lanes (1):\n  lane-a  waiting:" in full.output
+    assert "Running (1):\n  run-3  builder  lane-a  5m  sprite-7 (pool-7)" in full.output
+    assert "Queued (2):" in full.output
+    assert "  task-4  implement  lane-a  Add live summary" in full.output
+    assert "  run-5  research  lane-a  held (spend, task-5)" in full.output
+    assert "Open cards (2):" in full.output
+    assert "  dec-6  decision  lane-a  Pick runner" in full.output
+    assert "  yasyf/cc-unichat#42  pr  lane-a  Fix show output" in full.output
 
     assert raw.exit_code == 0
     assert json.loads(raw.output) == spend.hosts(daemon.state, 1000.0)
@@ -861,7 +868,7 @@ async def test_reads_print_what_the_program_prints_without_loading_it(
     owner = next(r.id for r in daemon.state.live(Run) if r.lane == "lane-a" and r.role == "owner")
     only = "import sys, ccu; ccu.main(); sys.exit(any(m.startswith('cc_unichat') for m in sys.modules))"
     env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
-    reads = [["show"], ["show", "--list"], ["show", "lane-a", "--json"], ["spend"], ["spend", "--json"], ["inbox"]]
+    reads = [["show"], ["show", "--all"], ["show", "--list"], ["show", "lane-a", "--json"], ["spend"], ["spend", "--json"], ["inbox"]]
     reads += [["log", "--kind", "reacted", "--limit", "2"], ["log", "run-1", "--text", "TimeoutError(3)"]]
     try:
         async with await daemon.listen(home / "ccu.sock"):

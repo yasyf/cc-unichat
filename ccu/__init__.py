@@ -22,7 +22,7 @@ LOG = {
     "--limit": ("limit", int),
 }
 READS = {
-    "show": ({"--list": ("list", FLAG), "--json": ("json", FLAG)}, 1),
+    "show": ({"--list": ("list", FLAG), "--json": ("json", FLAG), "--all": ("full", FLAG)}, 1),
     "log": (LOG, 1),
     "spend": ({"--json": ("json", FLAG)}, 0),
     "inbox": ({}, 0),
@@ -100,10 +100,10 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
 
 def read(verb: str, subject: str, opts: Mapping[str, Any]) -> list[str]:
     match verb:
-        case "show" if subject or opts:
-            return [json.dumps(rpc("show", subject, **{"list": False} | opts))]
+        case "show" if subject or "list" in opts or "json" in opts:
+            return [json.dumps(rpc("show", subject, **{"list": False} | {k: v for k, v in opts.items() if k != "full"}))]
         case "show":
-            return [rpc("show", "")["text"]]
+            return [rpc("show", "", **opts)["text"]]
         case "log":
             return [json.dumps(event) for event in rpc("log", subject, **LOGGED | opts)["events"]]
         case "spend":
