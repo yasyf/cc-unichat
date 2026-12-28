@@ -432,11 +432,13 @@ async def test_spawn_and_task_ownership_refusals(tmp_path: Path) -> None:
     child_ask_parent = {"kind": "task", "subject": "ask-6", "data": {"run": "run-6", "brief": "up?", "role": "parent"}}
     assert daemon.answer(child_ask_parent) == {"seq": 8}
     daemon.submit("task", "ask-6", {"brief": "work", "role": "research"})
-    unrelated_reply = {"kind": "task.stopped", "subject": "task-8", "data": {"run": "run-5", "why": "nope"}}
+    unrelated_reply = {"kind": "task.answered", "subject": "task-8", "data": {"run": "run-5", "text": "nope"}}
     assert daemon.answer(unrelated_reply) == {"refused": "task-8 is outside this run's lane"}
     parent_stop_worker = {"kind": "task.stopped", "subject": "task-9", "data": {"run": "run-4", "why": "nope"}}
     assert daemon.answer(parent_stop_worker) == {"refused": "task-9 is outside this run's lane"}
-    parent_reply = {"kind": "task.stopped", "subject": "task-8", "data": {"run": "run-4", "why": "yes"}}
+    parent_stop_question = {"kind": "task.stopped", "subject": "task-8", "data": {"run": "run-4", "why": "yes"}}
+    assert daemon.answer(parent_stop_question) == {"refused": "task-8 is outside this run's lane"}
+    parent_reply = {"kind": "task.answered", "subject": "task-8", "data": {"run": "run-4", "text": "yes"}}
     assert daemon.answer(parent_reply) == {"seq": 10}
     assert daemon.state["task-8"].outcome == "answered" and daemon.state["task-8"].why == "yes"
     fyi_data = {"run": "run-6", "brief": "done", "role": "parent", "needs": {"fyi": True, "ref": "task-9"}}

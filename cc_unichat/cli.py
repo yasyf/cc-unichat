@@ -487,8 +487,8 @@ def stop_lane(lane: str, why: str, owner: str | None) -> None:
 @click.argument("task")
 @click.argument("answer")
 def reply(task: str, answer: str) -> None:
-    """Answer a child lane's ask-parent question."""
-    send("task.stopped", task, why=answer)
+    """Answer a child lane's ask-parent question, or a running worker of your lane at its next tool call."""
+    send("task.answered", task, text=answer)
 
 
 @main.command("ask-parent")

@@ -24,8 +24,8 @@ SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
 STARTING = "daemon is starting up; try again shortly"
 DRIVE_OPS = frozenset({"operator.bound", "drive.paused", "drive.resumed"})
 TOOLS = frozenset(
-    "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
+    "say decide page task task.updated task.stopped task.answered lane.stopped ruling change.reported lane.configured "
+    "context.put lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
 ) | DRIVE_OPS
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 RETIRED = ("canvas", "rewrite")
@@ -48,14 +48,14 @@ def prepare(
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
     if kind in DRIVE_OPS and (not local or (isinstance(run, Run) and run.role != "operator")):
         return f"{kind} requires a local operator session"
-    if kind in ("task.stopped", "lane.stopped", "task.updated"):
+    if kind in ("task.stopped", "task.answered", "lane.stopped", "task.updated"):
         t = subjects.get(subject)
-        if kind == "task.stopped" and not isinstance(t, Task):
+        if kind in ("task.stopped", "task.answered") and not isinstance(t, Task):
             return f"{subject} is not a task"
         ok_lanes = (
             (t.id, t.parent)
             if kind == "lane.stopped" and isinstance(t, Lane)
-            else (t.lane, *((state[t.lane].parent,) if kind == "task.stopped" and t.role == "parent" else ()))
+            else (state[t.lane].parent if kind == "task.answered" and t.role == "parent" else t.lane,)
             if kind != "lane.stopped" and isinstance(t, Task)
             else ()
         )
@@ -307,8 +307,10 @@ class Daemon:
         if effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects:
             self.log.drop(id)
             return
-        tok = runner.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
-        cur = runner.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
+        pairs: list[tuple[Any, Any]] = [(runner.PROGRESS, self.progress)] if effect.kind == "run.follow" else []
+        if effect.kind == "run.start":
+            pairs = [(runner.CURRENT, lambda: self.state), (runner.EMIT, self.submit)]
+        tokens = [(var, var.set(val)) for var, val in pairs]
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
@@ -327,9 +329,8 @@ class Daemon:
         finally:
             self.follows.pop(id, None)
             self.publishing.pop(id, None)
-            for var, t in ((runner.PROGRESS, tok), (runner.CURRENT, cur)):
-                if t is not None:
-                    var.reset(t)
+            for var, tok in tokens:
+                var.reset(tok)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:

@@ -2589,6 +2589,29 @@ async def test_daemon_validates_ready_and_holds_against_applied_inbox_and_deadli
 
 
 @pytest.mark.anyio
+async def test_a_prs_checks_grade_from_its_own_branchs_newest_runs_past_cancelled_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def check(name: str, conclusion: str, run: int, branch: str, updated: str) -> dict:
+        found = {"name": name, "conclusion": conclusion, "status": "COMPLETED", "detailsUrl": f"{ACTIONS}/{run}/job/1"}
+        return found | {"checkSuite": {"updatedAt": f"2026-12-28T{updated}Z", "branch": {"name": branch}}}
+
+    web = "test (3.13, web)"
+    rollup = [
+        check(web, "CANCELLED", 52326126363, "approval-back-to-drive", "15:29:48"),
+        check(web, "CANCELLED", 52326126400, "fix", "15:29:50"),
+        check(web, "SUCCESS", 52315677496, "fix", "15:36:10"),
+        check("browser-check", "SUCCESS", 52315677484, "fix", "14:31:04"),
+    ]
+    rollup_gh(monkeypatch, rollup, {})
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    await read_and_grade(story)
+    assert story.state[FREE].checks == {web: "success", "browser-check": "success"}
+    assert story.state[FREE].verdict == "green"
+
+
+@pytest.mark.anyio
 async def test_a_red_check_run_already_recorded_unrun_at_this_head_skips_rereading(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

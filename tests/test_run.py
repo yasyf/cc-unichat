@@ -8035,6 +8035,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         await settle(server)
         [r3] = [r for r in server.state.of(Run) if r.about == t3]
         assert (r3.outcome, r3.host, r3.workspace, r3.session, r3.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
+        assert server.state[r1.id].released is True and server.state[r2.id].released is True
         assert r3.head == git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD")
         assert git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD^") == r2.head
         calls3 = (fakes / "cc-remote").read_text().splitlines()
@@ -8186,16 +8187,52 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
     t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
     start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
 
-    monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
-    assert await run.kept(story.state, t2, resume_pi=True) is None
-    assert (fakes / "cc-remote").read_text().splitlines() == [
-        "resume w-1 --config c.yaml",
-        "destroy w-1 --config c.yaml",
-    ]
-    monkeypatch.setenv("FAKE_DESTROY", "1")
-    assert await run.kept(story.state, t2, resume_pi=True) is None
+    before = story.state
+    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
+    try:
+        monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is True
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "resume w-1 --config c.yaml",
+            "destroy w-1 --config c.yaml",
+        ]
+
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.delenv("FAKE_RESUME_FAIL")
+        story("run.ended", r2, outcome="failed", result="failed")
+        [start3] = [
+            e
+            for e in story("task", "ask-1", brief="later follow up", role="implement", repo="o/r", after=[t1])
+            if e.kind == "run.start"
+        ]
+        assert await run.kept(story.state, start3.data["about"], resume_pi=True) is None
+        assert (fakes / "cc-remote").read_text().splitlines() == []
+        monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
+        k0, _, d0 = await run.start("11.0", start3, story.state)
+        assert (k0, d0["outcome"]) == ("run.ended", "unstarted")
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "pool claim ccu-11-0 --config c.yaml",
+            "destroy w-1 --config c.yaml",
+        ]
+
+        monkeypatch.delenv("FAKE_GRANT_FAIL")
+        story.state = before
+        monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
+        monkeypatch.setenv("FAKE_DESTROY", "1")
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is True
+
+        story.state = before
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is False
+        monkeypatch.delenv("FAKE_RECORDED")
+    finally:
+        run.EMIT.reset(tok)
     monkeypatch.delenv("FAKE_DESTROY")
     monkeypatch.delenv("FAKE_RESUME_FAIL")
+    story.state = before
 
     (fakes / "cc-remote").write_text("")
     monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
@@ -8466,3 +8503,119 @@ async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunk
     watcher._handle({"type": "output", "machine": "m-1", "step": "s-1", "pid": "p1", "offset": 12, "data": "b\n"})
     assert entry.offset == 12
     assert overlap.read_bytes() == "aé中😀b\n".encode()
+
+
+async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fakes: Path, tmp_path: Path) -> None:
+    line1 = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "working"}]}})
+    line2 = json.dumps({"type": "result", "subtype": "success", "session_id": "s-old", "result": "old done"})
+    done_gate = tmp_path / "done"
+    script = (
+        "import pathlib, sys, time\n"
+        f"print({line1!r}, flush=True)\n"
+        "p = pathlib.Path(sys.argv[1])\n"
+        "while not p.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"print({line2!r}, flush=True)\n"
+    )
+    head = {"type": "ccu.start", "host": "m-old", "workspace": "w-old", "step": "ccu-old-0"}
+    stream = spool(tmp_path, head, b"")
+    pid = run.detach([sys.executable, "-c", script, str(done_gate)], stream, b"", stream.with_suffix(".pid"))
+    try:
+        await until_true(lambda: stream.with_suffix(".pid").exists() and '"working"' in stream.read_text())
+        assert run.host_driver(head, stream) is run.LOCAL_HOST
+        assert run.host_driver(head) is run.BOX_HOST
+        old_run = Run(
+            id="run-old",
+            wait=Wait(deadline=1.0),
+            role="builder",
+            about="task-old",
+            host="m-old",
+            workspace="w-old",
+            stream=str(stream),
+            pid=pid,
+        )
+        st = State().put(old_run)
+        ck, _, cdata = await run.check("40.0", Effect("run.check", {"run": "run-old"}), st)
+        assert ck == "run.alive" and cdata["progress"] == "working"
+        follow_task = asyncio.create_task(follow_ended("40.1", old_run, st))
+        await asyncio.sleep(0.05)
+        assert not follow_task.done()
+        done_gate.write_text("")
+        res = await follow_task
+    finally:
+        done_gate.write_text("")
+        try:
+            os.killpg(pid, 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    assert (res[0], res[2]["outcome"], res[2]["result"]) == ("run.ended", "ok", "old done")
+    assert not stream.with_suffix(".step").exists() and not (fakes / "cc-remote").exists()
+
+    ended_old = replace(old_run, wait=None, outcome="ok", finished=10.0)
+    rel_eff = Effect("host.release", {"release": "release-run-old", "stream": str(stream)})
+    rel = await run.release("40.2", rel_eff, State().put(ended_old))
+    assert rel == ("host.released", "release-run-old", {"host": "m-old", "workspace": "w-old"})
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-old --config c.yaml"]
+
+    stop_dir = tmp_path / "stop"
+    stop_dir.mkdir()
+    stop_head = {"type": "ccu.start", "host": "m-stop", "workspace": "w-stop", "step": "ccu-stop-0"}
+    stop_stream = spool(stop_dir, stop_head, b"")
+    stop_gate = stop_stream.with_suffix(".pid")
+    stop_pid = run.detach(["sleep", "30"], stop_stream, b"", stop_gate)
+    try:
+        await until_true(lambda: stop_gate.exists() and bool(stop_gate.read_text().strip()))
+        stop_run = Run(
+            id="run-stop",
+            wait=Wait(deadline=1.0),
+            role="builder",
+            about="task-stop",
+            host="m-stop",
+            workspace="w-stop",
+            stream=str(stop_stream),
+            pid=None,
+        )
+        sk, _, sdata = await run.stop("40.3", Effect("run.stop", {"run": "run-stop"}), State().put(stop_run))
+        assert (sk, sdata["outcome"]) == ("run.ended", "lost")
+        assert os.waitpid(stop_pid, 0)[1] != 0
+    finally:
+        try:
+            os.killpg(stop_pid, 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            os.waitpid(stop_pid, 0)
+        except ChildProcessError:
+            pass
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-old --config c.yaml"]
+
+    runs_dir = run.HOME / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    story = routed()
+    story("task", "ask-1", brief="resume pre-swap", role="builder")
+    [builder] = [r for r in story.state.live(Run) if r.role == "builder"]
+    replay = runs_dir / "41.0.jsonl"
+    replay_head = {"type": "ccu.start", "host": "m-old", "workspace": "w-old", "step": "ccu-41-0"}
+    replay.write_text(json.dumps(replay_head) + '\n{"type":"job.out","text":"already streaming"}\n')
+    replay.with_suffix(".pid").write_text("424242\n")
+    eff = Effect("run.start", {"run": builder.id, "role": "builder", "about": builder.about, "lane": "lane-a"})
+    rk, _, rdata = await run.start("41.0", eff, story.state)
+    assert (rk, rdata["pid"], rdata["host"], rdata["workspace"]) == ("run.started", 424242, "m-old", "w-old")
+    assert not replay.with_suffix(".step").exists() and "already streaming" in replay.read_text()
+
+    job_story = routed()
+    job_story("task", "ask-1", role="job", brief="job pre-swap", needs={"command": "echo hi", "host": "box"})
+    [job_run] = [r for r in job_story.state.live(Run) if r.role == "job"]
+    job_stream = runs_dir / "42.0.jsonl"
+    job_head = {"type": "ccu.start", "driver": "box", "host": "m-job", "workspace": "w-job", "step": "ccu-42-0"}
+    job_stream.write_text(json.dumps(job_head) + "\n")
+    job_stream.with_suffix(".pid").write_text("434343\n")
+    jeff = Effect("run.start", {"run": job_run.id, "role": "job", "about": job_run.about, "lane": "lane-a"})
+    jk, _, jdata = await run.start("42.0", jeff, job_story.state)
+    assert (jk, jdata["pid"], jdata["host"], jdata["workspace"]) == ("run.started", 434343, "m-job", "w-job")
+    assert not job_stream.with_suffix(".step").exists()
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-old --config c.yaml"]

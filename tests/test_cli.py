@@ -187,7 +187,7 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
         ("task", "ask-5", {"brief": "Which table?", "role": "parent"}),
         ("task", "chg-1", {"brief": "PR open", "role": "parent", "needs": {"fyi": True, "ref": "chg-1"}}),
         ("task", "ask-5", {"brief": "All done", "role": "parent", "needs": done_needs}),
-        ("task.stopped", "task-7", {"why": "Keep legacy"}),
+        ("task.answered", "task-7", {"text": "Keep legacy"}),
     ]
 
 

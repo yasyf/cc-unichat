@@ -476,8 +476,20 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
         await settle_io()
         op_b = [e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-b"]
         assert len(op_b) == 1
-        assert d1.state[op_b[0].data["about"]].ask == ask_b and d1.state[ask_b].mail_cursor == 1
+        op_b_task, op_b_run = op_b[0].data["about"], op_b[0].data["run"]
+        assert d1.state[op_b_task].ask == ask_b and d1.state[ask_b].mail_cursor == 1
         assert not [e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-a"]
+        # Replying to a drive's woken operator reaches its inbox without stopping it, and is refused cross-drive.
+        assert "outside" in d1.answer(
+            {"kind": "task.answered", "subject": op_b_task, "data": {"run": coord_a, "text": "wrong drive"}}
+        )["refused"]
+        assert "seq" in d1.answer(
+            {"kind": "task.answered", "subject": op_b_task, "data": {"run": coord_b, "text": "use tag v2"}}
+        )
+        assert d1.state[op_b_task].open and d1.state[op_b_run].open
+        assert d1.answer({"kind": "inbox", "subject": op_b_run}) == {
+            "items": [{"kind": "task.answered", "text": "use tag v2"}]
+        }
 
         # Cross-drive & global operator records are ignored.
         d1.submit("cci.record", "cci:ccu", {"seq": 1, "lane": "x", "text": "bad", "to": ["operator@ccu"]})

@@ -268,8 +268,8 @@ def unrun(home: str, check: Mapping[str, Any]) -> tuple[str, int] | None:
     return (m[1], int(m[2])) if m and (check.get("conclusion") or "").lower() == "failure" else None
 
 
-def worst(state: str) -> int:
-    return 3 if state in RED else 0 if state in GREEN else 1 if state == "unrun" else 2
+def rank(at: str, suite: Mapping[str, Any]) -> tuple[bool, str, bool, bool, bool, str]:
+    return at != "cancelled", suite.get("updatedAt", ""), at in RED, at not in GREEN, at != "unrun", at
 
 
 def clip(text: str, limit: int) -> str:
@@ -911,8 +911,8 @@ def untapped(state: State, event: Event) -> Result:
 PULL = (
     "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
-    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {"
-    " ... on CheckRun { name conclusion status detailsUrl } ... on StatusContext { context state } } } } } } } }"
+    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion status"
+    " detailsUrl checkSuite { updatedAt branch { name } } } ... on StatusContext { context state } } } } } } } }"
 )
 
 
@@ -948,9 +948,9 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     out = {"asked": effect.data["head"], "head": pr["headRefOid"], "title": pr["title"], "body": pr["body"]}
     out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"], "files": files}
     out |= {"comments": [c["body"] for c in pr["comments"]["nodes"]], "node": pr["id"], "home": home}
-    rollup = next(iter(pr["commits"]["nodes"]), {}).get("commit", {}).get("statusCheckRollup") or {}
-    raw, admin = (rollup.get("contexts") or {}).get("nodes") or [], setting(change.repo, "admin_merge", False)
-    zero, checks = set(), {}
+    nodes = (pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", [])
+    raw = [c for c in nodes if c.get("checkSuite", {}).get("branch") in (None, {"name": pr["headRefName"]})]
+    zero, checks, admin = set(), {}, setting(change.repo, "admin_merge", False)
     for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
         try:
             jobs = json.loads(await gh("api", f"repos/{home}/actions/runs/{run}/jobs?per_page=100", "--jq", ".jobs"))
@@ -961,8 +961,8 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         name = check.get("name") or check["context"]
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
-        checks[name] = max(at, checks.get(name, at), key=worst) if admin else at
-    return "change.read", change.id, out | {"checks": checks} | extra
+        checks[name] = max(rank(at, check.get("checkSuite", {})), checks.get(name, ()))
+    return "change.read", change.id, out | {"checks": {n: r[-1] for n, r in checks.items()}} | extra
 
 
 @executor("change.grade")

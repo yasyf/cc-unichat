@@ -96,6 +96,7 @@ resume = false
 verbs = ["say", "show", "search", "tell"]
 
 [role.builder]
+pushes = true
 model = "opus"
 effort = "high"
 host = "remote"
@@ -108,6 +109,7 @@ host = "remote"
 help = "a mechanical remote task, such as opening a branch's PR"
 
 [role.implement]
+pushes = true
 model = "pi:neon"
 effort = "high"
 host = "remote"
