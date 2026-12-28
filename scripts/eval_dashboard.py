@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import statistics
 import threading
@@ -788,6 +789,10 @@ def load_author_usage(path: Path | None) -> dict[str, Any]:
     }
 
 
+DRIVE_JSON_PATH_RE = re.compile(r"^/api/drives/[^/]+$")
+PAGE_CONTENT_PATH_RE = re.compile(r"^/api/drives/[^/]+/pages/[^/]+/[0-9a-f]{64}$")
+
+
 class TransferTracker:
     """Collect CDP Network transfer bytes and HTTP cache effects split across load phases."""
 
@@ -871,6 +876,8 @@ class TransferTracker:
     def summarize(self) -> dict[str, Any]:
         all_items = list(self.requests.values())
         click_items = [r for r in all_items if r["phase"] == "drive_click"]
+        drive_items = [r for r in click_items if DRIVE_JSON_PATH_RE.fullmatch(urlsplit(r["url"]).path)]
+        page_items = [r for r in click_items if PAGE_CONTENT_PATH_RE.fullmatch(urlsplit(r["url"]).path)]
         by_type: dict[str, dict[str, int]] = {}
         for r in all_items:
             bucket = by_type.setdefault(
@@ -884,12 +891,14 @@ class TransferTracker:
                 bucket["cached_requests"] += 1
         return {
             "drive_click": self._agg(click_items),
+            "drive_json": self._agg(drive_items),
+            "page_content": self._agg(page_items),
             "total_load": self._agg(all_items) | {"by_type": by_type},
         }
 
 
 def summarize_samples(samples: list[dict[str, Any]], *, warm_goal_ms: float = WARM_GOAL_MS) -> dict[str, Any]:
-    """Compute sample counts and medians per viewport/load vs the warm goal, with separate trial placement."""
+    """Compute sample counts and medians per viewport/load vs the warm goal, with split drive/page transfer."""
     out: dict[str, Any] = {}
     for viewport in ("phone", "desktop"):
         vp_out: dict[str, Any] = {}
@@ -909,6 +918,10 @@ def summarize_samples(samples: list[dict[str, Any]], *, warm_goal_ms: float = WA
                 if s["timing_ms"].get("drive_click_to_kit_ready") is not None
             ]
             click_bytes = [int(s["transfer"]["drive_click"]["wire_bytes"]) for s in group]
+            drive_reqs = [int((s["transfer"].get("drive_json") or {}).get("requests", 0)) for s in group]
+            drive_bytes = [int((s["transfer"].get("drive_json") or {}).get("wire_bytes", 0)) for s in group]
+            page_reqs = [int((s["transfer"].get("page_content") or {}).get("requests", 0)) for s in group]
+            page_bytes = [int((s["transfer"].get("page_content") or {}).get("wire_bytes", 0)) for s in group]
             total_bytes = [int(s["transfer"]["total_load"]["wire_bytes"]) for s in group]
             cached = [int(s["transfer"]["total_load"]["cached_requests"]) for s in group]
             trial_states = [s["trial"] for s in group if isinstance(s.get("trial"), dict)]
@@ -918,15 +931,21 @@ def summarize_samples(samples: list[dict[str, Any]], *, warm_goal_ms: float = WA
                 "median_trial_ready_ms": round(float(statistics.median(trial_ready)), 2) if trial_ready else None,
                 "median_kit_ready_ms": round(float(statistics.median(kit)), 2) if kit else None,
                 "median_drive_click_wire_bytes": round(float(statistics.median(click_bytes))),
+                "median_drive_json_requests": round(float(statistics.median(drive_reqs)), 2),
+                "median_drive_json_wire_bytes": round(float(statistics.median(drive_bytes))),
+                "median_page_content_requests": round(float(statistics.median(page_reqs)), 2),
+                "median_page_content_wire_bytes": round(float(statistics.median(page_bytes))),
                 "median_total_wire_bytes": round(float(statistics.median(total_bytes))),
                 "median_cached_requests": round(float(statistics.median(cached)), 2),
             }
             if trial_states:
                 in_vp = sum(1 for t in trial_states if not t.get("below_fold"))
                 below = sum(1 for t in trial_states if t.get("below_fold"))
+                eager = sum(1 for t in trial_states if t.get("eager_without_scroll"))
                 row |= {
                     "trial_in_first_viewport_count": in_vp,
                     "trial_below_fold_count": below,
+                    "eager_without_scroll_count": eager,
                     "trial_placement": "in_first_viewport" if below == 0 else "below_fold" if in_vp == 0 else "mixed",
                 }
             if load == "warm":
@@ -1024,30 +1043,19 @@ def _measure_drive_click_on_page(
     ).json_value()
     assert not first_snap.get("error"), f"First viewport open failed ({viewport_label}/{load}): {first_snap}"
 
-    # Phase 2: separate trial readiness & viewport check; scroll separately only when iframe is offscreen.
-    init_geom = first_snap.get("initialTrialGeom") or {}
+    # Phase 2: prove eager page + trial start on decision open WITHOUT scrolling.
+    assert page.evaluate("window.scrollY") == 0, "Expected unscrolled viewport before eager trial readiness"
     scrolled_for_trial = False
     trial_after_scroll_ms: float | None = None
     trial_snap = first_snap
-    if init_geom.get("hasTrialFrame"):
-        if not init_geom.get("iframeIntersectsFirstViewport"):
-            t_scroll = time.perf_counter()
-            page.locator("iframe.pb-custom-frame").first.scroll_into_view_if_needed()
-            scrolled_for_trial = True
-            trial_snap = page.wait_for_function(
-                "() => (window.__ccuEval?.snapshot()?.trialMeasured || window.__ccuEval?.snapshot()?.error) "
-                "&& window.__ccuEval.snapshot()",
-                polling="raf",
-                timeout=15000,
-            ).json_value()
-            trial_after_scroll_ms = round((time.perf_counter() - t_scroll) * 1000.0, 2)
-        elif not first_snap.get("trialMeasured"):
-            trial_snap = page.wait_for_function(
-                "() => (window.__ccuEval?.snapshot()?.trialMeasured || window.__ccuEval?.snapshot()?.error) "
-                "&& window.__ccuEval.snapshot()",
-                polling="raf",
-                timeout=15000,
-            ).json_value()
+    if not trial_snap.get("trialMeasured"):
+        trial_snap = page.wait_for_function(
+            "() => (window.__ccuEval?.snapshot()?.trialMeasured || window.__ccuEval?.snapshot()?.error) "
+            "&& window.__ccuEval.snapshot()",
+            polling="raf",
+            timeout=15000,
+        ).json_value()
+    assert page.evaluate("window.scrollY") == 0, "Eager page + trial load must complete without scrolling"
     assert not trial_snap.get("error"), f"Trial readiness failed ({viewport_label}/{load}): {trial_snap}"
     assert not bad_requests and not page_errors, (
         f"Guards failed ({viewport_label}/{load}): {bad_requests}, {page_errors}"
@@ -1056,6 +1064,20 @@ def _measure_drive_click_on_page(
     frame_info = trial_snap.get("frameInfo") or {}
     first_vp = first_snap.get("firstViewport") or {}
     trial_vp = trial_snap.get("trialViewport") or {}
+    assert trial_vp.get("ready"), f"Trial did not reach ready without scrolling ({viewport_label}/{load}): {trial_vp}"
+    transfer = tracker.summarize()
+    assert transfer["drive_json"]["requests"] >= 1, (
+        f"Expected mutable drive GET on {viewport_label}/{load}: {transfer}"
+    )
+    if load == "cold":
+        assert transfer["page_content"]["requests"] == 1 and transfer["page_content"]["wire_bytes"] > 0, (
+            f"Expected 1 immutable page GET on cold open ({viewport_label}): {transfer}"
+        )
+    else:
+        assert transfer["page_content"]["requests"] == 0 and transfer["page_content"]["wire_bytes"] == 0, (
+            f"Expected 0 page network fetches on warm reopen ({viewport_label}): {transfer}"
+        )
+
     marks = shell_marks or {}
     kit_raw = trial_snap.get("kitReadyMs")
     trial_raw = trial_snap.get("trialReadyMs")
@@ -1064,29 +1086,19 @@ def _measure_drive_click_on_page(
     trial_ready_ms = round(float(trial_raw), 2) if trial_raw is not None else None
     native_ms = round(float(native_raw), 2) if native_raw is not None else None
 
-    if scrolled_for_trial:
-        below_fold = True
-        placement = "below_fold"
-        content_in_first_vp = False
-        control_in_first_vp = False
-        heading_in_first_vp = bool(init_geom.get("headingInFirstViewport"))
-        iframe_in_first_vp = False
-        trial_top_y = init_geom.get("trialTopY")
-        iframe_top_y = init_geom.get("iframeTopY")
-        first_vp_scroll_y = int(init_geom.get("scrollY") or 0)
-    else:
-        below_fold = bool(trial_vp.get("belowFold", True))
-        placement = str(trial_vp.get("placement") or "below_fold")
-        content_in_first_vp = bool(trial_vp.get("usableContentInFirstViewport"))
-        control_in_first_vp = bool(trial_vp.get("usableControlInFirstViewport"))
-        heading_in_first_vp = bool(trial_vp.get("headingInFirstViewport"))
-        iframe_in_first_vp = bool(trial_vp.get("iframeIntersectsFirstViewport"))
-        trial_top_y = trial_vp.get("trialTopY")
-        iframe_top_y = trial_vp.get("iframeTopY")
-        first_vp_scroll_y = int(trial_vp.get("scrollY") or 0)
+    below_fold = bool(trial_vp.get("belowFold", True))
+    placement = str(trial_vp.get("placement") or "below_fold")
+    content_in_first_vp = bool(trial_vp.get("usableContentInFirstViewport"))
+    control_in_first_vp = bool(trial_vp.get("usableControlInFirstViewport"))
+    heading_in_first_vp = bool(trial_vp.get("headingInFirstViewport"))
+    iframe_in_first_vp = bool(trial_vp.get("iframeIntersectsFirstViewport"))
+    trial_top_y = trial_vp.get("trialTopY")
+    iframe_top_y = trial_vp.get("iframeTopY")
+    first_vp_scroll_y = int(trial_vp.get("scrollY") or 0)
 
     trial_report = {
         "ready": bool(trial_vp.get("ready")),
+        "eager_without_scroll": True,
         "usable_content_ready": bool(trial_vp.get("usableContentReady")),
         "usable_control_ready": bool(trial_vp.get("usableControlReady")),
         "placement": placement,
@@ -1140,7 +1152,7 @@ def _measure_drive_click_on_page(
                 if isinstance(marks.get(k), (int, float))
             },
         },
-        "transfer": tracker.summarize(),
+        "transfer": transfer,
     }
 
 

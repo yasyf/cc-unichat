@@ -47,7 +47,135 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     drivesListSeq: 0,
     driveFetchSeq: 0,
     driveAbort: null,
+    pageFetchSeq: 0,
+    pageAbort: null,
   };
+
+  // Content-addressed immutable page payloads keyed only by page_content_url;
+  // never caches decisions, drives, tokens, or answers.
+  const pageContentCache = new Map();
+  const PAGE_CONTENT_URL_RE = /^\/api\/drives\/[^/?#]+\/pages\/[^/?#]+\/[0-9a-f]{64}$/;
+
+  function isValidPageContentUrl(url) {
+    return (
+      typeof url === "string" &&
+      PAGE_CONTENT_URL_RE.test(url) &&
+      !url.split("/").includes("..")
+    );
+  }
+
+  function cancelPendingPageFetch() {
+    state.pageFetchSeq += 1;
+    if (state.pageAbort) {
+      state.pageAbort.abort();
+      state.pageAbort = null;
+    }
+  }
+
+  function mergeDecisionPage(decision, pageData) {
+    if (!decision || !pageData) return decision;
+    const cardLinks =
+      decision.links && typeof decision.links === "object" && !Array.isArray(decision.links)
+        ? decision.links
+        : null;
+    const pageLinks =
+      pageData.links && typeof pageData.links === "object" && !Array.isArray(pageData.links)
+        ? pageData.links
+        : null;
+    const mergedLinks =
+      cardLinks || pageLinks ? { ...(cardLinks || {}), ...(pageLinks || {}) } : decision.links;
+    return {
+      ...decision,
+      page_blocks: Array.isArray(pageData.page_blocks) ? pageData.page_blocks : [],
+      story: typeof pageData.story === "string" ? pageData.story : decision.story,
+      glance:
+        pageData.glance && typeof pageData.glance === "object" && !Array.isArray(pageData.glance)
+          ? pageData.glance
+          : decision.glance,
+      links: mergedLinks,
+    };
+  }
+
+  function resolveDecisionForRender(decision) {
+    if (!decision) return null;
+    const url = decision.page_content_url;
+    if (!isValidPageContentUrl(url)) return decision;
+    const cached = pageContentCache.get(url);
+    return cached ? mergeDecisionPage(decision, cached) : decision;
+  }
+
+  async function ensureSelectedPageContent(decision) {
+    cancelPendingPageFetch();
+    if (!decision || !isValidPageContentUrl(decision.page_content_url)) return;
+    const url = decision.page_content_url;
+    if (pageContentCache.has(url)) return;
+
+    const driveId = state.selectedDriveId;
+    const decisionId = decision.id;
+    const seq = state.pageFetchSeq;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.pageAbort = controller;
+
+    let res;
+    try {
+      res = await fetch(url, {
+        cache: "force-cache",
+        credentials: "same-origin",
+        signal: controller ? controller.signal : undefined,
+        headers: { Accept: "application/json" },
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      return;
+    }
+    if (seq !== state.pageFetchSeq) return;
+    if (!res.ok) return;
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      return;
+    }
+    if (seq !== state.pageFetchSeq) return;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+
+    const pageData = {
+      page_blocks: Array.isArray(data.page_blocks) ? data.page_blocks : [],
+      story: typeof data.story === "string" ? data.story : null,
+      glance:
+        data.glance && typeof data.glance === "object" && !Array.isArray(data.glance)
+          ? data.glance
+          : null,
+      links:
+        data.links && typeof data.links === "object" && !Array.isArray(data.links)
+          ? data.links
+          : null,
+    };
+    pageContentCache.set(url, pageData);
+
+    const current = getSelectedDecision();
+    if (
+      state.selectedDriveId !== driveId ||
+      !current ||
+      current.id !== decisionId ||
+      current.page_content_url !== url
+    ) {
+      return;
+    }
+    const prevScrollY = window.scrollY;
+    const hadTitleFocus =
+      document.activeElement &&
+      document.activeElement.classList &&
+      document.activeElement.classList.contains("decision-title") &&
+      el.decisionContent.contains(document.activeElement);
+    renderDecisionCard();
+    if (prevScrollY > 0) window.scrollTo(0, prevScrollY);
+    if (hadTitleFocus) {
+      const nextTitle = el.decisionContent.querySelector(".decision-title");
+      if (nextTitle) nextTitle.focus({ preventScroll: true });
+    }
+  }
 
   function clearOptionGuard() {
     if (state.optionGuardTimer !== null) {
@@ -779,6 +907,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       state.driveAbort.abort();
       state.driveAbort = null;
     }
+    cancelPendingPageFetch();
 
     state.selectedDriveId = driveId;
     if (parseDriveHash(location.hash)) {
@@ -886,6 +1015,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     render();
+    ensureSelectedPageContent(getSelectedDecision());
 
     if (preserveScroll && stayedOnSameDecision) {
       window.scrollTo(0, prevScrollY);
@@ -1405,8 +1535,8 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       return;
     }
 
-    const decision = getSelectedDecision();
-    if (!decision) {
+    const rawDecision = getSelectedDecision();
+    if (!rawDecision) {
       const box = document.createElement("div");
       box.className = "empty-state";
       const h2 = document.createElement("h2");
@@ -1425,6 +1555,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       el.decisionContent.appendChild(box);
       return;
     }
+    const decision = resolveDecisionForRender(rawDecision);
 
     const blockingCount = summaryMod
       ? summaryMod.getBlockingCount(decision)
@@ -1866,6 +1997,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         state.pendingRetry = null;
         state.notice = null;
         render();
+        ensureSelectedPageContent(dec);
         focusDecisionTitle();
       });
 
@@ -2030,6 +2162,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       state.driveAbort.abort();
       state.driveAbort = null;
     }
+    cancelPendingPageFetch();
     state.drivesListSeq += 1;
     state.driveFetchSeq += 1;
     document.querySelector(".drive-controls").hidden = true;

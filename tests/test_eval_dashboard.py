@@ -77,37 +77,84 @@ def test_eval_dashboard_fixture_usage_transfer_and_goal_summary(tmp_path: Path) 
     tracker.on_response({"requestId": "2", "response": {"status": 200}, "type": "Fetch"})
     tracker.on_data({"requestId": "2", "dataLength": 1400})
     tracker.on_finished({"requestId": "2", "encodedDataLength": 1500})
-    transfer = tracker.summarize()
-    assert transfer["drive_click"] == {
+    page_sha = "a" * 64
+    tracker.on_request(
+        {
+            "requestId": "3",
+            "request": {"url": f"http://127.0.0.1:9/api/drives/applet-eval/pages/page-d-applet/{page_sha}"},
+            "type": "Fetch",
+        }
+    )
+    tracker.on_response({"requestId": "3", "response": {"status": 200}, "type": "Fetch"})
+    tracker.on_data({"requestId": "3", "dataLength": 14000})
+    tracker.on_finished({"requestId": "3", "encodedDataLength": 14200})
+    cold_transfer = tracker.summarize()
+    assert cold_transfer["drive_json"] == {
         "wire_bytes": 1500,
         "decoded_bytes": 1400,
         "requests": 1,
         "cached_requests": 0,
         "uncached_requests": 1,
     }
-    assert transfer["total_load"]["wire_bytes"] == 1500 and transfer["total_load"]["cached_requests"] == 1
+    assert cold_transfer["page_content"] == {
+        "wire_bytes": 14200,
+        "decoded_bytes": 14000,
+        "requests": 1,
+        "cached_requests": 0,
+        "uncached_requests": 1,
+    }
+    assert cold_transfer["drive_click"]["wire_bytes"] == 15700 and cold_transfer["drive_click"]["requests"] == 2
+    assert cold_transfer["total_load"]["wire_bytes"] == 15700 and cold_transfer["total_load"]["cached_requests"] == 1
     tracker.reset(phase="drive_click")
     assert tracker.summarize()["total_load"]["requests"] == 0
+    tracker.on_request(
+        {"requestId": "4", "request": {"url": "http://127.0.0.1:9/api/drives/applet-eval"}, "type": "Fetch"}
+    )
+    tracker.on_response({"requestId": "4", "response": {"status": 200}, "type": "Fetch"})
+    tracker.on_finished({"requestId": "4", "encodedDataLength": 1500})
+    warm_transfer = tracker.summarize()
+    assert warm_transfer["drive_json"]["requests"] == 1 and warm_transfer["drive_json"]["wire_bytes"] == 1500
+    assert warm_transfer["page_content"]["requests"] == 0 and warm_transfer["page_content"]["wire_bytes"] == 0
 
-    # Medians vs ~100ms warm goal, separate trial readiness/placement, and explicit unverified delivery
+    # Medians vs ~100ms warm goal, separate drive/page transfer cold vs warm, eager trial, and unverified delivery
     samples = [
         {
             "viewport": "phone",
+            "load": "cold",
+            "trial": {"ready": True, "eager_without_scroll": True, "below_fold": True, "placement": "below_fold"},
+            "timing_ms": {
+                "drive_click_to_useful_paint": 95.0,
+                "drive_click_to_trial_ready": 145.0,
+                "drive_click_to_kit_ready": 140.0,
+            },
+            "transfer": cold_transfer,
+        }
+    ] + [
+        {
+            "viewport": "phone",
             "load": "warm",
-            "trial": {"ready": True, "below_fold": True, "placement": "below_fold"},
+            "trial": {"ready": True, "eager_without_scroll": True, "below_fold": True, "placement": "below_fold"},
             "timing_ms": {
                 "drive_click_to_useful_paint": ms,
                 "drive_click_to_trial_ready": ms + 40.0,
                 "drive_click_to_kit_ready": ms + 35.0,
             },
-            "transfer": transfer,
+            "transfer": warm_transfer,
         }
         for ms in (80.0, 92.0, 110.0)
     ]
     summary = ev.summarize_samples(samples, warm_goal_ms=100.0)
+    assert summary["phone"]["cold"]["median_drive_json_requests"] == 1.0
+    assert summary["phone"]["cold"]["median_page_content_requests"] == 1.0
+    assert summary["phone"]["cold"]["median_page_content_wire_bytes"] == 14200
     assert summary["phone"]["warm"]["sample_count"] == 3
     assert summary["phone"]["warm"]["median_useful_paint_ms"] == 92.0
     assert summary["phone"]["warm"]["median_trial_ready_ms"] == 132.0
+    assert summary["phone"]["warm"]["median_drive_json_requests"] == 1.0
+    assert summary["phone"]["warm"]["median_drive_json_wire_bytes"] == 1500
+    assert summary["phone"]["warm"]["median_page_content_requests"] == 0.0
+    assert summary["phone"]["warm"]["median_page_content_wire_bytes"] == 0
+    assert summary["phone"]["warm"]["eager_without_scroll_count"] == 3
     assert summary["phone"]["warm"]["trial_below_fold_count"] == 3
     assert summary["phone"]["warm"]["trial_in_first_viewport_count"] == 0
     assert summary["phone"]["warm"]["trial_placement"] == "below_fold"

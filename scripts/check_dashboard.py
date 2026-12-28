@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -39,6 +40,45 @@ NEW_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
 
 def _opt(opt_id: str, label: str) -> dict[str, str]:
     return {"id": opt_id, "label": label}
+
+
+def _split_decision_page(drive_id: str, dec: dict) -> tuple[dict, tuple[str, bytes] | None]:
+    """Split immutable page content off a drive decision into /api/drives/{drive}/pages/{page_id}/{sha256hex}."""
+    page_blocks = dec.get("page_blocks")
+    if not isinstance(page_blocks, list) or not page_blocks:
+        cleaned = {k: v for k, v in dec.items() if k not in ("page_blocks", "card_links", "page_links", "page_id")}
+        cleaned["page_content_url"] = None
+        return cleaned, None
+
+    raw_links = dec.get("links") if isinstance(dec.get("links"), dict) else {}
+    if isinstance(dec.get("card_links"), dict) or isinstance(dec.get("page_links"), dict):
+        card_links = dict(dec.get("card_links") or {})
+        page_links = dict(dec.get("page_links") or {})
+    else:
+        card_json = json.dumps(dec.get("card_blocks") or [], ensure_ascii=False)
+        card_links = {k: v for k, v in raw_links.items() if f"{{{k}|" in card_json}
+        page_links = {k: v for k, v in raw_links.items() if k not in card_links}
+
+    page_payload = {
+        "page_blocks": page_blocks,
+        "story": dec.get("story") if isinstance(dec.get("story"), str) else None,
+        "glance": dec.get("glance") if isinstance(dec.get("glance"), dict) else None,
+        "links": page_links,
+    }
+    raw_bytes = json.dumps(page_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    page_id = str(dec.get("page_id") or f"page-{dec['id']}")
+    url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(page_id, safe='')}/{digest}"
+
+    drive_dec = {
+        k: v
+        for k, v in dec.items()
+        if k not in ("page_blocks", "story", "glance", "card_links", "page_links", "page_id")
+    }
+    drive_dec["page_content_url"] = url
+    if "links" in dec or card_links:
+        drive_dec["links"] = card_links
+    return drive_dec, (url, raw_bytes)
 
 
 def _approval_key(raw_path: str) -> tuple:
@@ -258,6 +298,8 @@ class SyntheticStore:
             self.fail_next_post_status: int | None = None
             self.stale_next_decision_id: str | None = None
             self.stored_option_labels: dict[tuple[str, str, str], str] = {}
+            self.page_contents: dict[str, bytes] = {}
+            self.page_delays_s: dict[str, float] = {}
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
             self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
@@ -279,7 +321,25 @@ class SyntheticStore:
             time.sleep(delay)
         with self.lock:
             item = self.items.get(drive_id)
-            return copy.deepcopy(item) if item is not None else None
+            if item is None:
+                return None
+            out = copy.deepcopy(item)
+            split_decisions: list[dict] = []
+            for dec in out.get("decisions", []):
+                drive_dec, page_entry = _split_decision_page(drive_id, dec)
+                split_decisions.append(drive_dec)
+                if page_entry is not None:
+                    self.page_contents[page_entry[0]] = page_entry[1]
+            out["decisions"] = split_decisions
+            return out
+
+    def page_content(self, url_path: str) -> bytes | None:
+        with self.lock:
+            delay = self.page_delays_s.get(url_path, 0.0)
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            return self.page_contents.get(url_path)
 
     def answer(self, body: dict[str, str]) -> tuple[int, dict]:
         with self.lock:
@@ -419,6 +479,18 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 return
             if path == "/api/drives":
                 self._send_json(200, {"drives": store.drives()})
+                return
+            if path.startswith("/api/drives/") and "/pages/" in path:
+                raw_page = store.page_content(path)
+                if raw_page is None:
+                    self._send_json(404, {"error": "not_found"})
+                else:
+                    self._send(
+                        200,
+                        raw_page,
+                        "application/json; charset=utf-8",
+                        {"Cache-Control": "private, max-age=31536000, immutable"},
+                    )
                 return
             if path.startswith("/api/drives/") and path.endswith("/approval"):
                 item = store.approval(_approval_key(self.path))
@@ -1831,6 +1903,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator(".decision-title").wait_for(state="visible", timeout=5000)
         _switch_drive(page, "native")
         page.locator(".decision-title", has_text="Where should synthetic run logs live?").wait_for(timeout=5000)
+        page.locator(".decision-blocks[data-source='page_blocks']").wait_for(state="visible", timeout=5000)
 
         # Header and summary show the daemon's own state line, never a derived completion fraction
         assert page.locator("#drive-state").inner_text() == "copying synthetic logs"
@@ -1963,6 +2036,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         # Next decision uses decision.story once above trial and choices, and resolves decision.links without touching custom code
         page.locator(".option-btn[data-choice='Rename']:not(:disabled)").click()
         page.locator(".decision-title", has_text="Publish the synthetic rollout note?").wait_for(timeout=5000)
+        page.locator(".decision-blocks[data-source='page_blocks']").wait_for(state="visible", timeout=5000)
         story_tops = [
             page.locator(sel).bounding_box()["y"]
             for sel in (".decision-title", ".decision-lead", ".decision-trial", ".options-section", ".decision-blocks")
@@ -2002,6 +2076,118 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert not loaded, f"Forbidden requests on native blocks {label}: {loaded}"
         assert not page_errors, f"Page errors on native blocks {label}: {page_errors}"
         ctx.close()
+
+
+def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Split immutable page content: no-store drive without trial bytes, eager load without scroll, warm reuse, no stale page."""
+    store.reset()
+    with store.lock:
+        native = _native_drive()
+        # Give n-logs both a card link and a page link to prove client-side link merge across drive + page JSON
+        native["decisions"][0]["card_blocks"][3]["reason"] = (
+            "Every synthetic log outlives its host ({card-note|card log note})."
+        )
+        native["decisions"][0]["card_links"] = {"card-note": "https://docs.example/card-logs"}
+        native["decisions"][0]["page_links"] = {"page-note": "https://docs.example/page-logs"}
+        native["decisions"][0]["page_blocks"][3]["text"] = (
+            "Two invented hosts lost logs; see {page-note|the page log note} and {/pages/dec-8|the earlier pick}."
+        )
+        store.items["native"] = native
+
+    ctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+    page_requests: list[str] = []
+    drive_requests: list[str] = []
+    page.on(
+        "request",
+        lambda r: (
+            page_requests.append(urlsplit(r.url).path)
+            if "/pages/" in urlsplit(r.url).path and urlsplit(r.url).path.startswith("/api/drives/")
+            else drive_requests.append(urlsplit(r.url).path)
+            if urlsplit(r.url).path == "/api/drives/native"
+            else None
+        ),
+    )
+
+    page.goto(f"{origin}/", wait_until="networkidle")
+    page.locator(".decision-title").wait_for(state="visible", timeout=5000)
+    with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/native") as drv_resp_info:
+        _switch_drive(page, "native")
+    drv_resp = drv_resp_info.value
+    assert "no-store" in (drv_resp.headers.get("cache-control") or "")
+    drv_text = drv_resp.text()
+    assert "Logs outlive a replaced host." not in drv_text
+    drv_json = json.loads(drv_text)
+    dec0 = drv_json["decisions"][0]
+    page_url = dec0["page_content_url"]
+    assert isinstance(page_url, str) and re.fullmatch(r"/api/drives/native/pages/page-n-logs/[0-9a-f]{64}", page_url), page_url
+    assert "page_blocks" not in dec0 and "story" not in dec0 and "glance" not in dec0
+    assert dec0["links"] == {"card-note": "https://docs.example/card-logs"}
+    assert drv_json["decisions"][1]["page_content_url"] is None
+
+    # Verify immutable page response headers and exact UTF-8 SHA-256 match
+    page.wait_for_function(
+        "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+        timeout=5000,
+    )
+    assert page.evaluate("window.scrollY") == 0, "Eager page + trial load must complete without scrolling"
+    assert page_requests == [page_url], page_requests
+    assert page.locator(".decision-recommendation a[href='https://docs.example/card-logs']").inner_text() == "card log note"
+    assert page.locator(".decision-blocks a[href='https://docs.example/page-logs']").inner_text() == "the page log note"
+
+    # Direct verification of immutable headers and exact UTF-8 SHA-256 digest
+    raw_page_bytes = store.page_content(page_url)
+    assert raw_page_bytes is not None
+    assert hashlib.sha256(raw_page_bytes).hexdigest() == page_url.rsplit("/", 1)[-1]
+    page_meta = page.evaluate(
+        """async (u) => {
+            const r = await fetch(u, { cache: 'no-store', credentials: 'same-origin' });
+            return { status: r.status, ct: r.headers.get('content-type') || '', cc: r.headers.get('cache-control') || '' };
+        }""",
+        page_url,
+    )
+    assert page_meta["status"] == 200 and "application/json" in page_meta["ct"], page_meta
+    assert page_meta["cc"] == "private, max-age=31536000, immutable", page_meta
+
+    # Warm same-tab reopen: mutable drive refetches, zero network fetches for unchanged page_content_url
+    page_requests.clear()
+    drive_requests.clear()
+    _switch_drive(page, "orbiter")
+    page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+    _switch_drive(page, "native")
+    page.locator(".decision-title", has_text="Where should synthetic run logs live?").wait_for(timeout=5000)
+    page.wait_for_function(
+        "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+        timeout=5000,
+    )
+    assert page.evaluate("window.scrollY") == 0
+    assert drive_requests == ["/api/drives/native"], drive_requests
+    assert page_requests == [], f"Expected zero page network fetches on warm reopen, got {page_requests}"
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
+
+    # No stale page on switch: delayed page for n-logs must not render after switching to card-only n-card
+    ctx2 = browser.new_context(viewport={"width": 1280, "height": 800})
+    page2 = ctx2.new_page()
+    bad2, errs2 = _attach_guards(page2, origin)
+    with store.lock:
+        store.page_delays_s[page_url] = 0.25
+    try:
+        page2.goto(f"{origin}/", wait_until="networkidle")
+        _switch_drive(page2, "native")
+        page2.locator(".waiting-item[data-decision-id='n-card']").wait_for(state="visible", timeout=5000)
+        page2.locator(".waiting-item[data-decision-id='n-card']").click()
+        page2.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
+        time.sleep(0.35)
+        assert page2.locator(".decision-title").inner_text() == "Rename the synthetic nightly job?"
+        assert page2.locator("iframe.pb-custom-frame").count() == 0
+        assert "The synthetic collector stays as it is" not in page2.locator("#decision-content").inner_text()
+    finally:
+        with store.lock:
+            store.page_delays_s.clear()
+    assert not bad2 and not errs2, (bad2, errs2)
+    ctx2.close()
 
 
 def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
@@ -2591,6 +2777,7 @@ def main() -> int:
                 _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
                 _run_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
+                _run_split_page_flow(browser, origin, store)
                 _run_option_id_flow(browser, origin, store)
                 _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
