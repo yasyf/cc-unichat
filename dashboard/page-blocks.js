@@ -812,16 +812,40 @@ function renderChartSvgElement(block) {
 function parseSimpleFlow(format, source) {
   const nodes = new Map();
   const edges = [];
-  const addNode = (id, label) => {
+  const addGraphNode = (target, id, label) => {
     if (typeof id !== "string") return;
     const cleanId = id.trim();
     if (!cleanId) return;
-    const prev = nodes.get(cleanId);
+    const prev = target.get(cleanId);
     const cleanLabel = typeof label === "string" ? label.trim().replace(/^["']|["']$/g, "") : "";
     if (!prev) {
-      nodes.set(cleanId, { id: cleanId, label: cleanLabel || cleanId });
+      target.set(cleanId, { id: cleanId, label: cleanLabel || cleanId });
     } else if (cleanLabel && prev.label === cleanId) {
       prev.label = cleanLabel;
+    }
+  };
+  const addNode = (id, label) => addGraphNode(nodes, id, label);
+  const groups = [];
+  let activeGroup = null;
+  let subgraphDepth = 0;
+  let hasUngroupedEdge = false;
+  const parseSubgraphTitle = (rest) => {
+    const trimmed = rest.trim();
+    const bracketed = trimmed.match(/^[A-Za-z0-9_.-]+\s*\[([^\]]+)\]$/);
+    const raw = bracketed ? bracketed[1] : trimmed;
+    return raw.trim().replace(/^["']|["']$/g, "");
+  };
+  const addEdge = (fromId, fromLabel, toId, toLabel, label, dashed) => {
+    addNode(fromId, fromLabel);
+    addNode(toId, toLabel);
+    const edge = { from: fromId, to: toId, label, dashed };
+    edges.push(edge);
+    if (activeGroup) {
+      addGraphNode(activeGroup.nodes, fromId, fromLabel);
+      addGraphNode(activeGroup.nodes, toId, toLabel);
+      activeGroup.edges.push(edge);
+    } else {
+      hasUngroupedEdge = true;
     }
   };
 
@@ -860,11 +884,24 @@ function parseSimpleFlow(format, source) {
     );
     for (const rawLine of lines) {
       const line = rawLine.trim();
-      if (
-        !line ||
-        line.startsWith("%%") ||
-        /^(?:flowchart|graph|subgraph|end|direction|style|classDef|class)\b/i.test(line)
-      ) {
+      if (!line || line.startsWith("%%")) continue;
+      const subM = line.match(/^subgraph\s+(.+)$/i);
+      if (subM) {
+        if (subgraphDepth === 0) {
+          activeGroup = { title: parseSubgraphTitle(subM[1]), nodes: new Map(), edges: [] };
+          groups.push(activeGroup);
+        }
+        subgraphDepth += 1;
+        continue;
+      }
+      if (/^end$/i.test(line)) {
+        if (subgraphDepth > 0) {
+          subgraphDepth -= 1;
+          if (subgraphDepth === 0) activeGroup = null;
+        }
+        continue;
+      }
+      if (/^(?:flowchart|graph|direction|style|classDef|class)\b/i.test(line)) {
         continue;
       }
       if (line.includes("~~~")) continue;
@@ -877,14 +914,7 @@ function parseSimpleFlow(format, source) {
           if (!m) break;
           const fromLabel = m[2] || m[3] || m[4] || m[5] || "";
           const toLabel = m[11] || m[12] || m[13] || m[14] || "";
-          addNode(m[1], fromLabel);
-          addNode(m[10], toLabel);
-          edges.push({
-            from: m[1],
-            to: m[10],
-            label: (m[7] || m[8] || m[9] || "").trim(),
-            dashed: m[6].startsWith("-."),
-          });
+          addEdge(m[1], fromLabel, m[10], toLabel, (m[7] || m[8] || m[9] || "").trim(), m[6].startsWith("-."));
           prevSpec = m[10];
         }
         continue;
@@ -893,20 +923,21 @@ function parseSimpleFlow(format, source) {
       if (m) {
         const fromLabel = m[2] || m[3] || m[4] || m[5] || "";
         const toLabel = m[11] || m[12] || m[13] || m[14] || "";
-        addNode(m[1], fromLabel);
-        addNode(m[10], toLabel);
-        edges.push({
-          from: m[1],
-          to: m[10],
-          label: (m[7] || m[8] || m[9] || "").trim(),
-          dashed: m[6].startsWith("-."),
-        });
+        addEdge(m[1], fromLabel, m[10], toLabel, (m[7] || m[8] || m[9] || "").trim(), m[6].startsWith("-."));
       }
     }
   }
 
   if (nodes.size === 0 || edges.length === 0) return null;
-  return { nodes: Array.from(nodes.values()), edges };
+  const validGroups =
+    !hasUngroupedEdge &&
+    groups.length >= 2 &&
+    groups.every((g) => g.title && g.nodes.size > 0 && g.edges.length > 0)
+      ? groups.map((g) => ({ title: g.title, nodes: Array.from(g.nodes.values()), edges: g.edges }))
+      : null;
+  return validGroups
+    ? { nodes: Array.from(nodes.values()), edges, groups: validGroups }
+    : { nodes: Array.from(nodes.values()), edges };
 }
 
 function renderDirectedGraphSvg(nodes, edges, ariaLabel) {
@@ -2048,6 +2079,21 @@ function renderInner(rawBlock, links = null) {
       const source = typeof block.source === "string" ? block.source : "";
       const parsed = parseSimpleFlow(format, source);
       if (parsed) {
+        if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
+          const stack = document.createElement("div");
+          stack.className = "pb-diagram-groups";
+          for (const grp of parsed.groups) {
+            const section = document.createElement("div");
+            section.className = "pb-diagram-group";
+            const heading = document.createElement("h4");
+            heading.className = "pb-diagram-group-title";
+            heading.textContent = grp.title;
+            const { svg } = renderDirectedGraphSvg(grp.nodes, grp.edges, grp.title);
+            section.append(heading, createDiagramStage(svg));
+            stack.appendChild(section);
+          }
+          return wrapVisualFigure(stack, block.caption, format, links);
+        }
         const { svg } = renderDirectedGraphSvg(
           parsed.nodes,
           parsed.edges,

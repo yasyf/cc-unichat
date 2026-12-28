@@ -1213,6 +1213,28 @@ body {
   background: var(--card);
 }
 
+.pb-diagram-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.pb-diagram-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.pb-diagram-group-title {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
 .pb-diagram-stage {
   width: 100%;
   max-width: 100%;

@@ -156,9 +156,9 @@ def check(card: dict[str, Json], page: dict[str, Json]) -> list[str]:
         problems.append("page title must repeat the card title verbatim")
     blocks = page.get("blocks", [])
     if any(b.get("kind") == "options" for b in blocks):
-        problems.append("page must not carry an options block; the card's control is drawn above it")
+        problems.append("page must not carry an options block; the card already carries the answer control")
     if any(b.get("kind") == "table" and [r[0] for r in b.get("rows", []) if r] == labels for b in blocks):
-        problems.append("page repeats the card's table of choices; the card above already lists them")
+        problems.append("page repeats the card's table of choices; the card already lists them")
     for compare in (b for b in blocks if b.get("kind") == "compare"):
         if (titles := [o.get("title") for o in compare.get("options", [])]) != labels:
             problems.append(f"compare titles {titles} must be the card labels, in card order")
