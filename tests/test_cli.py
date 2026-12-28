@@ -5,10 +5,13 @@ import contextlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +20,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
+from ccu import ro
 from cc_unichat import changes, cli, config, drive, effects, intake, pages, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
@@ -625,7 +629,7 @@ async def test_cli_fails_loudly_when_daemon_drops_the_request(tmp_path: Path, mo
         await writer.wait_closed()
 
     async with await asyncio.start_unix_server(drop, tmp_path / "ccu.sock"):
-        result = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+        result = await asyncio.to_thread(CliRunner().invoke, cli.main, ["problem", "boom"])
     assert result.exit_code == 1
     assert "daemon dropped the request" in result.output
 
@@ -732,6 +736,8 @@ async def test_cli_show_prints_attention_all_prints_every_row_and_json_returns_r
         ),
         Approval(id=app_id, wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": "", "blocks": []}, change=pr_id),
     )
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+    monkeypatch.setattr(ro, "now_fn", lambda: 1000.0)
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
@@ -783,6 +789,8 @@ async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup
         story("run.ended", f"run-{story.state.seq}", outcome="ok", dollars=float(n), model="opus")
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 0.0)
     daemon.state = story.state
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+    monkeypatch.setattr(ro, "now_fn", lambda: 0.0)
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend"])
@@ -1499,6 +1507,7 @@ async def test_show_change_shortens_prs_and_comments_while_json_and_task_run_sta
         Run(id="run-1", wait=None, role="builder", about="task-1", lane="lane-a", outcome="ok", result=long_result),
         change,
     )
+    daemon.log.persist(State(), daemon.state, {}, full=True)
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
             short_pr = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", pr_id])
@@ -1838,3 +1847,154 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
             daemon.log.db.close()
         for server in servers:
             server.close()
+
+
+@pytest.mark.anyio
+async def test_local_cli_without_socket_and_dashboard_read_committed_state_while_writer_loop_is_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "cc-unichat"
+    home.mkdir()
+    monkeypatch.setattr(cli, "HOME", home)
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return None
+
+    daemon = Daemon(Log(home / "log.db"), dict.fromkeys(("run.start", "title", "publish", "judge", "react"), noop))
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "wal reader check"})
+    ask_id = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
+    daemon.submit("ask.title", ask_id, {"title": "Before paused writer"})
+    daemon.submit("ruling", "lane-a", {"words": "wal-probe-token stays indexed", "source": ask_id})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+
+    assert not (home / "ccu.sock").exists()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+
+    def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", "import ccu; ccu.main()", *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+
+    # 1. Real CLI reads saved tables directly via SQLite mode=ro with ccu.sock completely absent.
+    for argv in (
+        ("show", ask_id),
+        ("show",),
+        ("show", "--all"),
+        ("show", "--list"),
+        ("spend",),
+        ("spend", "--json"),
+        ("log", "--kind", "ruling"),
+        ("log", "--text", "wal-probe-token", "--drive", "lane-a"),
+    ):
+        res = await asyncio.to_thread(run_cli, *argv)
+        assert res.returncode == 0, (argv, res.stderr)
+    assert json.loads((await asyncio.to_thread(run_cli, "show", ask_id)).stdout)["title"] == "Before paused writer"
+    assert json.loads((await asyncio.to_thread(run_cli, "show", "--list")).stdout) == {"lane-a": "Lane open"}
+    assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token", "--drive", "lane-a")).stdout
+
+    # 2. Dashboard worker serves reads while writer event loop is stalled in BEGIN IMMEDIATE.
+    channel = web.Web(daemon)
+    urls = await channel.listen(port=0)
+    base = urls[0].rstrip("/")
+
+    def get_json(path: str) -> dict[str, Any]:
+        req = urllib.request.Request(f"{base}{path}", headers={"X-CCU-Token": channel.token})
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            assert resp.status == 200
+            return json.loads(resp.read().decode())
+
+    def get_stream_snapshot() -> dict[str, Any]:
+        req = urllib.request.Request(f"{base}/stream", headers={"X-CCU-Token": channel.token})
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            assert resp.status == 200
+            gz, buf = zlib.decompressobj(31), bytearray()
+            while b"\n\n" not in buf:
+                chunk = resp.read(4096)
+                assert chunk
+                buf.extend(gz.decompress(chunk))
+            block = bytes(buf).partition(b"\n\n")[0]
+            line = next(ln for ln in block.split(b"\n") if ln.startswith(b"data: "))
+            return json.loads(line.removeprefix(b"data: "))
+
+    try:
+        assert get_json(f"/api/item/{ask_id}")["title"] == "Before paused writer"
+
+        locked_ev, writer_entering, release_ev = threading.Event(), threading.Event(), threading.Event()
+        loop_unblocked = threading.Event()
+        holder_info: dict[str, Any] = {}
+        probe_info: dict[str, Any] = {}
+        writer_loop = asyncio.get_running_loop()
+
+        def hold_write_lock() -> None:
+            conn = sqlite3.connect(home / "log.db", isolation_level=None, timeout=30.0)
+            try:
+                conn.execute("begin immediate")
+                locked_ev.set()
+                release_ev.wait(timeout=15.0)
+                holder_info["released_at"] = time.perf_counter()
+                conn.execute("rollback")
+            finally:
+                if conn.in_transaction:
+                    conn.execute("rollback")
+                conn.close()
+
+        def probe_during_stall() -> None:
+            try:
+                assert writer_entering.wait(timeout=10.0)
+                writer_loop.call_soon_threadsafe(loop_unblocked.set)
+                cli_res = run_cli("show", ask_id)
+                assert cli_res.returncode == 0, cli_res.stderr
+                probe_info["cli_title"] = json.loads(cli_res.stdout)["title"]
+                probe_info["item_title"] = get_json(f"/api/item/{ask_id}")["title"]
+                probe_info["history_ok"] = isinstance(get_json("/history").get("history"), list)
+                snap = get_stream_snapshot()
+                probe_info["stream_title"] = snap["view"]["asks"][ask_id]["title"]
+                probe_info["reads_end"] = time.perf_counter()
+                probe_info["loop_still_blocked"] = not loop_unblocked.is_set()
+            except BaseException as exc:
+                probe_info["error"] = exc
+            finally:
+                release_ev.set()
+
+        holder = threading.Thread(target=hold_write_lock, daemon=True)
+        probe = threading.Thread(target=probe_during_stall, daemon=True)
+        holder.start()
+        assert await asyncio.to_thread(locked_ev.wait, 10.0)
+        probe.start()
+        writer_entering.set()
+        # Synchronously stall the writer event loop waiting on SQLite's BEGIN IMMEDIATE lock.
+        daemon.submit("ask.title", ask_id, {"title": "After paused writer"})
+        await asyncio.to_thread(probe.join, 15.0)
+        await asyncio.to_thread(holder.join, 15.0)
+
+        assert "error" not in probe_info, repr(probe_info.get("error"))
+        assert probe_info["loop_still_blocked"] is True
+        assert probe_info["reads_end"] < holder_info["released_at"]
+        assert probe_info["cli_title"] == "Before paused writer"
+        assert probe_info["item_title"] == "Before paused writer"
+        assert probe_info["history_ok"] is True
+        assert probe_info["stream_title"] == "Before paused writer"
+
+        # Immediately after writer commits and releases, both CLI and dashboard see fresh committed state.
+        after_cli = await asyncio.to_thread(run_cli, "show", ask_id)
+        assert after_cli.returncode == 0 and json.loads(after_cli.stdout)["title"] == "After paused writer"
+        assert (await asyncio.to_thread(get_json, f"/api/item/{ask_id}"))["title"] == "After paused writer"
+        after_snap = await asyncio.to_thread(get_stream_snapshot)
+        assert after_snap["view"]["asks"][ask_id]["title"] == "After paused writer"
+    finally:
+        await channel.close()
+        for running_task in (pending := list(daemon.running)):
+            running_task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()

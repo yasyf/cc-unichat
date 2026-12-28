@@ -1658,8 +1658,28 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
     last_plan = plan_of(lambda: daemon.log.last_at("decision.answered", ["dec-3"]))
     assert any("USING INDEX events_" in step for step in last_plan)
 
-    web_plan = plan_of(channel.page)
-    assert web_plan == ["SEARCH events USING INDEX moments (seq>? AND seq<?)"]
+    seen_writer: list[str] = []
+    daemon.log.db.set_trace_callback(seen_writer.append)
+    try:
+        channel.page()
+    finally:
+        daemon.log.db.set_trace_callback(None)
+    assert seen_writer == []
+
+    ro = Log(db_path, readonly=True)
+    try:
+        ro_seen: list[str] = []
+        ro.db.set_trace_callback(ro_seen.append)
+        try:
+            with ro.snapshot() as seq_n:
+                web._load_page(ro, seq_n)
+        finally:
+            ro.db.set_trace_callback(None)
+        ev_select = next(s for s in ro_seen if " from events " in s.lower())
+        web_plan = [r[3] for r in ro.db.execute(f"explain query plan {ev_select}").fetchall()]
+        assert web_plan == ["SEARCH events USING INDEX moments (seq>? AND seq<?)"]
+    finally:
+        ro.db.close()
     daemon.log.db.close()
 
 

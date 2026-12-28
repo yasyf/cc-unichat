@@ -1,4 +1,4 @@
-"""ccu's entry point: show, log, spend and inbox answer from the daemon without loading the rest of the program."""
+"""ccu's entry point: local show, log and spend read SQLite mode=ro directly without loading the rest of the program."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "cc-unichat"
+LOCAL_READS = frozenset(("show", "spend", "log"))
 LOGGED = {"of": "", "text": "", "drive": "", "after": 0, "before": 0, "limit": 50}
 READS: dict[str, tuple[dict[str, tuple[str, Any]], int]] = {
     "show": ({"--list": ("list", None), "--json": ("json", None), "--all": ("full", None)}, 1),
@@ -77,10 +78,18 @@ def reply(line: str) -> tuple[dict[str, Any] | None, str | None]:
     return data, None
 
 
+def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str, Any] | None, str | None]:
+    from .ro import read_request
+
+    got = read_request(home / "log.db", request["kind"], request["subject"], request.get("data") or {})
+    return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
+
+
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := os.environ.get("CCU_DRIVE")) else {}
     req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
-    got, why = reply(wire(req, HOME, os.environ.get("CCU_URL")))
+    url = os.environ.get("CCU_URL")
+    got, why = local_read(req, HOME) if kind in LOCAL_READS and not url else reply(wire(req, HOME, url))
     return got if why is None else sys.exit(f"Error: {why}")
 
 

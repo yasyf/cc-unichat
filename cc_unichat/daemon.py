@@ -2,17 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import socket
 import time
 from collections.abc import Callable, Mapping
 from contextlib import closing, nullcontext
 from dataclasses import asdict
-from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, curate, doc, drive, hosts, picture, prcard, reduce, spend
+from ccu.ro import read_request, short_change
+
+from . import changes, clock, context, curate, doc, drive, hosts, picture, reduce, spend
 from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
@@ -150,33 +150,6 @@ def mail(ev: Event) -> dict[str, str]:
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
     k = f" ({d['kind']})" if d.get("kind") else ""
     return {"kind": ev.kind, "text": f"{d.get('lane') or 'unknown'}{k}: {body}" if ev.kind == "cci.record" else body}
-
-
-BLOCK = re.compile(r"^(?:[#>|]|```|<|[-*+] |\d+\. |---+)")
-PR_FIELDS = ("url", "title", "state")
-
-
-def lead_block(para: str) -> str:
-    lines = para.splitlines()
-    if lines[0].startswith(">"):
-        return "\n".join(takewhile(lambda line: line.lstrip().startswith(">"), lines))
-    return "\n".join([lines[0], *takewhile(lambda line: not BLOCK.match(line.lstrip()), lines[1:])])
-
-
-def short_comment(text: str) -> str:
-    clean = prcard.COMMENT.sub("", text).replace("\r\n", "\n").strip()
-    paras = [p.strip() for p in re.split(r"\n[ \t]*\n+", clean) if p.strip()]
-    if not paras:
-        return ""
-    head, titled = lead_block(paras[0]), paras[0].startswith("#") and "\n" not in paras[0] and len(paras) > 1
-    if titled and not paras[1].startswith(("#", "|", "```", "<", "---")):
-        return f"{head}\n\n{lead_block(paras[1])}"
-    return head
-
-
-def short_change(change: Change) -> dict[str, Any]:
-    prs, notes = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
-    return asdict(change) | {"prs": prs, "comments": notes, "heard": len(change.heard)}
 
 
 def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
@@ -401,7 +374,7 @@ class Daemon:
                     blk = hosts.blocked_by(self.state, found) if found.open else {}
                     return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
                 if isinstance(found, Change) and not data.get("json"):
-                    return short_change(found)
+                    return short_change(asdict(found))
                 return asdict(found) | runner.ask_facts(self.state, found)
             if subject:
                 return {"unknown": subject}
@@ -464,8 +437,8 @@ class Daemon:
                 return {"refused": prepared}
             if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
-        if self.ready and request["kind"] == "log":  # read-only off the loop, so no read holds up a write
-            return await asyncio.to_thread(self._read_log, self.state, request["subject"], request.get("data") or {})
+        if self.ready and request["kind"] == "log":
+            return await asyncio.to_thread(read_request, self.log.path, "log", request["subject"], request.get("data") or {})
         reply = self.answer(request, local=local)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
             done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
@@ -484,10 +457,6 @@ class Daemon:
             err = " ".join(str(ev.data.get("error") or "").split())
             reply |= {"pr": ev.data.get("pr")} if ev.kind == "context.written" else {"failed": err}
         return reply
-
-    def _read_log(self, state: State, subject: str, data: Mapping[str, Any]) -> dict[str, Any]:
-        with closing((log := Log(self.log.path, readonly=True)).db):
-            return logged(log, state, subject, data)
 
     async def wait_ready(self) -> None:
         while not self.ready:

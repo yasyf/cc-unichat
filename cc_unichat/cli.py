@@ -115,8 +115,12 @@ def current_run() -> str | None:
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := call_env().get("CCU_DRIVE")) else {}
     req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
-    line = ctx.rpc(req) if (ctx := CALL_CTX.get()) is not None else ccu.wire(req, HOME, os.environ.get("CCU_URL"))
-    got, why = ccu.reply(line)
+    if (ctx := CALL_CTX.get()) is not None:
+        got, why = ccu.reply(ctx.rpc(req))
+    elif kind in ccu.LOCAL_READS and not os.environ.get("CCU_URL"):
+        got, why = ccu.local_read(req, HOME)
+    else:
+        got, why = ccu.reply(ccu.wire(req, HOME, os.environ.get("CCU_URL")))
     if why is not None:
         raise click.ClickException(why)
     return got
@@ -237,9 +241,10 @@ async def serve() -> None:
     table["subscribe"] = intake.subscriber(running.submit, config["owner"])
     table["cci.follow"] = cci.follower(running)
     pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+    dashboard = web.Web(running)
     try:
         async with await running.listen(HOME / "ccu.sock") as server:
-            click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
+            click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
             state = await running.replay()
             pre.cancel()
             await asyncio.gather(pre, return_exceptions=True)
@@ -259,6 +264,7 @@ async def serve() -> None:
     finally:
         pre.cancel()
         await asyncio.gather(pre, return_exceptions=True)
+        await dashboard.close()
         await WATCHER.close()
 
 
