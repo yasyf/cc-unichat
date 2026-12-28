@@ -11,6 +11,7 @@ from click.testing import CliRunner
 from cc_unichat import changes, cli
 from cc_unichat.changes import Approval, Change, PastQueue, named
 from cc_unichat.daemon import Daemon
+from cc_unichat.hosts import PROFILES
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Run
 from tests.test_changes import FREE, H1, H2, H3, PR, enqueues, free_story, grade, pull, pulled
@@ -18,6 +19,11 @@ from tests.test_changes import read as feed_read
 from tests.test_reduce import Story
 
 GONE = 'stdout: {"data":{"r":{"pr":null}},"errors":[{"type":"NOT_FOUND","message":"Could not resolve"}]}'
+
+
+@pytest.fixture(autouse=True)
+def free_repo_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(PROFILES, "repos", {f"{FREE.split('/')[0]}/*": {"approval": False, "admin_merge": True}})
 
 
 def pulled_pr(

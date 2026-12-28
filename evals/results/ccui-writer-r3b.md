@@ -1,6 +1,6 @@
 # Eval Results: ccui-writer-r3b
 
-- Package: `/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-writer`
+- Package: `/path/to/cc-unichat/ccui-writer`
 - Judge: `judge`
 - Repeats: 3
 - Baseline: `evals/results/ccui-main-r3.json`

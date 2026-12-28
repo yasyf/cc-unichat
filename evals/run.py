@@ -78,7 +78,7 @@ STUB_DIR = EVALS_DIR / "stub"
 MODELS_FILE = EVALS_DIR / "models.toml"
 PROJECT_FILE = EVALS_DIR / "project.md"
 BASELINE_FILE = RESULTS_DIR / "baseline.json"
-SCRATCH_ROOT = Path.home() / ".vcache" / "scratch" / "evals" / "runs"
+SCRATCH_ROOT = Path(tempfile.gettempdir()) / "cc-unichat-evals"
 
 MAX_JOBS = 6
 RUN_TIMEOUT = 900

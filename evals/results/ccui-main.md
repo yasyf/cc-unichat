@@ -1,9 +1,9 @@
 # Eval Results: ccui-main
 
-- Package: `/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-main`
+- Package: `/path/to/cc-unichat/ccui-main`
 - Judge: `judge`
 - Repeats: 1
-- Baseline: `/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-writer/evals/results/baseline.json`
+- Baseline: `/path/to/cc-unichat/ccui-writer/evals/results/baseline.json`
 
 ## Cases × Configs
 

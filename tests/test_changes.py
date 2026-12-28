@@ -18,6 +18,7 @@ from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plug
 from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
 from cc_unichat.effects import EXECUTORS, Outcome
+from cc_unichat.hosts import PROFILES
 from cc_unichat.intake import event_of
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Effect, Post, Run, State, Wait, until
@@ -1383,6 +1384,11 @@ def pulled(
 
 FREE = "yasyf/cc-unichat#201"
 ACTIONS = "https://github.com/yasyf/cc-unichat/actions/runs"
+
+
+@pytest.fixture(autouse=True)
+def free_repo_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(PROFILES, "repos", {f"{FREE.split('/')[0]}/*": {"approval": False, "admin_merge": True}})
 
 
 def rollup_gh(monkeypatch: pytest.MonkeyPatch, rollup: list[dict], jobs: dict[str, object]) -> list[tuple[str, ...]]:
