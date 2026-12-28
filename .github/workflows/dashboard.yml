@@ -3,7 +3,7 @@ name: Dashboard
 on:
   push:
     paths:
-      - "cc_unichat/dashboard/**"
+      - "dashboard/**"
       - "scripts/check_dashboard.py"
       - ".github/workflows/dashboard.yml"
 
@@ -22,6 +22,18 @@ jobs:
         uses: astral-sh/setup-uv@v8.2.0
         with:
           python-version: "3.14"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.14'
+
+      - name: Install, typecheck, test and build shared dashboard
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+          bun run build
 
       - name: Phone and desktop browser check and timings against invented fixtures
         run: uv run --no-project --with playwright python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing

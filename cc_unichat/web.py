@@ -39,9 +39,6 @@ BOARD_ASSETS = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
-    "/page-blocks.js": ("page-blocks.js", "text/javascript; charset=utf-8"),
-    "/drive-summary.js": ("drive-summary.js", "text/javascript; charset=utf-8"),
-    "/drive-summary.css": ("drive-summary.css", "text/css; charset=utf-8"),
 }
 DASHBOARD_CSP = (
     "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "

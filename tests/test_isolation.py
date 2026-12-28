@@ -697,10 +697,26 @@ def _choice_doc(title: str, options: list[dict[str, Any]], **extra: Any) -> dict
     return {"title": title, "blocks": blocks}
 
 
+def _stage_board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    repo = Path(__file__).resolve().parent.parent
+    board = tmp_path / "board"
+    board.mkdir()
+    for src, name in (
+        ("dashboard/index.html", "index.html"),
+        ("dashboard/dist/app.js", "app.js"),
+        ("dashboard/dist/styles.css", "styles.css"),
+    ):
+        (board / name).write_bytes((repo / src).read_bytes())
+    monkeypatch.setattr(web, "BOARD", board)
+    return board
+
+
 @pytest.mark.anyio
 async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stage_board(tmp_path, monkeypatch)
+
     async def noop(*_: Any) -> None:
         return None
 
@@ -836,18 +852,30 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         channel._loop.call_soon_threadsafe(lambda: (channel._ro_store.db.set_trace_callback(sql_log.append), done_trace.set()))
         assert await asyncio.to_thread(done_trace.wait, 5.0)
 
-        # 1. Board HTML shell token substitution & 6 allowlisted assets (no-store; no token in assets).
+        # 1. Board HTML shell token substitution & 3 shared assets (no-store; no token in assets).
         code_h, hdrs_h, body_h = await http_get_full(port, "/")
         assert code_h == 200 and "text/html" in hdrs_h["content-type"]
         assert hdrs_h["cache-control"] == "no-store" and "content-security-policy" in hdrs_h
         assert f'<meta name="ccu-token" content="{channel.token}">'.encode() in body_h
         assert b"{{token}}" not in body_h
-        for asset in ("/index.html", "/app.js", "/styles.css", "/page-blocks.js", "/drive-summary.js", "/drive-summary.css"):
+        for asset in ("/index.html", "/app.js", "/styles.css"):
             c_a, h_a, b_a = await http_get_full(port, asset)
             assert c_a == 200 and h_a["cache-control"] == "no-store"
             if asset != "/index.html":
                 assert channel.token.encode() not in b_a
-        for blocked in ("/applet-preview.js", "/node_modules/cc-ui/package.json", "/../pyproject.toml", "/no-such-file"):
+        for blocked in (
+            "/page-blocks.js",
+            "/drive-summary.js",
+            "/drive-summary.css",
+            "/trial-runtime.js",
+            "/dist/app.js",
+            "/dist/trial-runtime.js",
+            "/src/app.tsx",
+            "/applet-preview.js",
+            "/node_modules/cc-ui/package.json",
+            "/../pyproject.toml",
+            "/no-such-file",
+        ):
             c_b, h_b, _ = await http_get_full(port, blocked)
             assert c_b == 404 and h_b["cache-control"] == "no-store"
 
@@ -983,6 +1011,8 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
 async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stage_board(tmp_path, monkeypatch)
+
     async def noop(*_: Any) -> None:
         return None
 
@@ -1040,6 +1070,9 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             ("/page-blocks.js", None),
             ("/drive-summary.js", None),
             ("/drive-summary.css", None),
+            ("/trial-runtime.js", None),
+            ("/dist/app.js", None),
+            ("/src/app.tsx", None),
             ("/no-such-file", None),
             ("/api/drives", None),
             ("/api/drives/drive-a", None),
@@ -1081,7 +1114,12 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         reply_ref[0] = json.dumps({"Node": {"Name": "owner.example.invalid."}, "UserProfile": {"LoginName": "owner@example.invalid"}})
         c_h, h_h, b_h = await http_get_full(tport, "/")
         assert c_h == 200 and h_h["cache-control"] == "no-store" and ch.token.encode() in b_h
+        assert (await http_get(tport, "/index.html"))[0] == 200
         assert (await http_get(tport, "/app.js"))[0] == 200
+        assert (await http_get(tport, "/styles.css"))[0] == 200
+        for unexposed in ("/page-blocks.js", "/trial-runtime.js", "/dist/app.js", "/src/app.tsx"):
+            c_u, h_u, _ = await http_get_full(tport, unexposed)
+            assert c_u == 404 and h_u["cache-control"] == "no-store", unexposed
         assert (await http_get(tport, "/api/drives"))[0] == 200
         assert (await http_get(tport, "/api/drives/drive-a"))[0] == 200
         c_pg, h_pg, b_pg = await http_get_full(tport, page_url)
@@ -1102,7 +1140,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         store.db.close()
 
 
-def test_packaged_wheel_serves_only_its_own_six_allowlisted_dashboard_assets_isolated_from_checkout(
+def test_packaged_wheel_serves_only_its_own_shared_dashboard_assets_isolated_from_checkout(
     tmp_path: Path,
 ) -> None:
     import zipfile
@@ -1118,9 +1156,13 @@ def test_packaged_wheel_serves_only_its_own_six_allowlisted_dashboard_assets_iso
     )
     wheels = list(dist.glob("cc_unichat-*.whl"))
     assert len(wheels) == 1
-    assets = ("index.html", "app.js", "styles.css", "page-blocks.js", "drive-summary.js", "drive-summary.css")
-    rels = [f"cc_unichat/dashboard/{name}" for name in assets]
-    expected = {name: (repo_root / f"cc_unichat/dashboard/{name}").read_bytes() for name in assets}
+    assets = (
+        ("index.html", "dashboard/index.html"),
+        ("app.js", "dashboard/dist/app.js"),
+        ("styles.css", "dashboard/dist/styles.css"),
+    )
+    rels = [f"cc_unichat/dashboard/{name}" for name, _ in assets]
+    expected = {name: (repo_root / src).read_bytes() for name, src in assets}
 
     live_a, live_b = tmp_path / "build-a", tmp_path / "build-b"
     site_a, site_b = live_a / "lib/python3.13/site-packages", live_b / "lib/python3.13/site-packages"
@@ -1130,7 +1172,10 @@ def test_packaged_wheel_serves_only_its_own_six_allowlisted_dashboard_assets_iso
         names = set(zf.namelist())
         record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
         record_paths = {line.rsplit(",", 2)[0] for line in zf.read(record_name).decode().splitlines()}
-        for name, rel in zip(assets, rels, strict=True):
+        assert {n for n in names if n.startswith("cc_unichat/dashboard/")} == set(rels)
+        for forbidden in ("trial-runtime", "page-blocks", "drive-summary", "node_modules", "dashboard/src/", "dashboard/dist/"):
+            assert not any(forbidden in n for n in names), f"forbidden wheel entry matching {forbidden}"
+        for (name, _), rel in zip(assets, rels, strict=True):
             assert rel in names and rel in record_paths
             assert zf.read(rel) == expected[name]
         zf.extractall(site_a)
@@ -1146,7 +1191,7 @@ def test_packaged_wheel_serves_only_its_own_six_allowlisted_dashboard_assets_iso
     (site_a / "cc_unichat/dashboard/app.js").unlink()
 
     probe = """
-import json, sys
+import sys
 from pathlib import Path
 
 frozen_site, other_site, repo_root = (Path(sys.argv[i]).resolve() for i in (1, 2, 3))
@@ -1165,9 +1210,6 @@ for path, name in (
     ("/index.html", "index.html"),
     ("/app.js", "app.js"),
     ("/styles.css", "styles.css"),
-    ("/page-blocks.js", "page-blocks.js"),
-    ("/drive-summary.js", "drive-summary.js"),
-    ("/drive-summary.css", "drive-summary.css"),
 ):
     code, raw = w.served_board(path, tok)
     head, _, body = raw.partition(b"\\r\\n\\r\\n")
@@ -1179,9 +1221,26 @@ for path, name in (
         assert tok.encode() not in body
         assert body == (frozen_site / "cc_unichat/dashboard" / name).read_bytes()
 
-for bad in ("/applet-preview.js", "/../web.py", "/drive.schema.json"):
+for bad in (
+    "/page-blocks.js",
+    "/drive-summary.js",
+    "/drive-summary.css",
+    "/trial-runtime.js",
+    "/dist/app.js",
+    "/dist/trial-runtime.js",
+    "/src/app.tsx",
+    "/node_modules/react/package.json",
+    "/applet-preview.js",
+    "/../web.py",
+    "/drive.schema.json",
+):
     code, raw = w.served_board(bad, tok)
-    assert code == 404 and b"Cache-Control: no-store" in raw
+    assert code == 404 and b"Cache-Control: no-store" in raw, bad
+
+# Missing asset at runtime is rejected 404 no-store (never falls back to checkout or another install).
+(frozen_site / "cc_unichat/dashboard/app.js").unlink()
+code, raw = w.served_board("/app.js", tok)
+assert code == 404 and b"Cache-Control: no-store" in raw
 print("BOARD_WHEEL_OK")
 """
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -1194,3 +1253,22 @@ print("BOARD_WHEEL_OK")
         check=True,
     )
     assert ran.stdout.strip() == "BOARD_WHEEL_OK"
+
+    # Missing built assets at wheel build time are rejected loudly.
+    missing_src = tmp_path / "missing-src"
+    (missing_src / "cc_unichat").mkdir(parents=True)
+    (missing_src / "ccu").mkdir()
+    (missing_src / "dashboard").mkdir()
+    for name in ("pyproject.toml", "_build_backend.py", "README.md"):
+        (missing_src / name).write_bytes((repo_root / name).read_bytes())
+    (missing_src / "cc_unichat/__init__.py").write_text("")
+    (missing_src / "ccu/__init__.py").write_text("")
+    (missing_src / "dashboard/index.html").write_bytes((repo_root / "dashboard/index.html").read_bytes())
+    failed = subprocess.run(
+        ["uv", "build", "--wheel", "--offline", "--out-dir", str(tmp_path / "missing-dist")],
+        cwd=missing_src,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert "missing built dashboard assets" in (failed.stderr + failed.stdout)

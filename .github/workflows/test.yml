@@ -49,6 +49,13 @@ jobs:
         with:
           bun-version: '1.3.14'
 
+      - name: Build shared dashboard assets
+        if: matrix.shard == 'rest'
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
       - name: Type check (ty, warnings only)
         if: matrix.shard == 'rest'
         continue-on-error: true
@@ -66,6 +73,17 @@ jobs:
           uv venv --seed .wheel-smoke
           uv pip install --python .wheel-smoke/bin/python dist/*.whl
           .wheel-smoke/bin/ccu --help
+          (cd /tmp && "$GITHUB_WORKSPACE/.wheel-smoke/bin/python" -c '
+          from pathlib import Path
+          import cc_unichat.web as w
+          smoke = Path("'"$GITHUB_WORKSPACE"'/.wheel-smoke").resolve()
+          assert w.BOARD.resolve().is_relative_to(smoke)
+          assert sorted(p.name for p in w.BOARD.iterdir()) == ["app.js", "index.html", "styles.css"]
+          for p in ("/", "/index.html", "/app.js", "/styles.css"):
+              assert w.served_board(p, "tok")[0] == 200, p
+          for p in ("/page-blocks.js", "/drive-summary.js", "/drive-summary.css", "/trial-runtime.js", "/dist/app.js", "/src/app.tsx"):
+              assert w.served_board(p, "tok")[0] == 404, p
+          ')
 
   macos:
     if: github.ref == 'refs/heads/main'
@@ -96,6 +114,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
+
+      - name: Build shared dashboard assets
+        if: matrix.shard == 'rest'
+        working-directory: dashboard
+        run: |
+          bun install --frozen-lockfile
+          bun run build
 
       - name: Test (pytest)
         timeout-minutes: 10
