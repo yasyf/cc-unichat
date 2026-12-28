@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import changes, pages, run, spend
+from cc_unichat import changes, pages, reduce, run, spend
 from cc_unichat.changes import Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -622,3 +623,90 @@ def test_ordinary_run_alive_heartbeat_skips_idle_scan(monkeypatch: pytest.Monkey
     story.at += 30.0
     story("run.alive", run_id, progress="working", dollars=0.25, tokens={"input": 100})
     assert story.state[run_id].progress == "working" and story.state[run_id].dollars == 0.25
+
+
+def test_idle_and_settle_bound_to_affected_asks_without_traversing_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    story, ask_a, run_a = open_deliverable_story(deliverable="Ship A", with_context=False)
+    story("lane.configured", "lane-other", channel="C2")
+    story("lane.asked", "lane-other", text="Other work", deliverable="Ship B")
+    ask_b, run_b = f"ask-{story.state.seq}", story.state["lane-other"].run
+    assert run_b is not None
+    story("lane.asked", "lane-proj", text="Child work", parent=ask_a)
+    ask_child = f"ask-{story.state.seq}"
+    story("run.ended", run_a, outcome="ok")
+    assert story.state[f"idle-{ask_a}"].open
+
+    # Add unrelated closed history across subject types and warm the maintained index.
+    history: list[Any] = [
+        *(Ask(id=f"ask-old-{i}", wait=None, words=f"old {i}", source=f"ask-old-{i}", lane="lane-other") for i in range(60)),
+        *(Task(id=f"task-old-{i}", wait=None, ask=f"ask-old-{i}", lane="lane-other", brief="old", outcome="ok") for i in range(60)),
+        *(Run(id=f"run-old-{i}", wait=None, role="builder", about=f"task-old-{i}", lane="lane-other", outcome="ok") for i in range(60)),
+        *(Post(id=f"post-old-{i}", wait=None, about=f"ask-old-{i}", channel="C2", doc=SAID, at=1.0, ref=f"r/{i}") for i in range(60)),
+        *(Record(id=f"old/QN{i}", wait=None, kind="question", path=f"p/{i}", title="old", status="done", lane="lane-other") for i in range(20)),
+    ]
+    story.state = State(subjects=story.state.put(*history).subjects, seq=story.state.seq)
+    reduce.state_index(story.state)
+
+    checked: list[str] = []
+    real_activity = pages.ask_activity
+
+    def record_activity(state: State, ask: Ask, idx: reduce.StateIndex | None = None) -> tuple[str, list[str], bool]:
+        checked.append(ask.id)
+        return real_activity(state, ask, idx)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(pages, "ask_activity", record_activity)
+    monkeypatch.setattr(pages, "runs_by", fail_scan)
+    monkeypatch.setattr(pages, "posts_by", fail_scan)
+    monkeypatch.setattr(reduce.StateIndex, "build", classmethod(fail_scan))
+
+    # 1. Heartbeat on lane-other triggers zero ask_activity evaluations and zero rebuilds.
+    story.at += 10.0
+    story("run.alive", run_b, progress="step 1", dollars=0.1, tokens={"input": 50})
+    assert checked == []
+
+    # 2. Deliverable change on ask_a evaluates only lane-proj, never lane-other.
+    story("ask.deliverable", ask_a, deliverable="Ship A v2")
+    assert ask_a in checked and ask_b not in checked
+    checked.clear()
+
+    # 3. Direct idle/settle/waiting/live_by/post-ancestry/rejected paths never call State.of or rebuild.
+    with monkeypatch.context() as mp:
+        mp.setattr(State, "of", fail_scan)
+        st0 = story.state
+        dec = Decision(id="dec-anc", wait=OWNER, ask=ask_child, lane="lane-proj", doc=QUESTION)
+        post_ret = Post(id="post-ret", wait=None, about="dec-anc", channel="C1", doc=QUESTION, at=20.0, returned=("bad",))
+        st1 = replace(st0.put(dec, post_ret), seq=st0.seq + 1)
+        assert pages.rejected(st1, dec) is True
+        assert ask_a not in reduce.live_by(st1)[1]
+
+        post_ok = replace(post_ret, returned=(), ref="https://acme.slack.com/archives/C1/p99")
+        st2 = st1.put(post_ok)
+        assert st2.changed(st1) is not None
+        assert pages.rejected(st2, dec) is False
+        assert {ask_child, ask_a} <= reduce.live_by(st2)[1]
+
+        ev = Event(st2.seq + 1, story.at + 5.0, "post.published", post_ok.id, {"ref": post_ok.ref})
+        st3, _ = pages.watch_idle(st1, st2, ev, [])
+        assert ask_b not in checked and f"idle-{ask_a}" not in st3.subjects
+        checked.clear()
+
+        assert "dec-anc" in reduce.waiting(st3, st3[ask_child])
+        st4, _ = reduce.settle(st3, "lane-proj", ev)
+        assert "dec-anc" in st4[ask_child].wait.until
+        assert reduce.lane_work(st4)[2]["lane-proj"]
+
+        # State.changed(before) is None with identical subjects -> identity fast path skips scan.
+        same = replace(st4, seq=st4.seq + 1)
+        assert same.changed(st4) is None
+        out, _ = pages.watch_idle(st4, same, ev, [])
+        assert out is same and checked == []
+
+    # 4. State.changed(before) is None with different subjects -> clean fallback updates Idle.
+    monkeypatch.undo()
+    cleared = State(subjects=story.state.put(replace(story.state[ask_a], deliverable="")).subjects)
+    assert cleared.changed(story.state) is None
+    after_fb, _ = pages.watch_idle(story.state, cleared, Event(999, story.at + 20.0, "ask.deliverable", ask_a, {}), [])
+    assert f"idle-{ask_a}" not in after_fb.subjects
