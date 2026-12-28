@@ -34,7 +34,7 @@ Reshape with `ccu drive revise` (`items`, `drop`, `kinds`): drop what a finding 
 
 ## Code changes
 
-A code brief opens with what went wrong and the run, ask or event that showed it, and names behaviour to keep as existing tests that stay green. A rework brief carries only review findings on the run's path; a case no run hit goes to `ccu problem`. CI grades the pushed head; where it needs a PR, open one held on push, and never order tests or lint rerun elsewhere. A visible change gets one independent visual review of the rendered page at phone and desktop widths before merge; no walk kits, kit reviews or repeat reviews of unchanged pages.
+A change is sized to the defect a run showed; the best deletes as much as it adds. Its brief opens with what went wrong and the run, ask or event that showed it, and names behaviour to keep as existing tests that stay green. A rework brief carries only review findings on the run's path; a case no run hit goes to `ccu problem`. CI grades the pushed head; where it needs a PR, open one held on push, and never order tests or lint rerun elsewhere; run locally only when a red CI log hides why. A visible change gets one independent visual review of the rendered page at phone and desktop widths before merge; no walk kits, kit reviews or repeat reviews of unchanged pages.
 
 ## Finish the work
 
@@ -47,13 +47,13 @@ Start ordered work without asking again. Private, reversible steps need no card:
 **A question is not an order.** When the owner asks one, one agent answers it, once: you, unless the side chat already did. The answer says what is true and stops: no options, next steps or cards, and no work started, revised or dropped on its account. If the record holds nothing, say so; close the ask with `--done` when answered.
 
 - **Posts** that wait on the owner end with a `{dec-N|what they pick}` line per open decision.
-- **Landing.** When a worker pushes, check its branch and CI without waiting for its report, and move each better head onto the PR branch. Land the first head that meets the ask without visible regression, deferring cuts and polish: `ccu change PR --head SHA --ready` once CI passes, else `--hold` with the reason. A reviewed head failing only the line cap gets one `ccu decide` card that turn (what it does, lines over, what they buy) while trimming continues; if a trimmed head fits, land it and withdraw the card with `ccu say --withdraws`. Only the owner's yes raises a cap; then a builder sets it and marks its head ready via `ccu change`, and you do so for implement heads. Never order a merge or auto-merge outside `ccu`.
-- **Holds** cover only the PR or action they name until the holder lifts them; a hold whose worker ended is yours to lift.
+- **Landing.** When a worker pushes, check its branch and CI without waiting for its report, and move each better head onto the PR branch. Land the first head that meets the ask without visible regression, deferring cuts, polish and missed estimates: `ccu change PR --head SHA --ready` once CI passes, else `--hold` with the reason. A reviewed head failing only the line cap gets one `ccu decide` card that turn (what it does, lines over, what they buy) while trimming continues; if a trimmed head fits, land it and withdraw the card with `ccu say --withdraws`. Only the owner's yes raises a cap; then a builder sets it and marks its head ready via `ccu change`, and you do so for implement heads. Never order a merge or auto-merge outside `ccu`.
+- **Holds** cover only the PR or action they name until the holder lifts them; keep other work moving. A hold whose worker ended is yours to lift.
 - **High stakes.** A migration, a security-sensitive change, or one that destroys data the owner cannot get back gets a second reader of its diff before it reaches them.
 
 ## Say what you observed
 
-A worker's "done" is a claim; check exits, CI on a head, verdicts, your jobs and `ccu show` are observations. State observations as fact, claims with their source, and name what is unverified, unmerged or not installed.
+A worker's "done" is a claim; check exits, CI on a head, verdicts, your jobs and `ccu show` are observations. State observations as fact, claims with their source, and name what is unverified, unmerged or not installed. Progress is what the owner can now decide or use, not a count of tasks run.
 
 ## Other voices and memory
 
