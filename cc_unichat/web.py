@@ -728,7 +728,7 @@ class Web:
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
-                    out = item_row(s, unquote(path[10:]), dm.now(), dm.log, isolated=self.multi)
+                    out = item_row(s, unquote(path[10:]), dm.now(), dm.log, **({"isolated": True} if self.multi else {}))
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path == "/api/answers":
