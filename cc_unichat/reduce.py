@@ -128,6 +128,27 @@ def owning(state: State, id: str) -> Ask | None:
     return ask if isinstance(ask, Ask) else None
 
 
+def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
+    match sub := subjects.get(id or ""):
+        case Ask(mail=str()):
+            return sub
+        case Ask(parent=up, about=about, lane=lane):
+            return drive_of(subjects, up or getattr(subjects.get(about or ""), "ask", None) or lane)
+        case Task(ask=up) | Decision(ask=up):
+            return drive_of(subjects, up)
+        case Run(about=about):
+            return drive_of(subjects, about)
+        case Lane(id=lane):
+            drives = (a for a in subjects.values() if isinstance(a, Ask) and a.lane == lane and a.mail)
+            return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
+    return None
+
+
+def mail(drive: Ask, about: str, lane: str, text: str, **extra: str) -> Effect:
+    box = {"mail": drive.mail, "operator": f"{drive.operator}@{drive.mail}"}
+    return Effect("operator.tell", {"about": about, "lane": lane, "text": text} | box | extra)
+
+
 def lane_of(state: State, id: str) -> str | None:
     subject = state.subjects.get(id)
     return subject.id if isinstance(subject, Lane) else getattr(subject, "lane", None)
@@ -1306,8 +1327,8 @@ def tell(state: State, event: Event) -> Result:
     lane = state[state[event.subject].lane]
     state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
-        told = {"about": event.subject, "lane": lane.id, "text": event.data["text"]}
-        return state, [Effect("operator.tell", told | ({"to": event.data["to"]} if "to" in event.data else {}))]
+        to = {"to": event.data["to"]} if "to" in event.data else {}
+        return state, [mail(drive_of(state.subjects, event.subject), event.subject, lane.id, event.data["text"], **to)]
     return deliver(state, lane.id, event, wake=False, live=True), []
 
 
@@ -1321,6 +1342,8 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
         return f"--to names one cci lane, as LANE or LANE@DRIVE, not {to!r}"
     if to is not None and to.partition("@")[0].lower() in ("owner", "all", "owner-relay"):
         return f"{to} reaches the owner, who hears a lane only through ccu say, decide and page"
+    if (data.get("operator") or to is not None) and drive_of(subjects, subject) is None:
+        return f"--operator and --to mail from a drive's own namespace, and {subject} works in no drive"
     return None
 
 
@@ -1546,7 +1569,7 @@ def stop_lane(state: State, event: Event) -> Result:
     for dep in deps_ln:
         state = state.put(replace(dep, cleanup_owner=eff_owner))
         msg = f"Cleanup owner {lane_id} for stopped {dep.id} stopped; reassigned to {eff_owner}."
-        effects.append(Effect("operator.tell", {"about": dep.id, "lane": dep.id, "text": msg}))
+        effects += [mail(found, dep.id, dep.id, msg)] if (found := drive_of(state.subjects, dep.id)) else []
     state, sched = schedule(state, event)
     return state, [*effects, *sched]
 

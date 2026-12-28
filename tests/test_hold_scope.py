@@ -134,6 +134,9 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
         await asyncio.gather(*list(daemon.running))
         owner_run = daemon.state["lane-store"].run
         assert owner_run is not None
+        drive = {"deliverable": "Pick sync tools", "items": [{"id": "survey", "worker": "builder", "brief": "Survey"}]}
+        assert "seq" in daemon.answer({"kind": "drive.started", "subject": ask_id, "data": {"drive": drive}})
+        await asyncio.gather(*list(daemon.running))
 
         # Open and hold a PR in the same lane to prove PR --hold stays confined to that PR alone.
         builder_res = daemon.answer(
@@ -221,6 +224,8 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
                 "about": hold_run,
                 "lane": "lane-store",
                 "text": "Holding context puts on lane-store; keeping unrelated research running.",
+                "mail": f"ccu-{ask_id}",
+                "operator": f"operator@ccu-{ask_id}",
             }
         ]
         assert daemon.state[research_task].open and daemon.state[research_run].role == "research"

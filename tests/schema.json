@@ -94,9 +94,17 @@
       "default": true,
       "type": "str | None"
     },
+    "mail": {
+      "default": true,
+      "type": "str | None"
+    },
     "misses": {
       "default": true,
       "type": "int"
+    },
+    "operator": {
+      "default": true,
+      "type": "str | None"
     },
     "origin": {
       "default": true,

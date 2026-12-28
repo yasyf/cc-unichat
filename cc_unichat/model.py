@@ -95,6 +95,8 @@ class Ask(Subject):
     doing: str = ""
     stopped: str | None = None
     kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    mail: str | None = None
+    operator: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -18,7 +18,7 @@ from weakref import WeakKeyDictionary
 from . import config, drive, hosts, model, pi
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
-from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
+from .effects import HOME, Outcome, Refused, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Task, Wait, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
 
@@ -625,7 +625,7 @@ async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True) -> str:
 @executor("config.fetch")
 async def refetch(id: str, effect: Effect, state: State) -> Outcome:
     async with CONFIG_LOCK.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
-        name, clone, head = config.target()
+        _, clone, head = config.target()
         if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() != f"origin/{effect.data['base']}":
             return None
         await fetch(clone, effect.data["base"])
@@ -641,8 +641,7 @@ async def refetch(id: str, effect: Effect, state: State) -> Outcome:
     commit = (await git(clone, "log", "-1", "--format=%h", new, "--", CONFIG, PLUGIN)).strip()
     files = " and ".join(diff.split())
     text = f"ccu kept the config it loaded: {files} at {commit} fails startup, as a restart would: {error}"
-    told = {"about": name, "lane": "ccu", "text": text}
-    return await EXECUTORS["operator.tell"](f"config-refused-{commit}", Effect("operator.tell", told), state)
+    return "problem", "problem", {"words": text}
 
 
 HANDLERS["config.merged"] = lambda state, event: (state, [Effect("config.fetch", {"base": event.data["base"]})])
