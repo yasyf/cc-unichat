@@ -2319,282 +2319,199 @@ def test_carry_routes_rulings_multi_lane_guidance_and_exact_cent_charges(tmp_pat
     assert reopened_cents == 3500
 
 
-def test_carry_budgets_never_clone_shared_ceilings_and_keep_single_accounting_across_reopen(tmp_path: Path) -> None:
-    # Part 1: Proportional reduction when combined desired remainders exceed former remaining allowance today
-    cfg1 = {
-        "ceilings": {"0": 5000.0, "1": 3000.0, "2": 1000.0, "lane-a": 600.0},
-        "meta": 0.15,
-        "zone": "UTC",
-        "drive": 800.0,
-    }
-    lanes1 = [Lane(id=f"lane-{c}", wait=None, channel=f"C{c}") for c in ("a", "b", "c")]
-    asks1 = [
-        Ask(id="ask-10", wait=OWNER, words="a", source="Ca/1", lane="lane-a"),
-        Ask(id="ask-20", wait=OWNER, words="b", source="Cb/1", lane="lane-b"),
-        Ask(id="ask-30", wait=OWNER, words="c", source="Cc/1", lane="lane-c"),
-    ]
-    runs1 = [
-        Run(id="run-a1", wait=None, role="builder", about="ask-10", lane="lane-a", dollars=150.0, finished=100.0),
-        Run(
-            id="run-a2",
-            wait=None,
-            role="owner",
-            about="lane-a",
-            lane="lane-a",
-            asks=frozenset({"ask-10", "ask-20"}),
-            dollars=50.0,
-            finished=100.0,
-        ),
-        Run(id="run-b1", wait=None, role="builder", about="ask-20", lane="lane-b", dollars=100.0, finished=100.0),
-        Run(id="run-c1", wait=None, role="builder", about="ask-30", lane="lane-c", dollars=50.0, finished=100.0),
-    ]
-    leg1 = Log(tmp_path / "leg1.db")
-    leg1.persist(State(), b1 := State().put(*lanes1, *asks1, *runs1), {}, full=True)
-    leg1.append(b1, 100.0, "budget.configured", BUDGET, cfg1)
-    st1 = log.DriveLog(tmp_path / "st1.db")
-    log.carry(leg1, st1, {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"}, at=100.0)
-
-    re1 = log.DriveLog(tmp_path / "st1.db")
-    # Daily rank ceilings split evenly with deterministic residual cents (including unused ranks 0 and 1); drive kept.
-    for rk, total in (("0", 5000.0), ("1", 3000.0), ("2", 1000.0)):
-        assert round(sum(re1.load(d)[BUDGET].ceilings[rk] for d in ("ask-10", "ask-20", "ask-30")), 2) == total
-    for d in ("ask-10", "ask-20", "ask-30"):
-        assert re1.load(d)[BUDGET].drive == 800.0 and re1.load(d)[BUDGET].scoped
-    # Transfer-day remaining in rank "2": 1000 - (150 + 50 + 100 + 50) = 650.
-    # Unconstrained from shares (333.34, 333.33, 333.33): 183.34, 233.33, 283.33 -> sum 700 -> scaled to 649.99 <= 650.
-    rems1 = {
-        d: round(spend.ceiling(s := re1.load(d), "2", 100.0) - spend.summary(s, 100.0)["dollars"], 2)
-        for d in ("ask-10", "ask-20", "ask-30")
-    }
-    assert rems1 == {"ask-10": 170.24, "ask-20": 216.66, "ask-30": 263.09}
-    assert sum(rems1.values()) <= 650.0
-    assert re1.load("archive")[BUDGET].ceilings == {"0": 0.0, "1": 0.0, "2": 0.0}
-    # Verify spend.stopped enforces single accounting (no double subtraction of $150 in ask-10)
-    sa = re1.load("ask-10")
-    probe = Run(id="run-probe", wait=OWNER, role="builder", about="ask-10", lane="lane-a", dollars=0.0)
-    assert spend.stopped(sa, probe, 100.0) is None
-    spent_out = sa.put(
-        Run(id="run-new", wait=None, role="builder", about="ask-10", lane="lane-a", dollars=170.24, finished=105.0)
-    )
-    assert spend.stopped(spent_out, probe, 105.0) == ("2", until(BUDGET))
-
-    # Part 2: Specific ask/lane limits without double subtraction + ordinary new-drive default (no shared ceiling clone)
-    cfg2 = {
-        "ceilings": {"0": 5000.0, "1": 3000.0, "2": 5000.0, "ask-10": 1200.0, "lane-b": 600.0},
-        "meta": 0.15,
-        "zone": "UTC",
-        "drive": 800.0,
-    }
-    work10 = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="w", needs={"node": "work"})
-    raise10 = Raise(
-        id="dec-5.ask-10",
-        wait=None,
-        ask="ask-10",
-        lane="lane-a",
-        doc={},
-        answer="Raise $200 today",
-        key="ask-10",
-        day="1970-01-01",
-        amount=200.0,
-        label="Raise $200 today",
-    )
-    runs2 = [
-        Run(id="run-w1", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=50.0, finished=100.0),
-        Run(id="run-b1", wait=None, role="builder", about="ask-20", lane="lane-b", dollars=150.0, finished=100.0),
-        Run(
-            id="run-b2",
-            wait=None,
-            role="owner",
-            about="lane-b",
-            lane="lane-b",
-            asks=frozenset({"ask-20", "ask-30"}),
-            dollars=50.0,
-            finished=100.0,
-        ),
-        Run(id="run-c1", wait=None, role="builder", about="ask-30", lane="lane-c", dollars=100.0, finished=100.0),
-    ]
-    leg2 = Log(tmp_path / "leg2.db")
-    leg2.persist(State(), b2 := State().put(*lanes1, *asks1, work10, raise10, *runs2), {}, full=True)
-    leg2.append(b2, 100.0, "budget.configured", BUDGET, cfg2)
-    st2 = log.DriveLog(tmp_path / "st2.db")
-    log.carry(leg2, st2, {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"}, at=100.0)
-
-    re2 = log.DriveLog(tmp_path / "st2.db")
-    s_a, s_b, s_c = re2.load("ask-10"), re2.load("ask-20"), re2.load("ask-30")
-    assert spend.ceiling(s_a, "ask-10", 100.0) - spend.summary(s_a, 100.0)["dollars"] == 1350.0
-    assert spend.ceiling(s_b, "2", 100.0) - spend.summary(s_b, 100.0)["dollars"] == 400.0
-    assert round(spend.ceiling(s_c, "2", 100.0) - spend.summary(s_c, 100.0)["dollars"], 2) == 1566.66
-    assert spend.ceiling(s_c, "2", 100.0) == 1666.66  # even share of $5000, NOT cloned $5000
-    # After UTC midnight, transfer-day specific limit and grant expire; plain allocated daily settings apply.
-    assert spend.ceiling(s_a, "ask-10", 86400.0) == 1200.0 and spend.ceiling(s_a, "2", 86400.0) == 1666.67
-    assert spend.ceiling(s_b, "2", 86400.0) == 1666.67 and spend.ceiling(s_c, "2", 86400.0) == 1666.66
-
-
-def test_carry_splits_daily_rank_ceilings_preserves_plan_limits_and_lifts_transfer_caps_at_midnight(
-    tmp_path: Path,
-) -> None:
+def test_carry_gives_each_drive_own_ceilings_and_meta_only_to_lane_meta(tmp_path: Path) -> None:
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
+    from ccu import ro
+
     la = ZoneInfo("America/Los_Angeles")
     at_transfer = datetime(2026, 12, 28, 23, 0, tzinfo=la).timestamp()
-    before_midnight = datetime(2026, 12, 28, 23, 59, tzinfo=la).timestamp()  # 2026-12-29 07:59 UTC (still Dec 28 LA)
+    before_midnight = datetime(2026, 12, 28, 23, 59, tzinfo=la).timestamp()  # after UTC midnight, still Dec 28 LA
     after_midnight = datetime(2026, 12, 29, 0, 0, tzinfo=la).timestamp()
 
     cfg = {
-        "ceilings": {"0": 100.0, "1": 200.0, "2": 100.0},
-        "meta": 0.15,
-        "meta_base": 50.0,
+        "ceilings": {"0": 410.0, "1": 290.0, "2": 170.0, "ask-10": 310.0},
+        "meta": 0.25,
+        "meta_base": 65.0,
         "zone": "America/Los_Angeles",
-        "drive": 80.0,
+        "drive": 230.0,
     }
-    lanes = [Lane(id=f"lane-{c}", wait=None, channel=f"C{c}") for c in ("a", "b", "c", "closed")]
+    lanes = [
+        Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10", "ask-11"})),
+        Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"})),
+        Lane(id="lane-c", wait=None, channel="Cc", asks=frozenset({"ask-30"})),
+        Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
+        Lane(id="lane-closed", wait=None, channel="Cx"),
+    ]
     asks = [
         Ask(id="ask-10", wait=OWNER, words="plan a", source="Ca/1", lane="lane-a"),
-        Ask(id="ask-20", wait=OWNER, words="b", source="Cb/1", lane="lane-b"),
+        Ask(id="ask-11", wait=OWNER, words="regular a", source="Ca/2", lane="lane-a"),
+        Ask(id="ask-20", wait=OWNER, words="ordinary b", source="Cb/1", lane="lane-b"),
         Ask(id="ask-30", wait=OWNER, words="paused c", source="Cc/1", lane="lane-c"),
-        Ask(id="ask-40", wait=None, words="closed", source="Cd/1", lane="lane-closed"),
+        Ask(id="ask-40", wait=OWNER, words="meta drive", source="Cm/1", lane=META),
+        Ask(id="ask-90", wait=None, words="closed", source="Cx/1", lane="lane-closed"),
     ]
     work10 = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="w", needs={"node": "work"})
-    grant2 = Raise(
-        id="dec-7.2",
-        wait=None,
-        ask="ask-10",
-        lane="lane-a",
-        doc={},
-        answer="Raise $10 today",
-        key="2",
-        day="2026-12-28",
-        amount=10.0,
-        label="Raise $10 today",
-    )
-    def done(id: str, about: str, lane: str, dollars: float, ts: float) -> Run:
-        return Run(id=id, wait=None, role="builder", about=about, lane=lane, dollars=dollars, finished=ts)
+    def grant(id: str, ask: str, lane: str, key: str, amount: float) -> Raise:
+        lbl = f"Raise ${amount:.0f} today"
+        return Raise(
+            id=id,
+            wait=None,
+            ask=ask,
+            lane=lane,
+            doc={},
+            answer=lbl,
+            key=key,
+            day="2026-12-28",
+            amount=amount,
+            label=lbl,
+        )
 
+    grants = [
+        grant("dec-5.ask-10", "ask-10", "lane-a", "ask-10", 40.0),
+        grant("dec-6.2", "ask-20", "lane-b", "2", 30.0),
+        grant("dec-7.meta", "ask-40", META, "meta", 15.0),
+    ]
+
+    def done(id: str, about: str, lane: str, dollars: float, ts: float, **kw: Any) -> Run:
+        return Run(id=id, wait=None, role="builder", about=about, lane=lane, dollars=dollars, finished=ts, **kw)
+
+    cross = Run(
+        id="run-x",
+        wait=None,
+        role="owner",
+        about="lane-a",
+        lane="lane-a",
+        asks=frozenset({"ask-10", "ask-20"}),
+        dollars=15.0,
+        finished=at_transfer,
+    )
     runs = [
-        done("run-a1", "task-10.w", "lane-a", 10.0, at_transfer),
-        done("run-b1", "ask-20", "lane-b", 60.0, at_transfer),
-        done("run-old", "ask-40", "lane-closed", 10.0, at_transfer),
+        done("run-a1", "task-10.w", "lane-a", 180.0, at_transfer),
+        done("run-a2", "ask-11", "lane-a", 25.0, at_transfer),
+        done("run-b1", "ask-20", "lane-b", 155.0, at_transfer),
+        done("run-m1", "ask-40", META, 45.0, at_transfer),
+        cross,
+        done("run-old", "ask-90", "lane-closed", 120.0, at_transfer),
     ]
     legacy = Log(tmp_path / "log.db")
-    base = State().put(*lanes, *asks, work10, grant2, *runs)
+    base = State().put(*lanes, *asks, work10, *grants, *runs)
     legacy.persist(State(), base, {}, full=True)
     legacy.append(base, at_transfer, "budget.configured", BUDGET, cfg)
 
-    mapping = {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"}
-    store = log.DriveLog(tmp_path / "drives.db")
-    store_rev = log.DriveLog(tmp_path / "drives-rev.db")
-    log.carry(legacy, store, mapping, paused={"ask-30"}, at=at_transfer)
-    log.carry(legacy, store_rev, dict(reversed(mapping.items())), paused={"ask-30"}, at=at_transfer)
-
-    reopened = log.DriveLog(tmp_path / "drives.db")
-    rev = log.DriveLog(tmp_path / "drives-rev.db")
-    assert reopened.paused("ask-30") and not reopened.paused("ask-10") and not reopened.paused("ask-20")
-    # Every rank (including unused ranks 0 & 1 and paused drive ask-30) splits evenly with deterministic residual cents.
-    expected_shares = {
-        "ask-10": (33.34, 66.67, 33.34, 16.67),
-        "ask-20": (33.33, 66.67, 33.33, 16.67),
-        "ask-30": (33.33, 66.66, 33.33, 16.66),
+    mapping = {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30", META: "ask-40"}
+    db_path, rev_path = tmp_path / "drives.db", tmp_path / "rev.db"
+    rep = log.carry(legacy, log.DriveLog(db_path), mapping, paused={"ask-30"}, at=at_transfer)
+    rep_rev = log.carry(
+        legacy, log.DriveLog(rev_path), dict(reversed(mapping.items())), paused={"ask-30"}, at=at_transfer
+    )
+    assert rep.charges == rep_rev.charges == {
+        "legacy_cents": 54000,
+        "drives_cents": 40500,
+        "archive_cents": 13500,
+        "total_cents": 54000,
+        "by_drive_cents": {"ask-10": 20500, "ask-20": 15500, "ask-30": 0, "ask-40": 4500},
     }
-    for d, (c0, c1, c2, mb) in expected_shares.items():
+    daily = {"0": 410.0, "1": 290.0, "2": 170.0}
+    assert rep.budgets == rep_rev.budgets == {
+        "day": "2026-12-28",
+        "drives": {
+            "ask-10": {"daily": daily, "ranks": {"0": 410.0, "1": 290.0, "2": 145.0}, "work": {"ask-10": 170.0}},
+            "ask-20": {"daily": daily, "ranks": {"0": 410.0, "1": 290.0, "2": 45.0}, "work": {}},
+            "ask-30": {"daily": daily, "ranks": {"0": 410.0, "1": 290.0, "2": 170.0}, "work": {}},
+            "ask-40": {"daily": daily, "ranks": {"0": 410.0, "1": 290.0, "2": 125.0}, "work": {}, "meta": 35.0},
+        },
+    }
+
+    reopened, rev = log.DriveLog(db_path), log.DriveLog(rev_path)
+    assert reopened.paused("ask-30") and reopened.load("archive")[BUDGET].ceilings == {"0": 0.0, "1": 0.0, "2": 0.0}
+    assert reopened.load("archive")[BUDGET].meta == 0.0 and reopened.load("archive")[BUDGET].meta_base is None
+    for d in ("ask-10", "ask-20", "ask-30", "ask-40"):
         b_d = reopened.load(d)[BUDGET]
         assert b_d == rev.load(d)[BUDGET]
-        assert (b_d.ceilings["0"], b_d.ceilings["1"], b_d.ceilings["2"], b_d.meta_base) == (c0, c1, c2, mb)
-        assert b_d.drive == 80.0 and b_d.scoped
+        assert (b_d.ceilings["0"], b_d.ceilings["1"], b_d.ceilings["2"]) == (410.0, 290.0, 170.0)
+        assert b_d.drive == 230.0 and b_d.scoped
+        assert (b_d.meta, b_d.meta_base) == ((0.25, 65.0) if d == "ask-40" else (0.0, None))
+    assert reopened.load("ask-10")[BUDGET].ceilings["ask-10"] == 310.0
 
-    # Before local Pacific midnight (even after UTC midnight): constrained to legacy rank-2 remainder ($110 - $70).
-    s_a, s_b, s_c = reopened.load("ask-10"), reopened.load("ask-20"), reopened.load("ask-30")
-    rem_before = {
-        d: max(0.0, round(spend.ceiling(s, "2", before_midnight) - spend.summary(s, before_midnight)["dollars"], 2))
-        for d, s in (("ask-10", s_a), ("ask-20", s_b), ("ask-30", s_c))
+    # CLI, dashboard, and writer agree on every drive before and after Pacific midnight across reopen.
+    base_caps = {"incident": [0.0, 410.0], "priority": [0.0, 290.0]}
+    want_before = {
+        "ask-10": base_caps | {"other": [25.0, 170.0], "drive plan a (ask-10)": [180.0, 350.0]},
+        "ask-20": base_caps | {"other": [155.0, 200.0]},
+        "ask-30": base_caps | {"other": [0.0, 170.0]},
+        "ask-40": base_caps | {"other": [45.0, 170.0], "meta": [45.0, 80.0]},
     }
-    assert rem_before == {"ask-10": 20.0, "ask-20": 0.0, "ask-30": 19.99}
-    assert sum(rem_before.values()) <= 40.0
-    # Effective spending checks before midnight: existing plan ask-10 stops at $20 more ($30 total), not $80 or $33.34.
-    probe_a = Run(id="run-pa", wait=OWNER, role="builder", about="task-10.w", lane="lane-a")
-    assert spend.stopped(s_a, probe_a, before_midnight) is None
-    assert (
-        spend.stopped(
-            s_a.put(done("run-a2", "task-10.w", "lane-a", 19.99, before_midnight)), probe_a, before_midnight
-        )
-        is None
-    )
-    assert spend.stopped(
-        s_a.put(done("run-a2", "task-10.w", "lane-a", 20.0, before_midnight)), probe_a, before_midnight
-    ) == ("2", until(BUDGET))
-    # ask-20 already spent $60 (> share) -> immediately blocked before midnight.
-    probe_b = Run(id="run-pb", wait=OWNER, role="builder", about="ask-20", lane="lane-b")
-    assert spend.stopped(s_b, probe_b, before_midnight) == ("2", until(BUDGET))
-    # Unused ranks 0 and 1 are live (not zeroed) before midnight and enforce their exact allocated shares.
-    for rk, lid, aid, cap in ((0, "lane-inc", "ask-inc", 33.34), (1, "lane-pri", "ask-pri", 66.67)):
-        probe_r = Run(id=f"run-p{rk}", wait=OWNER, role="builder", about=aid, lane=lid, held={})
-        s_r = s_a.put(
-            Lane(id=lid, wait=None, channel=f"C{rk}", rank=rk),
-            Ask(id=aid, wait=OWNER, words=f"r{rk}", source=f"C{rk}/1", lane=lid),
-            probe_r,
-        )
-        assert (
-            spend.stopped(
-                s_r.put(done(f"run-r{rk}", aid, lid, round(cap - 0.01, 2), before_midnight)), probe_r, before_midnight
-            )
-            is None
-        )
-        assert spend.stopped(
-            s_r.put(done(f"run-r{rk}", aid, lid, cap, before_midnight)), probe_r, before_midnight
-        ) == (str(rk), until(BUDGET))
+    want_after = {
+        "ask-10": base_caps | {"other": [0.0, 170.0], "drive plan a (ask-10)": [0.0, 310.0]},
+        "ask-20": base_caps | {"other": [0.0, 170.0]},
+        "ask-30": base_caps | {"other": [0.0, 170.0]},
+        "ask-40": base_caps | {"other": [0.0, 170.0], "meta": [0.0, 65.0]},
+    }
+    ro_store = log.DriveLog(db_path, readonly=True)
+    for d in ("ask-10", "ask-20", "ask-30", "ask-40"):
+        s_d, sl = reopened.load(d), ro_store.of(d)
+        for ts, expected in ((before_midnight, want_before[d]), (after_midnight, want_after[d])):
+            assert spend.summary(s_d, ts)["ceilings"] == expected
+            assert ro.read_request(db_path, "spend", "", {}, now=ts, drive=d)["ceilings"] == expected
+            with sl.snapshot() as seq_n:
+                assert web._load_project(sl, seq_n, ts, d, isolated=True)["cost"]["ceilings"] == expected
+        if d != "ask-40":
+            assert spend.ceiling(s_d, "meta", before_midnight) == 0.0
+            assert spend.ceiling(s_d, "meta", after_midnight) == 0.0
+    s_a, s_b, s_m = reopened.load("ask-10"), reopened.load("ask-20"), reopened.load("ask-40")
+    for ts in (before_midnight, after_midnight):
+        got = ro.read_request(db_path, "spend", "ask-10", {}, now=ts, drive="ask-10")
+        assert got == spend.scoped(s_a, "ask-10", ts)
+    ro_store.db.close()
 
-    # After local Pacific midnight across reopen (even without wake): plain daily amounts apply; drive caps plans.
-    again = log.DriveLog(tmp_path / "drives.db")
-    for d, (c0, c1, c2, mb) in expected_shares.items():
-        s_d = again.load(d)
-        assert (spend.ceiling(s_d, "0", after_midnight), spend.ceiling(s_d, "1", after_midnight)) == (c0, c1)
-        assert (spend.ceiling(s_d, "2", after_midnight), spend.ceiling(s_d, "meta", after_midnight)) == (c2, mb)
-    sa2, sb2 = again.load("ask-10"), again.load("ask-20")
-    assert spend.ceiling(sa2, "ask-10", after_midnight) == 80.0
-    assert (
-        spend.stopped(
-            sa2.put(done("run-a3", "task-10.w", "lane-a", 33.33, after_midnight)), probe_a, after_midnight
-        )
-        is None
-    )
-    assert spend.stopped(
-        sa2.put(done("run-a3", "task-10.w", "lane-a", 33.34, after_midnight)), probe_a, after_midnight
-    ) == ("2", until(BUDGET))
+    # Admission before Pacific midnight: plans use own limits, grants stay single, meta only on lane-meta.
+    def check_limit(st: State, about: str, lid: str, rem: float, key: str, ts: float) -> None:
+        probe = Run(id=f"run-p-{key}", wait=OWNER, role="builder", about=about, lane=lid)
+        assert spend.stopped(st.put(done(f"run-u-{key}", about, lid, round(rem - 0.01, 2), ts)), probe, ts) is None
+        assert spend.stopped(st.put(done(f"run-u-{key}", about, lid, rem, ts)), probe, ts) == (key, until(BUDGET))
 
-    # New plan on ask-20 keeps distinct $80 per-plan ceiling, constrained by $33.33 daily drive share until edited up.
+    check_limit(s_a, "task-10.w", "lane-a", 170.0, "ask-10", before_midnight)
+    check_limit(s_a, "ask-11", "lane-a", 145.0, "2", before_midnight)
+    check_limit(s_b, "ask-20", "lane-b", 45.0, "2", before_midnight)
+    check_limit(s_m, "ask-40", META, 35.0, "meta", before_midnight)
+    for rk, lid, aid, cap in ((0, "lane-inc", "ask-inc", 410.0), (1, "lane-pri", "ask-pri", 290.0)):
+        ln_r = Lane(id=lid, wait=None, channel=f"C{rk}", rank=rk)
+        ask_r = Ask(id=aid, wait=OWNER, words=f"r{rk}", source=f"C{rk}/1", lane=lid)
+        check_limit(s_a.put(ln_r, ask_r), aid, lid, cap, str(rk), before_midnight)
+
+    # After Pacific midnight: new plan on ask-20 uses drive=230 (> ordinary 170); local edit adds no meta elsewhere.
+    again = log.DriveLog(db_path)
     new_ask = Ask(id="ask-99", wait=OWNER, words="new plan", source="Cb/99", lane="lane-b")
     new_work = Task(id="task-99.w", wait=None, ask="ask-99", lane="lane-b", brief="w", needs={"node": "work"})
-    sb_new = sb2.put(new_ask, new_work)
-    probe_new = Run(id="run-p99", wait=OWNER, role="builder", about="task-99.w", lane="lane-b")
-    assert spend.ceiling(sb_new, "ask-99", after_midnight) == 80.0
-    assert spend.stopped(
-        sb_new.put(done("run-n1", "task-99.w", "lane-b", 33.32, after_midnight)), probe_new, after_midnight
-    ) is None
-    assert spend.stopped(
-        sb_new.put(done("run-n1", "task-99.w", "lane-b", 33.33, after_midnight)), probe_new, after_midnight
-    ) == ("2", until(BUDGET))
+    check_limit(again.load("ask-20").put(new_ask, new_work), "task-99.w", "lane-b", 230.0, "ask-99", after_midnight)
 
-    # Ordinary editable budget.configured lifts rank-2 share to $120 while preserving distinct $80 per-plan ceiling.
-    edited, _ = again.append(
-        "ask-20",
-        sb_new,
-        after_midnight,
-        "budget.configured",
-        BUDGET,
-        {"ceilings": {"0": 33.33, "1": 66.67, "2": 120.0}, "meta": 0.15, "zone": "America/Los_Angeles", "drive": 80.0},
+    edit_b = {
+        "ceilings": {"0": 410.0, "1": 290.0, "2": 260.0},
+        "meta": 0.25,
+        "meta_base": 65.0,
+        "zone": "America/Los_Angeles",
+        "drive": 230.0,
+    }
+    edited, _ = again.append("ask-20", again.load("ask-20"), after_midnight, "budget.configured", BUDGET, edit_b)
+    assert edited[BUDGET].scoped and edited[BUDGET].ceilings["2"] == 260.0 and META not in edited.subjects
+    assert edited[BUDGET].meta == 0.0 and edited[BUDGET].meta_base is None
+    assert spend.ceiling(edited, "meta", after_midnight) == 0.0
+    assert "meta" not in spend.summary(edited, after_midnight)["ceilings"]
+    assert again.load("ask-10")[BUDGET].ceilings["2"] == 170.0 and again.load("ask-30")[BUDGET].ceilings["2"] == 170.0
+
+    edit_m = {"ceilings": daily, "meta": 0.25, "zone": "America/Los_Angeles", "drive": 230.0}
+    edited_m, _ = again.append("ask-40", again.load("ask-40"), after_midnight, "budget.configured", BUDGET, edit_m)
+    assert spend.ceiling(edited_m, "meta", after_midnight) == 42.5
+    ro_m = ro.read_request(db_path, "spend", "", {}, now=after_midnight, drive="ask-40")
+    assert ro_m["ceilings"]["meta"] == [0.0, 42.5]
+
+    woke, _ = again.append(
+        "ask-10", again.load("ask-10"), after_midnight, "deadline.fired", BUDGET, {"deadline": after_midnight}
     )
-    assert edited[BUDGET].scoped and edited[BUDGET].drive == 80.0 and edited[BUDGET].ceilings["2"] == 120.0
-    assert spend.stopped(
-        edited.put(done("run-n2", "task-99.w", "lane-b", 79.99, after_midnight)), probe_new, after_midnight
-    ) is None
-    assert spend.stopped(
-        edited.put(done("run-n2", "task-99.w", "lane-b", 80.0, after_midnight)), probe_new, after_midnight
-    ) == ("ask-99", until(BUDGET))
-
-    # Midnight deadline wake prunes expired transfer-day caps and survives reopen cleanly.
-    woke, _ = again.append("ask-10", sa2, after_midnight, "deadline.fired", BUDGET, {"deadline": after_midnight})
-    assert woke[BUDGET].day_ceilings == {}
-    assert log.DriveLog(tmp_path / "drives.db").load("ask-10")[BUDGET].day_ceilings == {}
+    assert woke[BUDGET].wait.deadline == spend.bounds(after_midnight, "America/Los_Angeles")[1]
+    assert log.DriveLog(db_path).load("ask-10")[BUDGET].wait.deadline == woke[BUDGET].wait.deadline
 
 
 def test_carry_routes_earned_defect_pending_start_through_reopen_on_mapped_meta_lane(tmp_path: Path) -> None:
@@ -2775,8 +2692,8 @@ def test_carry_reconciles_charge_report_subtotals_without_altering_charges_or_li
     for rid, (aid, _, usd) in dollars.items():
         drv = "archive" if aid == "ask-50" else aid
         assert store1.load(drv)[rid].dollars == usd
-    assert rep1.budgets["drives"]["ask-10"]["ranks"]["2"] == 24.99
-    assert spend.ceiling(store1.load("ask-10"), "2", 100.0) == 24.9951
+    assert rep1.budgets["drives"]["ask-10"]["ranks"]["2"] == 99.9949
+    assert spend.ceiling(store1.load("ask-10"), "2", 100.0) == 100.0
 
     # Also verify drives + archive half-cent tie reconciles to exact total
     leg_tie = Log(tmp_path / "tie.db")

@@ -424,21 +424,35 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     assert "remote run" in ro.read_request(drives_db, "show", "ask-10", {"run": "run-11"}, drive="ask-10")["refused"]
     assert ro.read_request(drives_db, "show", "ask-10", {"run": "run-11"}, local=False, drive="ask-10")["id"] == "ask-10"
 
-    # Direct CLI & dashboard spend reads match writer transfer-day adjustments and local Pacific midnight expiry.
-    s_a = reopened.load("ask-10")
+    # Direct CLI & dashboard spend reads match writer own ceilings, no meta fallback, and local Pacific midnight reset.
+    s_a, s_b = reopened.load("ask-10"), reopened.load("ask-20")
     ro_before = ro.read_request(drives_db, "spend", "", {}, now=before_mid, drive="ask-10")
     ro_after = ro.read_request(drives_db, "spend", "", {}, now=after_mid, drive="ask-10")
-    assert ro_before["ceilings"] == spend.summary(s_a, before_mid)["ceilings"]
+    ro_b_before = ro.read_request(drives_db, "spend", "", {}, now=before_mid, drive="ask-20")
+    ro_b_after = ro.read_request(drives_db, "spend", "", {}, now=after_mid, drive="ask-20")
+    assert ro_before["ceilings"] == spend.summary(s_a, before_mid)["ceilings"] == {
+        "incident": [0.0, 100.0], "priority": [0.0, 200.0], "other": [10.0, 100.0],
+    }
     assert ro_after["ceilings"] == spend.summary(s_a, after_mid)["ceilings"]
-    assert ro_before["ceilings"]["other"][1] < ro_after["ceilings"]["other"][1]
+    assert spend.ceiling(s_a, "meta", before_mid) == 0.0 and "meta" not in ro_before["ceilings"]
+    assert ro_b_before["ceilings"] == spend.summary(s_b, before_mid)["ceilings"] == {
+        "incident": [0.0, 100.0], "priority": [0.0, 200.0], "other": [60.0, 100.0],
+    }
+    assert ro_b_after["ceilings"] == spend.summary(s_b, after_mid)["ceilings"] == {
+        "incident": [0.0, 100.0], "priority": [0.0, 200.0], "other": [0.0, 100.0],
+    }
     assert ro.read_request(drives_db, "spend", "ask-10", {}, now=before_mid, drive="ask-10") == spend.scoped(s_a, "ask-10", before_mid)
     assert ro.read_request(drives_db, "spend", "ask-10", {}, now=after_mid, drive="ask-10") == spend.scoped(s_a, "ask-10", after_mid)
     ro_store = log.DriveLog(drives_db, readonly=True)
     try:
-        sl = ro_store.of("ask-10")
+        sl, sl_b = ro_store.of("ask-10"), ro_store.of("ask-20")
         with sl.snapshot() as seq_n:
             assert web._load_project(sl, seq_n, before_mid, "ask-10", isolated=True)["cost"]["ceilings"] == ro_before["ceilings"]
             assert web._load_project(sl, seq_n, after_mid, "ask-10", isolated=True)["cost"]["ceilings"] == ro_after["ceilings"]
+        with sl_b.snapshot() as seq_n:
+            got_b_before = web._load_project(sl_b, seq_n, before_mid, "ask-20", isolated=True)["cost"]["ceilings"]
+            got_b_after = web._load_project(sl_b, seq_n, after_mid, "ask-20", isolated=True)["cost"]["ceilings"]
+            assert got_b_before == ro_b_before["ceilings"] and got_b_after == ro_b_after["ceilings"]
         # Verify drive_work_rows uses indexed selection (subjects_work) and show LANE --list uses indexed selection.
         traced: list[str] = []
         ro_store.db.set_trace_callback(traced.append)
