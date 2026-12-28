@@ -399,17 +399,26 @@ async def inherited_env(
     return env
 
 
+async def anthropic_key() -> dict[str, str]:
+    k = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    return {"ANTHROPIC_API_KEY": k} if k else {}
+
+
 async def pi_secrets(role: str, profile: Mapping[str, Any], lane_model: str | None) -> dict[str, str]:
     await remember_secrets()
+    prov = pi.resolve_model(role, profile, lane_model)[0]
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
-    allow |= {"OPENAI_API_KEY"} if pi.resolve_model(role, profile, lane_model)[0] == "openai" else set()
-    names = config.settings()["secrets"].keys() - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
-    return {k: v for k in sorted(names) if (v := os.environ.get(k))}
+    allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
+    names = (config.settings()["secrets"].keys() | allow) - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
+    out = {k: v for k in sorted(names) if (v := os.environ.get(k))}
+    return out | (await anthropic_key() if prov == "anthropic" else {})
 
 
 async def environment(run: str, role: str, *, verify: bool = False, lane_model: str | None = None) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
-    extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
+    is_pi = pi.is_pi(role, profile, lane_model)
+    is_codex = not is_pi and codex.is_codex(profile["model"])
+    extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if is_codex else {}
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
@@ -421,14 +430,16 @@ async def environment(run: str, role: str, *, verify: bool = False, lane_model: 
         "CAPT_HOOK_PACKS": packs,
     }
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
-    allow |= {"OPENAI_API_KEY"} if codex.is_codex(profile["model"]) else set()
-    if pi.is_pi(role, profile, lane_model):
+    if is_pi:
         if not pi.is_resident(role, profile, lane_model):
             verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
             agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
             extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
-        allow |= {"OPENAI_API_KEY"} if pi.resolve_model(role, profile, lane_model)[0] == "openai" else set()
-        extra |= PROFILES["pi"].get("env", {})
+        prov = pi.resolve_model(role, profile, lane_model)[0]
+        allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
+        extra |= (await anthropic_key() if prov == "anthropic" else {}) | PROFILES["pi"].get("env", {})
+    elif is_codex:
+        allow |= {"OPENAI_API_KEY"}
     return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, allow=allow, verify=verify)
 
 
@@ -1227,20 +1238,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             pi_env, env_file = {}, ""
             if is_pi and not gate.exists() and not (found and found["step"]):
-                verbs = () if owner else profile.get("verbs", ("show", "problem", "tell"))
                 secrets = await pi_secrets(role, profile, picked)
-                payload = pi.remote_prepare(
-                    role, profile, verbs, secrets=secrets, env_file=f"/dev/shm/{head['step']}.env"
-                )
+                payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=f"/dev/shm/{head['step']}.env")
                 prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                 got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                exts = got["extensions"]
                 argv, lead = command(
-                    role, resume, False, picked, rules, root=root, fork=fork, effort=effort, extensions=exts
+                    role, resume, False, picked, rules, root=root, fork=fork, effort=effort, extensions=got["extensions"]
                 )
-                pi_env = pi.remote_env()
+                pi_env = PROFILES["pi"].get("env", {})
                 extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"], "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
-                env_file = got["env_file"]
+                env_file = payload["env_file"]
             all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
             env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
             load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
