@@ -1909,11 +1909,18 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
         db.submit("lane.asked", "lane-b", {"text": "B"})
         ask_b = f"ask-{db.state.seq}"
+        for dm in (da, db):
+            for r in list(dm.state.live(Run)):
+                dm.submit("run.ended", r.id, {"outcome": "ok"})
+
+        async def drain_all() -> None:
+            while tasks := [t for d in drives.daemons.values() for t in list(d.running)]:
+                await asyncio.gather(*tasks)
 
         # 1. Agent caps remain lane-specific: remote builders on both drives run without hitting local/job limits.
         da.submit("task", ask_a, {"brief": "rem a", "role": "builder"})
         db.submit("task", ask_b, {"brief": "rem b", "role": "builder"})
-        await asyncio.sleep(0.02)
+        await drain_all()
         assert sum(1 for _, _, role in started if role == "builder") == 2
 
         # 2. Local pool fairness: Drive A takes 2 local slots + queues 1; Drive B queues 1 -> Drive A frees 1 -> Drive B wins!
@@ -1925,7 +1932,8 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         ra3 = f"run-{da.state.seq}"
         db.submit("task", ask_b, {"brief": "loc b1", "role": "find"})
         rb1 = f"run-{db.state.seq}"
-        await asyncio.sleep(0.02)
+        await drain_all()
+        assert da.state[ra1].held is None and da.state[ra2].held is None
         assert da.state[ra3].held is not None and db.state[rb1].held is not None
         # Counts-only isolation: no foreign IDs in Drive B's wait or projection caps.
         assert not (db.state[rb1].wait.until & {ra1, ra2, "drive-a"})
@@ -1941,7 +1949,7 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         assert "drive-a" not in proj_json and ra1 not in proj_json
 
         da.submit("run.ended", ra1, {"outcome": "ok"})
-        await asyncio.sleep(0.02)
+        await drain_all()
         assert db.state[rb1].held is None and da.state[ra3].held is not None
 
         # 3. Job pool fairness (separate from local!): Drive A takes 2 box jobs + queues 1; Drive B queues 1 -> Drive B wins!
@@ -1950,14 +1958,16 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         da.submit("task", ask_a, {"brief": "job a2", "role": "job", "needs": {"command": "echo 2", "host": "box"}})
         ja2 = f"run-{da.state.seq}"
         da.submit("task", ask_a, {"brief": "job a3", "role": "job", "needs": {"command": "echo 3", "host": "box"}})
+        ja3_task = f"task-{da.state.seq}"
         db.submit("task", ask_b, {"brief": "job b1", "role": "job", "needs": {"command": "echo b", "host": "box"}})
         jb1 = f"run-{db.state.seq}"
-        await asyncio.sleep(0.02)
+        await drain_all()
+        assert da.state[ja1].held is None and da.state[ja2].held is None
         assert db.state[jb1].held is not None and not (db.state[jb1].wait.until & {ja1, ja2, "drive-a"})
         da.submit("run.ended", ja1, {"outcome": "ok"})
-        while tasks := [t for d in drives.daemons.values() for t in list(d.running)]:
-            await asyncio.gather(*tasks)
+        await drain_all()
         assert db.state[jb1].held is None
+        assert not any(r.about == ja3_task and r.held is None for r in da.state.live(Run))
     finally:
         for dm in drives.daemons.values():
             if dm.timer:
