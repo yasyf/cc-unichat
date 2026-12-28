@@ -42,10 +42,14 @@ def _card_block(blk: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
 def card_blocks(raw: Any) -> list[dict[str, Any]]:
     return [_card_block(b, f) for b in _seq(_unwrap(raw)) if isinstance(b, dict) and (f := CARD_FIELDS.get(b.get("kind")))]
 
-def page_content(raw: Any) -> tuple[list[dict[str, Any]], str | None]:
+def page_content(raw: Any) -> tuple[list[dict[str, Any]], str | None, dict[str, str] | None]:
     page = _unwrap(raw)
+    if not isinstance(page, dict):
+        return [], None, None
     head = page.get("head") if isinstance(page.get("head"), dict) else {}
-    return _seq(page.get("blocks")), _txt(head.get("summary")) or None
+    raw_glance = head.get("glance")
+    glance = {k: v for k in ("status", "next") if isinstance(raw_glance, dict) and (v := _txt(raw_glance.get(k)))} or None
+    return _seq(page.get("blocks")), _txt(head.get("summary")) or None, glance
 
 def _cell(val: Any) -> str:
     raw = val.get("text") if isinstance(val, dict) else val

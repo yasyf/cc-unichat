@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from .preview_page import PAGE_ID_RE, REF, card_blocks, page_content
+from .preview_progress import PATH_RE, RAW_ID_RE
 
 _SEQ_SQL = "SELECT value FROM state WHERE key = 'seq'"
 _SUB_SQL = "SELECT id, kind, data FROM subjects WHERE kind IN ('Ask', 'Decision') ORDER BY rowid"
-_PAGE_SQL = "SELECT id FROM subjects WHERE kind = 'Page'"
+_PAGE_SQL = "SELECT id, json_extract(data, '$.title') FROM subjects WHERE kind = 'Page'"
+_LANE_SQL = "SELECT id, json_extract(data, '$.title'), json_extract(data, '$.context') FROM subjects WHERE kind = 'Lane'"
 _POST_SQL = "SELECT json_extract(data, '$.about'), MIN(json_extract(data, '$.at')) FROM subjects WHERE kind = 'Post' GROUP BY 1"
 _NAME_CHARS = 60
 _OPEN_PAGE_SQL = (
@@ -49,11 +51,47 @@ def _norm_label(value: str) -> str:
     return " ".join(value.strip().strip("`*_").split()).casefold()
 
 
-def _name(data: dict[str, Any]) -> str:
-    if len(text := " ".join((_text(data.get("title")) or _text(data.get("deliverable")) or "Untitled drive").split())) <= _NAME_CHARS:
+def _short_authored(value: Any) -> str | None:
+    raw = _text(value)
+    if raw is None or "\n" in raw or "\r" in raw:
+        return None
+    text = " ".join(REF.sub(r"\2", raw).split())
+    return None if not text or len(text) > _NAME_CHARS or text.endswith(("…", "...")) or RAW_ID_RE.search(text) or PATH_RE.search(text) else text
+
+
+def _human_slug(value: Any) -> str | None:
+    slug = _text(value)
+    if slug is None or slug in ("main", "meta") or slug.startswith("lane-") or RAW_ID_RE.search(slug) or not any(c.isalpha() for c in slug):
+        return None
+    label = " ".join(slug.replace("-", " ").replace("_", " ").split())
+    return (label[:1].upper() + label[1:] if label.islower() else label) if label and len(label) <= _NAME_CHARS else None
+
+
+def _shorten(value: Any) -> str | None:
+    raw = _text(value)
+    text = " ".join(next((line.strip() for line in REF.sub(r"\2", raw).splitlines() if line.strip()), "").split()) if raw else ""
+    if not text or RAW_ID_RE.fullmatch(text):
+        return None
+    if len(text) <= _NAME_CHARS:
         return text
     head = text[: _NAME_CHARS - 1]
-    return (head.rsplit(" ", 1)[0] if " " in head else head) + "…"
+    return (head.rsplit(" ", 1)[0] if " " in head else head).rstrip(" ,;:-—") + "…"
+
+
+def _name(sid: str, data: dict[str, Any], page_titles: dict[str, str], lane_info: dict[str, tuple[str | None, str | None]]) -> str:
+    lane = data.get("lane") if isinstance(data.get("lane"), str) else None
+    lane_title, lane_ctx = lane_info.get(lane, (None, None)) if lane else (None, None)
+    if data.get("title_digest") == "manual" and (manual := _shorten(data.get("title"))):
+        return manual
+    project = None if isinstance(p := data.get("project"), str) and p.startswith("lane-") else p
+    ctx_slug = lane_ctx.partition(":")[2].strip("/").rsplit("/", 1)[-1] if isinstance(lane_ctx, str) and ":" in lane_ctx else None
+    cands = (
+        _short_authored(data.get("title")), _short_authored(page_titles.get(f"page-{sid}")),
+        _short_authored(page_titles.get(f"page-{lane}")) if lane else None, _short_authored(lane_title),
+        _short_authored(project), _short_authored(data.get("deliverable")),
+        _human_slug(ctx_slug), _human_slug(lane), _shorten(data.get("title")), _shorten(data.get("deliverable")),
+    )
+    return next((c for c in cands if c), "Untitled drive")
 
 
 def _revision(title: str, options: list[str]) -> str:
@@ -155,15 +193,15 @@ def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str], page: dic
     options, recommended, explanation, reason, consequences, tables = _extract_card(doc)
     page_id = f"page-{sid}"
     page_url = f"/api/pages/{page_id}" if page_id in page_ids else None
-    card_doc, (page_doc, story) = card_blocks(doc.get("blocks")), page_content(page)
-    targets = REF.findall(json.dumps([card_doc, page_doc, story], ensure_ascii=False))
+    card_doc, (page_doc, story, glance) = card_blocks(doc.get("blocks")), page_content(page)
+    targets = REF.findall(json.dumps([card_doc, page_doc, story, glance], ensure_ascii=False))
     return {
         "id": sid, "title": title, "since": None if since is None else int(since), "options": options,
         "recommended": recommended, "blockers": [], "bundle": None,
         "revision": _revision(title, options),
         "explanation": explanation, "reason": reason,
         "consequences": consequences, "tables": tables, "page_url": page_url,
-        "story": story, "card_blocks": card_doc, "page_blocks": page_doc, "links": {t: _href(t, page_ids) for t, _ in targets},
+        "story": story, "glance": glance, "card_blocks": card_doc, "page_blocks": page_doc, "links": {t: _href(t, page_ids) for t, _ in targets},
     }
 
 
@@ -184,6 +222,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         seq_row = conn.execute(_SEQ_SQL).fetchone()
         rows = conn.execute(_SUB_SQL).fetchall()
         page_rows = conn.execute(_PAGE_SQL).fetchall()
+        lane_rows = conn.execute(_LANE_SQL).fetchall()
         open_pages = conn.execute(_OPEN_PAGE_SQL).fetchall()
         first_post = dict(conn.execute(_POST_SQL).fetchall())
         run_rows = query_running(conn)
@@ -199,8 +238,11 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
     source_seq = 0 if seq_row is None else json.loads(seq_row[0])
     if type(source_seq) is not int:
         raise ValueError("state seq must be a JSON integer")
-    page_ids = {row[0] for row in page_rows if isinstance(row[0], str)}
+    page_ids = {pid for pid, _ in page_rows if isinstance(pid, str)}
+    page_titles = {pid: title for pid, title in page_rows if isinstance(pid, str) and isinstance(title, str)}
+    lane_info = {lid: (title, ctx) for lid, title, ctx in lane_rows if isinstance(lid, str)}
     page_data = {pid: json.loads(raw) for pid, raw in open_pages}
+    work_drives = {ask for _, ask, node, *_ in progress_rows if node == "work" and isinstance(ask, str)}
 
     drives: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
@@ -211,11 +253,11 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
             raise ValueError(f"subject {sid} data must be a JSON object")
         if kind == "Ask":
             kinds = data.get("kinds")
-            if not (isinstance(kinds, dict) and kinds) or data.get("deleted"):
+            if data.get("deleted") or not ((isinstance(kinds, dict) and kinds) or sid in work_drives):
                 continue
             drive = {
                 "id": sid,
-                "name": _name(data),
+                "name": _name(sid, data, page_titles, lane_info),
                 "waiting": 0,
                 "position": source_seq,
                 "decisions": [], "approvals": [], "running": [], "progress": None,
