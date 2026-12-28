@@ -119,6 +119,9 @@ def meta_path(fixture_path: Path) -> Path:
 
 
 def build_fixture(path: Path, scale: float) -> dict[str, Any]:
+    from cc_unichat.log import UPSERT_SUB, row
+    from cc_unichat.model import Undo
+
     perf = load_perf()
     try:
         log, state, active, at = perf.event_fixture(path, scale)
@@ -134,8 +137,23 @@ def build_fixture(path: Path, scale: float) -> dict[str, Any]:
         state, _ = log.append(state, at + 2 * perf.STEP, "post.published", f"post-{state.seq}", {"ref": ref})
         if state.defects:
             raise RuntimeError(f"concurrent fixture defects: {dict(state.defects)}")
-        log.db.execute("delete from outbox")
-        log.db.commit()
+        undo_t = json.loads(row(Undo(id="undo-dec-1", wait=None, decision="dec-1"))[2])
+        hist_decs = [
+            d.id for d in state.subjects.values()
+            if type(d).__name__ == "Decision" and not d.open and d.answer is not None and d.closed is None
+        ]
+        log.db.execute("begin immediate")
+        with log.db:
+            log.db.execute(
+                "update subjects set data = json_set(data, '$.answer_seq', 1) "
+                "where kind = 'Decision' and json_extract(data, '$.answer') is not null "
+                "and json_extract(data, '$.answer_seq') is null"
+            )
+            log.db.executemany(
+                UPSERT_SUB,
+                [(f"undo-{did}", "Undo", json.dumps(undo_t | {"id": f"undo-{did}", "decision": did})) for did in hist_decs],
+            )
+            log.db.execute("delete from outbox")
         log.db.execute("pragma wal_checkpoint(truncate)")
         rows = [
             {"lane": ln, "ask": ask, "pr": pr, "number": k + 1, "head": f"{k + 1:040x}", "run": r, "task": state[r].about, "branch": br}
@@ -881,7 +899,11 @@ def measure_concurrent(
             while True:
                 if proc.poll() is not None:
                     raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
-                r = subprocess.run([ccu, "show", ask0], env=env, capture_output=True, text=True, timeout=30.0)
+                rem = max(5.0, deadline - time.perf_counter())
+                try:
+                    r = subprocess.run([ccu, "show", ask0], env=env, capture_output=True, text=True, timeout=min(60.0, rem))
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"ccu show timed out during startup; log: {said.read_text()[-400:]}") from None
                 if r.returncode == 0:
                     with suppress(json.JSONDecodeError):
                         if json.loads(r.stdout).get("id") == ask0:
