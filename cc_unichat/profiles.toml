@@ -39,6 +39,7 @@ args = [
 prelude = ["sh", "-c", 'f=$(mktemp) && trap "rm -f $f" 0 && trap "exit 143" HUP INT TERM && dd bs=$0 count=1 of="$f" 2>/dev/null && cat | "$@" --append-system-prompt-file "$f"']
 settings = { autoMemoryEnabled = false, skillListingMaxDescChars = 300, enabledPlugins = { "captain-hook@captain-hook" = true } }
 packs = ["cc-notes@cc-notes"]
+pi_packs = ["cc-notes@pi"]
 disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "ScheduleWakeup", "CronCreate"]
 denied = []
 

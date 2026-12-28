@@ -2370,3 +2370,24 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
         assert any(r.get("op") == "steer" and r.get("pid") == pid1 and r.get("seq") == ans["seq"] for r in rows)
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
+async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+
+    find_pi = await run.environment("run-find-pi", "find", task_model="pi:neon")
+    op_pi = await run.environment("run-op-pi", "operator", task_model="pi:neon")
+    owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
+    assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
+    assert op_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+    assert owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+
+    monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
+    find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
+    op_extra = await run.environment("run-op-x", "operator", task_model="pi:neon")
+    assert find_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
+    assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
