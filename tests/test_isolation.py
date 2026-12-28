@@ -2125,3 +2125,109 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
             print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
         assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0
         assert first["durable_write_ms"] < 2000.0 and reopen["durable_write_ms"] < 2000.0
+
+
+@pytest.mark.anyio
+async def test_drive_detail_spend_reports_today_all_time_timezone_zero_without_history_scan(
+    tmp_path: Path,
+) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
+    ny = ZoneInfo("America/New_York")
+    day1_early = datetime(2026, 12, 26, 15, 0, tzinfo=ny).timestamp()
+    day2_late_est = datetime(2026, 12, 27, 21, 0, tzinfo=ny).timestamp()  # 2026-12-28 02:00 UTC (yesterday in NY!)
+    day3_noon = datetime(2026, 12, 28, 12, 0, tzinfo=ny).timestamp()
+    day4_noon = datetime(2026, 12, 29, 12, 0, tzinfo=ny).timestamp()
+    now_box = [day3_noon]
+
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), now=lambda: now_box[0], slots=PhysicalSlots())
+    channel = web.Web(drives)
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/New_York"})
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Alpha drive"})
+        ask_a = f"ask-{da.state.seq}"
+
+        # Drive A runs across older days (incl. post-UTC-midnight still yesterday in NY), today finished, today live, and held.
+        older_1 = Run(id="run-old-1", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=4.25, started=day1_early - 60, finished=day1_early)
+        older_2 = Run(id="run-old-2", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=5.5, started=day2_late_est - 60, finished=day2_late_est)
+        today_done = Run(id="run-tod-1", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=1.25, started=day3_noon - 120, finished=day3_noon - 30)
+        today_live = Run(id="run-tod-2", wait=Wait(deadline=day3_noon + 600), role="builder", about=ask_a, lane="lane-a", dollars=0.75, started=day3_noon - 10)
+        held_run = Run(id="run-held-1", wait=until(BUDGET), role="builder", about=ask_a, lane="lane-a", dollars=9.99, held={"run": "run-held-1"})
+        _persist_subjects(store, "drive-a", older_1, older_2, today_done, today_live, held_run)
+        da.state = store.load("drive-a")
+        # Late usage on an older finished run with $0 recorded updates all-time without entering today.
+        late_old = Run(id="run-old-late", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="lost", dollars=0.0, started=day1_early - 30, finished=day1_early)
+        _persist_subjects(store, "drive-a", late_old)
+        da.state = store.load("drive-a")
+        da.submit("run.usage", "run-old-late", {"dollars": 0.5, "tokens": {"m/input": 10}, "scoped": True})
+
+        # Drive B: UTC timezone, zero runs ever -> explicit $0.00 today UTC and $0.00 all-time, isolated from Drive A.
+        db.submit("budget.configured", BUDGET, DEFAULT | {"zone": "UTC"})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Beta drive"})
+
+        [url] = await channel.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+
+        sql_log: list[str] = []
+        done = threading.Event()
+        assert channel._ro_store is not None and channel._loop is not None
+        channel._loop.call_soon_threadsafe(lambda: (channel._ro_store.db.set_trace_callback(sql_log.append), done.set()))
+        assert await asyncio.to_thread(done.wait, 5.0)
+
+        code_a, _, body_a = await http_get_full(port, "/api/drives/drive-a")
+        assert code_a == 200
+        det_a = json.loads(body_a)
+        assert det_a["spend"] == {
+            "usd": 2.0,
+            "window": "today America/New_York",
+            "zone": "America/New_York",
+            "all_time_usd": 12.25,
+        }
+        assert det_a["spend"]["usd"] == spend.summary(da.state, day3_noon)["dollars"]
+        # Detail read used O(1) spend_total and today's indexed runs_finished only (never full Run scan or events).
+        assert any("key = 'spend_total'" in q for q in sql_log), sql_log
+        assert not any("sum(json_extract" in q.lower() for q in sql_log), sql_log
+        assert not any("kind in ('run')" in q.lower() or "kind = 'run' order by" in q.lower() for q in sql_log), sql_log
+
+        code_b, _, body_b = await http_get_full(port, "/api/drives/drive-b")
+        assert code_b == 200
+        assert json.loads(body_b)["spend"] == {"usd": 0.0, "window": "today UTC", "zone": "UTC", "all_time_usd": 0.0}
+
+        # Next day (after live run finishes on day 3): today resets to $0.00 while all-time preserves older days.
+        _persist_subjects(store, "drive-a", replace(today_live, wait=None, outcome="ok", finished=day3_noon + 10))
+        da.state = store.load("drive-a")
+        now_box[0] = day4_noon
+        sql_log.clear()
+        code_next, _, body_next = await http_get_full(port, "/api/drives/drive-a")
+        assert code_next == 200
+        assert json.loads(body_next)["spend"] == {
+            "usd": 0.0,
+            "window": "today America/New_York",
+            "zone": "America/New_York",
+            "all_time_usd": 12.25,
+        }
+        assert any("key = 'spend_total'" in q for q in sql_log) and not any("sum(json_extract" in q.lower() for q in sql_log)
+
+        # Switching budget zone to America/Los_Angeles formats window as "today Pacific".
+        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/Los_Angeles"})
+        code_la, _, body_la = await http_get_full(port, "/api/drives/drive-a")
+        assert code_la == 200
+        assert json.loads(body_la)["spend"] == {
+            "usd": 0.0,
+            "window": "today Pacific",
+            "zone": "America/Los_Angeles",
+            "all_time_usd": 12.25,
+        }
+    finally:
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()

@@ -275,6 +275,10 @@ def _dec(x: float) -> Decimal:
     return Decimal(str(x))
 
 
+def _run_dollars(s: Subject | None) -> Decimal:
+    return _dec(s.dollars) if isinstance(s, Run) and s.held is None and s.dollars > 0 else Decimal("0")
+
+
 def _cents(amount: Decimal) -> int:
     return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
@@ -356,6 +360,14 @@ class Log:
         on, d = self._on
         row_s = self.db.execute(f"select value from state where {on}key = 'seq'", d).fetchone()
         return int(json.loads(row_s[0])) if row_s is not None else 0
+
+    def spend_total(self) -> float:
+        on, d = self._on
+        row_s = self.db.execute(f"select value from state where {on}key = 'spend_total'", d).fetchone()
+        if row_s is not None:
+            return float(Decimal(json.loads(row_s[0])))
+        q = f"select coalesce(sum(json_extract(data, '$.dollars')), 0.0) from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null"
+        return float(self.db.execute(q, d).fetchone()[0] or 0.0)
 
     def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
         on, d = self._on
@@ -609,6 +621,15 @@ class Log:
             if d:
                 self._sync_refs(d[0], before.subjects, asub, ids, full)
         meta = [("seq", json.dumps(after.seq))]
+        if full or not before.subjects:
+            total = sum((_run_dollars(s) for s in after.of(Run)), Decimal("0"))
+            meta.append(("spend_total", json.dumps(str(total))))
+        elif after.subjects is not before.subjects:
+            delta = sum((_run_dollars(after.subjects.get(i)) - _run_dollars(before.subjects.get(i)) for i in ids), Decimal("0"))
+            if delta:
+                prev = self.db.execute(f"select value from state where {on}key = 'spend_total'", d).fetchone()
+                total = max(Decimal("0"), Decimal(json.loads(prev[0])) + delta) if prev is not None else sum((_run_dollars(s) for s in after.of(Run)), Decimal("0"))
+                meta.append(("spend_total", json.dumps(str(total))))
         if full or refresh is not None or not before.seq:
             meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
         meta += [("defects", json.dumps(dict(after.defects)))] if full or after.defects is not before.defects else []
@@ -817,10 +838,16 @@ class DriveLog:
 
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)
-        if loaded is not None and saved != current and not self.readonly:
-            self.db.execute("begin immediate")
-            with self.db:
-                self.persist(drive, State(), loaded, {})
+        if loaded is not None and not self.readonly:
+            if saved != current:
+                self.db.execute("begin immediate")
+                with self.db:
+                    self.persist(drive, State(), loaded, {})
+            elif self.db.execute("select 1 from state where drive = ? and key = 'spend_total'", (drive,)).fetchone() is None:
+                total = sum((_run_dollars(s) for s in loaded.of(Run)), Decimal("0"))
+                self.db.execute("begin immediate")
+                with self.db:
+                    self.db.execute(DRIVE_META, (drive, "spend_total", json.dumps(str(total))))
         return State() if loaded is None else loaded
 
     def fill(self, batch: int = 1000) -> int:

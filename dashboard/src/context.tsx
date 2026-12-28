@@ -8,7 +8,7 @@ interface WorkerMeta {
   id?: OptStr; title?: OptStr; about?: OptStr; role?: OptStr; model?: OptStr;
   run?: OptStr; task?: OptStr; label?: OptStr; worker?: OptStr; lane?: OptStr;
 }
-export interface SpendValue { usd: number; window?: OptStr; }
+export interface SpendValue { usd?: number | null; window?: OptStr; zone?: OptStr; all_time_usd?: number | null; }
 export interface DriveProgressInput { proven?: number | readonly string[] | null; remaining?: number | readonly string[] | null; }
 export interface ApprovalSummaryInput { id?: OptStr; title?: OptStr; head?: OptStr; checks?: OptStr; approval?: OptStr; lane?: OptStr; actions?: readonly string[] | null; }
 export interface BlockerInput { id?: OptStr; title?: OptStr; }
@@ -61,9 +61,10 @@ const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.sli
 export const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
   `#/drives/${encodeURIComponent(driveId)}/lanes/${encodeURIComponent(laneId)}/approval?id=${encodeURIComponent(approvalId)}`;
 
-export function normalizeSpend(raw: unknown): { usd: number; window: string } | null {
-  if (isRecord(raw)) return typeof raw.usd === "number" && Number.isFinite(raw.usd) && raw.usd >= 0 ? { usd: raw.usd, window: nonEmptyText(raw.window) || "today Pacific" } : null;
-  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? { usd: raw, window: "today Pacific" } : null;
+export function normalizeSpend(raw: unknown): { usd: number | null; window: string; allTimeUsd: number | null } | null {
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null), r = isRecord(raw) ? raw : null;
+  const usd = r ? n(r.usd) : (typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : null), allTimeUsd = r ? n(r.all_time_usd) : null, z = r ? nonEmptyText(r.zone) : "";
+  return usd !== null || allTimeUsd !== null ? { usd, window: (r && nonEmptyText(r.window)) || (z === "America/Los_Angeles" ? "today Pacific" : z ? `today ${z}` : "today"), allTimeUsd } : null;
 }
 export function normalizeProgress(raw: unknown): { proven: number; remaining: number } | null {
   if (!isRecord(raw)) return null;
@@ -173,10 +174,10 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
 
   return (
     <Card id="context-card" role="region" aria-labelledby="context-heading" hidden={!show} className="rail-card gap-3 py-4 shadow-xs">
-      <CardHeader className="rail-header flex flex-row items-center justify-between gap-2 px-4 py-0">
+      <CardHeader className="rail-header flex flex-row flex-wrap items-start justify-between gap-2 px-4 py-0">
         <CardTitle className="m-0"><h2 id="context-heading" className="rail-title m-0 text-sm font-semibold tracking-tight">Drive summary</h2></CardTitle>
-        <span id="context-spend" className="context-spend inline-flex flex-col items-end gap-0.5 leading-tight" hidden={!show || !spend}>
-          {show && spend && (<><span className="context-spend-amount text-sm font-semibold text-foreground tabular-nums">{usdFmt.format(spend.usd)}</span><span className="context-spend-window text-[0.6875rem] font-medium text-muted-foreground">{spend.window}</span></>)}
+        <span id="context-spend" className="context-spend inline-flex flex-wrap items-baseline justify-end gap-x-3 gap-y-1 leading-tight" hidden={!show || !spend}>
+          {show && spend && ([[spend.usd, spend.window, "today", "amount", "window"], [spend.allTimeUsd, "all-time", "all-time", "total", "total-label"]] as const).map(([v, l, k, a, b]) => v !== null && <span key={k} className="context-spend-item inline-flex flex-col items-end gap-0.5" data-kind={k}><span className={`context-spend-${a} text-sm font-semibold text-foreground tabular-nums`}>{usdFmt.format(v)}</span><span className={`context-spend-${b} text-[0.6875rem] font-medium text-muted-foreground`}>{l}</span></span>)}
         </span>
       </CardHeader>
       <CardContent id="context-body" className="context-body flex flex-col gap-3 px-4">

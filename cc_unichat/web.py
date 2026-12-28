@@ -13,6 +13,7 @@ import zlib
 from collections import defaultdict
 from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote
@@ -1109,7 +1110,7 @@ def _drive_progress(state: State) -> dict[str, int] | None:
     return {"proven": proven, "remaining": remaining} if proven or remaining else None
 
 
-def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False) -> dict[str, Any]:
+def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False, all_time_usd: float | None = None) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held = holders(state)
     decisions = [_decision_detail(drive_id, state, d, posts, held) for d in decs]
@@ -1131,6 +1132,8 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
         counts["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
     zone = spend.budget(state).zone
     today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
+    today_usd = float(sum((Decimal(str(r.dollars)) for r in today_runs if r.dollars > 0), Decimal("0")))
+    total_usd = float(sum((Decimal(str(r.dollars)) for r in state.of(Run) if r.held is None and r.dollars > 0), Decimal("0"))) if all_time_usd is None else all_time_usd
     past = [
         {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
         for d in sorted(
@@ -1152,7 +1155,7 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
         "running": running,
         "work": work,
         "counts": dict(counts),
-        "spend": {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None,
+        "spend": {"usd": today_usd, "window": win, "zone": zone, "all_time_usd": total_usd},
         "progress": _drive_progress(state),
         "past_decisions": past,
         "history": list(hist["history"]),
@@ -1182,8 +1185,10 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget"))
         plan = subs.get(spend.BUDGET)
         zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
+        start, end = spend.bounds(at, zone)
         subs.update(ro.open_subjects(("Run", "Undo")))
-        subs.update(ro.runs_finished(spend.bounds(at, zone)[0]))
+        subs.update(ro.runs_finished(start, end))
+        all_time_usd = ro.spend_total()
         dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
         if dec_ids:
             subs.update(ro.by_field("about", dec_ids, ("Post",)))
@@ -1201,7 +1206,7 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
         _load_ref_pages(ro, subs, ref_payload)
         hist = _load_page(ro, seq_n, drive=drive_id, multi=True)
-        return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert)
+        return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert, all_time_usd=all_time_usd)
 
 
 def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
