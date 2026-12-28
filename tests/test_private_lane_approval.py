@@ -159,11 +159,18 @@ async def test_chrome_exercises_gated_approval_client_on_published_board_with_si
 
     db = _log(tmp_path)
     before = db.read_bytes()
+    shipped = DASHBOARD
+    if (DASHBOARD / "dist" / "app.js").is_file() and (DASHBOARD / "dist" / "styles.css").is_file():
+        shipped = tmp_path / "shipped"
+        shipped.mkdir()
+        (shipped / "index.html").write_bytes((DASHBOARD / "index.html").read_bytes())
+        (shipped / "app.js").write_bytes((DASHBOARD / "dist" / "app.js").read_bytes())
+        (shipped / "styles.css").write_bytes((DASHBOARD / "dist" / "styles.css").read_bytes())
     token = f"syn-{secrets.token_hex(16)}"
     ready_ro, ready_rw, box, seen_ids = threading.Event(), threading.Event(), {}, []
 
     def run_ro() -> None:
-        box["ro"] = serve(PreviewStore(db, _StubStore, lambda _: (1, [])), DASHBOARD)
+        box["ro"] = serve(PreviewStore(db, _StubStore, lambda _: (1, [])), shipped)
         ready_ro.set()
         box["ro"].serve_forever()
 
@@ -178,7 +185,7 @@ async def test_chrome_exercises_gated_approval_client_on_published_board_with_si
                 return (503, {"error": "unavailable"}) if len(seen_ids) == 1 else res
 
             store.approve = drop_first_reply  # type: ignore[method-assign]
-            box["rw"] = serve(store, DASHBOARD)
+            box["rw"] = serve(store, shipped)
             ready_rw.set()
             box["rw"].serve_forever()
 
