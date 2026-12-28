@@ -110,6 +110,50 @@ def test_a_rebuild_starts_no_side_run_for_a_message_history_already_answered(tmp
     assert not rebuilt.defects
 
 
+def test_a_handed_over_copy_returns_its_work_whole_and_only_one_copy_returns(tmp_path: Path) -> None:
+    live, first, second = tmp_path / "log.db", tmp_path / "first.db", tmp_path / "second.db"
+    doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+    old = Log(live)
+    state, _ = old.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    state, _ = old.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
+    state, _ = old.append(state, 3.0, "task", "ask-1", {"brief": "build"})
+    state, _ = old.append(state, 4.0, "decide", "ask-1", {"doc": doc})
+    state, _ = old.append(state, 5.0, "post.published", "post-4", {"ref": "C1/4.0", "drawn": "d"})
+    old.enqueue("owner.said", "C1/6.0", {"text": "queued", "channel": "C1", "frame": "f1"})
+    old.db.close()
+    cli_run = functools.partial(CliRunner().invoke, cli.main, catch_exceptions=False)
+    assert [cli_run(["handover", str(live), str(copy)]).output for copy in (first, second)] == [
+        f"{first} holds seq 5\n",
+        f"{second} holds seq 5\n",
+    ]
+
+    new = Log(second)
+    answered, _ = new.append(new.replay(), 6.0, "decision.answered", "dec-4", {"answer": "Yes"})
+    new.db.execute("create table later (id text primary key)")
+    new.db.execute("insert into later values ('kept')")
+    held = new.pending(), new.queued(), new.sent()
+    new.db.execute("insert into subjects values ('later-1', 'Later', '{}')")
+    unknown = cli_run(["handover", "--back", str(second), str(live)])
+    assert unknown.output == "Error: saved state cannot load Later (later-1): unknown subject class\n"
+    assert Log(live).replay() == state
+    new.db.execute("delete from subjects where id = 'later-1'")
+    new.db.close()
+    assert cli_run(["handover", "--back", str(second), str(live)]).output == f"{live} holds seq 6\n"
+    refused = cli_run(["handover", "--back", str(first), str(live)])
+    assert (refused.exit_code, refused.output) == (
+        1,
+        f"Error: {live} moved from seq 5 to 6 after the handover; only one copy may write\n",
+    )
+
+    back = Log(live)
+    assert back.replay() == answered and answered["dec-4"].answer == "Yes"
+    assert [e.seq for e in back.events() if e.kind == "decision.answered"] == [6]
+    assert (back.pending(), back.queued(), back.sent()) == held
+    assert ("3.0", "task-3") in [(id, e.data["about"]) for id, e in held[0] if e.kind == "run.start"]
+    assert back.db.execute("select id from later").fetchall() == [("kept",)]
+    assert back.append(answered, 7.0, "owner.said", "C1/7.0", {"text": "next", "channel": "C1"})[0].seq == 7
+
+
 def test_a_failed_append_rolls_back_so_the_next_append_takes_its_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

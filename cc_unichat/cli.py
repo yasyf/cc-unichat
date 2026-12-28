@@ -29,7 +29,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import Log, StateError
+from .log import Log, StateError, give_back, hand_over
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
@@ -215,6 +215,18 @@ def daemon(check: bool) -> None:
     click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)
     try:
         asyncio.run(serve())
+    except StateError as error:
+        raise click.ClickException(str(error)) from None
+
+
+@main.command(hidden=True)
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("target", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--back", is_flag=True, help="Return a handed-over copy's work to the log it came from.")
+def handover(source: Path, target: Path, back: bool) -> None:
+    """With every daemon stopped, copy a log whole into a fresh file for another build, or return it with --back."""
+    try:
+        click.echo(f"{target} holds seq {(give_back if back else hand_over)(source, target)}")
     except StateError as error:
         raise click.ClickException(str(error)) from None
 
