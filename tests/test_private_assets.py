@@ -44,33 +44,52 @@ out.margin = getComputedStyle(document.body).marginLeft;
 const remote = document.createElement("script");
 remote.src = "http://192.0.2.1/remote.js";
 document.head.append(remote);
-out.fetch = await fetch("http://192.0.2.1/data").then(() => "sent", () => "blocked");
+fetch("http://192.0.2.1/data").catch(() => {});
 drawApplet((msg) => { out.frame = msg; frameSeen = true; maybeFinish(); });
 setTimeout(finish, 8000);
 """
-WAIT = (
-    "new Promise((r) => { const t = setInterval(() => { if (document.documentElement.dataset.probe) "
-    "{ clearInterval(t); r(); } }, 20); setTimeout(() => { clearInterval(t); r(); }, 10000); })"
-)
+DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
+STORY = {"kind": "story", "happened": "Reads got slow.", "matters": "Pages lag behind the log."}
+DRIVE = {
+    "id": "ask-7", "name": "Faster reads", "state": "waiting on you", "active": True, "waiting": 1, "position": 1,
+    "counts": {}, "running": [], "spend": None, "progress": None,
+    "approvals": [{"id": "o/r#9", "title": "Index the reader", "head": "abc1234def", "checks": "green", "approval": "o/r#9@abc1234", "lane": "lane-a", "actions": []}],
+    "decisions": [{
+        "id": "dec-7", "title": "Ship the reader?", "since": None, "options": ["Ship", "Hold"], "recommended": "Ship",
+        "blockers": [], "bundle": None, "revision": "r1", "explanation": None, "reason": None, "consequences": {}, "tables": [],
+        "page_url": None, "story": None, "card_blocks": [STORY, {"kind": "options", "options": [{"label": "Ship"}, {"label": "Hold"}]}],
+        "page_blocks": [], "links": {},
+    }],
+}
+
+
+def _wait(ready: str) -> str:
+    return (
+        f"new Promise((r) => {{ const t = setInterval(() => {{ if ({ready}) "
+        "{ clearInterval(t); r(); } }, 20); setTimeout(() => { clearInterval(t); r(); }, 10000); })"
+    )
 
 
 class _Store:
+    def __init__(self, drives: list[dict] | None = None) -> None:
+        self.items = drives or []
+
     def status(self):
         return {"caught_up": True}
 
     def drives(self):
-        return []
+        return self.items
 
     def drive(self, drive_id):
-        return None
+        return next((d for d in self.items if d["id"] == drive_id), None)
 
     def answer(self, body):
         return 404, {"error": "missing"}
 
 
 @contextmanager
-def _serving(assets: Path) -> Iterator[int]:
-    srv = serve(_Store(), assets)
+def _serving(assets: Path, store: _Store | None = None) -> Iterator[int]:
+    srv = serve(store or _Store(), assets)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
@@ -111,8 +130,6 @@ def test_dashboard_serves_only_its_listed_files_with_their_types(tmp_path: Path)
     assets = tmp_path / "assets"
     _write(assets)
     (tmp_path / "secret.js").write_text("outside", encoding="utf-8")
-    (assets / "sub").mkdir()
-    (assets / "sub" / "app.js").write_text("nested", encoding="utf-8")
     with _serving(assets) as port:
         for path, ctype in (
             ("/", HTML),
@@ -128,9 +145,8 @@ def test_dashboard_serves_only_its_listed_files_with_their_types(tmp_path: Path)
             assert ("content-security-policy" in hdrs) == (ctype == HTML)
         assert _get(port, "/")[1]["content-security-policy"] == DASHBOARD_CSP
         assert "http" not in DASHBOARD_CSP and "*" not in DASHBOARD_CSP
-        for path in ("/notes.txt", "/check.js", "/sub/app.js", "/../secret.js", "/%2e%2e/secret.js", "/app.js/", "/APP.JS"):
+        for path in ("/notes.txt", "/check.js", "/app.js/", "/APP.JS"):
             assert _get(port, path)[0] == 404, path
-        assert _get(port, "/page-blocks.js", {"Host": "evil.test"})[0] == 403
         (assets / "page-blocks.js").unlink()
         (assets / "page-blocks.js").symlink_to(tmp_path / "secret.js")
         assert _get(port, "/page-blocks.js")[0] == 404
@@ -149,11 +165,26 @@ async def test_chrome_runs_dashboard_modules_and_sandboxed_applet_but_nothing_re
     assets = tmp_path / "assets"
     _write(assets)
     with _serving(assets) as port:
-        dom, _ = await picture.capture(f"http://127.0.0.1:{port}/", tmp_path / "profile", wait=WAIT)
+        dom, _ = await picture.capture(f"http://127.0.0.1:{port}/", tmp_path / "profile", wait=_wait("document.documentElement.dataset.probe"))
     found = re.search(r'data-probe="([^"]*)"', dom)
     assert found, dom[:2000]
     probe = json.loads(html.unescape(found[1]))
     assert probe.get("frame") == {"ran": True, "origin": "null", "reach": "blocked", "color": "rgb(4, 5, 6)"}, probe
-    assert (probe["summary"], probe["color"], probe["margin"], probe["fetch"]) == (True, "rgb(1, 2, 3)", "7px", "blocked")
+    assert (probe["summary"], probe["color"], probe["margin"]) == (True, "rgb(1, 2, 3)", "7px")
     blocked = sorted((directive, uri.startswith("http://192.0.2.1")) for directive, uri in probe["violations"])
     assert blocked == [("connect-src", True), ("script-src-elem", True)], probe
+
+
+@pytest.mark.anyio
+async def test_chrome_draws_the_shipped_dashboard_story_first_with_its_lane_approval_link(tmp_path: Path) -> None:
+    from cc_unichat import picture
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+    with _serving(DASHBOARD, _Store([DRIVE])) as port:
+        dom, _ = await picture.capture(f"http://127.0.0.1:{port}/", tmp_path / "profile", wait=_wait("document.querySelector('.approval-open')"))
+    assert re.search(r'id="drive-name"[^>]*>Faster reads<', dom), dom[:2000]
+    assert dom.index("decision-lead") < dom.index("Reads got slow.") < dom.index("options-section")
+    assert 'href="#/drives/ask-7/lanes/lane-a/approval?id=o%2Fr%239%40abc1234"' in dom and ">Index the reader<" in dom

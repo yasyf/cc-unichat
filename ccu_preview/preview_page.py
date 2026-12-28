@@ -5,7 +5,13 @@ from typing import Any
 from urllib.parse import quote
 
 PAGE_ID_RE = re.compile(r"page-dec-[0-9]+")
-_REF_RE = re.compile(r"\{[^{}|\s]+\|([^{}]+)\}")
+REF = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}")
+# A card keeps only ccu's own doc blocks and their fields; a page's blocks were checked against cc-ui's schema when saved
+# and pass whole. Supplied code stays data, and the dashboard's policy refuses any remote asset a block names.
+CARD_FIELDS = {
+    "text": ("text",), "story": ("happened", "matters", "rulings"), "options": ("options", "recommended", "reason"),
+    "table": ("columns", "rows"), "visual": ("visual", "source", "caption"), "status": ("state", "text"), "change": ("change",),
+}
 _TONES = frozenset(("plain", "info", "good", "warn", "bad"))
 _CSS = (
     "*{box-sizing:border-box}body{font:16px/1.5 system-ui,-apple-system,sans-serif;max-width:46rem;margin:0 auto;padding:1rem;color:#111;background:#fafafa}h1{font-size:1.35rem;line-height:1.25;margin:0 0 .75rem;overflow-wrap:anywhere}h2,h3{font-size:1.05rem;margin:0 0 .5rem;overflow-wrap:anywhere}.summary{margin:0 0 1rem;color:#333;overflow-wrap:anywhere}.block,.card{background:#fff;border:1px solid #e2e5e9;border-radius:10px;padding:.9rem 1rem;margin:0 0 .9rem}.tone-info{border-left:4px solid #2563eb}.tone-good{border-left:4px solid #16a34a}.tone-warn{border-left:4px solid #d97706;background:#fffbeb}.tone-bad{border-left:4px solid #dc2626;background:#fef2f2}"
@@ -22,11 +28,24 @@ def _unwrap(val: Any) -> Any:
         return {k: _unwrap(x) for k, x in val.items()}
     return [_unwrap(x) for x in val] if isinstance(val, list) else val
 
-def _esc(val: Any) -> str: return html.escape(_REF_RE.sub(r"\1", str(val)), quote=True)
+def _esc(val: Any) -> str: return html.escape(REF.sub(r"\2", str(val)), quote=True)
 def _txt(val: Any) -> str: return val.strip() if isinstance(val, str) and val.strip() else ""
 def _seq(val: Any) -> list[Any]: return val if isinstance(val, list) else []
 def _hdr(blk: dict[str, Any], default: str = "") -> str: return f"<h2>{_esc(t)}</h2>" if (t := _txt(blk.get("title")) or default) else ""
 def _paras(val: Any) -> str: return "".join(f"<p>{_esc(p.strip())}</p>" for p in re.split(r"\n{2,}", s) if p.strip()) if (s := _txt(val)) else ""
+
+def _card_block(blk: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    out = {k: blk[k] for k in ("kind", *fields) if k in blk}
+    if "options" in out: out["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in _seq(out["options"]) if isinstance(o, dict)]
+    return out
+
+def card_blocks(raw: Any) -> list[dict[str, Any]]:
+    return [_card_block(b, f) for b in _seq(_unwrap(raw)) if isinstance(b, dict) and (f := CARD_FIELDS.get(b.get("kind")))]
+
+def page_content(raw: Any) -> tuple[list[dict[str, Any]], str | None]:
+    page = _unwrap(raw)
+    head = page.get("head") if isinstance(page.get("head"), dict) else {}
+    return _seq(page.get("blocks")), _txt(head.get("summary")) or None
 
 def _cell(val: Any) -> str:
     raw = val.get("text") if isinstance(val, dict) else val

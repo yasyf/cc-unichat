@@ -58,13 +58,13 @@ def test_running_drives_sorting_exclusion_and_answer_reorder(tmp_path: Path) -> 
     with Ledger(tmp_path / "ledger.db") as ledger:
         store = Store(ledger, lambda: snapshot(db))
         summaries = store.drives()
-        assert [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in summaries] == [("ask-w1", 1, 1, True), ("ask-w2", 1, 0, True), ("ask-run", 0, 2, True), ("ask-old", 0, 0, False)]
+        assert [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in summaries] == [("ask-w1", 1, 1, True), ("ask-w2", 1, 0, True), ("ask-run", 0, 2, True)]
         assert all(type(d["running_count"]) is int and type(d["active"]) is bool for d in summaries)
         details = {d["id"]: store.drive(d["id"]) for d in summaries}
         assert details["ask-run"]["running"] == [{"id": "run-task", "title": "Wire active drives"}, {"id": "run-ask", "title": "Direct work"}]
         assert details["ask-w1"]["running"] == [{"id": "run-w1", "title": "Check build"}]
-        assert details["ask-old"]["running"] == [] and all(v["spend"] is None for v in details.values())
+        assert all(v["spend"] is None for v in details.values())
         assert "SECRET" not in json.dumps([summaries, details])
         rev = details["ask-w2"]["decisions"][0]["revision"]
         assert store.answer({"drive": "ask-w2", "id": "dec-w2", "choice": "Yes", "revision": rev, "request_id": "r1"})[0] == 200
-        assert [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in store.drives()] == [("ask-w1", 1, 1, True), ("ask-run", 0, 2, True), ("ask-w2", 0, 0, False), ("ask-old", 0, 0, False)]
+        assert [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in store.drives()] == [("ask-w1", 1, 1, True), ("ask-run", 0, 2, True), ("ask-w2", 0, 0, False)]

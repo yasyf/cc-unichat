@@ -63,5 +63,5 @@ def attach_running(by_id: dict[str, dict[str, Any]], rows: list[tuple[Any, ...]]
             drive_id = task_ask
         else:
             continue
-        title = _label(run_title, task_title, task_advances, task_item, run_role, fallback=run_id)
+        title = _label(run_title, task_title, task_advances, task_item, run_role, fallback="A run")
         by_id[drive_id]["running"].append({"id": run_id, "title": title})

@@ -4,12 +4,21 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
+
+from .preview_page import PAGE_ID_RE, REF, card_blocks, page_content
 
 _SEQ_SQL = "SELECT value FROM state WHERE key = 'seq'"
 _SUB_SQL = "SELECT id, kind, data FROM subjects WHERE kind IN ('Ask', 'Decision') ORDER BY rowid"
 _PAGE_SQL = "SELECT id FROM subjects WHERE kind = 'Page'"
+_POST_SQL = "SELECT json_extract(data, '$.about'), MIN(json_extract(data, '$.at')) FROM subjects WHERE kind = 'Post' GROUP BY 1"
+_NAME_CHARS = 60
+_OPEN_PAGE_SQL = (
+    "SELECT p.id, p.data FROM subjects AS d JOIN subjects AS p ON p.id = 'page-' || d.id AND p.kind = 'Page'"
+    " WHERE d.kind = 'Decision' AND json_extract(d.data, '$.answer') IS NULL AND json_extract(d.data, '$.closed') IS NULL"
+)
 
 
 def _seq_list(value: Any) -> list[Any]:
@@ -38,6 +47,13 @@ def _cell(value: Any) -> str:
 
 def _norm_label(value: str) -> str:
     return " ".join(value.strip().strip("`*_").split()).casefold()
+
+
+def _name(data: dict[str, Any]) -> str:
+    if len(text := " ".join((_text(data.get("title")) or _text(data.get("deliverable")) or "Untitled drive").split())) <= _NAME_CHARS:
+        return text
+    head = text[: _NAME_CHARS - 1]
+    return (head.rsplit(" ", 1)[0] if " " in head else head) + "…"
 
 
 def _revision(title: str, options: list[str]) -> str:
@@ -123,33 +139,44 @@ def _extract_card(
     return options, recommended, ("\n\n".join(texts) if texts else None), reason, consequences, tables
 
 
-def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str]) -> dict[str, Any]:
+def _href(target: str, page_ids: set[str]) -> str | None:
+    if target.startswith("https://"):
+        return target
+    page_id = target if target.startswith("page-") else f"page-{target}"
+    return f"/api/pages/{page_id}" if page_id in page_ids and PAGE_ID_RE.fullmatch(page_id) else None
+
+
+def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str], page: dict[str, Any], since: float | None) -> dict[str, Any]:
     doc = data["doc"] if isinstance(data.get("doc"), dict) else {}
     raw_title = doc.get("title")
     title = raw_title if isinstance(raw_title, str) and raw_title else (
         data["title"] if isinstance(data.get("title"), str) else ""
     )
     options, recommended, explanation, reason, consequences, tables = _extract_card(doc)
-    raw_since = data.get("since")
-    since = int(raw_since) if isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) else 0
     page_id = f"page-{sid}"
     page_url = f"/api/pages/{page_id}" if page_id in page_ids else None
+    card_doc, (page_doc, story) = card_blocks(doc.get("blocks")), page_content(page)
+    targets = REF.findall(json.dumps([card_doc, page_doc, story], ensure_ascii=False))
     return {
-        "id": sid, "title": title, "since": since, "options": options,
+        "id": sid, "title": title, "since": None if since is None else int(since), "options": options,
         "recommended": recommended, "blockers": [], "bundle": None,
         "revision": _revision(title, options),
         "explanation": explanation, "reason": reason,
         "consequences": consequences, "tables": tables, "page_url": page_url,
+        "story": story, "card_blocks": card_doc, "page_blocks": page_doc, "links": {t: _href(t, page_ids) for t, _ in targets},
     }
 
 
 def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
+    from .preview_progress import attach_progress, query_progress
     from .preview_running import attach_running, drive_sort_key, query_running
+    from .preview_status import attach_status, bounds, query_status
     from .preview_work import attach_work, query_work
 
     db_path = Path(path).resolve(strict=True)
     if not db_path.is_file():
         raise FileNotFoundError(db_path)
+    day = bounds(time.time())
     conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, isolation_level=None)
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -157,8 +184,12 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         seq_row = conn.execute(_SEQ_SQL).fetchone()
         rows = conn.execute(_SUB_SQL).fetchall()
         page_rows = conn.execute(_PAGE_SQL).fetchall()
+        open_pages = conn.execute(_OPEN_PAGE_SQL).fetchall()
+        first_post = dict(conn.execute(_POST_SQL).fetchall())
         run_rows = query_running(conn)
         work_rows = query_work(conn)
+        status_rows = query_status(conn, day)
+        progress_rows = query_progress(conn)
         conn.execute("COMMIT")
     finally:
         if conn.in_transaction:
@@ -169,6 +200,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
     if type(source_seq) is not int:
         raise ValueError("state seq must be a JSON integer")
     page_ids = {row[0] for row in page_rows if isinstance(row[0], str)}
+    page_data = {pid: json.loads(raw) for pid, raw in open_pages}
 
     drives: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
@@ -179,16 +211,14 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
             raise ValueError(f"subject {sid} data must be a JSON object")
         if kind == "Ask":
             kinds = data.get("kinds")
-            if not (isinstance(kinds, dict) and kinds) or data.get("deleted") or data.get("stopped"):
+            if not (isinstance(kinds, dict) and kinds) or data.get("deleted"):
                 continue
-            raw_title, raw_doing = data.get("title"), data.get("doing")
             drive = {
                 "id": sid,
-                "name": raw_title if isinstance(raw_title, str) and raw_title else sid,
+                "name": _name(data),
                 "waiting": 0,
-                "state": raw_doing if isinstance(raw_doing, str) else "",
                 "position": source_seq,
-                "decisions": [], "approvals": [], "counts": {}, "running": [], "spend": None,
+                "decisions": [], "approvals": [], "running": [], "progress": None,
             }
             drives.append(drive)
             by_id[sid] = drive
@@ -198,9 +228,12 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
     for sid, data in decisions:
         ask_id = data.get("ask")
         if isinstance(ask_id, str) and ask_id in by_id:
-            by_id[ask_id]["decisions"].append(_decision_view(sid, data, page_ids))
+            by_id[ask_id]["decisions"].append(_decision_view(sid, data, page_ids, page_data.get(f"page-{sid}", {}), first_post.get(sid)))
     attach_running(by_id, run_rows)
     attach_work(by_id, work_rows)
+    attach_status(by_id, status_rows, day)
+    attach_progress(by_id, progress_rows)
+    drives = [d for d in drives if d["active"] or d["decisions"] or d["running"]]
     for drive in drives:
         drive["waiting"] = len(drive["decisions"])
     drives.sort(key=lambda d: drive_sort_key(d["waiting"], len(d["running"])))

@@ -193,13 +193,6 @@
   overflow-wrap: anywhere;
 }
 
-.blocker-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.75rem;
-  color: var(--muted-foreground);
-  white-space: nowrap;
-}
-
 .blockers-more {
   margin: 0;
   font-size: 0.75rem;

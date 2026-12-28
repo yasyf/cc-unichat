@@ -18,7 +18,8 @@ SELECT
     ),
     json_extract(data, '$.head'),
     json_extract(data, '$.verdict'),
-    json_extract(data, '$.approval')
+    json_extract(data, '$.approval'),
+    json_extract(data, '$.lane')
 FROM subjects
 WHERE kind IN ('Change', 'Task', 'Decision', 'Approval') AND json_type(data, '$.wait') = 'object'
 ORDER BY rowid
@@ -47,14 +48,14 @@ def attach_work(by_id: dict[str, dict[str, Any]], rows: list[tuple[Any, ...]]) -
     held: dict[tuple[str, str], set[str]] = defaultdict(set)
     labels: dict[str, tuple[int, str]] = {}
     approvals = {sid for sid, kind, *_ in rows if kind == "Approval"}
-    for sid, kind, ask, until, label, head, verdict, approval in rows:
+    for sid, kind, ask, until, label, head, verdict, approval, lane in rows:
         if ask not in by_id:
             continue
         labels[sid] = (KINDS[kind][0], label or KINDS[kind][1])
         for target in json.loads(until):
             held[(ask, target)].add(sid)
         if kind == "Change" and approval in approvals:
-            row = {"id": sid, "head": head, "checks": verdict or "pending", "approval": approval, "actions": []}
+            row = {"id": sid, "title": labels[sid][1], "head": head, "checks": verdict or "pending", "approval": approval, "lane": lane, "actions": []}
             by_id[ask]["approvals"].append(row)
     for drive_id, drive in by_id.items():
         for dec in drive["decisions"]:

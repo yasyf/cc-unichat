@@ -39,7 +39,7 @@ def test_lane_approval_serves_only_the_open_current_approval_in_its_saved_drive_
         Ask(id="ask-other", wait=OWNER, words="w", source="ask-other"),
         Lane(id="lane-a", wait=OWNER, channel="c", title="Alpha lane"),
         Lane(id="lane-b", wait=OWNER, channel="c"),
-        _change(7, approval=f"acme/app#7@{HEAD[:7]}", checks={"test": "green"}),
+        _change(7, approval=f"acme/app#7@{HEAD[:7]}", checks={"test": "green"}, verdict="green"),
         _approval(f"acme/app#7@{HEAD[:7]}", "acme/app#7"),
         _approval("acme/app#7@1111111", "acme/app#7"),
         _change(8, approval=f"acme/app#8@{HEAD[:7]}", status="closed"),
@@ -70,7 +70,7 @@ def test_lane_approval_serves_only_the_open_current_approval_in_its_saved_drive_
     try:
         assert get("ask-root", "lane-a", f"acme/app#7@{HEAD[:7]}") == (200, {
             "drive_id": "ask-root", "lane_id": "lane-a", "lane_title": "Alpha lane", "id": "acme/app#7", "title": "PR 7",
-            "head": HEAD, "checks": {"test": "green"}, "approval": f"acme/app#7@{HEAD[:7]}", "actions": [],
+            "head": HEAD, "checks": "green", "approval": f"acme/app#7@{HEAD[:7]}", "actions": [],
         })
         for drive, lane, id in (
             ("ask-child", "lane-a", f"acme/app#7@{HEAD[:7]}"),

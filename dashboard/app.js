@@ -1503,7 +1503,7 @@ import { renderBlocks } from "./page-blocks.js";
     const table = document.createElement("table");
     table.className = "evidence-table approval-facts";
     const tbody = table.createTBody();
-    for (const [k, v] of [["Pull request", a.id], ["Head", a.head.slice(0, 12)], ["Checks", a.checks], ["Approval", a.approval]]) {
+    for (const [k, v] of [["Pull request", a.id], ["Head", a.head.slice(0, 12)], ["Checks", a.checks]]) {
       const row = tbody.insertRow();
       row.insertCell().textContent = k;
       row.insertCell().textContent = v;
@@ -1514,6 +1514,7 @@ import { renderBlocks } from "./page-blocks.js";
     el.decisionContent.replaceChildren(box);
   }
 
+  addEventListener("hashchange", () => location.reload());
   const approvalRoute = location.hash.match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
   if (approvalRoute) {
     loadApproval(...approvalRoute.slice(1));

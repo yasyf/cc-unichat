@@ -111,7 +111,7 @@
       const checks = nonEmptyText(entry.checks);
       const approval = nonEmptyText(entry.approval);
       if (!id && !head) continue;
-      items.push({ id: id || head, head, checks, approval });
+      items.push({ id: id || head, title: nonEmptyText(entry.title), head, checks, approval, lane: nonEmptyText(entry.lane) });
     }
     return items;
   }
@@ -358,7 +358,7 @@
         top.className = "approval-head-row";
         const idEl = document.createElement("span");
         idEl.className = "approval-id";
-        idEl.textContent = pr.id;
+        idEl.textContent = pr.title || pr.id;
         top.appendChild(idEl);
 
         if (pr.head) {
@@ -371,7 +371,7 @@
         }
         li.appendChild(top);
 
-        if (pr.checks || pr.approval) {
+        if (pr.checks || (pr.approval && pr.lane)) {
           const badges = document.createElement("div");
           badges.className = "approval-badges";
           if (pr.checks) {
@@ -381,11 +381,12 @@
             c.textContent = `Checks: ${pr.checks}`;
             badges.appendChild(c);
           }
-          if (pr.approval) {
-            const a = document.createElement("span");
-            a.className = statusBadgeClass(pr.approval);
-            a.dataset.field = "approval";
-            a.textContent = `Approval: ${pr.approval}`;
+          if (pr.approval && pr.lane) {
+            const a = document.createElement("a");
+            a.className = "badge badge-secondary approval-open";
+            const route = [driveData.id, pr.lane].map(encodeURIComponent).join("/lanes/");
+            a.href = `#/drives/${route}/approval?id=${encodeURIComponent(pr.approval)}`;
+            a.textContent = "Open approval";
             badges.appendChild(a);
           }
           li.appendChild(badges);
@@ -430,12 +431,6 @@
       label.className = "blocker-title";
       label.textContent = item.title;
       li.appendChild(label);
-      if (item.id && item.id !== item.title) {
-        const idEl = document.createElement("code");
-        idEl.className = "blocker-id";
-        idEl.textContent = item.id;
-        li.appendChild(idEl);
-      }
       ul.appendChild(li);
     }
 

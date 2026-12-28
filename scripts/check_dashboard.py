@@ -28,10 +28,10 @@ APPROVAL = {
     "title": "Rename the synthetic widget flag",
     "head": "0123456789abcdef0123456789abcdef01234567",
     "checks": "green",
-    "approval": "dec-77",
+    "approval": "acme/widgets#7@0123456",
     "actions": [],
 }
-APPROVAL_PATH = "/#/drives/ask-1001/lanes/{lane}/approval?id=" + quote(APPROVAL["id"], safe="")
+APPROVAL_PATH = "/#/drives/ask-1001/lanes/{lane}/approval?id=" + quote(APPROVAL["approval"], safe="")
 
 
 def _initial_drives() -> dict[str, dict]:
@@ -345,7 +345,7 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 return
             if path.startswith("/api/drives/") and path.endswith("/approval"):
                 key = (*map(unquote, path.split("/")[3:6:2]), parse_qs(urlsplit(self.path).query).get("id"))
-                ok = key == (APPROVAL["drive_id"], APPROVAL["lane_id"], [APPROVAL["id"]])
+                ok = key == (APPROVAL["drive_id"], APPROVAL["lane_id"], [APPROVAL["approval"]])
                 self._send_json(200, APPROVAL) if ok else self._send_json(404, {"error": "not_found"})
                 return
             if path.startswith("/api/drives/"):
@@ -944,16 +944,18 @@ def _run_drive_summary_flow(
             store.items["orbiter"]["approvals"] = [
                 {
                     "id": "acme/demo#21",
+                    "title": "Speed up synthetic reads",
                     "head": "60634c2f5ccf7b163a44f291d418086077e36bcd",
                     "checks": "green",
-                    "approval": "waiting",
+                    "approval": "acme/demo#21@60634c2",
+                    "lane": "demo lane",
                     "actions": [],
                 },
                 {
                     "id": "acme/demo#22",
                     "head": "9f1e2d3c4b5a6978",
                     "checks": "red",
-                    "approval": "approved",
+                    "approval": "acme/demo#22@9f1e2d3",
                     "actions": ["approve"],
                 },
             ]
@@ -1012,7 +1014,7 @@ def _run_drive_summary_flow(
                         "id": "acme/demo#19",
                         "head": "1234567890abcdef",
                         "checks": "green",
-                        "approval": "approved",
+                        "approval": "acme/demo#19@1234567",
                         "actions": [],
                     }
                 ],
@@ -1042,9 +1044,10 @@ def _run_drive_summary_flow(
         pr2.wait_for(state="visible", timeout=5000)
         assert pr1.locator(".approval-head").inner_text() == "60634c2"
         assert pr1.locator(".approval-head").get_attribute("data-head") == "60634c2f5ccf7b163a44f291d418086077e36bcd"
-        assert "Checks: green" in pr1.inner_text() and "Approval: waiting" in pr1.inner_text()
+        assert "Speed up synthetic reads" in pr1.inner_text() and "Checks: green" in pr1.inner_text()
+        assert pr1.locator(".approval-open").get_attribute("href") == "#/drives/orbiter/lanes/demo%20lane/approval?id=acme%2Fdemo%2321%4060634c2"
         assert pr2.locator(".approval-head").inner_text() == "9f1e2d3"
-        assert "Checks: red" in pr2.inner_text() and "Approval: approved" in pr2.inner_text()
+        assert "Checks: red" in pr2.inner_text() and pr2.locator(".approval-open").count() == 0
         assert page.locator(".approval-group button").count() == 0
         assert len(store.calls) == 0
 
@@ -1069,7 +1072,7 @@ def _run_drive_summary_flow(
         blockers_el = page.locator(".decision-blockers")
         assert "Run synthetic smoke suite" in blockers_el.inner_text()
         assert "Publish <b>preview</b> notes" in blockers_el.inner_text()
-        assert "task-101" in blockers_el.inner_text()
+        assert "task-101" not in blockers_el.inner_text()
         assert blockers_el.locator("b").count() == 0
         if is_phone:
             first_opt = page.locator(".option-btn").first.bounding_box()
@@ -1684,11 +1687,11 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
 
         page.goto(origin + APPROVAL_PATH.format(lane="widget-lane"), wait_until="networkidle")
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
-        assert api == ["/api/drives/ask-1001/lanes/widget-lane/approval?id=acme%2Fwidgets%237"], api
+        assert api == ["/api/drives/ask-1001/lanes/widget-lane/approval?id=acme%2Fwidgets%237%400123456"], api
         assert page.locator("#drive-name").inner_text() == "Synthetic widget lane"
         assert page.locator(".approval-title").inner_text() == "Rename the synthetic widget flag"
         assert page.locator(".approval-facts td").all_inner_texts() == [
-            "Pull request", "acme/widgets#7", "Head", "0123456789ab", "Checks", "green", "Approval", "dec-77",
+            "Pull request", "acme/widgets#7", "Head", "0123456789ab", "Checks", "green",
         ]
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
         assert page.locator("#rail").is_hidden()

@@ -33,5 +33,5 @@ def read_lane_approval(log_path: str | Path, drive_id: str, lane_id: str, approv
     return {
         "drive_id": drive_id, "lane_id": lane_id, "lane_title": lane.get("title") or lane_id,
         "id": f"{change['repo']}#{change['number']}", "title": change["title"], "head": head,
-        "checks": change["checks"], "approval": approval_id, "actions": [],
+        "checks": change["verdict"] or "pending", "approval": approval_id, "actions": [],
     }
