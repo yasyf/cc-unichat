@@ -633,3 +633,95 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
             for t in list(d.running):
                 t.cancel()
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_expected_run_refuses_stale_reply_and_stop_after_replacement_without_write_or_effects(
+    tmp_path: Path,
+) -> None:
+    stopped: list[str] = []
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "local", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def stop_run(_id: str, effect: Effect, _state: State) -> None:
+        stopped.append(effect.data["run"])
+        return None
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    executors = {
+        "run.start": start_run,
+        "run.stop": stop_run,
+        "run.follow": noop,
+        "judge": noop,
+        "title": noop,
+        "host.release": noop,
+    }
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, executors, now=lambda: 100.0)
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        for d in (da, db):
+            d.submit("lane.configured", "lane-a", {"channel": "C1"})
+            d.submit("lane.asked", "lane-a", {"text": "work"})
+            d.submit("task", "ask-2", {"brief": "primary", "role": "operator"})
+        da.submit("task", "ask-2", {"brief": "sibling", "role": "operator"})
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+        assert da.state["run-3"].open and db.state["run-3"].open
+
+        da.submit("run.ended", "run-3", {"outcome": "lost"})
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        rep = next(r.id for r in da.state.live(Run) if r.about == "task-3")
+        assert rep != "run-3" and not da.state["run-3"].open and da.state[rep].open and db.state["run-3"].open
+
+        seq_a, seq_b = da.state.seq, db.state.seq
+        rows_a = store.db.execute("select count(*) from events where drive = ?", ("drive-a",)).fetchone()[0]
+        rows_b = store.db.execute("select count(*) from events where drive = ?", ("drive-b",)).fetchone()[0]
+        pend_a = da.log.pending()
+        assert stopped == []
+
+        def send(kind: str, **data: Any) -> dict[str, Any]:
+            return drives.answer({"drive": "drive-a", "kind": kind, "subject": "task-3", "data": data})
+
+        for kind, body in (
+            ("task.answered", {"text": "stale", "expected_run": "run-3"}),
+            ("task.answered", {"run": "run-2", "text": "stale", "expected_run": "run-3"}),
+            ("task.stopped", {"why": "stale", "expected_run": "run-3"}),
+        ):
+            assert "refused" in send(kind, **body)
+
+        assert da.state.seq == seq_a and db.state.seq == seq_b
+        assert store.db.execute("select count(*) from events where drive = ?", ("drive-a",)).fetchone()[0] == rows_a
+        assert store.db.execute("select count(*) from events where drive = ?", ("drive-b",)).fetchone()[0] == rows_b
+        assert da.log.pending() == pend_a and not da.running and stopped == []
+        assert da.state["task-3"].open and da.state[rep].open and da.state[rep].inbox == ()
+        assert da.state["task-4"].open and da.state["run-4"].open
+        assert db.state["task-3"].open and db.state["run-3"].open and db.state["run-3"].inbox == ()
+
+        assert send("task.answered", run="run-2", text="hit", expected_run=rep) == {"seq": seq_a + 1}
+        assert da.state["task-3"].open and da.state[rep].inbox == (seq_a + 1,)
+        assert db.state["run-3"].inbox == () and stopped == []
+
+        assert send("task.stopped", why="done", expected_run=rep) == {"seq": seq_a + 2}
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert not da.state["task-3"].open and da.state["task-3"].outcome == "stopped"
+        assert stopped == [rep]
+        assert da.state["task-4"].open and da.state["run-4"].open
+        assert db.state["task-3"].open and db.state["run-3"].open
+
+        seq_done = da.state.seq
+        assert "refused" in send("task.stopped", why="again", expected_run=rep)
+        assert da.state.seq == seq_done
+    finally:
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()

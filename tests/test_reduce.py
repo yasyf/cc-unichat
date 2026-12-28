@@ -551,6 +551,48 @@ def test_reply_to_a_running_worker_reaches_its_inbox_or_is_refused_and_never_sto
     assert story.state["task-3"].open and story.state["run-3"].inbox[-1] == 5
 
 
+def test_expected_run_guards_task_answered_and_task_stopped_across_replacement_and_caller_run() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    story("decision.answered", "dec-3", answer="a")
+    story("task", "ask-1", brief="check the Mac", role="operator", after=["dec-3"])
+    story("task", "ask-1", brief="watch the TUI", role="implement")
+
+    def req(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+        return {"kind": kind, "subject": subject, "data": {"run": "run-2", **data}}
+
+    assert refusal(story.state, req("task.answered", "task-5", text="ok", expected_run="run-5")) is None
+    assert refusal(story.state, req("task.answered", "task-5", text="caller", expected_run="run-2")) is not None
+    assert refusal(story.state, req("task.answered", "task-6", text="no mail", expected_run="run-6")) == (
+        "task-6 has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
+    )
+    assert refusal(story.state, req("task.stopped", "task-5", why="wrong", expected_run="run-6")) is not None
+
+    story("decision.undone", "dec-3")
+    assert story.state["run-5"].open
+    assert refusal(story.state, req("task.stopped", "task-5", why="fenced", expected_run="run-5")) is not None
+    story("decision.answered", "dec-3", answer="b")
+    rep = next(r.id for r in story.state.live(Run) if r.about == "task-5" and r.id != "run-5")
+
+    for kind, body in (("task.answered", {"text": "stale"}), ("task.stopped", {"why": "stale"})):
+        assert refusal(story.state, req(kind, "task-5", expected_run="run-5", **body)) is not None
+        before = story.state.subjects
+        assert story(kind, "task-5", run="run-2", expected_run="run-5", **body) == []
+        assert story.state.subjects is before
+
+    assert refusal(story.state, req("task.answered", "task-5", text="hit", expected_run=rep)) is None
+    assert "run.stop" not in story.kinds(story("task.answered", "task-5", run="run-2", text="hit", expected_run=rep))
+    assert story.state["task-5"].open and story.state[rep].inbox == (story.state.seq,)
+    assert story.state["run-5"].inbox == ()
+
+    assert refusal(story.state, req("task.stopped", "task-5", why="done", expected_run=rep)) is None
+    stopped = story("task.stopped", "task-5", run="run-2", why="done", expected_run=rep)
+    assert [e for e in stopped if e.kind == "run.stop"] == [Effect("run.stop", {"run": rep})]
+    assert not story.state["task-5"].open and story.state["task-5"].outcome == "stopped"
+    assert story.state["task-6"].open and story.state["run-6"].open
+    assert refusal(story.state, req("task.stopped", "task-5", why="again", expected_run=rep)) is not None
+
+
 def test_a_stopped_task_that_had_not_started_never_starts() -> None:
     story = routed()
     active: list[str] = []

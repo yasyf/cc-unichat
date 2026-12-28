@@ -1387,11 +1387,44 @@ def update_task(state: State, event: Event) -> Result:
     return schedule(state.put(replace(state[event.subject], **fields)), event)
 
 
+def current_task_run(subjects: Mapping[str, Subject], task: Task) -> Run | None:
+    if not task.open:
+        return None
+    fence, tid = task.needs.get("fence_seq", 0), task.id
+    cand = (
+        (subjects[i] for i in sorted(subjects.links.get(("run_about", tid), ()), key=subjects.ordinal))
+        if isinstance(subjects, model.Subjects)
+        else (s for s in subjects.values() if isinstance(s, Run) and s.open and s.about == tid and s.role != "judge")
+    )
+    runs = [r for r in cand if isinstance(r, Run) and seq(r.id) >= fence]
+    return runs[-1] if runs else None
+
+
+def expected_run_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if (expected := data.get("expected_run")) is None:
+        return None
+    if not isinstance(expected, str) or not expected:
+        return f"expected_run must be a non-empty run id, not {expected!r}"
+    if not (isinstance(t := subjects.get(subject), Task) and t.open):
+        return f"{subject} is not an open task"
+    if (cur := current_task_run(subjects, t)) is None:
+        return f"{subject} has no current run (expected {expected})"
+    return None if cur.id == expected else f"{subject} is currently on {cur.id}, not {expected}"
+
+
+RULES["task.stopped"] = expected_run_refusal
+
+
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    if (expected := event.data.get("expected_run")) is not None:
+        if (cur := current_task_run(state.subjects, task)) is None or cur.id != expected:
+            return state, []
+        runs = [cur]
+    else:
+        runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     state = state.put(replace(task, wait=None, outcome="stopped", why=event.data["why"]), *stopped)
@@ -1409,10 +1442,16 @@ def reads_mail(run: Run) -> bool:
 
 
 def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if why := expected_run_refusal(subjects, subject, data):
+        return why
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
         return f"{subject} is not an open task"
-    runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id)
-    if t.role == "parent" or any(reads_mail(r) for r in runs):
+    if data.get("expected_run") is not None:
+        ok = (cur := current_task_run(subjects, t)) is not None and reads_mail(cur)
+    else:
+        runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id)
+        ok = t.role == "parent" or any(reads_mail(r) for r in runs)
+    if ok:
         return None
     return f"{subject} has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
 
@@ -1422,7 +1461,12 @@ RULES["task.answered"] = answer_rule
 
 @on("task.answered")
 def answer_task(state: State, event: Event) -> Result:
-    if (task := state[event.subject]).role != "parent":
+    task = state[event.subject]
+    if (expected := event.data.get("expected_run")) is not None:
+        if (cur := current_task_run(state.subjects, task)) is None or cur.id != expected or not reads_mail(cur):
+            return state, []
+        return state.put(replace(cur, inbox=(*cur.inbox, event.seq))), []
+    if task.role != "parent":
         run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r))
         return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
     state = state.put(replace(task, wait=None, outcome="answered", why=event.data["text"]))
