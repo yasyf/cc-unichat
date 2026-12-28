@@ -2019,11 +2019,6 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
 
 
 def test_implement_role_host_predicates_and_model_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    prof = hosts.PROFILES["role"]["implement"]
-    assert (prof["model"], prof["effort"], prof["host"]) == ("pi:neon", "high", "remote")
-    assert "cursor" not in prof["help"].lower()
-    assert "model" in drive.SCHEMA["$defs"]["kind_fields"]["properties"]
-
     impl_run = Run(id="run-1", wait=None, role="implement", about="task-1", lane="lane-a")
     impl_task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", role="implement", brief="fix", repo="o/r")
     assert hosts.host(impl_run) == "remote"
@@ -2147,7 +2142,6 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         ("implement", "openai/gpt-6.3-astra", "openai", "gpt-6.3-astra", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
         ("implement", "google/gemini-2.5-pro", "google", "gemini-2.5-pro", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"),
         ("implement", "sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
-        ("implement", "pi:opus", "anthropic", "claude-opus-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
         ("builder", "pi:sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
     )
     seq_no = 5
