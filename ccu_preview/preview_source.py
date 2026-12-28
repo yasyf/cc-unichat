@@ -10,6 +10,9 @@ from typing import Any
 _SEQ_SQL = "SELECT value FROM state WHERE key = 'seq'"
 _SUB_SQL = "SELECT id, kind, data FROM subjects WHERE kind IN ('Ask', 'Decision') ORDER BY rowid"
 _PAGE_SQL = "SELECT id FROM subjects WHERE kind = 'Page'"
+_TASK_SQL = "SELECT DISTINCT json_extract(data, '$.ask') FROM subjects WHERE kind = 'Task' AND json_type(data, '$.wait') = 'object'"
+_POST_SQL = "SELECT json_extract(data, '$.about'), MIN(json_extract(data, '$.at')) FROM subjects WHERE kind = 'Post' GROUP BY 1"
+_TITLE_CHARS = range(3, 61)
 
 
 def _seq_list(value: Any) -> list[Any]:
@@ -123,19 +126,17 @@ def _extract_card(
     return options, recommended, ("\n\n".join(texts) if texts else None), reason, consequences, tables
 
 
-def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str]) -> dict[str, Any]:
+def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str], since: float | None) -> dict[str, Any]:
     doc = data["doc"] if isinstance(data.get("doc"), dict) else {}
     raw_title = doc.get("title")
     title = raw_title if isinstance(raw_title, str) and raw_title else (
         data["title"] if isinstance(data.get("title"), str) else ""
     )
     options, recommended, explanation, reason, consequences, tables = _extract_card(doc)
-    raw_since = data.get("since")
-    since = int(raw_since) if isinstance(raw_since, (int, float)) and not isinstance(raw_since, bool) else 0
     page_id = f"page-{sid}"
     page_url = f"/api/pages/{page_id}" if page_id in page_ids else None
     return {
-        "id": sid, "title": title, "since": since, "options": options,
+        "id": sid, "title": title, "since": None if since is None else int(since), "options": options,
         "recommended": recommended, "blocking": None, "bundle": None,
         "revision": _revision(title, options),
         "explanation": explanation, "reason": reason,
@@ -156,6 +157,8 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         seq_row = conn.execute(_SEQ_SQL).fetchone()
         rows = conn.execute(_SUB_SQL).fetchall()
         page_rows = conn.execute(_PAGE_SQL).fetchall()
+        tasked = {row[0] for row in conn.execute(_TASK_SQL)}
+        first_post = dict(conn.execute(_POST_SQL).fetchall())
         run_rows = query_running(conn)
         conn.execute("COMMIT")
     finally:
@@ -176,13 +179,12 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         if not isinstance(data, dict):
             raise ValueError(f"subject {sid} data must be a JSON object")
         if kind == "Ask":
-            kinds = data.get("kinds")
-            if not (isinstance(kinds, dict) and kinds) or data.get("deleted") or data.get("stopped"):
+            title, raw_doing = _text(data.get("title")), data.get("doing")
+            if title is None or len(title) not in _TITLE_CHARS or "\n" in title:
                 continue
-            raw_title, raw_doing = data.get("title"), data.get("doing")
             drive = {
                 "id": sid,
-                "name": raw_title if isinstance(raw_title, str) and raw_title else sid,
+                "name": title,
                 "waiting": 0,
                 "state": raw_doing if isinstance(raw_doing, str) else "",
                 "position": source_seq,
@@ -196,8 +198,9 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
     for sid, data in decisions:
         ask_id = data.get("ask")
         if isinstance(ask_id, str) and ask_id in by_id:
-            by_id[ask_id]["decisions"].append(_decision_view(sid, data, page_ids))
+            by_id[ask_id]["decisions"].append(_decision_view(sid, data, page_ids, first_post.get(sid)))
     attach_running(by_id, run_rows)
+    drives = [d for d in drives if d["decisions"] or d["running"] or d["id"] in tasked]
     for drive in drives:
         drive["waiting"] = len(drive["decisions"])
     drives.sort(key=lambda d: drive_sort_key(d["waiting"], len(d["running"])))

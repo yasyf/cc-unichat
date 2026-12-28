@@ -60,7 +60,7 @@ def test_private_integrated_subprocess_end_to_end(tmp_path: Path) -> None:
             assert _req(port, "GET", "/", hdrs=hdrs) == (200, b"<h1>Private Preview</h1>")
             assert json.loads(_req(port, "GET", "/api/status", hdrs=hdrs)[1]) == {"applied_seq": 10, "source_seq": 10, "lag": 0, "caught_up": True}
             listed = json.loads(_req(port, "GET", "/api/drives", hdrs=hdrs)[1])["drives"]
-            assert [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in listed] == [("ask-1", 1, 0, True), ("ask-2", 1, 0, True), ("ask-run", 0, 1, True), ("ask-old", 0, 0, False)]
+            assert [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in listed] == [("ask-1", 1, 0, True), ("ask-2", 1, 0, True), ("ask-run", 0, 1, True)]
             assert all(type(d["active"]) is bool for d in listed)
             d1 = json.loads(_req(port, "GET", "/api/drives/ask-1", hdrs=hdrs)[1])["decisions"][0]
             rev1 = d1["revision"]
@@ -75,7 +75,7 @@ def test_private_integrated_subprocess_end_to_end(tmp_path: Path) -> None:
             snap_src = lambda: (log.read_bytes(), wal.read_bytes() if wal.exists() else b"", wconn.execute("SELECT * FROM state ORDER BY key").fetchall(), wconn.execute("SELECT * FROM subjects ORDER BY id").fetchall(), wconn.execute("SELECT * FROM events ORDER BY seq").fetchall())
             before = snap_src(); ans = {"drive": "ask-1", "id": "dec-1", "choice": "Ship", "revision": rev2, "request_id": "req-1"}
             assert _req(port, "POST", "/api/answers", ans, hdrs) == (200, b'{"saved":true,"private":true,"receipt":1}')
-            assert json.loads(_req(port, "GET", "/api/drives/ask-1", hdrs=hdrs)[1])["decisions"] == [] and [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in json.loads(_req(port, "GET", "/api/drives", hdrs=hdrs)[1])["drives"]] == [("ask-2", 1, 0, True), ("ask-run", 0, 1, True), ("ask-1", 0, 0, False), ("ask-old", 0, 0, False)]
+            assert json.loads(_req(port, "GET", "/api/drives/ask-1", hdrs=hdrs)[1])["decisions"] == [] and [(d["id"], d["waiting"], d["running_count"], d["active"]) for d in json.loads(_req(port, "GET", "/api/drives", hdrs=hdrs)[1])["drives"]] == [("ask-2", 1, 0, True), ("ask-run", 0, 1, True), ("ask-1", 0, 0, False)]
         assert p1.returncode == 0
         with _run_preview(cmd, port, hdrs) as p2:
             assert _req(port, "POST", "/api/answers", ans, hdrs) == (200, b'{"saved":true,"private":true,"receipt":1}')
