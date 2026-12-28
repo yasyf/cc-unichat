@@ -1229,6 +1229,21 @@ def _synthetic_blocks_decision() -> dict:
                 "caption": "Lookup flow",
             },
             {
+                "kind": "diagram",
+                "format": "mermaid",
+                "source": (
+                    "flowchart LR\n"
+                    '  subgraph Before["Before (today)"]\n'
+                    "    b_gw[Upload gateway] --> b_chk[Virus check] --> b_rcpt[Send receipt]\n"
+                    "  end\n"
+                    '  subgraph After["After (proposed)"]\n'
+                    "    a_gw[Upload gateway] --> a_rcpt[Instant receipt] --> a_chk[Virus check]\n"
+                    "  end\n"
+                    "  Before ~~~ After"
+                ),
+                "caption": "Before and after upload flow",
+            },
+            {
                 "kind": "visual",
                 "visual": "code:python",
                 "source": "def shard_for(key: str) -> int:\n    return hash(key) % 2\n",
@@ -1344,7 +1359,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
             "els => els.map((e) => e.dataset.blockKind)"
         )
         assert kinds == [
-            "text", "links", "table", "visual", "visual", "visual", "visual", "visual", "text", "group", "custom"
+            "text", "links", "table", "visual", "visual", "visual", "visual", "diagram", "visual", "text", "group", "custom"
         ], f"Unexpected block order on {label}: {kinds}"
 
         # Safe text & inline links + XSS and unsafe scheme rejection
@@ -1380,8 +1395,8 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert arch_tabs.count() == 2
         arch_tabs.nth(1).click()
         assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
-        assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 2
-        flow_metrics = blocks_wrap.locator("figure[data-visual='mermaid'] .pb-diagram-stage").evaluate(
+        assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 4
+        flow_metrics = blocks_wrap.locator("section[data-block-kind='visual'] figure[data-visual='mermaid'] .pb-diagram-stage").evaluate(
             """stage => {
               const svg = stage.querySelector('svg.pb-svg-diagram');
               const vb = svg.viewBox.baseVal;
@@ -1410,6 +1425,22 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert flow_metrics["stageRight"] <= flow_metrics["innerWidth"] + 1, (
             f"Flow diagram stage overflowed viewport on {label}: {flow_metrics}"
         )
+        sub_groups = blocks_wrap.locator("section[data-block-kind='diagram'] .pb-diagram-group")
+        assert sub_groups.count() == 2
+        before_grp, after_grp = sub_groups.nth(0), sub_groups.nth(1)
+        assert before_grp.locator(".pb-diagram-group-title").inner_text() == "Before (today)"
+        assert after_grp.locator(".pb-diagram-group-title").inner_text() == "After (proposed)"
+        assert before_grp.locator(".pb-graph-node[data-node-id='b_gw']").text_content() == "Upload gateway"
+        assert before_grp.locator(".pb-graph-node[data-node-id='a_gw']").count() == 0
+        assert after_grp.locator(".pb-graph-node[data-node-id='a_gw']").text_content() == "Upload gateway"
+        assert after_grp.locator(".pb-graph-node[data-node-id='b_gw']").count() == 0
+        sub_tops = [
+            before_grp.locator(".pb-diagram-group-title").bounding_box()["y"],
+            before_grp.locator(".pb-diagram-stage").bounding_box()["y"],
+            after_grp.locator(".pb-diagram-group-title").bounding_box()["y"],
+            after_grp.locator(".pb-diagram-stage").bounding_box()["y"],
+        ]
+        assert sub_tops == sorted(sub_tops), f"Subgraph headings/diagrams out of order on {label}: {sub_tops}"
         assert "shard_for" in blocks_wrap.locator(".pb-code").inner_text()
 
         # Fold and group tabs
