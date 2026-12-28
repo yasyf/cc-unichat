@@ -1469,7 +1469,44 @@ import { renderBlocks } from "./page-blocks.js";
     }
   });
 
-  async function loadApproval(drive, lane, id) {
+  function approveButton(url, head, status, route) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "option-btn approval-approve";
+    btn.textContent = "Approve";
+    const payload = { action: "approve", head, request_id: createRequestId() };
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      status.textContent = `Approving head ${head.slice(0, 12)}…`;
+      let result;
+      try {
+        result = await fetchJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      } catch (_) {
+        result = { status: 0, data: null };
+      }
+      const r = result.data;
+      if (result.status === 200 && r && r.approved === true && r.action === "approve" && r.request_id === payload.request_id && r.head === head) {
+        btn.remove();
+        status.textContent = `Approved head ${head.slice(0, 12)}.`;
+        return;
+      }
+      if (result.status === 409) {
+        loadApproval(...route, "This pull request changed before your approval. Review the new head, then approve again.");
+        return;
+      }
+      if (result.status === 404) {
+        btn.remove();
+        status.textContent = "No longer open in this lane; nothing was approved.";
+        return;
+      }
+      btn.disabled = false;
+      btn.textContent = "Retry approval";
+      status.textContent = "Approval not confirmed. Retry sends the same request, so it cannot approve twice.";
+    });
+    return btn;
+  }
+
+  async function loadApproval(drive, lane, id, notice = "") {
     document.querySelector(".drive-controls").hidden = true;
     document.getElementById("rail").hidden = true;
     const path = [drive, lane].map((s) => encodeURIComponent(decodeURIComponent(s)));
@@ -1509,8 +1546,15 @@ import { renderBlocks } from "./page-blocks.js";
       row.insertCell().textContent = v;
     }
     wrap.appendChild(table);
-    p.textContent = "Read only: approving from here is not wired yet.";
-    box.append(h2, wrap, p);
+    box.append(h2, wrap);
+    if (Array.isArray(a.actions) && a.actions.includes("approve") && typeof a.head === "string" && a.head) {
+      p.setAttribute("role", "status");
+      p.textContent = notice;
+      box.append(approveButton(url, a.head, p, [drive, lane, id]));
+    } else {
+      p.textContent = notice || "Read only: approving from here is not wired yet.";
+    }
+    box.append(p);
     el.decisionContent.replaceChildren(box);
   }
 
