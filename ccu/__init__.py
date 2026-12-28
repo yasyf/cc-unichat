@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "cc-unichat"
-FLAG, LOGGED = None, {"of": "", "text": "", "after": 0, "before": 0, "limit": 50}
+FLAG, LOGGED = None, {"of": "", "text": "", "drive": "", "after": 0, "before": 0, "limit": 50}
 LOG = {
     "--kind": ("of", str),
     "--text": ("text", str),
+    "--drive": ("drive", str),
     "--after": ("after", int),
     "--before": ("before", int),
     "--limit": ("limit", int),

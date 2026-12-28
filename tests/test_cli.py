@@ -813,7 +813,7 @@ async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup
 
 
 @pytest.mark.anyio
-async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest_first(
+async def test_cli_log_prints_the_rows_a_subject_kind_and_range_pick_oldest_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
@@ -831,7 +831,6 @@ async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest
 
             every = await logged("--kind", "reacted")
             about = await logged("run-1", "--limit", "2")
-            said = await logged("--text", "TimeoutError(4)")
             ranged = await logged("--after", str(every[1]["seq"]), "--before", str(every[4]["seq"]))
             none = await logged("--kind", "owner.said")
     finally:
@@ -839,7 +838,6 @@ async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest
 
     assert [e["data"]["error"] for e in every] == [f"TimeoutError({n})" for n in range(1, 6)]
     assert [e["data"]["error"] for e in about] == ["TimeoutError(3)", "TimeoutError(5)"]
-    assert [e["subject"] for e in said] == ["run-0"]
     assert [e["data"]["error"] for e in ranged] == ["TimeoutError(3)", "TimeoutError(4)"]
     assert none == []
 

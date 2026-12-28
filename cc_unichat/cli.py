@@ -17,6 +17,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import IO, Any
 
@@ -31,7 +32,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import Log, StateError, give_back, hand_over
+from .log import Log, StateError, give_back, hand_over, load_state
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
@@ -758,14 +759,24 @@ def problem(words: str) -> None:
 @main.command(name="log")
 @click.argument("subject", required=False, default="")
 @click.option("--kind", default="", help="Only events of this kind, such as effect.failed or run.ended.")
-@click.option("--text", default="", help="Only events whose JSON data holds this text, such as an error's words.")
+@click.option("--text", default="", help="Only events whose JSON data holds this text (3+ characters), in one drive.")
+@click.option("--drive", default="", help="The drive --text searches, by its lane id; defaults to the calling run's.")
 @click.option("--after", type=int, default=0, help="Only events after this seq.")
 @click.option("--before", type=int, default=0, help="Only events before this seq.")
 @click.option("--limit", type=int, default=50, help="At most this many, the newest in the range.")
-def logged(subject: str, kind: str, text: str, after: int, before: int, limit: int) -> None:
+def logged(subject: str, kind: str, text: str, drive: str, after: int, before: int, limit: int) -> None:
     """Print the event log's rows about SUBJECT, or every subject, one JSON line each, oldest first."""
-    for event in rpc("log", subject, of=kind, text=text, after=after, before=before, limit=limit)["events"]:
+    found = rpc("log", subject, of=kind, text=text, drive=drive, after=after, before=before, limit=limit)
+    for event in found["events"]:
         click.echo(json.dumps(event, default=sorted))
+
+
+@main.command(name="index", hidden=True)
+@click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def index_history(path: Path) -> None:
+    """Index the text of events logged at PATH before it had a search index, newest first; rerun to resume."""
+    with closing((log := Log(path)).db):
+        click.echo(f"indexed {log.fill(load_state(log.db)[0])} events")
 
 
 @main.command(name="spend")
