@@ -22,6 +22,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_pla
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_DIR = ROOT / "dashboard"
 ANSWER_KEYS = frozenset(("drive", "id", "option_id", "revision", "request_id"))
+ACT_KEYS = frozenset(("drive", "action", "answer_seq"))
 APPROVAL = {
     "drive_id": "ask-1001",
     "lane_id": "widget-lane",
@@ -301,7 +302,9 @@ class SyntheticStore:
         with self.lock:
             self.items = _initial_drives()
             self.calls: list[dict[str, str]] = []
+            self.acts: list[dict] = []
             self.receipts: dict[str, tuple[dict[str, str], dict]] = {}
+            self.answered_snapshots: dict[tuple[str, str], dict] = {}
             self.seq = 0
             self.fail_next_post_status: int | None = None
             self.stale_next_decision_id: str | None = None
@@ -392,10 +395,22 @@ class SyntheticStore:
                 return 409, {"error": "stale"}
 
             self.seq += 1
+            self.answered_snapshots[(body["drive"], dec["id"])] = copy.deepcopy(dec)
             drv["decisions"] = [d for d in drv["decisions"] if d["id"] != body["id"]]
             drv["waiting"] = len(drv["decisions"])
             drv["position"] += 1
             stored_label = self.stored_option_labels.get((body["drive"], dec["id"], opt["id"]), opt["label"])
+            drv["past_decisions"] = [
+                p for p in drv.get("past_decisions", []) if p.get("id") != dec["id"]
+            ] + [
+                {
+                    "id": dec["id"],
+                    "title": dec["title"],
+                    "answer": stored_label,
+                    "answer_seq": self.seq,
+                    "undo_until": time.time() + 600,
+                }
+            ]
             res = {
                 "saved": True,
                 "private": True,
@@ -405,6 +420,43 @@ class SyntheticStore:
             }
             self.receipts[body["request_id"]] = (dict(body), res)
             return 200, res
+
+    def act(self, body: dict) -> tuple[int, dict]:
+        with self.lock:
+            delay = self.post_delay_s
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            self.acts.append(dict(body))
+            action = body.get("action", "")
+            if not isinstance(action, str) or not action.startswith("undo:"):
+                return 400, {"error": "invalid_action"}
+            dec_id = action[5:]
+            drv = self.items.get(body.get("drive", ""))
+            if drv is None:
+                return 404, {"error": "not_found"}
+            if any(d["id"] == dec_id for d in drv.get("decisions", [])):
+                return 409, {"error": "Already open", "answer": None, "answer_seq": None}
+            past = drv.get("past_decisions") or []
+            entry = next((p for p in past if p.get("id") == dec_id), None)
+            if entry is None:
+                return 409, {"error": "Undo unavailable", "answer": None, "answer_seq": None}
+            if entry.get("undo_until") is None or time.time() >= float(entry["undo_until"]):
+                return 409, {"error": "Undo window expired"}
+            if entry.get("answer_seq") != body.get("answer_seq"):
+                return 409, {
+                    "error": "Answer changed",
+                    "answer": entry.get("answer"),
+                    "answer_seq": entry.get("answer_seq"),
+                }
+            self.seq += 1
+            drv["past_decisions"] = [p for p in past if p.get("id") != dec_id]
+            snap = self.answered_snapshots.pop((body["drive"], dec_id), None)
+            if snap is not None:
+                drv["decisions"].append(copy.deepcopy(snap))
+            drv["waiting"] = len(drv["decisions"])
+            drv["position"] += 1
+            return 200, {"seq": self.seq}
 
     def approval(self, key: tuple) -> dict | None:
         with self.lock:
@@ -543,7 +595,7 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             if path is None:
                 return
             approving = path.startswith("/api/drives/") and path.endswith("/approval")
-            if path != "/api/answers" and not approving:
+            if path not in ("/api/answers", "/act") and not approving:
                 self._send_json(404, {"error": "not_found"})
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -567,6 +619,22 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             tokens = self.headers.get_all("X-CCU-Token") or []
             if len(origins) != 1 or len(tokens) != 1 or not store.check_answer_token(tokens[0]):
                 self._send_json(403, {"error": "forbidden"})
+                return
+            if path == "/act":
+                ok = (
+                    isinstance(body, dict)
+                    and body.keys() == ACT_KEYS
+                    and isinstance(body.get("drive"), str)
+                    and bool(body["drive"])
+                    and isinstance(body.get("action"), str)
+                    and bool(body["action"])
+                    and isinstance(body.get("answer_seq"), int)
+                    and not isinstance(body.get("answer_seq"), bool)
+                )
+                if not ok:
+                    self._send_json(400, {"error": "invalid_body"})
+                    return
+                self._send_json(*store.act(body))
                 return
             if (
                 not isinstance(body, dict)
@@ -747,20 +815,20 @@ def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: Synt
     assert page.locator("#status-banner").is_hidden()
 
 
-def _assert_top_and_receipt_in_view(page, viewport_height: int) -> None:
-    assert page.evaluate("window.scrollY") == 0, "Auto-advance must scroll new question to top"
-    banner_box = page.locator("#status-banner[data-kind='saved']").bounding_box()
-    title_box = page.locator(".decision-title").bounding_box()
-    assert banner_box is not None and title_box is not None
-    assert banner_box["y"] >= 0 and banner_box["y"] + banner_box["height"] <= viewport_height, (
-        f"Previous receipt out of view after auto-advance: {banner_box}"
+def _assert_retained_receipt_in_view(
+    page, viewport_height: int, title: str, label: str, receipt_num: int
+) -> None:
+    assert page.locator(".decision-title").inner_text() == title
+    assert page.locator(".options-section .option-btn").count() == 0
+    receipt = page.locator("#decision-content .decision-receipt")
+    receipt.wait_for(state="visible", timeout=5000)
+    receipt_box = receipt.bounding_box()
+    assert receipt_box is not None and 0 <= receipt_box["y"] and receipt_box["y"] + receipt_box["height"] <= viewport_height, (
+        f"Retained card receipt out of view: {receipt_box}"
     )
-    assert title_box["y"] >= 0 and title_box["y"] + title_box["height"] <= viewport_height, (
-        f"New decision title out of view after auto-advance: {title_box}"
-    )
-    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
-        "Auto-advance must focus the new decision title"
-    )
+    receipt_text = receipt.inner_text()
+    assert label in receipt_text and f"receipt #{receipt_num}" in receipt_text, receipt_text
+    assert receipt.locator(".decision-undo-btn").is_visible()
 
 
 def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
@@ -868,29 +936,28 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert hold_box is not None and 0 <= hold_box["y"] and hold_box["y"] + hold_box["height"] <= 844
     hold_btn.click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-    page.locator(".waiting-item[data-decision-id='d-unknown'][aria-current='true']").wait_for(timeout=5000)
-    _assert_top_and_receipt_in_view(page, 844)
+    page.locator("#waiting-count", has_text="1").wait_for(timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 844, "Pick staging region for synthetic rollout", "Hold", 1)
     assert len(store.calls) == 1
     assert store.calls[0]["drive"] == "orbiter"
     assert store.calls[0]["id"] == "d-oldest"
     assert store.calls[0]["revision"] == "rev-o1"
     assert store.calls[0]["option_id"] == "opt-hold"
-    assert page.locator("#waiting-count").inner_text() == "1"
-    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
     saved_text = page.locator("#status-banner").inner_text()
     assert "Pick staging region for synthetic rollout" in saved_text
     assert "Hold" in saved_text
     assert "receipt #1" in saved_text
-    assert "Keep <script>alert(1)</script> literal?" not in saved_text
-    page.locator(".option-btn[data-choice='Keep literal']:not(:disabled)").wait_for(timeout=5000)
     if shot_dir:
         page.screenshot(path=str(shot_dir / "phone-02-saved.png"), full_page=True)
     with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
         page.locator("#refresh-btn").click()
     page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
-    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    _assert_retained_receipt_in_view(page, 844, "Pick staging region for synthetic rollout", "Hold", 1)
 
-    # Inject 503 uncertain failure on remaining Orbiter decision, verify same request_id on retry
+    # Select remaining Orbiter decision from Waiting; inject 503 uncertain failure, verify same request_id on retry
+    page.locator(".waiting-item[data-decision-id='d-unknown']").click()
+    page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
     store.fail_next_post_status = 503
     page.locator(".option-btn[data-choice='Keep literal']").click()
     page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=5000)
@@ -900,7 +967,9 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
 
     page.get_by_role("button", name="Retry same answer").click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    page.locator("#waiting-count", has_text="0").wait_for(timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 844, "Keep <script>alert(1)</script> literal?", "Keep literal", 2)
     assert len(store.calls) == 3
     assert store.calls[2] == store.calls[1]
     assert store.calls[2]["request_id"] == retry_req_id
@@ -945,18 +1014,18 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
 
     page.locator(".option-btn[data-choice='Cap at 5']").click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-    page.locator(".waiting-item[data-decision-id='h-newer'][aria-current='true']").wait_for(timeout=5000)
-    assert page.locator(".decision-title").inner_text() == "Choose nightly backup window"
+    page.locator("#waiting-count", has_text="2").wait_for(timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 844, "Approve synthetic retry cap", "Cap at 5", 3)
     assert page.locator(".decision-page-link").count() == 0
     harbor_saved = page.locator("#status-banner").inner_text()
     assert "Approve synthetic retry cap" in harbor_saved
     assert "Cap at 5" in harbor_saved
     assert "receipt #3" in harbor_saved
-    assert "Choose nightly backup window" not in harbor_saved
     assert store.calls[-1]["revision"] == "rev-h1b"
     assert store.calls[-1]["request_id"] != stale_req_id
     assert store.calls[-1]["option_id"] == "opt-cap-5"
-    # Explicit waiting-list navigation clears saved confirmation
+    # Explicit waiting-list navigation clears saved confirmation and switches to next decision
     page.locator(".waiting-item[data-decision-id='h-later']").click()
     page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
     assert page.locator(".decision-title").inner_text() == "Confirm synthetic log retention"
@@ -1026,7 +1095,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
         page.screenshot(path=str(shot_dir / "desktop-02-switched-harbor.png"), full_page=True)
     store.drive_delays_s.clear()
 
-    # Switch back to Orbiter, verify immediate pending state, double-submit guard, and scroll reset on auto-advance
+    # Switch back to Orbiter, verify immediate pending state, double-submit guard, and retained receipt on save/refresh
     _switch_drive(page, "orbiter")
     page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
     page.evaluate("window.scrollTo(0, 220)")
@@ -1044,27 +1113,28 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     assert store.calls[0]["id"] == "d-oldest"
     assert store.calls[0]["revision"] == "rev-o1"
     page.locator("#waiting-count", has_text="1").wait_for(timeout=5000)
-    page.locator(".waiting-item[data-decision-id='d-unknown'][aria-current='true']").wait_for(timeout=5000)
-    _assert_top_and_receipt_in_view(page, 800)
-    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 800, "Pick staging region for synthetic rollout", "EU-Central", 1)
     desktop_saved = page.locator("#status-banner").inner_text()
     assert "Pick staging region for synthetic rollout" in desktop_saved
     assert "EU-Central" in desktop_saved
     assert "receipt #1" in desktop_saved
-    assert "Keep <script>alert(1)</script> literal?" not in desktop_saved
-    page.locator(".option-btn[data-choice='Keep literal']:not(:disabled)").wait_for(timeout=5000)
     if shot_dir:
         page.screenshot(path=str(shot_dir / "desktop-03-saved.png"), full_page=True)
     with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
         page.locator("#refresh-btn").click()
     page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
-    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
-    # Answer remaining decision and verify drive switch via Older clears saved confirmation and keeps selected older visible
+    _assert_retained_receipt_in_view(page, 800, "Pick staging region for synthetic rollout", "EU-Central", 1)
+    # Navigate to remaining decision, answer it, and verify drive switch via Older clears saved confirmation
+    page.locator(".waiting-item[data-decision-id='d-unknown']").click()
+    page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
     store.post_delay_s = 0.0
     with page.expect_response(lambda r: r.url == f"{origin}/api/drives" and r.status == 200):
         page.locator(".option-btn[data-choice='Keep literal']").click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    page.locator("#waiting-count", has_text="0").wait_for(timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 800, "Keep <script>alert(1)</script> literal?", "Keep literal", 2)
     last_saved = page.locator("#status-banner").inner_text()
     assert "Keep <script>alert(1)</script> literal?" in last_saved
     assert "Keep literal" in last_saved
@@ -1105,16 +1175,15 @@ def _run_rapid_click_flow(browser, origin: str, store: SyntheticStore) -> None:
         time.sleep(delay_s)
         page.mouse.click(x, y)
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-        page.locator(".waiting-item[data-decision-id='h-newer'][aria-current='true']").wait_for(timeout=5000)
-        assert page.locator(".decision-title").inner_text() == "Choose nightly backup window"
-        assert page.locator("#waiting-count").inner_text() == "1"
-        assert page.evaluate(
-            "([px, py]) => Boolean(document.elementFromPoint(px, py)?.closest('.option-btn'))",
-            [x, y],
-        ), f"Click point ({x}, {y}) did not overlap a newly shown option button"
-        assert len(store.calls) == 1 and store.calls[0]["id"] == "h-stale"
+        page.locator("#waiting-count", has_text="1").wait_for(timeout=5000)
+        page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+        assert page.locator(".decision-title").inner_text() == "Approve synthetic retry cap"
+        assert page.locator(".options-section .option-btn").count() == 0
+        assert len(store.calls) == 1 and store.calls[0]["id"] == "h-stale" and not store.acts
+        page.locator(".waiting-item[data-decision-id='h-newer']").click()
+        page.locator(".decision-title", has_text="Choose nightly backup window").wait_for(timeout=5000)
         page.locator(".option-btn[data-choice='06:00 UTC']").click()
-        page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+        page.locator("#waiting-count", has_text="0").wait_for(timeout=5000)
         assert len(store.calls) == 2 and store.calls[1]["id"] == "h-newer"
 
     store.reset()
@@ -1125,9 +1194,9 @@ def _run_rapid_click_flow(browser, origin: str, store: SyntheticStore) -> None:
     btn = page.locator(".option-btn[data-choice='Cap at 5']")
     btn.click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-    assert btn.is_disabled()
-    page.locator(".waiting-item[data-decision-id='h-newer'][aria-current='true']").wait_for(timeout=5000)
-    assert len(store.calls) == 1
+    page.locator("#decision-content .decision-receipt").wait_for(state="visible", timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    assert len(store.calls) == 1 and not store.acts
 
     assert not bad_requests, f"Forbidden requests on rapid-click check: {bad_requests}"
     assert not page_errors, f"Page errors on rapid-click check: {page_errors}"
@@ -2106,10 +2175,12 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(shot_dir / f"{label}-05-native-page.png"), full_page=True)
 
-        # One tap answers; the card-only decision follows with card_blocks and no page link
+        # One tap answers and retains card; clicking next waiting item opens the card-only decision
         page.locator(".option-btn[data-choice='Bucket']").click()
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+        page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
         assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["option_id"] == "opt-bucket"
+        page.locator(".waiting-item[data-decision-id='n-card']").click()
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
         assert page.locator(".decision-blocks").count() == 0
         assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
@@ -2123,6 +2194,8 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
 
         # Next decision uses decision.story once above trial and choices, and resolves decision.links without touching custom code
         page.locator(".option-btn[data-choice='Rename']:not(:disabled)").click()
+        page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+        page.locator(".waiting-item[data-decision-id='n-story']").click()
         page.locator(".decision-title", has_text="Publish the synthetic rollout note?").wait_for(timeout=5000)
         page.locator(".decision-blocks[data-source='page_blocks']").wait_for(state="visible", timeout=5000)
         story_tops = [
@@ -2356,22 +2429,147 @@ def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
     )
     page.locator(".option-btn[data-option-id='opt-alpha']").click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
     reordered_call = store.calls[-1]
     assert set(reordered_call.keys()) == ANSWER_KEYS, reordered_call
     assert reordered_call["id"] == "d-reordered" and reordered_call["option_id"] == "opt-alpha"
     assert store.answer_token not in page.url and store.answer_token not in json.dumps(reordered_call)
     saved_reordered = page.locator("#status-banner").inner_text()
     assert "First route" in saved_reordered and "Mutated DOM label" not in saved_reordered
+    card_reordered = page.locator("#decision-content .decision-receipt").inner_text()
+    assert "First route" in card_reordered and "Mutated DOM label" not in card_reordered
 
     # Case 2: receipt shows returned server label differing from page text
+    page.locator(".waiting-item[data-decision-id='d-server-label']").click()
     page.locator(".decision-title", has_text="Confirm stored label receipt?").wait_for(timeout=5000)
     page.locator(".option-btn[data-option-id='opt-stable-42']:not(:disabled)").click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
     assert store.calls[-1]["id"] == "d-server-label" and store.calls[-1]["option_id"] == "opt-stable-42"
     server_receipt = page.locator("#status-banner").inner_text()
     assert "Authoritative stored route" in server_receipt
     assert "Stale page wording" not in server_receipt
+    card_receipt = page.locator("#decision-content .decision-receipt").inner_text()
+    assert "Authoritative stored route" in card_receipt and "Stale page wording" not in card_receipt
 
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
+
+
+def _run_undo_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Synthetic Undo regression: retained receipt survives refresh, 200 reopens, 409 stale keeps newer choice."""
+    store.reset()
+    with store.lock:
+        store.items = {
+            "undo-check": {
+                "id": "undo-check",
+                "name": "Undo check",
+                "waiting": 2,
+                "active": True,
+                "state": "verifying undo",
+                "position": 1,
+                "counts": {},
+                "running": [],
+                "spend": None,
+                "decisions": [
+                    {
+                        "id": "dec-undo-1",
+                        "title": "Keep synthetic cache warm?",
+                        "explanation": "Synthetic undo test card.",
+                        "reason": "",
+                        "tables": [],
+                        "consequences": {},
+                        "page_url": None,
+                        "since": 1700001000,
+                        "options": [
+                            _opt("opt-warm", "Warm cache"),
+                            _opt("opt-cold", "Cold start"),
+                        ],
+                        "recommended": "Warm cache",
+                        "blocking": 1,
+                        "bundle": None,
+                        "revision": "rev-undo-1",
+                    },
+                    {
+                        "id": "dec-undo-2",
+                        "title": "Secondary waiting card",
+                        "explanation": "",
+                        "reason": "",
+                        "tables": [],
+                        "consequences": {},
+                        "page_url": None,
+                        "since": 1700002000,
+                        "options": [_opt("opt-yes", "Yes"), _opt("opt-no", "No")],
+                        "recommended": None,
+                        "blocking": None,
+                        "bundle": None,
+                        "revision": "rev-undo-2",
+                    },
+                ],
+            }
+        }
+        store.stored_option_labels[("undo-check", "dec-undo-1", "opt-warm")] = "Stored warm policy"
+
+    ctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+
+    page.goto(f"{origin}/", wait_until="networkidle")
+    page.locator(".decision-title", has_text="Keep synthetic cache warm?").wait_for(timeout=5000)
+
+    # Answer stays in place with stored label + Undo, and survives selected-drive refresh
+    page.locator(".option-btn[data-option-id='opt-warm']").click()
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Stored warm policy", 1)
+    assert page.locator("#waiting-count").inner_text() == "1"
+    with page.expect_response(lambda r: r.url == f"{origin}/api/drives/undo-check" and r.status == 200):
+        page.locator("#refresh-btn").click()
+    _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Stored warm policy", 1)
+
+    # 200 {seq} authenticated same-origin JSON POST /act refreshes and reopens the decision
+    with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200) as act_info:
+        page.locator(".decision-undo-btn").click()
+    page.locator(".option-btn[data-option-id='opt-warm']:not(:disabled)").wait_for(timeout=5000)
+    assert page.locator(".decision-title").inner_text() == "Keep synthetic cache warm?"
+    assert page.locator("#waiting-count").inner_text() == "2"
+    assert store.acts == [{"drive": "undo-check", "action": "undo:dec-undo-1", "answer_seq": 1}]
+    act_hdrs = act_info.value.request.all_headers()
+    assert act_hdrs.get("x-ccu-token") == store.answer_token
+    assert act_hdrs.get("origin") == origin
+    assert "application/json" in act_hdrs.get("content-type", "")
+    assert store.answer_token not in page.url and store.answer_token not in json.dumps(store.acts)
+
+    # Answer again (receipt #3), then replace server choice with newer answer_seq #99; 409 must never undo newer choice
+    page.locator(".option-btn[data-option-id='opt-warm']").click()
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Stored warm policy", 3)
+    with store.lock:
+        store.items["undo-check"]["past_decisions"] = [
+            {
+                "id": "dec-undo-1",
+                "title": "Keep synthetic cache warm?",
+                "answer": "Newer server choice",
+                "answer_seq": 99,
+                "undo_until": time.time() + 600,
+            }
+        ]
+    with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+        page.locator(".decision-undo-btn").click()
+    page.locator("#status-banner[data-kind='conflict']").wait_for(state="visible", timeout=5000)
+    page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+    assert store.acts[-1] == {"drive": "undo-check", "action": "undo:dec-undo-1", "answer_seq": 3}
+    _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Newer server choice", 99)
+    assert page.locator("#waiting-count").inner_text() == "1"
+    with store.lock:
+        assert store.items["undo-check"]["past_decisions"][0]["answer"] == "Newer server choice"
+        store.items["undo-check"]["past_decisions"][0]["undo_until"] = time.time() - 5
+
+    # Expired undo_until hides Undo on refresh while keeping the stored receipt on the card
+    with page.expect_response(lambda r: r.url == f"{origin}/api/drives/undo-check" and r.status == 200):
+        page.locator("#refresh-btn").click()
+    receipt_text = page.locator("#decision-content .decision-receipt").inner_text()
+    assert "Newer server choice" in receipt_text and "receipt #99" in receipt_text
+    assert page.locator("#decision-content .decision-undo-btn").count() == 0
     assert not bad_requests and not page_errors, (bad_requests, page_errors)
     ctx.close()
 
@@ -2638,11 +2836,14 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(shot_dir / f"{label}-06b-qualifiers.png"), full_page=True)
 
-        # Answering advances to a card with a separate text intro block + plain table and redundant summary
+        # Answering retains card; selecting next waiting item opens separate text intro + plain table card
         page.locator(".option-btn[data-option-id='opt-reserved']").click()
-        page.locator(".decision-title", has_text="Pick synthetic archive storage class").wait_for(timeout=5000)
+        page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
         assert store.calls[-1].keys() == ANSWER_KEYS and store.calls[-1]["option_id"] == "opt-reserved"
         assert "Reserved pool" in page.locator("#status-banner").inner_text()
+        assert "Reserved pool" in page.locator("#decision-content .decision-receipt").inner_text()
+        page.locator(".waiting-item[data-decision-id='q-card-intro']").click()
+        page.locator(".decision-title", has_text="Pick synthetic archive storage class").wait_for(timeout=5000)
         page.wait_for_function(
             "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
             timeout=5000,
@@ -2871,6 +3072,7 @@ def main() -> int:
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_split_page_flow(browser, origin, store)
                 _run_option_id_flow(browser, origin, store)
+                _run_undo_flow(browser, origin, store)
                 _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
