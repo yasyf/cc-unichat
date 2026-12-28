@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ccu:starting-drives` skill in the `ccu` plugin: how to design and start a drive definition, with a field reference (`item.md`), three worked definitions that pass `ccu drive check` (`examples.md`, `examples/*.json`) and a fault table for a running drive (`faults.md`).
 
 ### Changed
+- The `implement` role now runs `pi` on a remote box with its model set in `profiles.toml`, and the Cursor host is removed.
 - The coordinator's prompt (`roles/owner.md`) is rewritten for the drive runtime: it designs the graph (kinds, criteria, checks, verifiers, one worker per item, card drafts as items), reshapes it with `ccu drive revise`, and reports what it observed. A coordinator is given no plugin skill on either CLI, and the `ccu:coordinate` and `ccu:research-drive` skills are gone, their still-true parts folded into the prompt. `ccu change` is in its command list, `ccu page` states the document shape its validator demands, and the `ccu drive` commands list every definition field.
 
 ### Fixed
