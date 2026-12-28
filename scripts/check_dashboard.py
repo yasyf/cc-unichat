@@ -1243,6 +1243,86 @@ def _run_drive_summary_flow(
         ctx.close()
 
 
+def _run_work_history_flow(
+    browser, origin: str, store: SyntheticStore, shot_dir: Path | None
+) -> None:
+    """Scoped check for per-drive running/work worker context and read-only past_decisions history."""
+    now_sec = int(time.time())
+    open_until, past_until = now_sec + 600, now_sec - 600
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["running"] = [
+                {"id": "run-1", "title": "Build preview assets", "role": "implement", "model": "sonnet"},
+                {"id": "run-2", "title": "Check <img src=x onerror=alert(1)> layout"},
+            ]
+            store.items["orbiter"]["work"] = [
+                {"id": "task-2", "run": "run-2", "title": "Check <img src=x onerror=alert(1)> layout", "worker": "review", "lane": "ui", "status": "running"},
+                {"id": "task-3", "title": "Measure warm latency", "label": "Builder", "status": "working"},
+                {"id": "task-4", "title": "Finished archive pass", "role": "research", "status": "done"},
+            ]
+            store.items["orbiter"]["past_decisions"] = [
+                {"id": "dec-21", "title": "Pick synthetic cache TTL", "answer": "15 minutes", "answer_seq": 18, "undo_until": open_until},
+                {"id": "dec-20", "title": "Keep <b>plain</b> titles?", "answer": "Keep literal", "answer_seq": 12, "undo_until": past_until},
+                {"id": "dec-19", "title": "Select staging mirror", "answer": "US-West", "answer_seq": 9, "undo_until": None},
+            ]
+            store.items["beacon"]["past_decisions"] = [
+                {"id": "dec-31", "title": "Enable synthetic digest", "answer": "Daily", "answer_seq": 4, "undo_until": None},
+            ]
+
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_phone, has_touch=is_phone)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".past-decisions-group").wait_for(state="visible", timeout=5000)
+        _assert_layout_and_banner(page)
+
+        runs = page.locator(".running-item")
+        assert runs.count() == 3, runs.all_inner_texts()
+        assert runs.nth(0).locator(".running-title").inner_text() == "Build preview assets"
+        assert runs.nth(0).locator(".running-who").inner_text() == "implement · sonnet"
+        assert runs.nth(1).locator(".running-title").inner_text() == "Check <img src=x onerror=alert(1)> layout"
+        assert runs.nth(1).locator(".running-who").inner_text() == "review · ui"
+        assert runs.nth(1).locator("img").count() == 0
+        assert runs.nth(2).locator(".running-title").inner_text() == "Measure warm latency"
+        assert runs.nth(2).locator(".running-who").inner_text() == "Builder"
+        assert "Finished archive pass" not in page.locator(".running-group").inner_text()
+
+        history = page.locator(".past-decisions-group")
+        assert history.locator(".context-label").inner_text() == "Past decisions (3)"
+        assert history.locator("button").count() == 0
+        p21 = history.locator(".past-decision-item[data-decision-id='dec-21']")
+        assert p21.get_attribute("data-answer-seq") == "18"
+        assert p21.locator(".past-decision-title").inner_text() == "Pick synthetic cache TTL"
+        assert p21.locator(".past-decision-answer").inner_text() == "15 minutes"
+        win = p21.locator(".past-decision-window")
+        assert win.inner_text().startswith("Reversible until ")
+        assert not (win.get_attribute("datetime") or "").startswith("1970-")
+        p20 = history.locator(".past-decision-item[data-decision-id='dec-20']")
+        assert p20.locator(".past-decision-title").inner_text() == "Keep <b>plain</b> titles?"
+        assert p20.locator("b").count() == 0 and p20.locator(".past-decision-window").count() == 0
+        p19 = history.locator(".past-decision-item[data-decision-id='dec-19']")
+        assert p19.locator(".past-decision-answer").inner_text() == "US-West"
+        assert p19.locator(".past-decision-window").count() == 0
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-work-history.png"), full_page=True)
+
+        # Per-drive history only: switching to Beacon shows only Beacon's past decision
+        _switch_drive(page, "beacon")
+        page.locator(".past-decision-item[data-decision-id='dec-31']").wait_for(state="visible", timeout=5000)
+        assert page.locator("#context-card").is_visible()
+        beacon_history = page.locator(".past-decisions-group").inner_text()
+        assert "Enable synthetic digest" in beacon_history and "Daily" in beacon_history
+        assert "Pick synthetic cache TTL" not in beacon_history
+        assert len(store.calls) == 0
+        assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        ctx.close()
+
+
 def _synthetic_blocks_decision() -> dict:
     return {
         "id": "b-interactive",
@@ -2589,6 +2669,7 @@ def main() -> int:
                 _run_desktop_flow(browser, origin, store, args.screenshots_dir)
                 _run_rapid_click_flow(browser, origin, store)
                 _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
+                _run_work_history_flow(browser, origin, store, args.screenshots_dir)
                 _run_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_option_id_flow(browser, origin, store)

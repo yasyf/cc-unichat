@@ -70,7 +70,8 @@
   color: var(--muted-foreground);
 }
 
-.approval-list {
+.approval-list,
+.past-decisions-list {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -79,7 +80,8 @@
   gap: 0.45rem;
 }
 
-.approval-item {
+.approval-item,
+.past-decision-item {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
@@ -90,7 +92,8 @@
   min-width: 0;
 }
 
-.approval-head-row {
+.approval-head-row,
+.past-decision-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -99,11 +102,13 @@
   min-width: 0;
 }
 
-.approval-id {
+.approval-id,
+.past-decision-title {
   font-size: 0.8125rem;
   font-weight: 600;
   color: var(--foreground);
   min-width: 0;
+  flex: 1 1 auto;
   overflow-wrap: anywhere;
 }
 
@@ -240,4 +245,38 @@
   margin: 0;
   font-size: 0.8125rem;
   color: var(--muted-foreground);
+}
+
+.running-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.2rem 0.5rem;
+}
+
+.running-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.running-who {
+  font-size: 0.75rem;
+  font-weight: 550;
+  color: var(--muted-foreground);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.past-decision-answer {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.past-decision-window {
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
 }

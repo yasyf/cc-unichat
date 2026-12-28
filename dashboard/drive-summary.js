@@ -8,12 +8,29 @@
     maximumFractionDigits: 2,
   });
 
+  const dateTimeFormat = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
   function nonEmptyText(v) {
     return typeof v === "string" ? v.trim() : "";
   }
 
   function isPositiveInt(v) {
     return typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v > 0;
+  }
+
+  function isPositiveUnixSec(v) {
+    return typeof v === "number" && Number.isFinite(v) && v > 0;
+  }
+
+  function formatUnixSec(sec) {
+    if (!isPositiveUnixSec(sec)) return "";
+    const d = new Date(sec * 1000);
+    return Number.isNaN(d.getTime()) ? "" : dateTimeFormat.format(d);
   }
 
   function isDriveActive(drv) {
@@ -110,6 +127,97 @@
       const title = nonEmptyText(entry.title);
       if (!id && !title) continue;
       items.push({ id, title: title || id });
+    }
+    return items;
+  }
+
+  function isRunningWork(item) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    if (item.live === true || item.running === true) return true;
+    const status = nonEmptyText(item.status).toLowerCase();
+    return status === "running" || status === "working" || status === "in_progress";
+  }
+
+  function runningKeys(item) {
+    return [item.id, item.run, item.task].map(nonEmptyText).filter(Boolean);
+  }
+
+  function runningTitle(item) {
+    return ["title", "summary", "task_title", "advances", "id", "task"].map((k) => nonEmptyText(item[k])).find(Boolean) || "";
+  }
+
+  function formatWho(primary, fallback) {
+    const sources = [primary, fallback].filter((s) => s && typeof s === "object" && !Array.isArray(s));
+    const pick = (keys) => {
+      for (const src of sources) {
+        for (const k of keys) {
+          const text = nonEmptyText(src[k]);
+          if (text) return text;
+        }
+      }
+      return "";
+    };
+    const seen = new Set();
+    return [pick(["who", "label", "worker", "role", "owner"]), pick(["model"]), pick(["lane"])]
+      .filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase()))
+      .join(" · ");
+  }
+
+  function normalizeRunning(driveData) {
+    const rawRunning = Array.isArray(driveData && driveData.running) ? driveData.running : [];
+    const work = driveData && driveData.work;
+    const fromWorkRunning = Boolean(work && !Array.isArray(work) && typeof work === "object" && Array.isArray(work.running));
+    const rawWork = Array.isArray(work) ? work : fromWorkRunning ? work.running : [];
+    const workByKey = new Map();
+    const activeWork = [];
+    for (const w of rawWork) {
+      if (!w || typeof w !== "object" || Array.isArray(w)) continue;
+      for (const k of runningKeys(w)) if (!workByKey.has(k)) workByKey.set(k, w);
+      if (fromWorkRunning || isRunningWork(w)) activeWork.push(w);
+    }
+    const items = [];
+    const matchedWork = new Set();
+    const seenKeys = new Set();
+    for (const entry of rawRunning) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const title = runningTitle(entry);
+      if (!title) continue;
+      const keys = runningKeys(entry);
+      const workMatch =
+        keys.map((k) => workByKey.get(k)).find(Boolean) ||
+        activeWork.find((w) => !matchedWork.has(w) && runningTitle(w).toLowerCase() === title.toLowerCase()) ||
+        null;
+      if (workMatch) {
+        matchedWork.add(workMatch);
+        for (const k of runningKeys(workMatch)) seenKeys.add(k);
+      }
+      for (const k of keys) seenKeys.add(k);
+      items.push({ id: keys[0] || "", title, who: formatWho(entry, workMatch) });
+    }
+    for (const w of activeWork) {
+      if (matchedWork.has(w)) continue;
+      const keys = runningKeys(w);
+      if (keys.some((k) => seenKeys.has(k))) continue;
+      const title = runningTitle(w);
+      if (!title) continue;
+      for (const k of keys) seenKeys.add(k);
+      items.push({ id: keys[0] || "", title, who: formatWho(w, null) });
+    }
+    return items;
+  }
+
+  function normalizePastDecisions(raw) {
+    if (!Array.isArray(raw)) return [];
+    const items = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const id = nonEmptyText(entry.id);
+      const title = nonEmptyText(entry.title);
+      if (!title && !id) continue;
+      const seq = entry.answer_seq;
+      const answerSeq = typeof seq === "number" && Number.isInteger(seq) && seq >= 0 ? seq : null;
+      const undoUntil = isPositiveUnixSec(entry.undo_until) ? entry.undo_until : null;
+      items.push({ id, title: title || id, answer: nonEmptyText(entry.answer), answerSeq, undoUntil });
     }
     return items;
   }
@@ -221,14 +329,8 @@
           )
         : [];
 
-    const rawRunning = Array.isArray(driveData.running)
-      ? driveData.running.filter(
-          (r) =>
-            r &&
-            typeof r === "object" &&
-            (nonEmptyText(r.title).length > 0 || nonEmptyText(r.id).length > 0)
-        )
-      : [];
+    const running = normalizeRunning(driveData);
+    const pastDecisions = normalizePastDecisions(driveData.past_decisions);
 
     const spend = normalizeSpend(driveData.spend);
     const approvals = normalizeApprovals(driveData.approvals);
@@ -237,7 +339,8 @@
     if (
       !progress &&
       rawCounts.length === 0 &&
-      rawRunning.length === 0 &&
+      running.length === 0 &&
+      pastDecisions.length === 0 &&
       !spend &&
       approvals.length === 0
     ) {
@@ -275,18 +378,28 @@
 
     bodyEl.appendChild(renderProgress(progress));
 
-    if (rawRunning.length > 0) {
+    if (running.length > 0) {
       const grp = document.createElement("div");
-      grp.className = "context-group";
+      grp.className = "context-group running-group";
       const lbl = document.createElement("p");
       lbl.className = "context-label";
       lbl.textContent = "Running now";
       const ul = document.createElement("ul");
       ul.className = "running-list";
-      for (const item of rawRunning) {
+      for (const item of running) {
         const li = document.createElement("li");
         li.className = "running-item";
-        li.textContent = nonEmptyText(item.title) || nonEmptyText(item.id);
+        if (item.id) li.dataset.runId = item.id;
+        const titleEl = document.createElement("span");
+        titleEl.className = "running-title";
+        titleEl.textContent = item.title;
+        li.appendChild(titleEl);
+        if (item.who) {
+          const whoEl = document.createElement("span");
+          whoEl.className = "running-who";
+          whoEl.textContent = item.who;
+          li.appendChild(whoEl);
+        }
         ul.appendChild(li);
       }
       grp.append(lbl, ul);
@@ -383,6 +496,50 @@
       grp.append(hdr, ul);
       bodyEl.appendChild(grp);
     }
+
+    if (pastDecisions.length > 0) {
+      const grp = document.createElement("div");
+      grp.className = "context-group past-decisions-group";
+      const lbl = document.createElement("p");
+      lbl.className = "context-label";
+      lbl.textContent = `Past decisions (${pastDecisions.length})`;
+      const ul = document.createElement("ul");
+      ul.className = "past-decisions-list";
+      const nowSec = Date.now() / 1000;
+      for (const item of pastDecisions) {
+        const li = document.createElement("li");
+        li.className = "past-decision-item";
+        if (item.id) li.dataset.decisionId = item.id;
+        if (item.answerSeq !== null) li.dataset.answerSeq = String(item.answerSeq);
+        if (item.undoUntil !== null) li.dataset.undoUntil = String(item.undoUntil);
+        const head = document.createElement("div");
+        head.className = "past-decision-head";
+        const titleEl = document.createElement("span");
+        titleEl.className = "past-decision-title";
+        titleEl.textContent = item.title;
+        head.appendChild(titleEl);
+        if (item.answer) {
+          const ansEl = document.createElement("span");
+          ansEl.className = "badge badge-ok past-decision-answer";
+          ansEl.textContent = item.answer;
+          head.appendChild(ansEl);
+        }
+        li.appendChild(head);
+        if (item.undoUntil !== null && item.undoUntil > nowSec) {
+          const formatted = formatUnixSec(item.undoUntil);
+          if (formatted) {
+            const winEl = document.createElement("time");
+            winEl.className = "past-decision-window";
+            winEl.setAttribute("datetime", new Date(item.undoUntil * 1000).toISOString());
+            winEl.textContent = `Reversible until ${formatted}`;
+            li.appendChild(winEl);
+          }
+        }
+        ul.appendChild(li);
+      }
+      grp.append(lbl, ul);
+      bodyEl.appendChild(grp);
+    }
   }
 
   function renderDecisionBlockers(decision) {
@@ -435,6 +592,8 @@
     normalizeSpend,
     normalizeApprovals,
     normalizeBlockers,
+    normalizeRunning,
+    normalizePastDecisions,
     getBlockingCount,
     formatHeaderState,
     renderDriveSummary,
