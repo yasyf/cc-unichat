@@ -1378,6 +1378,11 @@ def _entries(event: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
                 yield "tool", out
 
 
+def transcript_source(stream: Path) -> Path:
+    head = header(stream)[0]
+    return Path(head["resident"]) if head.get("driver") == pi.DRIVER and isinstance(head.get("resident"), str) else stream
+
+
 def transcript(stream: Path, after: int = 0) -> dict[str, Any]:
     head = header(stream)[0]
     is_pi = head.get("driver") == pi.DRIVER

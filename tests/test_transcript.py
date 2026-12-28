@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import select
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -414,3 +418,199 @@ async def test_terminal_steer_and_coordinator_turns_across_drives(
             for task in list(d.running):
                 task.cancel()
         store2.db.close()
+
+
+@pytest.mark.anyio
+async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watch_opens, active_watches, wake_count = [0], [0], [0]
+    real_watched = run.watched if hasattr(select, "kqueue") else None
+
+    @contextmanager
+    def tracked_watched(spool: Any) -> Iterator[Any]:
+        watch_opens[0] += 1
+        active_watches[0] += 1
+        try:
+            if real_watched is not None:
+                with real_watched(spool) as raw_wake:
+                    async def wake() -> None:
+                        await raw_wake()
+                        wake_count[0] += 1
+
+                    yield wake
+            else:
+                seen = [os.fstat(spool.fileno()).st_size]
+
+                async def wake() -> None:
+                    while (cur := os.fstat(spool.fileno()).st_size) == seen[0]:
+                        await asyncio.sleep(0.01)
+                    seen[0] = cur
+                    wake_count[0] += 1
+
+                yield wake
+        finally:
+            active_watches[0] -= 1
+
+    monkeypatch.setattr(run, "watched", tracked_watched)
+
+    async def wait_until(cond: Callable[[], bool], timeout: float = 2.0) -> None:
+        end = asyncio.get_running_loop().time() + timeout
+        while not cond():
+            assert asyncio.get_running_loop().time() < end, "timed out waiting for condition"
+            await asyncio.sleep(0.01)
+
+    res_a = tmp_path / "resident-a.jsonl"
+    res_a.write_bytes(b"")
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        p = tmp_path / f"{rid}.jsonl"
+        if effect.data.get("role") == "owner" and effect.data.get("about") == "lane-a":
+            p.write_text(json.dumps({"type": "ccu.start", "driver": pi.DRIVER, "resident": str(res_a), "offset": res_a.stat().st_size}) + "\n")
+        else:
+            p.write_text(
+                json.dumps({"type": "ccu.start", "host": "local"}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"init {rid}"}]}}) + "\n"
+            )
+        return "run.started", rid, {"host": "local", "stream": str(p), "pid": 1}
+
+    executors = {k: noop for k in ("run.follow", "run.stop", "run.steer", "lane.stop", "publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")} | {"run.start": start_run}
+    store = log.DriveLog(tmp_path / "held.db")
+    drives = Drives(store, executors, now=lambda: 100.0, slots=PhysicalSlots(local=4, boxes=2))
+    sock = tmp_path / "held.sock"
+    unix_srv = await drives.listen(sock)
+
+    async def settle_all() -> None:
+        while pending := [t for d in drives.daemons.values() for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}})
+        await settle_all()
+        run_a = next(r.id for r in da.state.live(Run) if r.role == "builder")
+        run_b = next(r.id for r in db.state.live(Run) if r.role == "builder")
+
+        # Scoped auth, validation, drive isolation, and non-waiting format preservation.
+        assert "refused" in await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0, "wait": True}, local=False)
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0, "wait": "yes"})
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0, "wait": True, "follow_turn": 1})
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_b, "after": 0, "wait": True}) == {"unknown": run_b}
+        plain = await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0})
+        assert set(plain) == {"entries", "next"} and plain["entries"][0]["text"] == f"init {run_a}"
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0, "wait": False}) == plain
+        imm = await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0, "wait": True})
+        assert imm == plain | {"ended": False}
+
+        # Worker wait:true holds at EOF through partial writes without spinning, then returns on complete entry.
+        stream_a = Path(da.state[run_a].stream or "")
+        line2 = (json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "after partial"}]}}) + "\n").encode()
+        c1, c2 = len(line2) // 3, (2 * len(line2)) // 3
+        with stream_a.open("ab") as f:
+            f.write(line2[:c1])
+        w_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": imm["next"], "wait": True}))
+        await wait_until(lambda: active_watches[0] == 1 and len(da.followers) == 1)
+        wakes_0, opens_0 = wake_count[0], watch_opens[0]
+        await asyncio.sleep(0.05)
+        assert not w_task.done() and wake_count[0] == wakes_0 and watch_opens[0] == opens_0
+        with stream_a.open("ab") as f:
+            f.write(line2[c1:c2])
+        await wait_until(lambda: wake_count[0] >= wakes_0 + 1)
+        await asyncio.sleep(0.05)
+        assert not w_task.done() and watch_opens[0] == opens_0
+        with stream_a.open("ab") as f:
+            f.write(line2[c2:])
+        got = await asyncio.wait_for(w_task, 2.0)
+        assert got == {"entries": [{"cursor": imm["next"] + len(line2), "role": "assistant", "text": "after partial"}], "next": imm["next"] + len(line2), "ended": False}
+        assert active_watches[0] == 0 and not da.followers
+
+        # Worker wait:true returns immediately on run state change; ended worker does not hang on follow_turn.
+        end_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": got["next"], "wait": True}))
+        await wait_until(lambda: active_watches[0] == 1 and len(da.followers) == 1)
+        da.submit("run.ended", run_a, {"outcome": "ok"})
+        assert await asyncio.wait_for(end_task, 2.0) == {"entries": [], "next": got["next"], "ended": True}
+        assert active_watches[0] == 0 and not da.followers
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": got["next"], "ended": True}
+
+        # Client disconnect releases both runner.watched and followers promptly.
+        b0 = await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": run_b, "after": 0})
+        _, w_disc = await asyncio.open_unix_connection(str(sock))
+        w_disc.write(json.dumps({"drive": "drive-b", "kind": "transcript", "subject": run_b, "after": b0["next"], "wait": True}).encode() + b"\n")
+        await w_disc.drain()
+        await wait_until(lambda: active_watches[0] == 1 and len(db.followers) == 1)
+        w_disc.close()
+        await w_disc.wait_closed()
+        await wait_until(lambda: active_watches[0] == 0 and not db.followers)
+
+        # Resident Pi coordinator wait:true, follow_turn across turns, drive isolation, and already-started next_run.
+        await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "t1", "request_id": "ht-1"}})
+        await settle_all()
+        t1 = da.state["lane-a"].run
+        assert t1 is not None
+        t1_wait = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": 0, "wait": True, "follow_turn": True}))
+        await wait_until(lambda: active_watches[0] == 1 and len(da.followers) == 1)
+        with res_a.open("ab") as f:
+            f.write(
+                (
+                    json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "coord turn 1"}]}}) + "\n"
+                    + json.dumps({"type": "agent_settled", "aborted": False}) + "\n"
+                ).encode()
+            )
+        t1_got = await asyncio.wait_for(t1_wait, 2.0)
+        assert [(e["role"], e["text"]) for e in t1_got["entries"]] == [("assistant", "coord turn 1")] and t1_got["ended"] is False
+        da.submit("run.ended", t1, {"outcome": "ok"})
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True}) == {"entries": [], "next": t1_got["next"], "ended": True}
+
+        ft_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}))
+        await wait_until(lambda: len(da.followers) == 1)
+        assert active_watches[0] == 0
+        await unix_rpc(sock, {"drive": "drive-b", "kind": "steer", "subject": "lane-b", "data": {"text": "other drive", "request_id": "ht-b1"}})
+        await settle_all()
+        await asyncio.sleep(0.05)
+        assert not ft_task.done()
+        await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "t2", "request_id": "ht-2"}})
+        ft_res = await asyncio.wait_for(ft_task, 2.0)
+        t2 = da.state["lane-a"].run
+        assert t2 is not None and t2 != t1
+        assert ft_res == {"entries": [], "next": t1_got["next"], "ended": True, "next_run": t2} and not da.followers
+
+        # Client resets cursor to 0 for next_run; already-started next_run also returns immediately from t1 EOF.
+        t2_wait = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": 0, "wait": True, "follow_turn": True}))
+        await settle_all()
+        with res_a.open("ab") as f:
+            f.write(
+                (
+                    json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "coord turn 2"}]}}) + "\n"
+                    + json.dumps({"type": "agent_settled", "aborted": False}) + "\n"
+                ).encode()
+            )
+        t2_got = await asyncio.wait_for(t2_wait, 2.0)
+        assert [(e["role"], e["text"]) for e in t2_got["entries"]] == [("assistant", "coord turn 2")] and t2_got["ended"] is False
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": t1_got["next"], "ended": True, "next_run": t2}
+
+        # Disconnect while waiting for next coordinator turn releases followers; stopped lane returns immediately.
+        da.submit("run.ended", t2, {"outcome": "ok"})
+        _, w_ft = await asyncio.open_unix_connection(str(sock))
+        w_ft.write(json.dumps({"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}).encode() + b"\n")
+        await w_ft.drain()
+        await wait_until(lambda: len(da.followers) == 1)
+        w_ft.close()
+        await w_ft.wait_closed()
+        await wait_until(lambda: not da.followers)
+        da.submit("lane.stopped", "lane-a", {"why": "done"})
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": t2_got["next"], "ended": True}
+    finally:
+        unix_srv.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for task in list(d.running):
+                task.cancel()
+        store.db.close()
