@@ -104,6 +104,7 @@ class Task(Subject):
     role: str = "builder"
     repo: str | None = None
     effort: str | None = None
+    model: str | None = None
     outcome: str | None = None
     why: str | None = None
     advances: str = ""

@@ -71,17 +71,21 @@ def is_pi_model(model: str | None) -> bool:
     return isinstance(model, str) and model.startswith("pi:") and len(model) > 3
 
 
-def is_pi(role: str, profile: Mapping[str, Any], lane_model: str | None = None) -> bool:
+def is_pi(
+    role: str, profile: Mapping[str, Any], lane_model: str | None = None, *, task_model: str | None = None
+) -> bool:
     owner = role == "owner" and is_pi_model(lane_model)
-    return owner or profile.get("driver") == DRIVER or is_pi_model(profile.get("model"))
+    return owner or is_pi_model(task_model) or profile.get("driver") == DRIVER or is_pi_model(profile.get("model"))
 
 
 def is_resident(role: str, profile: Mapping[str, Any], lane_model: str | None = None) -> bool:
     return role == "owner" and profile.get("host") == "local" and is_pi(role, profile, lane_model)
 
 
-def resolve_model(role: str, profile: Mapping[str, Any], lane_model: str | None = None) -> tuple[str | None, str]:
-    raw = lane_model if role == "owner" and is_pi_model(lane_model) else str(profile["model"])
+def resolve_model(
+    role: str, profile: Mapping[str, Any], lane_model: str | None = None, *, task_model: str | None = None
+) -> tuple[str | None, str]:
+    raw = task_model or (lane_model if role == "owner" and is_pi_model(lane_model) else str(profile["model"]))
     aliases = (PROFILES.get("pi") or {}).get("aliases") or {}
     spec = str(aliases.get(s := raw.removeprefix("pi:"), s))
     if "/" in spec:

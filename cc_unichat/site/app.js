@@ -412,7 +412,7 @@ function describeFailure(raw) {
   let text = full;
   const keyErr = text.match(/^KeyError:\s*['"]([^'"]+)['"]$/);
   if (keyErr) {
-    const msg = keyErr[1] === 'cursor_env' ? 'no Cursor cloud environment configured' : `missing ${keyErr[1].replace(/_/g, ' ')}`;
+    const msg = `missing ${keyErr[1].replace(/_/g, ' ')}`;
     return { text: outcome === 'unstarted' ? `Couldn't start: ${msg}` : msg[0].toUpperCase() + msg.slice(1), raw: '' };
   }
   const pyErr = text.match(/^(?:RuntimeError|ValueError|FileNotFoundError|OSError|PermissionError|TimeoutError|CalledProcessError):\s*([\s\S]+)/);

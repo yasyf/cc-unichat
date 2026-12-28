@@ -67,6 +67,7 @@
         "worker": {"type": ["string", "null"], "pattern": "\\S"},
         "repo": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"},
         "effort": {"enum": ["high", "xhigh", null]},
+        "model": {"type": ["string", "null"], "pattern": "^\\S+$"},
         "command": {"type": ["string", "null"], "pattern": "\\S"},
         "host": {"enum": ["box", "local", null]},
         "ref": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$"},

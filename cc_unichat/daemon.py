@@ -88,7 +88,7 @@ def prepare(
                 return "only a child lane may message its parent"
         else:
             needs = data.get("needs") or {}
-            opts = {k: data.get(k) for k in ("repo", "effort")} | (
+            opts = {k: data.get(k) for k in ("repo", "effort", "model")} | (
                 {k: needs.get(k) for k in ("command", "host", "ref")} if role == hosts.JOB else {}
             )
             if errs := hosts.valid_work(role, opts, local=local):
