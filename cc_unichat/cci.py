@@ -48,7 +48,7 @@ def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
 
 
 def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
-    if record.get("drive") == "ccu":
+    if (drive := record.get("drive")) == "ccu" or drive not in (*DRIVES, None):
         if isinstance(raw_seq := record["seq"], bool):
             raise TypeError("ccu record seq must be an int")
         data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": int(raw_seq)}
@@ -56,7 +56,7 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
             data["text"] = Path(path).read_text()
         if (to := record.get("to")) is not None and not isinstance(to, list):
             raise TypeError("ccu record to must be a list")
-        daemon.submit("cci.record", "cci:ccu", data)
+        daemon.submit("cci.record", f"cci:{drive}", data)
     elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
         body, path = record["body"], (record.get("refs") or {}).get("path") or ""
         if isinstance(body, Mapping):
@@ -83,7 +83,7 @@ def follower(daemon: Daemon) -> Executor:
     async def follow(id: str, effect: Effect, state: State) -> Outcome:
         drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
         subject = f"cci:{drive}"
-        params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES[drive])]
+        params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES.get(drive, ()))]
         if isinstance(stream := state.subjects.get(subject), Follower) and stream.cursor:
             params.append(f"since={stream.cursor}")
         writer: asyncio.StreamWriter | None = None
@@ -115,7 +115,7 @@ def follower(daemon: Daemon) -> Executor:
 
 @executor("cci.reads")
 async def reads(id: str, effect: Effect, state: State) -> Outcome:
-    tags = [f"--tag=reads:{lane}@ccu" for lane in effect.data["lanes"]] or ["--tag="]
+    tags = [f"--tag=reads:{box}" for box in effect.data["lanes"]] or ["--tag="]
     cmd = ("env", f"CCI_SESSION_ID={SESSION}", "cci", "announce", "--role", "daemon", "--pid", str(os.getpid()))
     code, said = await spawned(*cmd, *tags)
     if code:

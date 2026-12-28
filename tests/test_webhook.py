@@ -7,7 +7,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -198,42 +197,30 @@ async def test_a_merged_config_toml_a_fresh_daemon_starts_on_restarts_ccu_after_
         ),
     ],
 )
-async def test_a_merged_config_a_fresh_daemon_refuses_is_told_once_and_its_fix_restarts_ccu(
+async def test_a_merged_config_a_fresh_daemon_refuses_is_reported_once_and_its_fix_restarts_ccu(
     tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, toml: str, error: str
 ) -> None:
     clone = published(tmp_path, "app", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"})
     layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
     assert config.raw("voice/gold.md") == "# Old gold\n"
-    seen, fake = tmp_path / "seen", tmp_path / "cci"
-    fake.write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        f"open({str(seen)!r}, 'a').write(' '.join(sys.argv[1:]) + chr(10) + sys.stdin.read() + chr(10))\n"
-    )
-    fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setattr(os, "kill", killed := Killed(None))
     source = tmp_path / "app-source"
     (source / ".claude/unichat/config.toml").write_text(toml)
     git(source, "commit", "-qam", "broken")
     broken = shown(source, "log", "-1", "--format=%h")
     fetch, main = EXECUTORS["config.fetch"], Effect("config.fetch", {"base": "main"})
-    told = await fetch("e1", main, State())
-    assert told == ("operator.told", "acme/app", {})
-    assert reduce(State(), Event(seq=1, at=0.0, kind=told[0], subject=told[1], data=told[2])) == (State(seq=1), [])
+    line = f"ccu kept the config it loaded: .claude/unichat/config.toml at {broken} fails startup, as a restart would"
+    assert await fetch("e1", main, State()) == ("problem", "problem", {"words": f"{line}: {error}"})
     (source / ".claude/unichat/voice/gold.md").write_text("# New gold\n")
     git(source, "commit", "-qam", "gold")
     assert await fetch("e2", main, State()) is None
     await asyncio.sleep(0)
     assert (config.raw("voice/gold.md"), killed.calls) == ("# New gold\n", [])
-    post = f"post --drive ccu --lane ccu --kind report --id ccu-config-refused-{broken} --to operator@ccu --path -"
-    line = f"ccu kept the config it loaded: .claude/unichat/config.toml at {broken} fails startup, as a restart would"
-    line += f": {error}"
-    assert seen.read_text() == f"{post}\n{line}\n"
     (source / ".claude/unichat/config.toml").write_text('[budget]\nzone = "UTC"\n')
     git(source, "commit", "-qam", "fixed")
     assert await fetch("e3", main, State()) is None
     await asyncio.sleep(0)
-    assert (killed.calls, seen.read_text()) == ([(os.getpid(), signal.SIGTERM, None)], f"{post}\n{line}\n")
+    assert killed.calls == [(os.getpid(), signal.SIGTERM, None)]
 
 
 @pytest.mark.anyio

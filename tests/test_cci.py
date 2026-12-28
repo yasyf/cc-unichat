@@ -494,34 +494,37 @@ def test_ccu_up_and_new_lanes_declare_every_lane_the_daemon_reads() -> None:
     assert story("lane.configured", "lane-z", channel="C1") == []
     assert story("lane.configured", "lane-a", channel="C2") == []
     assert story("cci.start", "cci:ccu") == [Effect("cci.follow", {"drive": "ccu", "attempt": 1})]
-    assert story("cci.up", "cci:ccu", attempt=1) == [Effect("cci.reads", {"lanes": ["lane-a", "lane-z"]})]
+    assert story("cci.up", "cci:ccu", attempt=1) == [Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-z@ccu"]})]
 
     assert story("lane.configured", "lane-a", model="fable") == []
     assert story("lane.configured", "lane-m", channel="C3") == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-m", "lane-z"]})
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-m@ccu", "lane-z@ccu"]})
     ]
 
     asked = story("lane.asked", "lane-b", text="check")
     assert [e for e in asked if e.kind == "cci.reads"] == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-b", "lane-m", "lane-z"]})
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-m@ccu", "lane-z@ccu"]})
     ]
 
     said = story("owner.said", "C1/1.0", text="route me", channel="C1")
     assert [e for e in said if e.kind == "cci.reads"] == []
     routed = story("judge.answered", f"ask-{story.state.seq}", question="route", lane="lane-c", channel="C1")
     assert [e for e in routed if e.kind == "cci.reads"] == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-b", "lane-c", "lane-m", "lane-z"]})
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu", "lane-m@ccu", "lane-z@ccu"]})
     ]
 
     story("owner.said", "C1/2.0", text="timeout me", channel="C1")
     ask_id = f"ask-{story.state.seq}"
     fired = story("deadline.fired", ask_id, deadline=story.state[ask_id].wait.deadline)
     assert [e for e in fired if e.kind == "cci.reads"] == [
-        Effect("cci.reads", {"lanes": ["lane-a", "lane-b", "lane-c", "lane-m", "lane-main", "lane-z"]})
+        Effect(
+            "cci.reads",
+            {"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu", "lane-m@ccu", "lane-main@ccu", "lane-z@ccu"]},
+        )
     ]
 
     budgeted = story("budget.configured", BUDGET, **DEFAULT)
-    expected = ["lane-a", "lane-b", "lane-c", "lane-m", "lane-main", "lane-meta", "lane-z"]
+    expected = ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu", "lane-m@ccu", "lane-main@ccu", "lane-meta@ccu", "lane-z@ccu"]
     assert budgeted == [Effect("cci.reads", {"lanes": expected})]
 
     assert story("cci.read", "cci:ccu") == []
@@ -536,7 +539,7 @@ def test_ccu_up_and_new_lanes_declare_every_lane_the_daemon_reads() -> None:
     assert story("lane.configured", "lane-d", channel="C4") == []
     story.at = 6.0
     assert story("deadline.fired", "cci:ccu", deadline=6.0) == [Effect("cci.follow", {"drive": "ccu", "attempt": 2})]
-    reconnected = ["lane-a", "lane-b", "lane-c", "lane-d", "lane-m", "lane-main", "lane-meta", "lane-z"]
+    reconnected = sorted([*expected, "lane-d@ccu"])
     assert story("cci.up", "cci:ccu", attempt=2) == [Effect("cci.reads", {"lanes": reconnected})]
     assert story.state.defects == {}
 
@@ -557,9 +560,10 @@ async def test_cci_reads_executor_announces_each_lane_or_clears_tags_and_raises_
     pid = str(os.getpid())
     head = ("env", f"CCI_SESSION_ID={cci.SESSION}", "cci", "announce", "--role", "daemon", "--pid", pid)
 
-    outcome = await cci.reads("1.0", Effect("cci.reads", {"lanes": ["lane-a", "lane-meta"]}), Story().state)
+    boxes = ["lane-a@ccu", "lane-a@ccu-ask-1", "lane-meta@ccu"]
+    outcome = await cci.reads("1.0", Effect("cci.reads", {"lanes": boxes}), Story().state)
     assert outcome == ("cci.read", "cci:ccu", {})
-    assert calls[-1] == (*head, "--tag=reads:lane-a@ccu", "--tag=reads:lane-meta@ccu")
+    assert calls[-1] == (*head, "--tag=reads:lane-a@ccu", "--tag=reads:lane-a@ccu-ask-1", "--tag=reads:lane-meta@ccu")
     assert os.environ.get("CCI_SESSION_ID") == before_env
 
     outcome = await cci.reads("2.0", Effect("cci.reads", {"lanes": []}), Story().state)
@@ -568,7 +572,7 @@ async def test_cci_reads_executor_announces_each_lane_or_clears_tags_and_raises_
 
     reply = (1, "daemon unreachable\n")
     with pytest.raises(RuntimeError, match="cci announce: daemon unreachable"):
-        await cci.reads("3.0", Effect("cci.reads", {"lanes": ["lane-a"]}), Story().state)
+        await cci.reads("3.0", Effect("cci.reads", {"lanes": ["lane-a@ccu"]}), Story().state)
 
     reply = (2, "")
     with pytest.raises(RuntimeError, match="cci announce: exited 2"):

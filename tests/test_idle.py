@@ -38,8 +38,8 @@ def test_a_tell_that_finishes_an_ask_closes_it_with_no_post_so_it_never_strands(
     story, ask_id, run_id = open_deliverable_story()
     bad = {"kind": "tell", "subject": run_id, "data": {"run": run_id, "text": "x", "done": "ask-9"}}
     assert refusal(story.state, bad) == "--done names an open ask of your lane, not 'ask-9'"
-    told = story("tell", run_id, run=run_id, text="priced at +6 lines", operator=True, done=ask_id)
-    assert [e.kind for e in told] == ["operator.tell"] and not story.state[ask_id].open
+    told = story("tell", run_id, run=run_id, text="priced at +6 lines", done=ask_id)
+    assert told == [] and not story.state[ask_id].open
     story("run.ended", run_id, outcome="ok")
     assert f"idle-{ask_id}" not in story.state.subjects
 
