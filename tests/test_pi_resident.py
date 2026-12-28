@@ -1050,7 +1050,9 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         assert r4.session == sid1
 
         pid4 = r4.pid
-        monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["npm:pi-notify@1.5.0"]})
+        monkeypatch.setitem(
+            hosts.PROFILES["role"], "owner", {**hosts.PROFILES["role"]["owner"], "pi_profile": "profiles/remote"}
+        )
         d.submit("lane.asked", lane_id, {"text": "ECHO_META fifth"})
         seen = (r1.id, r2.id, r3.id, r4.id)
         r5 = await wait_until(

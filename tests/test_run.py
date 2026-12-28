@@ -7976,8 +7976,8 @@ for arg in "$@"; do
   if [ "$prev" = "--agent-dir" ]; then adir="$arg"; fi
   prev="$arg"
 done
-case "$sdir" in "~/"*) sdir="$HOME/${{sdir#~/}}" ;; esac
-case "$adir" in "~/"*) adir="$HOME/${{adir#~/}}" ;; esac
+case "$sdir" in "~/"*) sdir="$HOME/${{sdir#\\~/}}" ;; esac
+case "$adir" in "~/"*) adir="$HOME/${{adir#\\~/}}" ;; esac
 test -f "$adir/settings.json"
 if [ -n "$sess" ]; then
   if [ ! -f "$sdir/$sess.jsonl" ]; then
@@ -8042,7 +8042,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert calls2.count("suspend w-1 --config c.yaml") == 2
         assert not any(c.startswith(("destroy ", "extend ")) for c in calls2)
         pi_log = (fakes / "pi").read_text().splitlines()
-        assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session" not in pi_log[0]
+        assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session " not in pi_log[0]
         assert pi_log[1].startswith(f"{fakes / 'bx_1'}|step-1|") and "--session pi-sess-1" in pi_log[1]
 
         monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
@@ -8060,7 +8060,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert "suspend w-2 --config c.yaml" in calls3
         assert not any(c.startswith("extend ") or "--depth" in c for c in calls3)
         pi_log3 = (fakes / "pi").read_text().splitlines()
-        assert pi_log3[2].startswith(f"{fakes / 'bx_2'}|step-2|") and "--session" not in pi_log3[2]
+        assert pi_log3[2].startswith(f"{fakes / 'bx_2'}|step-2|") and "--session " not in pi_log3[2]
 
         monkeypatch.delenv("FAKE_RESUME_FAIL")
         chk = f'f={shlex.quote(str(fakes / "chk"))}; if [ -f "$f" ]; then exit 0; else : > "$f"; exit 1; fi'
@@ -8099,7 +8099,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert [c for c in calls4 if c.startswith("destroy ")] == ["destroy w-1 --config c.yaml"]
         assert not any(c.startswith("extend ") for c in calls4)
         pi_log4 = (fakes / "pi").read_text().splitlines()
-        assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
+        assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session " not in pi_log4[3]
         assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
 
         t4 = f"task-{server.submit('task', 'ask-1', {'brief': 'chain 1', 'role': 'implement', 'repo': 'o/r'}).seq}"
