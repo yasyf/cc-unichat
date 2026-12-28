@@ -137,17 +137,15 @@ def prior_pi(state: State, about: str, *, kept_only: bool = True, warm: bool = F
 
 def handoff_box(state: State, effects: list[Effect]) -> State:
     for eff in (e for e in effects if e.kind == "run.start"):
-        prof = hosts.PROFILES["role"].get(eff.data["role"], {})
-        task, nxt = state.subjects.get(eff.data["about"]), state.subjects.get(eff.data["run"])
-        if prof.get("host") != "remote" or not isinstance(task, Task) or not isinstance(nxt, Run) or nxt.workspace:
+        prof = hosts.PROFILES["role"].get(role := eff.data["role"], {})
+        if prof.get("host") != "remote" or (nxt := state[eff.data["run"]]).workspace:
             continue
-        if not (nxt.open and nxt.held is None and pi.is_pi(task.role, prof, task_model=task.model)):
-            continue
-        prior = prior_pi(state, task.id, warm=True)
-        rel = state.subjects.get(f"release-{prior.id}") if prior and keep_box(state, prior) else None
-        if isinstance(rel, model.Release) and rel.open and rel.release_after is not None:
-            nxt = replace(nxt, host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER)
-            state = state.drop(rel.id).put(nxt)
+        prior = prior_pi(state, about := eff.data["about"], warm=True)
+        if prior and keep_box(state, prior) and pi.is_pi(role, prof, task_model=state[about].model):
+            rel = state.subjects.get(f"release-{prior.id}")
+            if isinstance(rel, model.Release) and rel.release_after is not None:
+                nxt = replace(nxt, host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER)
+                state = state.drop(rel.id).put(nxt)
     return state
 
 
@@ -969,10 +967,7 @@ def fired(state: State, event: Event) -> Result:
             why = [f"it could not be delivered after {subject.tries} tries"]
             return returned(state.defect("post.lost"), event, subject, why)
         case model.Release() if subject.release_after is not None:
-            r = state.subjects.get(rid := subject.id.removeprefix("release-"))
-            if isinstance(r, Run) and (r.released is True or workspace_held(state, r.workspace)):
-                return state.drop(subject.id), []
-            return release(state, event, rid, subject.stream)
+            return release(state, event, subject.id.removeprefix("release-"), subject.stream)
         case model.Release():
             over, rid = subject.tries + 1 >= RELEASE_TRIES, subject.id.removeprefix("release-")
             state = state.defect("host.unreleased") if over else state

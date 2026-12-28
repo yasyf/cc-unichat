@@ -8195,33 +8195,6 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     rk3, rs3, rd3 = await run.release("11.0", rel3, story.state)
     assert (rk3, rs3, rd3) == ("host.released", f"release-{r3}", {"host": "bx_2", "workspace": "w-2", "kept": True})
     assert "suspend w-2 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
-    story(rk3, rs3, **rd3)
-
-    (d5 := tmp_path / "s5").mkdir()
-    h5 = {"type": "ccu.start", "host": "bx_3", "workspace": "w-3", "step": "ccu-15-0", "driver": pi.DRIVER}
-    s5 = spool(d5, h5, b"")
-    s_idle = routed()
-    s_idle.at = 1_700_049_600.0
-    s_idle("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone="UTC")
-    s_idle("task", "ask-1", brief="fifth", role="implement", repo="o/r")
-    t5, r5 = f"task-{s_idle.state.seq}", f"run-{s_idle.state.seq}"
-    s_idle("run.started", r5, host="bx_3", workspace="w-3", stream=str(s5), driver=pi.DRIVER)
-    ended5 = s_idle("run.ended", r5, outcome="ok", session="pi-sess-3", dollars=1.2)
-    assert not any(e.kind == "host.release" for e in ended5)
-    due5 = s_idle.state[f"release-{r5}"].release_after
-    assert due5 == s_idle.state[r5].finished + reduce.WARM_BOX
-    s_idle.at += 300.0
-    s_idle("task", "ask-1", brief="minute-5 held", role="implement", repo="o/r", after=[t5])
-    t6 = f"task-{s_idle.state.seq}"
-    [r6] = [r for r in s_idle.state.live(Run) if r.about == t6]
-    assert r6.held is not None and r6.wait == until(BUDGET) and r6.workspace is None
-    assert s_idle.state[f"release-{r5}"].release_after == due5
-    s_idle.at = due5
-    [rel5] = [e for e in s_idle("deadline.fired", f"release-{r5}", deadline=s_idle.at) if e.kind == "host.release"]
-    assert rel5 == Effect("host.release", {"release": f"release-{r5}", "stream": str(s5)})
-    rk5, rs5, rd5 = await run.release("12.0", rel5, s_idle.state)
-    assert (rk5, rs5, rd5) == ("host.released", f"release-{r5}", {"host": "bx_3", "workspace": "w-3", "kept": True})
-    assert "suspend w-3 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
 
 
 async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(

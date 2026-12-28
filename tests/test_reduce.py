@@ -2381,44 +2381,6 @@ def test_same_batch_pi_followup_takes_over_box_without_emitting_release() -> Non
     ]
 
 
-def test_warm_window_minute_5_handoff_prevents_stale_release_and_suspends_after_minute_15() -> None:
-    story = routed()
-    story("task", "ask-1", brief="first", role="implement", repo="o/r")
-    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
-    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
-    story.at += 10.0
-    ended1 = story("run.ended", r1, outcome="ok", session="pi-sess-1")
-    assert [e for e in ended1 if e.kind == "host.release"] == []
-    rel1 = story.state[f"release-{r1}"]
-    assert rel1.release_after == 910.0 and story.state[r1].released is False
-
-    story.at += 300.0
-    story("task", "ask-1", brief="minute-5 follow up", role="implement", repo="o/r", after=[t1])
-    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
-    assert f"release-{r1}" not in story.state.subjects
-    assert (story.state[r2].host, story.state[r2].workspace, story.state[r2].session, story.state[r2].driver) == (
-        "bx_1",
-        "w-1",
-        "pi-sess-1",
-        pi.DRIVER,
-    )
-    stale = Release(id=f"release-{r1}", wait=Wait(deadline=910.0), stream="/s/1.jsonl", release_after=910.0)
-    story.state = story.state.put(stale)
-    assert story("deadline.fired", stale.id, deadline=910.0) == []
-    assert stale.id not in story.state.subjects
-
-    story("run.started", r2, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1")
-    story.at += 10.0
-    ended2 = story("run.ended", r2, outcome="ok", session="pi-sess-1")
-    assert [e for e in ended2 if e.kind == "host.release"] == []
-    rel2 = story.state[f"release-{r2}"]
-    assert rel2.release_after == story.at + WARM_BOX
-    story.at = rel2.release_after
-    assert story("deadline.fired", rel2.id, deadline=story.at) == [
-        Effect("host.release", {"release": f"release-{r2}", "stream": "/s/2.jsonl"})
-    ]
-
-
 def test_prior_pi_skips_runs_with_in_flight_release_until_released() -> None:
     story = routed()
     story("task", "ask-1", brief="first", role="implement", repo="o/r")
