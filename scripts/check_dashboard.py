@@ -3383,7 +3383,7 @@ def _run_stream_flow(browser, origin: str, store: SyntheticStore) -> None:
 
 
 MILESTONES = {
-    "drive": "() => { const n = document.getElementById('drive-name').textContent; return n && n !== 'Loading drive…' && performance.now(); }",
+    "drive": "() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }",
     "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
 }
 APPROVAL_MILESTONE = {"approval": "() => document.querySelector('.approval-title') && performance.now()"}
