@@ -538,6 +538,19 @@ def test_stopping_a_task_closes_it_and_emits_run_stop_only_for_its_live_runs() -
     assert story("task.stopped", "task-5", run="run-2", why="again") == []
 
 
+def test_reply_to_a_running_worker_reaches_its_inbox_or_is_refused_and_never_stops_it() -> None:
+    story = routed()
+    story("task", "ask-1", brief="check the Mac", role="operator")
+    story("task", "ask-1", brief="watch the TUI", role="implement")
+    answer = {"kind": "task.answered", "data": {"run": "run-2", "text": "only the TUI"}}
+    assert refusal(story.state, answer | {"subject": "task-4"}) == (
+        "task-4 has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
+    )
+    assert refusal(story.state, answer | {"subject": "task-3"}) is None
+    assert "run.stop" not in story.kinds(story("task.answered", "task-3", run="run-2", text="only the TUI"))
+    assert story.state["task-3"].open and story.state["run-3"].inbox[-1] == 5
+
+
 def test_a_stopped_task_that_had_not_started_never_starts() -> None:
     story = routed()
     active: list[str] = []
@@ -1033,7 +1046,7 @@ def test_reply_answers_parent_task_and_wakes_child_even_when_other_work_is_open(
     story("run.ended", "run-4", outcome="ok")
     assert story.state["lane-child"].run is None and story.state["task-5"].open
 
-    replied = [e for e in story("task.stopped", "task-6", why="Keep it") if e.kind == "run.start"]
+    replied = [e for e in story("task.answered", "task-6", text="Keep it") if e.kind == "run.start"]
     assert not story.state["task-6"].open and story.state["task-6"].outcome == "answered"
     assert story.state["task-6"].why == "Keep it"
     assert [(e.data["lane"], e.data["events"]) for e in replied] == [("lane-child", [8])]

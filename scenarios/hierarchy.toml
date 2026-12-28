@@ -34,7 +34,7 @@ calls = [{ kind = "task", subject = "ask-6", data = { brief = "Drop the legacy t
 [[turns]]
 role = "owner"
 dollars = 0.2
-calls = [{ kind = "task.stopped", subject = "task-13", data = { why = "Keep the legacy table for one release." } }]
+calls = [{ kind = "task.answered", subject = "task-13", data = { text = "Keep the legacy table for one release." } }]
 
 [[turns]]
 role = "owner"

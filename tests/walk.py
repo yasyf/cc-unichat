@@ -161,7 +161,7 @@ def moves(state: State, random: Random, slack: bool) -> Iterator[tuple[str, str,
                             yield "lane.asked", f"child-{ask.id}", {"text": "subtask", "parent": ask.id}
                         for task in state.live(Task):
                             if task.role == "parent" and state[task.lane].parent == subject.lane:
-                                yield "task.stopped", task.id, {"run": subject.id, "why": "go ahead"}
+                                yield "task.answered", task.id, {"run": subject.id, "text": "go ahead"}
                     else:
                         for ask in own_asks[:1]:
                             yield "task", ask.id, {"run": subject.id, "brief": "check?", "role": "parent"}

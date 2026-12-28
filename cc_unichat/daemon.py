@@ -23,8 +23,8 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
+    "say decide page task task.updated task.stopped task.answered lane.stopped ruling change.reported lane.configured "
+    "context.put lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 RETIRED = ("canvas", "rewrite")
@@ -45,14 +45,14 @@ def prepare(
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
-    if kind in ("task.stopped", "lane.stopped", "task.updated"):
+    if kind in ("task.stopped", "task.answered", "lane.stopped", "task.updated"):
         t = subjects.get(subject)
-        if kind == "task.stopped" and not isinstance(t, Task):
+        if kind in ("task.stopped", "task.answered") and not isinstance(t, Task):
             return f"{subject} is not a task"
         ok_lanes = (
             (t.id, t.parent)
             if kind == "lane.stopped" and isinstance(t, Lane)
-            else (t.lane, *((state[t.lane].parent,) if kind == "task.stopped" and t.role == "parent" else ()))
+            else (state[t.lane].parent if kind == "task.answered" and t.role == "parent" else t.lane,)
             if kind != "lane.stopped" and isinstance(t, Task)
             else ()
         )
