@@ -13,6 +13,7 @@ import time
 import urllib.request
 import zlib
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import click
@@ -27,7 +28,7 @@ from cc_unichat.cli import main
 from cc_unichat.daemon import NAMELESS, STARTING, Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Subject, Task, Wait, until
 from tests.test_reduce import Story
 from tests.test_spend import lane
 
@@ -1998,3 +1999,255 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         if daemon.timer is not None:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_daily_and_open_all_ro_reads_use_bounded_indexes_and_match_canonical_results(tmp_path: Path) -> None:
+    zone, at = "America/Los_Angeles", 1_700_050_000.0
+    start, end = spend.bounds(at, zone)
+
+    def build(name: str, n_closed: int) -> tuple[Path, State, list[str], list[str]]:
+        plan = spend.Budget(
+            id=spend.BUDGET,
+            wait=Wait(deadline=end),
+            ceilings={"0": 5000.0, "1": 3000.0, "2": 3500.0},
+            meta=0.15,
+            zone=zone,
+            drive=1000.0,
+        )
+        subjects: list[Subject] = [
+            plan,
+            Ask(id="ask-old-drive", wait=None, words="Old closed drive", source="C0/0", lane="lane-old"),
+            Run(
+                id="run-before-midnight",
+                wait=None,
+                role="owner",
+                about="ask-old-drive",
+                lane="lane-old",
+                started=start - 60.0,
+                finished=start - 0.001,
+                dollars=99.0,
+                outcome="ok",
+            ),
+            Change(
+                id="acme/repo#1",
+                wait=None,
+                repo="acme/repo",
+                number=1,
+                ask="ask-old-drive",
+                lane="lane-old",
+                head="h1",
+                active=start - 0.001,
+                status="merged",
+            ),
+            Post(id="post-before", wait=None, about="ask-old-drive", channel="C0", doc={"title": "old"}, at=start - 0.001, done=True),
+        ]
+        for i in range(n_closed):
+            ts = start - 10.0 - i * 0.001
+            subjects.extend(
+                (
+                    Task(
+                        id=f"task-hist-{i}",
+                        wait=None,
+                        ask="ask-old-drive",
+                        lane="lane-old",
+                        brief="old",
+                        role="implement",
+                        needs={"node": "work"} if i % 4 == 0 else {},
+                        outcome="ok",
+                    ),
+                    Run(
+                        id=f"run-hist-{i}",
+                        wait=None,
+                        role="owner",
+                        about="ask-old-drive",
+                        lane="lane-old",
+                        started=ts - 10.0,
+                        finished=ts,
+                        dollars=5.0,
+                        outcome="ok",
+                    ),
+                    Change(
+                        id=f"acme/repo#{100 + i}",
+                        wait=None,
+                        repo="acme/repo",
+                        number=100 + i,
+                        ask="ask-old-drive",
+                        lane="lane-old",
+                        head=f"h{i}",
+                        active=ts,
+                        status="merged",
+                    ),
+                    Post(id=f"post-hist-{i}", wait=None, about="ask-old-drive", channel="C0", doc={"title": "h"}, at=ts, done=True),
+                )
+            )
+        # Interleave open subjects and today's runs in non-index rowid order (lane-z before lane-a; late finished before midnight).
+        subjects.extend(
+            (
+                Lane(id="lane-z", wait=OWNER, channel="C1"),
+                Ask(id="ask-drive", wait=until("task-w1"), words="Synthetic drive", source="C1/1", lane="lane-z"),
+                Task(
+                    id="task-w1",
+                    wait=until("run-open-1"),
+                    ask="ask-drive",
+                    lane="lane-z",
+                    brief="work item",
+                    role="implement",
+                    needs={"node": "work"},
+                ),
+                Run(
+                    id="run-fin-late-row-early",
+                    wait=None,
+                    role="owner",
+                    about="ask-drive",
+                    lane="lane-z",
+                    started=start + 10.0,
+                    finished=end - 0.001,
+                    dollars=7.0,
+                    tokens={"m/in": 10},
+                    outcome="ok",
+                ),
+                Run(
+                    id="run-open-1",
+                    wait=Wait(deadline=at + 600.0),
+                    role="owner",
+                    about="task-w1",
+                    lane="lane-z",
+                    started=start - 3600.0,
+                    finished=None,
+                    dollars=12.5,
+                    tokens={"m/in": 20},
+                ),
+                Run(
+                    id="run-fin-midnight",
+                    wait=None,
+                    role="implement",
+                    about="task-w1",
+                    lane="lane-z",
+                    started=start - 30.0,
+                    finished=start,
+                    dollars=4.0,
+                    stream="s1",
+                    outcome="ok",
+                ),
+                Lane(id="lane-a", wait=OWNER, channel="C2"),
+                Run(
+                    id="run-held-1",
+                    wait=until(spend.BUDGET),
+                    role="implement",
+                    about="task-w1",
+                    lane="lane-z",
+                    held={"run": "run-held-1"},
+                    dollars=50.0,
+                ),
+                Run(
+                    id="run-next-midnight",
+                    wait=None,
+                    role="owner",
+                    about="ask-drive",
+                    lane="lane-z",
+                    started=end - 30.0,
+                    finished=end,
+                    dollars=33.0,
+                    outcome="ok",
+                ),
+                Run(
+                    id="run-tomorrow",
+                    wait=None,
+                    role="owner",
+                    about="ask-drive",
+                    lane="lane-z",
+                    started=end + 10.0,
+                    finished=end + 60.0,
+                    dollars=44.0,
+                    outcome="ok",
+                ),
+                Change(
+                    id="acme/repo#2",
+                    wait=None,
+                    repo="acme/repo",
+                    number=2,
+                    ask="ask-drive",
+                    lane="lane-z",
+                    head="h2",
+                    active=start,
+                    status="merged",
+                ),
+                Change(
+                    id="acme/repo#3",
+                    wait=None,
+                    repo="acme/repo",
+                    number=3,
+                    ask="ask-drive",
+                    lane="lane-z",
+                    head="h3",
+                    active=end,
+                    status="merged",
+                ),
+                Post(id="post-midnight", wait=None, about="ask-drive", channel="C1", doc={"title": "done"}, at=start, done=True),
+                Post(id="post-next-midnight", wait=None, about="ask-drive", channel="C1", doc={"title": "done2"}, at=end, done=True),
+            )
+        )
+        state = State(MappingProxyType({s.id: s for s in subjects}), 100)
+        db_path = tmp_path / f"{name}.db"
+        log = Log(db_path)
+        try:
+            with log.db:
+                log.persist(State(), state, {}, full=True)
+        finally:
+            log.db.close()
+        open_order = [s.id for s in subjects if s.open]
+        run_order = ["run-fin-late-row-early", "run-open-1", "run-fin-midnight", "run-held-1", "run-next-midnight", "run-tomorrow"]
+        return db_path, state, open_order, run_order
+
+    def measure(db_path: Path, state: State, open_order: list[str], run_order: list[str]) -> tuple[dict[str, int], list[str]]:
+        db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+        traced: list[str] = []
+        ticks: dict[str, int] = {}
+        try:
+            assert list(ro._open(db)) == open_order
+            assert [r["id"] for r in ro._runs_today(db, start)] == run_order
+
+            def run_counted(label: str, fn: Any) -> Any:
+                n = [0]
+                db.set_trace_callback(traced.append)
+                db.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1) or 0, 1)
+                try:
+                    return fn()
+                finally:
+                    db.set_progress_handler(None, 0)
+                    db.set_trace_callback(None)
+                    ticks[label] = n[0]
+
+            got_spend = run_counted("spend", lambda: ro.read_spend(db, at, spend.PROFILES))
+            got_hosts = run_counted("hosts", lambda: ro.read_show(db, "", {"json": True}, at, spend.PROFILES))
+            got_summary = run_counted("summary", lambda: ro.read_show(db, "", {}, at, spend.PROFILES))
+            got_all = run_counted("all", lambda: ro.read_show(db, "", {"full": True}, at, spend.PROFILES))
+
+            assert got_spend == spend.summary(state, at)
+            assert got_hosts == spend.hosts(state, at)
+            assert got_summary == {"text": spend.attention(state)}
+            assert got_all == {"text": spend.live(state, at)}
+            assert got_spend["dollars"] == 23.5
+            assert got_spend["released"] == 1 and got_spend["held"] == ["run-held-1"]
+            assert [x["run"] for x in got_spend["local"]] == ["run-fin-late-row-early", "run-open-1", "run-next-midnight"]
+            assert got_spend["per_merged_change"] == 23.5 and got_spend["per_answered_ask"] == 23.5
+            assert got_spend["ceilings"]["drive Synthetic drive (ask-drive)"] == [23.5, 1000.0]
+
+            plans: list[str] = []
+            for sql in dict.fromkeys(q for q in traced if "from subjects" in q.lower()):
+                plan = [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]
+                plans.extend(plan)
+                assert not any(step == "SCAN subjects" for step in plan), (sql, plan)
+                if "kind = 'Raise'" not in sql:
+                    assert not any("subjects_kind" in step for step in plan), (sql, plan)
+            return ticks, plans
+        finally:
+            db.close()
+
+    small_ticks, _ = measure(*build("small", 20))
+    large_ticks, plans = measure(*build("large", 2_000))
+    for label in ("spend", "hosts", "summary", "all"):
+        assert large_ticks[label] <= small_ticks[label] * 2, (label, small_ticks[label], large_ticks[label])
+    joined = "\n".join(plans)
+    for idx in ("subjects_open", "subjects_run_finished", "subjects_work", "subjects_merged", "subjects_done_post"):
+        assert idx in joined, (idx, plans)

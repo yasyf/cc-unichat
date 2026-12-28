@@ -112,7 +112,7 @@ def _open(db: sqlite3.Connection, kinds: Sequence[str] = ()) -> dict[str, tuple[
         q = f"select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null and kind in ({','.join('?' * len(kinds))}) order by rowid"
         rows = db.execute(q, kinds)
     else:
-        rows = db.execute("select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null order by rowid")
+        rows = db.execute("select id, kind, data from subjects indexed by subjects_open where json_valid(data) and json_extract(data, '$.wait') is not null order by rowid")
     return {sid: _row(kind, data) for sid, kind, data in rows}
 
 
@@ -440,8 +440,8 @@ def _teardowns(db: sqlite3.Connection, lane_id: str) -> set[tuple[str, str]]:
 
 def _runs_today(db: sqlite3.Connection, start: float) -> list[dict[str, Any]]:
     q = (
-        "select rowid, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null and kind = 'Run' "
-        "union select rowid, data from subjects where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ? order by 1"
+        "select rowid, data from subjects indexed by subjects_open where json_valid(data) and json_extract(data, '$.wait') is not null and kind = 'Run' "
+        "union select rowid, data from subjects indexed by subjects_run_finished where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ? order by 1"
     )
     return [dec(json.loads(data)) for _, data in db.execute(q, (start,))]
 
@@ -656,9 +656,8 @@ def read_spend(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> di
     start, end = _bounds(at, zone)
     all_runs = _runs_today(db, start)
     runs = [r for r in all_runs if (r.get("wait") is not None and r.get("held") is None) or (r.get("finished") is not None and start <= r["finished"] < end)]
-    works = {r[0] for r in db.execute("select distinct json_extract(data, '$.ask') from subjects where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work'") if r[0]}
     subs: dict[str, tuple[str, dict[str, Any]]] = {r["id"]: ("Run", r) for r in runs}
-    need: set[str] = {META, *works}
+    need: set[str] = {META}
     for r in runs:
         need.update(x for x in (r.get("lane"), r.get("about"), *(r.get("asks") or ())) if x)
     while need:
@@ -670,6 +669,8 @@ def read_spend(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> di
             for x in (subs[sid][1].get("lane"), subs[sid][1].get("about"), subs[sid][1].get("ask"), subs[sid][1].get("parent"))
             if x and x not in subs
         }
+    wq = "select 1 from subjects indexed by subjects_work where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' and json_extract(data, '$.ask') = ? limit 1"
+    works = {sid for sid, (k, _) in subs.items() if k == "Ask" and db.execute(wq, (sid,)).fetchone()}
     by_key: dict[str, float] = defaultdict(float)
     by: dict[str, dict[str, float]] = {k: defaultdict(float) for k in ("lane", "role", "model", "class", "ask")}
     total, kinds = sum(r.get("dollars", 0.0) for r in runs), defaultdict(int)
@@ -684,11 +685,11 @@ def read_spend(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> di
         for key, count in (r.get("tokens") or {}).items():
             kinds[key.rpartition("/")[2]] += count
     merged = db.execute(
-        "select count(*) from subjects where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ?",
+        "select count(*) from subjects indexed by subjects_merged where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ?",
         (start, end),
     ).fetchone()[0]
     answered = db.execute(
-        "select count(distinct json_extract(data, '$.about')) from subjects where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ?",
+        "select count(distinct json_extract(data, '$.about')) from subjects indexed by subjects_done_post where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ?",
         (start, end),
     ).fetchone()[0]
     day, adds = _today(at, zone), defaultdict(float)

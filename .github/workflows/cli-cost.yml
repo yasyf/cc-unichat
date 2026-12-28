@@ -1,0 +1,378 @@
+name: cli-cost
+
+on:
+  push:
+    branches: [daemon-daily-query]
+  workflow_dispatch:
+
+concurrency:
+  group: cli-cost-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: b9ae85fae1808d1fc37b867b67c2d926704bb8ee
+  ENTRY_SHA: 789ef4672cba39cf8a9229a7f57ee8bd8547ed2c
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Install base and candidate (both with 789ef46 ccu/__init__.py) into separate venvs
+        run: |
+          git fetch --no-tags origin "$BASE_SHA" "$ENTRY_SHA"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/cand" HEAD
+          for name in base cand; do
+            git show "$ENTRY_SHA:ccu/__init__.py" > "$RUNNER_TEMP/$name/ccu/__init__.py"
+            uv venv "$RUNNER_TEMP/$name-env"
+            uv pip install --python "$RUNNER_TEMP/$name-env/bin/python" "$RUNNER_TEMP/$name"
+          done
+          cmp -s "$RUNNER_TEMP/base/ccu/__init__.py" "$RUNNER_TEMP/cand/ccu/__init__.py"
+
+      - name: Measure same-runner CLI before/after and capture SQLite query plans
+        run: |
+          "$RUNNER_TEMP/base-env/bin/python" - <<'PY'
+          from __future__ import annotations
+
+          import json
+          import os
+          import platform
+          import shutil
+          import sqlite3
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          from cc_unichat.log import Log
+          from cc_unichat.model import State
+          from cc_unichat import spend
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          cfg_root = tmp / "config"
+          cfg_root.mkdir(parents=True, exist_ok=True)
+          now_ts = time.time()
+
+          def build_task_hist_db(state_root: Path) -> tuple[Path, str]:
+              home = state_root / "cc-unichat"
+              home.mkdir(parents=True, exist_ok=True)
+              db_path = home / "log.db"
+              log = Log(db_path)
+              st = State()
+              st, _ = log.append(st, 1_700_000_000.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+              for i in range(4):
+                  lane = f"lane-a{i}"
+                  st, _ = log.append(st, 1_700_000_001.0 + i, "lane.configured", lane, {"model": "opus"})
+                  st, _ = log.append(st, 1_700_000_010.0 + i, "lane.asked", lane, {"text": f"synthetic ask {i}"})
+              ask0 = next(s.id for s in st.subjects.values() if type(s).__name__ == "Ask")
+              st, _ = log.append(st, 1_700_000_050.0, "ask.title", ask0, {"title": "Synthetic subject read"})
+              st, _ = log.append(st, 1_700_000_060.0, "ruling", "lane-a0", {"words": "synthetic-token", "source": ask0})
+              with log.db:
+                  log.db.executemany(
+                      "insert into subjects values(?,?,?)",
+                      (
+                          (
+                              f"task-hist-{i}",
+                              "Task",
+                              json.dumps(
+                                  {
+                                      "id": f"task-hist-{i}",
+                                      "ask": f"ask-hist-{i // 10}",
+                                      "lane": f"lane-hist-{i % 24}",
+                                      "role": "implement",
+                                      "brief": f"historical synthetic task {i}",
+                                      "outcome": "ok",
+                                      "wait": None,
+                                  }
+                              ),
+                          )
+                          for i in range(90_000)
+                      ),
+                  )
+                  log.db.executemany(
+                      "insert into events(seq, at, kind, subject, data) values(?,?,?,?,?)",
+                      (
+                          (1000 + i, 1_699_000_000.0 + i, "reacted", f"run-{i % 10}", json.dumps({"emoji": "eyes"}))
+                          for i in range(10_000)
+                      ),
+                  )
+                  log.db.execute("insert or replace into state values('seq', ?)", (json.dumps(11_000),))
+              log.db.close()
+              return db_path, ask0
+
+          def build_mixed_hist_db(state_root: Path) -> tuple[Path, str]:
+              home = state_root / "cc-unichat"
+              home.mkdir(parents=True, exist_ok=True)
+              db_path = home / "log.db"
+              start, _ = spend.bounds(now_ts, spend.DEFAULT["zone"])
+              log = Log(db_path)
+              st = State()
+              st, _ = log.append(st, now_ts - 600.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+              for i in range(4):
+                  lane = f"lane-m{i}"
+                  st, _ = log.append(st, now_ts - 500.0 + i, "lane.configured", lane, {"model": "opus"})
+                  st, _ = log.append(st, now_ts - 400.0 + i, "lane.asked", lane, {"text": f"synthetic mixed ask {i}"})
+              ask0 = next(s.id for s in st.subjects.values() if type(s).__name__ == "Ask")
+              with log.db:
+                  # 30k closed Tasks (5k work tasks on closed drives), 30k closed yesterday Runs,
+                  # 15k closed merged Changes, 15k closed done Posts + 4 today finished Runs.
+                  log.db.executemany(
+                      "insert into subjects values(?,?,?)",
+                      (
+                          (
+                              f"task-mhist-{i}",
+                              "Task",
+                              json.dumps(
+                                  {
+                                      "id": f"task-mhist-{i}",
+                                      "ask": f"ask-mhist-{i // 100}",
+                                      "lane": f"lane-mhist-{i % 24}",
+                                      "role": "implement",
+                                      "brief": f"historical task {i}",
+                                      "needs": {"node": "work"} if i < 5_000 else {},
+                                      "outcome": "ok",
+                                      "wait": None,
+                                  }
+                              ),
+                          )
+                          for i in range(30_000)
+                      ),
+                  )
+                  log.db.executemany(
+                      "insert into subjects values(?,?,?)",
+                      (
+                          (
+                              f"run-mhist-{i}",
+                              "Run",
+                              json.dumps(
+                                  {
+                                      "id": f"run-mhist-{i}",
+                                      "wait": None,
+                                      "role": "implement",
+                                      "about": f"task-mhist-{i}",
+                                      "lane": f"lane-mhist-{i % 24}",
+                                      "started": start - 3600.0 - i,
+                                      "finished": start - 60.0 - i,
+                                      "dollars": 0.5,
+                                      "outcome": "ok",
+                                  }
+                              ),
+                          )
+                          for i in range(30_000)
+                      ),
+                  )
+                  log.db.executemany(
+                      "insert into subjects values(?,?,?)",
+                      (
+                          (
+                              f"acme/repo#{i + 1}",
+                              "Change",
+                              json.dumps(
+                                  {
+                                      "id": f"acme/repo#{i + 1}",
+                                      "wait": None,
+                                      "repo": "acme/repo",
+                                      "number": i + 1,
+                                      "ask": f"ask-mhist-{i % 50}",
+                                      "lane": f"lane-mhist-{i % 24}",
+                                      "head": f"h{i}",
+                                      "active": start - 60.0 - i,
+                                      "status": "merged",
+                                  }
+                              ),
+                          )
+                          for i in range(15_000)
+                      ),
+                  )
+                  log.db.executemany(
+                      "insert into subjects values(?,?,?)",
+                      (
+                          (
+                              f"post-mhist-{i}",
+                              "Post",
+                              json.dumps(
+                                  {
+                                      "id": f"post-mhist-{i}",
+                                      "wait": None,
+                                      "about": f"ask-mhist-{i % 50}",
+                                      "channel": "C0",
+                                      "doc": {"title": "old"},
+                                      "at": start - 60.0 - i,
+                                      "done": True,
+                                  }
+                              ),
+                          )
+                          for i in range(15_000)
+                      ),
+                  )
+                  log.db.executemany(
+                      "insert into subjects values(?,?,?)",
+                      (
+                          (
+                              f"run-today-{i}",
+                              "Run",
+                              json.dumps(
+                                  {
+                                      "id": f"run-today-{i}",
+                                      "wait": None,
+                                      "role": "owner",
+                                      "about": ask0,
+                                      "lane": "lane-m0",
+                                      "started": start + 5.0 + i,
+                                      "finished": start + 10.0 + i,
+                                      "dollars": 1.25,
+                                      "outcome": "ok",
+                                  }
+                              ),
+                          )
+                          for i in range(4)
+                      ),
+                  )
+                  log.db.execute("insert or replace into state values('seq', ?)", (json.dumps(11_000),))
+              log.db.close()
+              return db_path, ask0
+
+          db1_root, db2_root = tmp / "state-task90k", tmp / "state-mixed90k"
+          t0 = time.perf_counter()
+          db1_path, ask1 = build_task_hist_db(db1_root)
+          db2_path, ask2 = build_mixed_hist_db(db2_root)
+          t1 = time.perf_counter()
+
+          os.chdir(tmp)
+
+          def make_env(state_root: Path) -> dict[str, str]:
+              return {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+                  "XDG_STATE_HOME": str(state_root),
+                  "XDG_CONFIG_HOME": str(cfg_root),
+              }
+
+          def clear_ccu_pyc(venv: Path) -> None:
+              for p in venv.glob("lib/python*/site-packages/ccu/__pycache__"):
+                  shutil.rmtree(p, ignore_errors=True)
+
+          def time_cmd(argv: list[str], env: dict[str, str], n: int, *, cold_venv: Path | None = None) -> list[float]:
+              xs: list[float] = []
+              for _ in range(n):
+                  if cold_venv is not None:
+                      clear_ccu_pyc(cold_venv)
+                  s0 = time.perf_counter()
+                  r = subprocess.run(argv, env=env, cwd=tmp, capture_output=True, text=True, check=True)
+                  s1 = time.perf_counter()
+                  assert r.returncode == 0
+                  xs.append((s1 - s0) * 1000.0)
+              return xs
+
+          def stats(xs: list[float]) -> dict[str, float]:
+              s = sorted(xs)
+              return {
+                  "n": len(s),
+                  "min": s[0],
+                  "med": statistics.median(s),
+                  "p95": s[min(len(s) - 1, int(0.95 * (len(s) - 1)))],
+                  "max": s[-1],
+                  "over100": sum(1 for x in s if x > 100.0),
+              }
+
+          def fmt_stats(st: dict[str, float]) -> str:
+              return f"n={int(st['n']):2d} min={st['min']:6.2f} med={st['med']:6.2f} p95={st['p95']:6.2f} max={st['max']:6.2f} >100ms={int(st['over100'])}"
+
+          EQP_CODE = r"""
+          import json, sqlite3, sys, time
+          from pathlib import Path
+          from ccu import ro
+
+          db_path = Path(sys.argv[1])
+          db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+          prof = ro.profiles()
+          at = time.time()
+          out = {}
+          for name, fn in (
+              ("open_all", lambda: ro._open(db)),
+              ("runs_today", lambda: ro._runs_today(db, ro._bounds(at, ro._budget(db, prof)["zone"])[0])),
+              ("spend", lambda: ro.read_spend(db, at, prof)),
+              ("show_summary", lambda: ro.read_show(db, "", {}, at, prof)),
+              ("show_all", lambda: ro.read_show(db, "", {"full": True}, at, prof)),
+              ("show_json", lambda: ro.read_show(db, "", {"json": True}, at, prof)),
+          ):
+              seen = []
+              db.set_trace_callback(seen.append)
+              t0 = time.perf_counter()
+              fn()
+              dt = (time.perf_counter() - t0) * 1000.0
+              db.set_trace_callback(None)
+              plans = []
+              for sql in dict.fromkeys(q for q in seen if "from subjects" in q.lower()):
+                  plans.append({"sql": sql, "plan": [r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]})
+              out[name] = {"ms": round(dt, 3), "queries": plans}
+          db.close()
+          print(json.dumps(out))
+          """
+
+          print(f"Runner: {platform.platform()} python={sys.version.split()[0]} cpus={os.cpu_count()}")
+          print(f"Base SHA:  {os.environ['BASE_SHA']} (+ {os.environ['ENTRY_SHA'][:7]} ccu/__init__.py)")
+          print(f"Entry SHA: {os.environ['ENTRY_SHA']}")
+          print(f"Cand SHA:  {subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'rev-parse', 'HEAD'], text=True).strip()} (+ {os.environ['ENTRY_SHA'][:7]} ccu/__init__.py)")
+          print(f"Fixtures built in {(t1 - t0) * 1000:.0f} ms")
+          for dname, dpath in (("task90k (789ef46 fixture)", db1_path), ("mixed90k (Task+Run+Change+Post)", db2_path)):
+              with sqlite3.connect(f"file:{dpath}?mode=ro", uri=True) as qdb:
+                  tot = qdb.execute("select count(*) from subjects").fetchone()[0]
+                  op = qdb.execute("select count(*) from subjects where json_valid(data) and json_extract(data, '$.wait') is not null").fetchone()[0]
+                  kinds = dict(qdb.execute("select kind, count(*) from subjects group by kind order by kind").fetchall())
+              print(f"DB {dname}: {dpath.stat().st_size / 1e6:.1f} MB subjects={tot} open={op} kinds={kinds}")
+          print()
+
+          for dlabel, dpath, sroot, ask_id in (
+              ("task90k", db1_path, db1_root, ask1),
+              ("mixed90k", db2_path, db2_root, ask2),
+          ):
+              env = make_env(sroot)
+              print(f"==================== FIXTURE: {dlabel} ====================")
+              results: dict[str, dict[str, dict[str, float]]] = {"base": {}, "cand": {}}
+              for label in ("base", "cand"):
+                  venv = tmp / f"{label}-env"
+                  py = venv / "bin/python"
+                  ccu_bin = venv / "bin/ccu"
+                  eqp = json.loads(subprocess.check_output([str(py), "-c", EQP_CODE, str(dpath)], env=env, cwd=tmp, text=True))
+                  print(f"--- {label.upper()} plans ({dlabel}) ---")
+                  for qname, info in eqp.items():
+                      print(f"  {qname} ({info['ms']} ms):")
+                      for q in info["queries"]:
+                          print(f"    EQP: {q['plan']}  |  {q['sql'][:140]}")
+                  cmds = (
+                      ("ccu show (summary)", ["show"], 3, 30),
+                      ("ccu show --all", ["show", "--all"], 3, 20),
+                      ("ccu show --json", ["show", "--json"], 3, 20),
+                      ("ccu spend", ["spend"], 3, 30),
+                      ("ccu spend --json", ["spend", "--json"], 3, 20),
+                      ("ccu show <ask>", ["show", ask_id], 1, 15),
+                      ("ccu show --list", ["show", "--list"], 1, 15),
+                  )
+                  for desc, args, n_cold, n_warm in cmds:
+                      c_st = stats(time_cmd([str(ccu_bin), *args], env, n_cold, cold_venv=venv))
+                      w_st = stats(time_cmd([str(ccu_bin), *args], env, n_warm))
+                      results[label][f"{desc} [cold]"] = c_st
+                      results[label][f"{desc} [warm]"] = w_st
+                      print(f"  {label:4s} {desc:20s} cold: {fmt_stats(c_st)}")
+                      print(f"  {label:4s} {desc:20s} warm: {fmt_stats(w_st)}")
+              print(f"--- DELTA SUMMARY ({dlabel}) ---")
+              print(f"{'Command':30s} | {'Base med/max ms':17s} | {'Cand med/max ms':17s} | {'Delta med':18s} | {'Delta max':12s}")
+              print("-" * 105)
+              for key in results["base"]:
+                  b, c = results["base"][key], results["cand"][key]
+                  dmed = c["med"] - b["med"]
+                  pct = (dmed / b["med"] * 100.0) if b["med"] else 0.0
+                  dmax = c["max"] - b["max"]
+                  print(f"{key:30s} | {b['med']:7.2f} / {b['max']:7.2f} | {c['med']:7.2f} / {c['max']:7.2f} | {dmed:+7.2f} ms ({pct:+5.1f}%) | {dmax:+7.2f} ms")
+              print()
+          PY
