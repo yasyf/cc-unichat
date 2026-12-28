@@ -915,8 +915,8 @@ def untapped(state: State, event: Event) -> Result:
 PULL = (
     "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
-    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {"
-    " ... on CheckRun { name conclusion status detailsUrl } ... on StatusContext { context state } } } } } } } }"
+    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name conclusion status"
+    " detailsUrl checkSuite { branch { name } } } ... on StatusContext { context state } } } } } } } }"
 )
 
 
@@ -953,7 +953,8 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"], "files": files}
     out |= {"comments": [c["body"] for c in pr["comments"]["nodes"]], "node": pr["id"], "home": home}
     rollup = next(iter(pr["commits"]["nodes"]), {}).get("commit", {}).get("statusCheckRollup") or {}
-    raw, admin = (rollup.get("contexts") or {}).get("nodes") or [], setting(change.repo, "admin_merge", False)
+    own, admin = (None, {"name": pr["headRefName"]}), setting(change.repo, "admin_merge", False)
+    raw = [c for c in (rollup.get("contexts") or {}).get("nodes") or [] if c.get("checkSuite", {}).get("branch") in own]
     zero, checks = set(), {}
     for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
         try:
