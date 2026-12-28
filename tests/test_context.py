@@ -800,9 +800,14 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
+            assert stdin is not None
+            sent["prep"] = json.loads(stdin)
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            sent["fifo"] = stdin
+            return b""
         if argv[1:3] == ("step", "--detach"):
-            sent["stdin"] = stdin
+            sent["detach"] = list(argv)
             return json.dumps({"pid": "42"}).encode()
         return b""
 
@@ -828,7 +833,10 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     effect = Effect("run.start", {"run": "run-4", "role": "implement", "about": "task-4", "lane": "lane-store"})
     kind, _, _ = await run.start("4.0", effect, state)
     assert kind == "run.started"
-    assert "\n\nRepo rule.\n\nProject rule from git.{" in sent["stdin"].decode()
+    assert sent["prep"]["rules"].endswith("\n\nRepo rule.\n\nProject rule from git.")
+    assert "--append-system-prompt" in sent["detach"] and "-p" not in sent["detach"]
+    lines = [json.loads(ln) for ln in sent["fifo"].decode().splitlines()]
+    assert [ln["type"] for ln in lines] == ["get_state", "prompt"] and lines[1]["message"].startswith("{")
 
 
 def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_edges(tmp_path: Path) -> None:
