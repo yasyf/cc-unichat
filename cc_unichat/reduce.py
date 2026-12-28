@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -92,33 +92,25 @@ def workspace_held(state: State, ws: str | None) -> bool:
 def keep_box(state: State, r: Subject | None) -> bool:
     if not (isinstance(r, Run) and r.driver == pi.DRIVER and r.outcome in ("ok", "failed") and r.session):
         return False
-    if lane_stopped(state, lane_of_run(state, r)):
-        return False
-    if not hosts.PROFILES["role"].get(r.role, {}).get("resume", True):
-        return False
-    return not (isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review")
+    prof = hosts.PROFILES["role"].get(r.role, {})
+    review = isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review"
+    return not lane_stopped(state, lane_of_run(state, r)) and prof.get("resume", True) and not review
 
 
 def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
     if not isinstance(task := state.subjects.get(about), Task):
         return None
-    pool = [
-        r
-        for r in state.of(Run)
-        if r.driver == pi.DRIVER
-        and r.finished is not None
-        and r.outcome in ("ok", "failed")
-        and (
-            bool(r.host and r.workspace and r.session and r.released is not True)
-            and not workspace_held(state, r.workspace)
-            if kept_only
-            else bool(r.head)
-        )
-    ]
 
-    def pick(runs: Sequence[Run]) -> Run | None:
+    def ok(r: Run) -> bool:
+        if r.driver != pi.DRIVER or r.finished is None or r.outcome not in ("ok", "failed"):
+            return False
+        kept = bool(r.host and r.workspace and r.session and r.released is not True)
+        return kept and not workspace_held(state, r.workspace) if kept_only else bool(r.head)
+
+    def pick(runs: list[Run]) -> Run | None:
         return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
+    pool = [r for r in state.of(Run) if ok(r)]
     if same := pick([r for r in pool if r.about == task.id]):
         return same
     if not pool or task.needs.get("node") is not None:
@@ -137,42 +129,28 @@ def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
     return pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
 
 
-def pi_resumable(task: Subject | None) -> bool:
-    if not isinstance(task, Task) or task.role == JOB or task.needs.get("node") == "review":
-        return False
-    prof = hosts.PROFILES["role"].get(task.role, {})
-    return (
-        prof.get("host") == "remote"
-        and prof.get("resume", True)
-        and pi.is_pi(task.role, prof, task_model=task.model)
-    )
-
-
-def handoff_box(state: State, run: Run, effects: Sequence[Effect]) -> State:
+def handoff_box(state: State, run: Run, effects: list[Effect]) -> State:
     if not (run.host and run.workspace and run.released is not True and keep_box(state, run)):
         return state
+    prof = hosts.PROFILES["role"].get(run.role, {})
+    if prof.get("host") != "remote":
+        return state
     for eff in effects:
-        if eff.kind == "run.start" and pi_resumable(state.subjects.get(eff.data["about"])):
-            if prior_pi(state, eff.data["about"]) == run:
-                nxt = replace(
-                    state[eff.data["run"]],
-                    host=run.host,
-                    workspace=run.workspace,
-                    session=run.session,
-                    driver=pi.DRIVER,
-                )
-                return state.put(nxt)
+        if eff.kind != "run.start" or prior_pi(state, eff.data["about"]) != run:
+            continue
+        task = state[eff.data["about"]]
+        if pi.is_pi(task.role, prof, task_model=task.model):
+            nxt = state[eff.data["run"]]
+            nxt = replace(nxt, host=run.host, workspace=run.workspace, session=run.session, driver=pi.DRIVER)
+            return state.put(nxt)
     return state
 
 
 def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) -> Result:
     targets = [run] if run.stream is not None and holds(run) else []
     if drain and run.stream is None and run.workspace and holds(run):
-        owned = (r for r in state.of(Run) if not r.open and r.workspace == run.workspace and r.stream)
-        if prev_ws := max(
-            (r for r in owned if r.released is False), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None
-        ):
-            targets.append(prev_ws)
+        owned = (r for r in state.of(Run) if r.workspace == run.workspace and r.stream and r.released is False)
+        targets += sorted(owned, key=lambda r: (r.finished or 0.0, seq(r.id)), reverse=True)
     if drain and seq(run.id) >= fence and host(run) == "remote":
         live = any(r.about == run.about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
         prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
@@ -872,15 +850,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     if consumed := data.get("consumed"):
         run = replace(run, read=advance_read(run, consumed))
     text = data.get("result") if data.get("result") is not None else reason
-    run = replace(
-        run,
-        model=data.get("model", run.model),
-        session=data.get("session") or run.session,
-        result=text,
-        finished=event.at,
-        context=data.get("context", run.context),
-        head=data.get("head"),
-    )
+    run = replace(run, model=data.get("model", run.model), session=data.get("session") or run.session, result=text)
+    run = replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head"))
     state = state.put(run)
     if holding:
         prev, cap = state.subjects.get(hosts.HOLD_BOX), min(until_at, event.at + HOLD_MAX)
