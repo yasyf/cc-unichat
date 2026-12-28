@@ -1,6 +1,7 @@
 import argparse, os, signal, sqlite3, threading
 from pathlib import Path
 from urllib.parse import quote
+from .preview_approval import read_lane_approval
 from .preview_http import _parse_origin, serve
 from .preview_page import read_page_html
 
@@ -47,6 +48,7 @@ class PreviewStore:
     def drive(self, drive_id): return self._store.drive(drive_id)
     def answer(self, body): return self._store.answer(body)
     def page(self, page_id): return read_page_html(self._log_path, page_id)
+    def lane_approval(self, drive_id, lane_id, approval_id): return read_lane_approval(self._log_path, drive_id, lane_id, approval_id)
     def status(self):
         with self._lock:
             applied = self._applied_seq

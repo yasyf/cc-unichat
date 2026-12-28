@@ -1,7 +1,7 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from .preview_page import PAGE_ID_RE
 
 ANSWER_KEYS = frozenset(("drive", "id", "revision", "choice", "request_id"))
@@ -109,6 +109,11 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/drives":
             return self._send_json(200, {"drives": list(self.server.store.drives())})
         if path.startswith("/api/drives/"):
+            parts = [unquote(p) for p in path[12:].split("/")]
+            if len(parts) == 4 and parts[1] == "lanes" and parts[3] == "approval":
+                ids = parse_qs(urlsplit(self.path).query).get("id", [])
+                found = self.server.store.lane_approval(parts[0], parts[2], ids[0]) if len(ids) == 1 else None
+                return self._send_json(200, found) if found is not None else self._send_json(404, {"error": "not_found"})
             tail = path[12:]
             drive_id = unquote(tail) if tail and "/" not in tail else ""
             if not drive_id or "/" in drive_id or "\x00" in drive_id:
