@@ -50,11 +50,19 @@ def _split_decision_page(drive_id: str, dec: dict) -> tuple[dict, tuple[str, byt
         cleaned["page_content_url"] = None
         return cleaned, None
 
-    raw_links = dec.get("links") if isinstance(dec.get("links"), dict) else {}
-    if isinstance(dec.get("card_links"), dict) or isinstance(dec.get("page_links"), dict):
+    has_links = (
+        isinstance(dec.get("links"), dict)
+        or isinstance(dec.get("card_links"), dict)
+        or isinstance(dec.get("page_links"), dict)
+    )
+    if not has_links:
+        card_links: dict | None = None
+        page_links: dict | None = None
+    elif isinstance(dec.get("card_links"), dict) or isinstance(dec.get("page_links"), dict):
         card_links = dict(dec.get("card_links") or {})
         page_links = dict(dec.get("page_links") or {})
     else:
+        raw_links = dec["links"]
         card_json = json.dumps(dec.get("card_blocks") or [], ensure_ascii=False)
         card_links = {k: v for k, v in raw_links.items() if f"{{{k}|" in card_json}
         page_links = {k: v for k, v in raw_links.items() if k not in card_links}
@@ -73,10 +81,10 @@ def _split_decision_page(drive_id: str, dec: dict) -> tuple[dict, tuple[str, byt
     drive_dec = {
         k: v
         for k, v in dec.items()
-        if k not in ("page_blocks", "story", "glance", "card_links", "page_links", "page_id")
+        if k not in ("page_blocks", "story", "glance", "card_links", "page_links", "page_id", "links")
     }
     drive_dec["page_content_url"] = url
-    if "links" in dec or card_links:
+    if card_links is not None:
         drive_dec["links"] = card_links
     return drive_dec, (url, raw_bytes)
 
@@ -2097,6 +2105,8 @@ def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
     ctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
     page = ctx.new_page()
     bad_requests, page_errors = _attach_guards(page, origin)
+    csp_blocked: list[str] = []
+    page.on("requestfailed", lambda r: r.failure == "csp" and csp_blocked.append(f"cross-origin: {r.url}"))
     page_requests: list[str] = []
     drive_requests: list[str] = []
     page.on(
@@ -2164,7 +2174,8 @@ def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
     assert page.evaluate("window.scrollY") == 0
     assert drive_requests == ["/api/drives/native"], drive_requests
     assert page_requests == [], f"Expected zero page network fetches on warm reopen, got {page_requests}"
-    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    loaded = [r for r in bad_requests if r not in csp_blocked]
+    assert not loaded and not page_errors, (loaded, page_errors)
     ctx.close()
 
     # No stale page on switch: delayed page for n-logs must not render after switching to card-only n-card

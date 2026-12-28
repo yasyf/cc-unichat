@@ -74,16 +74,15 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
   function mergeDecisionPage(decision, pageData) {
     if (!decision || !pageData) return decision;
-    const cardLinks =
-      decision.links && typeof decision.links === "object" && !Array.isArray(decision.links)
-        ? decision.links
-        : null;
-    const pageLinks =
-      pageData.links && typeof pageData.links === "object" && !Array.isArray(pageData.links)
-        ? pageData.links
-        : null;
+    const hasCardMap =
+      Boolean(decision.links) && typeof decision.links === "object" && !Array.isArray(decision.links);
+    const hasPageMap =
+      Boolean(pageData.links) && typeof pageData.links === "object" && !Array.isArray(pageData.links);
+    const pageMapNonEmpty = hasPageMap && Object.keys(pageData.links).length > 0;
     const mergedLinks =
-      cardLinks || pageLinks ? { ...(cardLinks || {}), ...(pageLinks || {}) } : decision.links;
+      hasCardMap || pageMapNonEmpty
+        ? { ...(hasCardMap ? decision.links : {}), ...(hasPageMap ? pageData.links : {}) }
+        : null;
     return {
       ...decision,
       page_blocks: Array.isArray(pageData.page_blocks) ? pageData.page_blocks : [],
