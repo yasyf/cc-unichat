@@ -1646,13 +1646,12 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     builder_pi = {**claude_builder, "model": "pi:google/gemini-4-neon"}
     monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
     cmd, lead = run.command("builder", "sess-9", False, None, "", root=True)
-    assert lead and cmd[0] == "sh"
-    tail = cmd[cmd.index("pi") :]
-    assert tail[tail.index("--provider") + 1] == "google"
-    assert tail[tail.index("--model") + 1] == "gemini-4-neon"
-    assert tail[tail.index("--session") + 1] == "sess-9"
-    assert "--no-mcp" in tail and "--no-approve" in tail
-    assert "--no-extensions" not in tail and "--offline" not in tail and "-e" not in tail
+    assert lead and cmd[0] == "pi" and cmd[cmd.index("--mode") + 1] == "rpc" and "-p" not in cmd
+    assert cmd[cmd.index("--provider") + 1] == "google"
+    assert cmd[cmd.index("--model") + 1] == "gemini-4-neon"
+    assert cmd[cmd.index("--session") + 1] == "sess-9"
+    assert "--no-mcp" in cmd and "--no-approve" in cmd
+    assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
     for bad_cfg, want_msg in (
         ({**hosts.PROFILES["pi"], "packages": "npm:a@1.0.0"}, "pi packages must be a list"),
@@ -1835,6 +1834,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     shm_dir = tmp_path / "box-shm"
 
     launched: list[tuple[list[str], bytes]] = []
+    fifo_writes: list[tuple[list[str], bytes]] = []
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "destroy" in argv:
@@ -1858,6 +1858,9 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
             return proc.stdout.encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            fifo_writes.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
+            return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
             return json.dumps({"pid": "4242"}).encode()
@@ -1879,6 +1882,12 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     head = run.header(stream)[0]
     assert head["driver"] == pi.DRIVER and head["step"] == "ccu-3-1"
     assert run.host_driver(head) is run.BOX_HOST
+    assert not fed and "--stdin" not in argv and "-p" not in argv and argv[argv.index("--mode") + 1] == "rpc"
+    fifo_path = Path(head["fifo"])
+    assert stat.S_ISFIFO(fifo_path.stat().st_mode) and stat.S_IMODE(fifo_path.stat().st_mode) == 0o600
+    assert (fifo_path.with_name("sys.md")).is_file()
+    assert len(fifo_writes) == 1 and b"sk-ant-box-secret" not in fifo_writes[0][1]
+    assert [json.loads(ln)["type"] for ln in fifo_writes[0][1].decode().splitlines()] == ["get_state", "prompt"]
 
     assert len(prep_seen) == 1
     assert prep_seen[0]["env_file"] == "/dev/shm/ccu-3-1.env"
@@ -1887,7 +1896,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     for hidden in ("OPENAI_API_KEY", "EXA_API_KEY", "CEREBRAS_API_KEY", "NON_INHERIT"):
         assert hidden not in prep_seen[0]["env_body"]
     assert "ANTHROPIC_API_KEY" not in os.environ
-    assert "sk-ant-box-secret" not in " ".join(argv) and b"sk-ant-box-secret" not in fed
+    assert "sk-ant-box-secret" not in " ".join(argv)
     assert f"CCU_RUN={eff.data['run']}" in argv and f"HOOKS_CCU_RUN={eff.data['run']}" in argv
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in argv
     assert f"PI_CODING_AGENT_DIR={box_home}/.local/state/cc-unichat/pi/agents/builder" in argv
@@ -1903,6 +1912,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert "anthropic" in argv and "claude-opus-5-6" in argv
     sh_script = argv[argv.index("-c") + 1]
     assert ". " in sh_script and "rm -f " in sh_script and "ccu-3-1.env" in sh_script
+    assert "0<>" in sh_script and "exec 2>" in sh_script and "pi.err" in sh_script and "USR1" in sh_script
 
     fail_prep = True
     kind_bad, _, data_bad = await run.start("3.2", eff, s)
@@ -1914,7 +1924,15 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     lost_stream.write_text(
         json.dumps({"type": "ccu.start", "driver": pi.DRIVER, "host": "box-1", "workspace": "w-1", "step": "ccu-3-1"})
         + "\n"
-        + json.dumps({"type": "session", "id": "pi-sess-42"})
+        + json.dumps(
+            {
+                "id": "ccu-1",
+                "type": "response",
+                "command": "get_state",
+                "success": True,
+                "data": {"sessionId": "pi-sess-42"},
+            }
+        )
         + "\n"
     )
     lost_run = Run(
@@ -2158,7 +2176,10 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     argv = launched[-1][0]
     default_model = argv[argv.index("--model") + 1]
     sh_script = argv[argv.index("-c") + 1]
+    w_pid = Path(argv[argv.index("-c") + 2])
+    fifo = w_pid.with_name("rpc")
     assert 'cd "$HOME/"box/r' in sh_script and "refs/heads/ccu/4.0" in sh_script and "ccu.head" in sh_script
+    assert "-p" not in argv and argv[argv.index("--mode") + 1] == "rpc"
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run([*git, "init", "-q", str(tree := box_home / "box" / "r")], check=True)
     subprocess.run([*git, "-C", str(tree), "commit", "-q", "--allow-empty", "-m", "base"], check=True)
@@ -2166,13 +2187,16 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
 
     def finish(*work: str) -> int:
         (shm_dir / "ccu-4-0.env").write_text("")
-        return subprocess.run(["sh", "-c", script, "_", *work], env=env, capture_output=True).returncode
+        if not fifo.exists():
+            os.mkfifo(fifo, 0o600)
+        return subprocess.run(["sh", "-c", script, str(w_pid), *work], env=env, capture_output=True).returncode
 
     commit = (*git, "commit", "-q", "--allow-empty", "-m", "change")
     rcs = [finish("true"), finish(*commit)]
     subprocess.run(["git", "init", "-q", "--bare", str(bare := box_home / "origin.git")], check=True)
     subprocess.run(["git", "-C", str(tree), "remote", "add", "origin", str(bare)], check=True)
     assert (rcs, finish(*commit)) == ([1, 1], 0)
+    assert tree.is_dir()
     pushed = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "ccu/4.0"])
     assert pushed == subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"])
 
@@ -2336,20 +2360,27 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
     s_ref, _ = step(s_ref, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
     s_ref, _ = step(s_ref, 3, "task", "ask-1", {"brief": "unstarted pi op", "role": "operator"})
     s_ref, _ = step(s_ref, 4, "task", "ask-1", {"brief": "remote pi", "role": "implement", "repo": "o/r"})
+    s_ref, _ = step(s_ref, 5, "task", "ask-1", {"brief": "remote claude", "role": "builder"})
     assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-3", {"text": "hi"}) or "")
     assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) or "")
+    s_ref, _ = step(s_ref, 6, "run.started", "run-5", {"stream": "/tmp/cc.jsonl", "host": "box-2"})
+    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-5", {"text": "hi"}) or "")
+    assert s_ref["task-5"].open and s_ref["run-5"].open
     s_ref, _ = step(
-        s_ref, 5, "run.started", "run-4", {"stream": "/tmp/rem.jsonl", "host": "box-1", "driver": pi.DRIVER}
+        s_ref, 7, "run.started", "run-4", {"stream": "/tmp/rem.jsonl", "host": "box-1", "driver": pi.DRIVER}
     )
-    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) or "")
-    assert s_ref["task-4"].open and s_ref["run-4"].open
+    assert reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) is None
+    s_ref, rem_effs = step(s_ref, 8, "task.answered", "task-4", {"text": "hi remote"})
+    assert [e.kind for e in rem_effs] == ["run.steer"]
+    assert (rem_effs[0].data["run"], rem_effs[0].data["lane"], rem_effs[0].data["seqs"]) == ("run-4", "lane-pi", [8])
+    assert s_ref["task-4"].open and s_ref["run-4"].open and not s_ref["run-4"].wakes
     s_ref, _ = step(
-        s_ref, 6, "run.started", "run-3", {"stream": "/tmp/loc.jsonl", "host": "local", "driver": pi.DRIVER}
+        s_ref, 9, "run.started", "run-3", {"stream": "/tmp/loc.jsonl", "host": "local", "driver": pi.DRIVER}
     )
     assert reduce.answer_rule(s_ref.subjects, "task-3", {"text": "hi"}) is None
-    s_ref, effs = step(s_ref, 7, "task.answered", "task-3", {"text": "hi"})
+    s_ref, effs = step(s_ref, 10, "task.answered", "task-3", {"text": "hi"})
     assert [e.kind for e in effs] == ["run.steer"]
-    assert (effs[0].data["run"], effs[0].data["lane"], effs[0].data["seqs"]) == ("run-3", "lane-pi", [7])
+    assert (effs[0].data["run"], effs[0].data["lane"], effs[0].data["seqs"]) == ("run-3", "lane-pi", [10])
     assert s_ref["task-3"].open and s_ref["run-3"].open and not s_ref["run-3"].wakes
 
     d = make_test_daemon(home)

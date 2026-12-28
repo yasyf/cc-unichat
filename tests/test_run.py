@@ -402,6 +402,16 @@ def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ):
         (bin / name).write_text(body)
         (bin / name).chmod(0o755)
+    if not shutil.which("timeout"):
+        (bin / "timeout").write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "try:\n"
+            "    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)\n"
+            "except subprocess.TimeoutExpired:\n"
+            "    sys.exit(124)\n"
+        )
+        (bin / "timeout").chmod(0o755)
     home = tmp_path / "state" / "cc-unichat"
     home.mkdir(parents=True)
     (home / "config.toml").write_text(
@@ -1442,7 +1452,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     is_codex = not is_pi and codex.is_codex(profile["model"])
     if is_pi:
         provider, model = pi.resolve_model(role, profile)
-        assert argv[argv.index("--mode") + 1] == "json"
+        assert argv[argv.index("--mode") + 1] == "rpc" and "-p" not in argv
         if provider:
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
@@ -7949,36 +7959,59 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
     )
     fake_pi = fakes.parent / "bin" / "pi"
     fake_pi.write_text(
-        f"""#!/bin/sh
-set -eu
-cat >/dev/null
-sess=""; prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--session" ]; then sess="$arg"; fi
-  prev="$arg"
-done
-if [ -n "$sess" ]; then
-  if [ ! -f "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl" ]; then
-    echo "missing session $sess in $PI_CODING_AGENT_SESSION_DIR" >&2
-    exit 1
-  fi
-else
-  n=$(( $(cat "$FAKE_LOG/pi-n" 2>/dev/null || echo 0) + 1 ))
-  printf '%s\\n' "$n" > "$FAKE_LOG/pi-n"
-  sess="pi-sess-$n"
-  : > "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl"
-fi
-step=$(( $(cat "$FAKE_LOG/commit-n" 2>/dev/null || echo 0) + 1 ))
-printf '%s\\n' "$step" > "$FAKE_LOG/commit-n"
-prev_val=$(cat feature.txt 2>/dev/null || echo none)
-printf '%s\\n' "step-$step" > feature.txt
-git -c user.name=t -c user.email=t@t add feature.txt
-git -c user.name=t -c user.email=t@t commit -q -m "step $step"
-printf '%s|%s|%s\\n' "$HOME" "$prev_val" "$*" >> "$FAKE_LOG/pi"
-printf '{{"type":"session","id":"%s"}}\\n' "$sess"
-printf '%s\\n' {shlex.quote(msg)}
-printf '{{"type":"agent_settled","aborted":false}}\\n'
-"""
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, subprocess, sys\n"
+        "args, sess = sys.argv[1:], ''\n"
+        "if '--mode' not in args or args[args.index('--mode') + 1] != 'rpc' or '-p' in args:\n"
+        "    sys.exit(2)\n"
+        "if '--session' in args:\n"
+        "    sess = args[args.index('--session') + 1]\n"
+        "sys.stderr.write('npm notice startup noise\\n')\n"
+        "sys.stderr.flush()\n"
+        "sdir, log = pathlib.Path(os.environ['PI_CODING_AGENT_SESSION_DIR']), pathlib.Path(os.environ['FAKE_LOG'])\n"
+        "sdir.mkdir(parents=True, exist_ok=True)\n"
+        "if sess:\n"
+        "    if not (sdir / f'{sess}.jsonl').is_file():\n"
+        "        sys.stderr.write(f'missing session {sess}\\n')\n"
+        "        sys.exit(1)\n"
+        "else:\n"
+        "    p = log / 'pi-n'\n"
+        "    n = int(p.read_text()) + 1 if p.is_file() else 1\n"
+        "    p.write_text(f'{n}\\n')\n"
+        "    sess = f'pi-sess-{n}'\n"
+        "    (sdir / f'{sess}.jsonl').write_text('')\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "buf = bytearray()\n"
+        "while chunk := os.read(0, 65536):\n"
+        "    buf.extend(chunk)\n"
+        "    while (nl := buf.find(b'\\n')) != -1:\n"
+        "        raw = bytes(buf[:nl]).removesuffix(b'\\r')\n"
+        "        del buf[: nl + 1]\n"
+        "        if not raw:\n"
+        "            continue\n"
+        "        req = json.loads(raw)\n"
+        "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        if kind == 'get_state':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
+        "                'data': {'sessionId': sess}})\n"
+        "        elif kind == 'prompt':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'prompt', 'success': True,\n"
+        "                'data': {'disposition': 'started'}})\n"
+        "            cp = log / 'commit-n'\n"
+        "            step = int(cp.read_text()) + 1 if cp.is_file() else 1\n"
+        "            cp.write_text(f'{step}\\n')\n"
+        "            fp = pathlib.Path('feature.txt')\n"
+        "            prev_val = fp.read_text().strip() if fp.is_file() else 'none'\n"
+        "            fp.write_text(f'step-{step}\\n')\n"
+        "            git_cmd = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']\n"
+        "            subprocess.run([*git_cmd, 'add', 'feature.txt'], check=True)\n"
+        "            subprocess.run([*git_cmd, 'commit', '-q', '-m', f'step {step}'], check=True)\n"
+        "            with (log / 'pi').open('a') as f:\n"
+        "                f.write(f\"{os.environ['HOME']}|{prev_val}|{' '.join(args)}\\n\")\n"
+        f"            emit({msg})\n"
+        "            emit({'type': 'agent_settled', 'aborted': False})\n"
     )
     fake_pi.chmod(0o755)
     wrap_cc_remote(
@@ -8011,7 +8044,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert r1.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
         assert server.state[f"release-{r1.id}"].release_after == r1.finished + reduce.WARM_BOX
         calls1 = (fakes / "cc-remote").read_text().splitlines()
-        assert not any(c.startswith(("suspend ", "destroy ", "extend ")) for c in calls1)
+        assert not any(c.startswith(("step stop ", "suspend ", "destroy ", "extend ")) for c in calls1)
 
         await advance(300.0)
         t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'follow up', 'role': 'implement', 'repo': 'o/r'}).seq}"
@@ -8771,3 +8804,339 @@ async def test_box_sync_reattaches_exited_step_to_drain_tail_and_treats_missing_
             if server1.timer:
                 server1.timer.cancel()
             server1.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_pi_rpc_fifo_steers_large_prompt_separates_stderr_and_settles_with_usr1(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*a: str) -> str:
+        r = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(clone))
+    (clone / "a.txt").write_text("v1\n")
+    git("-C", str(clone), "add", "a.txt")
+    git("-C", str(clone), "commit", "-m", "init")
+    git("-C", str(clone), "push", "-u", "origin", "main")
+    git("clone", str(origin), str(fakes / "bx_1" / "box" / "r"))
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, clone=clone))
+    monkeypatch.setattr(run, "STEP", 0.02)
+
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    fake_pi = fakes.parent / "bin" / "pi"
+    fake_pi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, subprocess, sys, threading\n"
+        f"gate = pathlib.Path({str(gate)!r})\n"
+        "sys.stderr.write('npm warn remote stderr noise\\n')\n"
+        "sys.stderr.flush()\n"
+        "lock, steers = threading.Lock(), []\n"
+        "def emit(obj):\n"
+        "    with lock:\n"
+        "        sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "def finish_turn(msg_len):\n"
+        "    (gate / 'ready').write_text(str(msg_len))\n"
+        "    while not (gate / 'go').is_file():\n"
+        "        threading.Event().wait(0.01)\n"
+        "    with lock:\n"
+        "        got = list(steers)\n"
+        "    for raw_steer in got:\n"
+        "        emit({'type': 'message_end', 'message': {'role': 'user',\n"
+        "            'content': [{'type': 'text', 'text': raw_steer}]}})\n"
+        "    pathlib.Path('feature.txt').write_text(f'len={msg_len} steers={len(got)}\\n')\n"
+        "    g = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t']\n"
+        "    subprocess.run([*g, 'add', 'feature.txt'], check=True)\n"
+        "    subprocess.run([*g, 'commit', '-q', '-m', 'steered'], check=True)\n"
+        "    emit({'type': 'message_end', 'message': {'role': 'assistant', 'model': 'gemini-4-neon',\n"
+        "        'stopReason': 'stop',\n"
+        "        'content': [{'type': 'text', 'text': f'STEERED len={msg_len} count={len(got)}'}],\n"
+        "        'usage': {'input': 10, 'output': 5, 'cacheRead': 0, 'cacheWrite': 0}}})\n"
+        "    emit({'type': 'agent_settled', 'aborted': False})\n"
+        "buf = bytearray()\n"
+        "while chunk := os.read(0, 65536):\n"
+        "    buf.extend(chunk)\n"
+        "    while (nl := buf.find(b'\\n')) != -1:\n"
+        "        raw = bytes(buf[:nl]).removesuffix(b'\\r')\n"
+        "        del buf[: nl + 1]\n"
+        "        if not raw:\n"
+        "            continue\n"
+        "        req = json.loads(raw)\n"
+        "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        if kind == 'get_state':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
+        "                'data': {'sessionId': 'sess-remote-1'}})\n"
+        "        elif kind == 'prompt':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'prompt', 'success': True,\n"
+        "                'data': {'disposition': 'started'}})\n"
+        "            threading.Thread(target=finish_turn, args=(len(req['message']),), daemon=True).start()\n"
+        "        elif kind == 'steer':\n"
+        "            if (gate / 'reject_steer').is_file():\n"
+        "                (gate / 'reject_steer').unlink()\n"
+        "                emit({'id': rid, 'type': 'response', 'command': 'steer',\n"
+        "                    'success': False, 'error': 'rejected'})\n"
+        "                (gate / 'rejected').write_text('1')\n"
+        "            else:\n"
+        "                with lock:\n"
+        "                    steers.append(req['message'])\n"
+        "                    n = len(steers)\n"
+        "                emit({'id': rid, 'type': 'response', 'command': 'steer', 'success': True,\n"
+        "                    'data': {'disposition': 'queued'}})\n"
+        "                (gate / 'steered').write_text(str(n))\n"
+    )
+    fake_pi.chmod(0o755)
+    wrap_cc_remote(
+        fakes,
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-1", "machine": "bx_1", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n",
+    )
+
+    clock = [10_000.0]
+    server = daemon(run.HOME, now=lambda: clock[0])
+    try:
+        server.submit("owner.said", "C1/1.0", {"text": "steer remote pi", "channel": "C1"})
+        await settle(server)
+        big_brief = "implement " + ("x " * 150_000)
+        t1 = f"task-{server.submit('task', 'ask-1', {'brief': big_brief, 'role': 'implement', 'repo': 'o/r'}).seq}"
+        await until_true(
+            lambda: (gate / "ready").is_file() and any(r.stream for r in server.state.live(Run) if r.about == t1)
+        )
+        assert int((gate / "ready").read_text()) > 300_000
+        [r1] = [r for r in server.state.live(Run) if r.about == t1]
+        assert r1.stream is not None
+        fifo_path = Path(run.header(Path(r1.stream))[0]["fifo"])
+        w_pid_path = fifo_path.with_name("pid")
+        await until_true(lambda: w_pid_path.is_file() and w_pid_path.read_text().strip().isdigit())
+        assert stat.S_IMODE(w_pid_path.stat().st_mode) == 0o600
+        owner_run = next(r.id for r in server.state.of(Run) if r.role == "owner" and r.lane == server.state[t1].lane)
+
+        (gate / "reject_steer").write_text("1")
+        rej = server.answer({"kind": "task.answered", "subject": t1, "data": {"run": owner_run, "text": "first try"}})
+        assert "seq" in rej
+        await until_true(
+            lambda: (gate / "rejected").is_file() and not ((lk := run.STEERING.get(r1.id)) and lk.locked())
+        )
+        assert server.state[t1].open and server.state[r1.id].open
+        assert rej["seq"] not in pi.acked_seqs(Path(r1.stream))
+
+        ok_reply = server.answer(
+            {"kind": "task.answered", "subject": t1, "data": {"run": owner_run, "text": "steer now"}}
+        )
+        assert "seq" in ok_reply
+        await until_true(lambda: (gate / "steered").is_file() and (gate / "steered").read_text() == "2")
+        assert server.state[t1].open and server.state[r1.id].open
+
+        (gate / "go").write_text("go")
+        await settle(server)
+        done = server.state[r1.id]
+        assert done.outcome == "ok" and done.session == "sess-remote-1"
+        assert "STEERED" in (done.result or "") and "count=2" in (done.result or "")
+        assert done.read >= 2 and done.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
+        stream_path = Path(done.stream)
+        child_pid = pi.ccu_pid(stream_path)
+        assert child_pid is not None and not pi.alive(child_pid)
+        assert (fakes / "bx_1" / "box" / "r").is_dir()
+        assert not fifo_path.exists() and not w_pid_path.exists()
+        assert "npm warn remote stderr noise" not in stream_path.read_text()
+        assert "npm warn remote stderr noise" in fifo_path.with_name("pi.err").read_text()
+        clock[0] += reduce.WARM_BOX
+        server.drift = clock[0] - time.monotonic()
+        server.drain()
+        await settle(server)
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert not any(c.startswith("step stop ") for c in calls)
+        assert "suspend w-1 --config c.yaml" in calls
+    finally:
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_remote_pi_wrapper_propagates_crash_ignores_stale_pid_and_cancels_with_step_stop(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*a: str) -> str:
+        r = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(clone))
+    (clone / "a.txt").write_text("v1\n")
+    git("-C", str(clone), "add", "a.txt")
+    git("-C", str(clone), "commit", "-m", "init")
+    git("-C", str(clone), "push", "-u", "origin", "main")
+    git("clone", str(origin), str(fakes / "bx_1" / "box" / "r"))
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, clone=clone))
+
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    fake_pi = fakes.parent / "bin" / "pi"
+    fake_pi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        f"gate = pathlib.Path({str(gate)!r})\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "buf = bytearray()\n"
+        "while chunk := os.read(0, 65536):\n"
+        "    buf.extend(chunk)\n"
+        "    while (nl := buf.find(b'\\n')) != -1:\n"
+        "        raw = bytes(buf[:nl]).removesuffix(b'\\r')\n"
+        "        del buf[: nl + 1]\n"
+        "        if not raw:\n"
+        "            continue\n"
+        "        req = json.loads(raw)\n"
+        "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        if kind == 'get_state':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
+        "                'data': {'sessionId': 'sess-crash'}})\n"
+        "        elif kind == 'prompt':\n"
+        "            emit({'id': rid, 'type': 'response', 'command': 'prompt', 'success': True,\n"
+        "                'data': {'disposition': 'started'}})\n"
+        "            if (gate / 'crash7').is_file():\n"
+        "                emit({'type': 'message_end', 'message': {'role': 'assistant', 'model': 'gemini-4-neon',\n"
+        "                    'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'before crash'}]}})\n"
+        "                emit({'type': 'agent_settled', 'aborted': False})\n"
+        "                os._exit(7)\n"
+        "            (gate / 'cancel_ready').write_text(str(os.getpid()))\n"
+    )
+    fake_pi.chmod(0o755)
+    wrap_cc_remote(
+        fakes,
+        'if args[:2] == ["pool", "claim"]:\n'
+        '    print(json.dumps({"workspace": "w-1", "machine": "bx_1", "allocation": "warm"}))\n'
+        "    sys.exit(0)\n",
+    )
+
+    server = daemon(run.HOME)
+    try:
+        server.submit("owner.said", "C1/1.0", {"text": "test crash and cancel", "channel": "C1"})
+        await settle(server)
+
+        (gate / "crash7").write_text("1")
+        t1 = f"task-{server.submit('task', 'ask-1', {'brief': 'crash 7', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        await settle(server)
+        [r1] = [r for r in server.state.of(Run) if r.about == t1]
+        assert r1.outcome == "failed" and r1.stream is not None
+        step1 = run.header(Path(r1.stream))[0]["step"]
+        await until_true(lambda: (fakes / "steps" / step1 / "exit").is_file())
+        assert (fakes / "steps" / step1 / "exit").read_text().strip() == "7"
+
+        (gate / "crash7").unlink()
+        t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'cancel me', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        await until_true(
+            lambda: (gate / "cancel_ready").is_file() and any(r.stream for r in server.state.live(Run) if r.about == t2)
+        )
+        child_pid = int((gate / "cancel_ready").read_text())
+        [r2] = [r for r in server.state.live(Run) if r.about == t2]
+        server.submit("task.stopped", t2, {"why": "cancelled"})
+        await settle(server)
+        assert server.state[r2.id].outcome == "stopped" and server.state[r2.id].head is None
+        await until_true(lambda: not pi.alive(child_pid))
+        assert (fakes / "bx_1" / "box" / "r").is_dir()
+        assert any(c.startswith("step stop bx_1 ") for c in (fakes / "cc-remote").read_text().splitlines())
+    finally:
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()
+
+    watcher = run.StepWatcher()
+    for name, settled, want in (("sigterm-settled", True, "failed"), ("sigterm-mid", False, "lost")):
+        p = tmp_path / f"{name}.jsonl"
+        head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "bx_1", "workspace": "w-1", "step": f"ccu-{name}"}
+        rows = [json.dumps(head), json.dumps({"type": "response", "command": "prompt", "success": True})]
+        if settled:
+            rows.append(json.dumps({"type": "agent_settled", "aborted": False}))
+        p.write_text("\n".join(rows) + "\n")
+        r = Run(
+            id=f"run-{name}",
+            wait=Wait(deadline=10.0),
+            role="implement",
+            about=f"task-{name}",
+            host="bx_1",
+            workspace="w-1",
+            stream=str(p),
+            driver=pi.DRIVER,
+        )
+        watcher.entries[("bx_1", f"ccu-{name}")] = run.WatchEntry(p, "999", 10)
+        watcher._handle(
+            {"type": "exit", "machine": "bx_1", "step": f"ccu-{name}", "pid": "999", "offset": 10, "exitCode": 143}
+        )
+        out = run.ended_from(r, run.inspect_stream(p), p)
+        assert out is not None and out[2]["outcome"] == want
+
+    stranger = subprocess.Popen(["sleep", "30"])
+    try:
+        stale_dir = tmp_path / "stale-step"
+        stale_dir.mkdir(mode=0o700)
+        (stale_dir / "pid").write_text(f"{stranger.pid}\n")
+        stale_head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "bx_1", "fifo": str(stale_dir / "rpc")}
+        await run.BOX_HOST.settle(tmp_path / "stale.jsonl", stale_head)
+        assert stranger.poll() is None
+    finally:
+        stranger.terminate()
+        stranger.wait()
+
+
+async def test_remote_fifo_write_bounds_dead_reader_and_rejects_missing_fifo(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "FIFO_TIMEOUT", 0.25)
+    dead_fifo = tmp_path / "dead.rpc"
+    os.mkfifo(dead_fifo, 0o600)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="exited 124"):
+        await run.remote_fifo_write("bx_1", str(dead_fifo), b'{"id":"1","type":"get_state"}\n')
+    assert time.monotonic() - t0 < 5.0
+
+    missing = tmp_path / "missing.rpc"
+    with pytest.raises(RuntimeError, match="exited 69"):
+        await run.remote_fifo_write("bx_1", str(missing), b'{"id":"1","type":"get_state"}\n')
+    assert not missing.exists()
+
+    stream = tmp_path / "dead-run.jsonl"
+    head = {
+        "type": "ccu.start",
+        "driver": pi.DRIVER,
+        "host": "bx_1",
+        "workspace": "w-1",
+        "step": "ccu-dead",
+        "run": "run-3",
+        "fifo": str(dead_fifo),
+    }
+    stream.write_text(json.dumps(head) + "\n")
+    log = Log(run.HOME / "log.db")
+    state = State()
+    state, _ = log.append(state, 1.0, "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+    state, _ = log.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    state, _ = log.append(state, 3.0, "task", "ask-1", {"brief": "work", "role": "implement", "repo": "o/r"})
+    state, _ = log.append(
+        state,
+        4.0,
+        "run.started",
+        "run-3",
+        {"stream": str(stream), "host": "bx_1", "workspace": "w-1", "driver": pi.DRIVER},
+    )
+    state, _ = log.append(state, 5.0, "task.answered", "task-3", {"run": "run-2", "text": "ping dead"})
+    log.db.close()
+    await run.steer_run("s1", Effect("run.steer", {"run": "run-3"}), state)
+    assert state["task-3"].open and state["run-3"].open
+    assert 5 not in pi.acked_seqs(stream)

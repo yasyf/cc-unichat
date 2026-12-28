@@ -1356,7 +1356,7 @@ def stop_task(state: State, event: Event) -> Result:
 
 def pi_steerable(run: Run) -> bool:
     live = run.open and run.held is None and run.stream is not None
-    return live and run.role not in ("owner", "judge") and run.driver == pi.DRIVER and hosts.local(run)
+    return live and run.role not in ("owner", "judge") and run.driver == pi.DRIVER
 
 
 def reads_mail(run: Run, task: Task | None = None) -> bool:
