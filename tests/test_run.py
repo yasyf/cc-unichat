@@ -117,8 +117,8 @@ def make_cc_remote(extra: str = "") -> str:
         "    if args[1:2] == ['w-1'] and os.environ.get('FAKE_DESTROY'):\n"
         "        sys.stderr.write('no workspace is recorded\\n')\n"
         "        sys.exit(1)\n"
-        "elif args[:1] == ['extend']:\n"
-        "    print(json.dumps({'name': args[1]}))\n"
+        "elif args[:1] == ['suspend']:\n"
+        "    print(json.dumps({'machine': args[1], 'state': 'suspended'}))\n"
         "elif args[:1] == ['resume']:\n"
         "    if os.environ.get('FAKE_RESUME_FAIL'):\n"
         "        sys.stderr.write('snapshot expired\\n')\n"
@@ -7928,8 +7928,14 @@ def test_a_job_stopped_while_it_launches_ends_its_quiet_command(tmp_path: Path) 
 async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def git(*a: str) -> None:
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    def git(*a: str) -> str:
+        r = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
 
     origin, clone = tmp_path / "origin.git", tmp_path / "clone"
     git("init", "--bare", "-b", "main", str(origin))
@@ -7942,7 +7948,6 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
     for n in (1, 2, 3):
         git("clone", str(origin), str(fakes / f"bx_{n}" / "box" / "r"))
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, clone=clone))
-    monkeypatch.setattr(run, "KEYS", {})
 
     msg = json.dumps(
         {
@@ -7977,8 +7982,13 @@ else
   sess="pi-sess-$n"
   : > "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl"
 fi
-printf '%s|%s\\n' "$HOME" "$*" >> "$FAKE_LOG/pi"
-git -c user.name=t -c user.email=t@t commit -q --allow-empty -m work >&2
+step=$(( $(cat "$FAKE_LOG/commit-n" 2>/dev/null || echo 0) + 1 ))
+printf '%s\\n' "$step" > "$FAKE_LOG/commit-n"
+prev_val=$(cat feature.txt 2>/dev/null || echo none)
+printf '%s\\n' "step-$step" > feature.txt
+git -c user.name=t -c user.email=t@t add feature.txt
+git -c user.name=t -c user.email=t@t commit -q -m "step $step"
+printf '%s|%s|%s\\n' "$HOME" "$prev_val" "$*" >> "$FAKE_LOG/pi"
 printf '{{"type":"session","id":"%s"}}\\n' "$sess"
 printf '%s\\n' {shlex.quote(msg)}
 printf '{{"type":"agent_settled","aborted":false}}\\n'
@@ -8004,36 +8014,43 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         await settle(server)
         [r1] = [r for r in server.state.of(Run) if r.about == t1]
         assert (r1.outcome, r1.host, r1.workspace, r1.session, r1.released) == ("ok", "bx_1", "w-1", "pi-sess-1", False)
+        assert r1.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
         assert f"release-{r1.id}" not in server.state.subjects
         calls1 = (fakes / "cc-remote").read_text().splitlines()
-        assert "extend w-1 --by 15m --config c.yaml" in calls1
-        assert not any(c.startswith("destroy ") for c in calls1)
+        assert "suspend bx_1 --config c.yaml" in calls1
+        assert not any(c.startswith(("destroy ", "extend ")) for c in calls1)
 
         t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'follow up', 'role': 'implement', 'repo': 'o/r'}).seq}"
         await settle(server)
         [r2] = [r for r in server.state.of(Run) if r.about == t2]
         assert (r2.outcome, r2.host, r2.workspace, r2.session, r2.released) == ("ok", "bx_1", "w-1", "pi-sess-1", False)
+        assert r2.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
+        assert r2.head != r1.head
         assert kinds(server, "run.started", r2.id)[0].data["session"] == "pi-sess-1"
         calls2 = (fakes / "cc-remote").read_text().splitlines()
         assert "resume bx_1 --config c.yaml" in calls2
         assert len([c for c in calls2 if c.startswith("pool claim ")]) == 1
         assert len((fakes / "uv").read_text().splitlines()) == 1
-        assert calls2.count("extend w-1 --by 15m --config c.yaml") == 2
-        assert not any(c.startswith("destroy ") for c in calls2)
+        assert calls2.count("suspend bx_1 --config c.yaml") == 2
+        assert not any(c.startswith(("destroy ", "extend ")) for c in calls2)
         pi_log = (fakes / "pi").read_text().splitlines()
-        assert len(pi_log) == 2 and "--session" not in pi_log[0]
-        assert pi_log[1].startswith(f"{fakes / 'bx_1'}|") and "--session pi-sess-1" in pi_log[1]
+        assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session" not in pi_log[0]
+        assert pi_log[1].startswith(f"{fakes / 'bx_1'}|step-1|") and "--session pi-sess-1" in pi_log[1]
 
         monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
         t3 = f"task-{server.submit('task', 'ask-1', {'brief': 'after expiry', 'role': 'implement', 'repo': 'o/r'}).seq}"
         await settle(server)
         [r3] = [r for r in server.state.of(Run) if r.about == t3]
         assert (r3.outcome, r3.host, r3.workspace, r3.session, r3.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
+        assert r3.head == git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD")
+        assert git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD^") == r2.head
         calls3 = (fakes / "cc-remote").read_text().splitlines()
         assert calls3.count("resume bx_1 --config c.yaml") == 2
         assert len([c for c in calls3 if c.startswith("pool claim ")]) == 2
-        assert "extend w-2 --by 15m --config c.yaml" in calls3
-        assert "--session" not in (fakes / "pi").read_text().splitlines()[2]
+        assert "suspend bx_2 --config c.yaml" in calls3
+        assert not any(c.startswith("extend ") for c in calls3)
+        pi_log3 = (fakes / "pi").read_text().splitlines()
+        assert pi_log3[2].startswith(f"{fakes / 'bx_2'}|step-2|") and "--session" not in pi_log3[2]
 
         monkeypatch.delenv("FAKE_RESUME_FAIL")
         chk = f'f={shlex.quote(str(fakes / "chk"))}; if [ -f "$f" ]; then exit 0; else : > "$f"; exit 1; fi'
@@ -8066,12 +8083,13 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert server.state[f"{wid}.check.c"].outcome == "ok"
         calls4 = (fakes / "cc-remote").read_text().splitlines()
         assert "resume bx_3 --config c.yaml" in calls4
+        assert calls4.count("suspend bx_3 --config c.yaml") == 2
         assert len([c for c in calls4 if c.startswith("pool claim ")]) == 3
         assert len((fakes / "uv").read_text().splitlines()) == 3
-        assert not any(c.startswith("destroy ") for c in calls4)
+        assert not any(c.startswith(("destroy ", "extend ")) for c in calls4)
         pi_log4 = (fakes / "pi").read_text().splitlines()
-        assert len(pi_log4) == 5 and "--session" not in pi_log4[3]
-        assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|") and "--session pi-sess-3" in pi_log4[4]
+        assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
+        assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
     finally:
         if server.timer:
             server.timer.cancel()
