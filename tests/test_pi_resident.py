@@ -1160,23 +1160,35 @@ def test_pi_profile_resolution_and_validation(tmp_path: Path, monkeypatch: pytes
     assert pi.resolve_packages(merged_cfg["role"]["research"]) == ("npm:pi-web-access@0.49.0",)
     assert pi.resolve_packages(merged_cfg["role"]["implement"]) == ()
 
-    raw_prof = json.dumps(
-        {
-            "$schema": "https://pi.dev/schemas/settings.schema.json",
-            "packages": [
-                {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
-                {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
-                "git:github.com/yasyf/pi-harness",
-            ],
-        }
+    pi_home = tmp_path / "pi-home"
+    root = pi_home / "agents" / "research" / "git" / "github.com" / "yasyf" / "pi-harness"
+    (root / ".git").mkdir(parents=True)
+    (root / ".git" / "HEAD").write_text(sha + "\n")
+    (root / "profiles" / "remote").mkdir(parents=True)
+    (root / "profiles" / "remote" / "settings.json").write_text(
+        json.dumps(
+            {
+                "$schema": "https://pi.dev/schemas/settings.schema.json",
+                "packages": [
+                    {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+                    {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
+                    "git:github.com/yasyf/pi-harness",
+                ],
+            }
+        )
+        + "\n"
     )
     hook_override = {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": ["skills/authoring-hooks"]}
-    resolved = json.loads(
-        pi.resolve_settings(
-            raw_prof, pin, [hook_override, "npm:pi-web-access@0.49.0", "npm:@tintinweb/pi-subagents@0.27.0"]
-        )
+    res_dir, _ = pi.prepare_home(
+        pi_home,
+        "research",
+        {
+            "pi_harness": pin,
+            "pi_packages": [hook_override, "npm:pi-web-access@0.49.0", "npm:@tintinweb/pi-subagents@0.27.0"],
+        },
+        (),
     )
-    assert resolved == {
+    assert json.loads((res_dir / "settings.json").read_text()) == {
         "$schema": "https://pi.dev/schemas/settings.schema.json",
         "packages": [
             {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
@@ -1186,12 +1198,13 @@ def test_pi_profile_resolution_and_validation(tmp_path: Path, monkeypatch: pytes
             "npm:@tintinweb/pi-subagents@0.27.0",
         ],
     }
-    dict_self = json.loads(
-        pi.resolve_settings(
-            json.dumps({"packages": [{"source": "git:github.com/yasyf/pi-harness", "skills": ["skills/ask"]}]}), pin
-        )
+    (root / "profiles" / "remote" / "settings.json").write_text(
+        json.dumps({"packages": [{"source": "git:github.com/yasyf/pi-harness", "skills": ["skills/ask"]}]}) + "\n"
     )
-    assert dict_self == {"packages": [{"source": pin, "skills": ["skills/ask"]}]}
+    pi.prepare_home(pi_home, "research", {"pi_harness": pin}, ())
+    assert json.loads((res_dir / "settings.json").read_text()) == {
+        "packages": [{"source": pin, "skills": ["skills/ask"]}]
+    }
 
     local_harness = str(tmp_path / "harness")
     assert pi.resolve_profile("find", {"pi_harness": local_harness, "pi_profile": "profiles/local"}) == (
