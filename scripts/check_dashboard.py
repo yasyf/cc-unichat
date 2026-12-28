@@ -2074,25 +2074,104 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         auth_ctx.close()
 
 
-MILESTONES = {
-    "drive": "() => { const n = document.getElementById('drive-name').textContent; return n && n !== 'Loading drive…' && performance.now(); }",
-    "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
-}
-APPROVAL_MILESTONE = {"approval": "() => document.querySelector('.approval-title') && performance.now()"}
-APPLET = "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready' && performance.now()"
+FIXTURE_MILESTONES = ("drive_name", "drive_content", "decision", "applet")
+APPROVAL_MILESTONES = ("approval",)
+ORIGIN_MILESTONES = (("drive_name", "drive_content"), ("decision", "applet"))
+
+_TIMING_OBSERVER_JS = """
+(() => {
+  if (window !== window.top) return;
+  const expected = __EXPECTED__, optional = __OPTIONAL__, tracked = [...expected, ...optional];
+  const marks = {}, errors = {};
+  const visible = (el) => {
+    if (!el || !el.isConnected || !el.getClientRects().length) return false;
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+  };
+  const hasDriveName = () => {
+    const n = document.getElementById("drive-name");
+    const t = n?.textContent?.trim() || "";
+    return Boolean(t && t !== "Loading drive…" && t !== "Private preview" && visible(n));
+  };
+  const checks = {
+    drive_name: hasDriveName,
+    drive_content: () => {
+      const sw = document.getElementById("drive-switcher"), content = document.getElementById("decision-content");
+      if (!hasDriveName() || !sw || sw.disabled || !content || content.querySelector(".error-state")) return false;
+      const title = content.querySelector(".decision-title:not(.approval-title)");
+      if (title?.textContent?.trim() && visible(title)) return true;
+      const empty = content.querySelector(".empty-state .state-title");
+      return Boolean(empty?.textContent?.trim() === "No decisions waiting" && visible(empty));
+    },
+    decision: () => {
+      const title = document.querySelector("#decision-content .decision-title:not(.approval-title)");
+      const btn = document.querySelector("#decision-content .options-section .option-btn:not([disabled])");
+      return Boolean(title?.textContent?.trim() && visible(title) && visible(btn));
+    },
+    applet: () => {
+      const frames = Array.from(document.querySelectorAll("iframe.pb-custom-frame")).filter(visible);
+      if (!frames.length) return false;
+      for (const f of frames) if (f.dataset.kitState === "failed") errors.applet = f.dataset.kitError || "failed";
+      return frames.every((f) => f.dataset.kitState === "ready");
+    },
+    approval: () => {
+      const title = document.querySelector("#decision-content .approval-title");
+      const fact = document.querySelector("#decision-content .approval-facts td");
+      return Boolean(title?.textContent?.trim() && visible(title) && visible(fact));
+    },
+  };
+  const pendingApplet = () =>
+    optional.includes("applet") && !("applet" in marks) && !("applet" in errors) &&
+    Array.from(document.querySelectorAll("iframe.pb-custom-frame")).some((f) => visible(f) && f.dataset.kitState !== "failed");
+  const done = () => expected.some((k) => k in errors) || (expected.every((k) => k in marks) && !pendingApplet());
+  const sample = () => {
+    const now = performance.now();
+    for (const k of tracked) if (!(k in marks) && checks[k]()) marks[k] = now;
+    if (!done()) requestAnimationFrame(sample);
+  };
+  window.__ccuTiming = { marks, errors, done };
+  requestAnimationFrame(sample);
+})();
+"""
 
 
-def _run_timing(browser, origin: str, source: str, *, path: str = "/", milestones: dict[str, str] = MILESTONES) -> None:
-    """Milliseconds from navigation start to each usable milestone, cold then warm, as measured; nothing is asserted."""
+def _run_timing(
+    browser,
+    origin: str,
+    source: str,
+    *,
+    path: str = "/",
+    expected: tuple[str, ...] = FIXTURE_MILESTONES,
+    optional: tuple[str, ...] = (),
+) -> None:
+    """Record first-frame milliseconds from navigation start for each milestone, cold then warm."""
+    script = _TIMING_OBSERVER_JS.replace("__EXPECTED__", json.dumps(list(expected))).replace("__OPTIONAL__", json.dumps(list(optional)))
+    tracked = (*expected, *optional)
     for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
         ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
         for load in ("cold", "warm"):
             page = ctx.new_page()
+            page.add_init_script(script)
             page.goto(origin + path, wait_until="commit")
-            got = {name: round(page.wait_for_function(js, polling="raf", timeout=15000).json_value()) for name, js in milestones.items()}
-            has_applet = page.locator("iframe.pb-custom-frame").count() > 0
-            got["applet"] = round(page.wait_for_function(APPLET, polling="raf", timeout=15000).json_value()) if has_applet else None
-            print(json.dumps({"source": source, "viewport": label, "load": load} | {f"{k}_ms": v for k, v in got.items()}))
+            try:
+                res = page.wait_for_function(
+                    "() => window.__ccuTiming?.done() && { marks: window.__ccuTiming.marks, errors: window.__ccuTiming.errors }",
+                    polling="raf",
+                    timeout=15000,
+                ).json_value()
+            except PlaywrightTimeoutError:
+                res = page.evaluate(
+                    "() => window.__ccuTiming ? { marks: window.__ccuTiming.marks, errors: window.__ccuTiming.errors } : {}"
+                )
+            marks, errors = res.get("marks", {}), res.get("errors", {})
+            missing = [k for k in expected if not isinstance(marks.get(k), (int, float))]
+            exp_errors = {k: v for k, v in errors.items() if k in expected}
+            assert not missing and not exp_errors, (
+                f"Timing failed for {source} ({label}/{load}): missing={missing}, errors={exp_errors}, observed={marks}"
+            )
+            row = {"source": source, "viewport": label, "load": load}
+            row |= {f"{k}_ms": round(marks[k]) if isinstance(marks.get(k), (int, float)) else None for k in tracked}
+            print(json.dumps(row))
             page.close()
         ctx.close()
 
@@ -2119,7 +2198,13 @@ def main() -> int:
     if args.origin:
         with sync_playwright() as p:
             browser = p.chromium.launch(**launch_kwargs)
-            _run_timing(browser, args.origin.rstrip("/"), f"daemon {args.origin}")
+            _run_timing(
+                browser,
+                args.origin.rstrip("/"),
+                f"daemon {args.origin}",
+                expected=ORIGIN_MILESTONES[0],
+                optional=ORIGIN_MILESTONES[1],
+            )
             browser.close()
         return 0
 
@@ -2146,7 +2231,7 @@ def main() -> int:
                         store.items = {"native": _native_drive()}
                     _run_timing(browser, origin, "fixture")
                     approval = APPROVAL_PATH.format(lane="widget-lane")
-                    _run_timing(browser, origin, "fixture approval", path=approval, milestones=APPROVAL_MILESTONE)
+                    _run_timing(browser, origin, "fixture approval", path=approval, expected=APPROVAL_MILESTONES)
             finally:
                 browser.close()
     finally:
