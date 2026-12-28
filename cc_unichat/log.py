@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -54,6 +55,8 @@ CREATED = re.compile(r"[a-z]+-(\d+)")
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
 SCALARS = (str, int, float, bool, type(None))
+LANE_SPLIT = frozenset(("wait", "run", "session", "brief", "ledger", "briefed", "pending", "held", "asks"))
+DRIVE_TABLES = frozenset(("events", "outbox", "subjects", "state", "inbox", "carried"))
 
 Outbox = list[tuple[str, Effect]]
 Sent = dict[str, tuple[str, dict[str, Any]]]
@@ -112,7 +115,7 @@ def row(subject: Subject) -> tuple[str, str, str]:
     return subject.id, type(subject).__name__, json.dumps(fields)
 
 
-def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collection[str] = (), id: str = "") -> Subject:
+def decode[S: Subject](cls: type[S], data: str, cols: Collection[str], moved: Collection[str] = (), id: str = "") -> S:
     name, at = cls.__name__, ""
     try:
         if not isinstance(raw := json.loads(data), dict):
@@ -120,7 +123,7 @@ def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collect
         vals = {
             k: fn(dec(v)) if k in moved and (fn := MIGRATE.get((name, k))) else dec(v)
             for k, v in raw.items()
-            if k in known and (at := f".{k}")
+            if k in cols and (at := f".{k}")
         }
         at = ""
         return cls(**vals)
@@ -176,12 +179,10 @@ def owning(state: State, assign: Mapping[str, str]) -> Callable[[Iterable[Any]],
     roots = {t.ask for t in state.of(Task) if t.needs.get("node") == "work"} | {
         a.id for a in state.of(Ask) if a.parent is None
     }
-
     def pick(resolve: Callable[[str], frozenset[str]], refs: Iterable[Any]) -> frozenset[str]:
         groups = ((r,) if isinstance(r, str) else r if isinstance(r, frozenset | tuple | list) else () for r in refs)
         found = (frozenset().union(*(resolve(i) for i in group if isinstance(i, str))) for group in groups)
         return next((d for d in found if d), frozenset())
-
     def walker(memo: dict[str, frozenset[str]], *, skip_lanes: bool = False) -> Callable[[str], frozenset[str]]:
         def of(id: str) -> frozenset[str]:
             if id in assign or id in roots:
@@ -192,7 +193,6 @@ def owning(state: State, assign: Mapping[str, str]) -> Callable[[Iterable[Any]],
                 memo[id] = frozenset()
                 memo[id] = pick(of, (getattr(s, f, None) for f in OWNING))
             return memo[id]
-
         return of
 
     direct = walker({}, skip_lanes=True)
@@ -210,12 +210,7 @@ def why(found: frozenset[str]) -> str:
 
 def split(lane: Lane, drive: str, homes: Mapping[str, str], of: Callable[[int], str]) -> Lane:
     return dataclasses.replace(
-        lane,
-        run=None,
-        session=None,
-        brief="",
-        ledger=(),
-        briefed=0,
+        lane, run=None, session=None, brief="", ledger=(), briefed=0,
         pending=tuple(q for q in lane.pending if of(q) == drive),
         held=tuple(q for q in lane.held if of(q) == drive),
         asks=frozenset(a for a in lane.asks if homes.get(a) == drive),
@@ -230,7 +225,6 @@ def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State
 
 def projected(began: Mapping[str, tuple[str, State]]) -> Sent:
     from .run import projection
-
     return {about: (run, projection(state, about)) for about, (run, state) in began.items()}
 
 
@@ -245,10 +239,58 @@ def unfired(state: State, before: float) -> State:
     return state.put(*quiet).drop(*(s.id for s in stale if isinstance(s, Undo))) if quiet else state
 
 
+def save_state(
+    db: sqlite3.Connection, before: State, after: State, sent: Sent, *drive: str, full: bool = False,
+    refresh: Mapping[str, Mapping[str, str]] | None = None,
+) -> None:
+    on = "drive = ? and " if drive else ""
+    if full:
+        db.execute(f"delete from subjects {'where drive = ?' if drive else ''}", drive)
+        db.execute(f"delete from state where {on}key like 'sent:%'", drive)
+    if full or after.subjects is not before.subjects:
+        bsub, asub = before.subjects, after.subjects
+        changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bsub.get(k)]
+        if changed:
+            db.executemany(DRIVE_SUB if drive else UPSERT_SUB, [(*drive, *row(s)) for s in changed])
+        if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
+            db.executemany(f"delete from subjects where {on}id = ?", [(*drive, i) for i in bsub.keys() - asub.keys()])
+    sch = json.dumps(schema() if refresh is None else refresh, sort_keys=True)
+    meta = [("seq", json.dumps(after.seq))] + [("schema", sch)] * (full or refresh is not None or not before.seq)
+    meta += [("defects", json.dumps(dict(after.defects)))] if full or after.defects is not before.defects else []
+    meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
+    db.executemany(DRIVE_META if drive else UPSERT_META, [(*drive, k, v) for k, v in meta])
+
+
+def append_event(
+    db: sqlite3.Connection, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any],
+    done: str | None, queued: int | None, *drive: str,
+) -> tuple[State, Outbox]:
+    encoded, on = json.dumps(data), "drive = ? and " if drive else ""
+    db.execute("begin immediate")
+    with db:
+        q = f"insert into events values(null,{','.join('?' * (4 + len(drive)))})"
+        seq = db.execute(q, (*drive, at, kind, subject, encoded)).lastrowid
+        after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+        box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+        q_out = f"insert into outbox values({','.join('?' * (3 + len(drive)))})"
+        db.executemany(q_out, [(*drive, i, e.kind, json.dumps(e.data)) for i, e in box])
+        db.execute(f"delete from outbox where {on}id = ?", (*drive, done))
+        db.execute(f"delete from inbox where {on}id = ?", (*drive, queued))
+        save_state(db, state, after, projected(began) if (began := owned(after, effects)) else {}, *drive)
+    return after, box
+
+
+def enqueue_row(db: sqlite3.Connection, kind: str, subject: str, data: Mapping[str, Any], *drive: str) -> None:
+    cols = "(drive, kind, subject, data, frame)" if drive else "(kind, subject, data, frame)"
+    vals = (*drive, kind, subject, json.dumps(data), data.get("frame"))
+    db.execute("begin immediate")
+    with db:
+        db.execute(f"insert or ignore into inbox {cols} values ({','.join('?' * len(vals))})", vals)
+
+
 class Log:
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
-        self.path = Path(path)
-        target = f"{self.path.resolve().as_uri()}?mode=ro" if readonly else path
+        self.path, target = Path(path), f"{Path(path).resolve().as_uri()}?mode=ro" if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
             self.db.executescript(SCHEMA)
@@ -279,31 +321,9 @@ class Log:
         query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject, at"
         return {subject: seq for subject, at, seq in self.db.execute(query, (kind, *ats)) if at == ats[subject]}
 
-    def persist(
-        self,
-        before: State,
-        after: State,
-        sent: Sent,
-        *,
-        full: bool = False,
-        refresh: Mapping[str, Mapping[str, str]] | None = None,
-    ) -> None:
-        if full:
-            self.db.execute("delete from subjects")
-            self.db.execute("delete from state where key like 'sent:%'")
-        if full or after.subjects is not before.subjects:
-            bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
-            if changed:
-                self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
-            if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
-        meta = [("seq", json.dumps(after.seq))]
-        if full or refresh is not None or not before.seq:
-            meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
-        meta += [("defects", json.dumps(dict(after.defects)))] if full or after.defects is not before.defects else []
-        meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
-        self.db.executemany(UPSERT_META, meta)
+    def persist(self, before: State, after: State, sent: Sent, *, full: bool = False,
+                refresh: Mapping[str, Mapping[str, str]] | None = None) -> None:
+        save_state(self.db, before, after, sent, full=full, refresh=refresh)
 
     def replay(self, *, rebuild: bool = False) -> State:
         loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db)
@@ -335,42 +355,19 @@ class Log:
         return baselines(self.db.execute("select key, value from state where key like 'sent:%' order by rowid"))
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
-        self.db.execute("begin immediate")
-        with self.db:
-            self.db.execute(
-                "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)",
-                (kind, subject, json.dumps(data), data.get("frame")),
-            )
+        enqueue_row(self.db, kind, subject, data)
 
     def queued(self) -> list[tuple[int, str, str, dict[str, Any]]]:
-        rows = self.db.execute("select id, kind, subject, data from inbox order by id")
-        return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
+        q = "select id, kind, subject, data from inbox order by id"
+        return [(i, k, s, json.loads(d)) for i, k, s, d in self.db.execute(q)]
 
-    def append(
-        self,
-        state: State,
-        at: float,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None = None,
-        queued: int | None = None,
-    ) -> tuple[State, Outbox]:
-        encoded = json.dumps(data)
-        self.db.execute("begin immediate")
-        with self.db:
-            seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            self.db.executemany("insert into outbox values(?,?,?)", [(i, e.kind, json.dumps(e.data)) for i, e in box])
-            self.db.execute("delete from outbox where id = ?", (done,))
-            self.db.execute("delete from inbox where id = ?", (queued,))
-            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
-        return after, box
+    def append(self, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any],
+               done: str | None = None, queued: int | None = None) -> tuple[State, Outbox]:
+        return append_event(self.db, state, at, kind, subject, data, done, queued)
 
     def pending(self, kind: str = "%") -> Outbox:
-        rows = self.db.execute("select id, kind, data from outbox where kind like ? order by rowid", (kind,))
-        return [(id, Effect(kind, json.loads(data))) for id, kind, data in rows]
+        q = "select id, kind, data from outbox where kind like ? order by rowid"
+        return [(i, Effect(k, json.loads(d))) for i, k, d in self.db.execute(q, (kind,))]
 
     def drop(self, *ids: str) -> None:
         self.db.execute(f"delete from outbox where id in ({', '.join('?' * len(ids))})", ids)
@@ -380,17 +377,15 @@ class DriveLog:
     """The event log with every row owned by one drive, named by its root ask id; each call names its drive."""
 
     def __init__(self, path: Path | str) -> None:
-        self.path = Path(path)
-        self.db = sqlite3.connect(path, isolation_level=None, timeout=30.0)
+        self.path, self.db = Path(path), sqlite3.connect(path, isolation_level=None, timeout=30.0)
         self.db.executescript(DRIVE_SCHEMA)
 
     def drives(self) -> list[str]:
         return [d for (d,) in self.db.execute("select drive from state where key = 'seq' order by drive")]
 
     def owner(self, id: str) -> str:
-        match self.db.execute("select drive from subjects where id = ?", (id,)).fetchall():
-            case [(drive,)]:
-                return drive
+        if len(rows := self.db.execute("select drive from subjects where id = ?", (id,)).fetchall()) == 1:
+            return rows[0][0]
         raise KeyError(id)
 
     def load(self, drive: str) -> State:
@@ -402,66 +397,30 @@ class DriveLog:
         return State() if loaded is None else loaded
 
     def events(self, drive: str, *, after: int = 0) -> list[Event]:
-        query = "select seq, at, kind, subject, data from events where drive = ? and seq > ? order by seq"
-        return [Event(seq, at, k, s, json.loads(d)) for seq, at, k, s, d in self.db.execute(query, (drive, after))]
+        q = "select seq, at, kind, subject, data from events where drive = ? and seq > ? order by seq"
+        return [Event(seq, at, k, s, json.loads(d)) for seq, at, k, s, d in self.db.execute(q, (drive, after))]
 
     def sent(self, drive: str) -> Sent:
-        query = "select key, value from state where drive = ? and key like 'sent:%' order by rowid"
-        return baselines(self.db.execute(query, (drive,)))
+        q = "select key, value from state where drive = ? and key like 'sent:%' order by rowid"
+        return baselines(self.db.execute(q, (drive,)))
 
     def persist(self, drive: str, before: State, after: State, sent: Sent) -> None:
-        if after.subjects is not before.subjects:
-            bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            if changed := [s for k, s in asub.items() if s is not bget(k)]:
-                self.db.executemany(DRIVE_SUB, [(drive, *row(s)) for s in changed])
-            if len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                gone = [(drive, i) for i in bsub.keys() - asub.keys()]
-                self.db.executemany("delete from subjects where drive = ? and id = ?", gone)
-        meta = [("seq", json.dumps(after.seq))] + [("schema", json.dumps(schema(), sort_keys=True))] * (not before.seq)
-        meta += [("defects", json.dumps(dict(after.defects)))] if after.defects is not before.defects else []
-        meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
-        self.db.executemany(DRIVE_META, [(drive, k, v) for k, v in meta])
+        save_state(self.db, before, after, sent, drive)
 
-    def append(
-        self,
-        drive: str,
-        state: State,
-        at: float,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None = None,
-        queued: int | None = None,
-    ) -> tuple[State, Outbox]:
-        encoded = json.dumps(data)
-        self.db.execute("begin immediate")
-        with self.db:
-            values = (drive, at, kind, subject, encoded)
-            seq = self.db.execute("insert into events values(null,?,?,?,?,?)", values).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            rows = [(drive, i, e.kind, json.dumps(e.data)) for i, e in box]
-            self.db.executemany("insert into outbox values(?,?,?,?)", rows)
-            self.db.execute("delete from outbox where drive = ? and id = ?", (drive, done))
-            self.db.execute("delete from inbox where drive = ? and id = ?", (drive, queued))
-            self.persist(drive, state, after, projected(began) if (began := owned(after, effects)) else {})
-        return after, box
+    def append(self, drive: str, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any],
+               done: str | None = None, queued: int | None = None) -> tuple[State, Outbox]:
+        return append_event(self.db, state, at, kind, subject, data, done, queued, drive)
 
     def enqueue(self, drive: str, kind: str, subject: str, data: Mapping[str, Any]) -> None:
-        self.db.execute("begin immediate")
-        with self.db:
-            values = (drive, kind, subject, json.dumps(data), data.get("frame"))
-            self.db.execute(
-                "insert or ignore into inbox (drive, kind, subject, data, frame) values (?,?,?,?,?)", values
-            )
+        enqueue_row(self.db, kind, subject, data, drive)
 
     def queued(self, drive: str) -> list[tuple[int, str, str, dict[str, Any]]]:
-        rows = self.db.execute("select id, kind, subject, data from inbox where drive = ? order by id", (drive,))
-        return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
+        q = "select id, kind, subject, data from inbox where drive = ? order by id"
+        return [(i, k, s, json.loads(d)) for i, k, s, d in self.db.execute(q, (drive,))]
 
     def pending(self, drive: str, kind: str = "%") -> Outbox:
-        query = "select id, kind, data from outbox where drive = ? and kind like ? order by rowid"
-        return [(id, Effect(kind, json.loads(data))) for id, kind, data in self.db.execute(query, (drive, kind))]
+        q = "select id, kind, data from outbox where drive = ? and kind like ? order by rowid"
+        return [(i, Effect(k, json.loads(d))) for i, k, d in self.db.execute(q, (drive, kind))]
 
     def drop(self, drive: str, *ids: str) -> None:
         self.db.execute(f"delete from outbox where drive = ? and id in ({', '.join('?' * len(ids))})", (drive, *ids))
@@ -478,11 +437,8 @@ def carry(
     """
     state, assign = legacy.replay(), assign or {}
     first, made, bad, used = owning(state, assign), dict[int, list[str]](), dict[str, frozenset[str]](), set[str]()
-    raw, meta, kept = (
-        dict(legacy.db.execute("select id, data from subjects")),
-        dict(legacy.db.execute("select key, value from state")),
-        list[tuple[str, str, str, str]](),
-    )
+    raw = dict(legacy.db.execute("select id, data from subjects"))
+    meta, kept = dict(legacy.db.execute("select key, value from state")), list[tuple[str, str, str, str]]()
     for id in state.subjects:
         if m := CREATED.match(id):
             made.setdefault(int(m[1]), []).append(id)
@@ -508,13 +464,13 @@ def carry(
     store.db.execute("begin immediate")
     with store.db:
         for seq, at, kind, subject, data in legacy.db.execute("select seq, at, kind, subject, data from events"):
-            values = (seq, one(f"event {seq}", seq, subject, json.loads(data), data), at, kind, subject, data)
-            store.db.execute("insert into events values(?,?,?,?,?,?)", values)
+            d = one(f"event {seq}", seq, subject, json.loads(data), data)
+            store.db.execute("insert into events values(?,?,?,?,?,?)", (seq, d, at, kind, subject, data))
         for id, kind, data in legacy.db.execute("select id, kind, data from outbox order by rowid"):
             store.db.execute("insert into outbox values(?,?,?,?)", (of(int(id.split(".")[0])), id, kind, data))
         for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
-            values = (id, one(f"queued {id}", None, subject, json.loads(data), data), kind, subject, data, frame)
-            store.db.execute("insert into inbox values(?,?,?,?,?,?)", values)
+            d = one(f"queued {id}", None, subject, json.loads(data), data)
+            store.db.execute("insert into inbox values(?,?,?,?,?,?)", (id, d, kind, subject, data, frame))
         plain = [s for s in state.subjects.values() if not isinstance(s, Lane) and s is not budget]
         homes = {s.id: one(s.id, None, s.id, {}, raw[s.id]) for s in plain}
         users, lanes = dict[str, set[str]](), dict[tuple[str, str], Lane]()
@@ -561,3 +517,115 @@ def carry(
             store.persist(drive, State(), mine, {a: p for a, (d, p) in sent.items() if d == drive})
         store.db.executemany("insert into carried values(?,?,?,?)", kept)
     return sorted(used)
+
+
+def carry_back(store: DriveLog | Path | str, dest: Path | str) -> int:
+    """Merge a drive-scoped store back into a fresh legacy Log file, refusing any conflict or lossy state."""
+    def fail(bad: object, msg: str) -> None:
+        if bad:
+            raise StateError(msg)
+    def same[S: Subject](label: str, items: Collection[S], skip: Collection[str]) -> S:
+        first = next(iter(items))
+        fixed = (f.name for f in dataclasses.fields(first) if f.name not in skip)
+        diff = [f for f in fixed if any(getattr(x, f) != getattr(first, f) for x in items)]
+        fail(diff, f"{label} has conflicting {', '.join(diff)} across drives")
+        return first
+    is_log, out = isinstance(store, DriveLog), Path(dest)
+    src = store.path if is_log else Path(store)
+    fail(out.exists(), f"{out} already exists; reverse transfer writes a fresh file")
+    fail(not is_log and not src.exists(), f"{src} does not exist")
+    fail(src.resolve() == out.resolve(), f"{src} and {out} are the same file")
+    ro = f"{src.resolve().as_uri()}?mode=rw"
+    with (nullcontext(store.db) if is_log else closing(sqlite3.connect(ro, uri=True, isolation_level=None))) as db:
+        if not is_log:
+            db.execute("pragma query_only = on")
+        tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
+        cols = {r[1] for r in db.execute("pragma table_info(subjects)")}
+        fail(DRIVE_TABLES - tbls or "drive" not in cols, f"{src} is not a DriveLog")
+        q_ex = "select distinct key from state where key not in ('seq','schema','defects') and key not like 'sent:%'"
+        fail(extra := sorted(k for (k,) in db.execute(q_ex)), f"unsupported state keys: {', '.join(extra)}")
+        drives = [d for (d,) in db.execute("select drive from state where key = 'seq' order by drive")]
+        seen = {d for t in ("subjects", "state") for (d,) in db.execute(f"select distinct drive from {t}")}
+        fail(no_seq := sorted(seen - set(drives)), f"drives missing state seq: {', '.join(no_seq)}")
+        states = {d: st for d in drives if (st := load_state(db, d)[0]) is not None}
+        ev_top = db.execute("select drive, max(seq) from events group by drive").fetchall()
+        fail(behind := [f"{d} ({t})" for d, t in ev_top if d not in states or t > states[d].seq], f"behind: {behind}")
+        crows = db.execute("select row, why, data from carried order by rowid").fetchall()
+        fail(len({r for r, _, _ in crows}) < len(crows), "carried row exists in multiple drives")
+        bad_w = [r for r, w, _ in crows if w != "unowned" and not w.startswith(("ambiguous: ", "split across "))]
+        fail(bad_w, f"unsupported carried provenance: {', '.join(bad_w)}")
+        sp = [(r, d) for r, w, d in crows if w.startswith("split across ")]
+        ssent, lcols = baselines([(r, d) for r, d in sp if r.startswith("sent:")]), schema()["Lane"]
+        slanes = {r: decode(Lane, d, lcols, id=r) for r, d in sp if not r.startswith("sent:")}
+        fail(any(type(n) is not int or n < 0 for st in states.values() for n in st.defects.values()), "invalid defect")
+        defects = {k: sum(st.defects.get(k, 0) for st in states.values()) for st in states.values() for k in st.defects}
+        q_s = "select key, value from state where drive = ? and key like 'sent:%' order by rowid"
+        srows = [(a, d, p) for d in drives for a, p in baselines(db.execute(q_s, (d,))).items()]
+        fail(len({a for a, _, _ in srows}) < len(srows), "sent baseline exists in multiple drives")
+        sent, sent_on = {a: p for a, _, p in srows}, {a: d for a, d, _ in srows}
+        live, by_id = {d: {r.about for r in st.live(Run)} for d, st in states.items()}, dict[str, dict[str, Subject]]()
+        for d, st in states.items():
+            for id, s in st.subjects.items():
+                by_id.setdefault(id, {})[d] = s
+        lids = {i for i, cs in by_id.items() if all(type(s) is Lane for s in cs.values())}
+        fail(gone := sorted((slanes.keys() | ssent.keys()) - lids), f"carried split lanes missing: {', '.join(gone)}")
+        subs, owners, budgets = dict[str, Subject](), dict[str, str](), dict[str, Any]()
+        for id, copies in by_id.items():
+            fail(len(ks := {type(s) for s in copies.values()}) > 1, f"subject {id} has conflicting kinds across drives")
+            kind = next(iter(ks))
+            if kind is Lane and (len(copies) > 1 or id in slanes):
+                lns: dict[str, Lane] = copies  # type: ignore[assignment]
+                first, orig = same(f"split lane {id}", lns.values(), LANE_SPLIT), slanes.get(id)
+                pend, held = [q for ln in lns.values() for q in ln.pending], [q for ln in lns.values() for q in ln.held]
+                asks = [a for ln in lns.values() for a in ln.asks]
+                dups = any(len(set(x)) < len(x) for x in (pend, held, asks)) or bool(set(pend) & set(held))
+                fail(dups, f"split lane {id} has duplicate queued events or asks across drives")
+                act = [d for d, ln in lns.items() if ln.run or ln.session or sent_on.get(id) == d or id in live[d]]
+                fail(len(act) > 1, f"split lane {id} has conflicting turns or sessions: {', '.join(sorted(act))}")
+                noted = [ln for ln in lns.values() if ln.brief or ln.ledger or ln.briefed]
+                b, g, f = (orig.brief, orig.ledger, orig.briefed) if orig else ("", (), 0)
+                n = noted[0] if noted else None
+                fail(len(noted) > 1 or bool(n and (b or g or f) and (n.brief or n.briefed)), f"split lane {id} notes")
+                notes = ((b, g + n.ledger, f) if (b or g or f) else (n.brief, n.ledger, n.briefed)) if n else (b, g, f)
+                run_id, sess = (lns[act[0]].run, lns[act[0]].session) if act else (None, orig.session if orig else None)
+                subs[id] = dataclasses.replace(
+                    first, run=run_id, session=sess, brief=notes[0], ledger=notes[1], briefed=notes[2],
+                    pending=tuple(sorted(pend)), held=tuple(sorted(held)), asks=frozenset(asks))
+                if not act and id not in sent and id in ssent:
+                    sent[id] = ssent[id]
+            elif kind.__name__ == "Budget" and id == "budget":
+                budgets = copies
+            else:
+                fail(len(copies) > 1, f"subject {id} is owned by multiple drives")
+                owners[id], subs[id] = next(iter(copies.items()))
+        if budgets:
+            b0 = same("budget", budgets.values(), ("ceilings",))
+            ranks = {k: v for k, v in b0.ceilings.items() if k in RANKS}
+            bad_r = any({k: v for k, v in b.ceilings.items() if k in RANKS} != ranks for b in budgets.values())
+            fail(bad_r, "budget has conflicting rank ceilings across drives")
+            ceilings = dict(ranks)
+            for d, b in budgets.items():
+                for k, v in ((k, v) for k, v in b.ceilings.items() if k not in RANKS):
+                    other = (o := owners.get(k)) and o != d and o in budgets and budgets[o].ceilings.get(k) != v
+                    fail(ceilings.get(k, v) != v or other, f"budget has conflicting ceiling for {k} across drives")
+                    ceilings[k] = v
+            subs["budget"] = dataclasses.replace(b0, ceilings=ceilings)
+        top = max((s.seq for s in states.values()), default=0)
+        merged = sync_lanes(State(), State(MappingProxyType(subs), top, MappingProxyType(defects)))
+        with closing((staged := Log("")).db):
+            for tbl, q in (("events values(?,?,?,?,?)", "seq, at, kind, subject, data from events order by seq"),
+                           ("outbox values(?,?,?)", "id, kind, data from outbox order by rowid"),
+                           ("inbox values(?,?,?,?,?)", "id, kind, subject, data, frame from inbox order by id")):
+                staged.db.executemany(f"insert into {tbl}", db.execute(f"select {q}"))
+            staged.persist(State(), merged, sent, full=True)
+            try:
+                staged.replay(), staged.events(), staged.pending(), staged.queued()
+                with closing(sqlite3.connect(out, isolation_level=None)) as dst:
+                    staged.db.backup(dst)
+            except ValueError as e:
+                raise StateError(f"reverse transfer produced unreadable legacy log: {e}") from e
+            except BaseException:
+                for p in (out, Path(f"{out}-wal"), Path(f"{out}-shm")):
+                    p.unlink(missing_ok=True)
+                raise
+        return merged.seq

@@ -2005,3 +2005,248 @@ def test_carry_applies_unambiguous_ask_ownership_to_scoped_rulings_and_runs_with
     reasons = dict(store.db.execute("select row, why from carried where drive = 'upkeep'").fetchall())
     assert reasons["ruling-4"] == "ambiguous: ask-10 ask-20" and reasons["ruling-5"] == "unowned"
     assert reasons["run-none"] == "ambiguous: ask-10 ask-20" and reasons["run-both"] == "ambiguous: ask-10 ask-20"
+
+
+def _seed_two_drive_legacy(path: Path) -> tuple[Log, dict[str, Any]]:
+    cfg = {
+        "ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0, "ask-10": 1200.0, "ask-20": 800.0},
+        "meta": 0.15,
+        "zone": "America/Los_Angeles",
+        "drive": 2500.0,
+        "meta_base": 40.0,
+        "long_run_hours": 6.0,
+        "caps": {"0": 8, "1": 4, "2": 2},
+    }
+    shared = Lane(
+        id="lane-shared",
+        wait=None,
+        channel="C1",
+        pending=(2, 3),
+        held=(1,),
+        asks=frozenset({"ask-20"}),
+        brief="shared brief",
+        ledger=("shared 1", "shared 2"),
+        briefed=1,
+        session="s-shared",
+    )
+    solo = Lane(
+        id="lane-solo",
+        wait=None,
+        channel="C2",
+        brief="solo brief",
+        ledger=("solo 1",),
+        briefed=1,
+        session="s-solo",
+        context="org/r:ctx/solo",
+    )
+    ask10 = Ask(id="ask-10", wait=None, words="w10", source="C1/10.0", lane="lane-shared")
+    ask11 = Ask(id="ask-11", wait=None, words="w11", source="C2/11.0", parent="ask-10", lane="lane-solo")
+    ask20 = Ask(id="ask-20", wait=None, words="w20", source="C1/20.0", lane="lane-shared")
+    works = [
+        Task(id=f"task-{n}.w", wait=None, ask=f"ask-{n}", lane="lane-shared", brief="b", needs={"node": "work"})
+        for n in (10, 20)
+    ]
+    runs = [
+        Run(
+            id="run-10", wait=None, role="builder", about="task-10.w", lane="lane-shared", dollars=50.0, finished=100.0
+        ),
+        Run(
+            id="run-20", wait=None, role="builder", about="task-20.w", lane="lane-shared", dollars=12.0, finished=100.0
+        ),
+        Run(
+            id="run-30", wait=None, role="owner", about="lane-shared", lane="lane-shared", dollars=99.0, finished=100.0
+        ),
+    ]
+    heard0 = Heard(id="heard:f0", wait=None, kind="owner.said", at=99.0)
+    legacy = Log(path)
+    base = State(defects=MappingProxyType({"x:Err": 2})).put(shared, solo, ask10, ask11, ask20, *works, *runs, heard0)
+    sent = {"lane-shared": ("run-30", {"brief": "shared brief"}), "lane-solo": ("run-10", {"brief": "solo brief"})}
+    legacy.persist(State(), base, sent, full=True)
+    state, _ = legacy.append(base, 100.0, "ruling", "deploys", {"words": "global rule"})
+    state, _ = legacy.append(state, 101.0, "ask.deliverable", "ask-10", {"deliverable": "d10"})
+    state, _ = legacy.append(state, 102.0, "ask.deliverable", "ask-20", {"deliverable": "d20"})
+    legacy.append(state, 103.0, "budget.configured", BUDGET, cfg)
+    legacy.db.execute("insert into outbox values ('2.0', 'post', '{\"about\": \"ask-10\"}')")
+    legacy.db.execute("insert into outbox values ('3.0', 'post', '{\"about\": \"ask-20\"}')")
+    legacy.enqueue("tap", "ask-10", {"frame": "f1"})
+    legacy.enqueue("tap", "ask-20", {"frame": "f2"})
+    return legacy, cfg
+
+
+def test_carry_back_round_trips_post_carry_work_into_fresh_legacy_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy, cfg = _seed_two_drive_legacy(tmp_path / "legacy.db")
+    scoped_path, fresh_path = tmp_path / "scoped.db", tmp_path / "returned.db"
+    store = log.DriveLog(scoped_path)
+    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-10", "ask-20", "upkeep"]
+
+    a, b = store.load("ask-10"), store.load("ask-20")
+    [q1] = [qid for qid, *_ in store.queued("ask-10")]
+    a, task_box = store.append(
+        "ask-10",
+        a,
+        104.0,
+        "task",
+        "ask-11",
+        {"brief": "post work", "role": "research", "frame": "f-after", "ledger": "solo 2"},
+        done="2.0",
+        queued=q1,
+    )
+    [run_start_id] = [id for id, e in task_box if e.kind == "run.start"]
+    a, _ = store.append("ask-10", a, 105.0, "run.ended", "run-5", {"outcome": "ok", "dollars": 25.0}, done=run_start_id)
+    a, _ = store.append(
+        "ask-10", a, 106.0, "ruling", "lane-shared", {"words": "shared rule", "source": "ask-10", "ledger": "shared 3"}
+    )
+    a_cfg = cfg | {"ceilings": {k: v for k, v in cfg["ceilings"].items() if k != "ask-20"} | {"ask-10": 1500.0}}
+    a, _ = store.append("ask-10", a, 107.0, "budget.configured", BUDGET, a_cfg)
+    store.enqueue("ask-10", "tap", "ask-11", {"frame": "f-new"})
+    b, _ = store.append("ask-20", b, 108.0, "ruling", "ask-20", {"words": "keep 20"})
+    b = b.defect("x:Err")
+    store.persist("ask-20", store.load("ask-20"), b, {})
+
+    expected_events = [
+        (seq, at, kind, subj, json.loads(data))
+        for seq, at, kind, subj, data in store.db.execute(
+            "select seq, at, kind, subject, data from events order by seq"
+        )
+    ]
+    expected_outbox = [
+        (id, kind, json.loads(data))
+        for id, kind, data in store.db.execute("select id, kind, data from outbox order by rowid")
+    ]
+    expected_inbox = [
+        (id, kind, subj, json.loads(data))
+        for id, kind, subj, data in store.db.execute("select id, kind, subject, data from inbox order by id")
+    ]
+    store.db.close()
+
+    assert log.carry_back(scoped_path, fresh_path) == 9
+    assert fresh_path.exists()
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        ro = Log(fresh_path, readonly=True)
+        reverted = ro.replay()
+        assert [(e.seq, e.at, e.kind, e.subject, e.data) for e in ro.events()] == expected_events
+        assert [(id, e.kind, e.data) for id, e in ro.pending()] == expected_outbox
+        assert "2.0" not in {id for id, _ in ro.pending()} and run_start_id not in {id for id, _ in ro.pending()}
+        assert "3.0" in {id for id, _ in ro.pending()}
+        assert ro.queued() == expected_inbox
+        assert [row[3]["frame"] for row in ro.queued()] == ["f2", "f-new"]
+        assert {"heard:f0", "heard:f-after"} <= set(reverted.subjects)
+        assert reverted["lane-solo"].brief == "solo brief"
+        assert reverted["lane-solo"].ledger == ("solo 1", "solo 2")
+        assert reverted["lane-solo"].briefed == 1 and reverted["lane-solo"].context == "org/r:ctx/solo"
+        assert reverted["lane-shared"].brief == "shared brief"
+        assert reverted["lane-shared"].ledger == ("shared 1", "shared 2", "shared 3")
+        assert reverted["lane-shared"].briefed == 1 and reverted["lane-shared"].session == "s-shared"
+        assert reverted["lane-shared"].pending == (2, 3) and reverted["lane-shared"].held == (1,)
+        assert reverted["lane-shared"].asks == frozenset({"ask-20"})
+        assert ro.sent()["lane-shared"] == ("run-30", {"brief": "shared brief"})
+        assert ro.sent()["lane-solo"][0] == reverted["lane-solo"].run
+        assert reverted.defects == {"x:Err": 3}
+        assert reverted[BUDGET].ceilings == {"0": 5000.0, "1": 3000.0, "2": 3500.0, "ask-10": 1500.0, "ask-20": 800.0}
+        summary = spend.summary(reverted, 110.0)
+        assert summary["dollars"] == 186.0
+        assert summary["ceilings"]["drive w10 (ask-10)"] == [75.0, 1500.0]
+        assert summary["ceilings"]["drive w20 (ask-20)"] == [12.0, 800.0]
+        ro.db.close()
+
+    rw = Log(fresh_path)
+    rw.enqueue("tap", "ask-11", {"frame": "f-new"})
+    assert [row[3]["frame"] for row in rw.queued()] == ["f2", "f-new"]
+    dup_state, dup_box = rw.append(reverted, 111.0, "ruling", "ask-20", {"words": "dup", "frame": "f-after"})
+    assert dup_box == [] and "ruling-10" not in dup_state.subjects
+    next_state, _ = rw.append(dup_state, 112.0, "ruling", "ask-20", {"words": "after return"})
+    assert next_state["ruling-11"].words == "after return"
+    rw.db.close()
+
+
+def test_carry_back_refuses_conflicts_and_unrepresentable_state_without_touching_originals(tmp_path: Path) -> None:
+    legacy_path, base_scoped = tmp_path / "legacy.db", tmp_path / "base-scoped.db"
+    legacy, cfg = _seed_two_drive_legacy(legacy_path)
+    base_store = log.DriveLog(base_scoped)
+    assert log.carry(legacy, base_store, maintenance="upkeep") == ["ask-10", "ask-20", "upkeep"]
+    base_store.db.close()
+    legacy.db.close()
+
+    existing = tmp_path / "existing.db"
+    existing.write_bytes(b"keep-me")
+    with pytest.raises(StateError, match="already exists"):
+        log.carry_back(base_scoped, existing)
+    assert existing.read_bytes() == b"keep-me"
+
+    with pytest.raises(StateError, match="not a DriveLog"):
+        log.carry_back(legacy_path, out_non := tmp_path / "non-drive.db")
+    assert not out_non.exists()
+
+    def clone(name: str) -> tuple[Path, log.DriveLog, Path]:
+        src = tmp_path / f"{name}-scoped.db"
+        shutil.copy2(base_scoped, src)
+        return src, log.DriveLog(src), tmp_path / f"{name}-out.db"
+
+    def refuse(src: Path, st: log.DriveLog, out: Path, pattern: str) -> None:
+        st.db.close()
+        before = src.read_bytes()
+        with pytest.raises(StateError, match=pattern):
+            log.carry_back(src, out)
+        assert not out.exists() and src.read_bytes() == before
+
+    # 1. Ownership conflict: same non-Lane/non-Budget subject owned by two drives.
+    src, st, out = clone("dup-sub")
+    st.db.execute("drop trigger one_drive")
+    raw_ask = st.db.execute("select kind, data from subjects where drive='ask-10' and id='ask-10'").fetchone()
+    st.db.execute("insert into subjects values ('ask-20', 'ask-10', ?, ?)", raw_ask)
+    refuse(src, st, out, "ask-10.*multiple drives")
+
+    # 2. Split-lane scalar config conflict (stopped on one drive only).
+    src, st, out = clone("lane-cfg")
+    a = st.load("ask-10")
+    st.persist("ask-10", a, a.put(replace(a["lane-shared"], stopped="paused")), {})
+    refuse(src, st, out, "lane-shared.*stopped")
+
+    # 3. Split-lane concurrent turns / baselines on both drives.
+    src, st, out = clone("lane-turns")
+    st.append("ask-10", st.load("ask-10"), 110.0, "lane.asked", "lane-shared", {"text": "a"})
+    st.append("ask-20", st.load("ask-20"), 111.0, "lane.asked", "lane-shared", {"text": "b"})
+    refuse(src, st, out, "sent baseline|turns or sessions")
+
+    # 4. Split-lane brief overwrite conflicting with carried brief.
+    src, st, out = clone("lane-brief")
+    a = st.load("ask-10")
+    st.persist("ask-10", a, a.put(replace(a["lane-shared"], brief="diverged brief")), {})
+    refuse(src, st, out, "lane-shared.*notes")
+
+    # 5. Split-lane ledger notes diverged across two drives.
+    src, st, out = clone("lane-ledger")
+    st.append(
+        "ask-10", st.load("ask-10"), 110.0, "ruling", "lane-shared", {"words": "a", "source": "ask-10", "ledger": "a1"}
+    )
+    st.append(
+        "ask-20", st.load("ask-20"), 111.0, "ruling", "lane-shared", {"words": "b", "source": "ask-20", "ledger": "b1"}
+    )
+    refuse(src, st, out, "lane-shared.*notes")
+
+    # 6. Budget global field divergence across drives.
+    src, st, out = clone("budget-drive")
+    st.append("ask-10", st.load("ask-10"), 110.0, "budget.configured", BUDGET, cfg | {"drive": 900.0})
+    refuse(src, st, out, "budget.*drive")
+
+    # 7. Budget rank ceiling divergence across drives.
+    src, st, out = clone("budget-rank")
+    bad_rank = cfg | {"ceilings": cfg["ceilings"] | {"2": 1000.0}}
+    st.append("ask-10", st.load("ask-10"), 110.0, "budget.configured", BUDGET, bad_rank)
+    refuse(src, st, out, "budget.*rank ceilings")
+
+    # 8. Unsupported extra state key, unknown carried provenance, and lagging drive state.
+    src, st, out = clone("extra-state")
+    st.db.execute("insert into state values ('ask-10', 'custom.cursor', '1')")
+    refuse(src, st, out, "unsupported state keys.*custom\\.cursor")
+
+    src, st, out = clone("bad-carried")
+    st.db.execute("insert into carried values ('upkeep', 'note-1', 'redacted', '{}')")
+    refuse(src, st, out, "unsupported carried provenance.*note-1")
+
+    src, st, out = clone("behind")
+    st.db.execute("insert into events values (99, 'ask-10', 200.0, 'ruling', 'ask-10', '{\"words\": \"late\"}')")
+    refuse(src, st, out, "behind.*ask-10")
