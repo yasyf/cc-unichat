@@ -1369,8 +1369,8 @@ def format_report(report: Mapping[str, Any]) -> list[str]:
         tot_n = ((entry.get("cold") or {}).get("n") or 0) + ((entry.get("warm") or {}).get("n") or 0)
         ver_n = (proof.get("verified_cold") or 0) + (proof.get("verified_warm") or 0)
         ov_s = (
-            f"pre-arrival (not concurrent; cli show {ver_n}/{tot_n})" if name == "startup_to_first_usable_read"
-            else f"pre-arrival (not concurrent; durable task.updated {ver_n}/{tot_n})" if name == "startup_to_first_daemon_write"
+            f"pre-arrival (not concurrent) cli show {ver_n}/{tot_n}" if name == "startup_to_first_usable_read"
+            else f"pre-arrival (not concurrent) durable task.updated {ver_n}/{tot_n}" if name == "startup_to_first_daemon_write"
             else f"{ov['overlapping_reads']}/{ov['total_reads']} ({ov['overlap_ratio']:.0%}, db+{ov['db_events_committed_during_reads']})" if ov
             else "isolated"
         )
