@@ -469,6 +469,7 @@ def live(state: State, at: float) -> str:
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
     gens = host.generations(state)
+
     def why_held(r: Run) -> str:
         ids = r.wait.until if r.wait else ()
         return "spend" if BUDGET in ids else "quota" if host.HOLD_BOX in ids else "slot"
@@ -499,24 +500,3 @@ def live(state: State, at: float) -> str:
     parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), *(("Holds", holds),) * bool(holds))
     parts = (*parts, *(("Blocked", blocked),) * bool(blocked), ("Open cards", cards))
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
-
-
-def brief(out: Mapping[str, Any], top: int = 10) -> str:
-    def usd(x: float | None) -> str:
-        return "-" if x is None else f"${x:,.2f}"
-
-    def ranked(by: Mapping[str, float], n: int | None = None) -> list[str]:
-        rows = sorted(by.items(), key=lambda kv: (-kv[1], kv[0]))
-        rest = [f"  +{len(rows) - n} more  {usd(sum(v for _, v in rows[n:]))}"] if n is not None and rows[n:] else []
-        return [f"  {k}  {usd(v)}" for k, v in rows[:n]] + rest
-
-    caps = [
-        f"  {name}  {usd(u)} / {usd(c)}" + ("  OVER" if u > c else "  AT CEILING" if u == c else "")
-        for name, (u, c) in out["ceilings"].items()
-    ]
-    by = out["by"]
-    head = [f"Spend {out['day']}: {usd(out['dollars'])}", "Ceilings:", *caps]
-    sections = ((f"By lane ({len(by['lane'])})", "lane", top), ("By role", "role", None), ("By model", "model", None))
-    rows = [s for title, k, n in sections for s in (f"{title}:", *ranked(by[k], n))]
-    tail = [f"Per merged change: {usd(out['per_merged_change'])}", f"Per answered ask: {usd(out['per_answered_ask'])}"]
-    return "\n".join([*head, *rows, *tail, f"Meta share: {out['meta_share']:.0%}"])

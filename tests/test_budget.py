@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-PACKAGE = Path(__file__).parent.parent / "cc_unichat"
-SOURCES = [path for path in PACKAGE.rglob("*.py") if "voice" not in path.parts]
+ROOT = Path(__file__).parent.parent
+SOURCES = [path for name in ("cc_unichat", "ccu") for path in (ROOT / name).rglob("*.py") if "voice" not in path.parts]
 
 
 def test_the_package_stays_within_its_line_budget() -> None:
