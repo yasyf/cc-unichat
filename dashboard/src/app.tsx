@@ -2,11 +2,10 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { Blocks, RichText, type LinkMap, type PageBlock } from "./blocks";
-import { ApprovalView, DecisionBlockers, DriveContext } from "./context";
+import { ApprovalView, DriveContext } from "./context";
 import {
   DecisionPanel,
   WaitingList,
-  type DecisionBlock,
   type InFlightAction as PanelInFlight,
   type RenderBlocksOptions,
 } from "./decision";
@@ -25,8 +24,8 @@ export * from "./ui";
 export * from "./use-board";
 
 const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
-const renderBlocksNode = (blocks: readonly DecisionBlock[], opts?: RenderBlocksOptions): React.ReactNode => (
-  <Blocks blocks={blocks as readonly PageBlock[]} links={opts?.links ?? null} renderCustom={renderCustomTrial} />
+const renderBlocksNode = (blocks: readonly PageBlock[], opts?: RenderBlocksOptions): React.ReactNode => (
+  <Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />
 );
 const renderRichTextNode = (text: string, links?: LinkMap | null): React.ReactNode => (
   <RichText text={text} links={links ?? null} />

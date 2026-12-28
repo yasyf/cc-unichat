@@ -1,12 +1,14 @@
 import * as React from "react";
 import { cn } from "cn";
-import { nonEmptyText } from "./types";
+import { isRecord, nonEmptyText } from "./types";
 import { Badge, Button, Card, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
 
 export type LinkMap = Readonly<Record<string, string | null | undefined>>;
 export type Tone = "plain" | "info" | "good" | "warn" | "bad";
 export interface PageBlock {
-  kind: string; id?: string; title?: string; text?: string; group?: string; tab?: string; fold?: boolean;
+  kind: string; id?: string | null; title?: string | null; text?: string | null; group?: string | null; tab?: string | null; fold?: boolean | null; visual?: string | null;
+  columns?: readonly unknown[] | null; rows?: readonly unknown[] | null; recommended?: string | null; reason?: string | null;
+  options?: readonly { label?: string | null; detail?: string | null; cost?: string | null; [key: string]: unknown }[] | null;
   [key: string]: unknown;
 }
 export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
@@ -59,10 +61,10 @@ const TABLE_CELL_CLS = "flex min-w-0 flex-col gap-0.5 p-0 [overflow-wrap:anywher
 const STAGE_CLS = "pb-diagram-stage w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border bg-card focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 [&_.pb-graph-edge.is-active_path]:stroke-primary [&_.pb-graph-edge.is-active_path]:stroke-[2.4] [&_.pb-graph-node.is-active_rect]:stroke-primary [&_.pb-graph-node.is-active_rect]:stroke-[2.2]";
 const FOLD_SUMMARY_CLS = "pb-fold-summary flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 text-[0.9375rem] select-none hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px] [&::-webkit-details-marker]:hidden";
 const trunc = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
-const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter((x): x is Rec => Boolean(x) && typeof x === "object") : []);
+const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
 
 export function hasLinkMap(links: unknown): links is LinkMap {
-  return Boolean(links) && typeof links === "object" && !Array.isArray(links);
+  return isRecord(links);
 }
 
 export function resolveSafeHref(raw: unknown): string | null {
@@ -208,14 +210,13 @@ function normalizeTable(columns: unknown, rows: unknown) {
   const cols = Array.isArray(columns) ? columns.map((c) => (typeof c === "string" ? c : String(c ?? ""))) : [];
   const normRows: Array<{ cells: Array<{ text: string; tone: Tone | null }>; tone: Tone | null }> = [];
   for (const row of Array.isArray(rows) ? rows : []) {
-    const isObj = Boolean(row) && typeof row === "object" && !Array.isArray(row);
-    const cells = Array.isArray(row) ? row : isObj && Array.isArray((row as Rec).cells) ? ((row as Rec).cells as unknown[]) : null;
+    const isObj = isRecord(row);
+    const cells = Array.isArray(row) ? row : isObj && Array.isArray(row.cells) ? (row.cells as unknown[]) : null;
     if (!cells) continue;
-    const tone = isObj && VALID_TONES.has((row as Rec).tone as Tone) ? ((row as Rec).tone as Tone) : null;
+    const tone = isObj && VALID_TONES.has(row.tone as Tone) ? (row.tone as Tone) : null;
     const mapped = cells.map((cell) => {
-      if (cell && typeof cell === "object" && !Array.isArray(cell)) {
-        const c = cell as Rec;
-        return { text: typeof c.text === "string" ? c.text : String(c.text ?? ""), tone: VALID_TONES.has(c.tone as Tone) ? (c.tone as Tone) : null };
+      if (isRecord(cell)) {
+        return { text: typeof cell.text === "string" ? cell.text : String(cell.text ?? ""), tone: VALID_TONES.has(cell.tone as Tone) ? (cell.tone as Tone) : null };
       }
       return { text: typeof cell === "string" ? cell : String(cell ?? ""), tone: null };
     });
@@ -827,7 +828,7 @@ export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
     if (block.fold === true) {
       const inner = renderBlockCard(block, i, true, linkMap, renderCustom);
       if (!inner) continue;
-      const sub = nonEmptyText(block.text) && !["text", "callout", "risk", "status"].includes(block.kind) ? block.text : "";
+      const sub = nonEmptyText(block.text) && !["text", "callout", "risk", "status"].includes(block.kind) ? (block.text ?? "") : "";
       const id = typeof block.id === "string" && block.id ? block.id : undefined;
       const title = nonEmptyText(block.title) || block.kind.replace(/_/g, " ");
       out.push(<FoldBlock key={id ?? `${i}-${block.kind}-${title}`} className="pb-block" blockKind={block.kind} blockId={id} title={title} sub={sub}>{inner}</FoldBlock>);

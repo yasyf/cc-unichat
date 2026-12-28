@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
-import { isDriveActive, isPositiveInt, nonEmptyText, type DriveData } from "./types";
+import { createRequestId, formatTimestampSec, isDriveActive, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, type DriveData } from "./types";
 
 type OptStr = string | null | undefined;
 type Rec = Record<string, unknown>;
@@ -45,7 +45,6 @@ export interface ApprovalViewProps {
 }
 
 const usdFmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const dtFmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const STALE_NOTICE = "This pull request changed before your approval. Review the new head, then approve again.";
 const TONE_OK = "badge badge-ok border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200";
 const TONE_WARN = "badge badge-warn border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-fg)]";
@@ -55,53 +54,42 @@ const ITEM_CLS = "flex min-w-0 flex-col gap-1.5 rounded-md border border-border 
 const ROW_CLS = "flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1";
 const LIST_CLS = "m-0 flex list-none flex-col p-0";
 
-const isObj = (v: unknown): v is Rec => Boolean(v && typeof v === "object" && !Array.isArray(v));
-const isPosSec = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
-const formatSec = (sec: number): string => (isPosSec(sec) && !Number.isNaN(new Date(sec * 1000).getTime()) ? dtFmt.format(new Date(sec * 1000)) : "");
 const clickLink = (fn?: () => void) =>
   fn ? (ev: React.MouseEvent) => { if (!ev.defaultPrevented && ev.button === 0 && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) { ev.preventDefault(); fn(); } } : undefined;
 const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.slice(0, 7) : h);
-const newReqId = (): string =>
-  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 export const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
   `#/drives/${encodeURIComponent(driveId)}/lanes/${encodeURIComponent(laneId)}/approval?id=${encodeURIComponent(approvalId)}`;
 
-export function parseApprovalRoute(hash: string): ApprovalRoute | null {
-  const m = String(hash || "").match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
-  const dec = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
-  return m ? { driveId: dec(m[1]), laneId: dec(m[2]), approvalId: dec(m[3]), href: hash } : null;
-}
-
 export function normalizeSpend(raw: unknown): { usd: number; window: string } | null {
-  if (isObj(raw)) return typeof raw.usd === "number" && Number.isFinite(raw.usd) && raw.usd >= 0 ? { usd: raw.usd, window: nonEmptyText(raw.window) || "today Pacific" } : null;
+  if (isRecord(raw)) return typeof raw.usd === "number" && Number.isFinite(raw.usd) && raw.usd >= 0 ? { usd: raw.usd, window: nonEmptyText(raw.window) || "today Pacific" } : null;
   return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? { usd: raw, window: "today Pacific" } : null;
 }
 export function normalizeProgress(raw: unknown): { proven: number; remaining: number } | null {
-  if (!isObj(raw)) return null;
+  if (!isRecord(raw)) return null;
   const count = (v: unknown) => Array.isArray(v) ? v.map(nonEmptyText).filter(Boolean).length : typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
   const proven = count(raw.proven), remaining = count(raw.remaining);
   return proven !== null && remaining !== null ? { proven, remaining } : null;
 }
 export const normalizeApprovals = (raw: unknown) =>
-  Array.isArray(raw) ? raw.filter(isObj).flatMap((e) => {
+  Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
     const id = nonEmptyText(e.id), head = nonEmptyText(e.head);
     return id || head ? [{ id: id || head, title: nonEmptyText(e.title), head, checks: nonEmptyText(e.checks), approval: nonEmptyText(e.approval), lane: nonEmptyText(e.lane) }] : [];
   }) : [];
 export const normalizeBlockers = (raw: unknown): { id: string; title: string }[] =>
-  Array.isArray(raw) ? raw.filter(isObj).flatMap((e) => {
+  Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
     const id = nonEmptyText(e.id), title = nonEmptyText(e.title);
     return id || title ? [{ id, title: title || id }] : [];
   }) : [];
 export const getBlockingCount = (decision: { blocking?: unknown; blockers?: unknown } | null | undefined): number =>
-  isObj(decision) ? Math.max(isPositiveInt(decision.blocking) ? decision.blocking : 0, normalizeBlockers(decision.blockers).length) : 0;
+  isRecord(decision) ? Math.max(isPositiveInt(decision.blocking) ? decision.blocking : 0, normalizeBlockers(decision.blockers).length) : 0;
 
 const runKeys = (r: Rec) => [r.id, r.about, r.run, r.task].map(nonEmptyText).filter(Boolean);
 const runTitle = (r: Rec) => ["title", "summary", "task_title", "advances", "id", "task"].map((k) => nonEmptyText(r[k])).find(Boolean) || "";
 const isActiveWork = (r: Rec) => r.live === true || r.running === true || ["running", "working", "in_progress"].includes(nonEmptyText(r.status).toLowerCase());
 
 function formatWho(primary: Rec | null, fallback: Rec | null): string {
-  const srcs = [primary, fallback].filter(isObj);
+  const srcs = [primary, fallback].filter(isRecord);
   const pick = (keys: string[]) => { for (const s of srcs) for (const k of keys) { const t = nonEmptyText(s[k]); if (t) return t; } return ""; };
   const seen = new Set<string>();
   return [pick(["who", "label", "worker", "role", "owner"]), pick(["model"]), pick(["lane"])]
@@ -109,10 +97,10 @@ function formatWho(primary: Rec | null, fallback: Rec | null): string {
 }
 
 export function normalizeRunning(drive: DriveContextData | null | undefined) {
-  const rawRun = Array.isArray(drive?.running) ? drive.running.filter(isObj) : [];
+  const rawRun = Array.isArray(drive?.running) ? drive.running.filter(isRecord) : [];
   const work = drive?.work;
-  const workRunning = isObj(work) && Array.isArray(work.running) ? work.running.filter(isObj) : null;
-  const rawWork = Array.isArray(work) ? work.filter(isObj) : (workRunning ?? []);
+  const workRunning = isRecord(work) && Array.isArray(work.running) ? work.running.filter(isRecord) : null;
+  const rawWork = Array.isArray(work) ? work.filter(isRecord) : (workRunning ?? []);
   const workByKey = new Map<string, Rec>(), activeWork: Rec[] = [];
   for (const w of rawWork) {
     for (const k of runKeys(w)) if (!workByKey.has(k)) workByKey.set(k, w);
@@ -122,7 +110,7 @@ export function normalizeRunning(drive: DriveContextData | null | undefined) {
   const matched = new Set<Rec>(), seen = new Set<string>();
   const push = (src: Rec, fb: Rec | null, keys: string[], title: string) => {
     keys.forEach((k) => seen.add(k));
-    items.push({ id: nonEmptyText(src.id) || keys[0] || "", about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPosSec(src.started) ? src.started : null });
+    items.push({ id: nonEmptyText(src.id) || keys[0] || "", about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPositiveSec(src.started) ? src.started : null });
   };
   for (const r of rawRun) {
     const title = runTitle(r), keys = runKeys(r);
@@ -138,12 +126,12 @@ export function normalizeRunning(drive: DriveContextData | null | undefined) {
   return items;
 }
 export const normalizePastDecisions = (raw: unknown) =>
-  Array.isArray(raw) ? raw.filter(isObj).flatMap((e) => {
+  Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
     const id = nonEmptyText(e.id), title = nonEmptyText(e.title), seq = e.answer_seq;
     return title || id ? [{
       id, title: title || id, answer: nonEmptyText(e.answer),
       answerSeq: typeof seq === "number" && Number.isInteger(seq) && seq >= 0 ? seq : null,
-      undoUntil: isPosSec(e.undo_until) ? e.undo_until : null,
+      undoUntil: isPositiveSec(e.undo_until) ? e.undo_until : null,
     }] : [];
   }) : [];
 export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { phase: "idle" | "retry" | "done"; message: string; stale?: boolean } {
@@ -167,8 +155,8 @@ function formatSummaryStatus(drive: DriveContextData): { active: boolean; text: 
   return { active, text: st && st.toLowerCase() !== base.toLowerCase() ? `${base} · ${st}` : base };
 }
 function TimeNote({ sec, prefix, className }: { sec: number | null; prefix: string; className: string }) {
-  const text = sec !== null ? formatSec(sec) : "";
-  return sec !== null && text ? <time className={className} dateTime={new Date(sec * 1000).toISOString()}>{prefix} {text}</time> : null;
+  const fmt = formatTimestampSec(sec);
+  return fmt ? <time className={className} dateTime={fmt.iso}>{prefix} {fmt.label}</time> : null;
 }
 function ContextGroup({ className = "", label, right, children }: { className?: string; label: string; right?: React.ReactNode; children: React.ReactNode }) {
   const heading = <p className="context-label m-0 text-xs font-semibold text-muted-foreground">{label}</p>;
@@ -176,7 +164,7 @@ function ContextGroup({ className = "", label, right, children }: { className?: 
 }
 
 export function DriveContext({ drive, loading = false, error = null, nowSec, onApproval }: DriveContextProps) {
-  const counts = isObj(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
+  const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
   const running = normalizeRunning(drive), past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
   const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length));
@@ -335,7 +323,7 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
   const isAuthorized = canApprove && Boolean(onApprove) && (authorized ?? true);
   const handleApprove = async () => {
     if (!onApprove || !head || phase === "submitting" || phase === "done") return;
-    if (reqRef.current.head !== head || !reqRef.current.id) reqRef.current = { head, id: newReqId() };
+    if (reqRef.current.head !== head || !reqRef.current.id) reqRef.current = { head, id: createRequestId() };
     const payload: ApproveRequest = { action: "approve", head, request_id: reqRef.current.id };
     setPhase("submitting"); setStatusMsg(`Approving head ${head.slice(0, 12)}…`);
     let res: ApproveResult;

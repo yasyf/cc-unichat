@@ -28,12 +28,34 @@ export interface DriveHeaderProps {
   onRefresh: () => void;
 }
 
+const DATE_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+export function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
 export function nonEmptyText(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
 }
 
 export function isPositiveInt(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v > 0;
+}
+
+export function isPositiveSec(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v > 0;
+}
+
+export function formatTimestampSec(v: unknown): { label: string; iso: string } | null {
+  if (!isPositiveSec(v)) return null;
+  const d = new Date(v * 1000);
+  return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
+}
+
+export function createRequestId(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function isDriveActive(drv: DriveSummaryItem | null | undefined): boolean {
