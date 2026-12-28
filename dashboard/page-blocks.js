@@ -52,6 +52,7 @@ const KIT_CSS = `
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent;color:var(--ink);overflow-x:hidden;max-width:100%}
 body{padding:8px;min-width:0}
+p:last-child{margin-bottom:0}
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 .kit-btn{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-weight:600}

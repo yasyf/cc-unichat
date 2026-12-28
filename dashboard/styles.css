@@ -1825,17 +1825,17 @@ body {
   .container { padding-inline: 0.625rem; }
   .preview-banner-inner { min-height: 1.625rem; padding-block: 0.2rem; }
   .preview-banner-text { font-size: 0.78125rem; }
-  .drive-header-inner { padding-block: 0.35rem; gap: 0.3rem; }
-  .drive-title-row { gap: 0.2rem 0.375rem; }
-  .drive-name { font-size: 0.96875rem; line-height: 1.2; }
-  .drive-header .badge, .decision-meta .badge { padding: 0.1rem 0.4rem; font-size: 0.6875rem; }
+  .drive-header-inner { padding-block: 0.3rem; gap: 0.275rem; }
+  .drive-title-row { gap: 0.15rem 0.3rem; }
+  .drive-name { font-size: 0.9375rem; line-height: 1.2; }
+  .drive-header .badge, .decision-meta .badge { padding: 0.08rem 0.35rem; font-size: 0.6875rem; }
   .switcher-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
   .workspace { padding-block: 0.375rem 1.25rem; gap: 0.55rem; }
   .panel { gap: 0.4rem; }
   .status-banner { padding: 0.375rem 0.625rem; gap: 0.375rem; font-size: 0.78125rem; line-height: 1.3; }
-  .decision-card { padding: 0.65rem 0.75rem; gap: 0.45rem; }
-  .decision-meta { gap: 0.2rem 0.4rem; }
-  .decision-since { font-size: 0.75rem; }
+  .decision-card { padding: 0.6rem 0.75rem; gap: 0.425rem; }
+  .decision-meta { gap: 0.15rem 0.35rem; }
+  .decision-since { font-size: 0.7rem; }
   .decision-title { font-size: 1.125rem; line-height: 1.2; }
   .decision-lead { gap: 0.3rem; }
   .decision-lead .pb-prose { font-size: 0.84375rem; line-height: 1.36; gap: 0.25rem; }
@@ -1843,11 +1843,12 @@ body {
   .pb-story-matters { padding-top: 0.225rem; }
   .pb-story-beat, .decision-glance-row { font-size: 0.84375rem; line-height: 1.34; }
   .pb-glance { padding: 0.35rem 0.6rem; gap: 0.15rem; }
-  .decision-trial { padding: 0.45rem 0.55rem; gap: 0.275rem; }
-  .decision-trial .pb-block { gap: 0.275rem; }
+  .decision-trial { padding: 0.45rem 0.55rem; gap: 0.25rem; }
+  .decision-trial .pb-block { gap: 0.25rem; }
   .decision-trial .pb-block-title { font-size: 0.875rem; }
-  .decision-trial-head { gap: 0.1rem 0.45rem; }
-  .decision-trial-note { font-size: 0.72rem; line-height: 1.25; }
+  .decision-trial-head { justify-content: flex-start; gap: 0.1rem 0.4rem; }
+  .decision-trial-eyebrow { font-size: 0.6875rem; }
+  .decision-trial-note { font-size: 0.7rem; line-height: 1.25; }
   .decision-pick { gap: 0.4rem; }
   .decision-recommendation { padding: 0.45rem 0.625rem; gap: 0.2rem; }
   .recommendation-reason { font-size: 0.84375rem; line-height: 1.35; }
