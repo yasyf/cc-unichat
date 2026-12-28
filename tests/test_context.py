@@ -760,6 +760,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"rules": "Repo rule."}))
     claude_owner = {"model": "opus", "advisor": "fable", "effort": "high", "host": "local", "plugin": True}
     monkeypatch.setitem(run.PROFILES["role"], "owner", claude_owner)
+    monkeypatch.setitem(run.PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
     owner_argv, owner_lead = run.command("owner", None, True, model="fable", project_rules="Project rule.")
     assert owner_argv[owner_argv.index("--model") + 1] == "opus"
     assert owner_argv[owner_argv.index("--advisor") + 1] == "fable"

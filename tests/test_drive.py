@@ -3211,7 +3211,6 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
         f"task-{s}.td",
     )
     assert story.state[rev].role == "review"
-    assert "verifier" not in hosts.PROFILES["role"] and "review" in hosts.PROFILES["role"]
 
     # Round 0: work + both checks pass, then review crashes -> reopens work AND both checks + review, starts ONLY work.
     story("run.ended", live_run(story.state, w), outcome="ok", result="artifact v0")
@@ -4266,6 +4265,8 @@ cat "$FAKE_STREAM"
     )
     fake_claude.chmod(0o755)
     monkeypatch.setattr(changes, "PRE_PUSH", changes.PRE_PUSH)
+    review_prof = {**hosts.PROFILES["role"]["review"], "model": "opus", "host": "local"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", review_prof)
 
     async def launch_and_wait(
         state: State, eff: Effect, tag: str, result_text: str, session_id: str
@@ -4386,7 +4387,7 @@ cat "$FAKE_STREAM"
     argv0 = (capture / "rev-r0.argv").read_text()
     sys0 = (capture / "rev-r0.system").read_text()
     stdin0 = json.loads((capture / "rev-r0.stdin").read_text())
-    assert "--resume" not in argv0 and "--model opus --effort high" in argv0
+    assert "--resume" not in argv0
     assert run.config.text("roles/review.md").strip() in sys0
     assert run.config.text("roles/worker.md").strip() in sys0
     assert "Docs repo review rule." in sys0

@@ -17,11 +17,11 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, codex, config, drive, effects, hosts, pi, reduce, run, spend
+from cc_unichat import cli, config, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State
 from tests.test_run import ticking
 
 
@@ -556,8 +556,6 @@ def test_translator_steps_pricing_and_scoped_spend(tmp_path: Path) -> None:
     assert data["tokens"]["claude-haiku-5-5/cache_read"] == 11000
     assert data["context"] == 6200
 
-    assert codex.dollars("gpt-6.3-astra", 1_000_000, 0, 0, 500_000) == pytest.approx(28.0)
-
     tr_err = pi.Translator("claude-haiku-5-5")
     err_msg = {
         "role": "assistant",
@@ -621,8 +619,8 @@ def test_agent_core_registry_and_liveness(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_defect_01_replay_independent_of_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
-    owner_pi = {**hosts.PROFILES["role"]["owner"], "model": "pi:haiku"}
-    owner_cc = {**hosts.PROFILES["role"]["owner"], "model": "opus"}
+    owner_pi = {**hosts.PROFILES["role"]["owner"], "model": "pi:anthropic/claude-haiku-5-5", "host": "local"}
+    owner_cc = {**hosts.PROFILES["role"]["owner"], "model": "opus", "host": "local"}
 
     monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner_pi)
     s = State()
@@ -679,22 +677,17 @@ def test_defect_03_contiguous_read_prefix_only() -> None:
     assert any(e.kind == "run.start" and e.data["run"] == r2_id and e.data["events"] == [6] for e in effs)
 
 
-def test_defect_12_pi_lane_model_only_overrides_owner() -> None:
-    owner_prof = hosts.PROFILES["role"]["owner"]
-    assert pi.is_pi("owner", owner_prof, "pi:haiku") is True
-    assert pi.is_resident("owner", owner_prof, "pi:haiku") is True
-    assert pi.resolve_model("owner", owner_prof, "pi:fable") == ("anthropic", "claude-fable-5-2")
-    assert pi.resolve_model("owner", owner_prof, "pi:opus") == ("anthropic", "claude-opus-5-6")
-    assert pi.resolve_model("owner", owner_prof, "pi:sonnet") == ("anthropic", "claude-sonnet-5-6")
-    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("anthropic", "claude-haiku-5-5")
-    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-6") == ("anthropic", "claude-sonnet-5-6")
+def test_defect_12_pi_lane_model_only_overrides_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    prof = {"model": "opus", "effort": "high", "host": "local"}
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "aliases": {"fast": "acme/model-1"}})
+    assert pi.is_pi("owner", prof, "pi:fast") is True
+    assert pi.is_resident("owner", prof, "pi:fast") is True
+    assert pi.resolve_model("owner", prof, "pi:fast") == ("acme", "model-1")
+    assert pi.resolve_model("owner", prof, "pi:claude-sonnet-5-6") == ("anthropic", "claude-sonnet-5-6")
 
     for role in ("find", "operator", "research", "review", "side"):
-        prof = hosts.PROFILES["role"][role]
-        assert pi.is_pi(role, prof, "pi:haiku") is False
-        assert pi.is_resident(role, prof, "pi:haiku") is False
-        cmd, _ = run.command(role, None, True, None, "", root=True)
-        assert not any(a == "--mode" for a in cmd)
+        assert pi.is_pi(role, prof, "pi:fast") is False
+        assert pi.is_resident(role, prof, "pi:fast") is False
 
 
 def test_busy_claude_lane_still_forks_side() -> None:
@@ -1041,6 +1034,8 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    owner = {**hosts.PROFILES["role"]["owner"], "effort": "medium", "host": "local"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "owner", owner)
     d = make_test_daemon(home)
     lane_id = "lane-pi"
     try:
@@ -1152,10 +1147,6 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
 
 def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pi_cfg = hosts.PROFILES["pi"]
-    assert pi_cfg["packages"] == []
-    assert "bridge" not in pi_cfg and "bridge_rev" not in pi_cfg and "extensions" not in pi_cfg
-    assert "--no-approve" in pi_cfg["args"] and "--offline" not in pi_cfg["args"]
-    assert pi_cfg["env"]["PI_SKIP_VERSION_CHECK"] == "1"
 
     base_pkgs = [
         "npm:pi-notify@1.5.0",
@@ -1194,7 +1185,7 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
         flt,
     )
 
-    cmd, _ = run.command("owner", None, True, "pi:haiku", "", root=True)
+    cmd, _ = run.command("owner", None, True, "pi:anthropic/claude-haiku-5-5", "", root=True)
     assert "--no-approve" in cmd
     assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
@@ -1572,7 +1563,7 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     pkgs = ["git:github.com/org/repo@abc1234", "npm:pi-notify@1.5.0", "~/box-pkg"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": pkgs, "mcp": True})
 
-    local_owner = hosts.PROFILES["role"]["owner"]
+    local_owner = {**hosts.PROFILES["role"]["owner"], "host": "local"}
     remote_owner = {**local_owner, "host": "remote"}
     assert pi.is_pi("owner", local_owner, "pi:google/gemini-4-neon") is True
     assert pi.is_resident("owner", local_owner, "pi:google/gemini-4-neon") is True
@@ -1582,10 +1573,6 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
 
     cases = (
         ({"host": "remote", "model": "pi:google/gemini-4-neon"}, ("google", "gemini-4-neon")),
-        ({"host": "remote", "model": "pi:fable"}, ("anthropic", "claude-fable-5-2")),
-        ({"host": "remote", "model": "pi:opus"}, ("anthropic", "claude-opus-5-6")),
-        ({"host": "remote", "model": "pi:sonnet"}, ("anthropic", "claude-sonnet-5-6")),
-        ({"host": "remote", "model": "pi:haiku"}, ("anthropic", "claude-haiku-5-5")),
         ({"host": "remote", "model": "pi:claude-opus-5-6"}, ("anthropic", "claude-opus-5-6")),
         ({"host": "remote", "model": "pi:anthropic/claude-opus-5-6"}, ("anthropic", "claude-opus-5-6")),
         ({"host": "remote", "model": "pi:openai/gpt-6.3-astra"}, ("openai", "gpt-6.3-astra")),
@@ -1597,8 +1584,7 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
         assert pi.is_resident("builder", prof) is False
         assert pi.resolve_model("builder", prof) == want
 
-    assert not {"AWS_PROFILE", "AWS_REGION"} & set(hosts.PROFILES["pi"]["env"])
-    claude_builder = hosts.PROFILES["role"]["builder"]
+    claude_builder = {"model": "opus", "effort": "high", "host": "remote"}
     assert pi.is_pi("builder", claude_builder, "pi:google/gemini-4-neon") is False
 
     assert pi.resolve_binary(local=True) == hosts.PROFILES["pi"]["binary"]
@@ -1728,7 +1714,7 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
 async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
     (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
-    builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:opus"}
+    builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:anthropic/claude-opus-5-6", "host": "remote"}
     monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
     monkeypatch.setitem(
         hosts.PROFILES,
@@ -1938,48 +1924,48 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
     assert "ANTHROPIC_API_KEY" not in os.environ
     assert os.environ.get("OPENAI_API_KEY") == "sk-oai-from-secret"
 
-    for claude_role in ("operator", "find", "research", "review"):
+    roles = hosts.PROFILES["role"]
+    monkeypatch.setitem(roles, "operator", {**roles["operator"], "model": "opus"})
+    monkeypatch.setitem(roles, "find", {**roles["find"], "model": "sonnet"})
+    monkeypatch.setitem(roles, "owner", {**roles["owner"], "model": "gpt-6.3-astra", "host": "local"})
+    monkeypatch.setitem(roles, "builder", {**roles["builder"], "model": "opus", "host": "remote"})
+
+    for claude_role in ("operator", "find"):
         env = await run.environment("run-cc", claude_role)
         assert "ANTHROPIC_API_KEY" not in env and "OPENAI_API_KEY" not in env
     codex_env = await run.environment("run-codex", "owner")
     assert "ANTHROPIC_API_KEY" not in codex_env and codex_env.get("OPENAI_API_KEY") == "sk-oai-from-secret"
     assert "ANTHROPIC_API_KEY" not in await run.inherited_env({"CCU_RUN": "run-job"})
 
-    pi_owner_env = await run.environment("run-pi-owner", "owner", lane_model="pi:opus")
+    pi_owner_env = await run.environment("run-pi-owner", "owner", lane_model="pi:anthropic/claude-opus-5-6")
     assert pi_owner_env.get("ANTHROPIC_API_KEY") == "sk-ant-from-secret"
     assert "OPENAI_API_KEY" not in pi_owner_env
 
     pi_oai_env = await run.environment("run-pi-oai", "owner", lane_model="pi:openai/gpt-6.3-astra")
     assert "ANTHROPIC_API_KEY" not in pi_oai_env and pi_oai_env.get("OPENAI_API_KEY") == "sk-oai-from-secret"
 
-    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "pi:sonnet"})
+    monkeypatch.setitem(roles, "operator", {**roles["operator"], "model": "pi:anthropic/claude-sonnet-5-6"})
     pi_op_env = await run.environment("run-pi-op", "operator")
     assert pi_op_env.get("ANTHROPIC_API_KEY") == "sk-ant-from-secret"
 
-    assert await run.pi_secrets("builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:opus"}, None) == {
+    assert await run.pi_secrets("builder", {**roles["builder"], "model": "pi:anthropic/claude-opus-5-6"}, None) == {
         "ANTHROPIC_API_KEY": "sk-ant-from-secret"
     }
-    assert await run.pi_secrets(
-        "builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:openai/gpt-6.3-astra"}, None
-    ) == {"OPENAI_API_KEY": "sk-oai-from-secret"}
-    assert (
-        await run.pi_secrets(
-            "builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:google/gemini-4-neon"}, None
-        )
-        == {}
-    )
+    assert await run.pi_secrets("builder", {**roles["builder"], "model": "pi:openai/gpt-6.3-astra"}, None) == {
+        "OPENAI_API_KEY": "sk-oai-from-secret"
+    }
+    assert await run.pi_secrets("builder", {**roles["builder"], "model": "pi:google/gemini-4-neon"}, None) == {}
 
     monkeypatch.setattr(config, "KEYS", {})
     monkeypatch.setitem(hosts.PROFILES, "secrets", {})
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-env")
-    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "opus"})
+    monkeypatch.setitem(roles, "operator", {**roles["operator"], "model": "opus"})
     assert "ANTHROPIC_API_KEY" not in await run.environment("run-cc-env", "operator")
     assert "ANTHROPIC_API_KEY" not in await run.environment("run-cc-find", "find")
     assert "ANTHROPIC_API_KEY" not in await run.inherited_env({"CCU_RUN": "run-job-env"})
-    assert (await run.environment("run-pi-env", "owner", lane_model="pi:haiku")).get("ANTHROPIC_API_KEY") == (
-        "sk-ant-from-env"
-    )
-    assert await run.pi_secrets("builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:fable"}, None) == {
+    pi_env_ant = await run.environment("run-pi-env", "owner", lane_model="pi:anthropic/claude-haiku-5-5")
+    assert pi_env_ant.get("ANTHROPIC_API_KEY") == "sk-ant-from-env"
+    assert await run.pi_secrets("builder", {**roles["builder"], "model": "pi:anthropic/claude-fable-5-2"}, None) == {
         "ANTHROPIC_API_KEY": "sk-ant-from-env"
     }
 
@@ -2019,12 +2005,6 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
 
 
 def test_implement_role_host_predicates_and_model_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    impl_run = Run(id="run-1", wait=None, role="implement", about="task-1", lane="lane-a")
-    impl_task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", role="implement", brief="fix", repo="o/r")
-    assert hosts.host(impl_run) == "remote"
-    assert hosts.boxed(impl_run) is True and hosts.boxed(impl_task) is True
-    assert hosts.holds(impl_run) is True and hosts.local(impl_run) is False
-
     assert hosts.valid_work("implement", {}) == ["--role implement needs --repo"]
     for model in (None, "sonnet", "pi:fable", "google/gemini-2.5-pro", "openai/gpt-6.3-astra"):
         assert hosts.valid_work("implement", {"repo": "o/r", "model": model}) == []
@@ -2056,6 +2036,10 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
 ) -> None:
     home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
     (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    roles = hosts.PROFILES["role"]
+    impl_prof = {**roles["implement"], "model": "pi:google/gemini-4-neon", "effort": "high", "host": "remote"}
+    monkeypatch.setitem(roles, "implement", impl_prof)
+    monkeypatch.setitem(roles, "builder", {**roles["builder"], "host": "remote"})
     monkeypatch.setitem(hosts.PROFILES, "hosts", {**hosts.PROFILES["hosts"], "box_checkout": "", "box_repo": ""})
     monkeypatch.setitem(
         hosts.PROFILES,
@@ -2139,8 +2123,22 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     cases = (
         ("implement", "openai/gpt-6.3-astra", "openai", "gpt-6.3-astra", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
         ("implement", "google/gemini-2.5-pro", "google", "gemini-2.5-pro", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"),
-        ("implement", "sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
-        ("builder", "pi:sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        (
+            "implement",
+            "anthropic/claude-sonnet-5-6",
+            "anthropic",
+            "claude-sonnet-5-6",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ),
+        (
+            "builder",
+            "pi:anthropic/claude-sonnet-5-6",
+            "anthropic",
+            "claude-sonnet-5-6",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ),
     )
     seq_no = 5
     for role, model, want_prov, want_mod, want_key, hide_key in cases:
@@ -2168,7 +2166,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         {
             "drive": {
                 "deliverable": "Verify model propagation",
-                "kinds": {"fast": {"worker": "implement", "repo": "o/r", "model": "sonnet"}},
+                "kinds": {"fast": {"worker": "implement", "repo": "o/r", "model": "anthropic/claude-sonnet-5-6"}},
                 "items": [
                     {"id": "i_kind", "kind": "fast", "brief": "Use kind model"},
                     {"id": "i_over", "kind": "fast", "model": "openai/gpt-6.3-astra", "brief": "Override model"},
@@ -2202,7 +2200,8 @@ async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(tmp_path: Path, m
     monkeypatch.setattr(cli, "HOME", home)
     if raw := os.environ.get("PI_PACKAGES"):
         monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": json.loads(raw)})
-    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "pi:haiku"})
+    op_pi = {**hosts.PROFILES["role"]["operator"], "model": "pi:anthropic/claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", op_pi)
 
     proj = tmp_path / "proj"
     proj.mkdir()

@@ -325,7 +325,8 @@ def test_the_task_roles_are_the_configured_roles_but_the_speaking_ones_with_impl
     assert sorted(cli.TASK_ROLES) == sorted(role for role in config.settings()["role"] if role not in ROLES)
     assert {"owner", "side"}.isdisjoint(cli.TASK_ROLES) and "builder" in cli.TASK_ROLES
     assert all(config.text(f"roles/{role}.md").strip() for role in cli.TASK_ROLES)
-    assert " ".join(CliRunner().invoke(cli.main, ["task", "--help"]).output.split()).count("implement: code on") == 1
+    implement_help = f"implement: {config.settings()['role']['implement']['help']}"
+    assert " ".join(CliRunner().invoke(cli.main, ["task", "--help"]).output.split()).count(implement_help) == 1
 
 
 def test_the_dashboard_serves_only_the_grammars_the_config_lists(tmp_path: Path, layers: tuple[Path, Path]) -> None:
