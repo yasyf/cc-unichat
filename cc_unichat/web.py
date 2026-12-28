@@ -692,73 +692,73 @@ class Web:
         effects.URL = f"{scheme}://{host}:{port}/"
         return [effects.URL, f"http://127.0.0.1:{port}/"]
 
+    async def _whois(self, writer: asyncio.StreamWriter) -> dict[str, Any] | None:
+        peer = writer.get_extra_info("peername")
+        raw = await run("tailscale", "whois", "--json", peer[0]) if peer else None
+        try:
+            return who if raw is not None and isinstance(who := json.loads(raw), dict) else None
+        except json.JSONDecodeError:
+            return None
+
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, local: bool) -> None:
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
             method, target, _ = head[0].split(" ", 2)
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path, _, query = target.partition("?")
+            worker = method == "POST" and path in ("/ccu", "/box")
             qs, signed = parse_qs(query, keep_blank_values=True), secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
-            qdrive = qs["drive"][0] if "drive" in qs else None
-            if path == "/box" and not isinstance(self.daemon, Drives):
-                await self.daemon.wait_ready()
+            qdrive, same = qs.get("drive", [None])[0], bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
             ready = all(d.ready for d in self.daemon.daemons.values()) if isinstance(self.daemon, Drives) else self.daemon.ready
-            dm, err = self._dm(qdrive) if method == "GET" and (path in ("/stream", "/history") or api) else (self.daemon, b"")
-            if not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu", "/box") or api):
-                if path == "/stream":
+            who = None if local or worker or not self.owner else await self._whois(writer)
+            denied = not local and not worker and not (isinstance(p := (who or {}).get("UserProfile"), Mapping) and p.get("LoginName") == self.owner)
+            if worker and path == "/box" and not isinstance(self.daemon, Drives):
+                await self.daemon.wait_ready()
+            dm, err = self._dm(qdrive) if not denied and method == "GET" and (path in ("/stream", "/history") or api) else (self.daemon, b"")
+            if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu", "/box") or api)):
+                if not denied and path == "/stream":
                     return
                 if method == "POST":
                     await reader.readexactly(int(headers.get("content-length", "0")))
-                code, out = (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
+                code, out = (403, {"error": FORBIDDEN}) if denied else (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
                 reply = response(code, json.dumps(out).encode())
             elif err:
                 reply = err
             elif method == "GET" and path == "/stream":
-                args = (reader, writer, int(headers.get("last-event-id") or 0), query)
-                return await self.stream(*args, *((dm,) if self.multi else ()))
+                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query, *((dm,) if self.multi else ()))
             elif method == "GET" and path == "/history":
-                b = qs["before"][0] if "before" in qs else None
-                reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=qdrive)).encode())
+                reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
             elif method == "GET" and api:
                 s, out = dm.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
                     r = s.subjects.get(unquote(path[9:-6]))
                     p = Path(r.stream) if isinstance(r, Run) and r.stream else None
-                    after = int(target.partition("after=")[2].split("&")[0] or 0)
-                    out = steps(p, after) if p and p.is_file() else None
+                    out = steps(p, int(target.partition("after=")[2].split("&")[0] or 0)) if p and p.is_file() else None
                 elif signed:
                     out = item_row(s, unquote(path[10:]), dm.now(), dm.log, **({"isolated": True} if self.multi else {}))
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path == "/api/answers":
-                raw_body = await reader.readexactly(int(headers.get("content-length", "0")))
-                same = bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
-                raw = None if local or not (same and signed) else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
-                owns = local or (raw is not None and json.loads(raw)["UserProfile"]["LoginName"] == self.owner)
-                _, reply = self.answer_api(raw_body, same and signed and owns)
+                _, reply = self.answer_api(await reader.readexactly(int(headers.get("content-length", "0"))), same and signed)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
                 dm, err = self._dm(body.get("drive") or qdrive)
-                raw = None if local or err else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
-                who = json.loads(raw) if raw is not None else None
                 if err:
                     reply = err
-                elif path != "/act":
-                    node, runs = who["Node"]["Name"].partition(".")[0] if who else None, dm.state.live(Run)
-                    live = [r for r in runs if node and r.workspace == node and hosts.host(r) == "remote"]
+                elif worker:
+                    who = None if local else await self._whois(writer)
+                    node = name.partition(".")[0] if isinstance(n := (who or {}).get("Node"), Mapping) and isinstance(name := n.get("Name"), str) else None
+                    live = [r for r in dm.state.live(Run) if node and r.workspace == node and hosts.host(r) == "remote"]
                     if len(live) != 1:
                         reply = response(403, json.dumps({"refused": f"no open remote run for {node or 'peer'}"}).encode())
                     elif path == "/box":
                         return await dm.box(writer, live[0], body, local=False)
                     else:
-                        data = {**(body.get("data") or {}), "run": live[0].id}
-                        ans = await dm.respond({**body, "data": data}, local=False)
+                        ans = await dm.respond({**body, "data": {**(body.get("data") or {}), "run": live[0].id}}, local=False)
                         reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                 else:
-                    same = headers.get("origin", "").partition("://")[2] == headers.get("host")
-                    owns = local or (who is not None and who["UserProfile"]["LoginName"] == self.owner)
-                    _, reply = await self.act(body, same and signed and owns, *((dm,) if self.multi else ()))
+                    _, reply = await self.act(body, same and signed, *((dm,) if self.multi else ()))
             else:
                 _, reply = served(path, self.token, headers.get("accept-encoding", ""))
             writer.write(reply)

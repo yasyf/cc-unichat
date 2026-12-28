@@ -4,12 +4,13 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import log, meta, web
+from cc_unichat import log, meta, pages, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log
@@ -674,4 +675,114 @@ async def test_approval_stays_head_bound_and_refused_on_api_answers(tmp_path: Pa
         assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{app_id}", "value": "Merge", "head": head}, ch.token))[0] == 200
         assert not da.state[app_id].open and da.state[app_id].answer == "Merge"
     finally:
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_tailnet_dashboard_reads_gate_non_owner_before_routing_while_keeping_local_and_worker_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    boot, shutdown, _ = await _option_env(tmp_path)
+    st, dr, ch, srv, local_port = await boot()
+    tailnet = await asyncio.start_server(lambda r, w: ch.handle(r, w, False), "127.0.0.1", 0)
+    tport = tailnet.sockets[0].getsockname()[1]
+    try:
+        da, db, da_ask, run_a = _seed_two_drives(dr)
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+        da.state = da.state.put(replace(da.state[run_a], workspace="pool-a"))
+        (tmp_path / f"{run_a}.jsonl").write_text(
+            "\n".join(
+                json.dumps(row)
+                for row in (
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo hi"}}]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "step-alpha"}]}},
+                )
+            )
+            + "\n"
+        )
+        q1 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-owner-read", "doc": _choice_doc("Secret Choice?", ["Alpha", "Beta"])}}, local=False)
+        d1 = f"dec-{q1['seq']}"
+        da.state = da.state.put(pages.Page(id=f"page-{d1}", wait=None, about=d1, lane="lane-a", title="Secret Applet", at=100.0, blocks=({"kind": "custom", "html": "<p>secret-applet</p>"},)))
+        ch.owner = "owner@example.invalid"
+
+        whois_calls: list[tuple[str, ...]] = []
+        reply_ref: list[str | None] = [json.dumps({"Node": {"Name": "peer.example.invalid."}, "UserProfile": {"LoginName": "peer@example.invalid"}})]
+
+        async def fake_run(*args: str) -> str | None:
+            whois_calls.append(args)
+            return reply_ref[0]
+
+        monkeypatch.setattr(web, "run", fake_run)
+        tok = {"X-CCU-Token": ch.token}
+
+        # Non-owner tailnet peer is denied before routing and before any content or token leaks.
+        for path, hdrs in (
+            ("/", None),
+            ("/index.html", None),
+            ("/app.js", None),
+            ("/applet-preview.js", None),
+            ("/node_modules/cc-ui/package.json", None),
+            ("/local/grammars/", None),
+            ("/no-such-file", None),
+            ("/stream", None),
+            ("/stream?drive=drive-a", None),
+            ("/stream?drive=missing", None),
+            ("/history", None),
+            ("/history?drive=drive-a", None),
+            (f"/api/item/{d1}?drive=drive-a", tok),
+            (f"/api/item/page-{d1}?drive=drive-a", tok),
+            (f"/api/run/{run_a}/steps?drive=drive-a", tok),
+            ("/api/item/missing?drive=missing", tok),
+        ):
+            code, body = await http_get(tport, path, hdrs)
+            assert code == 403, f"expected 403 for {path}, got {code}"
+            for secret in (ch.token.encode(), b"<html", b"Secret Choice", b"secret-applet", b"step-alpha"):
+                assert secret not in body
+        assert ch.streams == {}
+
+        # Fail closed when peer or server owner identity is unavailable or malformed.
+        for bad_whois in (None, "not-json", "{}", json.dumps({"UserProfile": {"LoginName": None}})):
+            reply_ref[0] = bad_whois
+            assert (await http_get(tport, "/"))[0] == 403
+            assert (await http_get(tport, "/stream?drive=drive-a"))[0] == 403
+        ch.owner = None
+        assert (await http_get(tport, "/"))[0] == 403
+        ch.owner = "owner@example.invalid"
+
+        # Worker transport on tailnet stays separate and working for tagged boxes, while dashboard reads stay denied.
+        reply_ref[0] = json.dumps({"Node": {"Name": "pool-a.example.invalid."}, "UserProfile": {"LoginName": "tagged-devices"}})
+        code_w, body_w = await http_post(tport, "/ccu", {"drive": "drive-a", "kind": "show", "subject": run_a}, None, origin="")
+        assert code_w == 200 and json.loads(body_w)["workspace"] == "pool-a"
+        assert (await http_get(tport, "/"))[0] == 403
+        assert (await http_get(tport, "/stream?drive=drive-a"))[0] == 403
+
+        # Local loopback preserves its contract without invoking whois.
+        before_local = len(whois_calls)
+        assert (await http_get(local_port, "/"))[0] == 200
+        assert (await http_get(local_port, f"/api/item/{d1}?drive=drive-a", tok))[0] == 200
+        assert (await _read_stream(local_port, "drive-a"))["decisions"][d1]["title"] == "Secret Choice?"
+        assert len(whois_calls) == before_local
+
+        # Authorized owner can load HTML, assets, stream, history, items, pages/applets, run steps, and answer.
+        reply_ref[0] = json.dumps({"Node": {"Name": "owner.example.invalid."}, "UserProfile": {"LoginName": "owner@example.invalid"}})
+        code_html, body_html = await http_get(tport, "/")
+        assert code_html == 200 and ch.token.encode() in body_html
+        assert (await http_get(tport, "/app.js"))[0] == 200
+        assert (await http_get(tport, "/applet-preview.js"))[0] == 200
+        assert (await http_get(tport, "/history?drive=drive-a"))[0] == 200
+        view = await _read_stream(tport, "drive-a")
+        assert d1 in view["decisions"]
+        code_item, body_item = await http_get(tport, f"/api/item/{d1}?drive=drive-a", tok)
+        assert code_item == 200 and json.loads(body_item)["id"] == d1
+        code_page, body_page = await http_get(tport, f"/api/item/page-{d1}?drive=drive-a", tok)
+        assert code_page == 200 and json.loads(body_page)["title"] == "Secret Applet"
+        code_steps, body_steps = await http_get(tport, f"/api/run/{run_a}/steps?drive=drive-a", tok)
+        assert code_steps == 200 and json.loads(body_steps)["steps"][0]["output"] == "step-alpha"
+        dec = view["decisions"][d1]
+        opt_id = next(o["id"] for o in dec["options"] if o["label"] == "Alpha")
+        code_ans, body_ans = await http_post(tport, "/api/answers", {"drive": "drive-a", "id": d1, "option_id": opt_id, "revision": dec["revision"], "request_id": "owner-ans-1"}, ch.token)
+        assert code_ans == 200 and json.loads(body_ans)["label"] == "Alpha"
+    finally:
+        tailnet.close()
         await shutdown(st, dr, ch, srv)
