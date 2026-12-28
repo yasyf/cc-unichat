@@ -18,7 +18,7 @@ _DRIVE_KEYS = {"id", "name", "waiting", "state", "active", "position", "decision
 _OPEN = {"~w": [[], None, False]}
 _DEC_KEYS = {
     "id", "title", "since", "options", "recommended", "blockers", "bundle", "revision",
-    "explanation", "reason", "consequences", "tables", "page_url", "story", "card_blocks", "page_blocks", "links",
+    "explanation", "reason", "consequences", "tables", "page_url", "story", "glance", "card_blocks", "page_blocks", "links",
 }
 _DDL = (
     "CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -52,10 +52,15 @@ def test_snapshot_lists_planned_drives_with_open_work_by_short_names(tmp_path: P
         ("ask-1", "Ask", {"title": "Alpha", "wait": _OPEN, "kinds": {"work": {}}, "words": "SECRET-WORDS"}),
         ("ask-long", "Ask", {"title": long, "wait": _OPEN, "kinds": {"work": {}}}),
         ("ask-none", "Ask", {"title": None, "deliverable": "Quiet nightly builds", "wait": _OPEN, "kinds": {"work": {}}}),
+        ("ask-work", "Ask", {"title": long, "deliverable": long, "lane": "empty-work", "wait": _OPEN, "kinds": {}}),
+        ("ask-page", "Ask", {"title": None, "deliverable": long, "lane": "widget-ui", "wait": _OPEN, "kinds": {"work": {}}}),
         ("ask-done", "Ask", {"title": "Finished", "wait": None, "stopped": "done", "kinds": {"work": {}}}),
         ("ask-idle", "Ask", {"title": "Idle drive", "wait": None, "kinds": {"work": {}}}),
         ("ask-del", "Ask", {"title": "Deleted", "wait": _OPEN, "kinds": {"work": {}}, "deleted": True}),
         ("ask-root", "Ask", {"title": "Unplanned root", "wait": _OPEN, "kinds": {}}),
+        ("empty-work", "Lane", {"title": "Empty-kinds drive", "wait": _OPEN}),
+        ("page-widget-ui", "Page", {"title": "Widget UI", "about": "widget-ui"}),
+        ("task-work", "Task", {"ask": "ask-work", "wait": _OPEN, "needs": {"node": "work", "item": "w1"}}),
         ("task-root", "Task", {"ask": "ask-root", "wait": _OPEN}),
         ("task-idle", "Task", {"ask": "ask-idle", "wait": None, "outcome": "ok"}),
         ("run-1", "Run", {"about": "ask-1", "result": "SECRET-RUN"}),
@@ -86,14 +91,17 @@ def test_snapshot_lists_planned_drives_with_open_work_by_short_names(tmp_path: P
         ("ask-1", "Alpha", "waiting on you", True, 1),
         ("ask-none", "Quiet nightly builds", "waiting on you", True, 1),
         ("ask-long", "Carry the running drives across to the rebuilt daemon with…", "idle", True, 0),
+        ("ask-work", "Empty-kinds drive", "working", True, 0),
+        ("ask-page", "Widget UI", "idle", True, 0),
     ]
-    assert all(set(d) == _DRIVE_KEYS and d["position"] == 42 and d["counts"] == {} and d["spend"] is None and d["progress"] is None for d in drives)
+    assert all(set(d) == _DRIVE_KEYS and d["position"] == 42 and d["spend"] is None and d["progress"] is None for d in drives)
+    assert {d["id"]: d["counts"] for d in drives}["ask-work"] == {"working": 1}
     assert drives[1]["running"] == [{"id": "run-1", "title": "A run"}] and drives[2]["running"] == []
     d1, d2 = drives[1]["decisions"][0], drives[2]["decisions"][0]
     assert set(d1) == _DEC_KEYS and set(d2) == _DEC_KEYS and "SECRET" not in json.dumps(drives)
     assert (d1["id"], d1["title"], d1["options"], d1["recommended"]) == ("dec-1", "Ship v1?", ["Yes", "No"], "Yes")
     assert (d2["id"], d2["title"], d2["options"], d2["recommended"]) == ("dec-2", "Keep?", ["Keep", "Drop"], None)
-    assert (d1["since"], d2["since"]) == (1700000000, None) and d1["blockers"] == [] and d1["bundle"] is None
+    assert (d1["since"], d2["since"], d1["glance"], d2["glance"]) == (1700000000, None, None, None) and d1["blockers"] == [] and d1["bundle"] is None
     assert d1["explanation"] == "Why Ship v1?" and d1["reason"] is None and d1["consequences"] == {"Yes": "Detail Yes", "No": "Detail No"}
     assert d1["tables"] == [] and d1["page_url"] == "/api/pages/page-dec-1" and d2["page_url"] is None
 
@@ -231,10 +239,22 @@ def test_card_and_page_keep_pictures_frames_and_link_targets_as_inert_data(tmp_p
     ])}
     arch = {"arch": 1, "name": "N", "nodes": t([{"id": "x", "kind": "worker", "name": "X"}]), "edges": t([])}
     custom = {"kind": "custom", "html": "<b>hi</b>", "css": "b{}", "code": "document.title='x'", "height": 120}
-    page = {"title": "Pick?", "about": "dec-1", "head": {"summary": "A wins; {task-9|the build} waits."}, "blocks": t([
-        {"kind": "diagram", "title": "Today", "arch": arch}, custom,
-        {"kind": "image", "src": "https://example.test/x.png", "alt": "X", "caption": "Cap"},
-    ])}
+    page = {
+        "title": "Pick?", "about": "dec-1",
+        "head": {"~d": {
+            "summary": "A wins; {task-9|the build} waits.",
+            "glance": {"~d": {
+                "tone": "warn",
+                "status": "Waiting on {dec-2|the second call}",
+                "next": "Follow {https://example.test/next|the rollout} after {task-11|smoke}",
+                "raw": "SECRET-GLANCE",
+            }},
+        }},
+        "blocks": t([
+            {"kind": "diagram", "title": "Today", "arch": arch}, custom,
+            {"kind": "image", "src": "https://example.test/x.png", "alt": "X", "caption": "Cap"},
+        ]),
+    }
     _, drives = snapshot(_seed(tmp_path / "v.db", 5, [
         ("ask-1", "Ask", {"title": "Drive", "kinds": {"w": {}}}),
         ("dec-1", "Decision", {"ask": "ask-1", "doc": card}), ("page-dec-1", "Page", page),
@@ -251,13 +271,25 @@ def test_card_and_page_keep_pictures_frames_and_link_targets_as_inert_data(tmp_p
         custom, {"kind": "image", "src": "https://example.test/x.png", "alt": "X", "caption": "Cap"},
     ]
     assert dec["story"] == "A wins; {task-9|the build} waits." and dec["page_url"] == "/api/pages/page-dec-1"
-    assert dec["links"] == {"https://example.test/n": "https://example.test/n", "dec-2": "/api/pages/page-dec-2", "task-9": None}
+    assert dec["glance"] == {
+        "status": "Waiting on {dec-2|the second call}",
+        "next": "Follow {https://example.test/next|the rollout} after {task-11|smoke}",
+    }
+    assert dec["links"] == {
+        "https://example.test/n": "https://example.test/n", "https://example.test/next": "https://example.test/next",
+        "dec-2": "/api/pages/page-dec-2", "task-9": None, "task-11": None,
+    }
 
 
 def test_progress_lists_only_outcomes_a_check_or_verdict_proved(tmp_path: Path) -> None:
     def task(ask: str, node: str, outcome: str | None, **needs: object) -> dict:
-        return {"ask": ask, "outcome": outcome, "advances": needs.pop("advances", ""), "needs": {"node": node} | needs}
+        return {"ask": ask, "outcome": outcome, "advances": needs.pop("advances", ""), "title": needs.pop("title", None), "needs": {"node": node} | needs}
     crit = [{"id": "c1", "text": "p99 read under 100 ms", "check": "bench"}, {"id": "c2", "text": "restart loses nothing"}]
+    review_crit = [
+        {"id": "c1", "text": "Read /Users/example/work/x/report.md and inspect ~/Code/app/main.py"},
+        {"id": "c2", "text": "Run pytest tests/test_x.py on $CCU_RESULT", "check": "ci"},
+        {"id": "c3", "text": "Verify that switcher lists empty-kinds drives"},
+    ]
     db = _seed(tmp_path / "p.db", 30, [
         ("ask-1", "Ask", {"title": "Rebuild", "wait": _OPEN, "kinds": {"w": {}}}),
         ("ask-2", "Ask", {"title": "Other", "wait": _OPEN, "kinds": {"w": {}}}),
@@ -267,13 +299,27 @@ def test_progress_lists_only_outcomes_a_check_or_verdict_proved(tmp_path: Path) 
         ("t.a.review", "Task", task("ask-1", "review", "failed", item="a", work="t.a")),
         ("t.b", "Task", task("ask-1", "work", "ok", item="b", order=1, criteria=[{"id": "c1", "text": "old code deleted"}])),
         ("t.b.review", "Task", task("ask-1", "review", "ok", item="b", work="t.b")),
-        ("t.c", "Task", task("ask-1", "work", "ok", item="c", order=2, dropped=True, criteria=[{"id": "c1", "text": "gone"}])),
+        ("t.d", "Task", task("ask-1", "work", "ok", item="board-audit", order=2, title="Preview board", criteria=review_crit)),
+        ("t.d.check.ci", "Task", task("ask-1", "check", "failed", item="board-audit", work="t.d", check_id="ci")),
+        ("t.d.review", "Task", task("ask-1", "review", "ok", item="board-audit", work="t.d")),
+        ("t.c", "Task", task("ask-1", "work", "ok", item="c", order=3, dropped=True, criteria=[{"id": "c1", "text": "gone"}])),
         ("t.x.review", "Task", task("ask-2", "review", "ok", item="a", work="t.a")),
         ("t.n", "Task", task("ask-3", "work", "ok", item="n", order=0)),
     ])
     progress = {d["id"]: d["progress"] for d in snapshot(db)[1]}
     assert progress == {
-        "ask-1": {"proven": ["Reads: fast — p99 read under 100 ms", "b — old code deleted"], "remaining": ["Reads: fast — restart loses nothing"]},
+        "ask-1": {
+            "proven": [
+                "Reads: fast — p99 read under 100 ms",
+                "old code deleted",
+                "Preview board — independent review",
+                "Preview board — switcher lists empty-kinds drives",
+            ],
+            "remaining": [
+                "Reads: fast — restart loses nothing",
+                "Preview board — automated check",
+            ],
+        },
         "ask-2": None,
         "ask-3": None,
     }
