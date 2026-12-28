@@ -1530,6 +1530,8 @@ def _native_drive() -> dict:
     card_decision = {
         "id": "n-card",
         "title": "Rename the synthetic nightly job?",
+        "story": None,
+        "links": {"doc-jobs": "https://docs.example/jobs", "dec-pending": None},
         "explanation": "",
         "reason": "",
         "tables": [],
@@ -1542,19 +1544,67 @@ def _native_drive() -> dict:
         "bundle": None,
         "revision": "rev-n2",
         "card_blocks": [
-            {"kind": "text", "text": "Only a card: {https://docs.example/jobs|job list}."},
+            {"kind": "text", "text": "Only a card: {doc-jobs|job list} and {dec-pending|unsaved draft}."},
             {"kind": "options", "options": [{"label": "Rename"}, {"label": "Keep"}], "recommended": "Rename"},
         ],
         "page_blocks": [],
     }
+    story_summary = (
+        "Head summary links {dec-42|saved brief}, {doc-runbook|runbook}, "
+        "{dec-77|unsaved note}, and {page-dec-99|missing page}."
+    )
+    story_decision = {
+        "id": "n-story",
+        "title": "Publish the synthetic rollout note?",
+        "story": story_summary,
+        "links": {
+            "dec-42": "/api/pages/page-dec-42",
+            "doc-runbook": "https://docs.example/runbook",
+            "dec-77": None,
+            "bad-js": "javascript:alert(1)",
+        },
+        "explanation": "",
+        "reason": "",
+        "tables": [],
+        "consequences": {},
+        "page_url": "/api/pages/page-dec-42",
+        "since": 1700003000,
+        "options": ["Publish", "Hold"],
+        "recommended": "Publish",
+        "blocking": None,
+        "bundle": None,
+        "revision": "rev-n3",
+        "card_blocks": [
+            {"kind": "text", "text": "Card lead that decision.story replaces."},
+            {"kind": "options", "options": [{"label": "Publish"}, {"label": "Hold"}], "recommended": "Publish"},
+        ],
+        "page_blocks": [
+            {"kind": "text", "text": story_summary},
+            {
+                "kind": "text",
+                "title": "Details",
+                "text": (
+                    "See {dec-42|brief copy}, {doc-runbook|ops guide}, {dec-77|pending draft}, "
+                    "{page-dec-99|unlisted page}, and {bad-js|unsafe ref}."
+                ),
+            },
+            {
+                "kind": "custom",
+                "title": "Literal custom",
+                "height": 90,
+                "html": '<p id="raw">{dec-42|untouched}</p>',
+                "code": "document.getElementById('raw').dataset.code = '{dec-42|untouched}';",
+            },
+        ],
+    }
     return {
         "id": "native",
         "name": "Native",
-        "waiting": 2,
+        "waiting": 3,
         "active": True,
         "state": "copying synthetic logs",
         "position": 11,
-        "decisions": [page_decision, card_decision],
+        "decisions": [page_decision, card_decision, story_decision],
         "counts": {"running": 1, "review": 1},
         "running": [{"id": "task-7", "title": "Copy synthetic logs"}],
         "spend": None,
@@ -1661,10 +1711,50 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
         assert page.locator(".decision-blocks").count() == 0
         assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
+        card_lead_text = page.locator(".decision-lead").inner_text()
+        assert "unsaved draft" in card_lead_text and "{dec-pending|" not in card_lead_text
+        assert page.locator(".decision-lead a").count() == 1
         assert page.locator(".pb-static-options").count() == 0
         assert page.locator(".decision-page-link").count() == 0
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-06-native-card.png"), full_page=True)
+
+        # Next decision uses decision.story once above choices and resolves decision.links without touching custom code
+        page.locator(".option-btn[data-choice='Rename']:not(:disabled)").click()
+        page.locator(".decision-title", has_text="Publish the synthetic rollout note?").wait_for(timeout=5000)
+        story_tops = [
+            page.locator(sel).bounding_box()["y"]
+            for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")
+        ]
+        assert story_tops == sorted(story_tops), f"{label}: story layout out of order {story_tops}"
+        story_content = page.locator("#decision-content").inner_text()
+        assert story_content.count("Head summary links") == 1
+        assert "Card lead that decision.story replaces." not in story_content
+        for raw_ref in ("{dec-42|", "{doc-runbook|", "{dec-77|", "{page-dec-99|", "{bad-js|"):
+            assert raw_ref not in story_content, f"{label}: raw ref leaked: {raw_ref}"
+        for plain in ("unsaved note", "missing page", "pending draft", "unlisted page", "unsafe ref"):
+            assert plain in story_content, f"{label}: missing plain label {plain!r}"
+        assert page.locator(".decision-lead a[href='/api/pages/page-dec-42']").inner_text() == "saved brief"
+        assert page.locator(".decision-lead a[href='https://docs.example/runbook']").inner_text() == "runbook"
+        assert page.locator(".decision-lead a").count() == 2
+        story_kinds = page.locator(".decision-blocks > .pb-block").evaluate_all(
+            "els => els.map((e) => e.dataset.blockKind)"
+        )
+        assert story_kinds == ["text", "custom"], f"{label}: {story_kinds}"
+        assert page.locator(".decision-blocks a[href='/api/pages/page-dec-42']").inner_text() == "brief copy"
+        assert page.locator(".decision-blocks a[href='https://docs.example/runbook']").inner_text() == "ops guide"
+        assert page.locator(".decision-blocks a").count() == 2
+        assert page.locator("a[href*='page-dec-99'], a[href^='javascript:']").count() == 0
+        page.wait_for_function(
+            "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+            timeout=5000,
+        )
+        raw_el = page.frame_locator("iframe.pb-custom-frame").locator("#raw")
+        assert raw_el.inner_text() == "{dec-42|untouched}"
+        assert raw_el.get_attribute("data-code") == "{dec-42|untouched}"
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+        ), f"Horizontal overflow on story/links {label}"
 
         # The applet's external image may be attempted, but its CSP must refuse it before the network
         loaded = [r for r in bad_requests if r not in csp_blocked]

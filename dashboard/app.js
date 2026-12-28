@@ -1,4 +1,4 @@
-import { renderBlocks } from "./page-blocks.js";
+import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
 (() => {
   "use strict";
@@ -145,14 +145,22 @@ import { renderBlocks } from "./page-blocks.js";
     );
   }
 
-  // The card's story, or else its first line, leads above the choices whether or not a page follows.
+  // The page head summary, or else the card's story or first text line, leads above the choices.
   function pickLeadBlock(decision) {
+    const story = nonEmptyText(decision.story);
+    if (story) return { kind: "text", text: story };
     const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
     return card.find((b) => b && b.kind === "story") || card.find((b) => b && b.kind === "text") || null;
   }
 
   function blockKey(b) {
-    return JSON.stringify([b.kind, b.text, b.happened, b.matters, b.beats]);
+    return JSON.stringify([
+      b.kind,
+      nonEmptyText(b.text),
+      nonEmptyText(b.happened),
+      nonEmptyText(b.matters),
+      b.beats,
+    ]);
   }
 
   // The native daemon sends ordered card_blocks and page_blocks. The page is the
@@ -188,25 +196,38 @@ import { renderBlocks } from "./page-blocks.js";
   }
 
   const PAGE_LINK_RE = /\{page-dec-([0-9]+)\|([^{}|\r\n]+)\}/g;
+  const REF_LINK_RE = /\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}/g;
 
-  function appendRichText(container, text) {
+  function decisionLinkMap(decision) {
+    const links = decision && decision.links;
+    return Boolean(links) && typeof links === "object" && !Array.isArray(links) ? links : null;
+  }
+
+  function appendRichText(container, text, links = null) {
     if (typeof text !== "string" || text.length === 0) return;
+    const mapped = Boolean(links) && typeof links === "object" && !Array.isArray(links);
+    const re = mapped ? REF_LINK_RE : PAGE_LINK_RE;
     let lastIndex = 0;
-    PAGE_LINK_RE.lastIndex = 0;
+    re.lastIndex = 0;
     let match;
-    while ((match = PAGE_LINK_RE.exec(text)) !== null) {
+    while ((match = re.exec(text)) !== null) {
       const label = match[2].trim();
       if (!label) continue;
       if (match.index > lastIndex) {
         container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
       }
-      const link = document.createElement("a");
-      link.className = "inline-page-link";
-      link.href = `/api/pages/page-dec-${match[1]}`;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = label;
-      container.appendChild(link);
+      const href = mapped ? resolveLinkTarget(match[1], links) : `/api/pages/page-dec-${match[1]}`;
+      if (href) {
+        const link = document.createElement("a");
+        link.className = "inline-page-link";
+        link.href = href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = label;
+        container.appendChild(link);
+      } else {
+        container.appendChild(document.createTextNode(label));
+      }
       lastIndex = match.index + match[0].length;
     }
     if (lastIndex < text.length) {
@@ -1070,11 +1091,13 @@ import { renderBlocks } from "./page-blocks.js";
       typeof decision.title === "string" && decision.title ? decision.title : decision.id;
     el.decisionContent.appendChild(title);
 
+    const decisionLinks = decisionLinkMap(decision);
+    const blockOpts = decisionLinks ? { links: decisionLinks } : undefined;
     const lead = pickLeadBlock(decision);
     if (lead) {
       const leadEl = document.createElement("div");
       leadEl.className = "decision-lead";
-      leadEl.appendChild(renderBlocks([lead]));
+      leadEl.appendChild(renderBlocks([lead], blockOpts));
       el.decisionContent.appendChild(leadEl);
     }
 
@@ -1184,7 +1207,7 @@ import { renderBlocks } from "./page-blocks.js";
           const cEl = document.createElement("p");
           cEl.id = cId;
           cEl.className = "option-consequence";
-          appendRichText(cEl, consequence);
+          appendRichText(cEl, consequence, decisionLinks);
           item.appendChild(cEl);
         }
 
@@ -1203,7 +1226,7 @@ import { renderBlocks } from "./page-blocks.js";
     const picked = pickDecisionBlocks(decision, lead);
     let blocksWrap = null;
     if (picked.blocks.length > 0) {
-      const blocksFrag = renderBlocks(picked.blocks);
+      const blocksFrag = renderBlocks(picked.blocks, blockOpts);
       if (blocksFrag && blocksFrag.childNodes.length > 0) {
         blocksWrap = document.createElement("div");
         blocksWrap.className = "decision-blocks";
@@ -1218,7 +1241,7 @@ import { renderBlocks } from "./page-blocks.js";
     if (explanation) {
       const expEl = document.createElement("p");
       expEl.className = "decision-explanation";
-      appendRichText(expEl, explanation);
+      appendRichText(expEl, explanation, decisionLinks);
       el.decisionContent.appendChild(expEl);
     }
 
@@ -1265,7 +1288,7 @@ import { renderBlocks } from "./page-blocks.js";
             }
             const val = document.createElement("span");
             val.className = "evidence-cell-value";
-            appendRichText(val, row[i] || "");
+            appendRichText(val, row[i] || "", decisionLinks);
             td.appendChild(val);
             tr.appendChild(td);
           }
@@ -1297,7 +1320,7 @@ import { renderBlocks } from "./page-blocks.js";
       }
       const recReason = document.createElement("p");
       recReason.className = "recommendation-reason";
-      appendRichText(recReason, reason);
+      appendRichText(recReason, reason, decisionLinks);
       recBox.append(recHeader, recReason);
       el.decisionContent.appendChild(recBox);
     }
