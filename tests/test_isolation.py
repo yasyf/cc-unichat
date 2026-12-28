@@ -14,7 +14,7 @@ from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, Spent, scoped
-from tests.cases import QUESTION
+from tests.cases import QUESTION, YES_NO
 from tests.test_reduce import Story
 from tests.test_web import frames
 
@@ -362,10 +362,10 @@ async def test_question_receipt_correlates_across_restart_dedups_retries_and_blo
         da_task = next(t.id for t in da.state.live(Task) if t.ask == da_ask)
         run_a = next(r.id for r in da.state.live(Run) if r.about == da_task)
 
-        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": "lane-a", "data": {"run": run_a, "request_id": "req-orig-1", "doc": QUESTION}})
-        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"request_id": "req-orig-1", "doc": QUESTION}})
-        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "", "doc": QUESTION}})
-        asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "req-orig-1", "doc": QUESTION}})
+        assert dr.answer({"drive": "drive-a", "kind": "decide", "subject": "lane-a", "data": {"run": run_a, "request_id": "req-orig-1", "doc": YES_NO}}, local=False) == {"refused": "lane-a is not an ask"}
+        assert dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"request_id": "req-orig-1", "doc": YES_NO}}, local=False) == {"refused": "request_id and run must be non-empty strings"}
+        assert dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "", "doc": YES_NO}}, local=False) == {"refused": "request_id and run must be non-empty strings"}
+        asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "req-orig-1", "doc": YES_NO}}, local=False)
         dec_id = f"dec-{asked['seq']}"
         assert (da.state[dec_id].ask, da.state[dec_id].run, da.state[dec_id].request_id) == (da_ask, run_a, "req-orig-1")
         while da.running or db.running:
