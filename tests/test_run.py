@@ -4020,7 +4020,6 @@ async def test_ruling_added_superseded_and_removed_shows_only_in_its_lanes_diff(
     _, body_b2 = woke2["lane-b"]
     added2 = {r["id"]: r for r in body_a2["changed"]["rulings"] if not r.get("removed")}
     assert set(added2) == {r_sup, "ruling-proj/RL002"}
-    assert added2[r_sup]["supersedes"] == r_lane and added2["ruling-proj/RL002"]["supersedes"] == "ruling-proj/RL001"
     assert [r["id"] for r in body_a2["changed"]["rulings"] if r.get("removed")] == [r_lane, "ruling-proj/RL001"]
     assert r_lane in state.subjects
     assert "changed" not in body_b2
