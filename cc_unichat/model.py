@@ -88,7 +88,6 @@ class Ask(Subject):
     parent: str | None = None
     brief: str | None = None
     deliverable: str = ""
-    doing: str = ""
     stopped: str | None = None
     kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
