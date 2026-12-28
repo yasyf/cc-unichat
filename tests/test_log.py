@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -478,6 +479,108 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+
+
+def test_give_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> None:
+    live, lock = tmp_path / "live.db", tmp_path / "log.lock"
+    first, sibling = tmp_path / "first.db", tmp_path / "sibling.db"
+    second, second_sibling = tmp_path / "second.db", tmp_path / "second-sibling.db"
+    with closing((db := Log(live)).db):
+        state, _ = db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
+        state, _ = db.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
+        db.append(state, 3.0, "task", "ask-1", {"brief": "build"})
+    assert log.hand_over(live, first, lock_path=lock) == 3
+    assert log.hand_over(live, sibling, lock_path=lock) == 3
+    with closing((c1 := Log(first)).db):
+        st = c1.replay()
+        for idx in (4, 5):
+            st, _ = c1.append(st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
+
+    runner = tmp_path / "kill_return.py"
+    runner.write_text(
+        textwrap.dedent(
+            """
+            import os, signal, sqlite3, sys
+            from pathlib import Path
+            from cc_unichat import log
+
+            mode, copy, live, lock = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+            live_resolved = live.resolve()
+            real_connect = sqlite3.connect
+
+            class BoundaryConn(sqlite3.Connection):
+                def backup(self, target, *args, **kw):
+                    if getattr(target, "_is_live", False):
+                        if mode == "during":
+                            def kill_mid(_status, remaining, _total):
+                                if remaining > 0:
+                                    os.kill(os.getpid(), signal.SIGKILL)
+
+                            return super().backup(target, pages=1, progress=kill_mid)
+                        super().backup(target, *args, **kw)
+                        os.kill(os.getpid(), signal.SIGKILL)
+                    return super().backup(target, *args, **kw)
+
+            def connect(database, *args, **kw):
+                conn = real_connect(database, *args, factory=BoundaryConn, **kw)
+                if not kw.get("uri") and isinstance(database, str | Path) and database:
+                    if Path(database).resolve() == live_resolved:
+                        conn._is_live = True
+                return conn
+
+            log.sqlite3.connect = connect
+            log.give_back(copy, live, lock_path=lock)
+            """
+        )
+    )
+    sub_env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"CCU_LOG_LOCK": str(lock)}
+
+    def run_killed(mode: str, copy_path: Path) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(runner), mode, str(copy_path), str(live), str(lock)],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stderr)
+
+    # 1. SIGKILL mid-backup leaves live untouched (old seq, gen 0, no handover marker) so retry succeeds.
+    run_killed("during", first)
+    with closing(log.open_live_read(live)) as ro:
+        assert log.stamp(ro)["seq"] == 3 and log.stamp(ro)["gen"] == 0
+        assert ro.execute("select value from state where key = 'handover'").fetchone() is None
+    with log.WriterLock("after-during", path=lock):
+        pass
+
+    # 2. SIGKILL immediately after backup commits leaves returned work, cleared handover marker, and gen 1 together.
+    run_killed("after", first)
+    with closing(log.open_live_read(live)) as ro:
+        assert log.stamp(ro)["seq"] == 5 and log.stamp(ro)["gen"] == 1
+        assert ro.execute("select value from state where key = 'handover'").fetchone() is None
+    with closing((reopened := Log(live)).db):
+        assert [e.subject for e in reopened.events(after=3)] == ["C1/ret-4", "C1/ret-5"]
+        assert reopened.replay().seq == 5
+    with log.WriterLock("after-commit", path=lock):
+        pass
+    with pytest.raises(StateError, match="moved from seq 3 to 5"):
+        log.give_back(first, live, lock_path=lock)
+    with pytest.raises(StateError, match="moved from seq 3 to 5"):
+        log.give_back(sibling, live, lock_path=lock)
+
+    # 3. Same boundary on a no-new-event return (outbox drop only) atomically advances gen and blocks siblings.
+    assert log.hand_over(live, second, lock_path=lock) == 5
+    assert log.hand_over(live, second_sibling, lock_path=lock) == 5
+    with closing((c2 := Log(second)).db):
+        c2.drop("3.0")
+    run_killed("after", second)
+    with closing(log.open_live_read(live)) as ro:
+        assert log.stamp(ro)["seq"] == 5 and log.stamp(ro)["gen"] == 2
+        assert ro.execute("select value from state where key = 'handover'").fetchone() is None
+    with closing((reopened := Log(live)).db):
+        assert "3.0" not in {id for id, _ in reopened.pending()}
+    with pytest.raises(StateError, match="gen"):
+        log.give_back(second_sibling, live, lock_path=lock)
 
 
 def test_a_failed_append_rolls_back_so_the_next_append_takes_its_place(

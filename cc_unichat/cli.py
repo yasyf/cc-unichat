@@ -224,7 +224,11 @@ def daemon(check: bool) -> None:
 @click.argument("target", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--back", is_flag=True, help="Return a handed-over copy's work to the log it came from.")
 def handover(source: Path, target: Path, back: bool) -> None:
-    """With every daemon stopped, copy a log whole into a fresh file for another build, or return it with --back."""
+    """Copy a log whole into a fresh file for another build, or return it with --back.
+
+    Before takeover, stop any uncooperative old writer and disable its automatic relaunch:
+    only lock-aware builds exclude each other through the shared writer lock.
+    """
     try:
         click.echo(f"{target} holds seq {(give_back if back else hand_over)(source, target)}")
     except StateError as error:

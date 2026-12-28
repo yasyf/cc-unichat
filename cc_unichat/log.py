@@ -434,14 +434,14 @@ def give_back(copy: Path, live: Path, *, lock_path: Path | None = None) -> int:
             with closing(open_live_read(live)) as check:
                 check_live(check, base, live)
             back.replay()
-            with closing(sqlite3.connect(live, isolation_level=None, timeout=30.0)) as dst:
-                check_live(dst, base, live)
-                src.backup(dst)
-                dst.execute("begin immediate")
-                with dst:
-                    dst.execute("delete from state where key = 'handover'")
-                    dst.execute(UPSERT_META, ("handover.gen", json.dumps(base["gen"] + 1)))
-                return high_water(dst)
+            with closing(sqlite3.connect("", isolation_level=None)) as staged:
+                src.backup(staged)
+                staged.execute("delete from state where key = 'handover'")
+                staged.execute(UPSERT_META, ("handover.gen", json.dumps(base["gen"] + 1)))
+                with closing(sqlite3.connect(live, isolation_level=None, timeout=30.0)) as dst:
+                    check_live(dst, base, live)
+                    staged.backup(dst)
+                    return high_water(dst)
 
 
 def high_water(db: sqlite3.Connection) -> int:
