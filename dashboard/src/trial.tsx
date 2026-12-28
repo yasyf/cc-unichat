@@ -248,7 +248,9 @@ function installTrialRuntime(): void {
     revealTimer = window.setTimeout(() => { revealTimer = 0; interactTrigger = null; revealObs?.disconnect(); }, 250);
     if (!revealRaf) revealRaf = requestAnimationFrame(flushReveal);
   };
-  for (const ev of ["click", "change", "input"] as const) document.addEventListener(ev, onInteract, true);
+  if (typeof document.addEventListener === "function") {
+    for (const ev of ["click", "change", "input"] as const) document.addEventListener(ev, onInteract, true);
+  }
   if (typeof ResizeObserver !== "undefined") {
     const ro = new ResizeObserver(() => window.parent.postMessage({ type: "cc-ui:height", id: frameId, height: measureHeight() }, "*"));
     ro.observe(document.documentElement);
