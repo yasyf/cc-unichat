@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from typing import Any
 
+from . import config
 from .changes import spawned
 from .effects import Outcome, executor, wait
 from .hosts import META, reachable, seq
-from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
-from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, mail, on, schedule, settle
+from .model import OWNER, Ask, Effect, Event, Lane, Run, State, Subject, Task, Wait, dashboard
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, lane_of, mail, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
+DRIVE: ContextVar[str] = ContextVar("ccu_drive", default="")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,8 +64,46 @@ def earns(state: State, defect: Defect) -> bool:
     return defect.ask is None and count(state, defect) - defect.tasked >= (1 if blocking else 2)
 
 
+def isolated(state: State) -> bool:
+    return bool(DRIVE.get()) or getattr(state.subjects.get("budget"), "scoped", False)
+
+
+def fault_mail(
+    state: State, event: Event, *, about: str, kind: str, text: str, extra: Mapping[str, Any] | None = None
+) -> Effect:
+    run_id = run if isinstance(run := event.data.get("run"), str) and run else ""
+    found = drive_of(state.subjects, event.subject) or drive_of(state.subjects, run_id)
+    if found is None and (ids := state.linked("ask_mail", "") or state.linked("ask_mail_any", "")):
+        found = max((state[i] for i in ids), key=lambda a: (a.open, seq(a.id)))
+    lane = (
+        lane_of(state, event.subject)
+        or lane_of(state, run_id)
+        or (found.lane if found and found.lane else None)
+        or next(iter(sorted(state.linked("lane", ""), key=state.subjects.ordinal)), None)
+        or DRIVE.get()
+        or "daemon"
+    )
+    dr = DRIVE.get() or (d if isinstance(d := event.data.get("drive"), str) and d else "") or (found.id if found else "")
+    box = found.mail if found and found.mail else (f"ccu-{dr}" if dr else "ccu")
+    raw = (config.settings().get("faults") or {}).get("mailbox", "")
+    op = raw.strip() if isinstance(raw, str) and raw.strip() else f"{(found.operator if found else None) or 'operator'}@{box}"
+    corr = {k: v for k, v in (("drive", dr), ("ask", found.id if found else ""), ("run", run_id)) if v}
+    if isinstance(r := state.subjects.get(run_id), Run) and r.about and r.about != corr.get("ask"):
+        corr["origin"] = r.about
+    if event.subject and event.subject not in ("problem", about):
+        corr["subject"] = event.subject
+    refs = ", ".join(f"{k}={v}" for k, v in (*corr.items(), ("lane", lane), ("seq", event.seq)))
+    payload = {"about": about, "lane": lane, "kind": kind, "text": f"{text} ({refs})", "mail": box, "operator": op}
+    return Effect("operator.tell", payload | {"seq": event.seq, **corr, **(extra or {})})
+
+
 def earn(state: State, event: Event, defect: Defect) -> Result:
     seen = (total := count(state, defect)) - defect.tasked
+    if isolated(state):
+        text = f"Repeated fault {', '.join(defect.signatures)} happened {seen} times"
+        extra = {"defect": defect.id, "signatures": list(defect.signatures), "seen": seen}
+        effect = fault_mail(state, event, about=defect.id, kind="fault", text=text, extra=extra)
+        return state.put(replace(defect, tasked=total, ask=f"mail-{event.seq}.{defect.id}")), [effect]
     words = (
         f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log, which `ccu log`"
         " reads from any host, and make the whole class impossible, removing the patches it made necessary."
@@ -155,8 +198,16 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
 
 
 HANDLERS["operator.told"] = lambda state, event: HANDLERS["tell"](state, event) if "text" in event.data else (state, [])
-HANDLERS["problem"] = lambda state, event: (state.defect(f"{REPORTED}{event.data['words']}"), [])
 HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signature"]), [])
+
+
+@on("problem")
+def reported(state: State, event: Event) -> Result:
+    words = event.data["words"]
+    if isolated(state):
+        text = f"Problem reported: {words}"
+        return state, [fault_mail(state, event, about=f"problem-{event.seq}", kind="problem", text=text, extra={"words": words})]
+    return state.defect(f"{REPORTED}{words}"), []
 
 
 def joined(state: State, event: Event, defect: Defect, cluster: str) -> Result:

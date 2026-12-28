@@ -16,6 +16,7 @@ from typing import Any
 from zoneinfo import available_timezones
 
 SLOT, GRAMMAR = re.compile(r"\{\{(\w+)\}\}"), re.compile(r"grammars/[\w-]+\.js")
+MAILBOX = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 LAYERS = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml")
 SECRET_TIMEOUT = 10.0
 KEYS: dict[str, str] = {}
@@ -165,6 +166,8 @@ def problems() -> list[str]:
     ]
     if (zone := every["budget"]["zone"]) not in available_timezones():
         out.append(f"{where('budget', 'zone')}: [budget] zone {zone!r} is no IANA time zone")
+    if (box := every["faults"].get("mailbox", "")) != "" and not (isinstance(box, str) and MAILBOX.fullmatch(box)):
+        out.append(f"{where('faults', 'mailbox')}: [faults] mailbox {box!r} is no cci mailbox")
     return list(dict.fromkeys(out))
 
 

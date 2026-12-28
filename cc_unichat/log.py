@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import clock
+from . import clock, meta
 from .model import (
     Ask,
     Decision,
@@ -655,21 +655,25 @@ class Log:
         on, d = self._on
         qs, encoded, routed = ("?, " if d else ""), json.dumps(data), ()
         self.routed: tuple[str, ...] = ()
-        self.db.execute("begin immediate")
-        with self.db:
-            ev_sql = f"insert into events values(null,{qs}?,?,?,?)"
-            seq = self.db.execute(ev_sql, (*d, at, kind, subject, encoded)).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            if idx_drive := (f"\x1f{d[0]}\x1f" if d else scope(after, subject, data)):
-                self.db.execute(INDEX, (seq, idx_drive, encoded))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
-            self.db.executemany(f"insert into outbox values({qs}?,?,?)", out_rows)
-            self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
-            self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
-            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
-            if d:
-                routed = self._route_refs(d[0], seq, state, after)
+        tok = meta.DRIVE.set(d[0] if d else "")
+        try:
+            self.db.execute("begin immediate")
+            with self.db:
+                ev_sql = f"insert into events values(null,{qs}?,?,?,?)"
+                seq = self.db.execute(ev_sql, (*d, at, kind, subject, encoded)).lastrowid
+                after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+                if idx_drive := (f"\x1f{d[0]}\x1f" if d else scope(after, subject, data)):
+                    self.db.execute(INDEX, (seq, idx_drive, encoded))
+                box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+                out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
+                self.db.executemany(f"insert into outbox values({qs}?,?,?)", out_rows)
+                self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
+                self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
+                self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+                if d:
+                    routed = self._route_refs(d[0], seq, state, after)
+        finally:
+            meta.DRIVE.reset(tok)
         self.routed = routed
         return after, box
 
