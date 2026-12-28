@@ -965,15 +965,12 @@ def _run_drive_summary_flow(
                     ]
             store.items["orbiter"]["progress"] = {
                 "proven": [
-                    "Drive switcher — one switcher reaches every drive in the phone browser check",
-                    "Answer — a tap shows Saved only after the daemon acknowledges it",
+                    "src/switcher.py:14 — synthetic switcher check",
+                    "src/answer.py:29 — synthetic answer check",
                 ],
                 "remaining": [
-                    "Applet — each option shows its own picture",
-                    "Draft — a typed note follows the owner to a second device",
-                    "Refresh — a stale revision is never submitted",
-                    "Feed — a change arrives inside 250 ms",
-                    "Search — whole-log search answers inside 400 ms",
+                    f"src/checks/rule_{i}.py:{i + 10} — synthetic remaining check {i}"
+                    for i in range(120)
                 ],
             }
             store.items["beacon"]["counts"] = {"queued": 1}
@@ -1048,16 +1045,15 @@ def _run_drive_summary_flow(
         assert page.locator(".approval-group button").count() == 0
         assert len(store.calls) == 0
 
-        # Progress: proven and remaining criteria, long lists one tap away, no ratio, kept apart from stage activity
+        # Progress: compact proven vs remaining counts only, never raw reviewer criteria or file paths
         progress = page.locator(".progress-group")
-        proven = progress.locator(".progress-list[data-kind='proven']")
-        remaining = progress.locator(".progress-list[data-kind='remaining']")
-        assert "Drive switcher — one switcher reaches every drive" in proven.inner_text()
-        assert proven.locator("details").count() == 0
-        assert remaining.locator("li:visible").count() == 3
-        assert remaining.get_by_text("Search — whole-log search").is_hidden()
-        remaining.locator("summary", has_text="2 more").click()
-        assert remaining.get_by_text("Search — whole-log search").is_visible()
+        assert progress.locator(".progress-stat[data-kind='proven'] .progress-stat-label").inner_text() == "Proven"
+        assert progress.locator(".progress-stat[data-kind='proven'] .progress-stat-count").inner_text() == "2"
+        assert progress.locator(".progress-stat[data-kind='remaining'] .progress-stat-label").inner_text() == "Remaining"
+        assert progress.locator(".progress-stat[data-kind='remaining'] .progress-stat-count").inner_text() == "120"
+        assert progress.locator("ul, li, details").count() == 0
+        progress_html = progress.inner_html()
+        assert "src/" not in progress_html and "synthetic remaining check" not in progress_html
         progress_text = progress.inner_text()
         assert not re.search(r"\d+\s*(/|of)\s*\d+|%", progress_text), progress_text
         assert "review" not in progress_text and "done" not in progress_text
@@ -1101,7 +1097,7 @@ def _run_drive_summary_flow(
         assert "$0.00" not in solstice_summary
         assert "acme/demo#19" in solstice_summary
         assert page.locator(".progress-unknown").inner_text() == "Unknown: not reported yet"
-        assert page.locator(".progress-list").count() == 0
+        assert page.locator(".progress-stat").count() == 0
         assert page.locator(".badge-blocking").inner_text() == "Blocking 1"
         assert "Close practice bucket" in page.locator(".decision-blockers").inner_text()
         if shot_dir:

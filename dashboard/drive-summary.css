@@ -207,52 +207,43 @@
   color: var(--warn-fg);
 }
 
-.progress-list {
+.progress-counts {
   display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
+  flex-wrap: wrap;
+  gap: 0.375rem;
 }
 
-.progress-items {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-.progress-items li {
-  position: relative;
-  padding-left: 1.1rem;
+.progress-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--secondary);
   font-size: 0.8125rem;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
 }
 
-.progress-items li::before {
-  position: absolute;
-  left: 0;
-  content: "○";
-  color: var(--muted-foreground);
-}
-
-.progress-list[data-kind="proven"] li::before {
-  content: "✓";
+.progress-stat[data-kind="proven"] {
+  background: var(--saved-bg);
+  border-color: var(--saved-border);
   color: var(--saved-fg);
-  font-weight: 700;
 }
 
-.progress-list summary {
-  cursor: pointer;
-  font-size: 0.75rem;
-  font-weight: 600;
+.progress-stat-label {
   color: var(--muted-foreground);
-  padding: 0.25rem 0;
 }
 
-.progress-unknown,
-.progress-empty {
+.progress-stat[data-kind="proven"] .progress-stat-label {
+  color: inherit;
+}
+
+.progress-stat-count {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-unknown {
   margin: 0;
   font-size: 0.8125rem;
   color: var(--muted-foreground);
