@@ -7,6 +7,7 @@
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+  const PROGRESS_SHOWN = 3;
 
   function nonEmptyText(v) {
     return typeof v === "string" ? v.trim() : "";
@@ -32,6 +33,72 @@
       return { usd: raw, window: "today Pacific" };
     }
     return null;
+  }
+
+  function normalizeProgress(raw) {
+    if (!raw || !Array.isArray(raw.proven) || !Array.isArray(raw.remaining)) return null;
+    const clean = (list) => list.map(nonEmptyText).filter(Boolean);
+    return { proven: clean(raw.proven), remaining: clean(raw.remaining) };
+  }
+
+  function progressItems(texts) {
+    const ul = document.createElement("ul");
+    ul.className = "progress-items";
+    for (const text of texts) {
+      const li = document.createElement("li");
+      const cut = text.indexOf(" — ");
+      if (cut > 0) {
+        const part = document.createElement("strong");
+        part.textContent = text.slice(0, cut);
+        li.append(part, text.slice(cut));
+      } else {
+        li.textContent = text;
+      }
+      ul.appendChild(li);
+    }
+    return ul;
+  }
+
+  function progressList(kind, label, texts, empty) {
+    const grp = document.createElement("div");
+    grp.className = "progress-list";
+    grp.dataset.kind = kind;
+    const lbl = document.createElement("p");
+    lbl.className = "context-label";
+    lbl.textContent = label;
+    const none = document.createElement("p");
+    none.className = "progress-empty";
+    none.textContent = empty;
+    grp.append(lbl, texts.length ? progressItems(texts.slice(0, PROGRESS_SHOWN)) : none);
+    if (texts.length > PROGRESS_SHOWN) {
+      const more = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.textContent = `${texts.length - PROGRESS_SHOWN} more`;
+      more.append(sum, progressItems(texts.slice(PROGRESS_SHOWN)));
+      grp.appendChild(more);
+    }
+    return grp;
+  }
+
+  function renderProgress(progress) {
+    const grp = document.createElement("div");
+    grp.className = "context-group progress-group";
+    const lbl = document.createElement("p");
+    lbl.className = "context-label";
+    lbl.textContent = "Progress";
+    grp.appendChild(lbl);
+    if (!progress) {
+      const unknown = document.createElement("p");
+      unknown.className = "progress-unknown";
+      unknown.textContent = "Unknown: not reported yet";
+      grp.appendChild(unknown);
+      return grp;
+    }
+    grp.append(
+      progressList("proven", "Proven", progress.proven, "None proven yet"),
+      progressList("remaining", "Remaining", progress.remaining, "Nothing left")
+    );
+    return grp;
   }
 
   function normalizeApprovals(raw) {
@@ -180,8 +247,10 @@
 
     const spend = normalizeSpend(driveData.spend);
     const approvals = normalizeApprovals(driveData.approvals);
+    const progress = normalizeProgress(driveData.progress);
 
     if (
+      !progress &&
       rawCounts.length === 0 &&
       rawRunning.length === 0 &&
       !spend &&
@@ -219,6 +288,8 @@
       bodyEl.appendChild(row);
     }
 
+    bodyEl.appendChild(renderProgress(progress));
+
     if (rawRunning.length > 0) {
       const grp = document.createElement("div");
       grp.className = "context-group";
@@ -242,7 +313,7 @@
       grp.className = "context-group";
       const lbl = document.createElement("p");
       lbl.className = "context-label";
-      lbl.textContent = "Stage counts";
+      lbl.textContent = "Activity by stage, not completion";
       const wrap = document.createElement("div");
       wrap.className = "counts-list";
       for (const [stage, count] of rawCounts) {

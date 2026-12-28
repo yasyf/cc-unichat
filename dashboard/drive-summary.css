@@ -206,3 +206,54 @@
   font-weight: 550;
   color: var(--warn-fg);
 }
+
+.progress-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.progress-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.progress-items li {
+  position: relative;
+  padding-left: 1.1rem;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.progress-items li::before {
+  position: absolute;
+  left: 0;
+  content: "○";
+  color: var(--muted-foreground);
+}
+
+.progress-list[data-kind="proven"] li::before {
+  content: "✓";
+  color: var(--saved-fg);
+  font-weight: 700;
+}
+
+.progress-list summary {
+  cursor: pointer;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  padding: 0.25rem 0;
+}
+
+.progress-unknown,
+.progress-empty {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+}

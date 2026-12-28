@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -962,6 +963,19 @@ def _run_drive_summary_flow(
                         {"id": "task-101", "title": "Run synthetic smoke suite"},
                         {"id": "task-102", "title": "Publish <b>preview</b> notes"},
                     ]
+            store.items["orbiter"]["progress"] = {
+                "proven": [
+                    "Drive switcher — one switcher reaches every drive in the phone browser check",
+                    "Answer — a tap shows Saved only after the daemon acknowledges it",
+                ],
+                "remaining": [
+                    "Applet — each option shows its own picture",
+                    "Draft — a typed note follows the owner to a second device",
+                    "Refresh — a stale revision is never submitted",
+                    "Feed — a change arrives inside 250 ms",
+                    "Search — whole-log search answers inside 400 ms",
+                ],
+            }
             store.items["beacon"]["counts"] = {"queued": 1}
             store.items["beacon"]["spend"] = {"usd": 0, "window": "today Pacific"}
             store.items["solstice"] = {
@@ -992,6 +1006,7 @@ def _run_drive_summary_flow(
                 "counts": {"done": 5},
                 "running": [],
                 "spend": None,
+                "progress": None,
                 "approvals": [
                     {
                         "id": "acme/demo#19",
@@ -1033,6 +1048,23 @@ def _run_drive_summary_flow(
         assert page.locator(".approval-group button").count() == 0
         assert len(store.calls) == 0
 
+        # Progress: proven and remaining criteria, long lists one tap away, no ratio, kept apart from stage activity
+        progress = page.locator(".progress-group")
+        proven = progress.locator(".progress-list[data-kind='proven']")
+        remaining = progress.locator(".progress-list[data-kind='remaining']")
+        assert "Drive switcher — one switcher reaches every drive" in proven.inner_text()
+        assert proven.locator("details").count() == 0
+        assert remaining.locator("li:visible").count() == 3
+        assert remaining.get_by_text("Search — whole-log search").is_hidden()
+        remaining.locator("summary", has_text="2 more").click()
+        assert remaining.get_by_text("Search — whole-log search").is_visible()
+        progress_text = progress.inner_text()
+        assert not re.search(r"\d+\s*(/|of)\s*\d+|%", progress_text), progress_text
+        assert "review" not in progress_text and "done" not in progress_text
+        assert "Activity by stage, not completion" in summary_text
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-summary-progress.png"), full_page=True)
+
         # Decision blockers visible, plain-text safe, and phone choices remain above the fold
         blockers_el = page.locator(".decision-blockers")
         assert "Run synthetic smoke suite" in blockers_el.inner_text()
@@ -1050,6 +1082,7 @@ def _run_drive_summary_flow(
         page.locator("#context-spend").wait_for(state="visible", timeout=5000)
         beacon_summary = page.locator("#context-card").inner_text()
         assert "$0.00" in beacon_summary and "today Pacific" in beacon_summary
+        assert page.locator(".progress-unknown").inner_text() == "Unknown: not reported yet"
         _assert_layout_and_banner(page)
 
         # Finished drive with waiting card stays accessible in single switcher; null spend is omitted (not $0.00)
@@ -1067,6 +1100,8 @@ def _run_drive_summary_flow(
         assert "Finished" in solstice_summary
         assert "$0.00" not in solstice_summary
         assert "acme/demo#19" in solstice_summary
+        assert page.locator(".progress-unknown").inner_text() == "Unknown: not reported yet"
+        assert page.locator(".progress-list").count() == 0
         assert page.locator(".badge-blocking").inner_text() == "Blocking 1"
         assert "Close practice bucket" in page.locator(".decision-blockers").inner_text()
         if shot_dir:
