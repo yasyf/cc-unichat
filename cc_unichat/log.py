@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -201,6 +201,14 @@ def _cents(amount: Decimal) -> int:
 
 def _floor_cent(amount: Decimal) -> Decimal:
     return max(Decimal("0.00"), amount.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+
+
+def _reconcile_cents(amounts: Mapping[str, Decimal], total: int) -> dict[str, int]:
+    exact = {k: v * 100 for k, v in amounts.items()}
+    base = {k: int(e.to_integral_value(rounding=ROUND_FLOOR)) for k, e in exact.items()}
+    for k in sorted(amounts, key=lambda k: (-(exact[k] - base[k]), k))[: max(0, total - sum(base.values()))]:
+        base[k] += 1
+    return base
 
 
 def read_state(legacy: Log) -> State:
@@ -649,6 +657,11 @@ def carry(
             return lane_drive.get(ref, homes.get(ref, ref))
         return homes[f] if (f := named(state, ref)) and f in homes else None
 
+    ruling_runs = {
+        f"ruling-{seq}": homes[run]
+        for seq, data in legacy.db.execute("select seq, data from events where kind = 'ruling'")
+        if isinstance(run := json.loads(data).get("run"), str) and isinstance(state.subjects.get(run), Run)
+    }
     ruling_override, ruling_targets, unplaceable = rulings or {}, dict[str, tuple[str, ...]](), list[dict[str, Any]]()
     for r in sorted(state.of(Ruling), key=lambda x: (x.at, x.id)):
         targets, reason = (), ""
@@ -662,14 +675,17 @@ def carry(
             targets, reason = ((), "explicitly archived") if (d := assign_map[r.id]) == archive else ((d,), "")
         elif (exact := ref_drive(r.scope)) in active_set:
             targets = (exact,)
-        elif exact == archive:
-            reason = f"closed scope: {r.scope}"
-        elif toks := {lane_drive.get(t, t) for t in TOKEN.findall(r.scope) if t in lane_drive or t in active_set}:
+        elif exact is None and (
+            toks := {lane_drive.get(t, t) for t in TOKEN.findall(r.scope) if t in lane_drive or t in active_set}
+        ):
             targets = tuple(sorted(toks))
         elif (src := ref_drive(r.source)) in active_set:
             targets = (src,)
+        elif (run_home := ruling_runs.get(r.id)) in active_set:
+            targets = (run_home,)
         else:
-            reason = f"closed source: {r.source}" if src == archive else "unowned"
+            src_why = f"closed source: {r.source}" if src == archive else "unowned"
+            reason = f"closed scope: {r.scope}" if exact == archive else src_why
         ruling_targets[r.id] = targets
         if not targets:
             home_why[r.id] = reason
@@ -880,6 +896,8 @@ def carry(
         store.db.executemany("insert or replace into carried values(?,?,?,?)", kept)
 
     drives_usd = sum(by_drive_usd.values(), Decimal("0"))
+    total_cents = _cents(drives_usd + archive_usd)
+    split = _reconcile_cents({"drives": drives_usd, "archive": archive_usd}, total_cents)
     report = CarryReport(
         drives=active_drives,
         archive=archive,
@@ -890,10 +908,10 @@ def carry(
         moved_charges=tuple(moved_charges),
         charges={
             "legacy_cents": _cents(legacy_usd),
-            "drives_cents": _cents(drives_usd),
-            "archive_cents": _cents(archive_usd),
-            "total_cents": _cents(drives_usd + archive_usd),
-            "by_drive_cents": {d: _cents(v) for d, v in by_drive_usd.items()},
+            "drives_cents": split["drives"],
+            "archive_cents": split["archive"],
+            "total_cents": total_cents,
+            "by_drive_cents": _reconcile_cents(by_drive_usd, split["drives"]),
         },
         budgets=budgets_report,
     )

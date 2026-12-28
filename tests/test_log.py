@@ -2176,3 +2176,141 @@ def test_carry_routes_earned_defect_pending_start_through_reopen_on_mapped_meta_
     again = log.DriveLog(tmp_path / "drives.db")
     assert again.load("ask-1")[run_id].stream == "/s/9.jsonl" and again.pending("ask-1", "run.start") == []
     assert [e.subject for e in again.events("ask-1") if e.kind == "run.started"] == ["run-1", run_id]
+
+
+def test_carry_routes_rulings_via_recording_run_home_fallback(tmp_path: Path) -> None:
+    lanes = [Lane(id=f"lane-{c}", wait=None, channel=f"C{c}") for c in ("a", "b", "closed")]
+    asks = [
+        Ask(id="ask-10", wait=OWNER, words="a", source="Ca/1", lane="lane-a"),
+        Ask(id="ask-20", wait=OWNER, words="b", source="Cb/1", lane="lane-b"),
+        Ask(id="ask-40", wait=None, words="old", source="Cc/1", lane="lane-closed"),
+    ]
+    task20 = Task(id="task-20", wait=None, ask="ask-20", lane="lane-b", brief="t20")
+    runs = [
+        Run(id="run-a", wait=None, role="owner", about="ask-10", lane="lane-a"),
+        Run(id="run-moved", wait=None, role="builder", about="task-20", lane="lane-a"),
+        Run(
+            id="run-cross",
+            wait=None,
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            asks=frozenset({"ask-10", "ask-20"}),
+        ),
+        Run(id="run-closed", wait=None, role="builder", about="ask-40", lane="lane-closed"),
+    ]
+    legacy = Log(tmp_path / "log.db")
+    state = State().put(*lanes, *asks, task20, *runs)
+    legacy.persist(State(), state, {}, full=True)
+    for i, (scope, data) in enumerate(
+        [
+            ("ops", {"words": "unowned fallback", "source": "chat", "run": "run-a"}),
+            ("lane-closed", {"words": "closed scope fallback", "source": "chat", "run": "run-a"}),
+            ("ops", {"words": "mapped run home", "source": "ask-40", "run": "run-moved"}),
+            ("lane-b", {"words": "active target wins", "source": "chat", "run": "run-a"}),
+            ("ops", {"words": "active source wins", "source": "ask-20", "run": "run-a"}),
+            ("ops", {"words": "explicit archive wins", "source": "chat", "run": "run-a"}),
+            ("ops", {"words": "explicit place wins", "source": "chat", "run": "run-a"}),
+            ("ops", {"words": "cross run stays archived", "source": "chat", "run": "run-cross"}),
+            ("lane-closed", {"words": "closed run stays archived", "run": "run-closed"}),
+        ],
+        start=1,
+    ):
+        state, _ = legacy.append(state, float(i), "ruling", scope, data)
+
+    export_path = tmp_path / "report.json"
+    store = log.DriveLog(tmp_path / "drives.db")
+    report = log.carry(
+        legacy,
+        store,
+        {"lane-a": "ask-10", "lane-b": "ask-20"},
+        rulings={"ruling-6": "archive", "ruling-7": "ask-20"},
+        export=export_path,
+    )
+    a, b, arch = store.load("ask-10"), store.load("ask-20"), store.load("archive")
+    assert {r.id for r in a.of(log.Ruling)} == {"ruling-1", "ruling-2"}
+    assert {r.id for r in b.of(log.Ruling)} == {"ruling-3", "ruling-4", "ruling-5", "ruling-7"}
+    assert {r.id for r in arch.of(log.Ruling)} == {"ruling-6", "ruling-8", "ruling-9"}
+    assert [e.seq for e in store.events("ask-10") if e.kind == "ruling"] == [1, 2]
+    assert [e.seq for e in store.events("ask-20") if e.kind == "ruling"] == [3, 4, 5, 7]
+    assert [e.seq for e in store.events("archive") if e.kind == "ruling"] == [6, 8, 9]
+    expected_unplaceable = [
+        {"id": "ruling-6", "time": 6.0, "first_line": "explicit archive wins", "reason": "explicitly archived"},
+        {"id": "ruling-8", "time": 8.0, "first_line": "cross run stays archived", "reason": "unowned"},
+        {
+            "id": "ruling-9",
+            "time": 9.0,
+            "first_line": "closed run stays archived",
+            "reason": "closed scope: lane-closed",
+        },
+    ]
+    assert list(report.unplaceable_rulings) == expected_unplaceable
+    assert json.loads(export_path.read_text())["unplaceable_rulings"] == expected_unplaceable
+
+
+def test_carry_reconciles_charge_report_subtotals_without_altering_charges_or_limits(tmp_path: Path) -> None:
+    lanes = [Lane(id=f"lane-{c}", wait=None, channel=f"C{c}") for c in ("a", "b", "c", "d", "closed")]
+    asks = [
+        Ask(id="ask-10", wait=OWNER, words="a", source="Ca/1", lane="lane-a"),
+        Ask(id="ask-20", wait=OWNER, words="b", source="Cb/1", lane="lane-b"),
+        Ask(id="ask-30", wait=OWNER, words="c", source="Cc/1", lane="lane-c"),
+        Ask(id="ask-40", wait=OWNER, words="d", source="Cd/1", lane="lane-d"),
+        Ask(id="ask-50", wait=None, words="old", source="Ce/1", lane="lane-closed"),
+    ]
+    dollars = {
+        "run-a": ("ask-10", "lane-a", 0.0051),
+        "run-b": ("ask-20", "lane-b", 0.0059),
+        "run-c": ("ask-30", "lane-c", 0.0055),
+        "run-d": ("ask-40", "lane-d", 0.0052),
+        "run-arch": ("ask-50", "lane-closed", 0.0053),
+    }
+    runs = [
+        Run(id=rid, wait=None, role="builder", about=aid, lane=ln, dollars=usd, finished=100.0)
+        for rid, (aid, ln, usd) in dollars.items()
+    ]
+    legacy = Log(tmp_path / "log.db")
+    base = State().put(*lanes, *asks, *runs)
+    legacy.persist(State(), base, {}, full=True)
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 100.0}, "meta": 0.15, "zone": "UTC", "drive": 50.0}
+    legacy.append(base, 100.0, "budget.configured", BUDGET, cfg)
+
+    mapping = {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30", "lane-d": "ask-40"}
+    store1, store2 = log.DriveLog(tmp_path / "d1.db"), log.DriveLog(tmp_path / "d2.db")
+    rep1 = log.carry(legacy, store1, mapping, at=100.0)
+    rep2 = log.carry(legacy, store2, dict(reversed(mapping.items())), at=100.0)
+
+    assert rep1.charges == rep2.charges == {
+        "legacy_cents": 3,
+        "drives_cents": 2,
+        "archive_cents": 1,
+        "total_cents": 3,
+        "by_drive_cents": {"ask-10": 0, "ask-20": 1, "ask-30": 1, "ask-40": 0},
+    }
+    assert sum(rep1.charges["by_drive_cents"].values()) == rep1.charges["drives_cents"]
+    assert rep1.charges["drives_cents"] + rep1.charges["archive_cents"] == rep1.charges["total_cents"]
+    # Stored run charges and budget ceilings stay exact / unaltered
+    for rid, (aid, _, usd) in dollars.items():
+        drv = "archive" if aid == "ask-50" else aid
+        assert store1.load(drv)[rid].dollars == usd
+    assert rep1.budgets["drives"]["ask-10"]["ranks"]["2"] == 24.99
+    assert spend.ceiling(store1.load("ask-10"), "2", 100.0) == 24.9951
+
+    # Also verify drives + archive half-cent tie reconciles to exact total
+    leg_tie = Log(tmp_path / "tie.db")
+    base_tie = State().put(
+        Lane(id="lane-a", wait=None, channel="Ca"),
+        Lane(id="lane-closed", wait=None, channel="Cc"),
+        Ask(id="ask-10", wait=OWNER, words="a", source="Ca/1", lane="lane-a"),
+        Ask(id="ask-50", wait=None, words="old", source="Cc/1", lane="lane-closed"),
+        Run(id="run-1", wait=None, role="builder", about="ask-10", lane="lane-a", dollars=1.005, finished=100.0),
+        Run(id="run-2", wait=None, role="builder", about="ask-50", lane="lane-closed", dollars=1.005, finished=100.0),
+    )
+    leg_tie.persist(State(), base_tie, {}, full=True)
+    rep_tie = log.carry(leg_tie, log.DriveLog(tmp_path / "tie-drives.db"), {"lane-a": "ask-10"}, at=100.0)
+    assert rep_tie.charges == {
+        "legacy_cents": 201,
+        "drives_cents": 100,
+        "archive_cents": 101,
+        "total_cents": 201,
+        "by_drive_cents": {"ask-10": 100},
+    }
