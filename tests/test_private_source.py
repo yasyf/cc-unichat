@@ -11,7 +11,7 @@ from ccu_preview.preview_source import snapshot
 _DRIVE_KEYS = {"id", "name", "waiting", "state", "position", "decisions", "counts", "running", "spend"}
 _DEC_KEYS = {
     "id", "title", "since", "options", "recommended", "blocking", "bundle", "revision",
-    "explanation", "reason", "consequences", "tables", "page_url",
+    "explanation", "reason", "consequences", "tables", "page_url", "story", "card_blocks", "page_blocks", "links",
 }
 _DDL = (
     "CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
@@ -122,3 +122,36 @@ def test_card_context_tuples_tables_changed_labels_and_page_link(tmp_path: Path)
     assert same_rev[0]["decisions"][0]["revision"] == dm["revision"] and same_rev[0]["decisions"][0]["page_url"] is None
     assert dc["revision"] != dm["revision"] and dc["consequences"] == {"Ship now": "Reuses cache", "Hold": None}
     assert dc["tables"] == dm["tables"] and dc["page_url"] is None
+
+
+def test_card_and_page_keep_pictures_frames_and_link_targets_as_inert_data(tmp_path: Path) -> None:
+    t = lambda xs: {"~t": xs}
+    visual = {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  a --> b", "caption": "A feeds B"}
+    card = {"title": "Pick?", "blocks": t([
+        {"kind": "text", "text": "See {https://example.test/n|the notes} and {dec-2|the other call}.", "raw": "SECRET-BLK"},
+        visual, {"kind": "code", "text": "SECRET-CODE"},
+        {"kind": "options", "options": t([{"label": "A", "cost": "1 s", "raw": "SECRET-OPT"}, {"label": "B"}]), "recommended": "A", "reason": "Fast"},
+    ])}
+    arch = {"arch": 1, "name": "N", "nodes": t([{"id": "x", "kind": "worker", "name": "X"}]), "edges": t([])}
+    custom = {"kind": "custom", "html": "<b>hi</b>", "css": "b{}", "code": "document.title='x'", "height": 120}
+    page = {"title": "Pick?", "about": "dec-1", "head": {"summary": "A wins; {task-9|the build} waits."}, "blocks": t([
+        {"kind": "diagram", "title": "Today", "arch": arch}, custom,
+        {"kind": "image", "src": "https://example.test/x.png", "alt": "X", "caption": "Cap"},
+    ])}
+    _, drives = snapshot(_seed(tmp_path / "v.db", 5, [
+        ("ask-1", "Ask", {"title": "Drive", "kinds": {"w": {}}}),
+        ("dec-1", "Decision", {"ask": "ask-1", "doc": card}), ("page-dec-1", "Page", page),
+        ("dec-2", "Decision", {"ask": "ask-1", "answer": "B", "doc": card}), ("page-dec-2", "Page", page),
+    ]))
+    dec = drives[0]["decisions"][0]
+    assert "SECRET" not in json.dumps(drives)
+    assert dec["card_blocks"] == [
+        {"kind": "text", "text": "See {https://example.test/n|the notes} and {dec-2|the other call}."}, visual,
+        {"kind": "options", "options": [{"label": "A", "cost": "1 s"}, {"label": "B"}], "recommended": "A", "reason": "Fast"},
+    ]
+    assert dec["page_blocks"] == [
+        {"kind": "diagram", "title": "Today", "arch": {**arch, "nodes": [{"id": "x", "kind": "worker", "name": "X"}], "edges": []}},
+        custom, {"kind": "image", "src": "https://example.test/x.png", "alt": "X", "caption": "Cap"},
+    ]
+    assert dec["story"] == "A wins; {task-9|the build} waits." and dec["page_url"] == "/api/pages/page-dec-1"
+    assert dec["links"] == {"https://example.test/n": "https://example.test/n", "dec-2": "/api/pages/page-dec-2", "task-9": None}
