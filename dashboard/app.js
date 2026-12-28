@@ -45,6 +45,11 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     driveAbort: null,
     pageFetchSeq: 0,
     pageAbort: null,
+    stream: null,
+    streamDriveId: null,
+    streamSawSnapshot: false,
+    streamLastEventId: "",
+    streamPendingDriveId: null,
   };
 
   // Content-addressed immutable page payloads keyed only by page_content_url;
@@ -195,8 +200,13 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
   function finishSubmit(payload) {
     if (state.inFlightSubmit !== payload) return;
+    const pendingDriveId = state.streamPendingDriveId;
+    state.streamPendingDriveId = null;
     state.inFlightSubmit = null;
     render();
+    if (pendingDriveId && pendingDriveId === state.selectedDriveId) {
+      invalidateSelectedDrive(pendingDriveId);
+    }
   }
 
   const dateTimeFormat = new Intl.DateTimeFormat("en-US", {
@@ -821,6 +831,63 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return true;
   }
 
+  function sameDecision(a, b) {
+    return Boolean(a && b) && JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function closeDriveStream() {
+    if (state.stream) state.stream.close();
+    state.stream = null;
+    state.streamDriveId = null;
+    state.streamSawSnapshot = false;
+    state.streamLastEventId = "";
+    state.streamPendingDriveId = null;
+  }
+
+  function invalidateSelectedDrive(driveId) {
+    if (!driveId || driveId !== state.selectedDriveId) return;
+    if (state.inFlightSubmit) {
+      state.streamPendingDriveId = driveId;
+      return;
+    }
+    fetchDrive(driveId, { preserveOrder: true, preserveScroll: true, preserveNotice: false, fromStream: true });
+  }
+
+  function connectDriveStream(driveId) {
+    if (state.stream && state.streamDriveId === driveId && state.stream.readyState !== EventSource.CLOSED) {
+      return;
+    }
+    closeDriveStream();
+    if (!driveId || typeof EventSource !== "function") return;
+    const source = new EventSource(`/stream?drive=${encodeURIComponent(driveId)}`);
+    state.stream = source;
+    state.streamDriveId = driveId;
+    source.addEventListener("message", (ev) => {
+      if (state.stream !== source || state.selectedDriveId !== driveId) return;
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch (_) {
+        return;
+      }
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+      const prevId = state.streamLastEventId;
+      const nextId = typeof ev.lastEventId === "string" && ev.lastEventId ? ev.lastEventId : "";
+      if (nextId) state.streamLastEventId = nextId;
+      if ("history" in msg) {
+        const wasOpen = state.streamSawSnapshot;
+        state.streamSawSnapshot = true;
+        if (wasOpen && (!prevId || !nextId || nextId !== prevId || (Array.isArray(msg.history) && msg.history.length > 0))) {
+          invalidateSelectedDrive(driveId);
+        }
+        return;
+      }
+      if (msg.view && typeof msg.view === "object" && !Array.isArray(msg.view) && Object.keys(msg.view).length > 0) {
+        invalidateSelectedDrive(driveId);
+      }
+    });
+  }
+
   async function fetchJson(url, options) {
     const res = await fetch(url, {
       cache: "no-store",
@@ -878,6 +945,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     );
 
     if (state.drives.length === 0) {
+      closeDriveStream();
       state.selectedDriveId = null;
       state.driveData = null;
       state.selectedDecisionId = null;
@@ -928,12 +996,19 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     state.notice = null;
     render();
 
+    connectDriveStream(driveId);
     await fetchDrive(driveId, { preserveOrder: false, preserveScroll: false, preserveNotice: false });
   }
 
   async function fetchDrive(
     driveId,
-    { preserveOrder = true, preserveScroll = true, preserveNotice = false, keepDecisionId = null } = {}
+    {
+      preserveOrder = true,
+      preserveScroll = true,
+      preserveNotice = false,
+      keepDecisionId = null,
+      fromStream = false,
+    } = {}
   ) {
     if (!driveId) return;
 
@@ -945,6 +1020,8 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     const seq = ++state.driveFetchSeq;
     const prevScrollY = preserveScroll ? window.scrollY : 0;
     const prevDecision = getSelectedDecision();
+    const hadDriveError = Boolean(state.driveError);
+    const wasDriveLoading = state.driveLoading;
 
     let result;
     try {
@@ -954,6 +1031,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (seq !== state.driveFetchSeq || driveId !== state.selectedDriveId) return;
+      if (fromStream && state.driveData) return;
       state.driveLoading = false;
       if (!preserveNotice) {
         state.pendingRetry = null;
@@ -965,13 +1043,13 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     if (seq !== state.driveFetchSeq || driveId !== state.selectedDriveId) return;
-    state.driveLoading = false;
-    if (!preserveNotice) {
-      state.pendingRetry = null;
-      state.notice = null;
-    }
-
     if (!result.ok || !result.data || typeof result.data !== "object") {
+      if (fromStream && state.driveData) return;
+      state.driveLoading = false;
+      if (!preserveNotice) {
+        state.pendingRetry = null;
+        state.notice = null;
+      }
       state.driveError =
         result.status === 404
           ? "This drive was not found in the preview."
@@ -980,6 +1058,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       return;
     }
 
+    state.driveLoading = false;
     const rawDecisions = Array.isArray(result.data.decisions) ? result.data.decisions : [];
     const { ordered, order } = stabilizeOrder(rawDecisions, preserveOrder ? state.rowOrder : []);
     const hasPastList = Array.isArray(result.data.past_decisions);
@@ -990,11 +1069,41 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     state.driveData = { ...result.data, decisions: ordered, past_decisions: pastDecisions };
     state.rowOrder = order;
 
+    const summary = state.drives.find((d) => d.id === driveId);
+    if (summary) {
+      summary.waiting = ordered.length;
+      if (typeof result.data.name === "string" && result.data.name) summary.name = result.data.name;
+      if (typeof result.data.state === "string") summary.state = result.data.state;
+      if (typeof result.data.active === "boolean") summary.active = result.data.active;
+    }
+
     const retained =
       state.retainedAnswer && state.retainedAnswer.drive === driveId ? state.retainedAnswer : null;
     const targetId = keepDecisionId || state.selectedDecisionId;
     const stillPresent = targetId ? ordered.find((d) => d.id === targetId) : null;
     let stayedOnSameDecision = false;
+
+    if (
+      !retained &&
+      fromStream &&
+      !hadDriveError &&
+      !wasDriveLoading &&
+      prevDecision &&
+      stillPresent &&
+      prevDecision.id === stillPresent.id &&
+      sameDecision(prevDecision, stillPresent)
+    ) {
+      state.selectedDecisionId = stillPresent.id;
+      renderHeader();
+      renderWaitingList();
+      renderContextCard();
+      return;
+    }
+
+    if (!preserveNotice && !fromStream) {
+      state.pendingRetry = null;
+      state.notice = null;
+    }
 
     if (retained) {
       const reopened = ordered.find((d) => d.id === retained.id) || null;
@@ -1004,19 +1113,32 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         stayedOnSameDecision = true;
       } else {
         const pastMatch = hasPastList ? pastDecisions.find((p) => p.id === retained.id) || null : null;
-        if (pastMatch) {
-          state.retainedAnswer = {
-            ...retained,
-            title: pastMatch.title || retained.title,
-            label: pastMatch.answer || retained.label,
-            answer_seq: pastMatch.answer_seq ?? retained.answer_seq,
-            undo_until: pastMatch.undo_until,
-          };
-        } else if (hasPastList) {
-          state.retainedAnswer = { ...retained, undo_until: null };
-        }
+        const nextRetained = pastMatch
+          ? {
+              ...retained,
+              title: pastMatch.title || retained.title,
+              label: pastMatch.answer || retained.label,
+              answer_seq: pastMatch.answer_seq ?? retained.answer_seq,
+              undo_until: pastMatch.undo_until,
+            }
+          : hasPastList
+            ? { ...retained, undo_until: null }
+            : retained;
+        const retainedUnchanged =
+          nextRetained.title === retained.title &&
+          nextRetained.label === retained.label &&
+          nextRetained.answer_seq === retained.answer_seq &&
+          nextRetained.undo_until === retained.undo_until &&
+          canUndoRetained(nextRetained) === canUndoRetained(retained);
+        state.retainedAnswer = nextRetained;
         state.selectedDecisionId = retained.id;
         stayedOnSameDecision = true;
+        if (fromStream && !hadDriveError && !wasDriveLoading && retainedUnchanged) {
+          renderHeader();
+          renderWaitingList();
+          renderContextCard();
+          return;
+        }
       }
     } else if (stillPresent) {
       state.selectedDecisionId = stillPresent.id;
@@ -1029,6 +1151,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           prevDecision.title !== stillPresent.title ||
           !sameOptions(prevDecision.options, stillPresent.options))
       ) {
+        state.pendingRetry = null;
         state.notice = {
           kind: "updated",
           text: "This decision updated on refresh — review the latest choices before answering.",
@@ -1036,6 +1159,13 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       }
     } else if (ordered.length > 0) {
       state.selectedDecisionId = pickOldestKnownDecisionId(ordered);
+      if (fromStream) {
+        if (state.pendingRetry && state.pendingRetry.payload.id !== state.selectedDecisionId) {
+          state.pendingRetry = null;
+          if (state.notice && state.notice.kind === "error") state.notice = null;
+        }
+        if (state.notice && state.notice.kind === "updated") state.notice = null;
+      }
     } else {
       const recentUndoable = pickRecentUndoablePast(pastDecisions);
       if (recentUndoable) {
@@ -1053,10 +1183,17 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       } else {
         state.selectedDecisionId = null;
       }
+      if (fromStream) {
+        if (state.pendingRetry && state.pendingRetry.payload.id !== state.selectedDecisionId) {
+          state.pendingRetry = null;
+          if (state.notice && state.notice.kind === "error") state.notice = null;
+        }
+        if (state.notice && state.notice.kind === "updated") state.notice = null;
+      }
     }
 
     render();
-    ensureSelectedPageContent(getSelectedDecision());
+    ensureSelectedPageContent(getRetainedAnswer()?.decision || getSelectedDecision());
 
     if (preserveScroll && stayedOnSameDecision) {
       window.scrollTo(0, prevScrollY);
@@ -1217,6 +1354,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           option_id: result.data.option_id,
           label: serverLabel,
         };
+        state.streamPendingDriveId = null;
         render();
         scrollReceiptIntoView();
         await refreshCurrentDrive(payload.drive, {
@@ -1250,6 +1388,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
             ? "That request conflicted with a different answer. Refreshed — please review and choose again."
             : "This decision changed before your answer was saved. Latest version loaded — please choose again.",
       };
+      state.streamPendingDriveId = null;
       render();
       await refreshCurrentDrive(payload.drive, {
         preserveNotice: true,
@@ -1266,6 +1405,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         kind: "missing",
         text: "This decision is no longer waiting or could not be found. Drive refreshed.",
       };
+      state.streamPendingDriveId = null;
       render();
       await refreshCurrentDrive(payload.drive, {
         preserveNotice: true,
@@ -1362,6 +1502,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
             ? `Undid “${prevLabel}” for “${title}” — choose again.`
             : `Undid answer for “${title}” — choose again.`,
         };
+        state.streamPendingDriveId = null;
         render();
         await refreshCurrentDrive(flight.drive, {
           preserveNotice: true,
@@ -1420,6 +1561,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
             : `Undo is no longer available for “${title}”. Refreshed.`,
         };
       }
+      state.streamPendingDriveId = null;
       render();
       await refreshCurrentDrive(flight.drive, {
         preserveNotice: true,
@@ -1444,6 +1586,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         kind: "error",
         text: `Undo was rejected (HTTP ${result.status}). Drive refreshed.`,
       };
+      state.streamPendingDriveId = null;
       render();
       await refreshCurrentDrive(flight.drive, {
         preserveNotice: true,
@@ -2350,6 +2493,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     if (!state.selectedDriveId) {
       loadDrivesList({ selectIfEmpty: true });
     } else {
+      connectDriveStream(state.selectedDriveId);
       refreshCurrentDrive(state.selectedDriveId, { preserveNotice: false });
     }
   });
@@ -2441,6 +2585,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
   async function loadApproval(drive, lane, id, notice = "", token = "") {
     const seq = ++approvalSeq;
+    closeDriveStream();
     if (state.driveAbort) {
       state.driveAbort.abort();
       state.driveAbort = null;
@@ -2533,6 +2678,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     loadDrivesList({ selectIfEmpty: true, preferredDriveId: requestedDrive });
   }
 
+  window.addEventListener("pagehide", closeDriveStream);
   window.addEventListener("hashchange", applyRoute);
   applyRoute();
 })();

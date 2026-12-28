@@ -12,7 +12,9 @@ import mimetypes
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
+import socket
 import threading
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -296,10 +298,14 @@ class SyntheticStore:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.answer_token = f"synthetic-answer-{secrets.token_hex(16)}"
+        self.stream_subs: list[dict] = []
         self.reset()
 
     def reset(self) -> None:
         with self.lock:
+            for sub in self.stream_subs:
+                sub["closed"] = True
+                sub["event"].set()
             self.items = _initial_drives()
             self.calls: list[dict[str, str]] = []
             self.acts: list[dict] = []
@@ -317,6 +323,65 @@ class SyntheticStore:
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
             self.approval_token: str | None = None
+            self.stream_seq: dict[str, int] = {}
+            self.stream_history: dict[str, list[dict]] = {}
+            self.stream_requests: list[dict] = []
+            self.stream_subs = []
+
+    def subscribe_stream(self, drive_id: str, after: int) -> tuple[dict, bytes] | None:
+        with self.lock:
+            item = self.items.get(drive_id)
+            if item is None:
+                return None
+            seq = self.stream_seq.setdefault(drive_id, 1)
+            self.stream_requests.append({"drive": drive_id, "last_event_id": after})
+            hist = [m for m in self.stream_history.get(drive_id, []) if m["seq"] > after]
+            snap = {
+                "view": {"drive": drive_id, "decisions": {d["id"]: d for d in item["decisions"]}},
+                "assets": "synthetic",
+                "history": hist,
+                "more": None,
+                "since": after,
+                "range": {"from": None, "to": None, "complete": True},
+            }
+            raw = f"retry: 100\nid: {seq}\ndata: {json.dumps(snap, separators=(',', ':'))}\n\n".encode("utf-8")
+            sub = {"drive": drive_id, "event": threading.Event(), "queue": [], "closed": False}
+            self.stream_subs.append(sub)
+            return sub, raw
+
+    def unsubscribe_stream(self, sub: dict) -> None:
+        with self.lock:
+            sub["closed"] = True
+            if sub in self.stream_subs:
+                self.stream_subs.remove(sub)
+
+    def _emit_stream_locked(self, drive_id: str, view_delta: dict) -> int:
+        seq = self.stream_seq.get(drive_id, 1) + 1
+        self.stream_seq[drive_id] = seq
+        moment = {"seq": seq, "kind": "changed", "subject": drive_id, "at": 1700020000 + seq}
+        self.stream_history.setdefault(drive_id, []).append(moment)
+        payload = {"seq": seq, "view": view_delta, "news": [], "moments": [moment]}
+        raw = f"id: {seq}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
+        for sub in self.stream_subs:
+            if sub["drive"] == drive_id and not sub["closed"]:
+                sub["queue"].append(raw)
+                sub["event"].set()
+        return seq
+
+    def emit_stream(self, drive_id: str, view_delta: dict) -> int:
+        with self.lock:
+            return self._emit_stream_locked(drive_id, view_delta)
+
+    def close_streams(self, drive_id: str | None = None) -> None:
+        with self.lock:
+            for sub in list(self.stream_subs):
+                if drive_id is None or sub["drive"] == drive_id:
+                    sub["closed"] = True
+                    sub["event"].set()
+
+    def active_stream_drives(self) -> list[str]:
+        with self.lock:
+            return [sub["drive"] for sub in self.stream_subs if not sub["closed"]]
 
     def drives(self) -> list[dict]:
         with self.lock:
@@ -419,6 +484,7 @@ class SyntheticStore:
                 "label": stored_label,
             }
             self.receipts[body["request_id"]] = (dict(body), res)
+            self._emit_stream_locked(body["drive"], {"decisions": {body["id"]: None}})
             return 200, res
 
     def act(self, body: dict) -> tuple[int, dict]:
@@ -537,6 +603,47 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             if self.headers.get_all("X-CCU-Token"):
                 self._send_json(400, {"error": "unexpected_token_header"})
                 return
+            if path == "/stream":
+                qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                drive_id = qs["drive"][0] if "drive" in qs else ""
+                if not drive_id:
+                    self._send_json(400, {"error": "drive id is required"})
+                    return
+                after = int(self.headers.get("Last-Event-ID") or 0)
+                subscribed = store.subscribe_stream(drive_id, after)
+                if subscribed is None:
+                    self._send_json(404, {"error": f"unknown drive {drive_id}"})
+                    return
+                sub, snap = subscribed
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(snap)
+                    self.wfile.flush()
+                    while True:
+                        sub["event"].wait(0.05)
+                        sub["event"].clear()
+                        with store.lock:
+                            chunks = list(sub["queue"])
+                            sub["queue"].clear()
+                            closed = sub["closed"]
+                        for chunk in chunks:
+                            self.wfile.write(chunk)
+                        if chunks:
+                            self.wfile.flush()
+                        if closed:
+                            break
+                        rlist, _, _ = select.select([self.connection], [], [], 0)
+                        if rlist and not self.connection.recv(1, socket.MSG_PEEK):
+                            break
+                except OSError:
+                    pass
+                finally:
+                    store.unsubscribe_stream(sub)
+                return
             if path == "/api/drives":
                 self._send_json(200, {"drives": store.drives()})
                 return
@@ -646,7 +753,9 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             status, payload = store.answer(body)
             self._send_json(status, payload)
 
-    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    return server
 
 
 def _assert_layout_and_banner(page) -> None:
@@ -837,7 +946,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     page = ctx.new_page()
     bad_requests, page_errors = _attach_guards(page, origin)
 
-    page.goto(f"{origin}/", wait_until="networkidle")
+    page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title").wait_for(state="visible", timeout=5000)
     _assert_layout_and_banner(page)
 
@@ -1061,7 +1170,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     page = ctx.new_page()
     bad_requests, page_errors = _attach_guards(page, origin)
 
-    page.goto(f"{origin}/", wait_until="networkidle")
+    page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title").wait_for(state="visible", timeout=5000)
     _assert_layout_and_banner(page)
     assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
@@ -1165,7 +1274,8 @@ def _run_rapid_click_flow(browser, origin: str, store: SyntheticStore) -> None:
 
     for delay_s in (0.15, 0.30):
         store.reset()
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
+        page.locator(".decision-title").wait_for(state="visible", timeout=5000)
         _switch_drive(page, "harbor")
         page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
         box = page.locator(".option-btn[data-choice='Cap at 5']").bounding_box()
@@ -1187,7 +1297,8 @@ def _run_rapid_click_flow(browser, origin: str, store: SyntheticStore) -> None:
         assert len(store.calls) == 2 and store.calls[1]["id"] == "h-newer"
 
     store.reset()
-    page.goto(f"{origin}/", wait_until="networkidle")
+    page.goto(f"{origin}/", wait_until="load")
+    page.locator(".decision-title").wait_for(state="visible", timeout=5000)
     _switch_drive(page, "harbor")
     page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
     store.drive_delays_s["harbor"] = 0.25
@@ -1296,7 +1407,7 @@ def _run_drive_summary_flow(
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
 
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
         page.locator(".decision-blockers").wait_for(state="visible", timeout=5000)
         _assert_layout_and_banner(page)
         assert "Outside drives" not in page.locator("body").inner_text()
@@ -1426,7 +1537,7 @@ def _run_work_history_flow(
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
 
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
         page.locator(".past-decisions-group").wait_for(state="visible", timeout=5000)
         _assert_layout_and_banner(page)
 
@@ -1677,7 +1788,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
 
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
         page.locator(".decision-title").wait_for(state="visible", timeout=5000)
 
         # Direct module contract: renderBlocks(blocks) returns a DocumentFragment in order
@@ -2056,7 +2167,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         bad_requests, page_errors = _attach_guards(page, origin)
         csp_blocked: list[str] = []
         page.on("requestfailed", lambda r: r.failure == "csp" and csp_blocked.append(f"cross-origin: {r.url}"))
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
         page.locator(".decision-title").wait_for(state="visible", timeout=5000)
         _switch_drive(page, "native")
         page.locator(".decision-title", has_text="Where should synthetic run logs live?").wait_for(timeout=5000)
@@ -2273,7 +2384,7 @@ def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
         ),
     )
 
-    page.goto(f"{origin}/", wait_until="networkidle")
+    page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title").wait_for(state="visible", timeout=5000)
     with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/native") as drv_resp_info:
         _switch_drive(page, "native")
@@ -2338,7 +2449,7 @@ def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
     with store.lock:
         store.page_delays_s[page_url] = 0.25
     try:
-        page2.goto(f"{origin}/", wait_until="networkidle")
+        page2.goto(f"{origin}/", wait_until="load")
         _switch_drive(page2, "native")
         page2.locator(".waiting-item[data-decision-id='n-card']").wait_for(state="visible", timeout=5000)
         page2.locator(".waiting-item[data-decision-id='n-card']").click()
@@ -2416,7 +2527,7 @@ def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
     page = ctx.new_page()
     bad_requests, page_errors = _attach_guards(page, origin)
 
-    page.goto(f"{origin}/", wait_until="networkidle")
+    page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title", has_text="Pick synthetic lane route?").wait_for(timeout=5000)
 
     # Case 1: reordered options + mutated DOM label still post exact bound option_id only (no token in URL/body)
@@ -2514,7 +2625,7 @@ def _run_undo_flow(browser, origin: str, store: SyntheticStore) -> None:
     page = ctx.new_page()
     bad_requests, page_errors = _attach_guards(page, origin)
 
-    page.goto(f"{origin}/", wait_until="networkidle")
+    page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title", has_text="Keep synthetic cache warm?").wait_for(timeout=5000)
 
     # Answer stays in place with stored label + Undo, and survives selected-drive refresh
@@ -2759,7 +2870,7 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
 
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
         page.locator(".decision-title", has_text="Choose synthetic batch billing tier").wait_for(timeout=5000)
         page.wait_for_function(
             "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
@@ -2994,7 +3105,7 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         assert token_requests == [("POST", approve_api)] * 4, token_requests
 
         page.goto("about:blank")
-        page.goto(f"{origin}/", wait_until="networkidle")
+        page.goto(f"{origin}/", wait_until="load")
         assert page.evaluate("'__ccuTestApprovalToken' in window") is False
         page.locator(".option-btn[data-choice='US-West']").click()
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
@@ -3002,6 +3113,176 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         assert token_requests == [("POST", approve_api)] * 4, token_requests
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         auth_ctx.close()
+
+
+def _wait_until(predicate, *, timeout: float = 5.0, label: str = "condition") -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for {label}")
+
+
+def _run_stream_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """SSE /stream?drive=<encoded>: live invalidation of selected detail only, drive switch, trial preservation, update guard, Last-Event-ID."""
+    store.reset()
+    with store.lock:
+        store.items["orbiter"]["decisions"] = [_synthetic_blocks_decision()]
+        store.items["orbiter"]["waiting"] = 1
+        store.items["drive:two"] = {
+            "id": "drive:two",
+            "name": "Drive Two",
+            "waiting": 0,
+            "active": True,
+            "state": "idle",
+            "position": 1,
+            "decisions": [],
+            "counts": {},
+            "running": [],
+            "spend": None,
+        }
+
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+    api_gets: list[str] = []
+    page.on(
+        "request",
+        lambda r: r.method == "GET"
+        and urlsplit(r.url).path.startswith("/api/drives")
+        and api_gets.append(urlsplit(r.url).path),
+    )
+
+    page.goto(f"{origin}/", wait_until="load")
+    page.locator(".decision-title", has_text="Compare synthetic cache layouts").wait_for(timeout=5000)
+    page.wait_for_function(
+        "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+        timeout=5000,
+    )
+    _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="orbiter stream")
+    assert store.stream_requests == [{"drive": "orbiter", "last_event_id": 0}], store.stream_requests
+    assert api_gets == ["/api/drives", "/api/drives/orbiter"], api_gets
+    time.sleep(0.25)
+    assert api_gets == ["/api/drives", "/api/drives/orbiter"], f"Unexpected polling: {api_gets}"
+
+    # Interact with trial iframe, then emit a real change unrelated to the selected decision -> trial state stays intact
+    frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+    frame.locator("#bump").click()
+    frame.locator("#bump").click()
+    assert frame.locator("#out").inner_text() == "bursts: 2"
+
+    api_gets.clear()
+    with store.lock:
+        store.items["orbiter"]["decisions"].append(
+            {
+                "id": "b-second",
+                "title": "Confirm synthetic shard quota",
+                "explanation": "",
+                "reason": "",
+                "tables": [],
+                "consequences": {},
+                "page_url": None,
+                "since": 1700018000,
+                "options": [_opt("opt-q-low", "Keep low"), _opt("opt-q-high", "Raise cap")],
+                "recommended": None,
+                "blocking": None,
+                "bundle": None,
+                "revision": "rev-b-sec-1",
+            }
+        )
+        store.items["orbiter"]["waiting"] = 2
+        store.items["orbiter"]["running"] = [{"id": "w2", "title": "Replay shard metrics"}]
+    store.emit_stream("orbiter", {"decisions": {"b-second": {"id": "b-second"}}})
+
+    page.locator(".waiting-item[data-decision-id='b-second']").wait_for(state="visible", timeout=5000)
+    assert page.locator("#waiting-count").inner_text() == "2"
+    assert "Replay shard metrics" in page.locator("#context-card").inner_text()
+    assert api_gets == ["/api/drives/orbiter"], f"Expected selected detail fetch only: {api_gets}"
+    assert frame.locator("#out").inner_text() == "bursts: 2", "Unrelated drive change must preserve trial state"
+
+    # Real change updating the selected decision itself triggers update guard notice without Refresh
+    api_gets.clear()
+    with store.lock:
+        sel = store.items["orbiter"]["decisions"][0]
+        sel["revision"] = "rev-b2"
+        sel["options"].append(_opt("opt-hybrid", "Hybrid"))
+    store.emit_stream("orbiter", {"decisions": {"b-interactive": {"revision": "rev-b2"}}})
+
+    page.locator(".option-btn[data-option-id='opt-hybrid']").wait_for(state="visible", timeout=5000)
+    page.locator("#status-banner[data-kind='updated']").wait_for(state="visible", timeout=5000)
+    assert api_gets == ["/api/drives/orbiter"], api_gets
+
+    # Switch drive: previous subscription closes, new URL-encoded subscription opens, old-drive events ignored
+    _switch_drive(page, "drive:two")
+    page.locator("#drive-name", has_text="Drive Two").wait_for(timeout=5000)
+    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    _wait_until(lambda: store.active_stream_drives() == ["drive:two"], label="drive:two stream switch")
+    assert store.stream_requests[-1] == {"drive": "drive:two", "last_event_id": 0}, store.stream_requests
+
+    api_gets.clear()
+    store.emit_stream("orbiter", {"decisions": {"b-third": {"id": "b-third"}}})
+    time.sleep(0.2)
+    assert api_gets == [], f"Old drive change must not invalidate switched drive: {api_gets}"
+
+    with store.lock:
+        store.items["drive:two"]["decisions"].append(
+            {
+                "id": "d2-live",
+                "title": "Approve second drive rollout",
+                "explanation": "",
+                "reason": "",
+                "tables": [],
+                "consequences": {},
+                "page_url": None,
+                "since": 1700019000,
+                "options": [_opt("opt-go", "Go"), _opt("opt-wait", "Wait")],
+                "recommended": "Go",
+                "blocking": None,
+                "bundle": None,
+                "revision": "rev-d2-1",
+            }
+        )
+        store.items["drive:two"]["waiting"] = 1
+    store.emit_stream("drive:two", {"decisions": {"d2-live": {"id": "d2-live"}}})
+
+    page.locator(".decision-title", has_text="Approve second drive rollout").wait_for(timeout=5000)
+    assert api_gets == ["/api/drives/drive%3Atwo"], api_gets
+
+    # Last-Event-ID reconnect: drop stream, change drive while disconnected, verify automatic catch-up
+    with store.lock:
+        last_seq = store.stream_seq["drive:two"]
+        req_before = len(store.stream_requests)
+    api_gets.clear()
+    store.close_streams("drive:two")
+    with store.lock:
+        store.items["drive:two"]["decisions"].append(
+            {
+                "id": "d2-reconnect",
+                "title": "Confirm reconnect catch-up",
+                "explanation": "",
+                "reason": "",
+                "tables": [],
+                "consequences": {},
+                "page_url": None,
+                "since": 1700019500,
+                "options": [_opt("opt-ok", "Confirm")],
+                "recommended": None,
+                "blocking": None,
+                "bundle": None,
+                "revision": "rev-d2-2",
+            }
+        )
+        store.items["drive:two"]["waiting"] = 2
+    store.emit_stream("drive:two", {"decisions": {"d2-reconnect": {"id": "d2-reconnect"}}})
+
+    page.locator(".waiting-item[data-decision-id='d2-reconnect']").wait_for(state="visible", timeout=5000)
+    _wait_until(lambda: len(store.stream_requests) > req_before, label="SSE reconnect")
+    assert store.stream_requests[-1] == {"drive": "drive:two", "last_event_id": last_seq}, store.stream_requests
+    assert api_gets == ["/api/drives/drive%3Atwo"], api_gets
+
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
 
 
 MILESTONES = {
@@ -3075,6 +3356,7 @@ def main() -> int:
                 _run_undo_flow(browser, origin, store)
                 _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
+                _run_stream_flow(browser, origin, store)
                 if args.timing:
                     store.reset()
                     with store.lock:
@@ -3085,6 +3367,7 @@ def main() -> int:
             finally:
                 browser.close()
     finally:
+        store.close_streams()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
