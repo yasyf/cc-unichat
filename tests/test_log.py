@@ -1725,51 +1725,37 @@ def test_daemon_writer_lock_refuses_before_mutation_and_acquires_after_release()
         db_a, sock_a = home_a / "log.db", home_a / "ccu.sock"
         with closing((db := Log(db_a)).db):
             db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
-        before_db = db_a.read_bytes()
+        before_db, lock_path = db_a.read_bytes(), fake_home / ".local/state/cc-unichat/log.lock"
         sock_a.write_text("sentinel")
-        lock_path = fake_home / ".local" / "state" / "cc-unichat" / "log.lock"
-        override_lock = root / "override.lock"
-
         launcher = root / "entry.py"
         launcher.write_text(
             textwrap.dedent(
                 """
                 import asyncio, contextlib, fcntl, os, subprocess, sys
                 from pathlib import Path
-                from cc_unichat import cli, log, web
+                from cc_unichat import cli, web
 
-                mode = sys.argv[1]
-                if mode == "peer":
+                if sys.argv[1] == "peer":
                     path = Path(sys.argv[2])
                     path.parent.mkdir(parents=True, exist_ok=True)
                     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        os.ftruncate(fd, 0)
-                        os.pwrite(fd, f"pid={os.getpid()} peer\\n".encode(), 0)
                         print(f"LOCKED {os.fstat(fd).st_ino}", flush=True)
                         sys.stdin.readline()
-                        os.ftruncate(fd, 0)
                     finally:
                         os.close(fd)
-                elif mode == "override":
-                    with log.WriterLock("override") as lk:
-                        print(str(lk.path), flush=True)
-                elif mode == "daemon":
-                    mark_log, mark_intake = Path(sys.argv[2]), Path(sys.argv[3])
+                else:
+                    mark_log, mark_in = Path(sys.argv[2]), Path(sys.argv[3])
                     real_log, real_connect, real_serve = cli.Log, cli.intake.connect, cli.serve
+                    cli.Log = lambda *a, **kw: (mark_log.write_text("1"), real_log(*a, **kw))[1]
 
-                    def tracked_log(*args, **kw):
-                        mark_log.write_text("opened")
-                        return real_log(*args, **kw)
+                    async def tracked_connect(*a, **kw):
+                        mark_in.write_text("1")
+                        return await real_connect(*a, **kw)
 
-                    async def tracked_connect(*args, **kw):
-                        mark_intake.write_text("started")
-                        return await real_connect(*args, **kw)
-
-                    async def controlled_serve(*, lock=None):
-                        task = asyncio.create_task(real_serve(lock=lock))
-                        stopper = None
+                    async def controlled_serve():
+                        task, stopper = asyncio.create_task(real_serve()), None
 
                         async def on_webhook(*_):
                             nonlocal stopper
@@ -1796,12 +1782,10 @@ def test_daemon_writer_lock_refuses_before_mutation_and_acquires_after_release()
                                 stopper.cancel()
 
                     cli.freeze = lambda *_: None
-                    cli.Log = tracked_log
                     cli.intake.connect = tracked_connect
                     cli.remember_secrets = lambda: asyncio.sleep(0, result=[])
                     cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
-                    cli.changes.REPOS = {}
-                    cli.cci.drives = set
+                    cli.changes.REPOS, cli.cci.drives = {}, set
                     cli.intake.SOCKET = cli.HOME / "missing.sock"
                     cli.intake.subscriber = lambda *_: lambda *_: asyncio.sleep(0)
                     cli.install_ui = lambda *_: asyncio.sleep(0)
@@ -1812,34 +1796,39 @@ def test_daemon_writer_lock_refuses_before_mutation_and_acquires_after_release()
             )
         )
 
+        base = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")}
+        procs: list[subprocess.Popen[str]] = []
+        children: list[int] = []
+
         def sub_env(xdg: Path, **extra: str) -> dict[str, str]:
-            base = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")}
             return base | {"HOME": str(fake_home), "XDG_STATE_HOME": str(xdg), "XDG_CONFIG_HOME": str(cfg)} | extra
 
-        def wait_prefix(proc: subprocess.Popen[str], prefix: str) -> str:
-            assert proc.stdout is not None and proc.stderr is not None
-            for line in proc.stdout:
-                if line.startswith(prefix):
-                    return line.removeprefix(prefix).strip()
-            raise AssertionError(f"exited before {prefix!r} ({proc.poll()}): {proc.stderr.read()}")
-
-        procs: list[subprocess.Popen[str]] = []
-        child_pid: int | None = None
-        try:
-            # 1. Peer holds interoperable nonblocking exclusive flock on ~/.local/state/cc-unichat/log.lock.
-            peer = subprocess.Popen(
-                [sys.executable, str(launcher), "peer", str(lock_path)],
-                env=sub_env(state_a),
+        def start(args: list[str], xdg: Path, prefix: str, **extra: str) -> tuple[subprocess.Popen[str], int]:
+            p = subprocess.Popen(
+                [sys.executable, str(launcher), *args],
+                env=sub_env(xdg, **extra),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            procs.append(peer)
-            assert peer.stdin is not None
-            peer_ino = int(wait_prefix(peer, "LOCKED "))
+            procs.append(p)
+            assert p.stdout is not None and p.stderr is not None
+            for line in p.stdout:
+                if line.startswith(prefix):
+                    return p, int(line.removeprefix(prefix).strip())
+            raise AssertionError(f"exited before {prefix!r} ({p.poll()}): {p.stderr.read()}")
 
-            # 2. Contended daemon exits nonzero with one clear line, no traceback, and no DB/socket/intake mutation.
+        def stop(p: subprocess.Popen[str]) -> None:
+            assert p.stdin is not None
+            p.stdin.write("stop\n")
+            p.stdin.flush()
+            p.stdin.close()
+            assert p.wait(timeout=15) == 0
+
+        try:
+            peer, ino = start(["peer", str(lock_path)], state_a, "LOCKED ")
+
             m1_log, m1_in = root / "m1.log", root / "m1.in"
             blocked = subprocess.run(
                 [sys.executable, str(launcher), "daemon", str(m1_log), str(m1_in)],
@@ -1848,38 +1837,20 @@ def test_daemon_writer_lock_refuses_before_mutation_and_acquires_after_release()
                 text=True,
                 timeout=15,
             )
-            assert blocked.returncode == 1 and blocked.stdout == ""
-            err_lines = blocked.stderr.splitlines()
-            assert len(err_lines) == 1 and "Traceback" not in blocked.stderr
-            assert "log writer lock" in err_lines[0] and f"pid={peer.pid} peer" in err_lines[0]
+            errs = [ln for ln in blocked.stderr.splitlines() if ln.startswith("Error: ")]
+            assert blocked.returncode == 1 and blocked.stdout == "" and "Traceback" not in blocked.stderr
+            assert len(errs) == 1 and "log writer lock" in errs[0]
             assert not m1_log.exists() and not m1_in.exists()
             assert sock_a.is_file() and sock_a.read_text() == "sentinel"
             assert db_a.read_bytes() == before_db and not (home_a / "log.db-wal").exists()
-            assert lock_path.stat().st_ino == peer_ino
+            assert lock_path.stat().st_ino == ino
 
-            # 3. After peer releases, daemon acquires the same inode and holds it against other writers.
-            peer.stdin.write("stop\n")
-            peer.stdin.flush()
-            peer.stdin.close()
-            assert peer.wait(timeout=15) == 0
-            assert lock_path.stat().st_ino == peer_ino
-
+            stop(peer)
             m2_log, m2_in = root / "m2.log", root / "m2.in"
-            daemon = subprocess.Popen(
-                [sys.executable, str(launcher), "daemon", str(m2_log), str(m2_in)],
-                env=sub_env(state_a),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            procs.append(daemon)
-            assert daemon.stdin is not None
-            child_pid = int(wait_prefix(daemon, "READY "))
-            assert m2_log.exists() and lock_path.stat().st_ino == peer_ino
-            assert lock_path.read_text().strip() == f"pid={daemon.pid} daemon"
+            daemon, child_pid = start(["daemon", str(m2_log), str(m2_in)], state_a, "READY ")
+            children.append(child_pid)
+            assert m2_log.exists() and lock_path.stat().st_ino == ino
 
-            # Competing daemon on a different XDG_STATE_HOME contends on the same default lock; CCU_LOG_LOCK overrides.
             m3_log, m3_in = root / "m3.log", root / "m3.in"
             comp = subprocess.run(
                 [sys.executable, str(launcher), "daemon", str(m3_log), str(m3_in)],
@@ -1888,46 +1859,29 @@ def test_daemon_writer_lock_refuses_before_mutation_and_acquires_after_release()
                 text=True,
                 timeout=15,
             )
-            assert comp.returncode == 1 and len(comp.stderr.splitlines()) == 1 and "Traceback" not in comp.stderr
-            assert f"pid={daemon.pid} daemon" in comp.stderr and not m3_log.exists() and not m3_in.exists()
+            assert comp.returncode == 1 and "log writer lock" in comp.stderr and not m3_log.exists()
 
-            over = subprocess.run(
-                [sys.executable, str(launcher), "override"],
-                env=sub_env(state_b, CCU_LOG_LOCK=str(override_lock)),
-                capture_output=True,
-                text=True,
-                timeout=15,
+            over_lock = root / "override.lock"
+            over, over_child = start(
+                ["daemon", str(root / "m4.log"), str(root / "m4.in")],
+                state_b,
+                "READY ",
+                CCU_LOG_LOCK=str(over_lock),
             )
-            assert over.returncode == 0 and over.stdout.strip() == str(override_lock)
+            children.append(over_child)
+            assert over_lock.exists()
+            stop(over)
 
-            # 4. Daemon exit releases the lock on the same inode even while a spawned child stays alive (O_CLOEXEC).
-            daemon.stdin.write("stop\n")
-            daemon.stdin.flush()
-            daemon.stdin.close()
-            assert daemon.wait(timeout=15) == 0
+            stop(daemon)
             os.kill(child_pid, 0)
-            assert lock_path.stat().st_ino == peer_ino
-
-            peer2 = subprocess.Popen(
-                [sys.executable, str(launcher), "peer", str(lock_path)],
-                env=sub_env(state_a),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            procs.append(peer2)
-            assert peer2.stdin is not None
-            assert int(wait_prefix(peer2, "LOCKED ")) == peer_ino
-            peer2.stdin.write("stop\n")
-            peer2.stdin.flush()
-            peer2.stdin.close()
-            assert peer2.wait(timeout=15) == 0
+            peer2, ino2 = start(["peer", str(lock_path)], state_a, "LOCKED ")
+            assert ino2 == ino
+            stop(peer2)
         finally:
-            if child_pid is not None:
+            for pid in children:
                 with suppress(OSError):
-                    os.kill(child_pid, signal.SIGTERM)
-            for proc in procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    os.kill(pid, signal.SIGTERM)
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)

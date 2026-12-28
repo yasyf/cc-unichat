@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
-import fcntl
 import json
-import os
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -29,7 +26,6 @@ create table if not exists inbox (id integer primary key, kind text not null,
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
 SCALARS = (str, int, float, bool, type(None))
-LOCK_PATH: Path | None = None
 
 Outbox = list[tuple[str, Effect]]
 Sent = dict[str, tuple[str, dict[str, Any]]]
@@ -295,47 +291,3 @@ class Log:
 
     def drop(self, *ids: str) -> None:
         self.db.execute(f"delete from outbox where id in ({', '.join('?' * len(ids))})", ids)
-
-
-def writer_lock_path(path: Path | None = None) -> Path:
-    if path is not None:
-        return path
-    if custom := os.environ.get("CCU_LOG_LOCK"):
-        return Path(custom)
-    return LOCK_PATH or Path.home() / ".local" / "state" / "cc-unichat" / "log.lock"
-
-
-class WriterLock:
-    def __init__(self, who: str = "writer", *, path: Path | None = None) -> None:
-        self._fd: int | None = None
-        self.path = writer_lock_path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                holder = " ".join(os.pread(fd, 256, 0).decode(errors="replace").split())
-                note = f" ({holder})" if holder else ""
-                raise StateError(f"log writer lock {self.path} is held{note}; stop the active writer first") from None
-            os.ftruncate(fd, 0)
-            os.pwrite(fd, f"pid={os.getpid()} {who}\n".encode(), 0)
-        except BaseException:
-            os.close(fd)
-            raise
-        self._fd = fd
-
-    def close(self) -> None:
-        if (fd := self._fd) is not None:
-            self._fd = None
-            try:
-                with suppress(OSError):
-                    os.ftruncate(fd, 0)
-            finally:
-                os.close(fd)
-
-    def __enter__(self) -> WriterLock:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
