@@ -18,6 +18,7 @@ create table if not exists events (seq integer primary key, at real not null, ki
     subject text not null, data text not null);
 create index if not exists events_kind on events (kind);
 create index if not exists events_subject on events (subject);
+create index if not exists events_answer_req on events (json_extract(data, '$.request_id')) where kind = 'decision.answered' and json_extract(data, '$.request_id') is not null;
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
 create table if not exists state (key text primary key, value text not null);
@@ -29,6 +30,7 @@ pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, drive text not null check (drive != ''), at real not null,
     kind text not null, subject text not null, data text not null);
 create index if not exists events_drive on events (drive, seq);
+create index if not exists events_answer_req on events (drive, json_extract(data, '$.request_id')) where kind = 'decision.answered' and json_extract(data, '$.request_id') is not null;
 create table if not exists outbox (drive text not null check (drive != ''), id text primary key, kind text not null,
     data text not null);
 create table if not exists subjects (drive text not null check (drive != ''), id text not null, kind text not null,
@@ -250,6 +252,12 @@ class Log:
         q = f"select subject, at, max(seq) from events where {on}kind = ? and subject in ({marks}) group by subject, at"
         return {subject: seq for subject, at, seq in self.db.execute(q, (*d, kind, *ats)) if at == ats[subject]}
 
+    def answer_request(self, request_id: str) -> tuple[int, str, dict[str, Any]] | None:
+        on, d = self._on
+        q = f"select seq, subject, data from events where {on}kind = 'decision.answered' and json_extract(data, '$.request_id') = ? order by seq limit 1"
+        row = self.db.execute(q, (*d, request_id)).fetchone()
+        return (row[0], row[1], json.loads(row[2])) if row else None
+
     def persist(
         self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Mapping[str, Mapping[str, str]] | None = None
     ) -> None:
@@ -381,7 +389,7 @@ class DriveLog:
         return State() if loaded is None else loaded
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("events", "sent", "persist", "append", "enqueue", "queued", "pending", "drop", "page", "last_at", "seq_at"):
+        if name in ("events", "sent", "persist", "append", "enqueue", "queued", "pending", "drop", "page", "last_at", "seq_at", "answer_request"):
             return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
         raise AttributeError(name)
 

@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from . import config, context, effects, hosts, pages, prcard, spend, webhook
-from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
+from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
@@ -44,6 +44,7 @@ FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the pag
 CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
+ANSWER_FIELDS = frozenset("drive id option_id revision request_id".split())
 SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
@@ -94,9 +95,7 @@ def run_title(state: State | None, r: Subject | None) -> str | None:
     return None if state and isinstance(about, Ask) and pages.answered_card(state, about) is not None else own
 
 
-def run_row(
-    state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]], *, full: bool = True
-) -> dict[str, Any]:
+def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]], *, full: bool = True) -> dict[str, Any]:
     st, h, why_r = pages.run_status(state, r)
     aid, ftitle = about_title(state, r.id, names)
     a, extra = state.subjects.get(r.about), {}
@@ -121,11 +120,7 @@ def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, A
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 
 
-def ask_row(
-    state: State, a: Ask, summary: pages.AskSummary | None, held: Mapping[str, set[str]], names: Mapping[str, str],
-    posts: Sequence[dict[str, Any]], ask_pages: Sequence[pages.Page], tasks: Sequence[Task],
-    changes: Sequence[Change], decs: Sequence[Decision], words: dict[str, str | None] | None = None,
-) -> dict[str, Any]:
+def ask_row(state: State, a: Ask, summary: pages.AskSummary | None, held: Mapping[str, set[str]], names: Mapping[str, str], posts: Sequence[dict[str, Any]], ask_pages: Sequence[pages.Page], tasks: Sequence[Task], changes: Sequence[Change], decs: Sequence[Decision], words: dict[str, str | None] | None = None) -> dict[str, Any]:
     s = summary or pages.AskSummary("stopped" if a.stopped is not None else "done", a.stopped, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
     extra = {k: v for k, v in (("your_words", pages.owner_words(state, a, words)), ("deliverable", context.deliverable_of(a))) if v}
@@ -139,9 +134,7 @@ def ask_row(
     return row | {"tasks": [t.id for t in tasks], "changes": list(cs), "decisions": list(ds)}
 
 
-def task_row(
-    state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]], at: float, *, full: bool = True
-) -> dict[str, Any]:
+def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]], at: float, *, full: bool = True) -> dict[str, Any]:
     row = {f: getattr(t, f) for f in ("id", "ask", "lane", "rank", "open", "outcome", "role")}
     if full or t.open or not t.brief:
         row["brief"] = t.brief
@@ -149,7 +142,19 @@ def task_row(
     return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
 
 
-def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:
+def option_id(decision_id: str, label: str) -> str:
+    return f"opt-{digest([decision_id, label])[:16]}"
+
+
+def decision_options(d: Decision) -> list[dict[str, str]]:
+    return [{"id": option_id(d.id, label), "label": label} for label in pages.option_labels(d)]
+
+
+def decision_revision(d: Decision) -> str:
+    return f"rev-{digest([d.id, d.doc])[:16]}"
+
+
+def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]], *, isolated: bool = False) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
     row = {f: getattr(d, f) for f in ("id", "answered_at", "answer_seq", "closed_at", "picked", "ask", "lane")}
@@ -157,7 +162,8 @@ def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Seque
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
-    return row | closed | {"options": pages.option_labels(d)}
+    opts = {"options": decision_options(d), "revision": decision_revision(d)} if isolated else {"options": pages.option_labels(d)}
+    return row | closed | opts
 
 
 def replaced(state: State, id: str, log: Log | None) -> str:
@@ -173,7 +179,7 @@ def replaced(state: State, id: str, log: Log | None) -> str:
     return resolved if isinstance(state.subjects.get(target), Decision) and resolved in state.subjects else id
 
 
-def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+def item_row(state: State, id: str, at: float, log: Log | None = None, *, isolated: bool = False) -> dict[str, Any] | None:
     req, id = id, replaced(state, id, log)
     alias = {"alias": req} if id != req else {}
     if id == pages.COST or (isinstance(s := state.subjects.get(id), pages.Page) and not pages.withdrawn(state, s)):
@@ -185,9 +191,7 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
-        return {"kind": "ask"} | ask_row(
-            state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds
-        )
+        return {"kind": "ask"} | ask_row(state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds)
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
@@ -197,7 +201,7 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
         return {"kind": "run"} | run_row(state, s, lane_names(state), pages.produced(state))
-    row = decision_row(state, s, at, pages.posts_by(state)) if isinstance(s, Decision) else None
+    row = decision_row(state, s, at, pages.posts_by(state), isolated=isolated) if isinstance(s, Decision) else None
     return {"kind": "decision", "seq": state.seq} | row | alias if row is not None else None
 
 
@@ -264,8 +268,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     tasks = [t for t in all_tasks if t.ask in asked or (t.open and not selected and t.ask not in homes)]
     live_changes = [c for c in state.live(Change) if homes.get(c.ask or "", "") == selected]
     decisions = [
-        d
-        for d in state.of(Decision)
+        d for d in state.of(Decision)
         if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and not selected and d.ask not in homes))
         and not pages.rejected(state, d, all_posts)
     ]
@@ -275,10 +278,8 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     cost, today = spend.summary(state, at, today_all), [r for r in today_all if r.role != "judge"]
     ids, today_ids = asked | {s.id for s in (*tasks, *decisions, *live_changes)}, {r.id for r in today}
     lane_ids = (
-        {s.lane for s in (*asks, *tasks, *decisions, *live_changes) if s.lane}
-        | {p for a in asks for p in a.priorities}
-        | {lid for r in today if (lid := r.lane or spend.lane_of(state, r.id))}
-        | ({META} if not selected and META in state.subjects else set())
+        {s.lane for s in (*asks, *tasks, *decisions, *live_changes) if s.lane} | {p for a in asks for p in a.priorities}
+        | {lid for r in today if (lid := r.lane or spend.lane_of(state, r.id))} | ({META} if not selected and META in state.subjects else set())
     )
     scope = tasks if selected else [t for t in all_tasks if t.lane in lane_ids or t.id in ids]
     kept_all, absorbed = pages.units(state, [t.id for t in scope])
@@ -304,20 +305,13 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if a.about and a.wait and a.wait.until:
             busy_decs.add(a.about)
     staff = [
-        r
-        for r in state.of(Run)
-        if r.role != "judge"
-        and (
-            r.about in ids
-            or bool(r.asks & asked)
-            or r.id in today_ids
-            or (r.open and r.about in lane_ids and not r.asks)
-        )
+        r for r in state.of(Run)
+        if r.role != "judge" and (r.about in ids or bool(r.asks & asked) or r.id in today_ids or (r.open and r.about in lane_ids and not r.asks))
     ]
     ran = pages.grouped(staff, lambda r: r.lane or spend.lane_of(state, r.id))
     run_at = {lid: max(r.finished or r.started or 0.0 for r in rs) for lid, rs in ran.items()}
     queue = sorted(
-        (item(state, d, held, d.id in busy_decs, since_by.get(d.id), names) for d in decisions if d.open),
+        (item(state, d, held, d.id in busy_decs, since_by.get(d.id), names, isolated=isolated) for d in decisions if d.open),
         key=lambda i: (i["answering"], i["rank"], -i["blocks"], i["since"] or 0.0, i["id"]),
     )
     lanes, lane_at = [], {}
@@ -335,16 +329,8 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         paid = cost["by"]["lane"].get(ln.id, 0.0)
         lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts), "dollars": paid})
     projs = [
-        {
-            "name": p,
-            "key": p,
-            "lanes": [
-                {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (-lane_at.get(x[0], 0.0), x[0]))
-            ],
-        }
-        for p, d in sorted(
-            by_proj.items(), key=lambda kv: (-max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0])
-        )
+        {"name": p, "key": p, "lanes": [{"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (-lane_at.get(x[0], 0.0), x[0]))]}
+        for p, d in sorted(by_proj.items(), key=lambda kv: (-max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]))
     ]
     start = spend.bounds(at, zone)[0]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
@@ -355,11 +341,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if row["status"] in ("done", "stopped") and r.id not in today_ids and (r.finished or at) < start:
             row = {k: v for k, v in row.items() if k not in SLIM_RUN_DROPS}
         runs.append(row)
-    inc = [
-        {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
-        for a in (asks if isolated else live_asks)
-        if rank(state, a) == 0
-    ]
+    inc = [{"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]} for a in (asks if isolated else live_asks) if rank(state, a) == 0]
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     drive_title = pages.ask_heading(state, state[selected], 72) if selected else "Outside drives"
     out |= {"drive": selected, "drive_title": drive_title, "drives": drive_rows}
@@ -367,26 +349,19 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": inc}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
     all_pages = [
-        p
-        for p in state.of(pages.Page)
-        if p.about in ids
-        or p.id.removeprefix("page-") in ids
-        or (not p.id.startswith("page-dec-") and p.about in lane_ids)
-        or (not selected and p.about not in state.subjects)
+        p for p in state.of(pages.Page)
+        if p.about in ids or p.id.removeprefix("page-") in ids or (not p.id.startswith("page-dec-") and p.about in lane_ids) or (not selected and p.about not in state.subjects)
     ]
     shown_pages = [p for p in all_pages if not pages.withdrawn(state, p, all_posts)]
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     words_memo: dict[str, str | None] = {}
-    out["asks"] = {
-        a.id: ask_row(state, a, sums[a.id], held, names, posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id], words_memo)
-        for a in asks
-    }
+    out["asks"] = {a.id: ask_row(state, a, sums[a.id], held, names, posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id], words_memo) for a in asks}
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at, full=False) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
-    out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
+    out["decisions"] = {d.id: decision_row(state, d, at, all_posts, isolated=isolated) for d in decisions}
     drive_lanes = {a.lane for a in live_asks if homes[a.id] and a.lane} - lane_ids
 
     def in_drive(p: pages.Page) -> bool:
@@ -433,14 +408,7 @@ def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
     return names.get(lid, lid)
 
 
-def item(
-    state: State,
-    decision: Decision,
-    held: Mapping[str, set[str]],
-    busy: bool,
-    since: float | None,
-    names: Mapping[str, str],
-) -> dict[str, Any]:
+def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool, since: float | None, names: Mapping[str, str], *, isolated: bool = False) -> dict[str, Any]:
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
     kinds = (
         (Change, 0, "change", lambda s: s.title or s.id),
@@ -451,8 +419,7 @@ def item(
     rows = sorted(
         (n, s.id, {"id": s.id, "kind": k, "title": f(s)})
         for i in blocking(held, decision.id) - ({change.id} if change else set())
-        for cls, n, k, f in kinds
-        if isinstance(s := state.subjects.get(i), cls)
+        for cls, n, k, f in kinds if isinstance(s := state.subjects.get(i), cls)
     )
     level = rank(state, ask) if ask else (state[decision.lane].rank if decision.lane in state.subjects else 2)
     unlocks, head = [r for _, _, r in rows], change.title if change else title(decision.doc) or decision.title
@@ -461,7 +428,7 @@ def item(
     project = project_name(state, ask, names) if ask else names.get(decision.lane)
     out |= {"project": project, "change": change.id if change else None}
     out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
-    out["options"] = pages.option_labels(decision)
+    out |= {"options": decision_options(decision), "revision": decision_revision(decision)} if isolated else {"options": pages.option_labels(decision)}
     if busy:
         return out | {"why": "Being answered: it ranks lower until the reply comes back"}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []
@@ -493,14 +460,7 @@ def href(state: State, target: str) -> str:
 def news(before: State, after: State) -> list[dict[str, str]]:
     """What a push tells the owner with a browser notification: a new item waiting on them, or a reply to their ask."""
     d_new = [d for d in after.live(Decision) if not (d.id in before.subjects and before[d.id].open)]
-    told = [
-        {
-            "title": "Needs you",
-            "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
-            "href": href(after, d.id),
-        }
-        for d in d_new
-    ]
+    told = [{"title": "Needs you", "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title, "href": href(after, d.id)} for d in d_new]
     for p in after.of(Post):
         was = before.subjects.get(p.id)
         if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
@@ -587,10 +547,7 @@ def keyed(key: str, value: Any) -> dict[str, Any] | None:
 
 
 def fingerprints(view: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        k: {sk: digest(sv) for sk, sv in items.items()} if (items := keyed(k, v)) is not None else digest(v)
-        for k, v in view.items()
-    }
+    return {k: {sk: digest(sv) for sk, sv in items.items()} if (items := keyed(k, v)) is not None else digest(v) for k, v in view.items()}
 
 
 def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[str, Any]) -> dict[str, Any]:
@@ -600,9 +557,7 @@ def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[st
             continue
         if (items := keyed(k, view[k])) is not None:
             old = prev.get(k, {})
-            out[k] = {sk: items[sk] for sk, sd in d.items() if old.get(sk) != sd} | {
-                sk: None for sk in old if sk not in d
-            }
+            out[k] = {sk: items[sk] for sk, sd in d.items() if old.get(sk) != sd} | {sk: None for sk in old if sk not in d}
         else:
             out[k] = view[k]
     return out
@@ -709,11 +664,7 @@ class Web:
         hist = hist[-PAGE:]
         has_older = extra or (full and bool(dm.log.page(MOMENTS, floor, cursor, 1, index=idx)))
         more = (hist[0]["seq"] if extra else cursor) if has_older else None
-        span = {
-            "from": hist[0]["at"] if hist else None,
-            "to": hist[-1]["at"] if hist else None,
-            "complete": more is None,
-        }
+        span = {"from": hist[0]["at"] if hist else None, "to": hist[-1]["at"] if hist else None, "complete": more is None}
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, view: Mapping[str, Any], after: int = 0, daemon: Daemon | None = None, drive: str | None = None) -> bytes:
@@ -754,7 +705,7 @@ class Web:
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
             ready = all(d.ready for d in self.daemon.daemons.values()) if isinstance(self.daemon, Drives) else self.daemon.ready
             dm, err = self._dm(qdrive) if method == "GET" and (path in ("/stream", "/history") or api) else (self.daemon, b"")
-            if not ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
+            if not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu", "/box") or api):
                 if path == "/stream":
                     return
                 if method == "POST":
@@ -777,9 +728,15 @@ class Web:
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
-                    out = item_row(s, unquote(path[10:]), dm.now(), dm.log)
+                    out = item_row(s, unquote(path[10:]), dm.now(), dm.log, isolated=self.multi)
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
+            elif method == "POST" and path == "/api/answers":
+                raw_body = await reader.readexactly(int(headers.get("content-length", "0")))
+                same = bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
+                raw = None if local or not (same and signed) else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
+                owns = local or (raw is not None and json.loads(raw)["UserProfile"]["LoginName"] == self.owner)
+                _, reply = self.answer_api(raw_body, same and signed and owns)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
                 dm, err = self._dm(body.get("drive") or qdrive)
@@ -811,6 +768,43 @@ class Web:
         finally:
             writer.close()
 
+    def answer_api(self, raw: bytes, allowed: bool) -> tuple[int, bytes]:
+        def out(code: int, payload: Mapping[str, Any]) -> tuple[int, bytes]:
+            return code, response(code, json.dumps(payload).encode())
+        if not allowed:
+            return out(403, {"error": FORBIDDEN})
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError:
+            return out(400, {"error": "invalid json"})
+        if not isinstance(body, dict) or (extra := sorted(set(body) - ANSWER_FIELDS)):
+            return out(400, {"error": f"unexpected fields: {', '.join(extra)}" if isinstance(body, dict) else "invalid body"})
+        if bad := next((k for k in ("drive", "id", "option_id", "revision", "request_id") if not (isinstance(v := body.get(k), str) and v.strip())), None):
+            return out(400, {"error": f"{bad} is required"})
+        dm, err = self._dm(body["drive"])
+        if err:
+            return 404, err
+        dm.flush()
+        dm.drain()
+        dec_id, opt_id, rev, req_id = body["id"], body["option_id"], body["revision"], body["request_id"]
+        if prior := dm.log.answer_request(req_id):
+            seq_p, sub_p, dp = prior
+            dec = dm.state.subjects.get(dec_id)
+            ok = (sub_p, dp.get("option_id"), dp.get("revision")) == (dec_id, opt_id, rev) and isinstance(dec, Decision) and dec.answer_seq == seq_p and dec.answer is not None
+            return out(200, {"saved": True, "private": True, "receipt": seq_p, "option_id": opt_id, "label": dec.answer}) if ok else out(409, {"error": "request_id already used for a different answer"})
+        dec = dm.state.subjects.get(dec_id)
+        if isinstance(dec, Approval | PastQueue):
+            return out(400, {"error": "approvals require the head-bound approval path"})
+        if not isinstance(dec, Decision) or not dec.open or pages.rejected(dm.state, dec) or decision_revision(dec) != rev:
+            return out(409, {"error": STALE})
+        if (label := {o["id"]: o["label"] for o in decision_options(dec)}.get(opt_id)) is None:
+            return out(409, {"error": f"unknown option_id {opt_id}"})
+        data = {"answer": label, "source": "web", "option_id": opt_id, "revision": rev, "request_id": req_id}
+        committed = dm.submit("decision.answered", dec_id, data)[dec_id]
+        if committed.answer is None or committed.answer_seq is None:
+            return out(409, {"error": STALE})
+        return out(200, {"saved": True, "private": True, "receipt": committed.answer_seq, "option_id": opt_id, "label": committed.answer})
+
     async def act(self, body: Mapping[str, Any], allowed: bool, daemon: Daemon | None = None) -> tuple[int, bytes]:
         dm = daemon or self.daemon
         if not allowed or body.get("fromCustom"):
@@ -840,12 +834,8 @@ class Web:
         shown = fingerprints(view := project(dm.state, dm.now(), drive, about, **({"isolated": True} if self.multi else {})))
         key = drive if self.multi and drive is not None else view["drive"]
         digests, raw = [shown, shown], self.snapshot(view, after, dm, key)
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
-            + gz.compress(raw)
-            + gz.flush(zlib.Z_SYNC_FLUSH)
-        )
+        hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
+        writer.write(hdr + gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
         self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, key
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())

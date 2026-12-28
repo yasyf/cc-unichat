@@ -10,9 +10,10 @@ from typing import Any
 import pytest
 
 from cc_unichat import log, meta, web
+from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, Spent, scoped
 from tests.cases import QUESTION, YES_NO
 from tests.test_reduce import Story
@@ -296,15 +297,15 @@ def test_budget_zone_change_preserves_booked_spend_per_drive_and_rank() -> None:
     assert run_o3.held is not None and run_o3.wait == until(BUDGET)
 
 
-async def http_post(port: int, path: str, body: dict[str, Any], token: str) -> tuple[int, bytes]:
-    raw = json.dumps(body).encode()
+async def http_post(
+    port: int, path: str, body: Any, token: str | None, *, origin: str | None = None
+) -> tuple[int, bytes]:
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
-        req = (
-            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
-            f"X-CCU-Token: {token}\r\nContent-Length: {len(raw)}\r\n\r\n"
-        ).encode()
-        writer.write(req + raw)
+        orig = f"http://127.0.0.1:{port}" if origin is None else origin
+        hdr = f"Host: 127.0.0.1:{port}\r\n" + (f"Origin: {orig}\r\n" if orig else "") + (f"X-CCU-Token: {token}\r\n" if token else "")
+        writer.write(f"POST {path} HTTP/1.1\r\n{hdr}Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
         await writer.drain()
         head, _, resp = (await reader.read()).partition(b"\r\n\r\n")
         return int(head.split(b" ", 2)[1]), resp
@@ -405,5 +406,272 @@ async def test_question_receipt_correlates_across_restart_dedups_retries_and_blo
         assert delivered == [expected]
         assert da.state[dec_id].answer == "Yes" and da.state[dec_id].answer_seq == ans_seq
         assert da.log.pending("deliver_answer") == []
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+
+def _choice_doc(title: str, labels: list[str]) -> dict[str, Any]:
+    return {"title": title, "blocks": [{"kind": "options", "options": [{"label": lbl} for lbl in labels]}]}
+
+
+async def _option_env(
+    tmp_path: Path, deliver_gate: asyncio.Event | None = None
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    clock, db_path, delivered = [100.0], tmp_path / "drives.db", list[dict[str, Any]]()
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        pid = effect.data["post"]
+        return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
+
+    async def deliver(_id: str, effect: Effect, _state: State) -> None:
+        if deliver_gate is not None:
+            await deliver_gate.wait()
+        delivered.append(dict(effect.data))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    inert = ("run.follow", "run.check", "run.stop", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell", "change.read")
+    executors = {"run.start": start_run, "publish": publish, "deliver_answer": deliver, **{k: noop for k in inert}}
+
+    async def boot() -> tuple[log.DriveLog, Drives, web.Web, asyncio.Server, int]:
+        st = log.DriveLog(db_path)
+        dr = Drives(st, executors, now=lambda: clock[0], slots=PhysicalSlots(local=4, boxes=4))
+        ch = web.Web(dr)
+        srv = await asyncio.start_server(lambda r, w: ch.handle(r, w, True), "127.0.0.1", 0)
+        return st, dr, ch, srv, srv.sockets[0].getsockname()[1]
+
+    async def shutdown(st: log.DriveLog, dr: Drives, ch: web.Web, srv: asyncio.Server) -> None:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for task in list(d.running):
+                task.cancel()
+        if ch.timer is not None:
+            ch.timer.cancel()
+        srv.close()
+        st.db.close()
+
+    return boot, shutdown, delivered
+
+
+async def _read_stream(port: int, drive: str) -> dict[str, Any]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(f"GET /stream?drive={drive} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        await writer.drain()
+        return (await frames(reader))["view"]
+    finally:
+        writer.close()
+
+
+def _seed_two_drives(dr: Drives) -> tuple[Daemon, Daemon, str, str]:
+    da, db = dr.open("drive-a"), dr.open("drive-b")
+    da.submit("lane.configured", "lane-a", {"channel": "C1"})
+    da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+    db.submit("lane.configured", "lane-b", {"channel": "C2"})
+    db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}})
+    da_ask = next(a.id for a in da.state.live(Ask) if a.mail)
+    da_task = next(t.id for t in da.state.live(Task) if t.ask == da_ask)
+    run_a = next(r.id for r in da.state.live(Run) if r.about == da_task)
+    return da, db, da_ask, run_a
+
+
+@pytest.mark.anyio
+async def test_new_board_decision_options_have_stable_opaque_decision_bound_ids_and_revision(tmp_path: Path) -> None:
+    # Seed an existing stored doc directly in DriveLog with no stored option IDs.
+    pre = log.DriveLog(tmp_path / "drives.db")
+    try:
+        stored_doc = _choice_doc("Pick path?", ["Alpha", "Beta"])
+        base = State(seq=0).put(
+            Lane(id="lane-a", wait=OWNER, channel="C1", asks=frozenset({"ask-1"})),
+            Ask(id="ask-1", wait=OWNER, words="Alpha", source="C1/1.0", lane="lane-a", title="Alpha", mail="ccu-ask-1", operator="operator"),
+            Task(id="task-2", wait=OWNER, ask="ask-1", lane="lane-a", brief="w", needs={"node": "work"}),
+            Decision(id="dec-5", wait=OWNER, ask="ask-1", lane="lane-a", doc=stored_doc),
+            Decision(id="dec-6", wait=OWNER, ask="ask-1", lane="lane-a", doc=stored_doc),
+        )
+        pre.persist("drive-a", State(), base, {}, full=True)
+    finally:
+        pre.db.close()
+
+    boot, shutdown, _ = await _option_env(tmp_path)
+    st, dr, ch, srv, port = await boot()
+    try:
+        view = await _read_stream(port, "drive-a")
+        d5, d6 = view["decisions"]["dec-5"], view["decisions"]["dec-6"]
+        q5 = next(q for q in view["queue"] if q["id"] == "dec-5")
+        code, item_raw = await http_get(port, "/api/item/dec-5?drive=drive-a", {"X-CCU-Token": ch.token})
+        assert code == 200
+        item5 = json.loads(item_raw)
+        assert d5["options"] == q5["options"] == item5["options"]
+        assert d5["revision"] == q5["revision"] == item5["revision"]
+        by_lbl_5 = {o["label"]: o["id"] for o in d5["options"]}
+        by_lbl_6 = {o["label"]: o["id"] for o in d6["options"]}
+        assert [o["label"] for o in d5["options"]] == ["Alpha", "Beta"]
+        assert all(oid and oid not in ("Alpha", "Beta", "0", "1") for oid in by_lbl_5.values())
+        assert by_lbl_5["Alpha"] != by_lbl_6["Alpha"] and d5["revision"] != d6["revision"]
+
+        # Reorder options on dec-5: IDs stay identical independent of display order, revision changes.
+        da = dr.daemons["drive-a"]
+        da.submit("decide", "ask-1", {"replaces": "dec-5", "doc": _choice_doc("Pick path?", ["Beta", "Alpha"])})
+        reordered = await _read_stream(port, "drive-a")
+        d5_after = reordered["decisions"]["dec-5"]
+        assert [o["label"] for o in d5_after["options"]] == ["Beta", "Alpha"]
+        assert {o["label"]: o["id"] for o in d5_after["options"]} == by_lbl_5
+        assert d5_after["revision"] != d5["revision"]
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_api_answers_reorder_saves_stored_label_and_returns_committed_receipt(tmp_path: Path) -> None:
+    gate = asyncio.Event()
+    boot, shutdown, delivered = await _option_env(tmp_path, deliver_gate=gate)
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, _, da_ask, run_a = _seed_two_drives(dr)
+        asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-orig-reorder", "doc": _choice_doc("Strategy?", ["Keep fast", "Rewrite"])}}, local=False)
+        dec_id = f"dec-{asked['seq']}"
+        view = await _read_stream(port, "drive-a")
+        dec = view["decisions"][dec_id]
+        # Simulate browser reordering displayed options while submitting the opaque option_id for "Keep fast".
+        reordered_ui = list(reversed(dec["options"]))
+        chosen = next(o for o in reordered_ui if o["label"] == "Keep fast")
+        code, raw = await http_post(port, "/api/answers", {"drive": "drive-a", "id": dec_id, "option_id": chosen["id"], "revision": dec["revision"], "request_id": "ans-reorder-1"}, ch.token)
+        assert code == 200
+        receipt = json.loads(raw)
+        # Committed receipt returned immediately while deliver_answer is still blocked; no delivered status.
+        assert delivered == [] and "delivered" not in receipt
+        ans_seq = da.state[dec_id].answer_seq
+        assert receipt == {"saved": True, "private": True, "receipt": ans_seq, "option_id": chosen["id"], "label": "Keep fast"}
+        assert da.state[dec_id].answer == "Keep fast" and not da.state[dec_id].open
+        gate.set()
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert delivered == [{"drive": da_ask, "run": run_a, "request_id": "q-orig-reorder", "decision": dec_id, "answer": "Keep fast", "answer_seq": ans_seq}]
+    finally:
+        gate.set()
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_api_answers_rejects_bad_auth_fields_unknown_removed_stale_and_wrong_drive_without_recording(tmp_path: Path) -> None:
+    boot, shutdown, delivered = await _option_env(tmp_path)
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, db, da_ask, run_a = _seed_two_drives(dr)
+        q1 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-1", "doc": _choice_doc("One?", ["Alpha", "Beta"])}}, local=False)
+        q2 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-2", "doc": _choice_doc("Two?", ["Alpha", "Beta"])}}, local=False)
+        d1, d2 = f"dec-{q1['seq']}", f"dec-{q2['seq']}"
+        view = await _read_stream(port, "drive-a")
+        o1 = {o["label"]: o["id"] for o in view["decisions"][d1]["options"]}
+        o2 = {o["label"]: o["id"] for o in view["decisions"][d2]["options"]}
+        r1 = view["decisions"][d1]["revision"]
+        good = {"drive": "drive-a", "id": d1, "option_id": o1["Alpha"], "revision": r1, "request_id": "r-bad"}
+
+        assert (await http_post(port, "/api/answers", good, None))[0] == 403
+        assert (await http_post(port, "/api/answers", good, "wrong-token"))[0] == 403
+        assert (await http_post(port, "/api/answers", good, ch.token, origin=""))[0] == 403
+        assert (await http_post(port, "/api/answers", good, ch.token, origin="http://evil.example"))[0] == 403
+        assert (await http_post(port, "/api/answers", b"{bad", ch.token))[0] == 400
+        assert (await http_post(port, "/api/answers", {k: v for k, v in good.items() if k != "option_id"}, ch.token))[0] == 400
+        assert (await http_post(port, "/api/answers", good | {"option_id": ""}, ch.token))[0] == 400
+        assert (await http_post(port, "/api/answers", good | {"label": "Alpha"}, ch.token))[0] == 400
+        assert (await http_post(port, "/api/answers", good | {"position": 0}, ch.token))[0] == 400
+        assert (await http_post(port, "/api/answers", good | {"drive": "missing"}, ch.token))[0] == 404
+        assert (await http_post(port, "/api/answers", good | {"drive": "drive-b"}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", good | {"id": "dec-9999"}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", good | {"option_id": "opt-unknown"}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", good | {"option_id": "Alpha"}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", good | {"option_id": "0"}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", good | {"option_id": o2["Alpha"]}, ch.token))[0] == 409
+
+        # Replace d1 removing "Beta": stale revision and removed option_id both 409 without recording.
+        da.submit("decide", da_ask, {"replaces": d1, "doc": _choice_doc("One?", ["Alpha", "Gamma"])})
+        r1_new = (await _read_stream(port, "drive-a"))["decisions"][d1]["revision"]
+        assert r1_new != r1
+        assert (await http_post(port, "/api/answers", good, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", good | {"option_id": o1["Beta"], "revision": r1_new}, ch.token))[0] == 409
+
+        assert da.state[d1].open and da.state[d1].answer is None and db.state.subjects.get(d1) is None
+        assert [e for e in da.log.events() if e.kind == "decision.answered"] == []
+        assert delivered == []
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_api_answers_exact_retry_after_restart_and_conflicting_reuse_refused(tmp_path: Path) -> None:
+    boot, shutdown, delivered = await _option_env(tmp_path)
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, _, da_ask, run_a = _seed_two_drives(dr)
+        q1 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-retry-1", "doc": _choice_doc("First?", ["Alpha", "Beta"])}}, local=False)
+        q2 = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "q-retry-2", "doc": _choice_doc("Second?", ["Alpha", "Beta"])}}, local=False)
+        d1, d2 = f"dec-{q1['seq']}", f"dec-{q2['seq']}"
+        view = await _read_stream(port, "drive-a")
+        o1 = {o["label"]: o["id"] for o in view["decisions"][d1]["options"]}
+        o2 = {o["label"]: o["id"] for o in view["decisions"][d2]["options"]}
+        r1, r2 = view["decisions"][d1]["revision"], view["decisions"][d2]["revision"]
+        req = {"drive": "drive-a", "id": d1, "option_id": o1["Alpha"], "revision": r1, "request_id": "ans-req-stable"}
+
+        code1, raw1 = await http_post(port, "/api/answers", req, ch.token)
+        assert code1 == 200
+        first = json.loads(raw1)
+        assert first == {"saved": True, "private": True, "receipt": da.state[d1].answer_seq, "option_id": o1["Alpha"], "label": "Alpha"}
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        code_dup, raw_dup = await http_post(port, "/api/answers", req, ch.token)
+        assert code_dup == 200 and json.loads(raw_dup) == first
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+    # Full restart: exact retry returns original receipt; conflicting reuse and new request_id on closed decision refused.
+    st, dr, ch, srv, port = await boot()
+    try:
+        dr.started()
+        [d.resume() for d in dr.daemons.values()]
+        da = dr.daemons["drive-a"]
+        code_after, raw_after = await http_post(port, "/api/answers", req, ch.token)
+        assert code_after == 200 and json.loads(raw_after) == first
+        assert (await http_post(port, "/api/answers", req | {"option_id": o1["Beta"]}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", req | {"revision": r2}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", {"drive": "drive-a", "id": d2, "option_id": o2["Alpha"], "revision": r2, "request_id": "ans-req-stable"}, ch.token))[0] == 409
+        assert (await http_post(port, "/api/answers", req | {"request_id": "ans-req-other"}, ch.token))[0] == 409
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert da.state[d2].open and da.state[d2].answer is None
+        assert [e.seq for e in da.log.events() if e.kind == "decision.answered"] == [first["receipt"]]
+        assert delivered == [{"drive": da_ask, "run": run_a, "request_id": "q-retry-1", "decision": d1, "answer": "Alpha", "answer_seq": first["receipt"]}]
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_approval_stays_head_bound_and_refused_on_api_answers(tmp_path: Path) -> None:
+    boot, shutdown, _ = await _option_env(tmp_path)
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, _, da_ask, _ = _seed_two_drives(dr)
+        head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+        app_id = f"o/r#1@{head[:7]}"
+        change = Change(id="o/r#1", wait=OWNER, repo="o/r", number=1, ask=da_ask, lane="lane-a", head=head, active=100.0, read=head, title="Fix bug", approval=app_id)
+        app_doc = {"title": "", "blocks": [{"kind": "change", "change": "o/r#1"}, {"kind": "options", "options": [{"label": "Merge"}, {"label": "Hold"}]}]}
+        approval = Approval(id=app_id, wait=OWNER, ask=da_ask, lane="lane-a", doc=app_doc, change="o/r#1")
+        da.state = da.state.put(change, approval)
+        view = await _read_stream(port, "drive-a")
+        row = view["decisions"][app_id]
+        merge_id = next(o["id"] for o in row["options"] if o["label"] == "Merge")
+
+        assert (await http_post(port, "/api/answers", {"drive": "drive-a", "id": app_id, "option_id": merge_id, "revision": row["revision"], "request_id": "app-1"}, ch.token))[0] == 400
+        assert da.state[app_id].open and [e for e in da.log.events() if e.kind == "decision.answered"] == []
+        assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{app_id}", "value": "Merge", "head": "0" * 40}, ch.token))[0] == 409
+        assert da.state[app_id].open
+        assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{app_id}", "value": "Merge", "head": head}, ch.token))[0] == 200
+        assert not da.state[app_id].open and da.state[app_id].answer == "Merge"
     finally:
         await shutdown(st, dr, ch, srv)
