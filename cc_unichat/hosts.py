@@ -249,7 +249,9 @@ def drive_key(task: Task) -> int | None:
 
 def occupancy(state: State, runs: Iterable[Run] | None = None, *, exclude: str | None = None) -> Slots:
     occ: Slots = {}
-    live = (state[i] for i in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)) if runs is None else runs
+    live = (
+        (state[i] for i in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)) if runs is None else runs
+    )
     for r in (r for r in live if r.held is None and r.id != exclude):
         if r.role == JOB:
             occ.setdefault(None, []).append((r.id, t if isinstance(t := state.subjects.get(r.about), Task) else None))
