@@ -823,21 +823,17 @@ def shell_path(path: str) -> str:
 
 def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
     t = shell_path(tree)
-    pushes = (
-        f"git -C {t} log -g --remotes=origin --grep-reflog='update by push' --date=unix --format='%gd %H' 2>/dev/null"
-    )
+    log = f"git -C {t} log -g --remotes --grep-reflog='update by push' --date=unix --format='%gd %H' 2>/dev/null"
     pre, nb = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if ref and base else ("", "")
     push = (
         f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {nb}--remotes=origin 2>/dev/null); '
         f'[ "${{ccu_n:-0}}" -gt 0 ] && {{ git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2 || ccu_f=1; }}; '
-        f'ccu_p=$({pushes} | grep -vxF "$ccu_s" | '
-        """awk '{s = $1; sub(/.*@./, "", s)} s + 0 > m {m = s + 0; h = $2} END {print h}'); """
+        f"ccu_p=$({log} | grep -vxF \"$ccu_s\" | awk -F'[{{}} ]+' '$2 > m {{m = $2; h = $3}} END {{print h}}'); "
     )
-    post = (
+    return (f"ccu_s=$({log}); " if ref else "") + pre, (
         f"ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); {push if ref else 'ccu_p=$ccu_h; '}"
         """[ -n "$ccu_p" ] && printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_p"; """
     )
-    return (f"ccu_s=$({pushes}); " if ref else "") + pre, post
 
 
 def detach(
@@ -1240,9 +1236,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
                     load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
                     if at:
-                        want_head = node == "work" or (role == "implement" and not fresh)
-                        ref_head = f"refs/heads/ccu/{id}"
-                        hooks = head_hooks(tree, ref_head, base=not head.get("kept")) if want_head else None
+                        want = node == "work" or (role == "implement" and not fresh)
+                        hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if want else None
                         no_push = '[ "$rc" = 0 ] && { [ "$ccu_b" ] && [ -z "$ccu_p" ] || [ "$ccu_f" ]; } && rc=1; '
                         none = no_push * profile.get("pushes", False)
                         cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'

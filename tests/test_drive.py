@@ -6825,7 +6825,7 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
     assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/w-unpushed") == worker_sha
 
     d_nocommit = await run_worker("w-nocommit", "true")
-    assert d_nocommit["head"] == main1
+    assert "head" not in d_nocommit
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/w-nocommit"]).returncode != 0
 
     d_pushed = await run_worker(
