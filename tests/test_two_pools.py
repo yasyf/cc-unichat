@@ -108,6 +108,26 @@ def test_ten_busy_agents_allow_thirty_shared_jobs_across_lanes_and_finished_job_
     assert after_proj["caps"]["jobs"] == {"in_use": 30, "cap": 30, "scope": "shared"}
 
 
+def test_a_scheduling_pass_reads_only_open_work_however_long_the_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    story = two_pool_story(caps=2)
+    for i in range(60):
+        effs = story("task", "ask-2", brief=f"done {i}", role="builder")
+        tid = f"task-{story.state.seq}"
+        rid = next(e.data["run"] for e in effs if e.kind == "run.start" and e.data["about"] == tid)
+        story("run.ended", rid, outcome="ok")
+    assert State(story.state.subjects).active == story.state.active
+    assert not any(t.id in story.state.active for t in story.state.of(Task) if t.brief.startswith("done"))
+
+    def whole(*_: Any) -> None:
+        raise AssertionError("a scheduling pass read closed history")
+
+    nxt = Task(id="task-900", wait=OWNER, ask="ask-2", lane="lane-a", brief="next")
+    state = story.state.put(nxt)
+    monkeypatch.setattr(State, "of", whole)
+    state, effs = schedule(state, Event(state.seq + 1, story.at, "task.updated", nxt.id, {}))
+    assert [e.data["about"] for e in effs if e.kind == "run.start"] == [nxt.id]
+
+
 def test_a_box_job_reports_to_its_lane_only_once_the_run_that_follows_it_has_ended() -> None:
     story = two_pool_story(job_caps=2)
     effs = story("task", "ask-2", brief="build", role="builder")

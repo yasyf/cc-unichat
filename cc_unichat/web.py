@@ -132,12 +132,11 @@ def ask_row(
     tasks: Sequence[Task],
     changes: Sequence[Change],
     decs: Sequence[Decision],
+    words: str | None,
 ) -> dict[str, Any]:
     s = summary or pages.AskSummary("stopped" if a.stopped is not None else "done", a.stopped, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
-    extra = {
-        k: v for k, v in (("your_words", pages.owner_words(state, a)), ("deliverable", context.deliverable_of(a))) if v
-    }
+    extra = {k: v for k, v in (("your_words", words), ("deliverable", context.deliverable_of(a))) if v}
     row = {f: getattr(a, f) for f in ("id", "lane", "about", "words", "open")} | {"progress": s.progress, "pages": made}
     row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects} | extra
     row |= {"title": pages.ask_heading(state, a, 72), "status": s.status, "reason": s.reason}
@@ -194,8 +193,9 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
+        words = pages.owner_words(state, [s]).get(id)
         return {"kind": "ask"} | ask_row(
-            state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds
+            state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds, words
         )
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
@@ -236,7 +236,8 @@ def moment_drive(state: State, works: set[str], m: Mapping[str, Any]) -> str:
 
 
 def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    homes = {a.id: spend.ask_drive(state, works, a.id) or "" for a in live_asks}
+    found = spend.ask_drives(state, works, (a.id for a in live_asks))
+    homes = {a.id: found[a.id] or "" for a in live_asks}
     recent: dict[str, int] = {}
     for r in state.live(Run):
         if r.role != "judge" and (d := run_home(state, works, r)):
@@ -384,6 +385,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
+    words = pages.owner_words(state, asks)
     out["asks"] = {
         a.id: ask_row(
             state,
@@ -396,6 +398,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
             tasks_by[a.id],
             chgs_by[a.id],
             decs_by[a.id],
+            words.get(a.id),
         )
         for a in asks
     }

@@ -727,7 +727,7 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
         out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
         out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
         out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
-        out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
+        out["ask"] |= {"your_words": words} if (words := owner_words(state, [sub]).get(sub.id)) else {}
     if not full:
         return out | {"edit": page.edit} | ({"has_blocks": True} if page.blocks else {})
     by, made, posts = runs_by(state), produced(state), posts_by(state)
@@ -746,11 +746,14 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
     return out
 
 
-def owner_words(state: State, ask: Ask) -> str | None:
-    while isinstance(ask := state.subjects.get(ask.parent or ""), Ask):
-        if ask.parent is None and ask.source not in state.subjects:
-            return ask.words
-    return None
+def owner_words(state: State, asks: Sequence[Ask]) -> dict[str, str]:
+    tops: dict[str, Ask | None] = {}
+    for a in asks:
+        path, ask = [a.id], a
+        while ask.id not in tops and isinstance(up := state.subjects.get(ask.parent or ""), Ask):
+            path.append((ask := up).id)
+        tops |= dict.fromkeys(path, tops[ask.id] if ask.id in tops else ask if ask.parent is None else None)
+    return {a.id: top.words for a in asks if a.parent and (top := tops[a.id]) and top.source not in state.subjects}
 
 
 def posts_by(state: State) -> dict[str, list[Post]]:

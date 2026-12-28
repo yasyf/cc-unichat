@@ -710,7 +710,7 @@ def flush_pending(state: State, event: Event, work: Task, outcome: str = "ok", w
 
 def schedule(state: State, event: Event) -> Result:
     effects: list[Effect] = []
-    for w in [t for t in state.of(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
+    for w in [t for t in state.working(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
         state, more = flush_pending(state, event, w)
         effects += more
     state, _ = sync_waits(state)

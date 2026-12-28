@@ -201,11 +201,19 @@ class Log:
             self.db.execute("delete from state where key like 'sent:%'")
         if full or after.subjects is not before.subjects:
             bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
+            if full:
+                changed, gone = list(asub.values()), []
+            elif (ids := after.changed(before)) is not None:
+                changed = [s for i in ids if (s := asub.get(i)) is not None and s is not bget(i)]
+                gone = [i for i in ids if i in bsub and i not in asub]
+            else:
+                changed = [s for k, s in asub.items() if s is not bget(k)]
+                dropped = len(bsub) - len(asub) + sum(s.id not in bsub for s in changed)
+                gone = list(bsub.keys() - asub.keys()) if dropped else []
             if changed:
                 self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
-            if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
+            if gone:
+                self.db.executemany("delete from subjects where id = ?", [(i,) for i in gone])
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
             meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
