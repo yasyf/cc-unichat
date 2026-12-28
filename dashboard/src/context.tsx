@@ -1,5 +1,6 @@
 import * as React from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
+import { FinishedWorkers, RunSteps } from "./run-steps";
 import { createRequestId, formatTimestampSec, isDriveActive, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, type DriveData } from "./types";
 
 type OptStr = string | null | undefined;
@@ -12,13 +13,14 @@ export interface SpendValue { usd: number; window?: OptStr; }
 export interface DriveProgressInput { proven?: number | readonly string[] | null; remaining?: number | readonly string[] | null; }
 export interface ApprovalSummaryInput { id?: OptStr; title?: OptStr; head?: OptStr; checks?: OptStr; approval?: OptStr; lane?: OptStr; actions?: readonly string[] | null; }
 export interface BlockerInput { id?: OptStr; title?: OptStr; }
-export interface RunningInput extends WorkerMeta { started?: number | null; }
+export interface RunningInput extends WorkerMeta { started?: number | null; has_steps?: boolean | null; }
 export interface WorkInput extends WorkerMeta { status?: OptStr; live?: boolean | null; running?: boolean | null; }
 export interface PastDecisionInput { id?: OptStr; title?: OptStr; answer?: OptStr; answer_seq?: number | null; undo_until?: number | null; }
 export interface DriveContextData extends DriveData {
   counts?: Record<string, number> | null;
   running?: readonly RunningInput[] | null;
   work?: readonly WorkInput[] | { running?: readonly WorkInput[] | null } | null;
+  has_finished_runs?: boolean | null;
   past_decisions?: readonly PastDecisionInput[] | null;
   spend?: SpendValue | number | null;
   approvals?: readonly ApprovalSummaryInput[] | null;
@@ -106,22 +108,23 @@ export function normalizeRunning(drive: DriveContextData | null | undefined) {
     for (const k of runKeys(w)) if (!workByKey.has(k)) workByKey.set(k, w);
     if (workRunning || isActiveWork(w)) activeWork.push(w);
   }
-  const items: { id: string; about: string; title: string; who: string; started: number | null }[] = [];
+  const items: { id: string; runId: string; hasSteps: boolean; about: string; title: string; who: string; started: number | null }[] = [];
   const matched = new Set<Rec>(), seen = new Set<string>();
-  const push = (src: Rec, fb: Rec | null, keys: string[], title: string) => {
+  const push = (src: Rec, fb: Rec | null, keys: string[], title: string, isRun: boolean) => {
     keys.forEach((k) => seen.add(k));
-    items.push({ id: nonEmptyText(src.id) || keys[0] || "", about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPositiveSec(src.started) ? src.started : null });
+    const runId = isRun ? (nonEmptyText(src.id) || nonEmptyText(src.run)) : nonEmptyText(src.run);
+    items.push({ id: nonEmptyText(src.id) || keys[0] || "", runId, hasSteps: src.has_steps !== false, about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPositiveSec(src.started) ? src.started : null });
   };
   for (const r of rawRun) {
     const title = runTitle(r), keys = runKeys(r);
     if (!title) continue;
     const match = keys.map((k) => workByKey.get(k)).find(Boolean) || activeWork.find((w) => !matched.has(w) && runTitle(w).toLowerCase() === title.toLowerCase()) || null;
     if (match) { matched.add(match); runKeys(match).forEach((k) => seen.add(k)); }
-    push(r, match, keys, title);
+    push(r, match, keys, title, true);
   }
   for (const w of activeWork) {
     const keys = runKeys(w), title = runTitle(w);
-    if (!matched.has(w) && title && !keys.some((k) => seen.has(k))) push(w, null, keys, title);
+    if (!matched.has(w) && title && !keys.some((k) => seen.has(k))) push(w, null, keys, title, false);
   }
   return items;
 }
@@ -167,7 +170,8 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
   const running = normalizeRunning(drive), past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
-  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length));
+  const hasFinished = drive?.has_finished_runs === true;
+  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length || hasFinished));
   const now = nowSec ?? Date.now() / 1000;
   const status = show && drive && (typeof drive.active === "boolean" || nonEmptyText(drive.state)) ? formatSummaryStatus(drive) : null;
 
@@ -207,11 +211,13 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
                     <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                     {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
                     <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
+                    {item.runId && item.hasSteps && <RunSteps key={`${drive.id}:${item.runId}`} driveId={drive.id} runId={item.runId} live />}
                   </li>
                 ))}
               </ul>
             </ContextGroup>
           )}
+          {hasFinished && <FinishedWorkers key={drive.id} driveId={drive.id} />}
           {counts.length > 0 && (
             <ContextGroup label="Activity by stage, not completion">
               <div className="counts-list flex flex-wrap gap-1.5">

@@ -52,6 +52,15 @@ export function formatTimestampSec(v: unknown): { label: string; iso: string } |
   return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
 }
 
+export function readCcuToken(explicitToken?: string): string {
+  const token = explicitToken !== undefined
+    ? explicitToken
+    : typeof document !== "undefined"
+      ? (document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "").trim()
+      : "";
+  return token && token !== "{{token}}" && !/[\r\n]/.test(token) ? token : "";
+}
+
 export function createRequestId(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { createRequestId, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, type DriveHeaderProps, type DriveSummaryItem } from "./types";
+import { createRequestId, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem } from "./types";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
 import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionNoticeKind, type DecisionOption } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
@@ -164,12 +164,8 @@ function stabilizeOrder(decisions: readonly Decision[], prev: readonly string[])
 
 function buildAuthJsonHeaders(explicitToken?: string): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = explicitToken !== undefined
-    ? explicitToken
-    : typeof document !== "undefined"
-      ? (document.querySelector('meta[name="ccu-token"]')?.getAttribute("content") ?? "").trim()
-      : "";
-  if (token && token !== "{{token}}" && !/[\r\n]/.test(token)) headers["X-CCU-Token"] = token;
+  const token = readCcuToken(explicitToken);
+  if (token) headers["X-CCU-Token"] = token;
   return headers;
 }
 
