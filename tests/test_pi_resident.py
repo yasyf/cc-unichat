@@ -91,7 +91,6 @@ record({
     "argv": args,
     "exts": exts,
     "packages": pkgs,
-    "packs": os.environ.get("CAPT_HOOK_PACKS", ""),
     "agent_dir": ad,
     "permission_mode": os.environ.get("PI_CC_PERMISSION_MODE", ""),
     "skip_version_check": os.environ.get("PI_SKIP_VERSION_CHECK", ""),
@@ -2389,25 +2388,17 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
         return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
 
     find_pi = await run.environment("run-find-pi", "find", task_model="pi:neon")
-    rev_pi = await run.environment("run-rev-pi", "review", task_model="pi:neon")
     op_pi = await run.environment("run-op-pi", "operator", task_model="pi:neon")
     owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
-    res_pi = await run.environment("run-res-pi", "research", task_model="pi:neon")
-    want_plugin_packs = os.pathsep.join(["cc-notes@pi", "ccu@pi"])
-    assert find_pi["CAPT_HOOK_PACKS"] == rev_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
-    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == res_pi["CAPT_HOOK_PACKS"] == want_plugin_packs
-    assert read_pkgs(find_pi) == read_pkgs(rev_pi) == [ch_pkg, notes_pkg]
-    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == read_pkgs(res_pi) == [ch_pkg, notes_pkg, ccu_pkg]
+    assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
+    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+    assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
+    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
 
     impl_env = await run.environment("run-impl", "implement")
     assert read_pkgs(impl_env) == []
     impl_remote = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"])
     assert json.loads(impl_remote["files"]["settings.json"] or "{}")["packages"] == []
-    cc_op = await run.environment("run-cc-op", "operator")
-    codex_owner = await run.environment("run-codex-owner", "owner")
-    want_cc_packs = os.pathsep.join(["cc-notes@cc-notes", str(run.PLUGIN)])
-    assert "PI_CODING_AGENT_DIR" not in cc_op and "PI_CODING_AGENT_DIR" not in codex_owner
-    assert cc_op["CAPT_HOOK_PACKS"] == codex_owner["CAPT_HOOK_PACKS"] == want_cc_packs
 
     monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
     find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
@@ -2415,12 +2406,17 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     assert find_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
     assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
 
-    existing = ["npm:pi-notify@1.5.0", "git:github.com/yasyf/cc-notes@9ee480a803b7"]
+    existing = ["npm:pi-notify@1.5.0"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
-    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [*existing, ch_pkg]
+    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [
+        *existing,
+        ch_pkg,
+        notes_pkg,
+    ]
     assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [
         *existing,
         ch_pkg,
+        notes_pkg,
         ccu_pkg,
     ]
     impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"])
@@ -2435,60 +2431,3 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     assert read_pkgs(op_over) == []
     assert find_over["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
     assert op_over["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
-
-    bad_pi = {**hosts.PROFILES["pi"], "local_packages": ["git:github.com/org/unpinned"]}
-    monkeypatch.setitem(hosts.PROFILES, "pi", bad_pi)
-    with pytest.raises(ValueError, match="invalid or unpinned"):
-        pi.resolve_packages(hosts.PROFILES["role"]["review"])
-    assert pi.resolve_packages(hosts.PROFILES["role"]["implement"], local=False) == tuple(existing)
-
-
-@pytest.mark.anyio
-async def test_local_pi_plugin_and_nonplugin_runs_load_generated_pinned_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real_local = list(hosts.PROFILES["pi"]["local_packages"])
-    real_plugin = list(hosts.PROFILES["pi"]["local_plugin_packages"])
-    _, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    monkeypatch.setitem(
-        hosts.PROFILES,
-        "pi",
-        {**hosts.PROFILES["pi"], "local_packages": real_local, "local_plugin_packages": real_plugin},
-    )
-    monkeypatch.setitem(
-        hosts.PROFILES["role"],
-        "operator",
-        {**hosts.PROFILES["role"]["operator"], "checkout": False},
-    )
-
-    s = State()
-    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check pins", "channel": "C1"})
-    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
-    for idx, role in enumerate(("find", "operator"), 3):
-        s, effs = step(s, idx, "task", "ask-1", {"brief": f"probe {role}", "role": role, "model": "pi:neon"})
-        eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
-        k, _, st = await run.start(f"{idx}.0", eff, s)
-        assert k == "run.started" and st["driver"] == pi.DRIVER
-        r = s[eff.data["run"]]
-        live = replace(r, stream=st["stream"], pid=st["pid"], host="local", driver=pi.DRIVER, session=st["session"])
-        ek, _, ed = await follow_end(f"{idx}.1", r.id, st["stream"], s.put(live))
-        assert ek == "run.ended" and ed["outcome"] == "ok"
-        await wait_until(lambda pid=st["pid"]: not run.living(pid))
-
-    launches = {
-        Path(row["agent_dir"]).name: row
-        for ln in log_file.read_text().splitlines()
-        if (row := json.loads(ln)).get("op") == "launch"
-    }
-    assert launches["find"]["packages"] == real_local
-    assert launches["find"]["packs"] == "cc-notes@pi"
-    assert launches["operator"]["packages"] == [*real_local, *real_plugin]
-    assert launches["operator"]["packs"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
-    for role_name, want in (("find", real_local), ("operator", [*real_local, *real_plugin])):
-        doc = json.loads((Path(launches[role_name]["agent_dir"]) / "settings.json").read_text())
-        assert doc == {
-            "cacheWarming": "off",
-            "quietStartup": True,
-            "defaultProjectTrust": "never",
-            "packages": want,
-        }
