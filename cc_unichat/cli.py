@@ -395,6 +395,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--role", default="builder", type=click.Choice(TASK_ROLES), help=ROLE_HELP)
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an agent task.")
+@click.option("--model", help="Model for an agent task (alias, provider/model, or pi:model).")
 @click.option("--after", multiple=True, metavar="ID", help="Prerequisite task or decision id (repeatable).")
 @click.option("--priority", type=int, help="Priority among ready peers (default 0; higher first, depth breaks ties).")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")
@@ -413,7 +414,7 @@ def task(ask: str, brief: str, **kw: Any) -> None:
     eta = kw.pop("eta")
     kw["needs"], kw["after"] = ({"eta": eta} if eta is not None else None), list(kw["after"]) or None
     if kw["role"] == "implement" and kw["repo"] is None:
-        raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
+        raise click.UsageError("--role implement needs --repo")
     brief = click.get_text_stream("stdin").read() if brief == "-" else brief
     send("task", ask, brief=brief, **{k: v for k, v in kw.items() if v is not None})
 

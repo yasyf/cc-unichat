@@ -21,7 +21,7 @@ VERDICT_RE = re.compile(r"```(?:json:)?ccu-verdict\s*\n(.*?)\n[ \t]*```", re.S)
 TASK_ROLES = frozenset(PROFILES["role"]) - {"owner", "side", "parent", JOB}
 KIND_KEYS = frozenset(SCHEMA["$defs"]["kind_fields"]["properties"])
 SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
-TASK_IMMUTABLE = ("brief", "role", "repo", "effort", "group", "advances", "pick")
+TASK_IMMUTABLE = ("brief", "role", "repo", "effort", "model", "group", "advances", "pick")
 NEEDS_IMMUTABLE = ("max_rework", "block_successors", "teardown", "command", "host", "ref")
 DEFAULT_REWORK, DEAD = 2, frozenset(("stopped", "failed", "rejected", "unstarted"))
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "yielded_run", "children", "pending")
@@ -166,7 +166,7 @@ def validate_fields(
     role, repo, ref = eff.get("worker"), eff.get("repo"), eff.get("ref")
     if role is None and not partial:
         chk(False, loc, "missing worker role")
-    elif role is not None or any(eff.get(k) is not None for k in ("repo", "effort", "command", "host", "ref")):
+    elif role is not None or any(eff.get(k) is not None for k in ("repo", "effort", "model", "command", "host", "ref")):
         r_eff = role or (JOB if any(eff.get(k) is not None for k in ("command", "host", "ref")) else "builder")
         opts = dict(eff) | ({"command": "ok"} if partial and r_eff == JOB and eff.get("command") is None else {})
         opts |= {"repo": "a/b"} if partial and r_eff == "implement" and repo is None else {}
@@ -307,6 +307,7 @@ def compile_drive(
             priority=int(e.get("priority", 0)),
             repo=eff.get("repo"),
             effort=eff.get("effort"),
+            model=eff.get("model"),
             group=e.get("group"),
             advances=e.get("advances") or "",
             pick=e.get("pick") or "",

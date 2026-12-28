@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from . import hosts as host
 from . import model, reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import CURSOR, JOB, META, PROFILES, capped, local, seq
+from .hosts import JOB, META, PROFILES, capped, local, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -202,9 +202,7 @@ def settled(run: Run) -> bool:
 
 
 def session_of(run: Run, data: Mapping[str, Any] | None = None) -> str | None:
-    if sid := (data or {}).get("session") or run.session:
-        return sid
-    return (run.host.removeprefix(f"{CURSOR}:") or None) if run.host and run.host.startswith(f"{CURSOR}:") else None
+    return (data or {}).get("session") or run.session
 
 
 def cumulative(run: Run) -> bool:

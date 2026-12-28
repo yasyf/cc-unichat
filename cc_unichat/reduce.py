@@ -10,7 +10,7 @@ from typing import Any
 
 from . import hosts, model, pi, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
+from .hosts import JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_MAX = 20.0, 600.0, 60.0, 3, 86400.0
@@ -949,7 +949,7 @@ def started(state: State, event: Event) -> Result:
     lapses, fin = (max(run.lapses, 1), None if not run.open else run.finished) if ls else (run.lapses, run.finished)
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, lapses=lapses, finished=fin)
     run = replace(run, read=max(run.read, data.get("read", 0)))
-    stop = [Effect("run.stop", {"run": run.id}), *([] if ls or host(run) == CURSOR else rel)]
+    stop = [Effect("run.stop", {"run": run.id}), *([] if ls else rel)]
     state = state.put(run)
     if run.role == "owner" and not ls and isinstance(ln := state.subjects.get(run.lane or ""), Lane):
         driver = data["driver"] if "driver" in data else ln.driver
@@ -1224,7 +1224,11 @@ def task(state: State, event: Event) -> Result:
         needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
     fields |= dict(
-        rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"), effort=data.get("effort")
+        rank=state[ask.lane].rank,
+        role=data.get("role", "builder"),
+        repo=data.get("repo"),
+        effort=data.get("effort"),
+        model=data.get("model"),
     )
     fields |= {k: data[k] for k in ("advances", "pick", "priority") if k in data} | (
         {"after": raw_after} if raw_after else {}
