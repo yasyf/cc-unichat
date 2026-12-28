@@ -1849,7 +1849,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
         assert hidden not in prep_seen[0]["env_body"]
     assert "ANTHROPIC_API_KEY" not in os.environ
     assert "sk-ant-box-secret" not in " ".join(argv) and b"sk-ant-box-secret" not in fed
-    assert f"CCU_RUN={eff.data['run']}" in argv
+    assert f"CCU_RUN={eff.data['run']}" in argv and f"HOOKS_CCU_RUN={eff.data['run']}" in argv
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in argv
     assert f"PI_CODING_AGENT_DIR={box_home}/.local/state/cc-unichat/pi/agents/builder" in argv
     assert f"PI_CODING_AGENT_SESSION_DIR={box_home}/.local/state/cc-unichat/pi/sessions" in argv
