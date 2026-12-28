@@ -320,7 +320,7 @@ def command(
     rules = role_rules(role, project_rules, repo=repo)
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model, task_model=task_model):
-        pi.resolve_profile(role, profile)
+        pi.resolve_profile(role, profile), pi.resolve_packages(profile)
         (prov, mod), extra = pi.resolve_model(role, profile, model, task_model=task_model), profile.get("args", ())
         mcp = pi.mcp_flags(profile, local=local)[0]
         ad = HOME / "pi" / "agents" / role if local else f"{pi.REMOTE_HOME}/agents/{role}"
@@ -987,7 +987,8 @@ async def start_local_pi(
         mark = int(head["read"]) if "read" in head else existing.read
         return started_out(existing.pid, head.get("model") or model_id, existing.session or head.get("session"), mark)
 
-    watermark, prof_spec = int(head["read"]) if "read" in head else read, pi.resolve_profile(role, profile)
+    watermark = int(head["read"]) if "read" in head else read
+    prof_spec = (*pi.resolve_profile(role, profile), list(pi.resolve_packages(profile)))
     sys_rules, flags, extra_args = (
         role_rules(role, rules, repo=repo_name),
         pi.mcp_flags(profile),

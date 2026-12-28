@@ -94,10 +94,28 @@ if len(pos) >= 2 and pos[0] == "install":
         (root / ".git").mkdir(parents=True, exist_ok=True)
         (root / ".git" / "HEAD").write_text(sha + "\n")
         for pname, pkgs_p in (
-            ("remote", ["git:github.com/yasyf/pi-harness", f"pkg:remote@{sha[:7]}"]),
+            (
+                "remote",
+                [
+                    "git:github.com/yasyf/pi-harness",
+                    {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+                    {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
+                    f"pkg:remote@{sha[:7]}",
+                ],
+            ),
             (
                 "orchestrator",
-                ["git:github.com/yasyf/pi-harness", "git:github.com/yasyf/cc-inbox", f"pkg:orchestrator@{sha[:7]}"],
+                [
+                    "git:github.com/yasyf/pi-harness",
+                    "git:github.com/yasyf/cc-inbox@a7ec1b2ad51f",
+                    {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+                    {
+                        "source": "git:github.com/yasyf/cc-slack@a46deecded1c",
+                        "extensions": [],
+                        "skills": ["plugin/skills/slack"],
+                    },
+                    f"pkg:orchestrator@{sha[:7]}",
+                ],
             ),
         ):
             pdir = root / "profiles" / pname
@@ -1114,10 +1132,66 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
 
 
 def test_pi_profile_resolution_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pin = "git:github.com/yasyf/pi-harness@6c3d4744ad81a7c0599c40c28e046799913b8598"
+    sha = "fd77f4f9f715799d7dd7d754769bd175b179e349"
+    pin = f"git:github.com/yasyf/pi-harness@{sha}"
     assert pi.resolve_profile("owner", hosts.PROFILES["role"]["owner"]) == (pin, "profiles/orchestrator")
+    assert pi.resolve_packages(hosts.PROFILES["role"]["owner"]) == ()
     for worker in ("implement", "builder", "rote", "operator", "find", "research", "review", "side"):
         assert pi.resolve_profile(worker, hosts.PROFILES["role"][worker]) == (pin, "profiles/remote")
+        assert pi.resolve_packages(hosts.PROFILES["role"][worker]) == ()
+
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["npm:shared-leak@1.0.0"]})
+    assert pi.resolve_packages({}) == ()
+    assert pi.resolve_packages({"pi_packages": []}) == ()
+    extras = [
+        "npm:pi-web-access@0.49.0",
+        "npm:@tintinweb/pi-subagents@0.27.0",
+        {"source": "git:github.com/yasyf/cc-slack@a46deecded1c", "extensions": [], "skills": ["plugin/skills/slack"]},
+    ]
+    assert pi.resolve_packages({"pi_packages": extras}) == tuple(extras)
+
+    merged_cfg = config.merged(
+        hosts.PROFILES,
+        {
+            "pi": {"packages": ["npm:shared-leak@1.0.0"]},
+            "role": {"research": {"pi_packages": ["npm:pi-web-access@0.49.0"]}},
+        },
+    )
+    assert pi.resolve_packages(merged_cfg["role"]["research"]) == ("npm:pi-web-access@0.49.0",)
+    assert pi.resolve_packages(merged_cfg["role"]["implement"]) == ()
+
+    raw_prof = json.dumps(
+        {
+            "$schema": "https://pi.dev/schemas/settings.schema.json",
+            "packages": [
+                {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+                {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
+                "git:github.com/yasyf/pi-harness",
+            ],
+        }
+    )
+    hook_override = {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": ["skills/authoring-hooks"]}
+    resolved = json.loads(
+        pi.resolve_settings(
+            raw_prof, pin, [hook_override, "npm:pi-web-access@0.49.0", "npm:@tintinweb/pi-subagents@0.27.0"]
+        )
+    )
+    assert resolved == {
+        "$schema": "https://pi.dev/schemas/settings.schema.json",
+        "packages": [
+            {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+            hook_override,
+            pin,
+            "npm:pi-web-access@0.49.0",
+            "npm:@tintinweb/pi-subagents@0.27.0",
+        ],
+    }
+    dict_self = json.loads(
+        pi.resolve_settings(
+            json.dumps({"packages": [{"source": "git:github.com/yasyf/pi-harness", "skills": ["skills/ask"]}]}), pin
+        )
+    )
+    assert dict_self == {"packages": [{"source": pin, "skills": ["skills/ask"]}]}
 
     local_harness = str(tmp_path / "harness")
     assert pi.resolve_profile("find", {"pi_harness": local_harness, "pi_profile": "profiles/local"}) == (
@@ -1134,7 +1208,13 @@ def test_pi_profile_resolution_and_validation(tmp_path: Path, monkeypatch: pytes
 @pytest.mark.anyio
 async def test_resident_and_oneshot_pi_lanes_use_role_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
-    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["npm:shared-leak@1.0.0"]})
+    find_hook = {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": ["skills/authoring-hooks"]}
+    find_pi = {
+        **hosts.PROFILES["role"]["find"],
+        "model": "pi:claude-haiku-5-5",
+        "pi_packages": [find_hook, "npm:pi-web-access@0.49.0"],
+    }
     op_pi = {**hosts.PROFILES["role"]["operator"], "model": "pi:claude-haiku-5-5"}
     rev_pi = {**hosts.PROFILES["role"]["review"], "model": "pi:claude-haiku-5-5", "resume": True}
     monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
@@ -1264,8 +1344,15 @@ async def test_resident_and_oneshot_pi_lanes_use_role_profiles(tmp_path: Path, m
         rows = [json.loads(ln) for ln in log_file.read_text().splitlines()]
         launches = [row for row in rows if row.get("op") == "launch"]
         by_role = {Path(row["agent_dir"]).name: row for row in launches}
-        want_orch = ["git:github.com/yasyf/pi-harness", "git:github.com/yasyf/cc-inbox", "pkg:orchestrator@6c3d474"]
-        want_rem = ["git:github.com/yasyf/pi-harness", "pkg:remote@6c3d474"]
+        pin = "git:github.com/yasyf/pi-harness@fd77f4f9f715799d7dd7d754769bd175b179e349"
+        cc_ui = {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]}
+        cc_slack = {
+            "source": "git:github.com/yasyf/cc-slack@a46deecded1c",
+            "extensions": [],
+            "skills": ["plugin/skills/slack"],
+        }
+        want_orch = [pin, "git:github.com/yasyf/cc-inbox@a7ec1b2ad51f", cc_ui, cc_slack, "pkg:orchestrator@fd77f4f"]
+        want_rem = [pin, cc_ui, find_hook, "pkg:remote@fd77f4f", "npm:pi-web-access@0.49.0"]
         assert by_role["owner"]["packages"] == want_orch
         assert by_role["find"]["packages"] == want_rem
         for role_name, want_pkgs in (("owner", want_orch), ("find", want_rem)):
@@ -1277,6 +1364,7 @@ async def test_resident_and_oneshot_pi_lanes_use_role_profiles(tmp_path: Path, m
             doc = json.loads((agent_dir / "settings.json").read_text())
             assert doc == {"packages": want_pkgs}
             assert "npm:stale-inherited@1.0.0" not in doc["packages"]
+            assert "npm:shared-leak@1.0.0" not in doc["packages"]
             assert stat.S_IMODE((agent_dir / "settings.json").stat().st_mode) == 0o600
     finally:
         await cleanup_daemon(d, home, lane_id)
@@ -1292,7 +1380,9 @@ async def test_resident_and_oneshot_pi_lanes_use_role_profiles(tmp_path: Path, m
     agent_dir, _ = pi.prepare_home(home / "pi", "owner", hosts.PROFILES["role"]["owner"], ())
     installs_after = sum(1 for ln in log_file.read_text().splitlines() if json.loads(ln).get("op") == "install")
     assert installs_after == installs_before + 1
-    assert json.loads((agent_dir / "settings.json").read_text())["packages"][-1] == "pkg:orchestrator@1111111"
+    new_pkgs = json.loads((agent_dir / "settings.json").read_text())["packages"]
+    assert new_pkgs[0] == f"git:github.com/yasyf/pi-harness@{new_sha}"
+    assert new_pkgs[-1] == "pkg:orchestrator@1111111"
 
 
 @pytest.mark.anyio
@@ -1478,6 +1568,30 @@ async def test_invalid_or_missing_pi_profile_fails_closed_without_home_path(
         with pytest.raises(ValueError, match="invalid pi profile"):
             pi.resolve_profile("find", {"pi_profile": bad_prof})
 
+    with pytest.raises(ValueError, match="pi packages must be a list"):
+        pi.resolve_packages({"pi_packages": "npm:pi-web-access@0.49.0"})
+    for bad_pkg in (
+        "",
+        "npm:pi-web-access",
+        "npm:pi-web-access@^0.49.0",
+        "npm:@tintinweb/pi-subagents@latest",
+        "git:github.com/yasyf/cc-slack",
+        "https://github.com/org/repo",
+        "builtin:tool-search",
+        "./rel-pkg",
+        "~/",
+        {"source": "npm:pi-web-access@0.49.0", "bogus": 1},
+        {"source": "npm:pi-web-access@0.49.0", "autoload": "yes"},
+        {"source": "npm:pi-web-access@0.49.0", "skills": "skills/web"},
+    ):
+        with pytest.raises(ValueError):
+            pi.resolve_packages({"pi_packages": [bad_pkg]})
+
+    with pytest.raises(FileNotFoundError) as exc_pkg:
+        pi.prepare_home(home / "pi", "owner", {"pi_packages": [str(fake_home / "missing-pkg")]}, ())
+    assert str(exc_pkg.value) == "missing pi package ~/missing-pkg"
+    assert str(fake_home) not in str(exc_pkg.value)
+
     for spec in (str(fake_home / "missing-harness"), "~/missing-harness"):
         with pytest.raises(FileNotFoundError) as exc_miss:
             pi.prepare_home(home / "pi", "owner", {"pi_harness": spec, "pi_profile": "profiles/orchestrator"}, ())
@@ -1568,11 +1682,17 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         proc2 = run.PI_HOST.resident(lane_id)
         assert proc2 is not None and proc2.config != fp1
         assert (owner_dir / "git" / "github.com" / "yasyf" / "pi-harness" / ".git" / "HEAD").read_text().strip() == sha2
-        assert json.loads((owner_dir / "settings.json").read_text())["packages"][-1] == "pkg:orchestrator@2222222"
+        pkgs2 = json.loads((owner_dir / "settings.json").read_text())["packages"]
+        assert pkgs2[0] == f"git:github.com/yasyf/pi-harness@{sha2}"
+        assert pkgs2[-1] == "pkg:orchestrator@2222222"
 
         pid2 = r2.pid
         assert run.living(pid2)
-        proc2.config = "stale-fingerprint"
+        monkeypatch.setitem(
+            hosts.PROFILES["role"],
+            "owner",
+            {**hosts.PROFILES["role"]["owner"], "pi_packages": ["npm:pi-web-access@0.49.0"]},
+        )
         d.submit("lane.asked", lane_id, {"text": "ECHO_META third"})
         r3 = await wait_until(
             lambda: next(
@@ -1581,6 +1701,7 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         )
         assert r3.outcome == "ok" and r3.pid != pid2 and r3.session == sid1
         assert not run.living(pid2)
+        assert "npm:pi-web-access@0.49.0" in json.loads((owner_dir / "settings.json").read_text())["packages"]
     finally:
         await cleanup_daemon(d, home, lane_id)
 
@@ -1764,7 +1885,12 @@ def test_remote_setup_installs_profile_replaces_settings_and_writes_secrets(
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
-        {**hosts.PROFILES["pi"], "harness": f"git:github.com/yasyf/pi-harness@{sha1}", "mcp": True},
+        {
+            **hosts.PROFILES["pi"],
+            "harness": f"git:github.com/yasyf/pi-harness@{sha1}",
+            "packages": ["npm:shared-leak@1.0.0"],
+            "mcp": True,
+        },
     )
 
     pi_home = box_home / ".local" / "state" / "cc-unichat" / "pi"
@@ -1775,7 +1901,16 @@ def test_remote_setup_installs_profile_replaces_settings_and_writes_secrets(
     (agent_dir / "settings.json").symlink_to(victim)
 
     env_path = tmp_path / "shm" / "ccu-3-0.env"
-    profile = {"mcp": {"search": {"type": "http", "url": "https://example.invalid"}}}
+    cc_ui = {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]}
+    hook_override = {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": ["skills/authoring-hooks"]}
+    profile = {
+        "mcp": {"search": {"type": "http", "url": "https://example.invalid"}},
+        "pi_packages": [
+            hook_override,
+            "npm:pi-web-access@0.49.0",
+            "npm:@tintinweb/pi-subagents@0.27.0",
+        ],
+    }
     script, env_body = pi.remote_setup(
         "builder",
         profile,
@@ -1800,7 +1935,14 @@ def test_remote_setup_installs_profile_replaces_settings_and_writes_secrets(
     assert not (agent_dir / "settings.json").is_symlink()
     assert victim.read_text() == "untouched\n"
     assert json.loads((agent_dir / "settings.json").read_text()) == {
-        "packages": ["git:github.com/yasyf/pi-harness", "pkg:remote@1111111"]
+        "packages": [
+            f"git:github.com/yasyf/pi-harness@{sha1}",
+            cc_ui,
+            hook_override,
+            "pkg:remote@1111111",
+            "npm:pi-web-access@0.49.0",
+            "npm:@tintinweb/pi-subagents@0.27.0",
+        ]
     }
     mcp_doc = json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]
     assert mcp_doc == {"search": {"url": "https://example.invalid", "exposure": "direct"}}
@@ -1827,7 +1969,12 @@ def test_remote_setup_installs_profile_replaces_settings_and_writes_secrets(
     assert res_clean.returncode == 0, res_clean.stderr
     assert not (agent_dir / "mcp.json").exists()
     assert json.loads((agent_dir / "settings.json").read_text()) == {
-        "packages": ["git:github.com/yasyf/pi-harness", "pkg:remote@2222222"]
+        "packages": [
+            f"git:github.com/yasyf/pi-harness@{sha2}",
+            cc_ui,
+            {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
+            "pkg:remote@2222222",
+        ]
     }
     installs_3 = [json.loads(ln) for ln in log_file.read_text().splitlines() if json.loads(ln).get("op") == "install"]
     assert len(installs_3) == 2
@@ -1873,17 +2020,24 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert claims == [] and not log_file.exists()
 
     box_home = tmp_path / "box-home"
-    pin = "git:github.com/yasyf/pi-harness@6c3d4744ad81a7c0599c40c28e046799913b8598"
+    pin = "git:github.com/yasyf/pi-harness@fd77f4f9f715799d7dd7d754769bd175b179e349"
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
         {
             **hosts.PROFILES["pi"],
             "harness": pin,
+            "packages": ["npm:shared-leak@1.0.0"],
             "mcp": True,
             "env": {"PI_CC_PERMISSION_MODE": "bypassPermissions", "PI_SKIP_VERSION_CHECK": "1"},
         },
     )
+    monkeypatch.setitem(hosts.PROFILES["role"], "builder", {**builder_pi, "pi_packages": ["npm:pi-web-access"]})
+    kind_unpin, _, data_unpin = await run.start("3.0b", eff, s)
+    assert kind_unpin == "run.ended" and data_unpin["outcome"] == "unstarted"
+    assert "invalid or unpinned pi package source" in data_unpin["result"]
+    assert claims == [] and not log_file.exists()
+    monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
     monkeypatch.setitem(
         hosts.PROFILES,
         "secrets",
@@ -1979,7 +2133,12 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert not (box_home / ".local/state/cc-unichat/pi/agents/builder/mcp.json").exists()
     box_settings = box_home / ".local/state/cc-unichat/pi/agents/builder/settings.json"
     assert json.loads(box_settings.read_text()) == {
-        "packages": ["git:github.com/yasyf/pi-harness", "pkg:remote@6c3d474"]
+        "packages": [
+            pin,
+            {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+            {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
+            "pkg:remote@fd77f4f",
+        ]
     }
     assert "anthropic" in argv and "claude-opus-5-6" in argv
     sh_script = argv[argv.index("-c") + 1]
@@ -2245,7 +2404,12 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert "OPENAI_API_KEY" not in prep_seen[-1]
     impl_settings = box_home / ".local/state/cc-unichat/pi/agents/implement/settings.json"
     assert json.loads(impl_settings.read_text()) == {
-        "packages": ["git:github.com/yasyf/pi-harness", "pkg:remote@6c3d474"]
+        "packages": [
+            "git:github.com/yasyf/pi-harness@fd77f4f9f715799d7dd7d754769bd175b179e349",
+            {"source": "git:github.com/yasyf/cc-ui@b0cf807a1633", "extensions": [], "skills": ["skills/cc-ui"]},
+            {"source": "git:github.com/yasyf/captain-hook@ff8cbe8599b3", "skills": []},
+            "pkg:remote@fd77f4f",
+        ]
     }
     argv = launched[-1][0]
     assert argv[argv.index("--agent-dir") + 1] == f"{pi.REMOTE_HOME}/agents/implement"

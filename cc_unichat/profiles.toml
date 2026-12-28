@@ -185,7 +185,7 @@ email = "709645+yasyf@users.noreply.github.com"
 
 [pi]
 args = ["--no-approve", "--no-context-files", "--no-prompt-templates", "--no-themes"]
-harness = "git:github.com/yasyf/pi-harness@6c3d4744ad81a7c0599c40c28e046799913b8598"
+harness = "git:github.com/yasyf/pi-harness@fd77f4f9f715799d7dd7d754769bd175b179e349"
 profile = "profiles/remote"
 mcp = true
 exposure = "direct"

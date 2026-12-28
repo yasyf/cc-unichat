@@ -29,10 +29,32 @@ QUIET = frozenset(
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
 HARNESS_PIN = re.compile(r"^git:([^/:\s]+/[^/@\s#]+(?:/[^/@\s#]+)+)@([0-9a-fA-F]{40})$")
+NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+GIT_SRC = re.compile(
+    r"^(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s@]+)(?::\d+)?/|git:(?:git@([^/:\s@]+):|([^/:\s@]+)/))"
+    r"([^/@\s#]+(?:/[^/@\s#]+)+)(?:[@#](\S+))?$"
+)
+PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
 REMOTE_HOME = "~/.local/state/cc-unichat/pi"
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
     'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
+)
+SETTINGS_PY = (
+    "import json, re, sys\n"
+    "base, pin, extras, pat, src, dst = sys.argv[1:7]\n"
+    "doc = json.load(open(src))\n"
+    "if not isinstance(doc, dict) or not isinstance(pkgs := doc.get('packages', []), list):\n"
+    "    sys.exit('invalid pi profile settings.json')\n"
+    "merged = {}\n"
+    "for e in (*pkgs, *json.loads(extras)):\n"
+    "    s = (e if isinstance(e, str) else e['source']).strip()\n"
+    "    if not s: sys.exit('invalid pi package entry')\n"
+    "    if s.startswith('npm:'): k = s[:i] if (i := s.rfind('@')) > 4 else s\n"
+    "    elif m := re.fullmatch(pat, s): k = f\"git:{(m[1] or m[2] or m[3]).lower()}/{m[4].removesuffix('.git')}\"\n"
+    "    else: k = s\n"
+    "    merged[k] = (pin if isinstance(e, str) else e | {'source': pin}) if base and s == base else e\n"
+    "open(dst, 'w').write(json.dumps(doc | {'packages': list(merged.values())}, indent=2) + '\\n')\n"
 )
 LIVE: set[Proc] = set()
 
@@ -79,12 +101,57 @@ def resolve_binary(*, local: bool = True) -> str:
 
 
 def local_source(spec: str) -> bool:
-    return not (spec.lower().startswith(("npm:", "git:", "builtin:", "github:")) or "://" in spec)
+    return ((spec.startswith("~/") and len(spec) > 2) or Path(spec).is_absolute()) and "://" not in spec
 
 
 def home_rel(path: Path) -> str:
     h = Path.home()
     return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
+
+
+def pkg_spec(entry: object) -> tuple[str, str]:
+    src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
+    if not isinstance(src, str) or not (s := src.strip()):
+        raise ValueError("pi package source must be a non-empty string")
+    if s.startswith("npm:"):
+        return s, s[:i] if (i := s.rfind("@")) > 4 else s
+    if m := GIT_SRC.fullmatch(s):
+        return s, f"git:{(m[1] or m[2] or m[3]).lower()}/{m[4].removesuffix('.git')}"
+    return s, s
+
+
+def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
+    if (raw := profile.get("pi_packages")) is None:
+        return ()
+    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
+        raise ValueError("pi packages must be a list")
+    out: dict[str, str | dict[str, Any]] = {}
+    for entry in raw:
+        spec, key = pkg_spec(entry)
+        if not (NPM_PIN.fullmatch(spec) or ((m := GIT_SRC.fullmatch(spec)) and m[5]) or local_source(spec)):
+            raise ValueError(f"invalid or unpinned pi package source: {spec}")
+        if isinstance(entry, Mapping):
+            if set(entry) - PKG_KEYS or not all(
+                isinstance(v, bool) if k == "autoload" else isinstance(v, list) and all(isinstance(x, str) for x in v)
+                for k, v in entry.items()
+                if k != "source"
+            ):
+                raise ValueError("invalid pi package entry")
+            entry = {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()} | {"source": spec}
+        out[key] = spec if isinstance(entry, str) else entry
+    return tuple(out.values())
+
+
+def resolve_settings(raw: bytes | str, harness: str, extras: Sequence[str | dict[str, Any]] = ()) -> str:
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or not isinstance(pkgs := doc.get("packages", []), list):
+        raise ValueError("invalid pi profile settings.json")
+    base, pin = (f"git:{m[1]}", f"git:{m[1]}@{m[2].lower()}") if (m := HARNESS_PIN.fullmatch(harness)) else ("", "")
+    merged: dict[str, Any] = {}
+    for e in (*pkgs, *extras):
+        spec, key = pkg_spec(e)
+        merged[key] = (pin if isinstance(e, str) else dict(e) | {"source": pin}) if base and spec == base else e
+    return json.dumps(doc | {"packages": list(merged.values())}, indent=2) + "\n"
 
 
 def resolve_profile(role: str, profile: Mapping[str, Any]) -> tuple[str, str]:
@@ -94,8 +161,7 @@ def resolve_profile(role: str, profile: Mapping[str, Any]) -> tuple[str, str]:
     raw_p = default_p if (p := profile.get("pi_profile")) is None else p
     if not isinstance(raw_h, str) or not (harness := raw_h.strip()):
         raise ValueError("pi harness must be a non-empty string")
-    abs_or_home = (harness.startswith("~/") and len(harness) > 2) or Path(harness).is_absolute()
-    if not (HARNESS_PIN.fullmatch(harness) or (local_source(harness) and abs_or_home)):
+    if not (HARNESS_PIN.fullmatch(harness) or local_source(harness)):
         raise ValueError(f"invalid or unpinned pi harness: {harness}")
     if not isinstance(raw_p, str) or not (rel := raw_p.strip()) or "\\" in rel:
         raise ValueError(f"invalid pi profile: {raw_p!r}")
@@ -172,6 +238,7 @@ def remote_setup(
     home: str = REMOTE_HOME,
 ) -> tuple[str, str]:
     harness, rel = resolve_profile(role, profile)
+    extras = resolve_packages(profile)
     sec = dict(secrets or ())
     if bad := [k for k in sec if not (k.isidentifier() and k.isascii())]:
         raise ValueError(f"invalid secret {bad[0]!r}")
@@ -190,7 +257,9 @@ def remote_setup(
         ]
     else:
         lines.append(f"src={sh_path(harness)}/{shlex.quote(rel)}/settings.json")
-    lines.append('rm -f "$ad/settings.json" && cp "$src" "$ad/settings.json"')
+    base, pin = (f"git:{match[1]}", f"git:{match[1]}@{match[2].lower()}") if match else ("", "")
+    cmd = shlex.join(["python3", "-c", SETTINGS_PY, base, pin, json.dumps(list(extras)), GIT_SRC.pattern])
+    lines.append(f'rm -f "$ad/settings.json" && {cmd} "$src" "$ad/settings.json"')
     if mcp := mcp_doc(profile, local=False):
         lines.append(f'printf %s {shlex.quote(mcp)} > "$ad/mcp.json"')
     if env_file and env_body:
@@ -203,6 +272,10 @@ def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
     harness, rel = resolve_profile(role, profile)
+    extras = resolve_packages(profile)
+    for e in extras:
+        if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists():
+            raise FileNotFoundError(f"missing pi package {home_rel(p)}")
     agent_dir, sess_dir = home / "agents" / role, home / "sessions"
     agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -220,7 +293,7 @@ def prepare_home(
         src = Path(harness).expanduser() / rel / "settings.json"
     if not src.is_file():
         raise FileNotFoundError(f"missing pi profile {rel if match else home_rel(src)}")
-    write_atomic(agent_dir / "settings.json", src.read_bytes())
+    write_atomic(agent_dir / "settings.json", resolve_settings(src.read_bytes(), harness, extras))
     mcp = mcp_doc(profile, verbs, python=python)
     (agent_dir / "mcp.json").unlink(missing_ok=True) if mcp is None else write_atomic(agent_dir / "mcp.json", mcp)
     return agent_dir, sess_dir
