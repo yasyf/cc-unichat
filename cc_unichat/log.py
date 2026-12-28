@@ -9,8 +9,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Task, Undo, Wait, until
-from .reduce import reduce
+from .model import Ask, Effect, Event, Lane, Run, State, Subject, Task, Undo, Wait, until
+from .reduce import reduce, sync_lanes
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -31,19 +31,21 @@ create table if not exists events (seq integer primary key, drive text not null 
 create index if not exists events_drive on events (drive, seq);
 create table if not exists outbox (drive text not null check (drive != ''), id text primary key, kind text not null,
     data text not null);
-create table if not exists subjects (drive text not null check (drive != ''), id text primary key, kind text not null,
-    data text not null);
-create index if not exists subjects_drive on subjects (drive);
-create trigger if not exists one_drive before update of drive on subjects when old.drive != new.drive
+create table if not exists subjects (drive text not null check (drive != ''), id text not null, kind text not null,
+    data text not null, primary key (drive, id));
+create index if not exists subjects_id on subjects (id);
+create trigger if not exists one_drive before insert on subjects when new.kind != 'Lane'
+    and exists (select 1 from subjects where id = new.id and drive != new.drive)
     begin select raise(abort, 'subject id belongs to another drive'); end;
+create table if not exists carried (drive text not null check (drive != ''), row text not null, why text not null,
+    data text not null, primary key (drive, row));
 create table if not exists state (drive text not null check (drive != ''), key text not null, value text not null,
     primary key (drive, key));
 create table if not exists inbox (id integer primary key, drive text not null check (drive != ''), kind text not null,
     subject text not null, data text not null, frame text unique);
 """
 DRIVE_SUB = (
-    "insert into subjects values(?,?,?,?) on conflict(id) do update set drive=excluded.drive, kind=excluded.kind, "
-    "data=excluded.data"
+    "insert into subjects values(?,?,?,?) on conflict(drive, id) do update set kind=excluded.kind, data=excluded.data"
 )
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
 OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record", "target", "lane")
@@ -170,10 +172,13 @@ def baselines(rows: Iterable[tuple[str, str]]) -> Sent:
 
 
 def owning(state: State, assign: Mapping[str, str]) -> Callable[[Iterable[Any]], frozenset[str]]:
-    works, memo = {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}, dict[str, frozenset[str]]()
+    roots = {t.ask for t in state.of(Task) if t.needs.get("node") == "work"} | {
+        a.id for a in state.of(Ask) if a.parent is None
+    }
+    memo = dict[str, frozenset[str]]()
 
     def of(id: str) -> frozenset[str]:
-        if id in assign or id in works:
+        if id in assign or id in roots:
             return frozenset({assign.get(id, id)})
         if id not in memo:
             memo[id] = frozenset()
@@ -186,6 +191,21 @@ def owning(state: State, assign: Mapping[str, str]) -> Callable[[Iterable[Any]],
         return next((d for d in found if d), frozenset())
 
     return first
+
+
+def why(found: frozenset[str]) -> str:
+    return f"ambiguous: {' '.join(sorted(found))}" if found else "unowned"
+
+
+def split(lane: Lane, drive: str, homes: Mapping[str, str], of: Callable[[int], str]) -> Lane:
+    return dataclasses.replace(
+        lane,
+        run=None,
+        session=None,
+        pending=tuple(q for q in lane.pending if of(q) == drive),
+        held=tuple(q for q in lane.held if of(q) == drive),
+        asks=frozenset(a for a in lane.asks if homes.get(a) == drive),
+    )
 
 
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:
@@ -354,9 +374,10 @@ class DriveLog:
         return [d for (d,) in self.db.execute("select drive from state where key = 'seq' order by drive")]
 
     def owner(self, id: str) -> str:
-        if (found := self.db.execute("select drive from subjects where id = ?", (id,)).fetchone()) is None:
-            raise KeyError(id)
-        return found[0]
+        match self.db.execute("select drive from subjects where id = ?", (id,)).fetchall():
+            case [(drive,)]:
+                return drive
+        raise KeyError(id)
 
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)
@@ -432,42 +453,72 @@ class DriveLog:
         self.db.execute(f"delete from outbox where drive = ? and id in ({', '.join('?' * len(ids))})", (drive, *ids))
 
 
-def carry(legacy: Log, store: DriveLog, assign: Mapping[str, str] | None = None) -> list[str]:
-    """Copy a legacy log under the one drive each row's owners name; `assign` settles the rest or nothing is written."""
+def carry(
+    legacy: Log, store: DriveLog, assign: Mapping[str, str] | None = None, *, maintenance: str | None = None
+) -> list[str]:
+    """Copy a legacy log under the one drive each row's owners name, as an import into a disposable store.
+
+    `assign` settles rows by id. Rows still without one owner go to the `maintenance` drive, each with why and its
+    original bytes in `carried`; with no maintenance drive they fail the copy and nothing is written. A lane several
+    drives use is copied into each, holding only that drive's queued events and asks and none of the shared session.
+    """
     state, assign = legacy.replay(), assign or {}
     first, made, bad, used = owning(state, assign), dict[int, list[str]](), dict[str, frozenset[str]](), set[str]()
+    raw, meta, kept = (
+        dict(legacy.db.execute("select id, data from subjects")),
+        dict(legacy.db.execute("select key, value from state")),
+        list[tuple[str, str, str, str]](),
+    )
     for id in state.subjects:
         if m := CREATED.match(id):
             made.setdefault(int(m[1]), []).append(id)
 
-    def one(label: str, seq: int | None, subject: str, data: Mapping[str, Any]) -> str:
-        if len(found := first([subject, *(data.get(f) for f in OWNING), made.get(seq or 0, ())])) != 1:
+    def one(label: str, seq: int | None, subject: str, data: Mapping[str, Any], original: str) -> str:
+        if len(found := first([subject, *(data.get(f) for f in OWNING), made.get(seq or 0, ())])) == 1:
+            used.update(found)
+            return next(iter(found))
+        if maintenance is None:
             bad[label] = found
-        used.update(found)
-        return min(found, default="?")
+            return "?"
+        kept.append((maintenance, label, why(found), original))
+        used.add(maintenance)
+        return maintenance
+
+    def of(seq: int) -> str:
+        return store.db.execute("select drive from events where seq = ?", (seq,)).fetchone()[0]
 
     store.db.execute("begin immediate")
     with store.db:
         for seq, at, kind, subject, data in legacy.db.execute("select seq, at, kind, subject, data from events"):
-            values = (seq, one(f"event {seq}", seq, subject, json.loads(data)), at, kind, subject, data)
+            values = (seq, one(f"event {seq}", seq, subject, json.loads(data), data), at, kind, subject, data)
             store.db.execute("insert into events values(?,?,?,?,?,?)", values)
-        for id, e in legacy.pending():
-            ev = legacy.events([int(id.split(".")[0])])[0]
-            values = (one(f"effect {id}", ev.seq, ev.subject, ev.data), id, e.kind, json.dumps(e.data))
-            store.db.execute("insert into outbox values(?,?,?,?)", values)
-        for id, kind, subject, data in legacy.queued():
-            values = (id, one(f"queued {id}", None, subject, data), kind, subject, json.dumps(data), data.get("frame"))
+        for id, kind, data in legacy.db.execute("select id, kind, data from outbox order by rowid"):
+            store.db.execute("insert into outbox values(?,?,?,?)", (of(int(id.split(".")[0])), id, kind, data))
+        for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
+            values = (id, one(f"queued {id}", None, subject, json.loads(data), data), kind, subject, data, frame)
             store.db.execute("insert into inbox values(?,?,?,?,?,?)", values)
-        homes = {id: one(id, None, id, {}) for id in state.subjects}
-        sent = {about: (one(f"sent:{about}", None, about, {}), pair) for about, pair in legacy.sent().items()}
-        keep = one("defects", None, "defects", {}) if state.defects else None
+        homes = {id: one(id, None, id, {}, raw[id]) for id, s in state.subjects.items() if not isinstance(s, Lane)}
+        users, lanes = dict[str, set[str]](), dict[tuple[str, str], Lane]()
+        for id, s in state.subjects.items():
+            if name := getattr(s, "lane", None):
+                users.setdefault(name, set()).add(homes[id])
+        for lane in state.of(Lane):
+            on = users.get(lane.id, set()) | {homes[a] for a in lane.asks if a in homes}
+            if len(on := on | {of(q) for q in lane.pending + lane.held}) > 1:
+                kept += [(d, lane.id, f"split across {' '.join(sorted(on))}", raw[lane.id]) for d in on]
+                lanes |= {(d, lane.id): split(lane, d, homes, of) for d in on}
+            else:
+                homes[lane.id] = on.pop() if on else one(lane.id, None, lane.id, {}, raw[lane.id])
+        sent = {a: (one(f"sent:{a}", None, a, {}, meta[f"sent:{a}"]), pair) for a, pair in legacy.sent().items()}
+        keep = one("defects", None, "defects", {}, meta["defects"]) if state.defects else None
         if bad:
-            shown = ", ".join(
-                f"{k} ({'ambiguous: ' + ' '.join(sorted(d)) if d else 'unowned'})" for k, d in bad.items()
-            )
+            shown = ", ".join(f"{k} ({why(d)})" for k, d in bad.items())
             raise StateError(f"{len(bad)} rows have no single owning drive: {shown[:4000]}")
         for drive in sorted(used):
-            subs = MappingProxyType({id: s for id, s in state.subjects.items() if homes[id] == drive})
-            mine = State(subs, state.seq, state.defects if drive == keep else MappingProxyType({}))
+            subs = {id: s for id, s in state.subjects.items() if homes.get(id) == drive}
+            subs |= {id: lane for (d, id), lane in lanes.items() if d == drive}
+            defects = state.defects if drive == keep else MappingProxyType({})
+            mine = sync_lanes(State(), State(MappingProxyType(subs), state.seq, defects))
             store.persist(drive, State(), mine, {a: p for a, (d, p) in sent.items() if d == drive})
+        store.db.executemany("insert into carried values(?,?,?,?)", kept)
     return sorted(used)

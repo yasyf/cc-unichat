@@ -1724,28 +1724,39 @@ def test_a_drive_log_reads_and_writes_only_the_named_drive(tmp_path: Path) -> No
     assert [kind for _, kind, _, _ in reopened.queued("ask-b")] == ["tap"]
 
 
-def test_carrying_a_legacy_log_rejects_unclear_owners_until_assigned(tmp_path: Path) -> None:
-    lane = Lane(id="lane-a", wait=None, channel="C1", asks=frozenset({"ask-10", "ask-20"}))
+def test_carrying_two_asks_on_a_shared_lane_splits_its_queue_and_parks_an_unowned_ruling(tmp_path: Path) -> None:
+    lane = Lane(
+        id="lane-a", wait=None, channel="C1", pending=(2, 3), held=(1,), session="s1", asks=frozenset({"ask-20"})
+    )
     roots = [Ask(id=f"ask-{n}", wait=None, words="w", source=f"C1/{n}.0", lane="lane-a") for n in (10, 20)]
-    work = [
-        Task(id=f"task-{n}.w", wait=None, ask=f"ask-{n}", lane="lane-a", brief="b", needs={"node": "work"})
-        for n in (10, 20)
-    ]
+    plan = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="b", needs={"node": "work"})
     child = Ask(id="ask-30", wait=None, words="w", source="C1/30.0", parent="ask-10")
-    card = Decision(id="dec-40", wait=None, ask=None, lane="lane-a", doc={})
+    card = Decision(id="dec-40", wait=None, ask="ask-20", lane="lane-a", doc={})
     legacy = Log(tmp_path / "log.db")
-    legacy.persist(State(), base := State().put(lane, *roots, *work, child, card), {}, full=True)
+    legacy.persist(State(), base := State().put(lane, *roots, plan, child, card), {}, full=True)
     state, _ = legacy.append(base, 1.0, "ruling", "deploys", {"words": "staging first"})
-    legacy.append(state, 2.0, "owner.said", "C1/2.0", {"text": "ship it", "channel": "C1"})
+    state, _ = legacy.append(state, 2.0, "ask.deliverable", "ask-10", {"deliverable": "d"})
+    legacy.append(state, 3.0, "ask.deliverable", "ask-20", {"deliverable": "d"})
+    legacy.enqueue("tap", "dec-40", {"frame": "f1"})
+    legacy.db.execute("insert into outbox values ('3.0', 'post', '{\"about\": \"dec-40\"}')")
     store = log.DriveLog(tmp_path / "drives.db")
-    with pytest.raises(StateError, match=r"lane-a \(ambiguous: ask-10 ask-20\).*ruling-1 \(unowned\)"):
+    with pytest.raises(StateError, match=r"^2 rows .*event 1 \(unowned\), ruling-1 \(unowned\)$"):
         log.carry(legacy, store)
     assert store.drives() == [] and store.events("ask-10") == []
-    assert log.carry(legacy, store, {"lane-a": "ask-10", "ruling-1": "ask-20", "ask-2": "ask-20"}) == [
-        "ask-10",
-        "ask-20",
+    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-10", "ask-20", "upkeep"]
+    a, b, kept = store.load("ask-10"), store.load("ask-20"), store.load("upkeep")
+    assert set(a.subjects) == {"lane-a", "ask-10", "task-10.w", "ask-30"}
+    assert set(b.subjects) == {"lane-a", "ask-20", "dec-40"} and set(kept.subjects) == {"lane-a", "ruling-1"}
+    split = [(s["lane-a"].pending, s["lane-a"].held, s["lane-a"].asks, s["lane-a"].session) for s in (a, b, kept)]
+    assert split == [((2,), (), frozenset(), None), ((3,), (), {"ask-20"}, None), ((), (1,), frozenset(), None)]
+    assert [[e.seq for e in store.events(d)] for d in ("ask-10", "ask-20", "upkeep")] == [[2], [3], [1]]
+    assert [id for id, *_ in store.queued("ask-20")] == [id for id, *_ in legacy.queued()]
+    assert store.pending("ask-20") == legacy.pending() and store.pending("ask-10") == store.pending("upkeep") == []
+    original = dict(legacy.db.execute("select id, data from subjects"))
+    assert store.db.execute("select drive, row, why, data from carried order by drive, row").fetchall() == [
+        ("ask-10", "lane-a", "split across ask-10 ask-20 upkeep", original["lane-a"]),
+        ("ask-20", "lane-a", "split across ask-10 ask-20 upkeep", original["lane-a"]),
+        ("upkeep", "event 1", "unowned", json.dumps({"words": "staging first"})),
+        ("upkeep", "lane-a", "split across ask-10 ask-20 upkeep", original["lane-a"]),
+        ("upkeep", "ruling-1", "unowned", original["ruling-1"]),
     ]
-    assert set(store.load("ask-10").subjects) == {"lane-a", "ask-10", "task-10.w", "ask-30", "dec-40"}
-    assert set(store.load("ask-20").subjects) == {"ask-20", "task-20.w", "ruling-1", "ask-2"}
-    assert store.load("ask-10").seq == 2 and [e.seq for e in store.events("ask-20")] == [1, 2]
-    assert store.pending("ask-20") == legacy.pending() and store.pending("ask-10") == []
