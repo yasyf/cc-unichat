@@ -289,12 +289,14 @@ def tail(out: bytes, err: bytes, limit: int = TAIL) -> str:
     return clip(e or o, limit)
 
 
-async def spawned(*argv: str, stdin: str | None = None, warned: bool = False, env: Any = None) -> tuple[int, str]:
+async def spawned(
+    *argv: str, stdin: str | bytes | None = None, warned: bool = False, env: Any = None
+) -> tuple[int, str]:
     pipe = asyncio.subprocess.PIPE
     inp = pipe if stdin is not None else None
     p = await asyncio.create_subprocess_exec(*argv, stdin=inp, stdout=pipe, stderr=pipe, env=env)
     try:
-        out, err = await p.communicate(stdin.encode() if stdin is not None else None)
+        out, err = await p.communicate(stdin.encode() if isinstance(stdin, str) else stdin)
     except BaseException:
         if p.returncode is None:
             p.kill()
@@ -797,7 +799,16 @@ def ported_judged(state: State, event: Event) -> Result:
     return advance(state, event, change, [grade(change)])
 
 
-HANDLERS["host.woke"] = HANDLERS["github.missed"] = lambda state, event: (state, [read(c) for c in state.live(Change)])
+prev_woke = HANDLERS["host.woke"]
+HANDLERS["github.missed"] = lambda state, event: (state, [read(c) for c in state.live(Change)])
+
+
+def host_woke(state: State, event: Event) -> Result:
+    state, effects = prev_woke(state, event)
+    return state, [*effects, *(read(c) for c in state.live(Change))]
+
+
+HANDLERS["host.woke"] = host_woke
 core_judged = HANDLERS["judge.answered"]
 core_decided, core_undone = HANDLERS["decision.answered"], HANDLERS["decision.undone"]
 HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR --hold WHY"

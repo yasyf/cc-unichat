@@ -998,6 +998,13 @@ def daemon_started(state: State, event: Event) -> Result:
     return (state.put(*updates) if updates else state), effects
 
 
+@on("host.woke")
+def host_woke(state: State, event: Event) -> Result:
+    live = [r for r in state.live(Run) if r.held is None and r.stream and not task_stopped(state, r) and holds(r)]
+    updates = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
+    return (state.put(*updates) if updates else state), [Effect("run.check", {"run": r.id}) for r in live]
+
+
 @on("run.alive")
 def alive(state: State, event: Event) -> Result:
     if not (run := state[event.subject]).open or task_stopped(state, run):

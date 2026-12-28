@@ -42,8 +42,8 @@ KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 RENEW, RENEW_TIMEOUT, KEEP_TTL = PROFILES["hosts"]["renew_before"], 120.0, "15m"
+STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
-ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 STEERING: dict[str, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
@@ -741,7 +741,7 @@ async def refresh_remote_config(argv: Sequence[str] | None = None) -> None:
             print(f"{msg}: {type(error).__name__}: {error}", file=sys.stderr)
 
 
-async def output(*argv: str, stdin: str | None = None) -> bytes:
+async def output(*argv: str, stdin: str | bytes | None = None) -> bytes:
     code, said = await spawned(*argv, stdin=stdin)
     if code:
         raise RuntimeError(f"{' '.join(argv[:2])} exited {code}: {said.strip()}")
@@ -894,7 +894,7 @@ async def start_job(
     wrun = hosts.latest_run(state, work.id) if work is not None else None
     stdin = ((wrun.result if wrun else work.why) or "").encode() if work is not None else b""
     ref = hosts.work_ref(task, wrun.head if wrun else None, kind != "local")
-    step = "ccu-" + id.replace(".", "-")
+    step, step_gate = "ccu-" + id.replace(".", "-"), stream.with_suffix(".step")
     try:
         if kind == "local":
             trees: list[Path] = []
@@ -909,14 +909,13 @@ async def start_job(
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         prep = box_script(None, ref=ref, repo=task.repo) if check else ""
         head = head or await claim_box(step, driver=BOX)
-        if not gate.exists():
+        if not step_gate.exists():
             write_private(stream, json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
             spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
             await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
-        step_cmd = remote("step", "--id", head["step"], *(["--stdin"] * check), head["host"])
-        args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
-        pid = detach([*step_cmd, "--", "python3", "-c", JOB_PY, *args], stream, stdin, gate)
+            args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
+            await detach_step(stream, head, ["python3", "-c", JOB_PY, *args], stdin if check else None)
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
@@ -924,7 +923,7 @@ async def start_job(
         held = quota_hold(str(error)) if kind != "local" and "workspace" not in head else {}
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
-    return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
+    return "run.started", data["run"], {"stream": str(stream), "pid": None, "host": head["host"]} | extra
 
 
 def stopped_reason(state: State, run: Run) -> str | None:
@@ -1112,8 +1111,10 @@ async def start_pi_resident(
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
-    started_before = gate.exists() or (head.get("driver") == pi.DRIVER and pi.span_started(stream, data["run"]))
+    gate, step_gate = stream.with_suffix(".pid"), stream.with_suffix(".step")
+    head, cur = header(stream)[0], state[data["run"]]
+    pi_live = head.get("driver") == pi.DRIVER and pi.span_started(stream, data["run"])
+    started_before = gate.exists() or step_gate.exists() or pi_live
     if not started_before and (not cur.open or reduce.task_stopped(state, cur)):
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
@@ -1181,7 +1182,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head |= {"session": resume} if is_pi and resume else {}
         elif not head:
             head = await claim_box(step, **({"driver": pi.DRIVER} if is_pi else {}))
-        if not gate.exists():
+        active_gate = step_gate if sprite else gate
+        if not active_gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
         wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
@@ -1189,48 +1191,63 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         want_trees = head.get("host") == "local" and profile.get("checkout") and not gate.exists()
         trees = await checkouts(id, repo_name, ref) if want_trees else []
         if sprite:
-            await keyed(head["host"])
-            tree, baked = box_tree(repo_name)
-            at = shell_path(tree) if tree else ""
-            if not gate.exists() and not head.get("kept"):
-                spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
-                await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
-                await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-                if not baked or (ref and at):
-                    prep = box_script(None, ref, repo_name)
-                    prep = prep if baked else f"[ -d {at}/.git ] || ({prep})"
-                    await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
-            extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
-            pi_env, env_file = {}, ""
-            if is_pi and not gate.exists() and not (found and found["step"]):
-                secrets = await pi_secrets(role, profile, picked, task_model=task_model)
-                payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=f"/dev/shm/{head['step']}.env")
-                prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
-                got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                pi_env = PROFILES["pi"].get("env", {})
-                extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"], "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
-                env_file = payload["env_file"]
-            all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
-            env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
-            load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
-            if at:
-                want_head = node == "work" or (role == "implement" and not fresh)
-                hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if want_head else None
-                none = '[ "$rc" = 0 ] && { [ "$ccu_h" = "$ccu_b" ] || [ "$ccu_f" ]; } && rc=1; ' * (role == "implement")
-                cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
-                argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
-            elif load:
-                argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
-            argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        ref_out = f"refs/heads/ccu/{id}" if not repo_name or repo(repo_name).clone else ""
-        rec = ref_out if node == "work" and trees else None
-        if not gate.exists():
-            guard_stopped(state, cur)
-            if owner and current is not None:
-                SENT[data["about"]] = (data["run"], current)
-        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
+            if not step_gate.exists():
+                await keyed(head["host"])
+                tree, baked = box_tree(repo_name)
+                at = shell_path(tree) if tree else ""
+                if not head.get("kept"):
+                    spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
+                    await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
+                    await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
+                    if not baked or (ref and at):
+                        prep = box_script(None, ref, repo_name)
+                        prep = prep if baked else f"[ -d {at}/.git ] || ({prep})"
+                        await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
+                if found and found["step"]:
+                    guard_stopped(state, cur)
+                    write_step(stream, str(found.get("pid") or ""), 0)
+                    WATCHER.note_fresh((head["host"], head["step"]))
+                else:
+                    base_env = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {})
+                    extra = base_env | identities()[1]
+                    pi_env, env_file = {}, ""
+                    if is_pi:
+                        secrets = await pi_secrets(role, profile, picked, task_model=task_model)
+                        env_file = f"/dev/shm/{head['step']}.env"
+                        payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=env_file)
+                        prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
+                        got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
+                        pi_env = PROFILES["pi"].get("env", {})
+                        extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
+                        extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
+                    all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
+                    env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
+                    load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
+                    if at:
+                        want_head = node == "work" or (role == "implement" and not fresh)
+                        ref_head = f"refs/heads/ccu/{id}"
+                        hooks = head_hooks(tree, ref_head, base=not head.get("kept")) if want_head else None
+                        no_push = '[ "$rc" = 0 ] && { [ "$ccu_h" = "$ccu_b" ] || [ "$ccu_f" ]; } && rc=1; '
+                        none = no_push * (role == "implement")
+                        cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
+                        argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
+                    elif load:
+                        argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
+                    guard_stopped(state, cur)
+                    if owner and current is not None:
+                        SENT[data["about"]] = (data["run"], current)
+                    await detach_step(stream, head, [*env, *argv], lead + body)
+            pid: int | None = None
+        else:
+            roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
+            local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+            ref_out = f"refs/heads/ccu/{id}" if not repo_name or repo(repo_name).clone else ""
+            rec = ref_out if node == "work" and trees else None
+            if not gate.exists():
+                guard_stopped(state, cur)
+                if owner and current is not None:
+                    SENT[data["about"]] = (data["run"], current)
+            pid = detach(argv, stream, lead + body, gate, local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
         if "workspace" in head and not head.get("kept") and head["workspace"] not in ws:
@@ -1366,11 +1383,13 @@ def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
 
 def silent(stream: Path) -> str | None:
     head, events, _ = pi.span_lines(stream)
-    meta = ("ccu.exit", "ccu.head")
-    if head.get("kept") or any(ev.get("type") not in meta for ev in events[1:]):
+    if head.get("kept") or any(ev.get("type") not in (None, "ccu.exit", "ccu.head") for ev in events[1:]):
         return None
     err = Path(head["resident"]).with_suffix(".log") if head.get("resident") else stream.with_suffix(".log")
     said = err.read_text(errors="replace") if err.is_file() else ""
+    if not said.strip() and not head.get("resident") and stream.is_file():
+        raw_lines = stream.read_bytes().splitlines()[1:]
+        said = "\n".join(s for b in raw_lines if (s := b.decode(errors="replace").strip()) and not parse_json(b))
     return (said.strip().splitlines() or ["it wrote nothing"])[-1][:300]
 
 
@@ -1440,58 +1459,256 @@ def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | N
     return "run.ended", run.id, out
 
 
-STEP_PROBE = (
-    "import fcntl, os, pathlib, sys\n"
-    "steps = pathlib.Path.home() / '.cc-remote' / 'steps'\n"
-    "d = steps / sys.argv[1]\n"
-    "if d.parent != steps or not (lock := d / 'lock').is_file():\n"
-    "    print('ccu.step:unknown:no lock')\n"
-    "    raise SystemExit(0)\n"
-    "fd = os.open(lock, os.O_RDONLY)\n"
-    "try:\n"
-    "    try:\n"
-    "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-    "    except BlockingIOError:\n"
-    "        print('ccu.step:running')\n"
-    "        raise SystemExit(0)\n"
-    "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
-    "    if (ex := d / 'exit').is_file():\n"
-    "        code = ex.read_text().strip()\n"
-    "        print(f'ccu.step:ended:{code}' if code.lstrip('-').isdigit() else 'ccu.step:unknown:bad exit')\n"
-    "    elif (pf := d / 'pid').is_file() and (raw := pf.read_text().strip()).isdigit() and int(raw) > 0:\n"
-    "        alive = False\n"
-    "        for target in (-int(raw), int(raw)):\n"
-    "            try:\n"
-    "                os.kill(target, 0)\n"
-    "                alive = True\n"
-    "            except ProcessLookupError:\n"
-    "                pass\n"
-    "            except PermissionError:\n"
-    "                alive = True\n"
-    "        print('ccu.step:running' if alive else 'ccu.step:ended:')\n"
-    "    else:\n"
-    "        print('ccu.step:unknown:no exit or pid')\n"
-    "finally:\n"
-    "    os.close(fd)\n"
-)
+def read_step(stream: Path, skip: int, size: int) -> tuple[str, int]:
+    meta = parse_json(p.read_bytes()) if (p := stream.with_suffix(".step")).is_file() else {}
+    off = meta["offset"] if isinstance(meta.get("offset"), int) and meta["offset"] >= 0 else max(0, size - skip)
+    return str(meta.get("pid") or ""), off
+
+
+def write_step(stream: Path, pid: str, offset: int) -> None:
+    pi.write_atomic(stream.with_suffix(".step"), json.dumps({"pid": pid, "offset": offset}) + "\n")
+
+
+def exit_code(ev: Mapping[str, Any]) -> int:
+    if isinstance(code := ev.get("exitCode"), int):
+        return code
+    return 128 if ev.get("signal") or ev.get("oomKilled") else 0
+
+
+def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
+    if inspect_stream(stream)[3] is not None:
+        return
+    need_nl = False
+    if stream.is_file() and stream.stat().st_size > 0:
+        with stream.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            need_nl = f.read(1) != b"\n"
+    write_private(stream, (b"\n" if need_nl else b"") + (json.dumps(payload) + "\n").encode(), "ab")
+
+
+async def detach_step(stream: Path, head: Mapping[str, Any], argv: Sequence[str], stdin: bytes | None) -> str:
+    extra = ["--stdin"] if stdin is not None else []
+    cmd = remote("step", "--detach", "--ttl", STEP_TTL, "--id", head["step"], *extra, head["host"])
+    pid = str(json.loads((await output(*cmd, "--", *argv, stdin=stdin)).decode())["pid"])
+    write_step(stream, pid, 0)
+    WATCHER.note_fresh((head["host"], head["step"]))
+    return pid
 
 
 async def box_workspaces() -> list[dict[str, Any]]:
     return json.loads(await output(*remote("status")))["workspaces"] or []
 
 
-async def step_state(box_host: str, step: str) -> tuple[str, str]:
-    argv = [*remote("step", box_host), "--", "python3", "-c", STEP_PROBE, step]
-    try:
-        said = (await asyncio.wait_for(output(*argv), 30.0)).decode()
-    except Exception as error:
-        return "unknown", f"{type(error).__name__}: {error}"
-    lines = [line.strip() for line in said.splitlines() if line.strip().startswith("ccu.step:")]
-    if not lines:
-        return "unknown", f"unexpected probe output: {said.strip()[:120] or 'empty'}"
-    _, kind, *rest = lines[-1].split(":", 2)
-    detail = rest[0] if rest else ""
-    return (kind, detail) if kind in ("running", "ended") else ("unknown", detail or "unknown")
+async def step_status(box_host: str, step: str, pid: str = "") -> dict[str, Any]:
+    argv = remote("step", "status", box_host, step, *(["--pid", pid] if pid else []))
+    return json.loads((await asyncio.wait_for(output(*argv), 30.0)).decode())
+
+
+class WatchEntry:
+    __slots__ = ("stream", "pid", "offset", "changed")
+
+    def __init__(self, stream: Path, pid: str, offset: int) -> None:
+        self.stream, self.pid, self.offset, self.changed = stream, pid, offset, asyncio.Event()
+
+
+class StepWatcher:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], WatchEntry] = {}
+        self.fresh: set[tuple[str, str]] = set()
+        self.syncing: dict[tuple[str, str], asyncio.Task[Outcome]] = {}
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._retired: dict[asyncio.Task[None], asyncio.subprocess.Process] = {}
+        self._argv: tuple[str, ...] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock: asyncio.Lock | None = None
+        self._crashes = 0
+
+    def _sync_loop(self, want: tuple[str, ...] | None = None) -> asyncio.Lock:
+        if self._loop is not (loop := asyncio.get_running_loop()):
+            self.terminate()
+            self._loop, self._lock = loop, asyncio.Lock()
+        elif want is not None and self._argv is not None and self._argv != want:
+            self._retire(self._proc)
+        assert self._lock is not None
+        return self._lock
+
+    def note_fresh(self, key: tuple[str, str]) -> None:
+        self._sync_loop()
+        self.fresh.add(key)
+
+    def take_fresh(self, key: tuple[str, str]) -> bool:
+        self._sync_loop()
+        return (key in self.fresh) and (self.fresh.discard(key) is None)
+
+    def _retire(self, proc: asyncio.subprocess.Process | None) -> None:
+        if proc is None or self._proc is not proc:
+            return
+        reader, self._proc, self._reader, self._argv = self._reader, None, None, None
+        if proc.stdin is not None and not proc.stdin.is_closing():
+            with suppress(OSError):
+                proc.stdin.close()
+        if reader is not None and not reader.done():
+            self._retired[reader] = proc
+            reader.add_done_callback(lambda t: self._retired.pop(t, None))
+
+    async def _spawn(self, want: tuple[str, ...]) -> asyncio.subprocess.Process:
+        if self._proc is not None and self._proc.returncode is None:
+            return self._proc
+        pipe = asyncio.subprocess.PIPE
+        proc = await asyncio.create_subprocess_exec(
+            *want, stdin=pipe, stdout=pipe, stderr=asyncio.subprocess.DEVNULL, limit=WATCH_LIMIT
+        )
+        self._proc, self._argv = proc, want
+        self._reader = asyncio.create_task(self._read_loop(proc), name="step.watch")
+        return proc
+
+    @staticmethod
+    def _add_line(machine: str, step: str, entry: WatchEntry) -> bytes:
+        msg: dict[str, Any] = {"op": "add", "machine": machine, "step": step, "offset": entry.offset}
+        return (json.dumps(msg | ({"pid": entry.pid} if entry.pid else {})) + "\n").encode()
+
+    async def _send_all(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdin is not None
+        for (machine, step), entry in list(self.entries.items()):
+            proc.stdin.write(self._add_line(machine, step, entry))
+        await proc.stdin.drain()
+
+    async def add(self, machine: str, step: str, pid: str, stream: Path, offset: int) -> WatchEntry:
+        lock, key = self._sync_loop(want := tuple(remote("step", "watch"))), (machine, step)
+        self.fresh.discard(key)
+        if existing := self.entries.get(key):
+            existing.offset = max(existing.offset, offset) if existing.stream == stream else offset
+            existing.stream, existing.pid = stream, pid or existing.pid
+            entry = existing
+        else:
+            entry = self.entries[key] = WatchEntry(stream, pid, offset)
+        async with lock:
+            if self.entries.get(key) is not entry:
+                return entry
+            fresh = self._proc is None or self._proc.returncode is not None
+            proc = await self._spawn(want)
+            try:
+                if fresh:
+                    await self._send_all(proc)
+                else:
+                    assert proc.stdin is not None
+                    proc.stdin.write(self._add_line(machine, step, entry))
+                    await proc.stdin.drain()
+            except OSError:
+                self._retire(proc)
+                await self._send_all(await self._spawn(want))
+        return entry
+
+    def remove(self, machine: str, step: str) -> None:
+        self.fresh.discard(key := (machine, step))
+        if (entry := self.entries.pop(key, None)) is not None:
+            entry.changed.set()
+        proc = self._proc
+        if proc is None or proc.returncode is not None or proc.stdin is None or proc.stdin.is_closing():
+            return
+        if entry is not None:
+            with suppress(OSError):
+                proc.stdin.write((json.dumps({"op": "remove", "machine": machine, "step": step}) + "\n").encode())
+        if not self.entries:
+            self._retire(proc)
+
+    def _handle(self, ev: Mapping[str, Any]) -> None:
+        kind, machine, step = ev.get("type"), ev.get("machine"), ev.get("step")
+        if not (isinstance(machine, str) and isinstance(step, str)):
+            return
+        if kind == "output":
+            if (entry := self.entries.get((machine, step))) is None:
+                return
+            self._crashes, entry.pid = 0, str(ev.get("pid") or entry.pid)
+            if (ev_off := int(ev["offset"])) > entry.offset:
+                raw = (ev.get("data") or "").encode("utf-8")
+                if part := raw[max(0, entry.offset - (ev_off - len(raw))) :]:
+                    write_private(entry.stream, part, "ab")
+                entry.offset = ev_off
+                write_step(entry.stream, entry.pid, entry.offset)
+                entry.changed.set()
+            return
+        if kind not in ("exit", "lost", "error") or (entry := self.entries.pop((machine, step), None)) is None:
+            return
+        self._crashes = 0
+        if kind == "exit":
+            entry.pid, entry.offset = str(ev.get("pid") or entry.pid), max(entry.offset, int(ev.get("offset", 0)))
+            write_step(entry.stream, entry.pid, entry.offset)
+            append_exit(entry.stream, {"type": "ccu.exit", "code": exit_code(ev)})
+        else:
+            detail = ev.get("error") or f"step {step} on {machine} lost"
+            append_exit(entry.stream, {"type": "ccu.exit", "code": None, "why": f"lost: {detail}"})
+        entry.changed.set()
+        if not self.entries:
+            self._retire(self._proc)
+
+    async def _read_loop(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
+        try:
+            while self._proc is proc and (raw := await proc.stdout.readline()):
+                if self._proc is proc and (ev := parse_json(raw)):
+                    self._handle(ev)
+        finally:
+            if proc.returncode is None:
+                if proc.stdin is not None and not proc.stdin.is_closing():
+                    with suppress(OSError):
+                        proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.wait(), 2.0)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+        if self._proc is not proc:
+            return
+        self._proc = self._reader = self._argv = None
+        if not self.entries:
+            return
+        self._crashes += 1
+        await effects.wait(min(0.1 * (2 ** min(self._crashes - 1, 5)), 5.0))
+        async with self._sync_loop():
+            if self.entries and self._proc is None:
+                with suppress(OSError):
+                    await self._send_all(await self._spawn(tuple(remote("step", "watch"))))
+
+    def _drain(self) -> tuple[list[asyncio.Task[Any]], list[asyncio.subprocess.Process]]:
+        for entry in list(self.entries.values()):
+            entry.changed.set()
+        self.entries.clear()
+        self.fresh.clear()
+        tasks = [t for t in (*self.syncing.values(), self._reader, *self._retired) if t is not None and not t.done()]
+        procs = [p for p in (self._proc, *self._retired.values()) if p is not None and p.returncode is None]
+        self.syncing.clear()
+        self._retired.clear()
+        self._proc = self._reader = self._argv = None
+        self._crashes = 0
+        return tasks, procs
+
+    async def close(self) -> None:
+        tasks, procs = self._drain()
+        for p in procs:
+            if p.stdin is not None and not p.stdin.is_closing():
+                with suppress(OSError):
+                    p.stdin.close()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for p in procs:
+            if p.returncode is None:
+                with suppress(ProcessLookupError):
+                    p.kill()
+                await p.wait()
+
+    def terminate(self) -> None:
+        _, procs = self._drain()
+        for p in procs:
+            with suppress(ProcessLookupError):
+                p.kill()
+
+
+WATCHER = StepWatcher()
 
 
 def keep_box(state: State, r: Subject | None) -> bool:
@@ -1550,13 +1767,25 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
                 return None
         if not (step := header(stream := Path(last.stream))[0].get("step")):
             return None
-        at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
-        if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
+        step_pid, _ = read_step(stream, 0, 0)
+        at: dict[str, Any] = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
+        if step_pid:
+            at["pid"] = step_pid
+        try:
+            st = await step_status(last.host, step, step_pid)
+        except Exception:
             return at
+        st_state = st.get("state")
+        if st_state == "running" or (st_state == "exited" and exit_code(st) == 0):
+            pid = str(st.get("pid") or step_pid)
+            return at | ({"pid": pid} if pid else {})
+        err = str(st.get("error") or "").lower()
+        if st_state == "lost" and ("sandbox" in err or "sandbox_not_ready" in err):
+            return None
         evs = (parse_json(line) for line in stream.read_bytes().splitlines())
         sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
         session = next((s for s in sids if isinstance(s, str) and s), None) or last.session
-        return at | {"step": None, "session": session}
+        return {"host": last.host, "workspace": last.workspace, "step": None, "session": session}
     if not resume_pi or (prior := prior_pi(state, about)) is None:
         return None
     try:
@@ -1622,41 +1851,94 @@ def renew(host: str | None, only: list[str] | None = None) -> asyncio.Task[None]
 
 
 class BoxHost(Host):
+    async def sync(self, run: Run, stream: Path, info: Spool) -> Outcome:
+        key = (info[0]["host"], info[0]["step"])
+        if task := WATCHER.syncing.get(key):
+            return await asyncio.shield(task)
+
+        async def run_sync() -> Outcome:
+            if done := ended_from(run, cur := inspect_stream(stream), stream):
+                WATCHER.remove(*key)
+                return done
+            c_head, skip, _, _, progress, _, size = cur
+            step_meta = {"progress": progress} if progress else {}
+            step_pid, saved = read_step(stream, skip, size)
+            st = await step_status(key[0], key[1], step_pid)
+            if existing := WATCHER.entries.get(key):
+                saved = max(saved, existing.offset)
+            if (pid := str(st.get("pid") or step_pid)) and pid != step_pid:
+                write_step(stream, pid, saved)
+            state_val, off = st.get("state"), st.get("offset")
+            if state_val == "running" or (state_val == "exited" and isinstance(off, int) and off > saved):
+                await WATCHER.add(*key, pid, stream, saved)
+                return "run.alive", run.id, step_meta
+            if state_val == "exited":
+                append_exit(stream, {"type": "ccu.exit", "code": exit_code(st)})
+            WATCHER.remove(*key)
+            if done := ended_from(run, fresh := inspect_stream(stream), stream):
+                return done
+            err = st.get("error")
+            why = f"lost: {err}" if err else f"lost: box {key[0]} ({c_head.get('workspace') or '?'}) is gone"
+            return closed(stream, run.id, fresh[2], why=why, paid=fresh[5], head=fresh[0])
+
+        WATCHER._sync_loop()
+        task = WATCHER.syncing[key] = asyncio.create_task(run_sync())
+        task.add_done_callback(lambda t: WATCHER.syncing.pop(key, None) if WATCHER.syncing.get(key) is t else None)
+        return await asyncio.shield(task)
+
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         renew(info[0].get("host") or run.host, scope(info[0]))
-        return await super().probe(run, stream, info, id, state)
+        return await self.sync(run, stream, info)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         renew(host := head.get("host") or run.host, only := scope(head))
         tok = PROGRESS.set(lambda r, d: (renew(host, only), emit(r, d))[1]) if (emit := PROGRESS.get()) else None
+        key = (head["host"], head["step"])
+        done_watching = False
         try:
-            return await super().follow(run, stream, head, offset, state)
+            if done := ended_from(run, info := inspect_stream(stream), stream):
+                return done
+            entry = WATCHER.entries.get(key)
+            if entry is None:
+                if WATCHER.take_fresh(key):
+                    pid, saved = read_step(stream, info[1], info[6])
+                    entry = await WATCHER.add(*key, pid, stream, saved)
+                else:
+                    res = await self.sync(run, stream, info)
+                    if res[0] == "run.ended":
+                        return res
+                    if (entry := WATCHER.entries.get(key)) is None:
+                        return ended_from(run, inspect_stream(stream), stream)
+
+            async def wake() -> None:
+                await entry.changed.wait()
+                entry.changed.clear()
+
+            with open(stream, "rb") as spool:
+                result = await appended(spool, run, offset, wake, head=head)
+            done_watching = result is None or result[0] == "run.ended"
+            return result
+        except asyncio.CancelledError:
+            done_watching = True
+            raise
         finally:
+            if done_watching:
+                WATCHER.remove(*key)
             if tok is not None:
                 PROGRESS.reset(tok)
 
-    async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
-        if task := ATTACHING.get(run.id):
-            return await asyncio.shield(task)
-        head, skip, result, _, progress, _, size = info
-        step = {"progress": progress} if progress else {}
-
-        async def reattach() -> Outcome:
-            gate = stream.parent / f"{stream.stem}.attach.pid"
-            if (ap := read_pid(gate)) and await ours(ap, stream):
-                return "run.alive", run.id, {"pid": ap} | step
-            box_host, workspace = head["host"], head.get("workspace")
-            if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
-                return ended_from(run, inspect_stream(stream), stream) or closed(
-                    stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
-                )
-            gate.unlink(missing_ok=True)
-            argv = remote("step", "attach", head["host"], head["step"], "--offset", str(size - skip))
-            return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step
-
-        task = ATTACHING[run.id] = asyncio.create_task(reattach())
-        task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
-        return await asyncio.shield(task)
+    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
+        host, step = head["host"], head["step"]
+        WATCHER.remove(host, step)
+        pid, _ = read_step(stream, 0, 0)
+        argv = remote("step", "stop", host, step, *(["--pid", pid] if pid else []))
+        try:
+            await asyncio.wait_for(output(*argv), 30.0)
+        except RuntimeError as error:
+            msg = str(error).lower()
+            if not any(s in msg for s in ("not found", "no step ", "lost", "sandbox_not_ready")):
+                raise
+        return None
 
     async def release(
         self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None

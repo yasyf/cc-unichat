@@ -8,7 +8,7 @@ import signal
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -506,16 +506,17 @@ async def file_result(id: str, effect: Effect, state: State) -> Outcome:
     return "context.put", effect.data["lane"], {k: effect.data[k] for k in ("text", "run", "read") if k in effect.data}
 
 
-prev_missed = HANDLERS["github.missed"]
+def with_pending_prs(prev: Callable[[State, Event], Result]) -> Callable[[State, Event], Result]:
+    def missed(state: State, event: Event) -> Result:
+        state, effects = prev(state, event)
+        pending = {(r.repo, r.pr) for r in state.of(Record) if r.repo and r.status == "pending" and r.pr is not None}
+        return state, [*effects, *(Effect("context.pr", {"repo": r, "number": n}) for r, n in sorted(pending))]
+
+    return missed
 
 
-def missed(state: State, event: Event) -> Result:
-    state, effects = prev_missed(state, event)
-    prs = sorted({(r.repo, r.pr) for r in state.of(Record) if r.repo and r.status == "pending" and r.pr is not None})
-    return state, [*effects, *(Effect("context.pr", {"repo": r, "number": n}) for r, n in prs)]
-
-
-HANDLERS["host.woke"] = HANDLERS["github.missed"] = missed
+HANDLERS["github.missed"] = with_pending_prs(HANDLERS["github.missed"])
+HANDLERS["host.woke"] = with_pending_prs(HANDLERS["host.woke"])
 
 
 @on("context.indexed")
