@@ -5,7 +5,7 @@ import json
 import re
 import tempfile
 import tomllib
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from . import changes, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
-from .model import Decision, Effect, Event, Post, State
+from .model import Decision, Effect, Event, Post, State, Subject
 from .reduce import AFTER, Result, active_card, lane_of, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
@@ -198,22 +198,214 @@ async def hear(id: str, effect: Effect, state: State) -> Outcome:
     return "transport.heard", intake.TRANSPORT, {"channels": cs}
 
 
+def doc_refs(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    try:
+        return tuple(dict.fromkeys(Doc.of(raw).refs))
+    except DocError:
+        return ()
+
+
+def touched(before: State, after: State) -> Iterable[str]:
+    if before.subjects is after.subjects:
+        return ()
+    if (ids := after.changed(before)) is not None:
+        return ids
+    bget = before.subjects.get
+    return [k for k, s in after.subjects.items() if s is not bget(k)]
+
+
+def live_post(s: Subject | None) -> bool:
+    return isinstance(s, Post) and bool(s.ref) and not (s.gone or s.draft or s.folded)
+
+
+def edge(table: dict[str, dict[str, None]], key: str, value: str, add: bool) -> None:
+    if add:
+        table.setdefault(key, {})[value] = None
+    elif (bucket := table.get(key)) is not None:
+        bucket.pop(value, None)
+        if not bucket:
+            table.pop(key, None)
+
+
+class StateIndex:
+    def __init__(self) -> None:
+        self.base: State | None = None
+        self.at: State | None = None
+        self.dirty: set[str] = set()
+
+    def _update(self, id: str, prev: Subject | None, cur: Subject | None, state: State) -> None: ...
+    def _reset(self, state: State) -> None: ...
+
+    def _apply(self, keys: Iterable[str], old: Mapping[str, Subject], target: State) -> None:
+        new = target.subjects
+        for k in keys:
+            if (prev := old.get(k)) is not (cur := new.get(k)):
+                self._update(k, prev, cur, target)
+
+    def _step(self, target: State) -> bool:
+        if (at := self.at) is None:
+            return False
+        if target.subjects is at.subjects:
+            return True
+        if (base := self.base) is not None and target.subjects is base.subjects:
+            self._apply(self.dirty, at.subjects, target)
+            self.base, self.at, self.dirty = target, target, set()
+        elif (step := target.changed(at)) is not None:
+            self._apply(step, at.subjects, target)
+            self.base, self.at, self.dirty = at, target, set(step)
+        elif base is not None and (step := target.changed(base)) is not None:
+            self._apply(self.dirty | step.keys(), at.subjects, target)
+            self.at, self.dirty = target, set(step)
+        else:
+            return False
+        return True
+
+    def rebuild(self, before: State, after: State) -> None:
+        self._reset(after)
+        step = None if after.subjects is before.subjects else after.changed(before)
+        self.base = before if after.subjects is before.subjects or step is not None else after
+        self.at, self.dirty = after, set(step) if step is not None else set()
+
+    def sync(self, before: State, after: State) -> None:
+        if self._step(after):
+            if after.subjects is before.subjects:
+                self.base, self.dirty = before, set()
+            return
+        if self._step(before):
+            self.base, self.dirty = before, set()
+            if self._step(after):
+                return
+        self.rebuild(before, after)
+
+    def put(self, after: State, ids: Iterable[str]) -> None:
+        if self.at is not None:
+            keys = set(ids)
+            self._apply(keys, self.at.subjects, after)
+            self.at = after
+            self.dirty.update(keys)
+
+
+class NoticeIndex(StateIndex):
+    def __init__(self) -> None:
+        super().__init__()
+        self.covered: dict[str, dict[str, None]] = {}
+        self.by_about: dict[str, dict[str, None]] = {}
+        self.by_ref: dict[str, dict[str, None]] = {}
+        self.post_refs: dict[str, tuple[str, ...]] = {}
+        self.pages_by_about: dict[str, dict[str, None]] = {}
+        self.closed_by_target: dict[str, dict[str, None]] = {}
+        self.closed_of: dict[str, tuple[str, ...]] = {}
+        self.fallbacks: dict[str, dict[str, None]] = {}
+
+    def _set_closed(self, id: str, dec: Subject | None, state: State) -> None:
+        for t in self.closed_of.pop(id, ()):
+            edge(self.closed_by_target, t, id, False)
+        if isinstance(dec, Decision) and dec.closed is not None:
+            if ts := tuple(dict.fromkeys(closed_refs(dec, state))):
+                self.closed_of[id] = ts
+                for t in ts:
+                    edge(self.closed_by_target, t, id, True)
+
+    def _post(self, id: str, post: Post, add: bool, refs: bool) -> None:
+        if post.folded and post.cover and not post.gone:
+            edge(self.covered, post.cover, id, add)
+        if post.ref and not (post.gone or post.draft):
+            edge(self.by_about, post.about, id, add)
+        if not refs:
+            return
+        if not add:
+            for t in self.post_refs.pop(id, ()):
+                edge(self.by_ref, t, id, False)
+        elif live_post(post) and (found := doc_refs(post.doc)):
+            self.post_refs[id] = found
+            for t in found:
+                edge(self.by_ref, t, id, True)
+
+    def _update(self, id: str, prev: Subject | None, cur: Subject | None, state: State) -> None:
+        same = isinstance(prev, Post) and isinstance(cur, Post) and live_post(prev) and live_post(cur)
+        same = same and cur.doc is prev.doc
+        if isinstance(prev, Post):
+            self._post(id, prev, False, not same)
+        elif isinstance(prev, pages.Page):
+            edge(self.pages_by_about, prev.about, id, False)
+        elif isinstance(prev, Decision):
+            if isinstance(prev, changes.Approval) and prev.closed is not None:
+                edge(self.fallbacks, prev.change, id, False)
+            self._set_closed(id, None, state)
+        if isinstance(cur, Post):
+            self._post(id, cur, True, not same)
+        elif isinstance(cur, pages.Page):
+            edge(self.pages_by_about, cur.about, id, True)
+        elif isinstance(cur, Decision) and cur.closed is not None:
+            if isinstance(cur, changes.Approval) and not any(t != id for t, _ in REF.findall(cur.closed)):
+                edge(self.fallbacks, cur.change, id, True)
+            self._set_closed(id, cur, state)
+        elif isinstance(prev, changes.Change) or isinstance(cur, changes.Change):
+            if not (
+                isinstance(prev, changes.Change) and isinstance(cur, changes.Change) and prev.approval == cur.approval
+            ):
+                for aid in list(self.fallbacks.get(id, ())):
+                    self._set_closed(aid, state.subjects.get(aid), state)
+
+    def _reset(self, state: State) -> None:
+        for table in (
+            self.covered, self.by_about, self.by_ref, self.post_refs,
+            self.pages_by_about, self.closed_by_target, self.closed_of, self.fallbacks,
+        ):
+            table.clear()
+        for s in state.subjects.values():
+            if isinstance(s, Post | Decision | pages.Page):
+                self._update(s.id, None, s, state)
+
+
+SLACK_INDEX = NoticeIndex()
+
+
 def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, decs = before.subjects, list(after.of(Decision))
-    moved = {d.id for d in decs if d is not (b := was.get(d.id)) and b and b.open != d.open}
-    closed = {d.id for d in decs if d.closed is not None and (b := was.get(d.id)) and b.closed != d.closed}
-    live = (p for p in after.of(Post) if p.ref and not (p.gone or p.folded))
-    new = (p for p in live if not isinstance(b := was.get(p.id), Post) or not b.ref or b.folded)
-    if not (moved | (hits := closed | {x for p in new for x in (p.id, p.about)})):
+    SLACK_INDEX.sync(before, after)
+    if not (ids := touched(before, after)):
+        return after, effects
+    was, subs, moved, hits = before.subjects, after.subjects, {}, {}
+    for i in ids:
+        if (s := subs.get(i)) is None or s is (b := was.get(i)):
+            continue
+        if isinstance(s, Decision) and isinstance(b, Decision):
+            if b.open != s.open:
+                moved[i] = None
+            if s.closed is not None and b.closed != s.closed:
+                hits[i] = None
+        elif isinstance(s, Post) and s.ref and not (s.gone or s.folded):
+            if not isinstance(b, Post) or not b.ref or b.folded:
+                hits[s.id] = hits[s.about] = None
+    if not (moved or hits):
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    stale = {d.id for d in decs if d.closed is not None and d.id not in hits and hits & set(trail(d.id, after))}
-    for post in [p for p in after.of(Post) if p.ref and not (p.gone or p.draft) and p.id not in already]:
-        paged = a.about if isinstance(a := after.subjects.get(post.about), pages.Page) else None
-        refs = bool(moved & set(Doc.of(post.doc).refs) or paged in moved)
-        if post.about in stale or (moved and not post.folded and post.about not in moved and refs):
-            after, more = publish(after, event, replace(post, tries=1, returned=()) if post.about in stale else post)
+    stale, queue, seen = {}, list(hits), set(hits)
+    while queue:
+        for dec_id in SLACK_INDEX.closed_by_target.get(queue.pop(), ()):
+            if dec_id not in seen:
+                seen.add(dec_id)
+                stale[dec_id] = None
+                queue.append(dec_id)
+    about, refs, pgs = SLACK_INDEX.by_about, SLACK_INDEX.by_ref, SLACK_INDEX.pages_by_about
+    cand = {
+        pid: None
+        for pid in (
+            *(p for d in stale for p in about.get(d, ())),
+            *(p for d in moved for p in refs.get(d, ())),
+            *(p for d in moved for g in pgs.get(d, ()) for p in about.get(g, ())),
+        )
+        if pid not in already
+    }
+    updated: list[str] = []
+    for pid in cand:
+        post, is_stale = after[pid], after[pid].about in stale
+        if is_stale or (not post.folded and post.about not in moved):
+            after, more = publish(after, event, replace(post, tries=1, returned=()) if is_stale else post)
             effects = [*effects, *more]
+            updated.append(pid)
+    if updated:
+        SLACK_INDEX.put(after, updated)
     return after, effects
 
 
@@ -226,19 +418,25 @@ def tapped(before: State, after: State, event: Event, effects: list[Effect]) -> 
 
 
 def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, fail, hid = before.subjects, event.kind in ("effect.failed", "deadline.fired"), set()
-    for p in after.of(Post):
-        if isinstance(b := was.get(p.id), Post):
+    SLACK_INDEX.sync(before, after)
+    if not (ids := touched(before, after)):
+        return after, effects
+    was, subs, fail, hid = before.subjects, after.subjects, event.kind in ("effect.failed", "deadline.fired"), []
+    for i in ids:
+        if isinstance(p := subs.get(i), Post) and isinstance(b := was.get(i), Post):
             if p.folded > b.folded or p.gone > b.gone or (fail and not p.ref and b.open > p.open):
-                hid.add(p.id)
+                hid.append(i)
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone] if hid else ():
+    affected = [after[pid] for c in hid for pid in SLACK_INDEX.covered.get(c, ())]
+    for post in affected:
         nxt = reduce.follow_cover(after, post.id, after[post.cover].cover if after[post.cover].folded else None)
         live = reduce.valid_cover(after, post, nxt, pending=True)
         after = after.put(post := replace(post, folded=bool(live), cover=live))
         if post.ref and post.id not in already and (not post.folded or after[post.cover].ref):
             after, more = publish(after, event, post)
             effects = [*effects, *more]
+    if affected:
+        SLACK_INDEX.put(after, (p.id for p in affected))
     return after, effects
 
 

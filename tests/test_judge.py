@@ -5,6 +5,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import httpx
@@ -1779,3 +1780,76 @@ async def test_manual_drive_title_persists_in_spend_and_dashboard(
             if d.timer:
                 d.timer.cancel()
             d.log.db.close()
+
+
+def test_titling_updates_only_changed_and_uncurrent_subjects_without_traversing_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items: list[Any] = [Lane(id="lane-a", wait=OWNER, channel="web/lane-a")]
+    for i in range(1, 81):
+        items.append(
+            Task(
+                id=f"task-{i}",
+                wait=None,
+                ask="ask-1",
+                lane="lane-a",
+                brief=f"Work item {i}",
+                outcome="ok",
+                title=f"Done work {i}",
+                title_digest=judge.TITLE_DIGEST,
+            )
+        )
+    for i in range(1, 41):
+        items.append(Post(id=f"post-{i}", wait=None, about="ask-1", channel="C1", doc=SAID_DOC, at=1.0))
+    for i in (90, 91):
+        items.append(
+            Task(
+                id=f"task-{i}",
+                wait=None,
+                ask="ask-1",
+                lane="lane-a",
+                brief=f"Stale work {i}",
+                outcome="ok",
+                title=f"Title Case Old {i}",
+                title_digest="old",
+            )
+        )
+    base = replace(State().put(*items), seq=100)
+    judge.titling(base, base, Event(100, 1.0, "ping", "lane-a", {}), [])
+
+    seen_raw: list[str | None] = []
+    seen_stale: list[str] = []
+    real_raw, real_stale = judge.raw, judge.stale_title
+    monkeypatch.setattr(judge, "raw", lambda s, st: seen_raw.append(s.id if s else None) or real_raw(s, st))
+    monkeypatch.setattr(judge, "stale_title", lambda s, st: seen_stale.append(s.id) or real_stale(s, st))
+
+    new_task = Task(id="task-101", wait=OWNER, ask="ask-1", lane="lane-a", brief="New item")
+    s1 = base.put(new_task)
+    after1, effs1 = judge.titling(base, s1, Event(101, 2.0, "task", "task-101", {}), [])
+    assert [e.data["about"] for e in effs1] == ["task-101"]
+    assert {x for x in seen_raw if x is not None} == {"task-101"} and seen_stale == []
+
+    base2 = replace(after1, seq=101)
+    seen_raw.clear()
+    seen_stale.clear()
+    assert base2.changed(base2) is None
+    assert judge.titling(base2, base2, Event(102, 3.0, "ping", "lane-a", {}), [])[1] == []
+    assert seen_raw == [] and seen_stale == []
+
+    s3 = base2.put(replace(base2["task-101"], title="New item", title_digest=judge.TITLE_DIGEST))
+    after3, effs3 = judge.titling(base2, s3, Event(103, 4.0, "titled", "task-101", {"stale": True}), [])
+    assert [e.data["about"] for e in effs3] == ["task-91"]
+    assert seen_stale == ["task-91"]
+
+    base4 = replace(after3, seq=103)
+    seen_raw.clear()
+    seen_stale.clear()
+    after4, effs4 = judge.titling(base4, base4, Event(104, 5.0, "daemon.started", "daemon", {}), [])
+    assert [e.data["about"] for e in effs4] == ["task-90", "task-91"]
+    assert seen_stale == ["task-90"]
+
+    extra = Task(id="task-105", wait=OWNER, ask="ask-1", lane="lane-a", brief="Detached item")
+    detached = State(subjects=MappingProxyType({**after4.subjects, extra.id: extra}), seq=after4.seq)
+    assert detached.changed(after4) is None
+    _, effs5 = judge.titling(after4, detached, Event(105, 6.0, "task", extra.id, {}), [])
+    assert [e.data["about"] for e in effs5] == ["task-105"]

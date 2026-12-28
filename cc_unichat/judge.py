@@ -25,6 +25,7 @@ from .effects import Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, option_labels, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
+from .slack import StateIndex, touched
 from .speak import flat, problems
 
 MODEL, JEV_DOLLARS_PER_TOKEN = "jev-1.14.0", 0.042 / 1_000_000
@@ -395,26 +396,82 @@ def unfinished(s: Subject, state: State) -> bool:
     return bool(t and not usable_title(s.title, t))
 
 
+def text_of(s: Subject) -> str | None:
+    if isinstance(s, Ask):
+        return None if s.title_digest == MANUAL else s.words or None
+    if isinstance(s, Task):
+        return s.brief or None
+    return s.result if isinstance(s, Run) and run_titled(s) else None
+
+
+class TitleIndex(StateIndex):
+    def __init__(self) -> None:
+        super().__init__()
+        self.digest: str = ""
+        self.uncurrent: dict[str, None] = {}
+        self.unfinished_ids: dict[str, None] = {}
+
+    def _update(self, id: str, prev: Subject | None, cur: Subject | None, state: State) -> None:
+        self.uncurrent.pop(id, None)
+        self.unfinished_ids.pop(id, None)
+        if isinstance(cur, Ask | Task | Run) and (t := text_of(cur)):
+            if cur.title_digest != self.digest:
+                self.uncurrent[id] = None
+            elif cur.title and not usable_title(cur.title, t):
+                self.unfinished_ids[id] = None
+
+    def _reset(self, state: State) -> None:
+        self.digest = TITLE_DIGEST
+        self.uncurrent.clear()
+        self.unfinished_ids.clear()
+        for s in state.subjects.values():
+            if isinstance(s, Ask | Task | Run):
+                self._update(s.id, None, s, state)
+
+    def sync(self, before: State, after: State) -> None:
+        self.rebuild(before, after) if self.digest != TITLE_DIGEST else super().sync(before, after)
+
+
+TITLE_INDEX = TitleIndex()
+
+
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, subs = before.subjects, after.subjects.values()
-    changed = [s for s in subs if s is not (p := was.get(s.id)) and (t := raw(s, after)) and t != raw(p, before)]
+    TITLE_INDEX.sync(before, after)
+    was, subs = before.subjects, after.subjects
+    changed = [
+        s
+        for i in touched(before, after)
+        if (s := subs.get(i)) is not None
+        and s is not (p := was.get(i))
+        and (t := raw(s, after))
+        and t != raw(p, before)
+    ]
     stale_out: list[Subject] = []
+    marked: list[Subject] = []
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
-        stale = sorted((s for s in subs if stale_title(s, after)), key=title_order, reverse=True)
+        stale = sorted(
+            (s for i in TITLE_INDEX.uncurrent if stale_title(s := subs[i], after)),
+            key=title_order,
+            reverse=True,
+        )
         inflight = event.data.get("retitling", 0)
-        retry = sorted((s for s in subs if s.id not in seen and unfinished(s, after)), key=title_order, reverse=True)
+        retry = sorted(
+            (s for i in TITLE_INDEX.unfinished_ids if i not in seen and unfinished(s := subs[i], after)),
+            key=title_order,
+            reverse=True,
+        )
         stale_out = ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]
-        if mark := [s for s in stale if s.id in seen] + [s for s in stale_out if s.title_digest != TITLE_DIGEST]:
-            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in mark))
+        if marked := [s for s in stale if s.id in seen] + [s for s in stale_out if s.title_digest != TITLE_DIGEST]:
+            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in marked))
     elif event.kind == "titled" and event.data.get("stale"):
         seen = set(event.data.get("titling", ()))
-        cands = (
-            s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST and s.id not in seen
-        )
+        cands = (subs[i] for i in TITLE_INDEX.uncurrent if i not in seen)
         if more := next((s for s in sorted(cands, key=title_order, reverse=True) if stale_title(s, after)), None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))
-            stale_out = [more]
+            stale_out = marked = [more]
+    if marked:
+        TITLE_INDEX.put(after, (s.id for s in marked))
     made = [Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed]
     made += [Effect("title", {"about": s.id, "text": raw(s, after), "stale": True}) for s in stale_out]
     return after, [*effects, *made]

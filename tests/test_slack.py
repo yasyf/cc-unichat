@@ -5,6 +5,7 @@ import os
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -14,7 +15,7 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
 from cc_unichat.effects import EXECUTORS, Refused
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Effect, Event, Post, State, Undo
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, State, Undo
 from cc_unichat.slack import Drawn, Slack, SlackError, SlackRefused, View, layout, rebind
 from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
 from tests.changes import ONE, QUEUE
@@ -2372,3 +2373,89 @@ def test_pr_card_rebind_omits_ack_pause_fold_only_without_decision_and_fails_clo
         ]
         with pytest.raises(SlackRefused):
             rebind(section, None, head, "", {})
+
+
+def test_marked_and_uncovered_update_only_affected_references_without_traversing_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def text_doc(text: str) -> dict[str, Any]:
+        return {"blocks": [{"kind": "text", "text": text}]}
+
+    def mk_post(id: str, about: str, doc: dict[str, Any], at: float, ref: str | None = None, **kw: Any) -> Post:
+        return Post(id=id, wait=OWNER if ref is None else None, about=about, channel="C1", doc=doc, at=at, ref=ref, **kw)
+
+    items: list[Any] = [
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="ship", source="web/1", lane="lane-a"),
+    ]
+    for i in range(80):
+        did, pid = f"dec-hist-{i}", f"post-hist-{i}"
+        items.extend(
+            (
+                Decision(id=did, wait=None, ask="ask-1", lane="lane-a", doc=QUESTION, closed=f"old {i}", closed_at=1.0),
+                mk_post(pid, "ask-1", text_doc(f"See {{{did}|h}}"), 1.0, f"{ROOT}h{i}"),
+                mk_post(f"post-fold-{i}", "ask-1", text_doc("old"), 0.5, f"{ROOT}f{i}", folded=True, cover=pid),
+            )
+        )
+    items.extend(
+        (
+            Decision(id="dec-open", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+            mk_post("post-open-card", "dec-open", QUESTION, 1.0, f"{ROOT}1"),
+            mk_post("post-ref", "ask-1", text_doc("Call: {dec-open|ship day}"), 1.0, f"{ROOT}2"),
+            pages.Page(id="page-ref", wait=None, about="dec-open", lane="lane-a", title="Notes", at=1.0),
+            mk_post("post-page", "page-ref", text_doc("Page link"), 1.0, f"{ROOT}3"),
+            Decision(id="dec-next", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+            mk_post("post-next", "dec-next", QUESTION, 2.0),
+            Decision(
+                id="dec-old",
+                wait=None,
+                ask="ask-1",
+                lane="lane-a",
+                doc=QUESTION,
+                closed="Use {dec-next|next}",
+                closed_at=1.0,
+            ),
+            mk_post("post-old", "dec-old", QUESTION, 1.0, f"{ROOT}4"),
+            mk_post("post-cover", "ask-1", text_doc("cover"), 2.0, f"{ROOT}5"),
+            mk_post("post-covered", "ask-1", text_doc("covered"), 1.0, f"{ROOT}6", folded=True, cover="post-cover"),
+        )
+    )
+    base = replace(State().put(*items), seq=100)
+    slack.uncovered(base, base, Event(100, 1.0, "ping", "lane-a", {}), [])
+    slack.marked(base, base, Event(100, 1.0, "ping", "lane-a", {}), [])
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    parsed_docs: list[Any] = []
+    real_doc_refs = slack.doc_refs
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(slack, "trail", fail_scan)
+    monkeypatch.setattr(slack, "doc_refs", lambda raw: parsed_docs.append(raw) or real_doc_refs(raw))
+
+    s1 = base.put(replace(base["dec-open"], wait=None, answer="Ship today"))
+    after1, effs1 = slack.marked(base, s1, Event(101, 2.0, "decision.answered", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs1 if e.kind == "publish"} == {"post-ref", "post-page"}
+    assert parsed_docs == []
+
+    base2 = replace(after1, seq=101)
+    s2 = base2.put(replace(base2["post-next"], wait=None, ref=f"{ROOT}7"))
+    after2, effs2 = slack.marked(base2, s2, Event(102, 3.0, "post.published", "post-next", {}), [])
+    assert {e.data["post"] for e in effs2 if e.kind == "publish"} == {"post-old"}
+
+    base3 = replace(after2, seq=102)
+    s3 = base3.put(replace(base3["post-cover"], folded=True, cover="post-next"))
+    after3, effs3 = slack.uncovered(base3, s3, Event(103, 4.0, "curated", "lane-a", {}), [])
+    assert {e.data["post"] for e in effs3 if e.kind == "publish"} == {"post-covered"}
+    assert after3["post-covered"].folded is False and after3["post-covered"].cover is None
+
+    base4 = replace(after3, seq=103)
+    assert base4.changed(base4) is None
+    assert slack.uncovered(base4, base4, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+    assert slack.marked(base4, base4, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+
+    reopened = replace(base4["dec-open"], wait=OWNER, answer=None)
+    detached = State(subjects=MappingProxyType({**base4.subjects, "dec-open": reopened}), seq=base4.seq)
+    assert detached.changed(base4) is None
+    _, effs4 = slack.marked(base4, detached, Event(105, 6.0, "decision.undone", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs4 if e.kind == "publish"} == {"post-ref", "post-page"}
