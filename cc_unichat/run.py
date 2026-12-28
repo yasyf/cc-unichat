@@ -317,6 +317,7 @@ def command(
     root: bool = True,
     fork: str | None = None,
     effort: str | None = None,
+    extensions: Sequence[str] | None = None,
 ) -> tuple[list[str], bytes]:
     if fork is not None:
         base = command("owner", None, local, model, project_rules, root=root, effort=effort)[0][:-1]
@@ -326,8 +327,9 @@ def command(
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model):
         (prov, mod), extra = pi.resolve_model(role, profile, model), profile.get("args", ())
-        mcp = pi.mcp_flags(profile, (exts := pi.resolve_extensions(profile))[0])[0]
-        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extensions=exts, extra=extra)
+        exts = tuple(extensions) if extensions is not None else pi.resolve_extensions(profile, local=local)
+        mcp = pi.mcp_flags(profile, exts[0], local=local)[0]
+        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extensions=exts, extra=extra, local=local)
     if codex.is_codex(picked := profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
@@ -395,6 +397,14 @@ async def inherited_env(
     if verify:
         await verify_push_guard(env, HOME)
     return env
+
+
+async def pi_secrets(role: str, profile: Mapping[str, Any], lane_model: str | None) -> dict[str, str]:
+    await remember_secrets()
+    allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
+    allow |= {"OPENAI_API_KEY"} if pi.resolve_model(role, profile, lane_model)[0] == "openai" else set()
+    names = config.settings()["secrets"].keys() - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
+    return {k: v for k in sorted(names) if (v := os.environ.get(k))}
 
 
 async def environment(run: str, role: str, *, verify: bool = False, lane_model: str | None = None) -> dict[str, str]:
@@ -716,8 +726,8 @@ async def refresh_remote_config(argv: Sequence[str] | None = None) -> None:
             print(f"{msg}: {type(error).__name__}: {error}", file=sys.stderr)
 
 
-async def output(*argv: str) -> bytes:
-    code, said = await spawned(*argv)
+async def output(*argv: str, stdin: str | None = None) -> bytes:
+    code, said = await spawned(*argv, stdin=stdin)
     if code:
         raise RuntimeError(f"{' '.join(argv[:2])} exited {code}: {said.strip()}")
     return said.encode()
@@ -1165,8 +1175,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             return "run.started", data["run"], started
         sprite, step, owner = profile["host"] == "remote", "ccu-" + id.replace(".", "-"), role == "owner"
         picked = bound.model if bound and owner else None
-        if (is_pi := pi.is_pi(role, profile, picked)) and sprite:
-            raise ValueError(f"remote pi is unsupported (role {role!r})")
+        is_pi = pi.is_pi(role, profile, picked)
         local = {} if sprite else await environment(data["run"], role, verify=not gate.exists(), lane_model=picked)
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
@@ -1192,9 +1201,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
-            head["step"] = found["step"] or step
+            head |= {"step": found["step"] or step} | ({"driver": pi.DRIVER} if is_pi else {})
         elif not head:
-            head = await claim_box(step)
+            head = await claim_box(step, **({"driver": pi.DRIVER} if is_pi else {}))
         if not gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
@@ -1216,11 +1225,31 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     prep = prep if baked else f"[ -d {at}/.git ] || ({prep})"
                     await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
-            env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
+            pi_env, env_file = {}, ""
+            if is_pi and not gate.exists() and not (found and found["step"]):
+                verbs = () if owner else profile.get("verbs", ("show", "problem", "tell"))
+                secrets = await pi_secrets(role, profile, picked)
+                payload = pi.remote_prepare(
+                    role, profile, verbs, secrets=secrets, env_file=f"/dev/shm/{head['step']}.env"
+                )
+                prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
+                got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
+                exts = got["extensions"]
+                argv, lead = command(
+                    role, resume, False, picked, rules, root=root, fork=fork, effort=effort, extensions=exts
+                )
+                pi_env = pi.remote_env()
+                extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"], "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
+                env_file = got["env_file"]
+            all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
+            env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
+            load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
             if at:
                 hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if node == "work" else None
                 cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}exit "$rc"' if hooks else 'exec "$@"'
-                argv = ["sh", "-c", f"cd {at}; {cmd}", "_", *argv]
+                argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
+            elif load:
+                argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
@@ -1597,8 +1626,9 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
     if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
         return at
-    lines = stream.read_bytes().splitlines()
-    session = next((s for line in lines if isinstance(s := parse_json(line).get("session_id"), str)), None)
+    evs = (parse_json(line) for line in stream.read_bytes().splitlines())
+    sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
+    session = next((s for s in sids if isinstance(s, str) and s), None)
     return at | {"step": None, "session": session}
 
 
