@@ -681,9 +681,11 @@ def test_replacing_an_answered_closed_non_decision_or_foreign_decision_is_refuse
     updated = {**ASKED, "title": "Corrected?"}
 
     def check(subject: str, target: str) -> str | None:
-        request = {"kind": "decide", "subject": subject, "data": {"doc": updated, "replaces": target}}
-        return refusal(story.state, request)
+        data = {"correct": target, "field": "/title", "value": "Corrected?"}
+        return refusal(story.state, {"kind": "decide", "subject": subject, "data": data})
 
+    full = {"kind": "decide", "subject": "ask-1", "data": {"doc": updated, "replaces": "dec-5"}}
+    assert "full replacement" in (refusal(story.state, full) or "")
     assert check("ask-1", "dec-5") is None
     assert check("lane-a", "dec-6") is None
     assert check("ask-1", "dec-6") is None
@@ -826,9 +828,11 @@ def test_lane_card_with_opened_ask_can_be_replaced_through_its_lane_or_ask() -> 
     again = {**ASKED, "title": "Updated again?"}
 
     def check(subject: str, target: str) -> str | None:
-        request = {"kind": "decide", "subject": subject, "data": {"doc": updated, "replaces": target}}
-        return refusal(story.state, request)
+        data = {"correct": target, "field": "/title", "value": "Updated?"}
+        return refusal(story.state, {"kind": "decide", "subject": subject, "data": data})
 
+    full = {"kind": "decide", "subject": "lane-a", "data": {"doc": updated, "replaces": "dec-5"}}
+    assert "full replacement" in (refusal(story.state, full) or "")
     assert check("lane-a", "dec-5") is None
     assert check("ask-5", "dec-5") is None
     assert check("lane-b", "dec-5") == "dec-5 belongs to ask-5, not lane-b"

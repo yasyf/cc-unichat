@@ -92,13 +92,16 @@ def test_owner_usage_page_line_states_the_glance_and_scope_shapes_the_validator_
             pages.check(bad)
 
 
-def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_decide_correct_sends_field_correction_and_drops_replace(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 9})
     doc = {"title": "Which?", "blocks": [{"kind": "options", "options": [{"label": "a"}, {"label": "b"}]}]}
-    result = CliRunner().invoke(main, ["decide", "ask-1", json.dumps(doc), "--replace", "dec-3"])
+    args = ["decide", "ask-1", json.dumps("Fixed."), "--correct", "dec-3", "--field", "/blocks/1/text"]
+    result = CliRunner().invoke(main, args)
     assert result.exit_code == 0 and json.loads(result.output) == {"seq": 9, "decision": "dec-3"}
-    assert sent == [("decide", "ask-1", {"doc": doc, "replaces": "dec-3"})]
+    assert sent == [("decide", "ask-1", {"correct": "dec-3", "field": "/blocks/1/text", "value": "Fixed."})]
+    assert CliRunner().invoke(main, ["decide", "ask-1", json.dumps(doc), "--replace", "dec-3"]).exit_code == 2
+    assert CliRunner().invoke(main, ["decide", "ask-1", json.dumps("x"), "--correct", "dec-3"]).exit_code == 2
     opened = CliRunner().invoke(main, ["decide", "lane-a", json.dumps(doc)])
     assert opened.exit_code == 0 and json.loads(opened.output) == {"seq": 9, "decision": "dec-9"}
     assert sent[-1] == ("decide", "lane-a", {"doc": doc, "opens": True})

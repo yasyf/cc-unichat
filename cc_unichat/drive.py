@@ -751,12 +751,14 @@ def card_ask(a: Subject | None) -> bool:
 
 
 def decide_data(state: State, subject: str, data: Mapping[str, Any]) -> str | Mapping[str, Any]:
+    if "correct" in data or "field" in data:
+        return "--correct cannot be combined with --item" if "item" in data else data
     t, item = state.subjects.get(subject), data.get("item")
     asks = (a for a in state.live(Ask) if isinstance(t, Lane) and a.lane == t.id and card_ask(a))
     strict = t if card_ask(t) else min(asks, key=lambda a: seq(a.id), default=None)
     if strict is not None and (not isinstance(t, Ask) or not isinstance(item, str) or not item or "doc" in data):
         return (
-            f"{strict.id} defines a card check; use: ccu decide {strict.id} --item ITEM [--replace DEC]\n"
+            f"{strict.id} defines a card check; use: ccu decide {strict.id} --item ITEM\n"
             f"For unrelated questions: ccu ask {strict.lane or 'LANE'} WORDS then ccu decide NEW_ASK DOC"
         )
     if item is None:

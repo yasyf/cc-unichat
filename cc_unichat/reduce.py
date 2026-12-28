@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from . import hosts, model, pi, prcard
-from .doc import Change, Doc
+from .doc import Change, Doc, DocError, patch_decide, patch_field
 from .hosts import JOB, META, blockers, boxed, capped, deps, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 
@@ -384,11 +384,11 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
     return state, effects
 
 
-def replace_card(state: State, event: Event, dec: Decision, doc: Mapping[str, Any]) -> Result:
+def replace_card(state: State, event: Event, dec: Decision, doc: Mapping[str, Any], in_place: bool = False) -> Result:
     state = state.put(dec := replace(dec, doc=doc))
     cards = [p for p in decision_cards(state.subjects, dec) if not p.draft]
-    roots = [p for p in cards if is_root(p)]
-    keep = max(roots, key=lambda p: (bool(p.ref or p.open), post_key(p))) if roots else None
+    pool = [p for p in cards if is_root(p)] or (cards if in_place else [])
+    keep = max(pool, key=lambda p: (bool(p.ref or p.open), post_key(p))) if pool else None
     src = keep or (max(cards, key=post_key) if cards else None)
     tail = [b for b in src.doc["blocks"] if b.get("kind") == "status"] if src else []
     body, raw = ({**doc, "blocks": [*doc["blocks"], *tail]} if tail else doc), f"post-{event.seq}"
@@ -1151,7 +1151,14 @@ def label(state: State, doc: Mapping[str, Any]) -> str:
 def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if why := stopped_msg(subjects, subject):
         return why
-    if (old_id := data.get("replaces")) is None:
+    correct = "correct" in data or "field" in data
+    if correct:
+        if not (isinstance(data.get("correct"), str) and isinstance(data.get("field"), str) and "value" in data):
+            return "--correct needs DECISION, --field POINTER and JSON_VALUE"
+        if any(k in data for k in ("doc", "item", "replaces", "apart")):
+            return "--correct takes only JSON_VALUE, DECISION and --field"
+        old_id = data["correct"]
+    elif (old_id := data.get("replaces")) is None:
         return None
     if type(old := subjects.get(old_id)) is not Decision:
         return f"{old_id} is not a {'replaceable ' if isinstance(old, Decision) else ''}decision"
@@ -1160,10 +1167,19 @@ def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str
     if old.ask is not None:
         opened = isinstance(ask := subjects.get(old.ask), Ask) and ask.source == old.ask
         ok = subject == old.ask or (opened and old.ask == f"ask-{old_id.removeprefix('dec-')}" and subject == old.lane)
-        return None if ok else f"{old_id} belongs to {old.ask}, not {subject}"
-    target = subjects.get(subject)
-    lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask | model.Record) else None
-    return None if lane == old.lane else f"{old_id} belongs to {old.lane}, not {subject}"
+        if not ok:
+            return f"{old_id} belongs to {old.ask}, not {subject}"
+    else:
+        t = subjects.get(subject)
+        lane = t.id if isinstance(t, Lane) else t.lane if isinstance(t, Ask | model.Record) else None
+        if lane != old.lane:
+            return f"{old_id} belongs to {old.lane}, not {subject}"
+    if correct:
+        try:
+            patch_decide(old.doc, data["field"], data["value"])
+        except DocError as error:
+            return str(error)
+    return None
 
 
 RULES["decide"] = decide_rule
@@ -1171,6 +1187,10 @@ RULES["decide"] = decide_rule
 
 @on("decide")
 def decide(state: State, event: Event) -> Result:
+    if (cid := event.data.get("correct")) is not None:
+        old = state[cid]
+        patched = patch_field(old.doc, event.data["field"], event.data["value"])
+        return replace_card(state, event, old, patched, in_place=True)
     target, doc = state[event.subject], event.data["doc"]
     match target:
         case Ask(id=ask_id, lane=str(lane)):

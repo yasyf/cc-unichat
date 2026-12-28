@@ -1593,3 +1593,90 @@ async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daem
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_decide_field_correction_updates_only_named_field_in_place_and_refuses_full_replace_and_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    sent: list[tuple[str, ...]] = []
+
+    async def fake_slack(*args: str) -> dict[str, Any]:
+        sent.append(args)
+        return {"permalink": f"https://acme.slack.com/archives/C1/p{len(sent)}"} if args[0] == "send" else {"ok": True}
+
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        return await Slack(fake_slack, tmp_path).publish(state[effect.data["post"]], state)
+
+    daemon = Fakes().daemon(tmp_path, publish=publish)
+    daemon.submit("owner.said", "C1/1.0", {"text": "pick store", "channel": "C1"})
+    await settle(daemon)
+    card = {
+        "title": "Which store?",
+        "blocks": [
+            {"kind": "story", "happened": "Benchmarks finished.", "matters": "Picks the log engine."},
+            {"kind": "text", "text": "Old detail."},
+            {"kind": "options", "options": [{"label": "A", "cost": "$1"}, {"label": "B", "cost": "$2"}]},
+        ],
+    }
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            runner = CliRunner()
+            opened = await asyncio.to_thread(runner.invoke, cli.main, ["decide", "ask-1", json.dumps(card)])
+            assert opened.exit_code == 0, opened.output
+            dec_id = json.loads(opened.output)["decision"]
+            post_id = f"post-{dec_id.removeprefix('dec-')}"
+            await settle(daemon)
+            orig_ref = daemon.state[post_id].ref
+            assert [c[0] for c in sent] == ["send"]
+
+            fixed = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", "ask-1", json.dumps("New detail."), "--correct", dec_id, "--field", "/blocks/1/text"],
+            )
+            assert fixed.exit_code == 0, fixed.output
+            assert json.loads(fixed.output)["decision"] == dec_id
+            await settle(daemon)
+
+            assert [d.id for d in daemon.state.of(reduce.Decision)] == [dec_id]
+            assert [p.id for p in daemon.state.of(Post)] == [post_id]
+            assert daemon.state[post_id].ref == orig_ref
+            assert [c[0] for c in sent] == ["send", "edit"] and sent[1][2] == orig_ref
+            want = {**card, "blocks": [card["blocks"][0], {"kind": "text", "text": "New detail."}, card["blocks"][2]]}
+            assert daemon.state[dec_id].doc == want and daemon.state[post_id].doc == want
+
+            assert runner.invoke(cli.main, ["decide", "ask-1", json.dumps(card), "--replace", dec_id]).exit_code == 2
+            full_rep = {"kind": "decide", "subject": "ask-1", "data": {"doc": card, "replaces": dec_id}}
+            assert "full replacement" in daemon.answer(full_rep)["refused"]
+            for bad_field, bad_val in (
+                ("/blocks/1/missing", "x"),
+                ("/blocks/9/text", "x"),
+                ("/blocks/-/text", "x"),
+                ("", card),
+                ("/blocks", card["blocks"]),
+                ("/blocks/1/text", ""),
+                ("/blocks/2/options/0/label", "B"),
+                ("/blocks/2", {"kind": "text", "text": "No options"}),
+            ):
+                bad = await asyncio.to_thread(
+                    runner.invoke,
+                    cli.main,
+                    ["decide", "ask-1", json.dumps(bad_val), "--correct", dec_id, "--field", bad_field],
+                )
+                assert bad.exit_code != 0, (bad_field, bad_val)
+            assert daemon.state[dec_id].doc == want
+
+            daemon.submit("decision.answered", dec_id, {"answer": "A"})
+            await settle(daemon)
+            ans_bad = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", "ask-1", json.dumps("Late edit."), "--correct", dec_id, "--field", "/blocks/1/text"],
+            )
+            assert ans_bad.exit_code != 0 and f"{dec_id} is already answered" in ans_bad.output
+            assert daemon.state[dec_id].doc == want
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

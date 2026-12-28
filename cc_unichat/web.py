@@ -175,7 +175,9 @@ def replaced(state: State, id: str, log: Log | None) -> str:
     if isinstance(state.subjects.get(did), Decision) or not (n := did[4:]).isdigit():
         return id
     events = log.events([int(n)])
-    if not events or events[0].kind != "decide" or not isinstance(target := events[0].data.get("replaces"), str):
+    if not events or events[0].kind != "decide":
+        return id
+    if not isinstance(target := events[0].data.get("correct") or events[0].data.get("replaces"), str):
         return id
     resolved = f"{prefix}{target}"
     return resolved if isinstance(state.subjects.get(target), Decision) and resolved in state.subjects else id
@@ -546,7 +548,7 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             head = head or (title(sub.doc) if isinstance(sub, Decision) else "")
             ans = pages.answer_label(sub, data["answer"]) if isinstance(sub, Decision) else "answered"
             said = {"label": "You decided", "text": f"{head}: {ans}" if head else ans}
-        case "decide":
+        case "decide" if "doc" in data:
             said = {"label": "Decision opened", "text": title(data["doc"])}
         case "github" | "change.read" if data.get("state") == "merged" and "report" not in data:
             if event.kind == "github" and len(nums := data.get("numbers") or ()) == 1:

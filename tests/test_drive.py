@@ -8265,7 +8265,7 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             return json.dumps({"card": card, "page": page})
 
         expect_routes = (
-            f"ccu decide {ask_id} --item ITEM [--replace DEC]",
+            f"ccu decide {ask_id} --item ITEM",
             "ccu ask lane-a WORDS then ccu decide NEW_ASK DOC",
         )
 
@@ -8328,18 +8328,20 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             dec_id = json.loads(posted.output)["decision"]
             assert daemon.state[dec_id].doc == card_v1
 
-            # Freehand replace rewrite is refused even after pass; --item --replace updates in place with c2's JSON.
-            bad_rep = await asyncio.to_thread(
-                runner.invoke, cli.main, ["decide", ask_id, json.dumps(rewrite), "--replace", dec_id]
+            # Full replacement is refused (--replace dropped on CLI and replaces refused on RPC);
+            # single-field --correct updates only the named field in place.
+            assert runner.invoke(cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]).exit_code == 2
+            assert "full replacement" in daemon.answer(
+                {"kind": "decide", "subject": ask_id, "data": {"item": "c2", "replaces": dec_id}}
+            )["refused"]
+            corrected = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", ask_id, json.dumps("Aligned card v1 (fixed)?"), "--correct", dec_id, "--field", "/title"],
             )
-            assert bad_rep.exit_code != 0
-            check_two_line_refusal(bad_rep.output.removeprefix("Error: "))
-
-            replaced = await asyncio.to_thread(
-                runner.invoke, cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]
-            )
-            assert replaced.exit_code == 0, replaced.output
-            assert json.loads(replaced.output)["decision"] == dec_id and daemon.state[dec_id].doc == card_v2
+            assert corrected.exit_code == 0, corrected.output
+            assert json.loads(corrected.output)["decision"] == dec_id
+            assert daemon.state[dec_id].doc == card_v1 | {"title": "Aligned card v1 (fixed)?"}
     finally:
         for t in list(daemon.running):
             t.cancel()

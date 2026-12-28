@@ -479,9 +479,9 @@ def configured(state: State, event: Event) -> Result:
 
 @on("decide")
 def decide(state: State, event: Event) -> Result:
-    dec_id = event.data.get("replaces") or f"dec-{event.seq}"
-    id, title = f"page-{dec_id}", event.data["doc"].get("title", "")
+    dec_id = event.data.get("correct") or event.data.get("replaces") or f"dec-{event.seq}"
     state, effects = core["decide"](state, event)
+    id, title = f"page-{dec_id}", state[dec_id].doc.get("title", "")
     if isinstance(old := state.subjects.get(id), Page):
         return state.put(replace(old, title=title)), effects
     return state.put(Page(id=id, wait=None, about=dec_id, lane=state[dec_id].lane, title=title, at=event.at)), effects
