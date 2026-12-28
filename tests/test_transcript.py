@@ -550,7 +550,6 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         await wait_until(lambda: active_watches[0] == 0 and not db.followers)
 
         # Resident Pi coordinator wait:true, follow_turn across turns, drive isolation, and already-started next_run.
-        await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "t1", "request_id": "ht-1"}})
         await settle_all()
         t1 = da.state["lane-a"].run
         assert t1 is not None
@@ -566,6 +565,7 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         t1_got = await asyncio.wait_for(t1_wait, 2.0)
         assert [(e["role"], e["text"]) for e in t1_got["entries"]] == [("assistant", "coord turn 1")] and t1_got["ended"] is False
         da.submit("run.ended", t1, {"outcome": "ok"})
+        assert da.state["lane-a"].run is None
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True}) == {"entries": [], "next": t1_got["next"], "ended": True}
 
         ft_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}))
