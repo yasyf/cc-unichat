@@ -451,11 +451,11 @@ export function DecisionPanel({
             <div
               ref={receiptRef} role="status" data-decision-id={retainedAnswer.id}
               data-answer-seq={isPositiveInt(retainedAnswer.answer_seq) ? String(retainedAnswer.answer_seq) : undefined}
-              className={`decision-receipt flex scroll-my-4 flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3.5 ${CLS.savedBox}`}
+              className={`decision-receipt flex scroll-my-4 flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 sm:gap-2 sm:px-3 sm:py-2 ${CLS.savedBox}`}
             >
-              <div className="decision-receipt-copy flex min-w-0 flex-1 flex-wrap items-center gap-2 break-words">
+              <div className="decision-receipt-copy flex min-w-0 flex-1 flex-wrap items-center gap-1.5 break-words">
                 <Badge variant="outline" className={CLS.savedBadge}>Answered</Badge>
-                <p className="decision-receipt-text m-0 text-[0.9375rem] leading-snug break-words">
+                <p className="decision-receipt-text m-0 text-[0.84375rem] leading-[1.35] break-words sm:text-[0.9rem] sm:leading-[1.42]">
                   <strong className="decision-receipt-label font-semibold">{retainedAnswer.label}</strong>
                   {isPositiveInt(retainedAnswer.answer_seq) && <span className="decision-receipt-seq opacity-85 tabular-nums"> (receipt #{retainedAnswer.answer_seq})</span>}
                 </p>

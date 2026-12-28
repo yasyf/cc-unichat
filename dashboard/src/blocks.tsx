@@ -623,8 +623,8 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
       const rulings = Array.isArray(block.rulings) ? block.rulings.filter((r): r is string => typeof r === "string" && r.trim().length > 0) : [];
       return (
         <Card className="pb-story-doc gap-1! px-2.5! py-1.5! shadow-none sm:gap-1.5! sm:px-3! sm:py-2!">
-          {happened && <div className="pb-story-beat flex flex-col gap-1"><span className={EYEBROW_CLS}>What happened</span><p className="m-0 text-sm leading-relaxed"><InlineMultiline text={happened} links={links} /></p></div>}
-          {matters && <div className="pb-story-beat pb-story-matters flex flex-col gap-1 border-t border-border pt-2.5"><span className={EYEBROW_CLS}>Why it matters</span><p className="m-0 text-sm leading-relaxed"><InlineMultiline text={matters} links={links} /></p></div>}
+          {happened && <div className="pb-story-beat block text-[0.84375rem] leading-[1.34] sm:text-sm sm:leading-[1.4]"><span className={`${EYEBROW_CLS} mr-1.5 inline`}>What happened</span><InlineMultiline text={happened} links={links} /></div>}
+          {matters && <div className="pb-story-beat pb-story-matters block border-t border-border pt-1 text-[0.84375rem] leading-[1.34] sm:pt-1.5 sm:text-sm sm:leading-[1.4]"><span className={`${EYEBROW_CLS} mr-1.5 inline`}>Why it matters</span><InlineMultiline text={matters} links={links} /></div>}
           {rulings.length > 0 && <FoldBlock title={`Your standing words (${rulings.length})`}>{rulings.map((r, i) => <blockquote key={i} className="pb-quote m-0 border-l-2 border-border pl-3 text-sm text-muted-foreground"><InlineMultiline text={r} links={links} /></blockquote>)}</FoldBlock>}
         </Card>
       );
@@ -719,7 +719,7 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
         const rows = [["Status", st, "glance-status"], ["What changed", ch, "glance-changed"], ["Next", nx ? (why ? `${nx} — ${why}` : nx) : "", "glance-next"], ["Note", pt && pt !== st && pt !== nx ? pt : "", "glance-note"]].filter(([, txt]) => Boolean(txt));
         return (
           <Card className={cn("pb-glance gap-1! px-2.5! py-1.5! shadow-none sm:grid sm:grid-cols-[repeat(auto-fit,minmax(14rem,1fr))] sm:gap-x-3.5! sm:px-3! sm:py-2!", TONE_BOX[tone])} data-tone={tone}>
-            {rows.map(([l, txt, cls]) => <div key={cls} className={cn("decision-glance-row flex flex-col gap-0.5", cls)}><span className={EYEBROW_CLS}>{l}</span><p className="m-0 text-sm"><InlineText text={txt} links={links} /></p></div>)}
+            {rows.map(([l, txt, cls]) => <div key={cls} className={cn("decision-glance-row block text-[0.84375rem] leading-[1.34] sm:text-sm sm:leading-[1.38]", cls)}><span className={`${EYEBROW_CLS} mr-1.5 inline`}>{l}</span><InlineText text={txt} links={links} /></div>)}
           </Card>
         );
       }
@@ -781,7 +781,7 @@ function renderBlockCard(block: PageBlock, index: number, bare: boolean, links: 
   const inner = renderInnerNode(block, links, renderCustom);
   if (inner === null) return null;
   const Tag = bare ? "div" : "section", blockId = typeof block.id === "string" && block.id ? block.id : undefined;
-  const cls = bare ? "pb-tab-inner flex min-w-0 flex-col gap-2" : "pb-block flex min-w-0 flex-col gap-2";
+  const cls = bare ? "pb-tab-inner flex min-w-0 flex-col gap-2" : block.kind === "custom" ? "pb-block flex min-w-0 flex-col gap-1" : "pb-block flex min-w-0 flex-col gap-2";
   if (block.kind === "callout" || block.kind === "risk") return <Tag key={blockId ?? index} className={cls} data-block-kind={block.kind} data-block-id={blockId}>{inner}</Tag>;
   const hasIntro = !bare && !block.fold && nonEmptyText(block.text) && block.kind !== "text" && block.kind !== "status";
   return (
