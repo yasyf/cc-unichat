@@ -1,54 +1,49 @@
 ---
 name: authoring-decisions
-description: Builds a decision for the owner as a card plus a page whose applet lets him try every option before he picks on the card's own buttons. Use whenever you draft or send a card with `ccu decide`, write or revise a `page-<decision>` with `ccu page`, or put any choice to the owner on any drive.
+description: Builds a decision card and page applet so the owner tries every option before picking on the card's buttons. Use when drafting/sending with `ccu decide`, writing/revising `page-<decision>` via `ccu page`, or putting a choice to the owner.
 ---
 
 # Authoring a decision
 
-Build the card and the page from one record so their words never drift. The page lets the owner try each option safely before answering on the card's native buttons, where one tap saves at once; never assume or point to a fixed position for those buttons.
+Build card and page from one record. The page lets the owner try options safely before picking on the card's native buttons (one tap saves; never assume position).
 
 ## The card
 
-Write the card first; the page reuses its exact labels.
+Write the card first; the page reuses its title and labels.
 
-- **Title:** the question, ending in `?` (identical on the page).
-- **Story first:** one `story` block (or single `text` line) of at most 40 words stating what happened and why the pick matters now.
-- **Every real option, best first:** recommended first, then ranked tradeoffs, with no cap. Keep the best two or three in view and the rest one tap away.
-- **One label per choice:** four words or fewer, used verbatim on buttons, table column 1, applet controls, and prose.
-- **Verdict:** `recommended` names the first option with a one-line `reason` inside the `options` block only; the applet marks it only with a "Recommended" badge.
-- **Table:** one table listing option labels in card order in column 1, with differing facts in the other columns.
+- **Title:** question ending in `?`.
+- **Story first:** one `story`/`text` block, ≤40 words: what happened and why it matters.
+- **Options:** all real options, recommended first then ranked tradeoffs, no cap; labels ≤4 words, verbatim everywhere.
+- **Verdict:** `recommended` names option 1 with a one-line `reason` in `options` only; applet shows only a "Recommended" badge.
+- **Table:** option labels in card order (col 1) and differing facts.
 
 ## The page and trial
 
-Order: `summary`, `glance`, one `custom` applet, `risk`, then folds. Omit any `options` block or second table of choices.
+Order: `summary`, `glance`, one `custom` applet, `risk`, folds (no `options` or second choices table). Build for **this decision**, not a template/slideshow:
 
-Design the applet around **this decision**, not a cloned template or canned slideshow:
-
-- **Choose a real trial:** let the reader actually perform the relevant safe local action (reordering items, adjusting a parameter or limit, toggling a boundary case) without submitting. Never build a clickable-looking mock action that only steps through slides.
-- **Show today vs. alternatives:** show current behavior alongside each option, including where an alternative wins or fails.
-- **Derive everything from one model:** store the decision's named facts in one place, compute the outcome from those facts and the current state, and derive the picture, result, highlights, labels, narrative, and costs from that calculated outcome. Never hard-code parallel prose, amounts, highlights, or verdicts that contradict a changed input or reordered list.
-- **Qualify at point of use:** keep qualifiers on estimates or examples (e.g., "about", "estimated", "example") and state boundary exceptions right where the number, limit, or rule appears.
-- **Controls and state:** static native `<button data-option="<label>">` controls in `html` in card order (best two or three visible, extras in one `<details>` counting them). Keep one state object where each control updates only its own field, redraws from the whole state, and preserves prior settings across switches. Only add a control if changing it visibly changes the picture from the initial state.
-- **Layout and pieces:** place one `aria-live` result region directly after the controls using `min-height` (never fixed `height` with `overflow: hidden`) so active controls, picture, and full verdict/warnings stay unclipped at `390px`. Build only on frame primitives (`kit.patch`, `kit.esc`, `kit.prose`, `kit.ring`, `kit.time`; `.kit-btn`, `.kit-btn.primary`, `.kit-card`, `.kit-ring`; `--ink`, `--ink-2`, `--muted`, `--line`, `--panel`, `--accent`, `--accent-soft`, `--good`, `--warn`, `--bad`). No network, imports, or external links. Draw on first run and record `data-opened-ms`.
-- **No answer path inside:** never call `kit.answer`, `kit.answers`, `data-kit-answer`, `kit.ask`, `kit.open`, or `postMessage`.
+- **Real trial, distinct pictures:** offer a safe local action (reorder items, vary a supported input, toggle a boundary). Show today beside each option; show each option's distinctive consequence in its own picture, including where alternatives win or fail.
+- **One truthful model:** store named facts once; derive outcome, picture, highlights, labels, narrative, and costs from them and state (no hard-coded parallel numbers/prose). Use only supported inputs; never infer a rate from one example; label assumptions and preserve bounds (`≤`), qualifiers ("about", "estimated"), and exceptions at point of use.
+- **Controls & state:** static `<button data-option="<label>">` in `html` in card order (2-3 visible, extras in one `<details>` with count; label alone). One state object: each control updates its field, redraws from whole state, and keeps prior settings. Add a control only if it visibly changes the initial picture.
+- **Layout & frame:** one `aria-live` result right after controls using `min-height` (never fixed `height` + `overflow: hidden`) so controls, picture, and verdicts stay unclipped at `390px`. Use only frame primitives (`kit.{patch,esc,prose,ring,time}`; `.kit-{btn,btn.primary,card,ring}`; `--{ink,ink-2,muted,line,panel,accent,accent-soft,good,warn,bad}`). No network, imports, or links. Draw on first run; set `data-opened-ms`.
+- **No answer path:** never call `kit.{answer,answers,ask,open}`, `data-kit-answer`, or `postMessage`.
 
 ## Say each thing once
 
-Keep every fact in one place: table for numbers, applet for how each option behaves, `risk` for what would overturn the pick. Omit internal IDs, file paths, and code identifiers. While the decision is open, edit only the changed field for a correction—do not redo the rest; once answered, the page stays as the outcome and a new question gets a new decision.
+Put each fact once (table for numbers, applet for behavior, `risk` for what overturns the pick) and avoid duplicate numbers in supporting blocks. Omit internal IDs, paths, and code names. While open, correct one field only with `ccu decide ASK JSON_VALUE --correct DECISION --field /blocks/1/text` (JSON Pointer), no whole-card replace; once answered, the page stays as the outcome and a new question gets a new decision.
 
 ## Check, then send
 
+In this skill's dir, run `pack.py` (inlines `applet/applet.{html,css,js}`) and `lint.py`:
+
 ```bash
-python3 pack.py <dir>                                    # inline <dir>/applet/ into <dir>/page.json
-python3 lint.py <dir>/card.json <dir>/page.json          # static rules
+python3 pack.py <dir> && python3 lint.py <dir>/card.json <dir>/page.json
 cd <dir> && ccu check decide - < card.json && ccu check page - < page.json
 ccu decide <ask> "$(cat card.json)"
 ccu page <lane> "$(cat page.json)" --page page-<decision>
 ```
 
-Run `pack.py` and `lint.py` from this skill's folder on `applet/applet.{html,css,js}`. Before sending, check the rendered applet at phone (`390px`) and desktop widths:
+Check phone (`390px`) and desktop before sending:
+1. Readability and usable controls on phone: legible text/pictures, unclipped verdicts/warnings beside controls; first use visibly changes the picture and keeps state.
+2. **Changed-fact check:** change an underlying fact independently of controls so the result flips; verify applet outputs and supporting blocks update (or omit duplicate numbers) with bounds, assumptions, and exceptions intact.
 
-1. Every control's first interaction visibly changes the picture (not only prose), preserves prior state, and keeps full verdicts and warnings unclipped beside controls.
-2. **Changed-input test:** change one important underlying fact independently of the controls (such as reordering items, shifting a limit, or hitting a boundary exception) on a case that changes the result, and verify every dependent output—picture, result, highlights, labels, narrative, and costs—updates to match with qualifiers intact.
-
-Use [examples/receipt/](examples/receipt/) only for **frame mechanics** (`kit.patch`, static option buttons with `<details>` overflow, `aria-live` result, `data-opened-ms`, and `pack.py`/`lint.py` wiring)—its scenario, timeline, and numbers are synthetic hard-coded facts for one example, not a template to copy and swap text into.
+[examples/receipt/](examples/receipt/) is for frame mechanics only; never copy its scenario or numbers.
