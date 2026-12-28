@@ -142,14 +142,12 @@ def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], 
     raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
     if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
         raise ValueError("pi packages must be a list")
-    return tuple({json.dumps(v := validate_package(e), sort_keys=True): v for e in raw}.values())
+    items = [validate_package(entry) for entry in raw]
+    return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
 
 
 def resolve_args(profile: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = (PROFILES.get("pi") or {}).get("args", ()) if (r := profile.get("pi_args")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence) or not all(isinstance(a, str) for a in raw):
-        raise ValueError("pi args must be a list of strings")
-    return tuple(raw)
+    return tuple((PROFILES.get("pi") or {}).get("args", ()) if (r := profile.get("pi_args")) is None else r)
 
 
 def config_fingerprint(*parts: Any) -> str:
@@ -260,11 +258,12 @@ def pi_argv(
     sys_file: Path | None = None,
     local: bool = True,
 ) -> list[str]:
-    flags, mcp = resolve_args(profile), mcp_flags(profile, local=local)[0]
-    cmd = [resolve_binary(local=local), "--mode", mode, *flags, *(["--provider", provider] if provider else [])]
+    base_flags, mcp = resolve_args(profile), mcp_flags(profile, local=local)[0]
+    cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
-    return [*cmd, *(a for f, v in (*pairs, ("--session", resume)) if v for a in (f, str(v))), *profile.get("args", ())]
+    extra = profile.get("args", ())
+    return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
 
 
 def argv(
