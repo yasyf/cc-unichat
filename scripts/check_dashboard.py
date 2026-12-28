@@ -1425,6 +1425,11 @@ def _native_drive() -> dict:
             "  'parentBlocked:' + parentBlocked + ' storageBlocked:' + storageBlocked + ' origin:' + window.origin;"
         ),
     }
+    story = {
+        "kind": "story",
+        "happened": "Two invented hosts were replaced and took their run logs with them.",
+        "matters": "Every later run on a replaced host loses its log too.",
+    }
     page_decision = {
         "id": "n-logs",
         "title": "Where should synthetic run logs live?",
@@ -1440,6 +1445,7 @@ def _native_drive() -> dict:
         "bundle": None,
         "revision": "rev-n1",
         "card_blocks": [
+            story,
             {"kind": "text", "text": "Card summary line that the page repeats."},
             {"kind": "table", "columns": ["Option", "Outlives host"], "rows": [["Bucket", "yes"], ["Host disk", "no"]]},
             {
@@ -1450,6 +1456,7 @@ def _native_drive() -> dict:
             },
         ],
         "page_blocks": [
+            dict(story),
             custom,
             {
                 "kind": "text",
@@ -1536,6 +1543,16 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
         assert kinds == ["custom", "text", "compare", "risk", "table"], f"{label}: {kinds}"
 
+        # The card's story leads once, above the choices, with the interactive page below them
+        lead = page.locator(".decision-lead")
+        assert lead.locator(".pb-story-doc").inner_text().count("took their run logs") == 1
+        assert "Why it matters" in lead.inner_text()
+        assert page.locator(".pb-story-doc").count() == 1
+        tops = [page.locator(sel).bounding_box()["y"] for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")]
+        assert tops == sorted(tops), f"{label}: title, story, choices, page out of order {tops}"
+        first = page.locator(".option-btn").first.bounding_box()
+        assert first["y"] + first["height"] <= viewport["height"], f"{label}: first choice below the fold {first}"
+
         # No repeated card detail, legacy explanation/tables, or second set of choices
         content = page.locator("#decision-content").inner_text()
         assert "Card summary line" not in content
@@ -1590,12 +1607,8 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["choice"] == "Bucket"
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
-        card_wrap = page.locator(".decision-blocks")
-        assert card_wrap.get_attribute("data-source") == "card_blocks"
-        assert card_wrap.locator(":scope > .pb-block").evaluate_all(
-            "els => els.map((e) => e.dataset.blockKind)"
-        ) == ["text"]
-        assert card_wrap.locator("a[href='https://docs.example/jobs']").inner_text() == "job list"
+        assert page.locator(".decision-blocks").count() == 0
+        assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
         assert page.locator(".pb-static-options").count() == 0
         assert page.locator(".decision-page-link").count() == 0
         if shot_dir:
@@ -1608,19 +1621,37 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         ctx.close()
 
 
+MILESTONES = {
+    "drive": "() => { const n = document.getElementById('drive-name').textContent; return n && n !== 'Loading drive…' && performance.now(); }",
+    "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
+}
+APPLET = "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready' && performance.now()"
+
+
+def _run_timing(browser, origin: str, source: str) -> None:
+    """Milliseconds from navigation start to each usable milestone, cold then warm, as measured; nothing is asserted."""
+    for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        for load in ("cold", "warm"):
+            page = ctx.new_page()
+            page.goto(f"{origin}/", wait_until="commit")
+            got = {name: round(page.wait_for_function(js, polling="raf", timeout=15000).json_value()) for name, js in MILESTONES.items()}
+            has_applet = page.locator("iframe.pb-custom-frame").count() > 0
+            got["applet"] = round(page.wait_for_function(APPLET, polling="raf", timeout=15000).json_value()) if has_applet else None
+            print(json.dumps({"source": source, "viewport": label, "load": load} | {f"{k}_ms": v for k, v in got.items()}))
+            page.close()
+        ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
+    parser.add_argument("--timing", action="store_true", help="Print time to a usable drive, decision and applet.")
+    parser.add_argument("--origin", default=None, help="Time a running daemon at this origin instead of the fixture.")
     args = parser.parse_args()
 
     if args.screenshots_dir:
         args.screenshots_dir.mkdir(parents=True, exist_ok=True)
-
-    store = SyntheticStore()
-    server = _make_server(store)
-    origin = f"http://127.0.0.1:{server.server_port}"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
 
     exe = (
         shutil.which("google-chrome")
@@ -1630,6 +1661,19 @@ def main() -> int:
     launch_kwargs = {"headless": True}
     if exe:
         launch_kwargs["executable_path"] = exe
+
+    if args.origin:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            _run_timing(browser, args.origin.rstrip("/"), f"daemon {args.origin}")
+            browser.close()
+        return 0
+
+    store = SyntheticStore()
+    server = _make_server(store)
+    origin = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
 
     try:
         with sync_playwright() as p:
@@ -1641,6 +1685,11 @@ def main() -> int:
                 _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
                 _run_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
+                if args.timing:
+                    store.reset()
+                    with store.lock:
+                        store.items = {"native": _native_drive()}
+                    _run_timing(browser, origin, "fixture")
             finally:
                 browser.close()
     finally:
