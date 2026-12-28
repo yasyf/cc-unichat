@@ -1232,7 +1232,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=env_file)
                         prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                        pi_env = PROFILES["pi"].get("env", {})
+                        pi_env, env_file = PROFILES["pi"].get("env", {}), payload["env_file"]
                         extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
                         extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
                     all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
@@ -1851,15 +1851,15 @@ class BoxHost(Host):
                 WATCHER.remove(*key)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        host, step = head["host"], head["step"]
-        WATCHER.remove(host, step)
+        if not run.open and reduce.workspace_held(state, head.get("workspace")):
+            return None
+        WATCHER.remove(host := head["host"], step := head["step"])
         pid, _ = read_step(stream, 0, 0)
         argv = remote("step", "stop", host, step, *(["--pid", pid] if pid else []))
         try:
             await asyncio.wait_for(output(*argv), 30.0)
         except RuntimeError as error:
-            msg = str(error).lower()
-            if not any(s in msg for s in ("not found", "no step ", "lost", "sandbox_not_ready")):
+            if not any(s in str(error).lower() for s in ("not found", "no step ", "lost", "sandbox_not_ready")):
                 raise
         return None
 
