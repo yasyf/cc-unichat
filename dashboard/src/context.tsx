@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
 import { createRequestId, formatTimestampSec, isDriveActive, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, type DriveData } from "./types";
 
@@ -20,6 +21,8 @@ export interface DriveContextData extends DriveData {
   running?: readonly RunningInput[] | null;
   work?: readonly WorkInput[] | { running?: readonly WorkInput[] | null } | null;
   past_decisions?: readonly PastDecisionInput[] | null;
+  history?: readonly ActivityMomentInput[] | null;
+  history_more?: number | null;
   spend?: SpendValue | number | null;
   approvals?: readonly ApprovalSummaryInput[] | null;
   progress?: DriveProgressInput | null;
@@ -167,7 +170,8 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
   const running = normalizeRunning(drive), past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
-  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length));
+  const activity = hasActivity(drive?.history, drive?.history_more);
+  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length || activity));
   const now = nowSec ?? Date.now() / 1000;
   const status = show && drive && (typeof drive.active === "boolean" || nonEmptyText(drive.state)) ? formatSummaryStatus(drive) : null;
 
@@ -259,6 +263,7 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
               </ul>
             </ContextGroup>
           )}
+          {activity && <Activity driveId={drive.id} history={drive.history} historyMore={drive.history_more} />}
         </>)}
       </CardContent>
     </Card>
