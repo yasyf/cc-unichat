@@ -1,0 +1,357 @@
+name: cli-cost
+
+on:
+  push:
+    branches: [daemon-ask-query]
+  workflow_dispatch:
+
+concurrency:
+  group: cli-cost-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: d92ae1726a06dd6ac8b2e98c4af98190abf4c284
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Install base and candidate into separate venvs on the same runner
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          for name in base cand; do
+            uv venv "$RUNNER_TEMP/$name-env"
+          done
+          uv pip install --python "$RUNNER_TEMP/base-env/bin/python" "$RUNNER_TEMP/base"
+          uv pip install --python "$RUNNER_TEMP/cand-env/bin/python" .
+
+      - name: Measure direct read_show ask SQL and CLI end-to-end (before vs after)
+        run: |
+          "$RUNNER_TEMP/base-env/bin/python" - <<'PY'
+          from __future__ import annotations
+
+          import json
+          import os
+          import platform
+          import shutil
+          import sqlite3
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          from cc_unichat import spend
+          from cc_unichat.daemon import Daemon
+          from cc_unichat.log import Log
+          from cc_unichat.model import OWNER, Ask, Decision, Lane, Post, Run, State, Task, Wait, until
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          state_root = tmp / "state"
+          cfg_root = tmp / "config"
+          home = state_root / "cc-unichat"
+          home.mkdir(parents=True, exist_ok=True)
+          cfg_root.mkdir(parents=True, exist_ok=True)
+          db_path = home / "log.db"
+
+          # Build synthetic WAL SQLite DB matching 789ef46 (~90k saved subjects, active subjects, 10k events).
+          t_fix0 = time.perf_counter()
+          log = Log(db_path)
+          st = State()
+          st, _ = log.append(st, 1_700_000_000.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+          for i in range(4):
+              lane = f"lane-a{i}"
+              st, _ = log.append(st, 1_700_000_001.0 + i, "lane.configured", lane, {"model": "opus"})
+              st, _ = log.append(st, 1_700_000_010.0 + i, "lane.asked", lane, {"text": f"synthetic ask {i}"})
+          ask0 = next(s.id for s in st.subjects.values() if type(s).__name__ == "Ask")
+          st, _ = log.append(st, 1_700_000_050.0, "ask.title", ask0, {"title": "Synthetic subject read"})
+          st, _ = log.append(st, 1_700_000_060.0, "ruling", "lane-a0", {"words": "synthetic-token", "source": ask0})
+          with log.db:
+              log.db.executemany(
+                  "insert into subjects values(?,?,?)",
+                  (
+                      (
+                          f"task-hist-{i}",
+                          "Task",
+                          json.dumps(
+                              {
+                                  "id": f"task-hist-{i}",
+                                  "ask": f"ask-hist-{i // 10}",
+                                  "lane": f"lane-hist-{i % 24}",
+                                  "role": "implement",
+                                  "brief": f"historical synthetic task {i}",
+                                  "outcome": "ok",
+                                  "wait": None,
+                              }
+                          ),
+                      )
+                      for i in range(90_000)
+                  ),
+              )
+              log.db.executemany(
+                  "insert into events(seq, at, kind, subject, data) values(?,?,?,?,?)",
+                  (
+                      (1000 + i, 1_699_000_000.0 + i, "reacted", f"run-{i % 10}", json.dumps({"emoji": "eyes"}))
+                      for i in range(10_000)
+                  ),
+              )
+              log.db.execute("insert or replace into state values('seq', ?)", (json.dumps(11_000),))
+          total_subs = log.db.execute("select count(*) from subjects").fetchone()[0]
+          open_subs = log.db.execute("select count(*) from subjects where json_valid(data) and json_extract(data, '$.wait') is not null").fetchone()[0]
+          total_evs = log.db.execute("select count(*) from events").fetchone()[0]
+          log.db.close()
+          t_fix1 = time.perf_counter()
+
+          # Second synthetic DB with rich ask history (5k tasks on ask-rich, 200 decisions+posts, 50 ask posts, task post, live workers & blockers, 500 trailing posts).
+          rich_state = tmp / "rich-state"
+          rich_home = rich_state / "cc-unichat"
+          rich_home.mkdir(parents=True, exist_ok=True)
+          rich_db = rich_home / "log.db"
+          rlog = Log(rich_db)
+          rst, _ = rlog.append(State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
+          rst = rst.put(
+              Lane(id="lane-r", wait=OWNER, channel="C1"),
+              Ask(id="ask-rich", wait=OWNER, words="rich synthetic ask", source="ask-rich", lane="lane-r"),
+              Ask(id="ask-rich-child", wait=OWNER, words="child", source="ask-rich-child", lane="lane-r", parent="ask-rich"),
+              Decision(id="dec-open", wait=OWNER, ask="ask-rich", lane="lane-r", doc={"title": "open dec"}),
+              Task(id="task-r1", wait=until("run-r1"), ask="ask-rich", lane="lane-r", brief="live worker", role="implement", needs={"eta": 1_700_009_000.0}),
+              Run(id="run-r1", wait=Wait(deadline=1_700_005_000.0), role="implement", about="task-r1", lane="lane-r", host="box-r", progress="running", started=1_700_000_100.0),
+              Task(id="task-r2", wait=OWNER, ask="ask-rich-child", lane="lane-r", brief="blocked task", role="implement", after=("task-r1", "dec-open")),
+              *(Task(id=f"tr-hist-{i}", wait=None, ask="ask-rich", lane="lane-r", brief=f"closed {i}", outcome="ok") for i in range(5_000)),
+              *(Task(id=f"to-hist-{i}", wait=None, ask=f"ask-o-{i // 10}", lane="lane-o", brief=f"other {i}", outcome="ok") for i in range(30_000)),
+              *(Decision(id=f"dr-{i}", wait=None, ask="ask-rich", lane="lane-r", doc={"title": f"d{i}"}) for i in range(200)),
+              *(Post(id=f"pdr-{i}", wait=None, about=f"dr-{i}", channel="C1", doc={"title": f"dp{i}"}, at=1_700_000_200.0 + i, ref=f"rd-{i}") for i in range(200)),
+              *(Post(id=f"par-{i}", wait=None, about="ask-rich", channel="C1", doc={"title": f"upd {i}"}, at=1_700_001_000.0 + i, ref=f"ra-{i}") for i in range(50)),
+              Post(id="post-task-latest", wait=None, about="task-r1", channel="C1", doc={"title": "latest worker update"}, at=1_700_002_000.0, ref="rt-last"),
+              Post(id="post-dec-newer", wait=None, about="dec-open", channel="C1", doc={"title": "ignored dec card"}, at=1_700_002_100.0, ref="rd-new"),
+              *(Post(id=f"po-{i}", wait=None, about=f"ask-o-{i % 100}", channel="C2", doc={"title": "other"}, at=1_700_003_000.0 + i, ref=f"ro-{i}") for i in range(500)),
+          )
+          rdaemon = Daemon(rlog, {})
+          rdaemon.finish(State(rst.subjects, rst.seq + 1))
+          daemon_rich_answer = json.loads(json.dumps(rdaemon.answer({"kind": "show", "subject": "ask-rich"}), default=sorted))
+          rdaemon.log.db.close()
+
+          env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+              "XDG_STATE_HOME": str(state_root),
+              "XDG_CONFIG_HOME": str(cfg_root),
+          }
+          rich_env = env | {"XDG_STATE_HOME": str(rich_state)}
+          os.chdir(tmp)
+
+          def clear_ccu_pyc(venv: Path) -> None:
+              for p in venv.glob("lib/python*/site-packages/ccu/__pycache__"):
+                  shutil.rmtree(p, ignore_errors=True)
+
+          def time_cmd(argv: list[str], n: int, *, run_env: dict[str, str] = env, cold_venv: Path | None = None) -> list[float]:
+              xs: list[float] = []
+              for _ in range(n):
+                  if cold_venv is not None:
+                      clear_ccu_pyc(cold_venv)
+                  t0 = time.perf_counter()
+                  r = subprocess.run(argv, env=run_env, cwd=tmp, capture_output=True, text=True, check=True)
+                  t1 = time.perf_counter()
+                  assert r.returncode == 0
+                  xs.append((t1 - t0) * 1000.0)
+              return xs
+
+          def fmt_stats(xs: list[float]) -> str:
+              s = sorted(xs)
+              p95 = s[min(len(s) - 1, int(0.95 * (len(s) - 1)))]
+              p99 = s[min(len(s) - 1, int(0.99 * (len(s) - 1)))]
+              over = sum(1 for x in s if x > 100.0)
+              return f"n={len(s):2d} min={s[0]:6.2f} med={statistics.median(s):6.2f} p95={p95:6.2f} p99={p99:6.2f} max={s[-1]:6.2f} >100ms={over}"
+
+          BREAKDOWN_CODE = r"""
+          import json, os, sqlite3, sys, time
+          t0 = time.perf_counter()
+          import ccu
+          t1 = time.perf_counter()
+          verb, *argv = sys.argv[1:]
+          subject, opts = ccu.parsed(verb, argv)
+          t2 = time.perf_counter()
+          data = {"run": ccu.current_run()}
+          if verb == "show":
+              if subject or opts.get("list") or opts.get("json"):
+                  data |= {"list": bool(opts.get("list"))} | ({"json": True} if opts.get("json") else {})
+              elif opts.get("full"):
+                  data["full"] = True
+          elif verb == "log":
+              data |= ccu.LOGGED | opts
+          got, why = ccu.local_read({"kind": verb, "subject": subject, "data": data}, ccu.HOME)
+          assert why is None, why
+          t3 = time.perf_counter()
+          if verb == "show" and (subject or opts.get("list") or opts.get("json")):
+              lines = [json.dumps(got, default=sorted)]
+          elif verb == "show":
+              lines = [got["text"]]
+          elif verb == "log":
+              lines = [json.dumps(ev, default=sorted) for ev in got["events"]]
+          else:
+              lines = [json.dumps(got, default=sorted) if opts.get("json") else ccu.brief(got)]
+          t4 = time.perf_counter()
+          from ccu import ro
+          p = ccu.HOME / "log.db"
+          esc = os.path.realpath(p).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+          tc0 = time.perf_counter()
+          db = sqlite3.connect(f"file://{esc}?mode=ro", uri=True, isolation_level=None, timeout=30.0)
+          tc1 = time.perf_counter()
+          with ro._snapshot(db) as saved_seq:
+              tc2 = time.perf_counter()
+              prof = ro.profiles() if verb != "log" else {}
+              tc3 = time.perf_counter()
+              if verb == "log":
+                  ro.read_log(db, subject, data, saved_seq)
+              elif verb == "spend":
+                  ro.read_spend(db, time.time(), prof)
+              else:
+                  ro.read_show(db, subject, data, time.time(), prof)
+              tc4 = time.perf_counter()
+          db.close()
+          print(json.dumps({
+              "import_ccu_ms": (t1 - t0) * 1000,
+              "parse_ms": (t2 - t1) * 1000,
+              "local_read_ms": (t3 - t2) * 1000,
+              "format_ms": (t4 - t3) * 1000,
+              "in_proc_total_ms": (t4 - t0) * 1000,
+              "sub_connect_ms": (tc1 - tc0) * 1000,
+              "sub_snapshot_ms": (tc2 - tc1) * 1000,
+              "sub_profiles_ms": (tc3 - tc2) * 1000,
+              "sub_query_ms": (tc4 - tc3) * 1000,
+          }))
+          """
+
+          QUERY_TRACE_CODE = r"""
+          import json, os, sqlite3, statistics, sys, time
+          import ccu
+          from ccu import ro
+
+          ask_id = sys.argv[1]
+          p = ccu.HOME / "log.db"
+          esc = os.path.realpath(p).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+
+          class TracingCursor(sqlite3.Cursor):
+              def execute(self, sql, params=()):
+                  self.connection._trace.append((sql, params))
+                  return super().execute(sql, params)
+
+          class TracingConn(sqlite3.Connection):
+              def __init__(self, *a, **kw):
+                  super().__init__(*a, **kw)
+                  self._trace = []
+              def cursor(self, factory=TracingCursor):
+                  return super().cursor(factory)
+
+          db = sqlite3.connect(f"file://{esc}?mode=ro", uri=True, isolation_level=None, timeout=30.0, factory=TracingConn)
+          prof = ro.profiles()
+          # Warm once, then capture exact SQL calls + plans + per-query fetch times
+          with ro._snapshot(db):
+              got = ro.read_show(db, ask_id, {}, time.time(), prof)
+          db._trace.clear()
+          with ro._snapshot(db):
+              got = ro.read_show(db, ask_id, {}, time.time(), prof)
+          trace = list(db._trace)
+          db2 = sqlite3.connect(f"file://{esc}?mode=ro", uri=True, isolation_level=None, timeout=30.0)
+          samples = []
+          for _ in range(15):
+              ts0 = time.perf_counter()
+              with ro._snapshot(db2):
+                  ro.read_show(db2, ask_id, {}, time.time(), prof)
+              samples.append((time.perf_counter() - ts0) * 1000.0)
+          plans = []
+          for sql, params in trace:
+              s = " ".join(sql.split())
+              if s.lower().startswith(("begin", "rollback")):
+                  continue
+              q_times = []
+              nrows = 0
+              for _ in range(5):
+                  tq0 = time.perf_counter()
+                  rows = db2.execute(sql, params).fetchall()
+                  q_times.append((time.perf_counter() - tq0) * 1000.0)
+                  nrows = len(rows)
+              eqp = [r[3] for r in db2.execute("explain query plan " + sql, params).fetchall()]
+              plans.append({"ms": round(statistics.median(q_times), 3), "rows": nrows, "sql": s[:180], "eqp": eqp})
+          db.close()
+          db2.close()
+          print(json.dumps({
+              "read_show_med_ms": round(statistics.median(samples), 3),
+              "read_show_max_ms": round(max(samples), 3),
+              "query_count": len(plans),
+              "queries": plans,
+              "answer": got,
+          }, default=sorted))
+          """
+
+          print(f"Runner: {platform.platform()} python={sys.version.split()[0]} cpus={os.cpu_count()}")
+          print(f"Synthetic DB (789ef46 scale): {db_path} ({db_path.stat().st_size / 1e6:.1f} MB) subjects={total_subs} open={open_subs} events={total_evs} built_ms={(t_fix1-t_fix0)*1000:.0f}")
+          print(f"Rich Synthetic DB: {rich_db} ({rich_db.stat().st_size / 1e6:.1f} MB)")
+          print(f"Base SHA: {os.environ['BASE_SHA']}")
+          print(f"Cand SHA: {subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'rev-parse', 'HEAD'], text=True).strip()}")
+          print()
+
+          answers = {}
+          for label in ("base", "cand"):
+              venv = tmp / f"{label}-env"
+              py = venv / "bin/python"
+              ccu_bin = venv / "bin/ccu"
+              print(f"==================== {label.upper()} ====================")
+              loc = subprocess.check_output([str(py), "-c", "import ccu; print(ccu.__file__)"], env=env, cwd=tmp, text=True).strip()
+              assert str(venv) in loc, f"wrong ccu imported for {label}: {loc}"
+              print(f"ccu.__file__ = {loc}")
+              for desc, args, n_cold, n_warm, run_env in (
+                  ("ccu show <ask>", ["show", ask0], 3, 30, env),
+                  ("ccu show (summary)", ["show"], 3, 30, env),
+                  ("ccu show --all", ["show", "--all"], 1, 15, env),
+                  ("ccu show --list", ["show", "--list"], 1, 15, env),
+                  ("ccu spend", ["spend"], 1, 15, env),
+                  ("ccu log --limit 5", ["log", "--limit", "5"], 1, 15, env),
+                  ("ccu show <ask-rich>", ["show", "ask-rich"], 3, 30, rich_env),
+              ):
+                  cold = time_cmd([str(ccu_bin), *args], n_cold, run_env=run_env, cold_venv=venv)
+                  warm = time_cmd([str(ccu_bin), *args], n_warm, run_env=run_env)
+                  print(f"{desc:20s} cold: {fmt_stats(cold)}")
+                  print(f"{desc:20s} warm: {fmt_stats(warm)}")
+              print()
+              keys = ["wall_ms", "py_startup_est_ms", "import_ccu_ms", "parse_ms", "local_read_ms", "format_ms", "sub_connect_ms", "sub_snapshot_ms", "sub_profiles_ms", "sub_query_ms"]
+              for desc, args, run_env in (
+                  (f"show {ask0}", ["show", ask0], env),
+                  ("show", ["show"], env),
+                  ("show ask-rich", ["show", "ask-rich"], rich_env),
+              ):
+                  samples = []
+                  for _ in range(15):
+                      t0 = time.perf_counter()
+                      r = subprocess.run([str(py), "-c", BREAKDOWN_CODE, *args], env=run_env, cwd=tmp, capture_output=True, text=True, check=True)
+                      wall = (time.perf_counter() - t0) * 1000.0
+                      d = json.loads(r.stdout)
+                      d["wall_ms"] = wall - (d["sub_connect_ms"] + d["sub_snapshot_ms"] + d["sub_profiles_ms"] + d["sub_query_ms"])
+                      d["py_startup_est_ms"] = d["wall_ms"] - d["in_proc_total_ms"]
+                      samples.append(d)
+                  med = {k: round(statistics.median(s[k] for s in samples), 2) for k in keys}
+                  print(f"breakdown-warm ({desc}): {json.dumps(med)}")
+              print()
+              for tag, aid, run_env in (("ask0", ask0, env), ("ask-rich", "ask-rich", rich_env)):
+                  r = subprocess.run([str(py), "-c", QUERY_TRACE_CODE, aid], env=run_env, cwd=tmp, capture_output=True, text=True, check=True)
+                  tr = json.loads(r.stdout)
+                  answers[(label, tag)] = tr["answer"]
+                  print(f"query-trace ({tag}): read_show_med={tr['read_show_med_ms']}ms read_show_max={tr['read_show_max_ms']}ms queries={tr['query_count']}")
+                  for q in tr["queries"]:
+                      print(f"  {q['ms']:7.3f}ms (rows={q['rows']:5d})  {q['sql']}")
+                      print(f"            EQP={q['eqp']}")
+              print()
+
+          assert answers[("base", "ask0")] == answers[("cand", "ask0")], "ask0 parity mismatch"
+          assert answers[("base", "ask-rich")] == answers[("cand", "ask-rich")], "ask-rich base vs cand mismatch"
+          assert answers[("cand", "ask-rich")] == daemon_rich_answer, "ask-rich cand vs daemon mismatch"
+          print("PARITY OK: base == cand == daemon.answer on ask0 and ask-rich")
+          PY
