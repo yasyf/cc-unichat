@@ -45,7 +45,9 @@ def test_eval_dashboard_fixture_usage_transfer_and_goal_summary(tmp_path: Path) 
     tracker.on_response({"requestId": "1", "response": {"status": 200, "fromDiskCache": True}, "type": "Script"})
     tracker.on_finished({"requestId": "1", "encodedDataLength": 50000})
     tracker.phase = "drive_click"
-    tracker.on_request({"requestId": "2", "request": {"url": "http://127.0.0.1:9/api/drives/applet-eval"}, "type": "Fetch"})
+    tracker.on_request(
+        {"requestId": "2", "request": {"url": "http://127.0.0.1:9/api/drives/applet-eval"}, "type": "Fetch"}
+    )
     tracker.on_response({"requestId": "2", "response": {"status": 200}, "type": "Fetch"})
     tracker.on_data({"requestId": "2", "dataLength": 1400})
     tracker.on_finished({"requestId": "2", "encodedDataLength": 1500})
