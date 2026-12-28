@@ -18,7 +18,7 @@ import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, doc, prcard, reduce
+from . import context, doc, model, prcard, reduce
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, MANUAL, REF, clean_title, usable_title
 from .effects import HOME
@@ -35,9 +35,9 @@ STOP = frozenset("a an and for from in of on the to with".split())
 ROLES = {"owner": "Coordinator", "builder": "Builder", "implement": "Implementer", "side": "Side chat"}
 ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
 UNITS = {"Length": "character", "Items": "item", "Properties": "field"}
-RUN_TITLE_WORDS = 6
+RUN_TITLE_WORDS = model.RUN_TITLE_WORDS
 IDLE_GRACE = reduce.RUN_LEASE
-OPEN_REC, DONE_REC = ("question", "deviation", "edge", "chunk", "decision"), ("done", "ruled", "superseded", "closed")
+OPEN_REC, DONE_REC = model.OPEN_REC, model.DONE_REC
 AskSummary = namedtuple("AskSummary", "status reason has_work controls on progress")
 
 
@@ -58,6 +58,9 @@ class Idle(Subject):
     lane: str
     reported: bool = False
 
+    def edges(self) -> set[tuple[str, str]]:
+        return {("idle", ""), ("lane_idle", self.lane)}
+
 
 @dataclass(frozen=True, kw_only=True)
 class Page(Subject):
@@ -73,6 +76,9 @@ class Page(Subject):
     @property
     def doc(self) -> dict[str, Any]:
         return {"title": self.title} | (self.head or {}) | {"blocks": list(self.blocks)}
+
+    def edges(self) -> set[tuple[str, str]]:
+        return {("page_about", self.about)}
 
 
 def role_name(name: str) -> str:
@@ -243,10 +249,14 @@ def due_at(state: State, task: Task, at: float = 0.0) -> str | None:
 
 
 def ask_summaries(
-    state: State, by: Mapping[str, Sequence[Run]], at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
+    state: State,
+    by: Mapping[str, Sequence[Run]] | None = None,
+    at: float = 0.0,
+    posts: Mapping[str, Sequence[Post]] | None = None,
+    *,
+    asks: Iterable[str] | None = None,
 ) -> dict[str, AskSummary]:
-    kids, heard = live_by(state)
-    posts = posts_by(state) if posts is None else posts
+    kids, heard = live_by(state) if asks is None else live_by(state, asks)
     out, meta = {}, {}
     for aid, own in kids.items():
         own = [s for s in own if not (isinstance(s, Decision) and rejected(state, s, posts))]
@@ -262,7 +272,18 @@ def ask_summaries(
         tm = min((*(m[0] for _, m in sub if m[0]), *due.values()), default=None)
         work = [s for s in own if not isinstance(s, Ask) and s.id not in due and not open_c.get(s.id)]
         non_tm = bool(work) or ask.wait.deadline is not None or any(m[1] for _, m in sub)
-        rs = [r for s in work for r in ([s] if isinstance(s, Run) else by.get(s.id, ())) if r.open]
+        rs = [
+            r
+            for s in work
+            for r in (
+                [s]
+                if isinstance(s, Run)
+                else by.get(s.id, ())
+                if by is not None
+                else (state[rid] for rid in sorted(state.linked("run_about", s.id), key=state.subjects.ordinal))
+            )
+            if r.open
+        ]
         dh = [run_status(state, r)[1] or "" for r in rs]
         th = [h for s in work if isinstance(s, Task) and (h := held_on(state, s.wait.until, at))]
         hs = [h for h in (*(m[2] for _, m in sub), *dh, *th) if h is not None]
@@ -597,22 +618,27 @@ def rows(
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
-            pairs = (
-                ("reason", opts.get("reason")),
-                ("happened", story.get("happened")),
-                ("matters", story.get("matters")),
-                ("picked", list(s.picked)),
-            )
+            extra = {
+                k: v
+                for k, v in (
+                    ("reason", opts.get("reason")),
+                    ("happened", story.get("happened")),
+                    ("matters", story.get("matters")),
+                    ("picked", list(s.picked)),
+                )
+                if v
+            }
             tail = {"answered": {"label": item["answer"]}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
-            out["decisions"].append(item | choices | {k: v for k, v in pairs if v} | tail)
+            out["decisions"].append(item | choices | extra | tail)
     order = {"working": 0, "held": 0, "failed": 1, "done": 2, "stopped": 3}
-
-    def task_key(t: Mapping[str, Any]) -> tuple[int, float, int]:
-        o = order.get(t["state"], 0)
-        return (o, -(t["finished"] or t["started"] or 0.0), -seq(t["id"])) if o >= 2 else (o, 0.0, 0)
-
-    out["tasks"].sort(key=task_key)
+    out["tasks"].sort(
+        key=lambda t: (
+            order.get(t["state"], 0),
+            -(t["finished"] or t["started"] or 0.0) if t["state"] in ("done", "stopped") else 0.0,
+            -seq(t["id"]) if t["state"] in ("done", "stopped") else 0,
+        )
+    )
     if n := len({state[t["id"]].ask for t in out["tasks"]}):
         out["asks"] = n
     return out
@@ -706,8 +732,12 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
 def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
-        r = rows(state, blk := {"id": "b0", "kind": "cost"}, at, {}, {}, {})
-        return {"id": COST, "title": "Where the money goes", "blocks": [blk], "rows": {"b0": r}}
+        return {
+            "id": COST,
+            "title": "Where the money goes",
+            "blocks": [{"id": "b0", "kind": "cost"}],
+            "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
+        }
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     target = state.subjects.get(id.removeprefix("page-"))
     if isinstance(target, Decision):
@@ -754,7 +784,9 @@ def posts_by(state: State) -> dict[str, list[Post]]:
 def rejected(state: State, d: Decision, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
     if d.answer is not None:
         return False
-    ps = posts.get(d.id, ()) if posts is not None else [p for p in state.of(Post) if p.about == d.id]
+    if posts is None:
+        return bool(state.linked("post_ret", d.id)) and not state.linked("post_live", d.id)
+    ps = posts.get(d.id, ())
     return bool(ps) and not any(p.ref or p.open for p in ps) and any(p.returned for p in ps)
 
 
@@ -804,34 +836,48 @@ def listed(
 
 
 def open_record_lanes(state: State) -> set[str]:
-    proj = [(f"{context.project_of(ln.context)}/", ln.id) for ln in state.of(Lane) if ln.context and ln.parent is None]
-    recs = (r for r in state.of(Record) if r.kind in OPEN_REC and r.status not in DONE_REC)
-    return {lid for r in recs for lid in (*(i for p, i in proj if r.id.startswith(p)), *([r.lane] if r.lane else ()))}
+    out: set[str] = set()
+    for rid in state.linked("open_rec", ""):
+        r = state[rid]
+        if r.lane:
+            out.add(r.lane)
+        if "/" in r.id:
+            out.update(state.linked("proj_lane", f"{r.id.partition('/')[0]}/"))
+    return out
 
 
-def task_waits(
-    state: State, task: Task, by: Mapping[str, Sequence[Run]], posts: Mapping[str, Sequence[Post]]
-) -> tuple[bool, bool, bool, bool]:
+def lane_has_open_records(state: State, lane_id: str) -> bool:
+    ln = state.subjects.get(lane_id)
+    has_ctx = isinstance(ln, Lane) and ln.context and ln.parent is None
+    return bool(state.linked("rec_lane", lane_id)) or bool(
+        has_ctx and state.linked("rec_prefix", model.project_prefix(ln.context))
+    )
+
+
+def task_waits(state: State, task: Task) -> tuple[bool, bool, bool, bool]:
     anc = reachable((task.id,), lambda u: blockers(state, t)[0] if isinstance(t := state.subjects.get(u), Task) else ())
     act = qd = bad = dec = False
     for u in anc:
         match state.subjects.get(u):
             case Task() as t if t.wait.deadline is None and t.role != "parent":
-                rs = [r for r in by.get(u, ()) if r.open]
+                rs = [r for rid in state.linked("run_about", u) if isinstance(r := state.subjects.get(rid), Run)]
                 act |= any(r.held is None for r in rs)
                 bad |= bool(failed := blockers(state, t)[1])
                 qd |= not failed and (bool(rs) or not blockers(state, t)[0])
-            case Decision() as d if d.open and not rejected(state, d, posts):
+            case Decision() as d if d.open and not rejected(state, d):
                 dec = True
     return act, qd, bad, dec
 
 
-def ask_activity(state: State, ask: Ask, pre: tuple[Any, Any, Any] | None = None) -> tuple[str, list[str], bool]:
-    kids, by, posts = pre or (live_by(state)[0], runs_by(state), posts_by(state))
-    asks = [ask]
+def ask_activity(state: State, ask: Ask) -> tuple[str, list[str], bool]:
+    asks, seen, kids = [ask], {ask.id}, {}
     for cur in asks:
-        asks += [s for s in kids.get(cur.id, ()) if isinstance(s, Ask) and s.open and s not in asks]
-    raw = {s.id: s for a in asks for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
+        kids[cur.id] = own = reduce.ask_kids(state, cur)
+        for s in own:
+            if isinstance(s, Ask) and s.open and s.id not in seen:
+                seen.add(s.id)
+                asks.append(s)
+    raw = {s.id: s for a in asks for s in kids[a.id] if not isinstance(s, Ask)}
     active = queued_w = work_live = waited = prog_wait = False
     for a in asks:
         ln = state.subjects.get(a.lane or "")
@@ -850,47 +896,185 @@ def ask_activity(state: State, ask: Ask, pre: tuple[Any, Any, Any] | None = None
             case Post():
                 active = True
             case Task() if s.wait.deadline is None and s.role != "parent":
-                a_up, q_up, bad, d_up = task_waits(state, s, by, posts)
+                a_up, q_up, bad, d_up = task_waits(state, s)
                 active, queued_w, work_live = active or a_up, queued_w or q_up, work_live or a_up or q_up
                 if bad:
                     failed.append(f"{s.id} ({', '.join(f'{k}: {v}' for k, v in blocked_by(state, s).items())})")
                 else:
                     waited, prog_wait = waited or d_up, prog_wait or d_up
-            case _ if not isinstance(s, Run) and not (isinstance(s, Decision) and rejected(state, s, posts)):
+            case _ if not isinstance(s, Run) and not (isinstance(s, Decision) and rejected(state, s)):
                 waited, prog_wait = True, prog_wait or not isinstance(s, Raise)
     st = "active" if active else "queued" if queued_w else "stranded" if failed or not waited else "waiting"
     return st, failed, work_live or (prog_wait and not failed)
 
 
-def stranded_targets(state: State) -> dict[str, tuple[Ask, str, list[str], bool]]:
-    live = [
-        a for a in state.live(Ask) if not a.deleted and a.lane in state.subjects and answered_card(state, a) is None
-    ]
+def stranded_for(state: State, ask_ids: Iterable[str] | None = None) -> dict[str, tuple[Ask, str, list[str], bool]]:
+    asks = (
+        state.live(Ask)
+        if ask_ids is None
+        else (a for i in ask_ids if isinstance(a := state.subjects.get(i), Ask) and a.open)
+    )
+    live = [a for a in asks if not a.deleted and a.lane in state.subjects and answered_card(state, a) is None]
     live = sorted((a for a in live if not reduce.lane_inactive(state, a.lane)), key=lambda a: (seq(a.id), a.id))
-    goals, recs = {a.id: context.deliverable_of(a) for a in live}, open_record_lanes(state)
-    has_goal = {a.lane for a in live if goals[a.id]}
-    failed_asks = {
-        t.ask for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and failed_ancestor(state, t)
-    }
+    if not live:
+        return {}
+    goals, has_goal = {a.id: context.deliverable_of(a) for a in live}, {}
+
+    def lane_goal(lid: str) -> bool:
+        if lid not in has_goal:
+            has_goal[lid] = any(
+                not a.deleted and answered_card(state, a) is None and bool(context.deliverable_of(a))
+                for i in state.linked("lane_ask", lid)
+                if isinstance(a := state.subjects.get(i), Ask)
+            )
+        return has_goal[lid]
+
+    def has_failed(aid: str) -> bool:
+        return any(
+            isinstance(t := state.subjects.get(tid), Task)
+            and t.wait.deadline is None
+            and t.role != "parent"
+            and failed_ancestor(state, t)
+            for tid in state.linked("child", aid)
+        )
+
     targets = [
         a
         for a in live
-        if goals[a.id] or a.id in failed_asks or (a.lane in recs and a.parent is None and a.lane not in has_goal)
+        if goals[a.id]
+        or has_failed(a.id)
+        or (a.parent is None and lane_has_open_records(state, a.lane) and not lane_goal(a.lane))
     ]
-    pre = (live_by(state)[0], runs_by(state), posts_by(state)) if targets else None
-    return {f"idle-{a.id}": (a, *ask_activity(state, a, pre)) for a in targets}
+    return {f"idle-{a.id}": (a, *ask_activity(state, a)) for a in targets}
+
+
+def stranded_targets(state: State) -> dict[str, tuple[Ask, str, list[str], bool]]:
+    return stranded_for(state)
+
+
+def _quiet_run(was: Subject | None, now: Subject | None) -> bool:
+    return (
+        isinstance(was, Run)
+        and isinstance(now, Run)
+        and (was.open, was.held is None, was.role, was.about, was.lane, was.asks)
+        == (now.open, now.held is None, now.role, now.about, now.lane, now.asks)
+    )
+
+
+def _ask_waiters(state: State, key: str) -> Iterable[str]:
+    return (i for i in state.linked("wait", key) if isinstance(state.subjects.get(i), Ask))
+
+
+def idle_scope(before: State, after: State, actual: Sequence[str]) -> tuple[set[str], set[str]]:
+    was_s, now_s, asks, lanes, idles = before.subjects, after.subjects, set(), set(), set()
+
+    def add_dep(tid: str) -> None:
+        for u in reachable((tid,), lambda x: after.linked("dep", x)):
+            asks.update(s.ask for src in (was_s, now_s) if isinstance(s := src.get(u), Task | Decision) and s.ask)
+            asks.update(_ask_waiters(after, u))
+        if isinstance(was_s.get(tid), Decision) or isinstance(now_s.get(tid), Decision):
+            for aid in after.linked("ask_about", tid):
+                asks.add(aid)
+                lanes.update([a.lane] if isinstance(a := now_s.get(aid), Ask) and a.lane else ())
+
+    def open_rec(s: Subject | None) -> bool:
+        return isinstance(s, Record) and s.kind in OPEN_REC and s.status not in DONE_REC
+
+    for k in actual:
+        was, now = was_s.get(k), now_s.get(k)
+        if _quiet_run(was, now):
+            continue
+        if not (isinstance(was, Run) or isinstance(now, Run)):
+            asks.update(_ask_waiters(after, k))
+        if isinstance(was, Lane) and isinstance(now, Lane):
+            if (was.stopped, was.paused, was.context, was.parent) != (now.stopped, now.paused, now.context, now.parent):
+                lanes.add(k)
+            else:
+                if was.run != now.run:
+                    for src, rid in ((was_s, was.run), (now_s, now.run)):
+                        if isinstance(r := src.get(rid or ""), Run):
+                            asks.update(r.asks) if r.asks else lanes.add(k)
+                if (bool(was.pending), was.asks) != (bool(now.pending), now.asks):
+                    for p, a in ((was.pending, was.asks), (now.pending, now.asks)):
+                        if p:
+                            asks.update(a) if a else lanes.add(k)
+            continue
+        if isinstance(was, Ask) and isinstance(now, Ask):
+            asks.add(k)
+            same = (was.open, was.deleted, was.lane, was.deliverable, was.about, was.words) == (
+                now.open,
+                now.deleted,
+                now.lane,
+                now.deliverable,
+                now.about,
+                now.words,
+            )
+            if not same:
+                lanes.update(ln for ln in (was.lane, now.lane) if ln)
+            continue
+        if isinstance(was, Record) or isinstance(now, Record):
+            if open_rec(was) != open_rec(now) or (open_rec(now) and isinstance(was, Record) and was.lane != now.lane):
+                for s in (was, now):
+                    if isinstance(s, Record):
+                        lanes.update([s.lane] if s.lane else ())
+                        lanes.update(after.linked("proj_lane", f"{s.id.partition('/')[0]}/") if "/" in s.id else ())
+            continue
+        for s in (was, now):
+            match s:
+                case Run() if s.role != "judge":
+                    if s.role == "owner":
+                        asks.update(s.asks) if s.asks else lanes.update([s.lane] if s.lane else ())
+                    elif s.role == "side":
+                        asks.add(s.about)
+                    else:
+                        add_dep(s.about)
+                case Task() | Decision():
+                    add_dep(s.id)
+                case Post():
+                    asks.update([s.about] if s.draft or s.done else ())
+                    if isinstance(was_s.get(s.about), Decision) or isinstance(now_s.get(s.about), Decision):
+                        add_dep(s.about)
+                case Ask():
+                    asks.add(s.id)
+                    lanes.update([s.lane] if s.lane else ())
+                case Lane():
+                    lanes.add(s.id)
+                case Idle():
+                    idles.add(s.id)
+                    asks.add(s.target)
+                case _ if (aid := getattr(s, "ask", None)) is not None:
+                    asks.add(aid)
+
+    for lid in lanes:
+        asks.update(after.linked("lane_ask", lid))
+        idles.update(after.linked("lane_idle", lid))
+    asks.update(s.target for i in idles if isinstance(s := now_s.get(i), Idle))
+    asks = reachable(
+        asks,
+        lambda aid: (
+            *(s.parent for s in (was_s.get(aid), now_s.get(aid)) if isinstance(s, Ask) and s.parent),
+            *_ask_waiters(after, aid),
+        ),
+    )
+    idles.update(iid for aid in asks if isinstance(now_s.get(iid := f"idle-{aid}"), Idle))
+    return asks, idles
 
 
 def watch_idle(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was_s, now_s, sid = before.subjects, after.subjects, event.subject
+    was_s, now_s = before.subjects, after.subjects
     if was_s is now_s and event.kind != "daemon.started":
         return after, effects
-    if event.kind == "run.alive" and len(was_s) == len(now_s):
-        was, now = was_s.get(sid), now_s.get(sid)
-        if isinstance(was, Run) and isinstance(now, Run) and was.open and now.open:
-            if was.held is None and now.held is None and all(k == sid or was_s.get(k) is v for k, v in now_s.items()):
-                return after, effects
-    existing, by_id = list(after.of(Idle)), stranded_targets(after)
+    if event.kind == "daemon.started":
+        existing, by_id = [after[i] for i in after.linked("idle", "")], stranded_targets(after)
+    else:
+        actual = after.changed(before)
+        if not actual or all(_quiet_run(was_s.get(k), now_s.get(k)) for k in actual):
+            return after, effects
+        cand_asks, cand_idles = idle_scope(before, after, actual)
+        if not cand_asks and not cand_idles:
+            return after, effects
+        existing = [s for i in cand_idles if isinstance(s := now_s.get(i), Idle)]
+        by_id = stranded_for(after, cand_asks)
     due = Wait(deadline=event.at + IDLE_GRACE)
     drops = {
         s.id
@@ -900,14 +1084,14 @@ def watch_idle(before: State, after: State, event: Event, effects: list[Effect])
             info[1] != "stranded"
             if s.open
             else info[3]
-            or (isinstance(old := before.subjects.get(info[0].id), Ask) and old.deliverable != info[0].deliverable)
+            or (isinstance(old := was_s.get(info[0].id), Ask) and old.deliverable != info[0].deliverable)
         )
     }
     updates = [
         Idle(id=i, wait=due, target=a.id, lane=a.lane)
         for i, (a, st, _, _) in by_id.items()
         if st == "stranded"
-        and (i in drops or not (isinstance(cur := after.subjects.get(i), Idle) and (cur.open or cur.reported)))
+        and (i in drops or not (isinstance(cur := now_s.get(i), Idle) and (cur.open or cur.reported)))
     ]
     drops -= {u.id for u in updates}
     after = after.drop(*drops) if drops else after
@@ -915,7 +1099,7 @@ def watch_idle(before: State, after: State, event: Event, effects: list[Effect])
 
 
 def wake_idle(state: State, event: Event, idle: Idle) -> Result:
-    if not ((info := stranded_targets(state).get(idle.id)) and info[1] == "stranded"):
+    if not ((info := stranded_for(state, (idle.target,)).get(idle.id)) and info[1] == "stranded"):
         return state.drop(idle.id), []
     ask = info[0]
     state = reduce.deliver(state.put(replace(idle, wait=None, reported=True)), ask.lane, event, ask.id)

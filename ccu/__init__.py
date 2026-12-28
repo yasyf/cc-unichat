@@ -1,18 +1,19 @@
-"""ccu's entry point: show, log, spend and inbox answer from the daemon without loading the rest of the program."""
+"""ccu's entry point: local show, log and spend read SQLite mode=ro directly without loading the rest of the program."""
 
 from __future__ import annotations
 
 import json
 import os
-import socket
 import sys
-import urllib.error
-import urllib.request
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Any
 
 HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "cc-unichat"
+LOCAL_READS = frozenset(("show", "spend", "log"))
 LOGGED = {"of": "", "text": "", "drive": "", "after": 0, "before": 0, "limit": 50}
 READS: dict[str, tuple[dict[str, tuple[str, Any]], int]] = {
     "show": ({"--list": ("list", None), "--json": ("json", None), "--all": ("full", None)}, 1),
@@ -21,7 +22,7 @@ READS: dict[str, tuple[dict[str, tuple[str, Any]], int]] = {
         | {"--after": ("after", int), "--before": ("before", int), "--limit": ("limit", int)},
         1,
     ),
-    "spend": ({"--json": ("json", None)}, 0),
+    "spend": ({"--json": ("json", None)}, 1),
     "inbox": ({}, 0),
 }
 
@@ -55,6 +56,9 @@ def current_run(env: Mapping[str, str] = os.environ, cwd: Path | None = None) ->
 def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) -> str:
     body = json.dumps(request).encode()
     if url:
+        import urllib.error
+        import urllib.request
+
         posted = urllib.request.Request(f"{url.rstrip('/')}/ccu", body, {"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(posted, timeout=30.0) as r:
@@ -63,6 +67,8 @@ def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) 
             if error.code != 403:
                 raise
             return error.read().decode().strip()
+    import socket
+
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(home / "ccu.sock"))
         client.sendall(body + b"\n")
@@ -77,14 +83,42 @@ def reply(line: str) -> tuple[dict[str, Any] | None, str | None]:
     return data, None
 
 
+def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str, Any] | None, str | None]:
+    if not (db_path := home / "log.db").is_file():
+        return None, f"no saved log at {db_path}"
+    import sqlite3
+
+    from .ro import read_db
+
+    escaped = os.path.realpath(db_path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
+    try:
+        db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)
+        try:
+            got = read_db(db, request["kind"], request["subject"], request.get("data") or {}, drive=request.get("drive"))
+        finally:
+            db.close()
+    except sqlite3.Error as error:
+        return None, f"cannot read {db_path}: {error}"
+    return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
+
+
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := os.environ.get("CCU_DRIVE")) else {}
     req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
-    got, why = reply(wire(req, HOME, os.environ.get("CCU_URL")))
+    url = os.environ.get("CCU_URL")
+    got, why = local_read(req, HOME) if kind in LOCAL_READS and not url else reply(wire(req, HOME, url))
     return got if why is None else sys.exit(f"Error: {why}")
 
 
 def brief(out: Mapping[str, Any], top: int = 10) -> str:
+    if "unknown" in out:
+        return f"No drive {out['unknown']}"
+    if "drive" in out and "ceilings" not in out:
+        u, c = out["dollars"], out["ceiling"]
+        mark = "  OVER" if u > c else "  AT CEILING" if u == c else ""
+        return f"Spend {out['day']} for drive {out['name']}: ${u:,.2f} / ${c:,.2f}{mark}"
+
     def usd(x: float | None) -> str:
         return "-" if x is None else f"${x:,.2f}"
 
@@ -115,7 +149,7 @@ def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> l
         case "log":
             return [json.dumps(ev, default=sorted) for ev in send("log", subject, **LOGGED | opts)["events"]]
         case "spend":
-            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got) for got in [send("spend", "")]]
+            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got) for got in [send("spend", subject)]]
         case _:
             who = subject or current_run() or os.environ["CCU_RUN"]
             return [f"{i['kind']}: {i['text']}" for i in send("inbox", who)["items"]]

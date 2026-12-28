@@ -184,6 +184,10 @@
       "default": true,
       "type": "bool"
     },
+    "day_ceilings": {
+      "default": true,
+      "type": "Mapping[str, Mapping[str, float]]"
+    },
     "drive": {
       "default": true,
       "type": "float | None"
@@ -269,6 +273,10 @@
       "type": "Mapping[str, Mapping[str, int]]"
     },
     "says_running": {
+      "default": true,
+      "type": "bool"
+    },
+    "scoped": {
       "default": true,
       "type": "bool"
     },

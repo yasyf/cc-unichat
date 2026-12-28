@@ -1116,7 +1116,7 @@ async def _serve_events(tmp_path: Path, events: list[tuple[str, str, dict[str, o
     for seq, (kind, subject, data) in enumerate(events, 1):
         state, _ = reduce(state, Event(seq, at, kind, subject, data))
     daemon = Daemon(Log(tmp_path / db_name), {})
-    daemon.state = state
+    daemon.finish(state)
     return (await web.Web(daemon).listen(0))[0]
 
 

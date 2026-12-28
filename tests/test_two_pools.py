@@ -115,7 +115,7 @@ def test_a_scheduling_pass_reads_only_open_work_however_long_the_history(monkeyp
         tid = f"task-{story.state.seq}"
         rid = next(e.data["run"] for e in effs if e.kind == "run.start" and e.data["about"] == tid)
         story("run.ended", rid, outcome="ok")
-    assert State(story.state.subjects).active == story.state.active
+    assert State(dict(story.state.subjects)).active == story.state.active
     assert not any(t.id in story.state.active for t in story.state.of(Task) if t.brief.startswith("done"))
 
     def whole(*_: Any) -> None:

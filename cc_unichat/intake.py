@@ -138,8 +138,8 @@ def subscriber(submit: Submit, owner: str, socket: Path | None = None) -> Execut
 def active_drives(state: State) -> dict[str, Ask]:
     return {
         f"cci:{a.mail}": a
-        for a in state.live(Ask)
-        if a.mail and a.lane and isinstance(ln := state.subjects.get(a.lane), Lane) and not (ln.stopped or ln.paused)
+        for aid in state.linked("ask_mail", "")
+        if (a := state[aid]).lane and isinstance(ln := state.subjects.get(a.lane), Lane) and not (ln.stopped or ln.paused)
     }
 
 
@@ -148,7 +148,7 @@ def connecting(state: State, event: Event, stream: Follower) -> Result:
         stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
         return state.put(stream), [Effect("subscribe", {"attempt": stream.attempt})]
     drive = stream.id.removeprefix("cci:")
-    if stream.id != CCU and any(a.mail == drive for a in state.of(Ask)) and stream.id not in active_drives(state):
+    if stream.id != CCU and any(state[i].mail == drive for i in state.linked("ask_mail_any", "")) and stream.id not in active_drives(state):
         return (state.drop(stream.id) if stream.id in state.subjects else state), []
     stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
     return state.put(stream), [Effect("cci.follow", {"drive": drive, "attempt": stream.attempt})]
@@ -188,29 +188,34 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
     up = isinstance(t := after.subjects.get(TRANSPORT), Transport) and t.up is not None
     if not (up and event.kind in ("transport.up", "lane.configured")):
         return after, effects
-    was, now = (sorted({lane.channel for lane in s.of(Lane) if lane.channel}) for s in (before, after))
+    was, now = (sorted({s[i].channel for i in s.linked("lane", "") if s[i].channel}) for s in (before, after))
     return after, [*effects, *[Effect("hear", {"channels": now})] * (event.kind == "transport.up" or was != now)]
 
 
 def mailboxes(state: State) -> list[str]:
-    lanes = (f"{ln.id}@ccu" for ln in state.of(Lane) if ln.stopped is None and ln.paused is None)
-    ops = (f"{a.operator}@{a.mail}" for a in active_drives(state).values() if a.operator and not a.operator_session)
-    return sorted([*lanes, *(f"{a.lane}@{a.mail}" for a in active_drives(state).values()), *ops])
+    lanes = (f"{i}@ccu" for i in state.linked("lane", "") if (ln := state[i]).stopped is None and ln.paused is None)
+    active = active_drives(state).values()
+    ops = (f"{a.operator}@{a.mail}" for a in active if a.operator and not a.operator_session)
+    return sorted([*lanes, *(f"{a.lane}@{a.mail}" for a in active), *ops])
 
 
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
     arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
     touched = after.changed(before)
-    moved_box = before.subjects is not after.subjects and (
-        touched is None
-        or any(isinstance(s, Lane | Ask) for k in touched for s in (before.subjects.get(k), after.subjects.get(k)))
+    moved_box = before.subjects is not after.subjects and any(
+        isinstance(s, Lane | Ask) for k in touched for s in (before.subjects.get(k), after.subjects.get(k))
     )
     if not (arrived or event.kind == "daemon.started" or moved_box):
         return after, effects
-    active, by_mail = active_drives(after), {f"cci:{a.mail}": a for a in after.of(Ask) if a.mail}
+    active = active_drives(after)
+    by_mail = {f"cci:{(a := after[i]).mail}": a for i in after.linked("ask_mail_any", "")}
     stale = sorted(sid for sid in by_mail if sid not in active and isinstance(after.subjects.get(sid), Follower))
-    saves = {a.id: replace(a, operator_session=None) for a in after.of(Ask) if a.operator_session and not a.open}
+    saves = {
+        i: replace(a, operator_session=None)
+        for i in after.linked("ask_op_sess", "")
+        if not (a := after[i]).open
+    }
     for sid in stale:
         if isinstance(fl := after.subjects.get(sid), Follower) and (a := by_mail[sid]).mail_cursor < fl.cursor:
             cur = saves.get(a.id, a)

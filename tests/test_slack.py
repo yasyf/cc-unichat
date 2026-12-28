@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -9,12 +10,12 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cli, clock, intake, marks, pages, picture, prcard, reduce, slack
-from cc_unichat.daemon import Daemon
+from cc_unichat import changes, cli, clock, doc, intake, log, marks, pages, picture, prcard, reduce, slack
+from cc_unichat.daemon import Daemon, Drives
 from cc_unichat.doc import Doc
 from cc_unichat.effects import EXECUTORS, Refused
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Effect, Event, Post, State, Undo
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, State, Task, Undo
 from cc_unichat.slack import Drawn, Slack, SlackError, SlackRefused, View, layout, rebind
 from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
 from tests.changes import ONE, QUEUE
@@ -2372,3 +2373,290 @@ def test_pr_card_rebind_omits_ack_pause_fold_only_without_decision_and_fails_clo
         ]
         with pytest.raises(SlackRefused):
             rebind(section, None, head, "", {})
+
+
+def test_marked_and_uncovered_bound_across_drives_and_old_snapshots_without_history_walk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def text_doc(text: str) -> dict[str, Any]:
+        return {"blocks": [{"kind": "text", "text": text}]}
+
+    def mk_post(id: str, about: str, raw_doc: dict[str, Any], at: float, ref: str | None = None, **kw: Any) -> Post:
+        return Post(id=id, wait=OWNER if ref is None else None, about=about, channel="C1", doc=raw_doc, at=at, ref=ref, **kw)
+
+    def make_drive(tag: str) -> State:
+        items: list[Any] = [
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="ship", source="web/1", lane="lane-a"),
+        ]
+        for i in range(60):
+            did, pid = f"dec-{tag}-{i}", f"post-{tag}-{i}"
+            items.extend(
+                (
+                    Decision(id=did, wait=None, ask="ask-1", lane="lane-a", doc=QUESTION, closed=f"old {i}", closed_at=1.0),
+                    mk_post(pid, "ask-1", text_doc(f"See {{{did}|h}}"), 1.0, f"{ROOT}{tag}h{i}"),
+                    mk_post(f"post-fold-{tag}-{i}", "ask-1", text_doc("old"), 0.5, f"{ROOT}{tag}f{i}", folded=True, cover=pid),
+                )
+            )
+        items.extend(
+            (
+                Decision(id="dec-open", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+                mk_post("post-open-card", "dec-open", QUESTION, 1.0, f"{ROOT}{tag}1"),
+                mk_post("post-ref", "ask-1", text_doc("Call: {dec-open|ship day}"), 1.0, f"{ROOT}{tag}2"),
+                pages.Page(id="page-ref", wait=None, about="dec-open", lane="lane-a", title="Notes", at=1.0),
+                mk_post("post-page", "page-ref", text_doc("Page link"), 1.0, f"{ROOT}{tag}3"),
+                Decision(id="dec-next", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+                mk_post("post-next", "dec-next", QUESTION, 2.0),
+                Decision(
+                    id="dec-old",
+                    wait=None,
+                    ask="ask-1",
+                    lane="lane-a",
+                    doc=QUESTION,
+                    closed="Use {dec-next|next}",
+                    closed_at=1.0,
+                ),
+                mk_post("post-old", "dec-old", QUESTION, 1.0, f"{ROOT}{tag}4"),
+                changes.Change(
+                    id=f"acme/{tag}#1",
+                    wait=None,
+                    repo=f"acme/{tag}",
+                    number=1,
+                    ask="ask-1",
+                    lane="lane-a",
+                    head="a" * 40,
+                    active=1.0,
+                    approval="dec-next",
+                ),
+                changes.Approval(
+                    id="app-old",
+                    wait=None,
+                    ask="ask-1",
+                    lane="lane-a",
+                    doc=QUESTION,
+                    change=f"acme/{tag}#1",
+                    closed="replaced",
+                    closed_at=1.0,
+                ),
+                mk_post("post-app-old", "app-old", QUESTION, 1.0, f"{ROOT}{tag}a"),
+                mk_post("post-cover", "ask-1", text_doc("cover"), 2.0, f"{ROOT}{tag}5"),
+                mk_post("post-covered", "ask-1", text_doc("covered"), 1.0, f"{ROOT}{tag}6", folded=True, cover="post-cover"),
+            )
+        )
+        return replace(State().put(*items), seq=100)
+
+    drive_a, drive_b = make_drive("a"), make_drive("b")
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    parsed_docs: list[Any] = []
+    real_doc_refs = doc.doc_refs
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(slack, "trail", fail_scan)
+    monkeypatch.setattr(doc, "doc_refs", lambda raw: parsed_docs.append(raw) or real_doc_refs(raw))
+
+    s1 = drive_a.put(replace(drive_a["dec-open"], wait=None, answer="Ship today"))
+    after1, effs1 = slack.marked(drive_a, s1, Event(101, 2.0, "decision.answered", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs1 if e.kind == "publish"} == {"post-ref", "post-page"}
+    assert parsed_docs == []
+
+    b1 = drive_b.put(replace(drive_b["dec-open"], wait=None, answer="Ship today"))
+    _, effs_b1 = slack.marked(drive_b, b1, Event(101, 2.0, "decision.answered", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs_b1 if e.kind == "publish"} == {"post-ref", "post-page"}
+    assert parsed_docs == []
+
+    base2 = replace(after1, seq=101)
+    s2 = base2.put(replace(base2["post-next"], wait=None, ref=f"{ROOT}7"))
+    after2, effs2 = slack.marked(base2, s2, Event(102, 3.0, "post.published", "post-next", {}), [])
+    assert {e.data["post"] for e in effs2 if e.kind == "publish"} == {"post-old", "post-app-old"}
+
+    base3 = replace(after2, seq=102)
+    s3 = base3.put(replace(base3["post-cover"], folded=True, cover="post-next"))
+    after3, effs3 = slack.uncovered(base3, s3, Event(103, 4.0, "curated", "lane-a", {}), [])
+    assert {e.data["post"] for e in effs3 if e.kind == "publish"} == {"post-covered"}
+    assert after3["post-covered"].folded is False and after3["post-covered"].cover is None
+
+    base4 = replace(after3, seq=103)
+    assert base4.changed(base4) == []
+    assert slack.uncovered(base4, base4, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+    assert slack.marked(base4, base4, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+    assert slack.marked(drive_b, drive_b, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+
+    reopened = replace(base4["dec-open"], wait=OWNER, answer=None)
+    detached = State({**base4.subjects, "dec-open": reopened}, seq=base4.seq)
+    assert detached.changed(base4) == ["dec-open"]
+    _, effs4 = slack.marked(base4, detached, Event(105, 6.0, "decision.undone", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs4 if e.kind == "publish"} == {"post-ref", "post-page"}
+
+
+@pytest.mark.anyio
+async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics")
+    dec_owners = {f"dec-{i}": ("ask-a" if i <= 4 else "ask-b") for i in range(1, 8)}
+    dec_lanes = {"ask-a": ("lane-a", "C1"), "ask-b": ("lane-b", "C2"), "ask-c": ("lane-c", "C3"), "ask-d": ("lane-d", "C4")}
+    ref_specs = [
+        ("post-ref-1", "ask-b", "dec-1"),
+        ("post-ref-2", "ask-b", "dec-1"),
+        ("post-ref-3", "ask-b", "dec-2"),
+        ("post-ref-4", "ask-b", "dec-3"),
+        ("post-ref-5", "ask-b", "dec-4"),
+        ("post-ref-6", "ask-c", "dec-5"),
+        ("post-ref-7", "ask-c", "dec-5"),
+        ("post-ref-8", "ask-c", "dec-6"),
+        ("post-ref-9", "ask-c", "dec-7"),
+    ]
+    items: list[Any] = []
+    for aid, (lid, ch) in dec_lanes.items():
+        items.extend(
+            (
+                Lane(id=lid, wait=OWNER, channel=ch, asks=frozenset({aid})),
+                Ask(id=aid, wait=OWNER, words=f"goal {aid}", source=f"web/{aid}", lane=lid),
+                Task(id=f"task-{aid}", wait=None, ask=aid, lane=lid, brief="w", outcome="ok", needs={"node": "work"}),
+            )
+        )
+    for did, aid in dec_owners.items():
+        lid, ch = dec_lanes[aid]
+        qdoc = QUESTION | {"title": f"Choice for {did}?"}
+        items.extend(
+            (
+                Decision(id=did, wait=OWNER, ask=aid, lane=lid, doc=qdoc),
+                Post(id=f"post-{did}", wait=OWNER, about=did, channel=ch, doc=qdoc, at=1.0),
+            )
+        )
+    for pid, aid, did in ref_specs:
+        ch = dec_lanes[aid][1]
+        rdoc = {"blocks": [{"kind": "text", "text": f"Waiting on {{{did}|call {did}}}."}]}
+        items.append(Post(id=pid, wait=OWNER, about=aid, channel=ch, doc=rdoc, at=2.0))
+    unrel_ids = [f"post-unrel-{aid}" for aid in dec_lanes]
+    for aid, pid in zip(dec_lanes, unrel_ids):
+        ch = dec_lanes[aid][1]
+        items.append(Post(id=pid, wait=OWNER, about=aid, channel=ch, doc={"blocks": [{"kind": "text", "text": f"Note {aid}."}]}, at=2.0))
+    items.append(
+        Post(
+            id="post-folded-b",
+            wait=None,
+            about="ask-b",
+            channel="C2",
+            doc={"blocks": [{"kind": "text", "text": "Old {dec-1|call dec-1}."}]},
+            at=1.5,
+            ref=f"{ROOT}fold",
+            drawn="old/fold",
+            folded=True,
+            cover="post-unrel-ask-b",
+        )
+    )
+    legacy_state = replace(State().put(*items), seq=20)
+    card_ids = [f"post-dec-{i}" for i in range(1, 8)]
+    ref_ids = [pid for pid, _, _ in ref_specs]
+    for pid in (*card_ids, *ref_ids, *unrel_ids):
+        _, _, pub = await channel.publish(legacy_state[pid], legacy_state)
+        legacy_state = legacy_state.put(replace(legacy_state[pid], wait=None, ref=pub["ref"], drawn=pub["drawn"]))
+    assert all(flag(c, "--text").startswith("🙋 ") for c in fake.sent("send")[7:16])
+
+    legacy_path, drives_path = tmp_path / "legacy.db", tmp_path / "drives.db"
+    legacy = Log(legacy_path)
+    legacy.db.execute("begin immediate")
+    with legacy.db:
+        legacy.persist(State(), legacy_state, {}, full=True)
+    store = log.DriveLog(drives_path)
+    try:
+        mapping = {lid: aid for aid, (lid, _) in dec_lanes.items()}
+        assert log.carry(legacy, store, mapping).drives == ("ask-a", "ask-b", "ask-c", "ask-d")
+    finally:
+        legacy.db.close()
+
+    async def do_publish(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return await channel.publish(state[effect.data["post"]], state, effect.data.get("force", False))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    executors = {
+        "publish": do_publish,
+        "run.start": noop,
+        "run.follow": noop,
+        "judge": noop,
+        "title": noop,
+        "react": noop,
+        "operator.tell": noop,
+    }
+
+    async def close_drives(dr: Drives, st: log.DriveLog) -> None:
+        tasks = [t for d in dr.daemons.values() for t in list(d.running)]
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        st.db.close()
+
+    async def drain(dr: Drives) -> None:
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+
+    assert sorted(store.db.execute("select drive, subject, kind, target from refs").fetchall()) == sorted(
+        (aid, pid, "m", did) for pid, aid, did in ref_specs
+    )
+    monkeypatch.setattr(slack, "trail", lambda *_, **__: (_ for _ in ()).throw(AssertionError("trail walked")))
+    fake.calls.clear()
+    now = [100.0]
+    drives1 = Drives(store, executors, now=lambda: now[0])
+    try:
+        # Hold ask-c unready so dec-5..dec-7 refreshes stay in SQLite inbox across crash while dec-1..dec-4 reach outbox.
+        drives1.daemons["ask-c"].ready = False
+        answers = {f"dec-{i}": ("Ship today" if i % 2 else "Wait for Friday") for i in range(1, 8)}
+        for did, ans in answers.items():
+            drives1.daemons[dec_owners[did]].submit("decision.answered", did, {"answer": ans})
+        queued_c = store.queued("ask-c")
+        assert {(k, s, tuple(d.items())) for _, k, s, d in queued_c} == {
+            ("ref.changed", did, (("moved", True),)) for did in ("dec-5", "dec-6", "dec-7")
+        }
+        assert store.queued("ask-d") == [] and store.pending("ask-d") == []
+    finally:
+        await close_drives(drives1, store)
+
+    # Restart #1: both inbox-queued (ask-c) and outbox-queued (ask-a, ask-b) refreshes drain once.
+    store2 = log.DriveLog(drives_path)
+    drives2 = Drives(store2, executors, now=lambda: now[0])
+    try:
+        drives2.resume()
+        await drain(drives2)
+        edits = fake.sent("edit")
+        by_url: dict[str, list[tuple[str, ...]]] = {}
+        for call in edits:
+            by_url.setdefault(flag(call, "--url"), []).append(call)
+        for did, ans in answers.items():
+            ref = legacy_state[f"post-{did}"].ref
+            assert len(by_url.get(ref, ())) == 1
+            assert f"✅ *{ans}*" in texts(json.loads(flag(by_url[ref][0], "--blocks")))
+        for pid in ref_ids:
+            ref = legacy_state[pid].ref
+            assert len(by_url.get(ref, ())) == 1
+            assert flag(by_url[ref][0], "--text").startswith("ℹ️ ")
+            assert buttons(json.loads(flag(by_url[ref][0], "--blocks"))) == []
+        for pid in (*unrel_ids, "post-folded-b"):
+            assert legacy_state[pid].ref not in by_url
+        assert len(edits) == 16
+        assert store2.events("ask-d") == []
+        for aid in dec_lanes:
+            assert store2.queued(aid) == [] and store2.pending(aid) == []
+        assert not any(did in drives2.daemons["ask-b"].state.subjects for did in ("dec-1", "dec-2", "dec-3", "dec-4"))
+        assert not any(did in drives2.daemons["ask-c"].state.subjects for did in ("dec-5", "dec-6", "dec-7"))
+    finally:
+        await close_drives(drives2, store2)
+
+    # Restart #2: nothing repeats.
+    store3 = log.DriveLog(drives_path)
+    drives3 = Drives(store3, executors, now=lambda: now[0])
+    try:
+        drives3.resume()
+        await drain(drives3)
+        assert len(fake.sent("edit")) == 16
+    finally:
+        await close_drives(drives3, store3)

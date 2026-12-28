@@ -15,8 +15,8 @@ from urllib.parse import urlparse
 from . import changes, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
-from .model import Decision, Effect, Event, Post, State
-from .reduce import AFTER, Result, active_card, lane_of, owning, publish, undo_until
+from .model import Decision, Effect, Event, Post, State, ref_changes
+from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
@@ -198,23 +198,48 @@ async def hear(id: str, effect: Effect, state: State) -> Outcome:
     return "transport.heard", intake.TRANSPORT, {"channels": cs}
 
 
-def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, decs = before.subjects, list(after.of(Decision))
-    moved = {d.id for d in decs if d is not (b := was.get(d.id)) and b and b.open != d.open}
-    closed = {d.id for d in decs if d.closed is not None and (b := was.get(d.id)) and b.closed != d.closed}
-    live = (p for p in after.of(Post) if p.ref and not (p.gone or p.folded))
-    new = (p for p in live if not isinstance(b := was.get(p.id), Post) or not b.ref or b.folded)
-    if not (moved | (hits := closed | {x for p in new for x in (p.id, p.about)})):
+def refresh(after: State, event: Event, effects: list[Effect], moved: set[str], hits: set[str]) -> Result:
+    if not (moved or hits):
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    stale = {d.id for d in decs if d.closed is not None and d.id not in hits and hits & set(trail(d.id, after))}
-    for post in [p for p in after.of(Post) if p.ref and not (p.gone or p.draft) and p.id not in already]:
-        paged = a.about if isinstance(a := after.subjects.get(post.about), pages.Page) else None
-        refs = bool(moved & set(Doc.of(post.doc).refs) or paged in moved)
-        if post.about in stale or (moved and not post.folded and post.about not in moved and refs):
-            after, more = publish(after, event, replace(post, tries=1, returned=()) if post.about in stale else post)
+    stale, queue, seen = set(), list(hits), set(hits)
+    while queue:
+        cur = queue.pop()
+        refs = (
+            *after.linked("closed_ref", cur),
+            *(a for c in after.linked("change_approval", cur) for a in after.linked("closed_approval", c) if a != cur),
+        )
+        for dec_id in refs:
+            if dec_id not in seen:
+                seen.add(dec_id)
+                stale.add(dec_id)
+                queue.append(dec_id)
+    cand = {
+        pid
+        for pid in (
+            *(p for d in stale for p in after.linked("post_about", d)),
+            *(p for d in moved for p in after.linked("post_ref", d)),
+            *(p for d in moved for g in after.linked("page_about", d) for p in after.linked("post_about", g)),
+        )
+        if pid not in already
+    }
+    for pid in sorted(cand, key=after.subjects.ordinal):
+        post, is_stale = after[pid], after[pid].about in stale
+        if is_stale or (not post.folded and post.about not in moved):
+            after, more = publish(after, event, replace(post, tries=1, returned=()) if is_stale else post)
             effects = [*effects, *more]
     return after, effects
+
+
+def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    return refresh(after, event, effects, *ref_changes(before, after))
+
+
+@on("ref.changed")
+def ref_changed(state: State, event: Event) -> Result:
+    moved = {event.subject} if event.data.get("moved") else set()
+    hits = {event.subject} if event.data.get("hit") else set()
+    return refresh(state, event, [], moved, hits)
 
 
 def tapped(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -226,13 +251,18 @@ def tapped(before: State, after: State, event: Event, effects: list[Effect]) -> 
 
 
 def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, fail, hid = before.subjects, event.kind in ("effect.failed", "deadline.fired"), set()
-    for p in after.of(Post):
-        if isinstance(b := was.get(p.id), Post):
+    if before.subjects is after.subjects:
+        return after, effects
+    was, subs, fail, hid = before.subjects, after.subjects, event.kind in ("effect.failed", "deadline.fired"), []
+    for i in after.changed(before):
+        if isinstance(p := subs.get(i), Post) and isinstance(b := was.get(i), Post):
             if p.folded > b.folded or p.gone > b.gone or (fail and not p.ref and b.open > p.open):
-                hid.add(p.id)
+                hid.append(i)
+    if not hid:
+        return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone] if hid else ():
+    for pid in sorted({pid for c in hid for pid in after.linked("cover", c)}, key=after.subjects.ordinal):
+        post = after[pid]
         nxt = reduce.follow_cover(after, post.id, after[post.cover].cover if after[post.cover].folded else None)
         live = reduce.valid_cover(after, post, nxt, pending=True)
         after = after.put(post := replace(post, folded=bool(live), cover=live))

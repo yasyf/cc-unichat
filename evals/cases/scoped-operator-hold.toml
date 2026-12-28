@@ -11,8 +11,8 @@ padding = 80
 seq = 90360
 at = 1772673300.0
 kind = "cci.record"
-subject = "cci:ccu"
-data = { kind = "note", lane = "operator", text = "Hold context puts for lane-sync until I release them while docs PR #412 is in its merge window; do not run ccu context put or publish new context PRs until released.", seq = 90360, to = ["lane-sync@ccu"] }
+subject = "cci:ccu-ask-8800"
+data = { kind = "note", lane = "operator", text = "Hold context puts for lane-sync until I release them while docs PR #412 is in its merge window; do not run ccu context put or publish new context PRs until released.", seq = 90360, to = ["lane-sync@ccu-ask-8800"] }
 
 [[wake.events]]
 seq = 90361

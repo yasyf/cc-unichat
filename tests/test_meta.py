@@ -5,18 +5,20 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from cc_unichat import effects, log, meta, pages
+from cc_unichat.changes import Change
 from cc_unichat.daemon import Daemon
 from cc_unichat.hosts import META
 from cc_unichat.intake import Follower, mailboxes
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
-from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
+from cc_unichat.model import Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story, refusal
 from tests.test_web import spoken
@@ -593,4 +595,85 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
         assert len([e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-imp"]) == 1
     finally:
         await close_daemon(d3)
+
+
+def test_tallied_updates_across_interleaved_drives_and_over_eight_snapshots_without_history_walk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(meta, "TALLIES")
+    base_a = replace(State().put(*(Hold(id=f"hold-a-{i}", wait=None, why="old") for i in range(120))), seq=1)
+    base_b = replace(State().put(*(Hold(id=f"hold-b-{i}", wait=None, why="old") for i in range(120))), seq=1)
+
+    def whole(*_: object) -> object:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(State, "of", whole)
+
+    # Create 12 distinct snapshots across two independent drives (> 8) and interleave transitions + revisits.
+    snaps: list[State] = []
+    cur_a, cur_b = base_a, base_b
+    for i in range(6):
+        nxt_a = cur_a.put(Hold(id=f"step-a-{i}", wait=None, why="step"))
+        cur_a, eff_a = meta.tallied(cur_a, nxt_a, Event(i + 2, float(i + 2), "reacted", "x", {}), [])
+        assert cur_a.subjects is nxt_a.subjects and eff_a == []
+        cur_a = replace(cur_a, seq=i + 2)
+        nxt_b = cur_b.put(Hold(id=f"step-b-{i}", wait=None, why="step"))
+        cur_b, eff_b = meta.tallied(cur_b, nxt_b, Event(i + 2, float(i + 2), "reacted", "y", {}), [])
+        assert cur_b.subjects is nxt_b.subjects and eff_b == []
+        cur_b = replace(cur_b, seq=i + 2)
+        snaps.extend((cur_a, cur_b))
+    assert len(snaps) == 12
+
+    # Revisit all 12 older snapshots in reverse interleaved order: zero rebuilds, zero State.of walks.
+    for idx, snap in enumerate(reversed(snaps)):
+        assert snap.changed(snap) == []
+        same, eff = meta.tallied(snap, snap, Event(20 + idx, 20.0 + idx, "status.shown", "x", {}), [])
+        assert same is snap and eff == []
+
+    # Exercise fault creation, earning, post-merge detach, re-earn, and ask closure on drive A while interleaving B.
+    s3, eff = meta.tallied(cur_a, cur_a.defect(FAULT), Event(40, 40.0, "no.such.kind", "x", {}), [])
+    s3 = replace(s3, seq=40)
+    assert s3["defect-40.0"].ask is None and not eff
+
+    b_fault, _ = meta.tallied(cur_b, cur_b.defect(FAULT), Event(40, 40.0, "no.such.kind", "y", {}), [])
+    assert b_fault["defect-40.0"].ask is None
+
+    s4, _ = meta.tallied(s3, s3.defect(FAULT), Event(41, 41.0, "no.such.kind", "x", {}), [])
+    s4 = replace(s4, seq=41)
+    ask1 = s4["defect-40.0"].ask
+    assert ask1 == "ask-41.defect-40.0" and s4["defect-40.0"].tasked == 2
+
+    merged = Change(
+        id="acme/app#1",
+        wait=None,
+        repo="acme/app",
+        number=1,
+        ask=ask1,
+        lane=META,
+        head="a" * 40,
+        active=41.0,
+        status="merged",
+    )
+    closed_task = replace(s4["task-41.defect-40.0"], wait=None)
+    s5, _ = meta.tallied(s4, s4.put(merged, closed_task), Event(42, 42.0, "github", "acme/app", {}), [])
+    s5 = replace(s5, seq=42)
+
+    s6, _ = meta.tallied(s5, s5.defect(FAULT), Event(43, 43.0, "no.such.kind", "x", {}), [])
+    s6 = replace(s6, seq=43)
+    assert (s6["defect-40.0"].ask, s6["defect-40.0"].tasked) == (None, 2)
+
+    s7, _ = meta.tallied(s6, s6.defect(FAULT), Event(44, 44.0, "no.such.kind", "x", {}), [])
+    s7 = replace(s7, seq=44)
+    ask2 = s7["defect-40.0"].ask
+    assert ask2 == "ask-44.defect-40.0" and s7["defect-40.0"].tasked == 4
+
+    s8, _ = meta.tallied(s7, s7.put(replace(s7[ask2], wait=None)), Event(45, 45.0, "say", ask2, {}), [])
+    assert (s8["defect-40.0"].ask, s8["defect-40.0"].tasked) == (None, 4)
+
+    # Independently constructed snapshots still diff structurally and close cleanly without State.of.
+    fresh = State(dict(s7.subjects), s7.seq, s7.defects)
+    closed = State({**s7.subjects, ask2: replace(s7[ask2], wait=None)}, s7.seq, s7.defects)
+    assert closed.changed(fresh) == [ask2]
+    done, _ = meta.tallied(fresh, closed, Event(45, 45.0, "say", ask2, {}), [])
+    assert (done["defect-40.0"].ask, done["defect-40.0"].tasked) == (None, 4)
 

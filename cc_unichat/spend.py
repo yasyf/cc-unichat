@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -20,7 +20,7 @@ BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the 
 RAISED = re.compile(rf"{RAISE} \$([\d,]+) today")
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 KINDS = {"cache_creation_input": "cache_write", "cache_read_input": "cache_read"}
-Book = tuple[set[str], dict[str, float], Mapping[str, float], list[Run]]
+Book = tuple[Collection[str] | None, dict[str, float], Mapping[str, float], list[Run]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,6 +34,8 @@ class Budget(Subject):
     caps: Mapping[str, int] | int | None = None
     job_caps: int | None = None
     repo_caps: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    scoped: bool = False
+    day_ceilings: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -42,6 +44,9 @@ class Raise(Decision):
     day: str
     amount: float
     label: str
+
+    def edges(self) -> set[tuple[str, str]]:
+        return super().edges() | {("raise_day", self.day)}
 
 
 def budget(state: State) -> Budget:
@@ -78,12 +83,9 @@ def answered_card(state: State, ask: Ask) -> Decision | None:
         return None
     if ask.lane is None or (card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold()):
         return card
-    if ask.open or any(
-        not isinstance(s, Ask | Run | Defect) and ask.id in (getattr(s, "ask", None), getattr(s, "about", None))
-        for s in state.subjects.values()
-    ):
+    if ask.open or any(not isinstance(state[i], Defect) for i in state.linked("of_ask", ask.id)):
         return None
-    return card
+    return None if any(state.linked(k, ask.id) for k in ("post_ok", "post_ret", "page_about")) else card
 
 
 def ask_of(state: State, id: str) -> str | None:
@@ -108,11 +110,17 @@ def drives(state: State) -> set[str]:
     return {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}
 
 
-def ask_drives(state: State, works: set[str], ids: Iterable[str | None]) -> dict[str | None, str | None]:
+def ask_drives(
+    state: State, works: Collection[str] | None, ids: Iterable[str | None]
+) -> dict[str | None, str | None]:
     found: dict[str | None, str | None] = {}
     for start in ids:
         path, aid = [start], start
-        while aid not in found and isinstance(ask := state.subjects.get(aid or ""), Ask) and aid not in works:
+        while (
+            aid not in found
+            and isinstance(ask := state.subjects.get(aid or ""), Ask)
+            and not (aid in works if works is not None else state.linked("work_ask", aid))
+        ):
             aid = ask.parent or (getattr(state.subjects.get(ask.about), "ask", None) if ask.about else None)
             path.append(aid)
         hit = found[aid] if aid in found else aid if isinstance(state.subjects.get(aid or ""), Ask) else None
@@ -120,12 +128,12 @@ def ask_drives(state: State, works: set[str], ids: Iterable[str | None]) -> dict
     return found
 
 
-def ask_drive(state: State, works: set[str], aid: str | None) -> str | None:
+def ask_drive(state: State, works: Collection[str] | None, aid: str | None) -> str | None:
     return ask_drives(state, works, (aid,))[aid]
 
 
-def key_of(state: State, run: Run, works: set[str]) -> str:
-    if (r := rank(state, run)) != "2" or not works:
+def key_of(state: State, run: Run, works: Collection[str] | None = None) -> str:
+    if (r := rank(state, run)) != "2" or (works is not None and not works):
         return r
     ids = run.asks if isinstance(state.subjects.get(run.about), Lane) else (ask_of(state, run.about),)
     found = {d for aid in ids if (d := ask_drive(state, works, aid))}
@@ -139,8 +147,14 @@ def drive_name(state: State, key: str) -> str:
 
 def spent(state: State, at: float, zone: str) -> list[Run]:
     start, end = bounds(at, zone)
-    runs = (r for r in state.of(Run) if (r.open and r.held is None) or r.finished is not None)
+    days = range(int(start // 86400), int(end // 86400) + 1)
+    ids = {r.id for r in state.live(Run) if r.held is None} | {i for d in days for i in state.linked("run_day", str(d))}
+    runs = (state[i] for i in sorted(ids, key=state.subjects.ordinal))
     return [r for r in runs if r.finished is None or start <= r.finished < end]
+
+
+def raises_on(state: State, day: str) -> list[Raise]:
+    return [state[i] for i in state.linked("raise_day", day)]
 
 
 def raised(raises: Iterable[Raise], day: str) -> dict[str, float]:
@@ -151,9 +165,16 @@ def raised(raises: Iterable[Raise], day: str) -> dict[str, float]:
     return adds
 
 
+def keys_of(state: State, run: Run, works: Collection[str] | None = None) -> tuple[str, ...]:
+    k, m = key_of(state, run, works), (("meta",) if lane_of(state, run.id) == META else ())
+    return (k, *(("2",) if k not in RANKS and budget(state).scoped else ()), *m)
+
+
 def ceiling(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
-    rs = raised(state.of(Raise), today(at, budget(state).zone)) if adds is None else adds
-    return allowance(state, key, at, rs) + rs.get(key, 0.0)
+    day = today(at, (plan := budget(state)).zone)
+    rs = raised(raises_on(state, day), day) if adds is None else adds
+    caps = plan.day_ceilings.get(day, {})
+    return max(0.0, (caps[key] if key in caps else allowance(state, key, at, rs)) + rs.get(key, 0.0))
 
 
 def allowance(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
@@ -163,22 +184,34 @@ def allowance(state: State, key: str, at: float, adds: Mapping[str, float] | Non
     return plan.ceilings.get(key, plan.ceilings["2"] if key in RANKS or plan.drive is None else plan.drive)
 
 
-def tally(state: State, runs: Iterable[Run], works: set[str], out: dict[str, float] | None = None) -> dict[str, float]:
+def tally(
+    state: State, runs: Iterable[Run], works: Collection[str] | None = None, out: dict[str, float] | None = None
+) -> dict[str, float]:
     by_key = defaultdict(float) if out is None else out
     for r in (r for r in runs if r.dollars):
-        for k in (key_of(state, r, works), *(("meta",) if lane_of(state, r.id) == META else ())):
+        for k in keys_of(state, r, works):
             by_key[k] += r.dollars
     return by_key
 
 
+def scoped(state: State, key: str, at: float) -> dict[str, Any]:
+    if not isinstance(state.subjects.get(key), Ask):
+        return {"unknown": key}
+    zone = budget(state).zone
+    by_key = tally(state, spent(state, at, zone))
+    head = {"drive": key, "name": drive_name(state, key), "day": today(at, zone)}
+    return head | {"dollars": by_key.get(key, 0.0), "ceiling": ceiling(state, key, at)}
+
+
 def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tuple[str, Wait] | None:
     if book is None:
-        ws, runs = drives(state) if rank(state, run) == "2" else set(), spent(state, at, z := budget(state).zone)
-        book = (ws, tally(state, runs, ws), raised(state.of(Raise), today(at, z)), [r for r in runs if r.open])
+        ws, runs = None if rank(state, run) == "2" else set(), spent(state, at, z := budget(state).zone)
+        day = today(at, z)
+        book = (ws, tally(state, runs, ws), raised(raises_on(state, day), day), [r for r in runs if r.open])
     works, by_key, adds, active = book
     task = state.subjects.get(run.about)
     if not (isinstance(task, Task) and (run.role, task.role, task.needs.get("node")) == (JOB, JOB, "check")):
-        for key in (key_of(state, run, works), *(("meta",) if lane_of(state, run.id) == META else ())):
+        for key in keys_of(state, run, works):
             if by_key.get(key, 0.0) >= ceiling(state, key, at, adds):
                 return key, until(BUDGET)
     live = (r for r in active if r.id != run.id and local(r))
@@ -229,7 +262,8 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
             kind, sid = "partial" if partial else was.usage, cur.session or d.get("session") or was.session
             return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sid)), effects
         is_scoped, sid = bool(d.get("scoped")), d.get("session") or was.session
-        peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and r.session == sid]
+        pids = sorted(before.linked("run_session", sid), key=before.subjects.ordinal) if sid else ()
+        peers = [before[i] for i in pids if i != was.id]
         by_start = all(r.started is not None for r in (was, *peers))
 
         def order(r: Run) -> tuple[float, int, str] | tuple[int, str]:
@@ -288,13 +322,16 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
     state = state.put(*(replace(state[id], held=dict(data)) for id, data in fresh.items())) if fresh else state
     js = enumerate(e for e in effects if e.kind == "judge")
     judges = [(n, e) for n, e in js if e.data.get("about") in state.subjects]
-    held, all_raises = [r for r in state.live(Run) if r.held is not None], list(state.of(Raise))
-    raises = [r for r in all_raises if r.open]
+    held, raises = [r for r in state.live(Run) if r.held is not None], list(state.live(Raise))
     if not (judges or held or raises):
         return state, effects
-    day, works, runs = today(event.at, z := budget(state).zone), drives(state), spent(state, event.at, z)
-    by_key, adds, active = tally(state, runs, works), raised(all_raises, day), [r for r in runs if r.open]
-    book: Book = (works, by_key, adds, active)
+    day = today(event.at, z := budget(state).zone)
+    raises = [r for r in raises if r.day == day]
+    if not (judges or held or raises):
+        return state, effects
+    runs, all_raises = spent(state, event.at, z), raises_on(state, day)
+    by_key, adds, active = tally(state, runs), raised(all_raises, day), [r for r in runs if r.open]
+    book: Book = (None, by_key, adds, active)
     for n, effect in judges:
         about = state[effect.data["about"]]
         run = Run(id=f"run-{event.seq}.judge{n}", wait=until(BUDGET), role="judge", about=about.id, held=effect.data)
@@ -304,13 +341,14 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             wait_run = [replace(about, wait=until(run.id))] if binds else []
             state, fresh[run.id], held = state.put(run, *wait_run), run.held, [*held, run]
             effects = [e for e in effects if e is not effect]
-    blocked = {r.key for r in all_raises if r.day == day and (r.open or r.answer is not None)} if held else set()
-    stopping, released, gens = set(), [], host.generations(state) if held else {}
+    blocked = {r.key for r in all_raises if r.open or r.answer is not None} if held else set()
+    held_tasks = [t for r in held if isinstance(t := state.subjects.get(r.about), Task)]
+    stopping, released, gens = set(), [], host.generations(state, held_tasks) if held_tasks else {}
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)) and reduce.task_stopped(state, run):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")
             state = state.put(done := replace(done, finished=event.at))
-            tally(state, (done,), works, by_key)
+            tally(state, (done,), None, by_key)
         elif isinstance(t := state.subjects.get(run.about), Task) and not host.runnable(state, t):
             state = reduce.sync_waits(state.drop(run.id))[0]
         elif (why := stopped(state, run, event.at, book)) is None:
@@ -323,7 +361,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                 launched = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE))
                 state = state.put(launched)
                 active.append(launched)
-                tally(state, (launched,), works, by_key)
+                tally(state, (launched,), None, by_key)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
         else:
@@ -341,7 +379,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             released += rel
     effects = [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
     for r in raises:
-        if r.day == day and (usd := by_key.get(r.key, 0.0)) >= (cap := ceiling(state, r.key, event.at, adds)):
+        if (usd := by_key.get(r.key, 0.0)) >= (cap := ceiling(state, r.key, event.at, adds)):
             if (doc := raise_doc(state, r.key, cap, usd, r.amount, r.label)) != r.doc:
                 state, more = reduce.redraw(state.put(replace(r, doc=doc)), event, r.id, doc)
                 effects = [*(e for e in effects if e not in more), *more]
@@ -362,12 +400,14 @@ def raise_doc(state: State, key: str, cap: float, usd: float, amount: float, lab
 
 
 def tell(state: State, event: Event, run: Run, key: str, day: str, book: Book) -> Result:
+    if not run.lane or run.lane not in state.subjects:
+        return state, []
     ask = (
         ask_of(state, run.id)
         or (key if key not in RANKS else None)
-        or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
+        or max(state.linked("ask_lane", run.lane), key=seq, default=None)
     )
-    if not run.lane or run.lane not in state.subjects or not isinstance(state.subjects.get(ask or ""), Ask):
+    if not isinstance(state.subjects.get(ask or ""), Ask):
         return state, []
     amount, cap = allowance(state, key, event.at, book[2]), ceiling(state, key, event.at, book[2])
     doc = raise_doc(state, key, cap, book[1].get(key, 0.0), amount, label := f"{RAISE} ${amount:,.0f} today")
@@ -383,9 +423,11 @@ def configured(state: State, event: Event) -> Result:
     wait, get = Wait(deadline=bounds(event.at, data["zone"])[1]), data.get
     floats = {k: float(v) for k in ("drive", "meta_base") if (v := get(k)) is not None}
     optional = {k: get(k) for k in ("caps", "long_run_hours", "job_caps")} | {"repo_caps": get("repo_caps") or {}}
+    optional |= {"scoped": bool(get("scoped", was.scoped if was is not None else False))}
     plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional, **floats)
-    lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
-    state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
+    lane = state.subjects.get(META) or (None if plan.scoped else Lane(id=META, wait=OWNER, channel=dashboard(META)))
+    meta_put = (replace(lane, channel=data.get("channel", lane.channel)),) if lane is not None else ()
+    state = state.put(plan, *meta_put)
     regrade = [read(c) for c in state.live(Change) if c.kind is None and not setting(c.repo, "approval", True)]
     widened = was is not None and (plan.job_caps, plan.repo_caps) != (was.job_caps, was.repo_caps)
     state, more = reduce.schedule(state, event) if widened else (state, [])
@@ -400,9 +442,15 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(r, held=dict(event.data), started=None)), []
 
 
+def wake_budget(s: State, e: Event, p: Budget) -> Result:
+    day, wait = today(e.at, p.zone), Wait(deadline=bounds(e.at, p.zone)[1])
+    caps = {k: v for k, v in p.day_ceilings.items() if k >= day} if p.day_ceilings else p.day_ceilings
+    return s.put(replace(p, wait=wait, day_ceilings=caps)), []
+
+
 HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, gate])
-WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
+WAKE[Budget] = wake_budget
 
 
 def model_of(run: Run) -> str | None:
@@ -415,8 +463,8 @@ def model_of(run: Run) -> str | None:
 
 def summary(state: State, at: float, runs: list[Run] | None = None) -> dict[str, Any]:
     plan, (start, end) = budget(state), bounds(at, budget(state).zone)
-    runs, works = spent(state, at, plan.zone) if runs is None else runs, drives(state)
-    total, kinds, by_key = sum(r.dollars for r in runs), defaultdict(int), tally(state, runs, works)
+    runs = spent(state, at, plan.zone) if runs is None else runs
+    total, kinds, by_key = sum(r.dollars for r in runs), defaultdict(int), tally(state, runs)
     by: dict[str, dict[str, float]] = {k: defaultdict(float) for k in ("lane", "role", "model", "class", "ask")}
     for r in runs:
         if r.dollars:
@@ -498,18 +546,19 @@ def live(state: State, at: float) -> str:
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
-    gens = host.generations(state)
+    held = [r for r in state.live(Run) if r.held is not None]
+    gens = host.generations(state, [t for r in held if isinstance(t := state.subjects.get(r.about), Task)])
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
         for t in host.queued(state)
     ] + [
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  held ({why_held(r)}, {r.about})"
-        for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
+        for r in sorted(held, key=lambda r: run_order(state, gens, r))
     ]
     holds = [hold_row(state, h) for h in sorted(state.live(model.Hold), key=lambda h: h.id) if h.wait.deadline]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
-        for t in sorted(state.live(Task), key=lambda t: seq(t.id))
+        for t in sorted(state.live(Task), key=lambda t: (seq(t.id), t.id))
         if (blk := host.blocked_by(state, t))
     ]
     cards = [card_row(state, d) for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id))]
@@ -524,7 +573,7 @@ def attention(state: State, top: int = 10) -> str:
     held = Counter(why_held(r) for r in runs if r.held is not None)
     stops = sorted((why, n) for why, n in held.items() if why != "slot")
     tasks = [s for s in subs if isinstance(s, Task) and s.id not in {r.about for r in runs}]
-    stuck = sorted(((t, f) for t in tasks if (f := host.blockers(state, t)[1])), key=lambda tf: seq(tf[0].id))
+    stuck = sorted(((t, f) for t in tasks if (f := host.blockers(state, t)[1])), key=lambda x: (seq(x[0].id), x[0].id))
     ready = sum(host.runnable(state, t) for t in tasks)
     pauses = sorted(state.live(model.Hold), key=lambda h: h.id)
     red = sorted((c for c in state.live(Change) if RED & set(c.checks.values())), key=lambda c: c.id)

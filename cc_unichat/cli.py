@@ -115,8 +115,12 @@ def current_run() -> str | None:
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := call_env().get("CCU_DRIVE")) else {}
     req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
-    line = ctx.rpc(req) if (ctx := CALL_CTX.get()) is not None else ccu.wire(req, HOME, os.environ.get("CCU_URL"))
-    got, why = ccu.reply(line)
+    if (ctx := CALL_CTX.get()) is not None:
+        got, why = ccu.reply(ctx.rpc(req))
+    elif kind in ccu.LOCAL_READS and not os.environ.get("CCU_URL"):
+        got, why = ccu.local_read(req, HOME)
+    else:
+        got, why = ccu.reply(ccu.wire(req, HOME, os.environ.get("CCU_URL")))
     if why is not None:
         raise click.ClickException(why)
     return got
@@ -237,9 +241,10 @@ async def serve() -> None:
     table["subscribe"] = intake.subscriber(running.submit, config["owner"])
     table["cci.follow"] = cci.follower(running)
     pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+    dashboard = web.Web(running)
     try:
         async with await running.listen(HOME / "ccu.sock") as server:
-            click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
+            click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
             state = await running.replay()
             pre.cancel()
             await asyncio.gather(pre, return_exceptions=True)
@@ -259,6 +264,7 @@ async def serve() -> None:
     finally:
         pre.cancel()
         await asyncio.gather(pre, return_exceptions=True)
+        await dashboard.close()
         await WATCHER.close()
 
 
@@ -555,11 +561,17 @@ def lane_data(kw: Mapping[str, Any], *, auto_fresh: bool = False) -> dict[str, A
 @click.argument("text")
 @lane_options
 def steer(lane: str, text: str, **kw: Any) -> None:
-    """Steer a lane's coordinator as its operator: TEXT is its next turn, never an ask or a post to the owner."""
-    target = lane.removesuffix("@ccu")
+    """Steer a lane's coordinator as its drive's operator: TEXT is its next turn, never an ask or post to the owner."""
+    target, _, box = lane.partition("@")
+    op = "operator"
+    if not box or box == "ccu":
+        shown = rpc("show", target)
+        if not (isinstance(shown, Mapping) and (box := shown.get("mail"))):
+            raise click.ClickException(f"{target} works in no drive; pass LANE@ccu-<ask> or start a drive first")
+        op = shown.get("operator") or op
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
-    note = ["--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", f"{target}@ccu", text]
+    note = ["--drive", box, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
     run_cmd(["cci", "post", *note], check=True)
 
 
@@ -787,10 +799,11 @@ def index_history(path: Path) -> None:
 
 
 @main.command(name="spend")
+@click.argument("drive", required=False, default="")
 @click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
-def spent(raw: bool) -> None:
+def spent(drive: str, raw: bool) -> None:
     """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
-    echo_read("spend", "", {"json": raw})
+    echo_read("spend", drive, {"json": raw})
 
 
 @main.command()

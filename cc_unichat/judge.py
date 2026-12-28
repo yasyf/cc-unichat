@@ -396,21 +396,34 @@ def unfinished(s: Subject, state: State) -> bool:
 
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, subs = before.subjects, after.subjects.values()
-    changed = [s for s in subs if s is not (p := was.get(s.id)) and (t := raw(s, after)) and t != raw(p, before)]
+    was, subs = before.subjects, after.subjects
+    changed = [
+        s
+        for i in after.changed(before)
+        if (s := subs.get(i)) is not None and (t := raw(s, after)) and t != raw(was.get(i), before)
+    ]
     stale_out: list[Subject] = []
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
-        stale = sorted((s for s in subs if stale_title(s, after)), key=title_order, reverse=True)
+        uncurrent = (subs[i] for d in subs.digests if d != TITLE_DIGEST for i in after.linked("title_stale", d))
+        stale = sorted((s for s in uncurrent if stale_title(s, after)), key=title_order, reverse=True)
         inflight = event.data.get("retitling", 0)
-        retry = sorted((s for s in subs if s.id not in seen and unfinished(s, after)), key=title_order, reverse=True)
+        retry = sorted(
+            (s for i in after.linked("title_bad", TITLE_DIGEST) if i not in seen and unfinished(s := subs[i], after)),
+            key=title_order,
+            reverse=True,
+        )
         stale_out = ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]
         if mark := [s for s in stale if s.id in seen] + [s for s in stale_out if s.title_digest != TITLE_DIGEST]:
             after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in mark))
     elif event.kind == "titled" and event.data.get("stale"):
         seen = set(event.data.get("titling", ()))
         cands = (
-            s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST and s.id not in seen
+            subs[i]
+            for d in subs.digests
+            if d != TITLE_DIGEST
+            for i in after.linked("title_stale", d)
+            if i not in seen
         )
         if more := next((s for s in sorted(cands, key=title_order, reverse=True) if stale_title(s, after)), None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))

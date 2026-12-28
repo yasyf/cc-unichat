@@ -48,7 +48,7 @@ def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
 
 
 def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
-    if (drive := record.get("drive")) == "ccu" or drive not in (*DRIVES, None):
+    if isinstance(drive := record.get("drive"), str) and (drive == "ccu" or drive.startswith("ccu-")):
         if isinstance(raw_seq := record["seq"], bool):
             raise TypeError("ccu record seq must be an int")
         data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": int(raw_seq)}

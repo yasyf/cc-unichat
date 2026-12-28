@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
+from cc_unichat import marks, reduce
 from cc_unichat.intake import event_of
 from cc_unichat.marks import mark, note
-from cc_unichat.model import Effect
+from cc_unichat.model import OWNER, Ask, Effect, Event, Post, State, Subjects, Task
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
+from tests.walk import walk
 
 LINK = "https://acme.slack.com/archives/C1/p1800000000000100"
 
@@ -192,3 +197,56 @@ def test_loader_line_and_ask_progress_follow_live_task_runs_and_keep_step_across
 
     story("run.ended", "run-7", outcome="ok")
     assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
+
+
+def walked(state: State) -> dict[tuple[str, str], frozenset[str]]:
+    ties: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+    for s in state.subjects.values():
+        if isinstance(s, Ask | Task) and s.open:
+            for i in s.wait.until:
+                ties["wait", i].add(s.id)
+            ties[("ask", s.ask) if isinstance(s, Task) else ("source", s.source)].add(s.id)
+        if isinstance(s, Post) and s.done and s.ref:
+            ties["reply", s.about].add(s.id)
+    return {k: frozenset(v) for k, v in ties.items()}
+
+
+def test_marks_read_only_the_asks_an_event_reaches_and_show_what_reading_every_ask_shows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compared: list[Effect] = []
+
+    def both(before: State, after: State, event: Event, effects: list[Effect]) -> reduce.Result:
+        mark_links = {k: set(v) for k, v in after.subjects.links.items() if k[0] in {"wait", "ask", "source", "reply"}}
+        assert mark_links == walked(after), event
+        assert after.subjects.links == Subjects(dict(after.subjects)).links, event
+        got = marks.marked(before, after, event, effects)
+        with monkeypatch.context() as every:
+            every.setattr(marks, "near", lambda state, _: (a.id for a in state.of(Ask)))
+            want = marks.marked(before, after, event, effects)
+        assert got[1] == want[1] and list(got[0].subjects.items()) == list(want[0].subjects.items()), event
+        compared.extend(got[1][: len(got[1]) - len(effects)])
+        return got
+
+    monkeypatch.setattr(reduce, "AFTER", [both if f is marks.marked else f for f in reduce.AFTER])
+    for seed in range(40):
+        for _ in walk(seed, 60):
+            pass
+    assert {e.kind for e in compared} == {"react", "status"}
+
+
+def test_a_progress_update_marks_its_ask_without_reading_the_history_beside_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    story = slack()
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="Fix upload retry")
+    story("run.ended", "run-2", outcome="ok")
+    old = [Ask(id=f"ask-h{i}", wait=OWNER, words="old", source=f"{LINK}{i}", lane="lane-b") for i in range(2000)]
+    done = [Task(id=f"task-h{i}", wait=None, ask=f"ask-h{i}", lane="lane-b", brief="old") for i in range(2000)]
+    before = story.state.put(*old, *done)
+    event = Event(before.seq + 1, story.at, "run.alive", "run-3", {"progress": "Bash: uv run pytest"})
+    after, _ = reduce.HANDLERS["run.alive"](before, event)
+
+    monkeypatch.setattr(State, "of", lambda *_: pytest.fail("marks read every subject"))
+    later, effects = marks.marked(before, after, event, [])
+    assert effects == [Effect("status", {"ref": LINK, "text": "Bash: uv run pytest"})]
+    assert later["ask-1"].doing == "Bash: uv run pytest" and later["ask-h7"] is before["ask-h7"]

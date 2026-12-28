@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pi, reduce, run, speak, spend
+from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pages, pi, reduce, run, speak, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -35,6 +35,7 @@ from cc_unichat.model import (
     Decision,
     Effect,
     Event,
+    Hold,
     Lane,
     Post,
     Record,
@@ -42,6 +43,7 @@ from cc_unichat.model import (
     Ruling,
     Run,
     State,
+    Subjects,
     Task,
     Wait,
     until,
@@ -8619,3 +8621,315 @@ async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fak
     assert (jk, jdata["pid"], jdata["host"], jdata["workspace"]) == ("run.started", 434343, "m-job", "w-job")
     assert not job_stream.with_suffix(".step").exists()
     assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-old --config c.yaml"]
+
+
+def test_projection_reads_snapshot_links_without_traversing_unrelated_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1", context="o/r:ctx/proj"),
+        Lane(id="lane-child", wait=OWNER, channel="C1", parent="lane-a"),
+        Lane(id="lane-cross", wait=OWNER, channel="C3"),
+        Lane(id="lane-other", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("task-run", "task-next"), words="ship projection", source="web/1", lane="lane-a"),
+        Ask(id="ask-cross", wait=OWNER, words="cross ask", source="ask-cross", lane="lane-cross", parent="ask-1"),
+        Post(
+            id="post-1",
+            wait=None,
+            about="ask-1",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "Update sent"}]},
+            at=11.0,
+            ref="C1/11",
+        ),
+        Run(
+            id="run-10",
+            wait=None,
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            outcome="ok",
+            started=10.0,
+            finished=12.0,
+        ),
+        Task(id="task-old", wait=None, ask="ask-1", lane="lane-a", brief="old work", outcome="ok"),
+        Run(
+            id="run-11",
+            wait=None,
+            role="builder",
+            about="task-old",
+            lane="lane-a",
+            outcome="ok",
+            finished=9.0,
+            result="old",
+        ),
+        Task(id="task-done", wait=None, ask="ask-1", lane="lane-a", brief="done work", outcome="ok"),
+        Run(
+            id="run-12",
+            wait=None,
+            role="builder",
+            about="task-done",
+            lane="lane-a",
+            outcome="ok",
+            finished=15.0,
+            result="ok!",
+        ),
+        Task(id="task-run", wait=until("run-13"), ask="ask-1", lane="lane-a", brief="live work"),
+        Run(id="run-13", wait=OWNER, role="builder", about="task-run", lane="lane-a", started=16.0),
+        Task(
+            id="task-next",
+            wait=Wait(deadline=99.0),
+            ask="ask-1",
+            lane="lane-a",
+            brief="dependent work",
+            after=("task-done", "task-run"),
+        ),
+        Run(
+            id="run-14",
+            wait=None,
+            role="builder",
+            about="task-next",
+            lane="lane-a",
+            outcome="failed",
+            finished=14.0,
+            result="retry",
+        ),
+        Hold(id="hold-1", wait=Wait(deadline=500.0), why="quota"),
+        Record(id="proj/D1", wait=None, kind="decision", path="d1.md", title="Keep links", status="done", commit="abc"),
+        Ruling(id="ruling-1", wait=None, words="global rule", scope="policy", at=1.0),
+        Ruling(id="ruling-2", wait=None, words="old rule", scope="policy", at=2.0),
+        Ruling(id="ruling-3", wait=None, words="replaces old", scope="lane-other", supersedes="ruling-2", at=3.0),
+        Ruling(id="ruling-4", wait=None, words="lane rule", scope="lane-a", at=4.0),
+        Ruling(id="ruling-5", wait=None, words="child rule", scope="lane-child", at=5.0),
+        Ruling(id="ruling-6", wait=None, words="cross rule", scope="lane-cross", at=6.0),
+        Ruling(id="ruling-7", wait=None, words="ask rule", scope="ask-1", at=7.0),
+        Ruling(id="ruling-8", wait=None, words="other rule", scope="lane-other", at=8.0),
+    )
+    filler: list[Any] = []
+    for i in range(1, 201):
+        aid, tid = f"ask-other-{i}", f"task-other-{i}"
+        filler.extend(
+            (
+                Ask(id=aid, wait=OWNER if i <= 20 else None, words=f"other {i}", source=f"web/o{i}", lane="lane-other"),
+                Task(
+                    id=tid,
+                    wait=OWNER if i <= 20 else None,
+                    ask=aid,
+                    lane="lane-other",
+                    brief=f"other task {i}",
+                    outcome=None if i <= 20 else "ok",
+                    after=(f"task-other-{i - 1}",) if i > 1 else (),
+                ),
+                Run(
+                    id=f"run-other-{i}",
+                    wait=None,
+                    role="builder",
+                    about=tid,
+                    lane="lane-other",
+                    outcome="ok",
+                    finished=float(i),
+                    result="done",
+                ),
+                Post(
+                    id=f"post-other-{i}",
+                    wait=None,
+                    about=aid,
+                    channel="C2",
+                    doc={"blocks": [{"kind": "text", "text": f"other {i}"}]},
+                    at=float(i),
+                    ref=f"C2/{i}",
+                ),
+            )
+        )
+    filler.extend(
+        (
+            *(
+                Record(
+                    id=f"other/D{i}",
+                    wait=None,
+                    kind="decision",
+                    path=f"o/{i}.md",
+                    title=f"O {i}",
+                    status="done",
+                    commit="def",
+                )
+                for i in range(1, 51)
+            ),
+            *(
+                Ruling(id=f"ruling-other-{i}", wait=None, words=f"other {i}", scope=f"ask-other-{i}", at=float(i))
+                for i in range(1, 51)
+            ),
+        )
+    )
+    state = base.put(*filler)
+    assert state.subjects.links == Subjects(dict(state.subjects)).links
+
+    want_lane, want_task = run.projection(base, "lane-a"), run.projection(base, "task-next")
+    gen_args: list[list[str]] = []
+    real_gens = run.hosts.generations
+
+    def spy_gens(s: State, tasks: Any = None) -> dict[str, int]:
+        assert tasks is not None
+        picked = list(tasks)
+        gen_args.append([t.id for t in picked])
+        return real_gens(s, picked)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(run.hosts, "generations", spy_gens)
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(State, "live", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+    monkeypatch.setattr(pages, "runs_by", fail_scan)
+    monkeypatch.setattr(pages, "posts_by", fail_scan)
+
+    got_lane, got_task = run.projection(state, "lane-a"), run.projection(state, "task-next")
+    assert got_lane == want_lane and got_task == want_task
+    assert gen_args == [["task-done", "task-run", "task-next"]]
+    assert [t["id"] for t in got_lane["tasks"]] == ["task-done", "task-run", "task-next"]
+    assert got_lane["tasks"][-1]["gen"] == 1 and got_lane["tasks"][-1]["blocked_by"] == {"task-run": "running"}
+    assert "wakes" in got_lane["tasks"][-1]
+    assert got_lane["returns"] == [
+        {"task": "task-next", "run": "run-14", "outcome": "failed"},
+        {"task": "task-done", "run": "run-12", "outcome": "ok"},
+    ]
+    assert [r["id"] for r in got_lane["rulings"]] == ["ruling-1", "ruling-4", "ruling-5", "ruling-6", "ruling-7"]
+    assert got_lane["open"][0]["last_told"]["post"] == "post-1"
+    assert got_lane["context"] == ["proj/D1 [decision done] Keep links"]
+    assert [e["id"] for e in got_task["evidence"]] == ["task-done"]
+    assert [r["run"] for r in got_task["earlier_runs"]] == ["run-14"]
+
+    # Adding a subject matching a global ruling's scope removes it from global; dropping restores it.
+    scoped = state.put(Ask(id="policy", wait=None, words="now a subject", source="web/p", lane="lane-other"))
+    assert scoped.subjects.links == Subjects(dict(scoped.subjects)).links
+    assert [r["id"] for r in run.projection(scoped, "lane-a")["rulings"]] == [
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-7",
+    ]
+    restored = scoped.drop("policy")
+    assert restored.subjects.links == Subjects(dict(restored.subjects)).links
+    assert [r["id"] for r in run.projection(restored, "lane-a")["rulings"]] == [
+        "ruling-1",
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-7",
+    ]
+
+
+def test_projection_bounds_same_lane_history_with_full_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    def mk_task(id: str, brief: str, **kw: Any) -> Task:
+        return Task(id=id, wait=kw.pop("wait", None), ask="ask-1", lane="lane-a", brief=brief, **kw)
+
+    def mk_run(id: str, about: str, **kw: Any) -> Run:
+        return Run(id=id, wait=kw.pop("wait", None), role=kw.pop("role", "builder"), about=about, lane="lane-a", **kw)
+
+    head = (
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-open-run", "task-open-next"), words="handoff", source="web/1", lane="lane-a"),
+        Post(
+            id="post-1",
+            wait=None,
+            about="ask-1",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "Update sent"}]},
+            at=500.0,
+            ref="C1/500",
+        ),
+    )
+    tail = (
+        mk_run("run-500", "lane-a", role="owner", outcome="ok", started=1000.0, finished=1010.0),
+        mk_run("run-501", "lane-a", role="owner", outcome="failed", started=1015.0, finished=1020.0),
+        mk_task("task-unseen-a", "unseen a", outcome="ok"),
+        mk_run("run-602", "task-unseen-a", outcome="ok", finished=1008.0, result="res-a"),
+        mk_task("task-unseen-b", "unseen b", outcome="ok"),
+        mk_run("run-601", "task-unseen-b", outcome="failed", finished=1005.0, result="try-1"),
+        mk_run("run-603", "task-unseen-b", outcome="ok", finished=1008.0, result="try-2"),
+        mk_task("task-unseen-nores", "no result", outcome="failed"),
+        mk_run("run-604", "task-unseen-nores", outcome="failed", finished=1006.0),
+        mk_task("task-judge-only", "judge only", outcome="ok"),
+        mk_run("run-605", "task-judge-only", role="judge", outcome="ok", finished=1009.0, result="j"),
+        mk_task("task-open-run", "open running", wait=until("run-611")),
+        mk_run("run-610", "task-open-run", outcome="failed", finished=900.0, result="earlier"),
+        mk_run("run-611", "task-open-run", wait=OWNER, started=1012.0),
+        mk_task("task-open-next", "open dep", wait=Wait(deadline=2000.0), after=("task-unseen-a", "task-open-run")),
+    )
+    history: list[Any] = [
+        mk_run(f"run-{i}", "lane-a", role="owner", outcome="ok", started=float(i * 10), finished=float(i * 10 + 5))
+        for i in range(1, 81)
+    ]
+    for i in range(1, 201):
+        tid = f"task-seen-{i}"
+        history += [
+            mk_task(tid, f"seen {i}", outcome="ok"),
+            mk_run(f"run-seen-{i}", tid, outcome="ok", finished=float(800 + i), result=f"done {i}"),
+        ]
+    for i in range(1, 21):
+        tid = f"task-stop-{i}"
+        history += [
+            mk_task(tid, f"stop {i}", outcome="stopped"),
+            mk_run(f"run-stop-{i}", tid, outcome="ok", finished=float(1001 + i), result=f"stopped {i}"),
+        ]
+    base, big = State().put(*head, *tail), State().put(*head, *history, *tail)
+    assert big.subjects.links == Subjects(dict(big.subjects)).links
+    want = run.projection(base, "lane-a")
+
+    touched: set[str] = set()
+    queried: list[tuple[str, str]] = []
+    real_get, real_linked = State.__getitem__, State.linked
+
+    def spy_get(s: State, key: str) -> Any:
+        touched.add(key)
+        return real_get(s, key)
+
+    def spy_linked(s: State, link: str, id: str) -> Any:
+        queried.append((link, id))
+        return real_linked(s, link, id)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("full scan during projection")
+
+    monkeypatch.setattr(State, "__getitem__", spy_get)
+    monkeypatch.setattr(State, "linked", spy_linked)
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(State, "live", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+
+    got = run.projection(big, "lane-a")
+    assert got == want
+    assert [t["id"] for t in got["tasks"]] == [
+        "task-unseen-a",
+        "task-unseen-b",
+        "task-unseen-nores",
+        "task-open-run",
+        "task-open-next",
+    ]
+    assert [r["id"] for r in got["runs"]] == ["run-610", "run-611"]
+    assert got["returns"] == [
+        {"task": "task-unseen-b", "run": "run-601", "outcome": "failed"},
+        {"task": "task-unseen-a", "run": "run-602", "outcome": "ok"},
+        {"task": "task-unseen-b", "run": "run-603", "outcome": "ok"},
+    ]
+    assert got["open"][0]["last_told"]["post"] == "post-1"
+    assert not any(i.startswith(("task-seen-", "run-seen-", "task-stop-", "run-stop-")) for i in touched)
+    assert not any(f"run-{i}" in touched for i in range(1, 81))
+    assert ("of_ask", "ask-1") not in queried and ("run_of", "lane-a") not in queried
+
+    advanced = big.put(
+        mk_run("run-700", "lane-a", role="owner", outcome="ok", started=1008.0, finished=1015.0),
+        mk_run("run-701", "task-unseen-a", outcome="ok", finished=1016.0, result="fresh"),
+    )
+    assert advanced.subjects.links == Subjects(dict(advanced.subjects)).links
+    touched.clear()
+    queried.clear()
+    after_adv = run.projection(advanced, "lane-a")
+    assert [t["id"] for t in after_adv["tasks"]] == ["task-unseen-a", "task-open-run", "task-open-next"]
+    assert after_adv["returns"] == [{"task": "task-unseen-a", "run": "run-701", "outcome": "ok"}]
+    assert not any(i.startswith(("task-seen-", "run-seen-", "task-stop-", "run-stop-")) for i in touched)
+
+    rolled = advanced.drop("run-700", "run-701")
+    assert rolled.subjects.links == Subjects(dict(rolled.subjects)).links
+    assert run.projection(rolled, "lane-a") == want
