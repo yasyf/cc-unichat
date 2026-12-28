@@ -588,8 +588,9 @@ def apply_report(
 ) -> Result:
     if hold_refusal(state, change, data):
         return state, []
-    effects: list[Effect] = []
     seq, before = event.seq if at_seq is None else at_seq, before or change.head
+    reread = at_seq is None and (data.get("ready") or change.id not in state.subjects)
+    effects: list[Effect] = [read(change)] if reread else []
     if at_seq is None and data.get("head", change.head) != change.head:
         change, judged = moved(change, data["head"], event)
         change, effects = replace(change, head_seq=seq), [*judged, read(change)]
@@ -628,8 +629,7 @@ def reported(state: State, event: Event) -> Result:
     task, (name, _, number) = state[state[r := data["run"]].about], id.partition("#")
     kw = {"id": id, "wait": None, "repo": name, "number": int(number), "ask": task.ask, "lane": task.lane}
     found = Change(**kw, head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
-    state, more = apply_report(state, event, found, data)
-    return state, [read(found), *more]
+    return apply_report(state, event, found, data)
 
 
 @on("github")

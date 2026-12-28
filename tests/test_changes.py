@@ -471,7 +471,11 @@ def test_a_change_not_ready_has_its_card_withdrawn_says_why_and_never_enqueues()
     effects = story("change.reported", PR, head=H1, ready=True)
     assert story.state[APPROVAL].open
     new_card = f"post-{APPROVAL}.{story.state.seq}"
-    assert effects == [Effect("publish", {"post": CARD}), Effect("publish", {"post": new_card})]
+    assert effects == [
+        Effect("change.read", {"change": PR, "head": H1}),
+        Effect("publish", {"post": CARD}),
+        Effect("publish", {"post": new_card}),
+    ]
     assert story.state[CARD].folded is True and story.state[CARD].cover == new_card and not story.state[CARD].gone
 
 
@@ -1447,6 +1451,22 @@ async def test_a_no_approval_change_lands_by_admin_on_any_ready_report_at_that_h
 
     story("change.reported", FREE, run="run-4", head=H2)
     assert story.state[FREE].marked == H1 and not changes.landable(story.state, story.state[FREE])
+
+
+@pytest.mark.anyio
+async def test_marking_ready_after_checks_finish_rereads_and_lands_without_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test = {"name": "test", "conclusion": None, "status": "IN_PROGRESS", "detailsUrl": "https://ci.example/1"}
+    rollup = [test]
+    rollup_gh(monkeypatch, rollup, {})
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1, ready=False, why="Pending CI on this head")
+    assert enqueues(await read_and_grade(story)) == [] and story.state[FREE].verdict == "pending"
+    rollup[0] = test | {"conclusion": "SUCCESS", "status": "COMPLETED"}
+    ready = story("change.reported", FREE, run="run-4", head=H1, ready=True)
+    assert Effect("change.read", {"change": FREE, "head": H1}) in ready and enqueues(ready) == []
+    assert enqueues(await read_and_grade(story)) == [{"change": FREE, "head": H1}]
 
 
 @pytest.mark.anyio
