@@ -4,6 +4,7 @@ import dataclasses
 import json
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -291,3 +292,26 @@ class Log:
 
     def drop(self, *ids: str) -> None:
         self.db.execute(f"delete from outbox where id in ({', '.join('?' * len(ids))})", ids)
+
+
+def hand_over(live: Path, copy: Path) -> int:
+    if copy.exists():
+        raise StateError(f"{copy} already exists; a handover writes a fresh copy")
+    with closing(Log(live, readonly=True).db) as src, closing(sqlite3.connect(copy, isolation_level=None)) as dst:
+        src.backup(dst)
+        dst.execute(UPSERT_META, ("handover", json.dumps(seq := high_water(dst))))
+    return seq
+
+
+def give_back(copy: Path, live: Path) -> int:
+    with closing((back := Log(copy)).db) as src, closing(Log(live).db) as dst:
+        base = json.loads(src.execute("select value from state where key = 'handover'").fetchone()[0])
+        if (seq := high_water(dst)) != base:
+            raise StateError(f"{live} moved from seq {base} to {seq} after the handover; only one copy may write")
+        back.replay()
+        src.backup(dst)
+        return high_water(dst)
+
+
+def high_water(db: sqlite3.Connection) -> int:
+    return db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
