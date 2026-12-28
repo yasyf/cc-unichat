@@ -17,7 +17,7 @@ from weakref import WeakKeyDictionary
 
 from . import config, drive, hosts, model, pi
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
-from .doc import REF
+from .doc import doc_cited as cited
 from .effects import HOME, Outcome, Refused, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Task, Wait, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
@@ -174,7 +174,8 @@ def qualifies(state: State, cites: tuple[str, ...], criterion: str | None = None
 def bound_lane(state: State, repo_name: str, project: str, lane_id: str | None = None) -> Lane | None:
     if lane_id and isinstance(found := state.subjects.get(lane_id), Lane):
         return found
-    lanes = (ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name)
+    lids = sorted(state.linked("lane", ""), key=state.subjects.ordinal)
+    lanes = (ln for i in lids if (ln := state[i]).context and split_context(ln.context)[0] == repo_name)
     return next((ln for ln in lanes if project_of(ln.context or "") == project), None)
 
 
@@ -184,7 +185,7 @@ def resolve_lane(state: State, subject: str, data: Mapping[str, Any], meta: Mapp
     for cid in candidates:
         if cid and isinstance(lane := state.subjects.get(str(cid)), Lane) and lane.context:
             return lane
-    bound = [ln for ln in state.of(Lane) if ln.context] if not any(candidates[:3]) else []
+    bound = [state[i] for i in state.linked("lane", "") if state[i].context] if not any(candidates[:3]) else []
     return bound[0] if len(bound) == 1 else None
 
 
@@ -200,13 +201,14 @@ def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
 def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
     if lane_id and lane_id in state.subjects:
         return [lane_id]
-    bound = [ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    bound = [
+        ln for i in state.linked("lane", "") if (ln := state[i]).context and split_context(ln.context)[0] == repo_name
+    ]
     return [ln.id for ln in bound if ln.open] or [ln.id for ln in bound]
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
-    prefix = f"{project_of(ctx)}/"
-    kept = (r for r in state.of(Record) if r.commit and r.id.startswith(prefix) and r.kind != "ruling")
+    kept = (state[rid] for rid in state.linked("ctx_rec", f"{project_of(ctx)}/"))
     out = (f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "") for r in kept)
     return sorted(row if len(row) <= 120 else f"{row[:119]}…" for row in out)
 
@@ -444,7 +446,11 @@ def merged(state: State, event: Event) -> Result:
     number, commit = event.data.get("number"), event.data["commit"]
     op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.read", repo=event.subject)
     prev = sorted(
-        {ln.indexed for ln in state.of(Lane) if ln.indexed and split_context(ln.context or "")[0] == event.subject}
+        {
+            ln.indexed
+            for i in state.linked("lane", "")
+            if (ln := state[i]).indexed and split_context(ln.context or "")[0] == event.subject
+        }
     )
     extra = ({"number": number} if number is not None else {}) | ({"since": prev} if prev else {})
     return state.put(op), [Effect("context.read", {"repo": event.subject, "commit": commit, "op": op.id} | extra)]
@@ -560,7 +566,8 @@ def indexed(state: State, event: Event) -> Result:
             state = state.drop(f"ruling-{record_id}")
         if wait is not None and lane is not None and not (isinstance(existing, Record) and existing.open):
             wake.add(lane.id)
-    for lane in list(state.of(Lane)):
+    for lid in list(state.linked("lane", "")):
+        lane = state[lid]
         if lane.context and (parts := split_context(lane.context))[0] == repo_name:
             full = (base and parts[1] == base.strip("/")) or (proj and not base and Path(parts[1]).name == proj)
             if full or (base is None and lane.indexed is not None):
@@ -568,22 +575,30 @@ def indexed(state: State, event: Event) -> Result:
     return wake_lanes(state, event, wake)
 
 
-def cited(doc: Mapping[str, Any]) -> tuple[str, ...]:
-    about = (doc["about"],) if isinstance(doc.get("about"), str) and doc["about"] else ()
-    return tuple(dict.fromkeys((*about, *(target for target, _ in REF.findall(json.dumps(doc))))))
-
-
 def deviations(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    citing: dict[str, list[str]] = {}
-    for d in after.live(Decision):
-        for id in cited(d.doc):
-            citing.setdefault(id, []).append(d.id)
-    for rec in after.of(Record):
-        ok = rec.open or (rec.status == "open" and (rec.id in citing or qualifies(after, rec.cites)))
-        if rec.kind != "deviation" or not ok:
+    if before.subjects is after.subjects:
+        return after, effects
+    was, subs, cand = before.subjects, after.subjects, set()
+    for cid in after.changed(before):
+        b, a = was.get(cid), subs.get(cid)
+        if isinstance(a, Record) and a.kind == "deviation":
+            cand.add(cid)
+        if isinstance(b, Decision) or isinstance(a, Decision):
+            bo, ao = isinstance(b, Decision) and b.open, isinstance(a, Decision) and a.open
+            if bo != ao or (bo and ao and b.doc is not a.doc):
+                cand.update((*(cited(b.doc) if bo else ()), *(cited(a.doc) if ao else ())))
+        if (b is not None and b.open) != (a is not None and a.open):
+            cand.update(after.linked("dev_lane", cid))
+        if (isinstance(b, Record) and b.kind == "ruling") != (isinstance(a, Record) and a.kind == "ruling"):
+            cand.update(after.linked("dev_cite", cid))
+    for rid in cand:
+        if not isinstance(rec := after.subjects.get(rid), Record) or rec.kind != "deviation":
+            continue
+        cites = after.linked("dec_cite", rid)
+        if not (rec.open or (rec.status == "open" and (cites or qualifies(after, rec.cites)))):
             continue
         lane_open = bool(rec.lane and rec.lane in after.subjects and after[rec.lane].open)
-        want = until(*citing[rec.id]) if rec.id in citing else until(rec.lane) if lane_open else None
+        want = until(*cites) if cites else until(rec.lane) if lane_open else None
         after = after.put(replace(rec, wait=want)) if rec.wait != want else after
     return after, effects
 

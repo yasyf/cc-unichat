@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, ItemsView, Iterable, Iterator, Mapping, ValuesView
 from dataclasses import dataclass, field, replace
-from functools import cached_property, reduce
+from functools import reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Any, Self
@@ -15,6 +16,7 @@ LEAF, TOP = 32, 30
 EMPTY: Mapping[Any, Any] = MappingProxyType({})
 OPEN_REC, DONE_REC = ("question", "deviation", "edge", "chunk", "decision"), ("done", "ruled", "superseded", "closed")
 RUN_TITLE_WORDS = 6
+RULING_ID = re.compile(r"ruling-[0-9]+")
 
 type Row = tuple[int, Any]
 type Node = tuple[Node, ...] | Mapping[Any, Any]
@@ -120,6 +122,8 @@ class Lane(Subject):
 
     def edges(self) -> set[tuple[str, str]]:
         out = {("lane", "")}
+        if self.parent:
+            out.add(("lane_parent", self.parent))
         if self.context and self.parent is None:
             out.add(("proj_lane", project_prefix(self.context)))
         return out
@@ -148,6 +152,8 @@ class Ask(Subject):
         out = title_edges(self, None if self.title_digest == doc.MANUAL else self.words or None)
         if self.parent:
             out.add(("ask_parent", self.parent))
+        if self.lane is not None:
+            out.add(("ask_lane", self.lane))
         if self.open:
             out |= {("source", self.source), *(("wait", i) for i in self.wait.until)}
             if self.parent is not None:
@@ -156,6 +162,8 @@ class Ask(Subject):
                 out.add(("lane_ask", self.lane))
             if self.about is not None:
                 out.add(("ask_about", self.about))
+            if self.mail:
+                out.add(("ask_mail", ""))
         return out
 
 
@@ -184,6 +192,10 @@ class Task(Subject):
 
     def edges(self) -> set[tuple[str, str]]:
         out = title_edges(self, self.brief or None)
+        if self.needs.get("node") == "work":
+            out.add(("work_ask", self.ask))
+            if self.needs.get("teardown") and not self.needs.get("dropped"):
+                out.add(("teardown_work", self.lane))
         if self.open:
             out |= {("ask", self.ask), ("child", self.ask), *(("wait", i) for i in self.wait.until)}
             out.update(("dep", d) for d in self.after if isinstance(d, str) and d)
@@ -288,11 +300,18 @@ class Run(Subject):
     def edges(self) -> set[tuple[str, str]]:
         titled = self.outcome == "ok" and len((self.result or "").split()) >= RUN_TITLE_WORDS
         out = title_edges(self, self.result if titled else None)
+        out.add(("run_of", self.about))
         if self.open:
+            if self.held is None:
+                out.add(("live_run", ""))
             if self.role != "judge":
                 out.add(("run_about", self.about))
             for aid in self.asks if self.role == "owner" else (self.about,) if self.role == "side" else ():
                 out.add(("run_ask", aid))
+        if self.finished is not None:
+            out.add(("run_day", str(int(self.finished // 86400))))
+        if self.session:
+            out.add(("run_session", self.session))
         return out
 
 
@@ -311,6 +330,9 @@ class Undo(Subject):
 class Hold(Subject):
     why: str
 
+    def edges(self) -> set[tuple[str, str]]:
+        return {("hold", "")} if self.open and self.wait.deadline is not None else set()
+
 
 @dataclass(frozen=True, kw_only=True)
 class Ruling(Subject):
@@ -319,6 +341,12 @@ class Ruling(Subject):
     at: float
     supersedes: str | None = None
     source: str = ""
+
+    def edges(self) -> set[tuple[str, str]]:
+        out = {("ruling_scope", self.scope)}
+        if (s := self.supersedes) and s != self.id and RULING_ID.fullmatch(s):
+            out.add(("ruling_sup", s))
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -335,9 +363,17 @@ class Record(Subject):
     run: str | None = None
 
     def edges(self) -> set[tuple[str, str]]:
+        out: set[tuple[str, str]] = set()
+        if self.commit and self.kind != "ruling" and "/" in self.id:
+            out.add(("ctx_rec", f"{self.id.partition('/')[0]}/"))
+        if self.kind == "deviation" and (self.open or self.status == "open"):
+            if self.lane:
+                out.add(("dev_lane", self.lane))
+            if self.status == "open":
+                out.update(("dev_cite", c) for c in self.cites)
         if self.kind not in OPEN_REC or self.status in DONE_REC:
-            return set()
-        out = {("open_rec", "")}
+            return out
+        out.add(("open_rec", ""))
         if self.lane:
             out.add(("rec_lane", self.lane))
         if "/" in self.id:
@@ -471,9 +507,17 @@ class Items(ItemsView[Any, Any]):
 
 
 def edges_of(s: Subject | None, *, refs: bool = True) -> set[tuple[str, str]]:
-    if isinstance(s, Post):
-        return s.edges(refs=refs)
-    return fn() if (fn := getattr(s, "edges", None)) is not None else set()
+    if s is None:
+        return set()
+    fn = getattr(s, "edges", None)
+    out = s.edges(refs=refs) if isinstance(s, Post) else fn() if fn is not None else set()
+    if refs and isinstance(s, Decision) and s.open:
+        out.update(("dec_cite", t) for t in doc.doc_cited(s.doc))
+    if a := getattr(s, "ask", None):
+        out.add(("of_ask", a))
+    if getattr(s, "open", False) and not isinstance(s, Task | Run) and (ln := getattr(s, "lane", None)):
+        out.add(("lane_open", ln))
+    return out
 
 
 def post_chain(subjects: Mapping[str, Subject], post: Post) -> set[tuple[str, str]]:
@@ -487,6 +531,16 @@ def post_chain(subjects: Mapping[str, Subject], post: Post) -> set[tuple[str, st
         out.add(("heard", cur))
         cur = a.parent if isinstance(a := subjects.get(cur), Ask) else None
     return out
+
+
+def ask_cross(subjects: Mapping[str, Subject], ask: Ask) -> set[tuple[str, str]]:
+    if ask.lane and ask.parent and isinstance(up := subjects.get(ask.parent), Ask) and up.lane and up.lane != ask.lane:
+        return {("lane_down_ask", up.lane), ("lane_up_ask", ask.lane)}
+    return set()
+
+
+def ruling_global(subjects: Mapping[str, Subject], r: Ruling) -> set[tuple[str, str]]:
+    return {("ruling_global", "")} if r.scope not in subjects else set()
 
 
 def packed(ids: set[str]) -> Bucket:
@@ -528,8 +582,10 @@ def patch(
 def tied(
     links: Links, digests: frozenset[str], id: str, old: Subject | None, new: Subject | None
 ) -> tuple[Links, frozenset[str]]:
-    same_doc = live_post(old) and live_post(new) and old.doc is new.doc
-    return patch(links, digests, id, edges_of(old, refs=not same_doc), edges_of(new, refs=not same_doc))
+    same_post = live_post(old) and live_post(new) and old.doc is new.doc
+    same_dec = isinstance(old, Decision) and isinstance(new, Decision) and old.open and new.open and old.doc is new.doc
+    refs = not (same_post or same_dec)
+    return patch(links, digests, id, edges_of(old, refs=refs), edges_of(new, refs=refs))
 
 
 class Subjects(Ordered[str, Subject]):
@@ -544,7 +600,13 @@ class Subjects(Ordered[str, Subject]):
             for e in edges_of(s):
                 ties[e].add(id)
             if isinstance(s, Post) and not s.returned:
-                for e in post_chain(subjects, s):
+                for e in post_chain(self, s):
+                    ties[e].add(id)
+            elif isinstance(s, Ask):
+                for e in ask_cross(self, s):
+                    ties[e].add(id)
+            elif isinstance(s, Ruling):
+                for e in ruling_global(self, s):
                     ties[e].add(id)
         self.active = Ordered((id, s) for id, s in pairs if s.working)
         self.links = Ordered((e, packed(ids)) for e, ids in ties.items())
@@ -566,6 +628,24 @@ class Subjects(Ordered[str, Subject]):
                 was_h = post_chain(self, old) if isinstance(old, Post) else set()
                 now_h = post_chain(new, s) if isinstance(s, Post) else set()
                 links, digests = patch(links, digests, id, was_h, now_h)
+        if isinstance(old, Ask) or isinstance(s, Ask):
+            if not (isinstance(old, Ask) and isinstance(s, Ask) and old.lane == s.lane and old.parent == s.parent):
+                was_x = ask_cross(self, old) if isinstance(old, Ask) else set()
+                now_x = ask_cross(new, s) if isinstance(s, Ask) else set()
+                links, digests = patch(links, digests, id, was_x, now_x)
+        if (old.lane or None if isinstance(old, Ask) else None) != (s.lane or None if isinstance(s, Ask) else None):
+            for cid in self.links.get(("ask_parent", id), ()):
+                if cid != id and isinstance(child := new.get(cid), Ask):
+                    links, digests = patch(links, digests, cid, ask_cross(self, child), ask_cross(new, child))
+        if isinstance(old, Ruling) or isinstance(s, Ruling):
+            if not (isinstance(old, Ruling) and isinstance(s, Ruling) and old.scope == s.scope):
+                was_r = ruling_global(self, old) if isinstance(old, Ruling) else set()
+                now_r = ruling_global(new, s) if isinstance(s, Ruling) else set()
+                links, digests = patch(links, digests, id, was_r, now_r)
+        if (old is None) != (s is None):
+            for rid in self.links.get(("ruling_scope", id), ()):
+                if rid != id and isinstance(r := new.get(rid), Ruling):
+                    links, digests = patch(links, digests, rid, ruling_global(self, r), ruling_global(new, r))
         relink: set[str] = set()
         if getattr(old, "ask", None) != getattr(s, "ask", None):
             relink.update(self.links.get(("post_ok", id), ()))
@@ -625,7 +705,3 @@ class State:
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
-
-    @cached_property
-    def running_about(self) -> frozenset[str]:
-        return frozenset(r.about for r in self.live(Run) if r.held is None and r.role != "judge")

@@ -249,10 +249,14 @@ def due_at(state: State, task: Task, at: float = 0.0) -> str | None:
 
 
 def ask_summaries(
-    state: State, by: Mapping[str, Sequence[Run]], at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
+    state: State,
+    by: Mapping[str, Sequence[Run]] | None = None,
+    at: float = 0.0,
+    posts: Mapping[str, Sequence[Post]] | None = None,
+    *,
+    asks: Iterable[str] | None = None,
 ) -> dict[str, AskSummary]:
-    kids, heard = live_by(state)
-    posts = posts_by(state) if posts is None else posts
+    kids, heard = live_by(state) if asks is None else live_by(state, asks)
     out, meta = {}, {}
     for aid, own in kids.items():
         own = [s for s in own if not (isinstance(s, Decision) and rejected(state, s, posts))]
@@ -268,7 +272,18 @@ def ask_summaries(
         tm = min((*(m[0] for _, m in sub if m[0]), *due.values()), default=None)
         work = [s for s in own if not isinstance(s, Ask) and s.id not in due and not open_c.get(s.id)]
         non_tm = bool(work) or ask.wait.deadline is not None or any(m[1] for _, m in sub)
-        rs = [r for s in work for r in ([s] if isinstance(s, Run) else by.get(s.id, ())) if r.open]
+        rs = [
+            r
+            for s in work
+            for r in (
+                [s]
+                if isinstance(s, Run)
+                else by.get(s.id, ())
+                if by is not None
+                else (state[rid] for rid in sorted(state.linked("run_about", s.id), key=state.subjects.ordinal))
+            )
+            if r.open
+        ]
         dh = [run_status(state, r)[1] or "" for r in rs]
         th = [h for s in work if isinstance(s, Task) and (h := held_on(state, s.wait.until, at))]
         hs = [h for h in (*(m[2] for _, m in sub), *dh, *th) if h is not None]

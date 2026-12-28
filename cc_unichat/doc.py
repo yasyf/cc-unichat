@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -93,6 +94,11 @@ def doc_refs(raw: Mapping[str, Any]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(Doc.of(raw).refs))
     except DocError:
         return ()
+
+
+def doc_cited(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    about = (raw["about"],) if isinstance(raw.get("about"), str) and raw["about"] else ()
+    return tuple(dict.fromkeys((*about, *(target for target, _ in REF.findall(json.dumps(raw))))))
 
 
 @dataclass(frozen=True)

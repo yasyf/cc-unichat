@@ -16,7 +16,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
@@ -32,8 +32,8 @@ from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, ide
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Ruling, Run, State, Subject, Task
-from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, runs_by, slotless
+from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
+from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, slotless
 from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
@@ -78,8 +78,13 @@ def live_runs(state: State) -> dict[str, Run]:
     return {r.about: r for r in state.live(Run) if r.role != "judge"}
 
 
+def live_run(state: State, about: str) -> Run | None:
+    ids = state.linked("run_about", about)
+    return state[max(ids, key=state.subjects.ordinal)] if ids else None
+
+
 def task_row(state: State, t: Task, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
-    r = (live_runs(state) if runs is None else runs).get(t.id)
+    r = live_run(state, t.id) if runs is None else runs.get(t.id)
     blk = hosts.blocked_by(state, t) if r is None else {}
     idle = "blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued"
     st = ("held" if r.held is not None else "running") if r else idle
@@ -95,7 +100,6 @@ def ask_facts(state: State, ask: object, runs: Mapping[str, Run] | None = None) 
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
-    runs = live_runs(state) if runs is None and live else runs
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
@@ -108,7 +112,7 @@ def short_row(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def open_row(
-    state: State, s: Subject, live: Mapping[str, Run] | None, summaries: Mapping[str, AskSummary]
+    state: State, s: Subject, live: Mapping[str, Run] | bool | None, summaries: Mapping[str, AskSummary]
 ) -> dict[str, Any]:
     raw: dict[str, Any] = {"id": s.id, "kind": type(s).__name__.lower(), "title": s.title or None}
     match s:
@@ -123,7 +127,8 @@ def open_row(
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}
-    return short_row(raw) | (ask_facts(state, s, live) if live is not None else {})
+    facts = ask_facts(state, s, live if isinstance(live, Mapping) else None) if live is not None else {}
+    return short_row(raw) | facts
 
 
 def subject_row(s: Subject) -> dict[str, Any]:
@@ -134,77 +139,87 @@ def subject_row(s: Subject) -> dict[str, Any]:
     return row
 
 
-def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
-    up: dict[str, set[str]] = defaultdict(set)
-    down: dict[str, set[str]] = defaultdict(set)
-    for parent, child in edges:
-        up[child].add(parent)
-        down[parent].add(child)
-    return hosts.reachable(seeds, up.__getitem__) | hosts.reachable(seeds, down.__getitem__)
-
-
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
-    lane_edges = [(ln.parent, ln.id) for ln in state.of(Lane) if ln.parent]
-    lane_edges += [
-        (up.lane, a.lane)
-        for a in state.of(Ask)
-        if a.lane and a.parent and isinstance(up := state.subjects.get(a.parent), Ask) and up.lane and up.lane != a.lane
-    ]
-    family = lineage_set(lane_edges, lane) if lane else set()
+    get = state.subjects.get
+
+    def lane_up(lid: str) -> Iterator[str]:
+        if isinstance(ln := get(lid), Lane) and ln.parent:
+            yield ln.parent
+        for aid in state.linked("lane_up_ask", lid):
+            yield state[state[aid].parent].lane
+
+    def lane_down(lid: str) -> Iterator[str]:
+        yield from state.linked("lane_parent", lid)
+        for aid in state.linked("lane_down_ask", lid):
+            yield state[aid].lane
+
+    family = hosts.reachable((lane,), lane_up) | hosts.reachable((lane,), lane_down) if lane else set()
     if isinstance(subject, Lane):
-        ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent and a.lane in family]
-        return seen | family | lineage_set(ask_edges, *(a.id for a in state.live(Ask) if a.lane in family))
-    ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent]
+        seeds = [aid for lid in family for aid in state.linked("lane_ask", lid)]
+        up = hosts.reachable(
+            seeds, lambda c: (a.parent,) if isinstance(a := get(c), Ask) and a.parent and a.lane in family else ()
+        )
+        down = hosts.reachable(seeds, lambda c: (k for k in state.linked("ask_parent", c) if state[k].lane in family))
+        return seen | family | up | down
     aid = subject.id if isinstance(subject, Ask) else getattr(subject, "ask", None)
-    return seen | family | (lineage_set(ask_edges, aid) if aid else set())
+    if not aid:
+        return seen | family
+    up = hosts.reachable((aid,), lambda c: (a.parent,) if isinstance(a := get(c), Ask) and a.parent else ())
+    return seen | family | up | hosts.reachable((aid,), lambda c: state.linked("ask_parent", c))
 
 
 def projection(state: State, about: str) -> dict[str, Any]:
-    subject = state[about]
+    subject, order = state[about], state.subjects.ordinal
     ids = [about, getattr(subject, "ask", None), getattr(subject, "lane", None)]
     line = [state[id] for id in dict.fromkeys(ids) if id in state.subjects]
     seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
-    work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
-    asks = {a.id for a in state.live(Ask) if a.lane == lane}
-    all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
-    owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
-    last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
-    after = (last.started or 0.0) if last else 0.0
-    live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
-    fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
-    unseen = {r.about for r in fresh if last is None or r.finished > after}
-    tasks = [t for t in all_tasks if t.open or t.id in unseen]
-    open_tasks = {t.id for t in tasks if t.open}
-    runs = [r for r in state.of(Run) if r.about in open_tasks and r.role != "judge"]
-    scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
-    sup = {s for r in rulings if (s := r.supersedes) and s != r.id and re.fullmatch(r"ruling-[0-9]+", s)}
-    applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
+    is_lane, is_task = isinstance(subject, Lane), isinstance(subject, Task)
+    work = [state[i] for i in sorted(state.linked("lane_open", lane), key=order)] if lane else []
+    shown = [s for s in work if s.id not in seen and (not is_task or isinstance(s, Change) and s.repo == subject.repo)]
+    open_asks = [s.id for s in shown if isinstance(s, Ask)]
+    summaries = ask_summaries(state, asks=open_asks) if open_asks else {}
+    rows = [open_row(state, s, True if is_lane else None, summaries) for s in shown]
+    fresh, after, told, slim = [], 0.0, [], []
+    if not is_task:
+        asks = state.linked("lane_ask", lane) if lane else [a.id for a in state.live(Ask) if a.lane is None]
+        tids = {tid for aid in asks for tid in state.linked("of_ask", aid) if tid not in seen}
+        all_tasks = [t for tid in sorted(tids, key=order) if isinstance(t := state[tid], Task)]
+        r_lane = (state[i] for i in sorted(state.linked("run_of", lane), key=order)) if lane else ()
+        owners = [r for r in r_lane if r.role == "owner" and r.outcome == "ok"]
+        last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
+        after = (last.started or 0.0) if last else 0.0
+        live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
+        fids = {rid for tid in live_tasks for rid in state.linked("run_of", tid)}
+        fresh = [r for rid in sorted(fids, key=order) if (r := state[rid]).role != "judge" and r.finished is not None]
+        unseen = {r.about for r in fresh if last is None or r.finished > after}
+        tasks = [t for t in all_tasks if t.open or t.id in unseen]
+        rids = {rid for t in tasks if t.open for rid in state.linked("run_of", t.id)}
+        runs = [r for rid in sorted(rids, key=order) if (r := state[rid]).role != "judge"]
+        gens = hosts.generations(state, tasks)
+        told = [
+            {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
+            | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
+            | ({"after": list(t.after), "gen": gens[t.id]} if t.after else {})
+            | ({"priority": t.priority} if t.priority else {})
+            | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
+            | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+            | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
+            for t in tasks
+        ]
+        slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
+    scopes = ruling_scopes(state, subject, seen, lane)
+    cand = {i for sc in scopes for i in state.linked("ruling_scope", sc)} | set(state.linked("ruling_global", ""))
+    applying = [state[rid] for rid in sorted(cand, key=order) if not state.linked("ruling_sup", rid)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
-    live = live_runs(state) if (is_lane := isinstance(subject, Lane)) else None
-    summaries, is_task = ask_summaries(state, runs_by(state)), isinstance(subject, Task)
-    shown = [s for s in work if isinstance(s, Change) and s.repo == subject.repo] if isinstance(subject, Task) else work
-    rows = [open_row(state, s, live, summaries) for s in shown if s.id not in seen and not isinstance(s, Task | Run)]
-    gens = hosts.generations(state)
-    told = [
-        {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
-        | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
-        | ({"after": list(t.after), "gen": gens[t.id]} if t.after else {})
-        | ({"priority": t.priority} if t.priority else {})
-        | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
-        | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
-        | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
-        for t in tasks
-    ]
-    slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     holds = [
-        {"id": h.id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
-        for h in state.live(Hold)
-        if h.wait.deadline is not None
+        {"id": (h := state[hid]).id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
+        for hid in sorted(state.linked("hold", ""), key=order)
     ]
     out |= {"open": rows} | ({} if is_task else {"tasks": told, "runs": slim}) | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}
     n = subject.needs if isinstance(subject, Task) else {}
-    tries = [r for r in state.of(Run) if r.about == about and r.finished is not None] if is_task else []
+    r_about = (state[i] for i in sorted(state.linked("run_of", about), key=order)) if is_task else ()
+    tries = [r for r in r_about if r.finished is not None]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
@@ -509,7 +524,6 @@ def prompt_inputs(
 ) -> tuple[list[dict[str, Any]], str | None, str]:
     from .cli import usage
 
-    _ = state.running_about
     run, raw = state[data["run"]], data.get("events", [])
     inbox = run.inbox[run.read : read_limit]
     seqs = [*raw, *(s for s in inbox if s not in raw)]

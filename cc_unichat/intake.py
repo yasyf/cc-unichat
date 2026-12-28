@@ -179,25 +179,33 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
     up = isinstance(t := after.subjects.get(TRANSPORT), Transport) and t.up is not None
     if not (up and event.kind in ("transport.up", "lane.configured")):
         return after, effects
-    was, now = (sorted({lane.channel for lane in s.of(Lane) if lane.channel}) for s in (before, after))
+    was, now = (sorted({s[i].channel for i in s.linked("lane", "") if s[i].channel}) for s in (before, after))
     return after, [*effects, *[Effect("hear", {"channels": now})] * (event.kind == "transport.up" or was != now)]
 
 
 AFTER.append(hearing)
 
 
+def mailbox_of(s: Subject | None) -> str | None:
+    if isinstance(s, Lane):
+        return f"{s.id}@ccu"
+    return f"{s.lane}@{s.mail}" if isinstance(s, Ask) and s.open and s.mail else None
+
+
 def mailboxes(state: State) -> list[str]:
-    return sorted(
-        f"{s.id}@ccu" if isinstance(s, Lane) else f"{s.lane}@{s.mail}"
-        for s in state.subjects.values()
-        if isinstance(s, Lane) or isinstance(s, Ask) and s.open and s.mail
-    )
+    lanes = (f"{i}@ccu" for i in state.linked("lane", ""))
+    asks = (f"{(a := state[i]).lane}@{a.mail}" for i in state.linked("ask_mail", ""))
+    return sorted((*lanes, *asks))
 
 
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
     arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
     if not (up and (arrived or len(before.subjects) != len(after.subjects))):
+        return after, effects
+    if not arrived and not any(
+        mailbox_of(before.subjects.get(i)) != mailbox_of(after.subjects.get(i)) for i in after.changed(before)
+    ):
         return after, effects
     if (now := mailboxes(after)) == mailboxes(before) and not arrived:
         return after, effects

@@ -91,7 +91,11 @@ def run_fenced(state: State, run: Run) -> bool:
 
 def latest_run(state: State, task_id: str) -> Run | None:
     fence = t.needs.get("fence_seq", 0) if isinstance(t := state.subjects.get(task_id), Task) else 0
-    runs = (r for r in state.of(Run) if r.about == task_id and r.role != "judge" and r.finished is not None)
+    runs = (
+        r
+        for rid in sorted(state.linked("run_of", task_id), key=state.subjects.ordinal)
+        if (r := state[rid]).role != "judge" and r.finished is not None
+    )
     return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
@@ -136,7 +140,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = "running" if d in state.running_about else "blocked" if any(blockers(state, s)) else "queued"
+                busy = any(state[rid].held is None for rid in state.linked("run_about", d))
+                out[d] = "running" if busy else "blocked" if any(blockers(state, s)) else "queued"
     return out
 
 
@@ -157,9 +162,14 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
 
 
 def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
-    works = [t for t in state.of(Task) if t.lane == lane_id and t.needs.get("node") == "work"]
-    ran = {r.about for r in state.of(Run) if r.role != "judge" and (r.started is not None or r.stream)}
-    return {(t.ask, d) for t in works if t.id in ran and not t.needs.get("dropped") and (d := t.needs.get("teardown"))}
+    return {
+        (state[tid].ask, state[tid].needs["teardown"])
+        for tid in state.linked("teardown_work", lane_id)
+        if any(
+            (r := state[rid]).role != "judge" and (r.started is not None or r.stream)
+            for rid in state.linked("run_of", tid)
+        )
+    }
 
 
 def queued(state: State) -> list[Task]:
@@ -244,7 +254,10 @@ def drive_key(task: Task) -> int | None:
 
 def occupancy(state: State, runs: Iterable[Run] | None = None, *, exclude: str | None = None) -> Slots:
     occ: Slots = {}
-    for r in (r for r in (state.live(Run) if runs is None else runs) if r.held is None and r.id != exclude):
+    live = (
+        (state[i] for i in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)) if runs is None else runs
+    )
+    for r in (r for r in live if r.held is None and r.id != exclude):
         if r.role == JOB:
             occ.setdefault(None, []).append((r.id, t if isinstance(t := state.subjects.get(r.about), Task) else None))
         if capped(r.role) and isinstance(t := state.subjects.get(r.about), Task) and t.role != JOB:
@@ -285,7 +298,7 @@ def boxed(subject: Task | Run) -> bool:
 
 
 def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
-    live = [r for r in state.live(Run) if r.held is None]
+    live = [state[rid] for rid in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)]
     occ, t = occupancy(state, live), Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
     return {
         "agents": {"in_use": len(occ.get(lane.id, ())), "cap": pool_cap(state, t, "agents"), "scope": "lane"},

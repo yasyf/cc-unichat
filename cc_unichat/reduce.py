@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -93,7 +93,11 @@ def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) 
     targets = [run] if run.stream is not None and holds(run) else []
     if drain and seq(run.id) >= fence and host(run) == "remote":
         live = any(r.about == run.about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
-        prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
+        prev = (
+            ()
+            if live
+            else (r for i in state.linked("run_of", run.about) if (r := state[i]).outcome == "lost" and r.stream)
+        )
         prev = (r for r in prev if not r.open and r.workspace and r.released is not True and seq(r.id) >= fence)
         targets += sorted(prev, key=lambda r: (r.finished or 0.0, seq(r.id), r.id), reverse=True)
     rels = (state.subjects.get(x.id.removeprefix("release-")) for x in (state.live(model.Release) if targets else ()))
@@ -195,13 +199,13 @@ def paged(sub: Subject | None) -> str | None:
 
 
 def answered_in_thread(state: State, ask: Ask) -> bool:
-    get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
-    seen = {p.id for p in told(state, ask)}
-    for p in state.of(Post):
-        if p.returned or p.gone or not (p.ref or p.open):
-            continue
-        mine = p.id in seen or owning(state, paged(get(p.about)) or "") == ask
-        if mine and (src is None or permalink(p.ref or p.to, True) == src):
+    src = permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
+    targets = {ask.id, *state.linked("of_ask", ask.id)}
+    pages = {gid for t in targets for gid in state.linked("page_about", t)}
+    about = targets | set(state.linked("ask_parent", ask.id)) | set(state.linked("lane_parent", ask.id)) | pages
+    for pid in {i for t in about for i in state.linked("post_ok", t)}:
+        p = state[pid]
+        if not p.gone and (p.ref or p.open) and (src is None or permalink(p.ref or p.to, True) == src):
             return True
     return False
 
@@ -261,9 +265,11 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
         return to or (None if apart else s)
     if not web and not isinstance(sub, Decision) and not isinstance(get(under or ""), Decision):
         return None
-    ok_p = (p for p in state.of(Post) if p.channel == ch and not (p.to or p.gone or p.folded))
-    roots = sorted((p for p in ok_p if (p.ref or "").startswith((WEB, "https://")) and is_root(p)), key=post_key)[::-1]
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
+    targets = own | ({ask.id} if ask else set())
+    posts = (state[i] for t in targets for k in ("post_ok", "post_ret") for i in state.linked(k, t))
+    ok_p = (p for p in posts if p.channel == ch and not (p.to or p.gone or p.folded))
+    roots = sorted((p for p in ok_p if (p.ref or "").startswith((WEB, "https://")) and is_root(p)), key=post_key)[::-1]
     if found := next((p.ref for p in roots if p.about in own), None):
         return found
     if ok and permalink(s) in (None, permalink(s, True)):
@@ -288,7 +294,8 @@ def digest(value: Any) -> str:
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects, sub = [], state.subjects.get(about)
-    posts = [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]
+    pids = sorted((*state.linked("post_ok", about), *state.linked("post_ret", about)), key=state.subjects.ordinal)
+    posts = [p for pid in pids if not ((p := state[pid]).draft or p.gone) and (p.ref or not p.folded)]
     for p in posts:
         drawn = p
         if doc is not None:
@@ -450,9 +457,14 @@ def waiting(state: State, ask: Ask) -> set[str]:
     return set(state.linked("child", ask.id))
 
 
-def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
+def live_by(state: State, asks: Iterable[str] | None = None) -> tuple[dict[str, list[Subject]], set[str]]:
     raw, kids, seen = {}, {}, set()
-    for stack in ([(a.id, False)] for a in state.live(Ask)):
+    roots = (
+        (a.id for a in state.live(Ask))
+        if asks is None
+        else (i for i in asks if isinstance(a := state.subjects.get(i), Ask) and a.open)
+    )
+    for stack in ([(aid, False)] for aid in roots):
         while stack:
             aid, done = stack.pop()
             if done:
@@ -486,9 +498,10 @@ def task_eta(needs: Mapping[str, Any]) -> float | None:
 
 
 def live_tasks(state: State, ask: Ask) -> list[Task]:
-    ids = {ask.id} | {a.id for a in state.live(Ask) if a.parent == ask.id}
-    tasks = (t for t in state.live(Task) if t.ask in ids and t.lane == ask.lane)
-    return [t for t in tasks if t.wait.deadline is None and t.role != "parent"]
+    ids = {ask.id} | {aid for aid in state.linked("ask_parent", ask.id) if state[aid].open}
+    tids = {tid for aid in ids for tid in state.linked("ask", aid)}
+    tasks = (state[tid] for tid in sorted(tids, key=state.subjects.ordinal))
+    return [t for t in tasks if t.lane == ask.lane and t.wait.deadline is None and t.role != "parent"]
 
 
 def owner_ask(state: State, ask: Ask) -> bool:
@@ -502,8 +515,9 @@ def updates_for(state: State, ask: Ask) -> list[Post]:
 
 
 def told(state: State, ask: Ask) -> list[Post]:
-    tied = {s.id for s in state.subjects.values() if ask.id in (getattr(s, "ask", 0), getattr(s, "parent", 0))}
-    return [p for p in state.of(Post) if p.about in tied | {ask.id}]
+    tied = {ask.id, *(i for k in ("of_ask", "ask_parent", "lane_parent") for i in state.linked(k, ask.id))}
+    ids = {pid for t in tied for k in ("post_ok", "post_ret") for pid in state.linked(k, t)}
+    return [state[pid] for pid in sorted(ids, key=state.subjects.ordinal)]
 
 
 def unanswered(state: State, post: Post) -> list[Ask]:
@@ -858,7 +872,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 elif holding:
                     state = state.put(replace(task, wait=until(hosts.HOLD_BOX)))
                 else:
-                    same = (r for r in state.of(Run) if r.about == task.id and seq(r.id) >= fence)
+                    same = (state[i] for i in state.linked("run_of", task.id) if seq(i) >= fence)
                     tried = sum(r.outcome == outcome for r in same)
                     lost, retry = outcome == "lost", tried == 1 and outcome in ("unstarted", "lost")
                     kept = retry and lost and host(run) == "remote" and run.stream is not None

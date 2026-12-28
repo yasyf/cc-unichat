@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from cc_unichat import cli, daemon, doc, hosts, pages, run
 from cc_unichat.hosts import BOX, JOB, blocked_by, dep_evidence, lane_caps
-from cc_unichat.model import OWNER, Event, Run, State, Subject, Task, Wait, until
+from cc_unichat.model import OWNER, Event, Items, Ordered, Run, State, Task, Values, Wait, until
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
@@ -272,34 +272,44 @@ def test_unread_yield_completion_resumes_work_without_grading_wait_and_formats_m
     assert_sound(story)
 
 
-def test_blocked_by_scans_once_queues_on_put_and_keeps_title_rules_unchanged() -> None:
-    class Counted(Mapping[str, Subject]):
-        def __init__(self, inner: Mapping[str, Subject]) -> None:
-            self.inner, self.scans = inner, 0
-
-        def __getitem__(self, key: str) -> Subject:
-            return self.inner[key]
-
-        def __iter__(self) -> Iterator[str]:
-            self.scans += 1
-            return iter(self.inner)
-
-        def __len__(self) -> int:
-            return len(self.inner)
-
+def test_blocked_by_scans_once_queues_on_put_and_keeps_title_rules_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     t1 = Task(id="task-1", wait=until("run-1"), ask="ask-1", lane="lane-a", brief="root")
     t2 = Task(id="task-2", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child a", after=("task-1",))
     t3 = Task(id="task-3", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child b", after=("task-1",))
     t4 = Task(id="task-4", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child c", after=("task-1",))
     r1 = Run(id="run-1", wait=Wait(deadline=60.0), role="builder", about="task-1", lane="lane-a")
-    base = State().put(t1, t2, t3, t4, r1)
-    counted = Counted(base.subjects)
-    state = State(subjects=counted, seq=base.seq, defects=base.defects)
+    filler = [
+        Run(id=f"run-old-{i}", wait=None, role="builder", about=f"task-old-{i}", lane="lane-old", outcome="ok")
+        for i in range(40)
+    ]
+    state = State().put(*filler, t1, t2, t3, t4, r1)
+
+    history_scans = active_scans = 0
+    tracked_history, tracked_active = {id(state.subjects)}, {id(state.active)}
+    for cls in (Ordered, Values, Items):
+        orig = cls.__iter__
+
+        def counted(self: Any, _orig: Any = orig) -> Iterator[Any]:
+            nonlocal history_scans, active_scans
+            target = getattr(self, "_mapping", self)
+            if id(target) in tracked_history:
+                history_scans += 1
+            elif id(target) in tracked_active:
+                active_scans += 1
+            return _orig(self)
+
+        monkeypatch.setattr(cls, "__iter__", counted)
 
     for task in (t2, t3, t4):
         assert blocked_by(state, task) == {"task-1": "running"}
-    assert counted.scans == 1
+    assert history_scans == 0
+    assert active_scans <= 1
 
     next_state = state.put(replace(r1, wait=None, outcome="ok"))
+    tracked_history.add(id(next_state.subjects))
+    tracked_active.add(id(next_state.active))
     assert blocked_by(next_state, t2) == {"task-1": "queued"}
+    assert history_scans == 0
     assert "@lru_cache" not in doc.title_rules()
