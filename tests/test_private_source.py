@@ -232,9 +232,10 @@ def test_status_counts_and_spend_come_from_saved_records(tmp_path: Path, monkeyp
 def test_card_and_page_keep_pictures_frames_and_link_targets_as_inert_data(tmp_path: Path) -> None:
     t = lambda xs: {"~t": xs}
     visual = {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  a --> b", "caption": "A feeds B"}
+    card_table = {"kind": "table", "title": "Rates", "text": "Per 1,000 runs ({https://example.test/r|rates}).", "columns": t(["Option", "Price"]), "rows": t([t(["A", "$1"]), t(["B", "$2"])]), "raw": "SECRET-TBL"}
     card = {"title": "Pick?", "blocks": t([
         {"kind": "text", "text": "See {https://example.test/n|the notes} and {dec-2|the other call}.", "raw": "SECRET-BLK"},
-        visual, {"kind": "code", "text": "SECRET-CODE"},
+        card_table, visual, {"kind": "code", "text": "SECRET-CODE"},
         {"kind": "options", "options": t([{"label": "A", "cost": "1 s", "raw": "SECRET-OPT"}, {"label": "B"}]), "recommended": "A", "reason": "Fast"},
     ])}
     arch = {"arch": 1, "name": "N", "nodes": t([{"id": "x", "kind": "worker", "name": "X"}]), "edges": t([])}
@@ -263,7 +264,9 @@ def test_card_and_page_keep_pictures_frames_and_link_targets_as_inert_data(tmp_p
     dec = drives[0]["decisions"][0]
     assert "SECRET" not in json.dumps(drives)
     assert dec["card_blocks"] == [
-        {"kind": "text", "text": "See {https://example.test/n|the notes} and {dec-2|the other call}."}, visual,
+        {"kind": "text", "text": "See {https://example.test/n|the notes} and {dec-2|the other call}."},
+        {"kind": "table", "title": "Rates", "text": "Per 1,000 runs ({https://example.test/r|rates}).", "columns": ["Option", "Price"], "rows": [["A", "$1"], ["B", "$2"]]},
+        visual,
         {"kind": "options", "options": [{"label": "A", "cost": "1 s"}, {"label": "B"}], "recommended": "A", "reason": "Fast"},
     ]
     assert dec["page_blocks"] == [
@@ -276,7 +279,7 @@ def test_card_and_page_keep_pictures_frames_and_link_targets_as_inert_data(tmp_p
         "next": "Follow {https://example.test/next|the rollout} after {task-11|smoke}",
     }
     assert dec["links"] == {
-        "https://example.test/n": "https://example.test/n", "https://example.test/next": "https://example.test/next",
+        "https://example.test/n": "https://example.test/n", "https://example.test/r": "https://example.test/r", "https://example.test/next": "https://example.test/next",
         "dec-2": "/api/pages/page-dec-2", "task-9": None, "task-11": None,
     }
 

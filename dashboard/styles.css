@@ -1515,19 +1515,37 @@ body {
   min-width: 0;
 }
 
-.pb-story-beat {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  padding: 0.75rem;
+.pb-story-doc {
+  gap: 0.4rem;
+  padding: 0.55rem 0.75rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--secondary);
 }
 
+.pb-story-beat {
+  display: block;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.pb-story-matters {
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border);
+}
+
+.pb-story-beat .pb-eyebrow {
+  display: inline;
+  margin-right: 0.45rem;
+  font-size: 0.7rem;
+}
+
 .pb-story-beat > p {
+  display: inline;
   margin: 0;
-  font-size: 0.9375rem;
+  font-size: inherit;
+  overflow-wrap: anywhere;
 }
 
 .pb-step-foot {
@@ -1680,8 +1698,8 @@ body {
 .pb-glance {
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
-  padding: 0.7rem 0.875rem;
+  gap: 0.3rem;
+  padding: 0.5rem 0.75rem;
   border: 1px solid var(--border);
   border-left: 3px solid var(--rec-border);
   border-radius: var(--radius-lg);
@@ -1705,16 +1723,23 @@ body {
 }
 
 .decision-glance-row {
-  display: flex;
-  flex-direction: column;
-  gap: 0.125rem;
+  display: block;
+  font-size: 0.9rem;
+  line-height: 1.42;
   min-width: 0;
 }
 
+.decision-glance-row .pb-eyebrow {
+  display: inline;
+  margin-right: 0.45rem;
+  font-size: 0.7rem;
+}
+
 .decision-glance-row p {
+  display: inline;
   margin: 0;
-  font-size: 0.9375rem;
-  line-height: 1.45;
+  font-size: inherit;
+  line-height: inherit;
   color: var(--foreground);
   overflow-wrap: anywhere;
 }
@@ -1752,6 +1777,50 @@ body {
   flex-direction: column;
   gap: 0.75rem;
   min-width: 0;
+}
+
+.decision-comparison {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  min-width: 0;
+}
+
+.decision-comparison-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.decision-comparison + .decision-blocks {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 639px) {
+  .container { padding-inline: 0.625rem; }
+  .preview-banner-inner { min-height: 1.875rem; padding-block: 0.25rem; }
+  .preview-banner-text { font-size: 0.8125rem; }
+  .drive-header-inner { padding-block: 0.45rem; gap: 0.4rem; }
+  .drive-name { font-size: 1.0625rem; line-height: 1.2; }
+  .switcher-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .workspace { padding-block: 0.5rem 1.5rem; gap: 0.75rem; }
+  .decision-card { padding: 0.875rem; gap: 0.625rem; }
+  .decision-meta { gap: 0.25rem 0.5rem; }
+  .decision-title { font-size: 1.1875rem; line-height: 1.22; }
+  .decision-lead { gap: 0.45rem; }
+  .decision-lead .pb-prose { font-size: 0.875rem; line-height: 1.42; gap: 0.35rem; }
+  .pb-story-doc { padding: 0.5rem 0.65rem; gap: 0.35rem; }
+  .pb-story-beat, .decision-glance-row { font-size: 0.875rem; line-height: 1.4; }
+  .pb-glance { padding: 0.45rem 0.65rem; gap: 0.25rem; }
+  .decision-trial { padding: 0.625rem; gap: 0.45rem; }
+  .decision-trial-head { gap: 0.15rem 0.5rem; }
+  .decision-trial-note { font-size: 0.75rem; line-height: 1.3; }
+  .decision-comparison { padding: 0.75rem; gap: 0.5rem; }
 }
 
 .pb-tabs-head {
