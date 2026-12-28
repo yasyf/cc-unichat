@@ -3382,6 +3382,88 @@ def _run_stream_flow(browser, origin: str, store: SyntheticStore) -> None:
     ctx.close()
 
 
+def _run_trial_contrast_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Mounted kit.ui Card keeps var(--accent) bars and var(--muted) labels readable while preserving shadcn bg utilities."""
+    store.reset()
+    custom = {
+        "kind": "custom",
+        "title": "Compare synthetic queue profiles",
+        "height": 180,
+        "css": ".bar-track{height:12px;border-radius:6px;overflow:hidden}.bar-fill{height:100%;width:68%;background:var(--accent)}.bar-label{color:var(--muted);font-size:12px}",
+        "code": (
+            "const { h, Card, CardHeader, CardTitle, CardContent, Button, mount } = window.kit.ui;"
+            "mount('#app', () => h(Card, { id: 'card' },"
+            " h(CardHeader, null, h(CardTitle, null, 'Synthetic queue profile')),"
+            " h(CardContent, null,"
+            "  h('div', { id: 'track', className: 'bar-track bg-muted' }, h('div', { id: 'bar', className: 'bar-fill' })),"
+            "  h('div', { id: 'label', className: 'bar-label' }, '18 ms median'),"
+            "  h(Button, { id: 'btn', type: 'button', variant: 'ghost' }, 'Inspect'))));"
+        ),
+    }
+    with store.lock:
+        store.items = {
+            "trial-contrast": {
+                "id": "trial-contrast", "name": "Trial contrast", "waiting": 1, "active": True,
+                "state": "active", "position": 1, "counts": {}, "running": [], "spend": None,
+                "decisions": [{
+                    "id": "d-trial-contrast", "title": "Compare synthetic queue profiles",
+                    "explanation": "", "reason": "", "tables": [], "consequences": {},
+                    "page_url": None, "since": 1700003000,
+                    "options": [_opt("opt-steady", "Steady"), _opt("opt-burst", "Burst")],
+                    "recommended": "Steady", "blocking": 1, "bundle": None,
+                    "revision": "rev-tc-1", "blocks": [custom],
+                }],
+            }
+        }
+
+    for scheme in ("light", "dark"):
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme=scheme, reduced_motion="reduce")
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        page.goto(f"{origin}/", wait_until="load")
+        page.wait_for_function("() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'", timeout=5000)
+        frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+        frame.locator("#bar").wait_for(state="visible", timeout=5000)
+        frame.locator("#btn").hover()
+        metrics = frame.locator("#card").evaluate(
+            """(card, scheme) => {
+                const rgb = (col, bg) => {
+                    const c = document.createElement("canvas"); c.width = c.height = 1;
+                    const x = c.getContext("2d");
+                    if (bg) { x.fillStyle = bg; x.fillRect(0, 0, 1, 1); }
+                    x.fillStyle = col; x.fillRect(0, 0, 1, 1);
+                    return Array.from(x.getImageData(0, 0, 1, 1).data);
+                };
+                const lum = ([r, g, b]) => [r, g, b].reduce((acc, v, i) => {
+                    const s = v / 255;
+                    return acc + [0.2126, 0.7152, 0.0722][i] * (s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4);
+                }, 0);
+                const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+                const cardBg = getComputedStyle(card).backgroundColor;
+                const cardRgb = rgb(cardBg, scheme === "dark" ? "#18181b" : "#ffffff");
+                const trackRgb = rgb(getComputedStyle(document.getElementById("track")).backgroundColor, cardBg);
+                const barRgb = rgb(getComputedStyle(document.getElementById("bar")).backgroundColor, cardBg);
+                const labelRgb = rgb(getComputedStyle(document.getElementById("label")).color, cardBg);
+                const btn = getComputedStyle(document.getElementById("btn"));
+                const btnBgRgb = rgb(btn.backgroundColor, cardBg);
+                return {
+                    hasSlots: card.dataset.slot === "card" && document.getElementById("bar").closest("[data-slot='card-content']") !== null,
+                    trackLum: lum(trackRgb), barVsCard: ratio(barRgb, cardRgb), barVsTrack: ratio(barRgb, trackRgb),
+                    labelVsCard: ratio(labelRgb, cardRgb), btnBgLum: lum(btnBgRgb), btnTextContrast: ratio(rgb(btn.color, cardBg), btnBgRgb),
+                };
+            }""",
+            scheme,
+        )
+        assert metrics["hasSlots"] and metrics["barVsCard"] >= 4.5 and metrics["barVsTrack"] >= 3.0, (scheme, metrics)
+        assert metrics["labelVsCard"] >= 4.5 and metrics["btnTextContrast"] >= 7.0, (scheme, metrics)
+        if scheme == "light":
+            assert metrics["trackLum"] > 0.85 and metrics["btnBgLum"] > 0.85, (scheme, metrics)
+        else:
+            assert metrics["trackLum"] < 0.10 and metrics["btnBgLum"] < 0.15, (scheme, metrics)
+        assert not bad_requests and not page_errors, (scheme, bad_requests, page_errors)
+        ctx.close()
+
+
 MILESTONES = {
     "drive": "() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }",
     "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
@@ -3454,6 +3536,7 @@ def main() -> int:
                 _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
                 _run_stream_flow(browser, origin, store)
+                _run_trial_contrast_flow(browser, origin, store)
                 if args.timing:
                     store.reset()
                     with store.lock:

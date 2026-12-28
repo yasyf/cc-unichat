@@ -19,21 +19,20 @@ export const CUSTOM_CSP = "default-src 'none'; script-src 'unsafe-inline'; style
 const MIN_H = 80, DEFAULT_H = 220, MAX_H = 2400;
 const KIT_COMPAT_CSS = `:root{--bg:#ffffff;--panel:#f4f4f5;--ink:#18181b;--ink-2:#3f3f46;--muted:#71717a;--line:#e4e4e7;--accent:#266b5c;--accent-soft:#eaf3ee;--warn:#a66a1d;--bad:#b23f2c;--good:#246b4d;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--ink)}
 @media(prefers-color-scheme:dark){:root{--bg:#18181b;--panel:#27272a;--ink:#fafafa;--ink-2:#d4d4d8;--muted:#a1a1aa;--line:rgba(255,255,255,.14);--accent:#4fd1a5;--accent-soft:rgba(79,209,165,.14);--warn:#f59e0b;--bad:#f87171;--good:#34d399}}
-[data-trial-ui],[data-slot]{--muted:oklch(0.97 0 0);--accent:oklch(0.97 0 0)}
-.dark [data-trial-ui],.dark [data-slot],[data-theme="dark"] [data-trial-ui],[data-theme="dark"] [data-slot]{--muted:oklch(0.269 0 0);--accent:oklch(0.371 0 0)}
 @layer base{*{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;color:var(--ink);overflow-x:hidden;max-width:100%}body{padding:8px;min-width:0}p:last-child{margin-bottom:0}button,input,select,textarea{font:inherit;color:inherit}button{cursor:pointer}}
 @layer components{.kit-btn{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-weight:600}.kit-btn.primary{border-color:var(--accent);background:var(--accent);color:#fff}.kit-card{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}.kit-ring{display:inline-grid;justify-items:center;gap:4px;margin:0}.kit-ring svg{width:64px;height:64px;transform:rotate(-90deg)}.kit-ring circle{fill:none;stroke:var(--line);stroke-width:6}.kit-ring circle.done{stroke:var(--accent);stroke-linecap:round;transition:stroke-dasharray .4s ease}.kit-ring figcaption{color:var(--muted);font-size:12px}.kit-ring b{color:var(--ink);font-size:15px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}`;
 
 const safeScript = (src: string) => src.replace(/<\/script/gi, "<\\/script");
 const safeStyle = (src: string) => src.replace(/<\/style/gi, "<\\/style");
+const scopeUiTokens = (src: string) => safeStyle(src).replace(/(?<![\w-])--(muted|accent)(?![\w-])/g, "--ui-$1");
 const clampH = (v: number, minH: number) =>
   Math.max(Math.max(MIN_H, Math.min(MAX_H, minH)), Math.min(MAX_H, Math.ceil(v)));
 
 export function trialDocument(frameId: string, block: TrialBlock, assets?: TrialAssets): string {
   const sharedCss = assets?.css ?? (typeof __TRIAL_CSS__ === "string" ? __TRIAL_CSS__ : "");
   const runtimeJs = assets?.runtimeJs ?? (typeof __TRIAL_RUNTIME_JS__ === "string" ? __TRIAL_RUNTIME_JS__ : "");
-  const css = [safeStyle(sharedCss), KIT_COMPAT_CSS, safeStyle(block.css ?? "")].filter(Boolean).join("\n");
+  const css = [scopeUiTokens(sharedCss), KIT_COMPAT_CSS, safeStyle(block.css ?? "")].filter(Boolean).join("\n");
   const html = typeof block.html === "string" ? block.html : '<div id="app" data-kit-component="custom"></div>';
   const runtimeTag = runtimeJs
     ? `<script>window.__ccuFrameId=${safeScript(JSON.stringify(frameId))};</script><script>${safeScript(runtimeJs)}</script>`
@@ -179,7 +178,6 @@ function installTrialRuntime(): void {
   const mount: TrialUiApi["mount"] = (target, view) => {
     const el = typeof target === "string" ? document.querySelector(target) : target;
     if (!el) throw new Error(`Trial mount target not found: ${String(target)}`);
-    if (el instanceof HTMLElement) el.dataset.trialUi = "";
     const root = roots.get(el) ?? createRoot(el);
     roots.set(el, root);
     const node = typeof view === "function" ? React.createElement(view as React.ComponentType) : view;

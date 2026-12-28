@@ -57,7 +57,16 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
   expect(srcdoc).toContain(".bg-card");
   expect(srcdoc).toContain(".bg-primary");
   expect(srcdoc).toContain(".kit-btn");
-  expect(srcdoc).toContain("[data-trial-ui],[data-slot]");
+  expect(srcdoc).not.toContain("[data-trial-ui]");
+  expect(srcdoc).not.toContain("[data-slot]{--muted:");
+  expect(srcdoc).toContain("--ui-muted:");
+  expect(srcdoc).toContain("--ui-accent:");
+  expect(srcdoc).toContain("var(--ui-muted)");
+  expect(srcdoc).toContain("var(--ui-accent)");
+  expect(srcdoc).toContain("--muted-foreground:");
+  expect(srcdoc).not.toContain("--ui-muted-foreground");
+  expect(srcdoc).toContain("--muted:#71717a");
+  expect(srcdoc).toContain("--accent:#266b5c");
   expect(srcdoc).not.toMatch(/<link\b|<script\s+src=/i);
   expect(srcdoc).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|esm\.sh|cdn\.jsdelivr\.net)/);
 
