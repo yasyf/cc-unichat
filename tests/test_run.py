@@ -1282,6 +1282,7 @@ async def test_a_builder_whose_rules_pass_linuxs_one_argument_limit_starts_and_r
     assert [b["brief"] for b in briefs if b["id"] == f"task-{seq}"] == ["fix the flaky test"]
 
 
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_releases_it(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
