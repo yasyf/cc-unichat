@@ -637,7 +637,7 @@ async def keyed(machine: str, run_id: str, repo_name: str | None = None, *, only
     url, signer = cc.get("credential_url"), cc.get("credential_grant")
     scoped = ["--only", ",".join(only)] if only else []
     if url is None and signer is None:
-        # TODO: delete when the live config carries a credential grant (needs monorepo #67053)
+        # TODO: delete when the live config carries a credential grant
         if missing := parse_json(await output(*remote("keys", "push", *scoped, machine))).get("missing"):
             raise RuntimeError(f"{machine} missing required keys: {', '.join(sorted(missing))}")
         return
