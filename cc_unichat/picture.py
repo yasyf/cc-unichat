@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -210,14 +210,21 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
     return out
 
 
-def response(status: int, body: bytes, kind: str = "application/json", accept: str | None = None) -> bytes:
-    extra = ""
-    if accept is not None and body and (kind.startswith("text/") or kind in ("application/json", "application/wasm")):
-        extra = "Vary: Accept-Encoding\r\n"
+def response(
+    status: int,
+    body: bytes,
+    kind: str = "application/json",
+    accept: str | None = None,
+    cache: str = "no-cache",
+    headers: Mapping[str, str] | None = None,
+) -> bytes:
+    extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    if accept is not None and body and (kind.startswith(("text/", "application/json")) or kind == "application/wasm"):
+        extra = f"Vary: Accept-Encoding\r\n{extra}"
         if (m := GZIP.search(accept)) and (m[1] is None or float(m[1]) > 0):
             body, extra = zlib.compress(body, 4, wbits=31), f"Content-Encoding: gzip\r\n{extra}"
     head = f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n"
-    return f"{head}{extra}Cache-Control: no-cache\r\nConnection: close\r\n\r\n".encode() + body
+    return f"{head}{extra}Cache-Control: {cache}\r\nConnection: close\r\n\r\n".encode() + body
 
 
 def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:

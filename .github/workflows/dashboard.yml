@@ -1,0 +1,35 @@
+name: Dashboard
+
+on:
+  push:
+    paths:
+      - "cc_unichat/dashboard/**"
+      - "scripts/check_dashboard.py"
+      - ".github/workflows/dashboard.yml"
+
+concurrency:
+  group: dashboard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Phone and desktop browser check and timings against invented fixtures
+        run: uv run --no-project --with playwright python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing
+
+      - name: Upload screenshots for the visual review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-screenshots
+          path: dashboard-screenshots/
+          if-no-files-found: ignore

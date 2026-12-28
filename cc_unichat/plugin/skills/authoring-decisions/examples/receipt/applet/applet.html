@@ -1,0 +1,21 @@
+<div class="opts" role="group" aria-label="Option">
+  <button type="button" class="kit-btn" data-option="Update in place" aria-pressed="true">Update in place<small>Recommended</small></button>
+  <button type="button" class="kit-btn" data-option="Progress bar" aria-pressed="false">Progress bar</button>
+  <button type="button" class="kit-btn" data-option="Two messages" aria-pressed="false">Two messages</button>
+  <details class="more">
+    <summary>1 more option</summary>
+    <button type="button" class="kit-btn" data-option="Wait for the check" aria-pressed="false">Wait for the check</button>
+  </details>
+</div>
+<div class="views" role="group" aria-label="Picture check">
+  <button type="button" data-view="pass" aria-pressed="true">Check passes</button>
+  <button type="button" data-view="fail" aria-pressed="false">Check fails</button>
+</div>
+<label class="clock">
+  <span id="at">At 1.0 s</span>
+  <input id="t" type="range" min="0" max="50" step="1" value="10" aria-label="Seconds after sending">
+</label>
+<div id="result" aria-live="polite">
+  <div id="screen" class="kit-card"></div>
+  <p id="say"></p>
+</div>

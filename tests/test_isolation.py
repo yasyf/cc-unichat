@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -8,15 +9,18 @@ import subprocess
 import sys
 import threading
 import zlib
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from ccu import ro
-from cc_unichat import log, meta, spend, web
+from cc_unichat import cli, log, meta, pages, spend, web
+from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
 from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
@@ -26,15 +30,46 @@ from tests.test_reduce import Story
 from tests.test_web import frames
 
 
-async def http_get(port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+async def http_get_full(port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
         hdr = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
         writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
         await writer.drain()
         raw = await asyncio.wait_for(reader.read(), 5.0)
-        head, _, body = raw.partition(b"\r\n\r\n")
-        return int(head.split(b" ", 2)[1]), body
+        head_raw, _, body = raw.partition(b"\r\n\r\n")
+        lines = head_raw.decode("latin-1").split("\r\n")
+        hdrs = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:] if ln)}
+        return int(lines[0].split(" ", 2)[1]), hdrs, body
+    finally:
+        writer.close()
+
+
+async def http_get(port: int, path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+    code, _, body = await http_get_full(port, path, headers)
+    return code, body
+
+
+async def http_post_full(
+    port: int, path: str, payload: Any, token: str | None = None, *, origin: str | None = None
+) -> tuple[int, dict[str, str], bytes]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        raw_body = json.dumps(payload).encode()
+        hdrs = [f"Host: 127.0.0.1:{port}", "Content-Type: application/json", f"Content-Length: {len(raw_body)}"]
+        if token is not None:
+            hdrs.append(f"X-CCU-Token: {token}")
+        if origin is None:
+            hdrs.append(f"Origin: http://127.0.0.1:{port}")
+        elif origin:
+            hdrs.append(f"Origin: {origin}")
+        writer.write((f"POST {path} HTTP/1.1\r\n" + "\r\n".join(hdrs) + "\r\n\r\n").encode() + raw_body)
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(), 5.0)
+        head_raw, _, body = raw.partition(b"\r\n\r\n")
+        lines = head_raw.decode("latin-1").split("\r\n")
+        rh = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:] if ln)}
+        return int(lines[0].split(" ", 2)[1]), rh, body
     finally:
         writer.close()
 
@@ -600,6 +635,10 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
                 assert code_b == 200 and json.loads(body_b)["title"] == "Other drive"
                 assert sync_get("/history?drive=drive-a")[0] == 200
                 assert sync_get("/history?drive=drive-b")[0] == 200
+                code_l, body_l = sync_get("/api/drives")
+                code_d, body_d = sync_get("/api/drives/drive-a")
+                assert code_l == 200 and {d["id"] for d in json.loads(body_l)["drives"]} == {"drive-a", "drive-b"}
+                assert code_d == 200 and json.loads(body_d)["name"] == "Before title"
                 sse_seq_a, sse_a = sync_sse_first("/stream?drive=drive-a")
                 _, sse_b = sync_sse_first("/stream?drive=drive-b")
                 assert sse_seq_a == pre_seq_a and sse_a["view"]["asks"][ask_a]["title"] == "Before title"
@@ -633,3 +672,508 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
             for t in list(d.running):
                 t.cancel()
         store.db.close()
+
+
+def _persist_subjects(store: log.DriveLog, drive_id: str, *subjects: Any, seq_at: int | None = None) -> None:
+    dm_state = store.load(drive_id)
+    after = dm_state.put(*subjects)
+    if seq_at is not None:
+        after = State(after.subjects, seq_at)
+    store.of(drive_id).persist(dm_state, after, {})
+
+
+def _choice_doc(title: str, options: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    blocks: list[dict[str, Any]] = []
+    if intro := extra.pop("intro", None):
+        blocks.append({"kind": "text", "text": intro})
+    if tbl := extra.pop("table", None):
+        blocks.append(tbl)
+    opt_blk: dict[str, Any] = {"kind": "options", "options": options}
+    if rec := extra.pop("recommended", None):
+        opt_blk["recommended"] = rec
+    if reason := extra.pop("reason", None):
+        opt_blk["reason"] = reason
+    blocks.append(opt_blk)
+    return {"title": title, "blocks": blocks}
+
+
+@pytest.mark.anyio
+async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = log.DriveLog(tmp_path / "drives.db")
+    clock = [1_700_010_000.0]
+    drives = Drives(store, {}, now=lambda: clock[0], slots=PhysicalSlots(4))
+    da = drives.open("drive:a")
+    db = drives.open("drive-b")
+    dp = drives.open("drive-p")
+    for dm in drives.daemons.values():
+        dm.ready = True
+    channel = web.Web(drives)
+    try:
+        # Drive A: root+sub asks, card table+intro, equal-label IDs, split page, progress, running/work, PR approval + non-drive PR.
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Root ask A"})
+        ask_a = f"ask-{da.state.seq}"
+        da.submit("ask.title", ask_a, {"title": "Alpha storage"})
+        da.submit("lane.asked", "lane-a", {"text": "Subordinate follow-up", "parent": ask_a})
+        ask_sub = f"ask-{da.state.seq}"
+
+        doc_a1 = _choice_doc(
+            "Retry policy?",
+            [
+                {"id": "opt-east", "label": "Retry", "detail": "Fast east edge"},
+                {"id": "opt-west", "label": "Retry", "detail": "Safe west edge", "cost": "$12/mo"},
+                {"id": "opt-hold", "label": "Pause"},
+            ],
+            intro="Compare {https://card-note.example/1|Card brief} before picking.",
+            table={
+                "kind": "table",
+                "title": "Latency table",
+                "text": "Measured across two regions.",
+                "columns": ["Choice", "P95"],
+                "rows": [["Retry", "18 ms"], ["Pause", "0 ms"]],
+            },
+            recommended="Retry",
+            reason="Lower tail latency",
+        )
+        da.submit("decide", ask_a, {"doc": doc_a1})
+        d1 = f"dec-{da.state.seq}"
+        da.submit("decide", ask_sub, {"doc": _choice_doc("Sub choice?", [{"label": "Opt X"}, {"label": "Opt Y"}])})
+        d2 = f"dec-{da.state.seq}"
+
+        trial_sentinel = "TRIAL_SECRET_APPLET_BYTES_991"
+        logs_url = "https://logs.example.test/run-42"
+        same_ref_page = pages.Page(id="page-dec-900", wait=None, about=d1, lane="lane-a", title="Baseline spec", at=100.0, blocks=({"kind": "text", "text": "Baseline"},))
+        page_d1 = pages.Page(
+            id=f"page-{d1}",
+            wait=None,
+            about=d1,
+            lane="lane-a",
+            title="Retry details",
+            at=101.0,
+            head={"summary": "Detailed walkthrough with {https://logs.example.test/run-42|View logs}", "glance": {"status": "Ready", "next": "Pick region"}},
+            blocks=(
+                {"kind": "custom", "html": f"<div>{trial_sentinel}</div>"},
+                {"kind": "text", "text": "See {page-dec-900|Baseline spec} and {page-dec-other|Foreign}."},
+                {"kind": "links", "title": "Refs", "items": [{"label": "Logs", "target": logs_url}, {"label": "Baseline", "target": "page-dec-900"}]},
+            ),
+        )
+        t_work = Task(
+            id="task-work-a",
+            wait=until(d1),
+            ask=ask_a,
+            lane="lane-a",
+            brief="Build index",
+            title="Build index",
+            advances="Fast lookup",
+            role="implement",
+            needs={"node": "work", "order": 1, "criteria": [{"check": "c1", "text": "INTERNAL_REVIEW_TEXT_DO_NOT_SHIP_1"}, {"text": "INTERNAL_REVIEW_TEXT_DO_NOT_SHIP_2"}]},
+        )
+        t_check = Task(
+            id="task-chk-a",
+            wait=None,
+            ask=ask_a,
+            lane="lane-a",
+            brief="check",
+            outcome="ok",
+            needs={"node": "check", "work": "task-work-a", "check_id": "c1"},
+        )
+        run_a = Run(id="run-a1", wait=OWNER, role="builder", about="task-work-a", lane="lane-a", model="sonnet", started=1_700_009_500.0, title="Building index")
+        head_a = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+        app_a = f"acme/alpha#7@{head_a[:7]}"
+        ch_a = Change(id="acme/alpha#7", wait=OWNER, repo="acme/alpha", number=7, ask=ask_a, lane="lane-a", head=head_a, active=100.0, read=head_a, title="Ship alpha PR", verdict="green", approval=app_a)
+        ap_a = Approval(id=app_a, wait=OWNER, ask=ask_a, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/alpha#7")
+        # Unrelated non-drive PR (ask=None) must be excluded from approvals and lane approval GET.
+        head_unrel = "bbbbbbb000000000000000000000000000000000"
+        app_unrel = f"acme/other#9@{head_unrel[:7]}"
+        ch_unrel = Change(id="acme/other#9", wait=OWNER, repo="acme/other", number=9, ask=None, lane="lane-a", head=head_unrel, active=100.0, read=head_unrel, title="Unrelated PR", approval=app_unrel)
+        ap_unrel = Approval(id=app_unrel, wait=OWNER, ask=None, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/other#9")
+        _persist_subjects(store, "drive:a", replace(da.state["lane-a"], title="Alpha lane"), same_ref_page, page_d1, t_work, t_check, run_a, ch_a, ap_a, ch_unrel, ap_unrel)
+
+        # Drive B: separate drive, no progress criteria (unknown -> None), cross-drive page.
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Root ask B"})
+        ask_b = f"ask-{db.state.seq}"
+        db.submit("ask.title", ask_b, {"title": "Beta ranking"})
+        db.submit("decide", ask_b, {"doc": _choice_doc("Beta choice?", [{"label": "B1"}, {"label": "B2"}])})
+        db_dec = f"dec-{db.state.seq}"
+        _persist_subjects(store, "drive-b", pages.Page(id="page-dec-other", wait=None, about=db_dec, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign"},)))
+
+        # Drive P: paused drive (inert to writes, shown as paused/inactive).
+        dp.submit("lane.configured", "lane-p", {"channel": "C3"})
+        dp.submit("lane.asked", "lane-p", {"text": "Paused drive"})
+        ask_p = f"ask-{dp.state.seq}"
+        dp.submit("ask.title", ask_p, {"title": "Paused work"})
+        store.pause("drive-p")
+
+        # Archive C: closed inert archive (excluded from /api/drives list, readable separately at /api/drives/archive-c).
+        arc_ask = Ask(id="archive-c", wait=None, words="Closed drive", source="C4/1.0", lane="lane-c", title="Archived drive", title_digest="manual")
+        arc_lane = Lane(id="lane-c", wait=None, channel="C4", title="Archive lane")
+        arc_dec = web.Decision(id="dec-901", wait=None, ask="archive-c", lane="lane-c", doc=_choice_doc("Old choice?", [{"label": "Done"}]), answer="Done", answered_at=1_700_000_000.0, answer_seq=5)
+        store.of("archive-c").persist(State(), State({s.id: s for s in (arc_ask, arc_lane, arc_dec)}, 10), {})
+        store.db.execute("insert or replace into state values('archive-c', 'inert', '1')")
+
+        [url] = await channel.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+
+        # Attach SQLite SQL trace on independent ccu-web-reader connection to prove zero scans & drive isolation.
+        sql_log: list[str] = []
+        assert channel._ro_store is not None and channel._loop is not None
+        fut = asyncio.run_coroutine_threadsafe(
+            asyncio.to_thread(lambda: None), channel._loop
+        )
+        fut.result(timeout=5.0)
+        channel._loop.call_soon_threadsafe(channel._ro_store.db.set_trace_callback, sql_log.append)
+        await asyncio.sleep(0.05)
+
+        # 1. Board HTML shell token substitution & 6 allowlisted assets (no-store; no token in assets).
+        code_h, hdrs_h, body_h = await http_get_full(port, "/")
+        assert code_h == 200 and "text/html" in hdrs_h["content-type"]
+        assert hdrs_h["cache-control"] == "no-store" and "content-security-policy" in hdrs_h
+        assert f'<meta name="ccu-token" content="{channel.token}">'.encode() in body_h
+        assert b"{{token}}" not in body_h
+        for asset in ("/index.html", "/app.js", "/styles.css", "/page-blocks.js", "/drive-summary.js", "/drive-summary.css"):
+            c_a, h_a, b_a = await http_get_full(port, asset)
+            assert c_a == 200 and h_a["cache-control"] == "no-store"
+            if asset != "/index.html":
+                assert channel.token.encode() not in b_a
+        for blocked in ("/applet-preview.js", "/node_modules/cc-ui/package.json", "/../pyproject.toml", "/no-such-file"):
+            c_b, h_b, _ = await http_get_full(port, blocked)
+            assert c_b == 404 and h_b["cache-control"] == "no-store"
+
+        # 2. GET /api/drives: summaries only, ZERO events table reads, archive excluded, paused drive inactive.
+        sql_log.clear()
+        code_l, hdrs_l, raw_l = await http_get_full(port, "/api/drives")
+        assert code_l == 200 and hdrs_l["cache-control"] == "no-store"
+        assert not any("from events" in q.lower() for q in sql_log), sql_log
+        listed = {d["id"]: d for d in json.loads(raw_l)["drives"]}
+        assert set(listed) == {"drive:a", "drive-b", "drive-p"}
+        assert listed["drive:a"] == {"id": "drive:a", "name": "Alpha storage", "state": "waiting on you", "waiting": 2, "running_count": 1, "active": True}
+        assert listed["drive-p"]["state"] == "paused" and listed["drive-p"]["active"] is False
+
+        # 3. GET /api/drives/drive%3Aa: touches ONLY drive:a, split page, card table+intro, equal-label IDs, compact progress, no trial bytes.
+        sql_log.clear()
+        code_a, hdrs_a, raw_a = await http_get_full(port, "/api/drives/drive%3Aa")
+        assert code_a == 200 and hdrs_a["cache-control"] == "no-store"
+        assert trial_sentinel.encode() not in raw_a
+        assert b"INTERNAL_REVIEW_TEXT_DO_NOT_SHIP" not in raw_a
+        assert not any("drive-b" in q or "archive-c" in q for q in sql_log), sql_log
+        det_a = json.loads(raw_a)
+        assert [d["id"] for d in det_a["decisions"]] == [d1, d2]
+        dec1, dec2 = det_a["decisions"]
+        assert dec1["options"] == [{"id": "opt-east", "label": "Retry"}, {"id": "opt-west", "label": "Retry"}, {"id": "opt-hold", "label": "Pause"}]
+        assert dec1["recommended"] == "Retry" and dec1["revision"] == web.decision_revision(da.state[d1])
+        assert not ({"page_blocks", "story", "glance"} & set(dec1))
+        assert dec1["card_blocks"][0] == {"kind": "text", "text": "Compare {https://card-note.example/1|Card brief} before picking."}
+        assert dec1["card_blocks"][1]["title"] == "Latency table" and dec1["card_blocks"][1]["text"] == "Measured across two regions."
+        assert dec1["links"] == {"https://card-note.example/1": "https://card-note.example/1"}
+        assert dec2["links"] == {} and dec2["page_content_url"] is None and dec2["page_url"] is None
+        assert dec1["page_url"] == f"/api/pages/page-{d1}"
+        assert dec1["page_content_url"].startswith(f"/api/drives/drive%3Aa/pages/page-{d1}/")
+        assert det_a["progress"] == {"proven": 1, "remaining": 1}
+        assert det_a["running"] == [{"id": "run-a1", "title": "Building index", "about": "task-work-a", "role": "builder", "model": "sonnet", "started": 1_700_009_500.0}]
+        assert det_a["work"] == [{"id": "task-work-a", "title": "Build index", "status": "working"}]
+        # Head-bound approval stays in approvals only; unrelated non-drive PR excluded.
+        assert [a["id"] for a in det_a["approvals"]] == ["acme/alpha#7"]
+        assert all(d["id"] != app_a for d in det_a["decisions"])
+
+        # 4. Split immutable page GET: exact SHA-256 of UTF-8 bytes, immutable cache header only on 200, logs link survives split, cross-drive denied, stale hash 404 no-store.
+        old_page_url = dec1["page_content_url"]
+        old_sha = old_page_url.rsplit("/", 1)[1]
+        c_p, h_p, b_p = await http_get_full(port, old_page_url)
+        assert c_p == 200 and h_p["content-type"].startswith("application/json")
+        assert h_p["cache-control"] == "private, max-age=31536000, immutable"
+        assert hashlib.sha256(b_p).hexdigest() == old_sha
+        p_json = json.loads(b_p)
+        assert set(p_json) == {"page_blocks", "story", "glance", "links"}
+        assert trial_sentinel in json.dumps(p_json["page_blocks"])
+        assert p_json["links"] == {
+            logs_url: logs_url,
+            "page-dec-900": "/api/pages/page-dec-900",
+            "page-dec-other": None,
+        }
+        assert "https://card-note.example/1" not in p_json["links"]
+        # Cross-drive page request and malformed/wrong hash return 404 no-store.
+        c_x, h_x, _ = await http_get_full(port, f"/api/drives/drive-b/pages/page-{d1}/{old_sha}")
+        assert c_x == 404 and h_x["cache-control"] == "no-store"
+        c_bad, h_bad, _ = await http_get_full(port, f"/api/drives/drive%3Aa/pages/page-{d1}/{'0' * 64}")
+        assert c_bad == 404 and h_bad["cache-control"] == "no-store"
+        # Existing page_url stays HTML with no-store.
+        c_ph, h_ph, b_ph = await http_get_full(port, dec1["page_url"])
+        assert c_ph == 200 and "text/html" in h_ph["content-type"] and h_ph["cache-control"] == "no-store" and b"Retry details" in b_ph
+
+        # Mutate page bytes -> old hash MUST return 404 no-store, new hash returns 200 immutable.
+        _persist_subjects(store, "drive:a", replace(page_d1, head={"summary": "Updated summary", "glance": {"status": "Updated", "next": "Ship"}}))
+        c_stale, h_stale, _ = await http_get_full(port, old_page_url)
+        assert c_stale == 404 and h_stale["cache-control"] == "no-store"
+        det_a_new = json.loads((await http_get(port, "/api/drives/drive%3Aa"))[1])
+        new_page_url = det_a_new["decisions"][0]["page_content_url"]
+        assert new_page_url != old_page_url
+        c_np, h_np, b_np = await http_get_full(port, new_page_url)
+        assert c_np == 200 and h_np["cache-control"] == "private, max-age=31536000, immutable"
+        assert hashlib.sha256(b_np).hexdigest() == new_page_url.rsplit("/", 1)[1] and json.loads(b_np)["story"] == "Updated summary"
+
+        # 5. Selected lane approval GET routed before generic detail + drive/lane/head/non-drive checks.
+        c_ap, h_ap, b_ap = await http_get_full(port, f"/api/drives/drive%3Aa/lanes/lane-a/approval?id={quote(app_a, safe='')}")
+        assert c_ap == 200 and h_ap["cache-control"] == "no-store"
+        assert json.loads(b_ap) == {
+            "drive_id": "drive:a",
+            "lane_id": "lane-a",
+            "lane_title": "Alpha lane",
+            "id": "acme/alpha#7",
+            "title": "Ship alpha PR",
+            "head": head_a,
+            "checks": "green",
+            "approval": app_a,
+            "actions": [],
+        }
+        for bad_ap in (
+            f"/api/drives/drive%3Aa/lanes/wrong-lane/approval?id={quote(app_a, safe='')}",
+            f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_a, safe='')}",
+            f"/api/drives/drive%3Aa/lanes/lane-a/approval?id={quote(app_unrel, safe='')}",
+            "/api/drives/drive%3Aa/lanes/lane-a/approval",
+        ):
+            c_ba, h_ba, _ = await http_get_full(port, bad_ap)
+            assert c_ba == 404 and h_ba["cache-control"] == "no-store", bad_ap
+
+        # 6. Drive B missing progress is None (unknown, not zero); closed archive C readable separately.
+        det_b = json.loads((await http_get(port, "/api/drives/drive-b"))[1])
+        assert det_b["progress"] is None and [d["id"] for d in det_b["decisions"]] == [db_dec]
+        c_arc, h_arc, b_arc = await http_get_full(port, "/api/drives/archive-c")
+        assert c_arc == 200 and h_arc["cache-control"] == "no-store"
+        det_arc = json.loads(b_arc)
+        assert det_arc["active"] is False and det_arc["state"] == "done" and det_arc["past_decisions"][0]["id"] == "dec-901"
+
+        # 7. Fresh results immediately after daemon updates (answer + option reorder) and bounded history.
+        d2_ids_before = {o["label"]: o["id"] for o in dec2["options"]}
+        da.submit("decision.answered", d1, {"answer": "Retry", "source": "web"})
+        da.submit("decide", ask_sub, {"replaces": d2, "doc": _choice_doc("Sub choice?", [{"label": "Opt Y"}, {"label": "Opt X"}])})
+        det_after = json.loads((await http_get(port, "/api/drives/drive%3Aa"))[1])
+        assert [d["id"] for d in det_after["decisions"]] == [d2]
+        assert {o["label"]: o["id"] for o in det_after["decisions"][0]["options"]} == d2_ids_before
+        assert det_after["decisions"][0]["revision"] != dec2["revision"]
+        assert det_after["past_decisions"][0]["id"] == d1 and det_after["past_decisions"][0]["answer"] == "Retry"
+        monkeypatch.setattr(web, "PAGE", 2)
+        det_bounded = json.loads((await http_get(port, "/api/drives/drive%3Aa"))[1])
+        assert len(det_bounded["history"]) == 2 and det_bounded["history_more"] is not None
+    finally:
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, {}, now=lambda: 1_700_010_000.0, slots=PhysicalSlots(2))
+    da = drives.open("drive-a")
+    da.ready = True
+    ch = web.Web(drives, owner="owner@example.invalid")
+    da.submit("lane.configured", "lane-a", {"channel": "C1"})
+    da.submit("lane.asked", "lane-a", {"text": "Secret drive"})
+    ask_a = f"ask-{da.state.seq}"
+    da.submit("decide", ask_a, {"doc": _choice_doc("Secret Choice?", [{"label": "Alpha"}, {"label": "Beta"}])})
+    d1 = f"dec-{da.state.seq}"
+    run_path = tmp_path / "run-a.jsonl"
+    run_path.write_text(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "step-secret"}]}}) + "\n")
+    head = "c1c2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+    app_id = f"acme/repo#3@{head[:7]}"
+    _persist_subjects(
+        store,
+        "drive-a",
+        pages.Page(id=f"page-{d1}", wait=None, about=d1, lane="lane-a", title="Secret Page", at=100.0, blocks=({"kind": "custom", "html": "<p>secret-applet</p>"},)),
+        Run(id="run-a", wait=OWNER, role="builder", about=ask_a, lane="lane-a", host="remote", workspace="pool-a", stream=str(run_path)),
+        Change(id="acme/repo#3", wait=OWNER, repo="acme/repo", number=3, ask=ask_a, lane="lane-a", head=head, active=100.0, read=head, title="Secret PR", approval=app_id),
+        Approval(id=app_id, wait=OWNER, ask=ask_a, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/repo#3"),
+    )
+
+    [local_url] = await ch.listen(0)
+    local_port = int(local_url.rsplit(":", 1)[1].rstrip("/"))
+    tailnet = await asyncio.start_server(lambda r, w: ch.handle(r, w, False), "127.0.0.1", 0)
+    tport = tailnet.sockets[0].getsockname()[1]
+    try:
+        # Resolve valid split page URL on loopback first.
+        det_local = json.loads((await http_get(local_port, "/api/drives/drive-a"))[1])
+        page_url = det_local["decisions"][0]["page_content_url"]
+        assert page_url is not None
+
+        whois_calls: list[tuple[str, ...]] = []
+        reply_ref: list[str | None] = [json.dumps({"Node": {"Name": "peer.example.invalid."}, "UserProfile": {"LoginName": "peer@example.invalid"}})]
+
+        async def fake_run(*args: str) -> str | None:
+            whois_calls.append(args)
+            return reply_ref[0]
+
+        monkeypatch.setattr(web, "run", fake_run)
+        tok = {"X-CCU-Token": ch.token}
+
+        # Non-owner tailnet peer gets 403 no-store before routing across every board, page, approval, asset & legacy read.
+        for path, hdrs in (
+            ("/", None),
+            ("/index.html", None),
+            ("/app.js", None),
+            ("/styles.css", None),
+            ("/page-blocks.js", None),
+            ("/drive-summary.js", None),
+            ("/drive-summary.css", None),
+            ("/no-such-file", None),
+            ("/api/drives", None),
+            ("/api/drives/drive-a", None),
+            ("/api/drives/missing", None),
+            (page_url, None),
+            (f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}", None),
+            (f"/api/pages/page-{d1}", None),
+            ("/stream?drive=drive-a", None),
+            ("/history?drive=drive-a", None),
+            (f"/api/item/{d1}?drive=drive-a", tok),
+            ("/api/run/run-a/steps?drive=drive-a", tok),
+        ):
+            code, hdrs_r, body = await http_get_full(tport, path, hdrs)
+            assert code == 403 and hdrs_r["cache-control"] == "no-store", f"{path} -> {code} {hdrs_r}"
+            for secret in (ch.token.encode(), b"<html", b"Secret Choice", b"secret-applet", b"Secret PR", b"step-secret"):
+                assert secret not in body
+
+        # Fail closed on missing/malformed whois or unset server owner.
+        for bad in (None, "not-json", "{}", json.dumps({"UserProfile": {"LoginName": None}})):
+            reply_ref[0] = bad
+            assert (await http_get_full(tport, "/api/drives"))[0] == 403
+            assert (await http_get_full(tport, page_url))[0] == 403
+        ch.owner = None
+        assert (await http_get_full(tport, "/"))[0] == 403
+        ch.owner = "owner@example.invalid"
+
+        # Tagged remote worker stays allowed on POST /ccu while denied 403 on dashboard reads.
+        reply_ref[0] = json.dumps({"Node": {"Name": "pool-a.example.invalid."}, "UserProfile": {"LoginName": "tagged-devices"}})
+        c_w, _, b_w = await http_post_full(tport, "/ccu", {"drive": "drive-a", "kind": "show", "subject": "run-a"}, None, origin="")
+        assert c_w == 200 and json.loads(b_w)["workspace"] == "pool-a"
+        assert (await http_get(tport, "/api/drives"))[0] == 403
+
+        # Loopback does not call whois.
+        before = len(whois_calls)
+        assert (await http_get(local_port, "/api/drives"))[0] == 200
+        assert len(whois_calls) == before
+
+        # Authorized owner succeeds across shell token, allowlisted assets, drive list/detail, immutable page, HTML page, approval, and item/steps.
+        reply_ref[0] = json.dumps({"Node": {"Name": "owner.example.invalid."}, "UserProfile": {"LoginName": "owner@example.invalid"}})
+        c_h, h_h, b_h = await http_get_full(tport, "/")
+        assert c_h == 200 and h_h["cache-control"] == "no-store" and ch.token.encode() in b_h
+        assert (await http_get(tport, "/app.js"))[0] == 200
+        assert (await http_get(tport, "/api/drives"))[0] == 200
+        assert (await http_get(tport, "/api/drives/drive-a"))[0] == 200
+        c_pg, h_pg, b_pg = await http_get_full(tport, page_url)
+        assert c_pg == 200 and h_pg["cache-control"] == "private, max-age=31536000, immutable" and b"secret-applet" in b_pg
+        assert (await http_get(tport, f"/api/pages/page-{d1}"))[0] == 200
+        assert (await http_get(tport, f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}"))[0] == 200
+        assert (await http_get(tport, f"/api/item/{d1}?drive=drive-a", tok))[0] == 200
+        assert (await http_get(tport, "/api/run/run-a/steps?drive=drive-a", tok))[0] == 200
+    finally:
+        tailnet.close()
+        await tailnet.wait_closed()
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+def test_packaged_wheel_serves_only_its_own_six_allowlisted_dashboard_assets_isolated_from_checkout(
+    tmp_path: Path,
+) -> None:
+    import zipfile
+
+    repo_root = Path(__file__).resolve().parent.parent
+    dist = tmp_path / "dist"
+    subprocess.run(
+        ["uv", "build", "--wheel", "--offline", "--out-dir", str(dist)],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    wheels = list(dist.glob("cc_unichat-*.whl"))
+    assert len(wheels) == 1
+    assets = ("index.html", "app.js", "styles.css", "page-blocks.js", "drive-summary.js", "drive-summary.css")
+    rels = [f"cc_unichat/dashboard/{name}" for name in assets]
+    expected = {name: (repo_root / f"cc_unichat/dashboard/{name}").read_bytes() for name in assets}
+
+    live_a, live_b = tmp_path / "build-a", tmp_path / "build-b"
+    site_a, site_b = live_a / "lib/python3.13/site-packages", live_b / "lib/python3.13/site-packages"
+    site_a.mkdir(parents=True)
+    site_b.mkdir(parents=True)
+    with zipfile.ZipFile(wheels[0]) as zf:
+        names = set(zf.namelist())
+        record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
+        record_paths = {line.rsplit(",", 2)[0] for line in zf.read(record_name).decode().splitlines()}
+        for name, rel in zip(assets, rels, strict=True):
+            assert rel in names and rel in record_paths
+            assert zf.read(rel) == expected[name]
+        zf.extractall(site_a)
+        zf.extractall(site_b)
+
+    # Mutate build B so any leak from another build is caught; freeze build A and delete build A's live asset.
+    (site_b / "cc_unichat/dashboard/app.js").write_text("// OTHER_BUILD_B_SENTINEL\n")
+    (live_a / "bin").mkdir()
+    (live_a / "uv-receipt.toml").write_text("[tool]\n")
+    frozen = cli.freeze(live_a, tmp_path / "installs")
+    assert frozen is not None
+    frozen_site = frozen / "lib/python3.13/site-packages"
+    (site_a / "cc_unichat/dashboard/app.js").unlink()
+
+    probe = """
+import json, sys
+from pathlib import Path
+
+frozen_site, other_site, repo_root = (Path(sys.argv[i]).resolve() for i in (1, 2, 3))
+sys.path = [str(frozen_site)] + [p for p in sys.path if Path(p).resolve() not in (repo_root, other_site)]
+
+import cc_unichat.web as w
+
+assert Path(w.__file__).resolve().is_relative_to(frozen_site)
+assert w.BOARD.resolve().is_relative_to(frozen_site)
+assert not w.BOARD.resolve().is_relative_to(repo_root)
+assert not w.BOARD.resolve().is_relative_to(other_site)
+
+tok = "isolated-probe-token-99"
+for path, name in (
+    ("/", "index.html"),
+    ("/index.html", "index.html"),
+    ("/app.js", "app.js"),
+    ("/styles.css", "styles.css"),
+    ("/page-blocks.js", "page-blocks.js"),
+    ("/drive-summary.js", "drive-summary.js"),
+    ("/drive-summary.css", "drive-summary.css"),
+):
+    code, raw = w.served_board(path, tok)
+    head, _, body = raw.partition(b"\\r\\n\\r\\n")
+    assert code == 200 and b"Cache-Control: no-store" in head, (path, code)
+    assert b"OTHER_BUILD_B_SENTINEL" not in body
+    if name == "index.html":
+        assert tok.encode() in body and b"{{token}}" not in body
+    else:
+        assert tok.encode() not in body
+        assert body == (frozen_site / "cc_unichat/dashboard" / name).read_bytes()
+
+for bad in ("/applet-preview.js", "/../web.py", "/drive.schema.json"):
+    code, raw = w.served_board(bad, tok)
+    assert code == 404 and b"Cache-Control: no-store" in raw
+print("BOARD_WHEEL_OK")
+"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    ran = subprocess.run(
+        [sys.executable, "-P", "-c", probe, str(frozen_site), str(site_b), str(repo_root)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ran.stdout.strip() == "BOARD_WHEEL_OK"

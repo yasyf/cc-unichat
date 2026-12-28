@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="ccu-token" content="{{token}}">
+    <title>Private preview — one-drive dashboard</title>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="drive-summary.css" />
+    <script defer src="drive-summary.js"></script>
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <div class="preview-banner" role="region" aria-label="Preview notice">
+      <div class="container preview-banner-inner">
+        <svg
+          class="preview-icon"
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+          <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2" />
+        </svg>
+        <p class="preview-banner-text">Private preview — answers stay here</p>
+      </div>
+    </div>
+
+    <header class="drive-header">
+      <div class="container drive-header-inner">
+        <div class="drive-identity">
+          <div class="drive-title-row">
+            <h1 id="drive-name" class="drive-name">Loading drive…</h1>
+            <span id="drive-state" class="badge badge-secondary" hidden></span>
+            <span id="drive-waiting" class="badge badge-waiting" hidden></span>
+          </div>
+        </div>
+
+        <div class="drive-controls">
+          <div class="switcher-field">
+            <span id="switcher-label" class="switcher-label">Drive</span>
+            <div class="switcher-wrap">
+              <button
+                id="drive-switcher"
+                type="button"
+                class="drive-select switcher-trigger"
+                aria-labelledby="switcher-label drive-switcher-text"
+                aria-haspopup="true"
+                aria-expanded="false"
+                aria-controls="drive-switcher-menu"
+                disabled
+              >
+                <span id="drive-switcher-text" class="switcher-trigger-text">Loading…</span>
+                <svg
+                  class="switcher-chevron"
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+              </button>
+              <div
+                id="drive-switcher-menu"
+                class="switcher-menu"
+                role="region"
+                aria-label="Switch drive"
+                hidden
+              ></div>
+            </div>
+          </div>
+          <button
+            id="refresh-btn"
+            type="button"
+            class="btn btn-outline btn-sm"
+            aria-label="Refresh drive"
+          >
+            Refresh
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="workspace" class="container workspace">
+      <section
+        id="decision-panel"
+        class="panel decision-panel"
+        aria-label="Selected decision"
+      >
+        <div
+          id="status-banner"
+          class="status-banner"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></div>
+        <div id="decision-content" class="card decision-card">
+          <p class="muted-state">Loading drive…</p>
+        </div>
+      </section>
+
+      <aside id="rail" class="rail" aria-label="Waiting decisions and drive context">
+        <section
+          id="waiting-card"
+          class="card rail-card"
+          aria-labelledby="waiting-heading"
+        >
+          <div class="rail-header">
+            <h2 id="waiting-heading" class="rail-title">Waiting</h2>
+            <span id="waiting-count" class="badge badge-secondary">0</span>
+          </div>
+          <ul id="waiting-list" class="waiting-list"></ul>
+        </section>
+
+        <section
+          id="context-card"
+          class="card rail-card"
+          aria-labelledby="context-heading"
+          hidden
+        >
+          <div class="rail-header">
+            <h2 id="context-heading" class="rail-title">Drive summary</h2>
+            <span id="context-spend" class="context-spend" hidden></span>
+          </div>
+          <div id="context-body" class="context-body"></div>
+        </section>
+      </aside>
+    </main>
+  </body>
+</html>
