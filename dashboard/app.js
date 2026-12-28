@@ -24,8 +24,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
   const summaryMod = window.DriveSummary;
 
-  const AUTO_ADVANCE_GUARD_MS = 500;
-
   const state = {
     drives: [],
     drivesLoading: true,
@@ -38,55 +36,14 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     driveError: null,
     rowOrder: [],
     selectedDecisionId: null,
+    retainedAnswer: null,
     inFlightSubmit: null,
-    optionGuardDecisionId: null,
-    optionGuardUntil: 0,
-    optionGuardTimer: null,
     pendingRetry: null,
     notice: null,
     drivesListSeq: 0,
     driveFetchSeq: 0,
     driveAbort: null,
   };
-
-  function clearOptionGuard() {
-    if (state.optionGuardTimer !== null) {
-      clearTimeout(state.optionGuardTimer);
-      state.optionGuardTimer = null;
-    }
-    state.optionGuardDecisionId = null;
-    state.optionGuardUntil = 0;
-  }
-
-  function isOptionGuarded(decision) {
-    return Boolean(
-      decision &&
-        state.optionGuardDecisionId === decision.id &&
-        Date.now() < state.optionGuardUntil
-    );
-  }
-
-  function armOptionGuard(decisionId) {
-    clearOptionGuard();
-    if (!decisionId) return;
-    state.optionGuardDecisionId = decisionId;
-    state.optionGuardUntil = Date.now() + AUTO_ADVANCE_GUARD_MS;
-    state.optionGuardTimer = setTimeout(() => {
-      state.optionGuardTimer = null;
-      state.optionGuardDecisionId = null;
-      state.optionGuardUntil = 0;
-      const hadTitleFocus =
-        document.activeElement &&
-        document.activeElement.classList &&
-        document.activeElement.classList.contains("decision-title") &&
-        el.decisionContent.contains(document.activeElement);
-      renderDecisionCard();
-      if (hadTitleFocus) {
-        const nextTitle = el.decisionContent.querySelector(".decision-title");
-        if (nextTitle) nextTitle.focus({ preventScroll: true });
-      }
-    }, AUTO_ADVANCE_GUARD_MS);
-  }
 
   function focusDecisionTitle() {
     window.scrollTo(0, 0);
@@ -100,21 +57,20 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
   }
 
-  function finishSubmit(payload, refreshed = false) {
-    if (state.inFlightSubmit !== payload) return;
-    const advanced =
-      refreshed &&
-      state.selectedDriveId === payload.drive &&
-      state.selectedDecisionId &&
-      state.selectedDecisionId !== payload.id;
-    if (advanced) {
-      armOptionGuard(state.selectedDecisionId);
+  function scrollReceiptIntoView() {
+    const receipt = el.decisionContent.querySelector(".decision-receipt");
+    if (!receipt) return;
+    const rect = receipt.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (vh > 0 && (rect.top < 0 || rect.bottom > vh)) {
+      receipt.scrollIntoView({ block: "nearest" });
     }
+  }
+
+  function finishSubmit(payload) {
+    if (state.inFlightSubmit !== payload) return;
     state.inFlightSubmit = null;
     render();
-    if (advanced) {
-      focusDecisionTitle();
-    }
   }
 
   const dateTimeFormat = new Intl.DateTimeFormat("en-US", {
@@ -675,6 +631,55 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return { ordered, order: ordered.map((d) => d.id) };
   }
 
+  function normalizePastDecision(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const id = nonEmptyText(raw.id);
+    const answer = nonEmptyText(raw.answer);
+    if (!id || !answer) return null;
+    const answer_seq = isPositiveInt(raw.answer_seq) ? raw.answer_seq : null;
+    const undo_until =
+      typeof raw.undo_until === "number" && Number.isFinite(raw.undo_until) && raw.undo_until > 0
+        ? raw.undo_until
+        : null;
+    return { id, title: nonEmptyText(raw.title) || id, answer, answer_seq, undo_until };
+  }
+
+  function getRetainedAnswer() {
+    return state.retainedAnswer && state.retainedAnswer.drive === state.selectedDriveId
+      ? state.retainedAnswer
+      : null;
+  }
+
+  function canUndoRetained(retained) {
+    if (!retained || !isPositiveInt(retained.answer_seq)) return false;
+    if (retained.undo_until === undefined) return true;
+    return (
+      typeof retained.undo_until === "number" &&
+      Number.isFinite(retained.undo_until) &&
+      Date.now() / 1000 < retained.undo_until
+    );
+  }
+
+  function pickRecentUndoablePast(pastDecisions) {
+    if (!Array.isArray(pastDecisions) || pastDecisions.length === 0) return null;
+    const nowSec = Date.now() / 1000;
+    let best = null;
+    for (const entry of pastDecisions) {
+      if (
+        !entry ||
+        !isPositiveInt(entry.answer_seq) ||
+        typeof entry.undo_until !== "number" ||
+        nowSec >= entry.undo_until
+      ) {
+        continue;
+      }
+      if (!best || entry.answer_seq >= best.answer_seq) {
+        best = entry;
+      }
+    }
+    return best;
+  }
+
   function getSelectedDecision() {
     if (!state.driveData || !Array.isArray(state.driveData.decisions)) return null;
     return state.driveData.decisions.find((d) => d.id === state.selectedDecisionId) || null;
@@ -791,7 +796,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     state.driveLoading = true;
     state.rowOrder = [];
     state.selectedDecisionId = null;
-    clearOptionGuard();
+    state.retainedAnswer = null;
     state.pendingRetry = null;
     state.notice = null;
     render();
@@ -801,13 +806,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
   async function fetchDrive(
     driveId,
-    {
-      preserveOrder = true,
-      preserveScroll = true,
-      preserveNotice = false,
-      keepDecisionId = null,
-      scrollOnAdvance = false,
-    } = {}
+    { preserveOrder = true, preserveScroll = true, preserveNotice = false, keepDecisionId = null } = {}
   ) {
     if (!driveId) return;
 
@@ -830,7 +829,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       if (seq !== state.driveFetchSeq || driveId !== state.selectedDriveId) return;
       state.driveLoading = false;
       if (!preserveNotice) {
-        clearOptionGuard();
         state.pendingRetry = null;
         state.notice = null;
       }
@@ -842,7 +840,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     if (seq !== state.driveFetchSeq || driveId !== state.selectedDriveId) return;
     state.driveLoading = false;
     if (!preserveNotice) {
-      clearOptionGuard();
       state.pendingRetry = null;
       state.notice = null;
     }
@@ -858,16 +855,45 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
     const rawDecisions = Array.isArray(result.data.decisions) ? result.data.decisions : [];
     const { ordered, order } = stabilizeOrder(rawDecisions, preserveOrder ? state.rowOrder : []);
+    const hasPastList = Array.isArray(result.data.past_decisions);
+    const pastDecisions = hasPastList
+      ? result.data.past_decisions.map(normalizePastDecision).filter(Boolean)
+      : [];
     state.driveError = null;
-    state.driveData = { ...result.data, decisions: ordered };
+    state.driveData = { ...result.data, decisions: ordered, past_decisions: pastDecisions };
     state.rowOrder = order;
 
+    const retained =
+      state.retainedAnswer && state.retainedAnswer.drive === driveId ? state.retainedAnswer : null;
     const targetId = keepDecisionId || state.selectedDecisionId;
     const stillPresent = targetId ? ordered.find((d) => d.id === targetId) : null;
-    const stayedOnSameDecision = Boolean(stillPresent);
+    let stayedOnSameDecision = false;
 
-    if (stillPresent) {
+    if (retained) {
+      const reopened = ordered.find((d) => d.id === retained.id) || null;
+      if (reopened) {
+        state.retainedAnswer = null;
+        state.selectedDecisionId = reopened.id;
+        stayedOnSameDecision = true;
+      } else {
+        const pastMatch = hasPastList ? pastDecisions.find((p) => p.id === retained.id) || null : null;
+        if (pastMatch) {
+          state.retainedAnswer = {
+            ...retained,
+            title: pastMatch.title || retained.title,
+            label: pastMatch.answer || retained.label,
+            answer_seq: pastMatch.answer_seq ?? retained.answer_seq,
+            undo_until: pastMatch.undo_until,
+          };
+        } else if (hasPastList) {
+          state.retainedAnswer = { ...retained, undo_until: null };
+        }
+        state.selectedDecisionId = retained.id;
+        stayedOnSameDecision = true;
+      }
+    } else if (stillPresent) {
       state.selectedDecisionId = stillPresent.id;
+      stayedOnSameDecision = true;
       if (
         !preserveNotice &&
         prevDecision &&
@@ -881,16 +907,34 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           text: "This decision updated on refresh — review the latest choices before answering.",
         };
       }
-    } else {
+    } else if (ordered.length > 0) {
       state.selectedDecisionId = pickOldestKnownDecisionId(ordered);
+    } else {
+      const recentUndoable = pickRecentUndoablePast(pastDecisions);
+      if (recentUndoable) {
+        state.retainedAnswer = {
+          drive: driveId,
+          id: recentUndoable.id,
+          decision: { id: recentUndoable.id, title: recentUndoable.title },
+          title: recentUndoable.title,
+          label: recentUndoable.answer,
+          option_id: null,
+          answer_seq: recentUndoable.answer_seq,
+          undo_until: recentUndoable.undo_until,
+        };
+        state.selectedDecisionId = recentUndoable.id;
+      } else {
+        state.selectedDecisionId = null;
+      }
     }
 
     render();
 
     if (preserveScroll && stayedOnSameDecision) {
       window.scrollTo(0, prevScrollY);
-    } else if (scrollOnAdvance && !stayedOnSameDecision) {
-      focusDecisionTitle();
+      if (getRetainedAnswer()) {
+        scrollReceiptIntoView();
+      }
     }
   }
 
@@ -901,7 +945,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         preserveScroll: opts.preserveScroll !== false,
         preserveNotice: Boolean(opts.preserveNotice),
         keepDecisionId: opts.keepDecisionId || null,
-        scrollOnAdvance: Boolean(opts.scrollOnAdvance),
       }),
       loadDrivesList({ selectIfEmpty: false }),
     ]);
@@ -915,9 +958,15 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return token;
   }
 
+  function buildAuthJsonHeaders() {
+    const headers = { "Content-Type": "application/json" };
+    const token = readAnswerToken();
+    if (token) headers["X-CCU-Token"] = token;
+    return headers;
+  }
+
   async function submitAnswer(decision, option, existingRetry = null) {
     if (state.inFlightSubmit) return;
-    if (!existingRetry && isOptionGuarded(decision)) return;
 
     const boundOption = existingRetry ? null : normalizeOption(option);
     const driveId = state.selectedDriveId;
@@ -971,7 +1020,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         ? sourceDecision.title
         : payload.id;
 
-    clearOptionGuard();
     state.inFlightSubmit = payload;
     state.switcherOpen = false;
     state.showOlderDrives = false;
@@ -983,13 +1031,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     render();
 
     let result;
-    const answerHeaders = { "Content-Type": "application/json" };
-    const answerToken = readAnswerToken();
-    if (answerToken) answerHeaders["X-CCU-Token"] = answerToken;
     try {
       result = await fetchJson("/api/answers", {
         method: "POST",
-        headers: answerHeaders,
+        headers: buildAuthJsonHeaders(),
         body: JSON.stringify(payload),
       });
     } catch (_) {
@@ -1026,6 +1071,17 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
       if (ack) {
         state.pendingRetry = null;
+        state.retainedAnswer = {
+          drive: payload.drive,
+          id: payload.id,
+          decision: sourceDecision ? { ...sourceDecision } : { id: payload.id, title: question },
+          title: question,
+          label: serverLabel,
+          option_id: result.data.option_id,
+          answer_seq: result.data.receipt,
+          undo_until: undefined,
+        };
+        state.selectedDecisionId = payload.id;
         state.notice = {
           kind: "saved",
           text: `Saved privately for “${question}” — “${serverLabel}” (receipt #${result.data.receipt})`,
@@ -1034,12 +1090,16 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           label: serverLabel,
         };
         render();
+        scrollReceiptIntoView();
         await refreshCurrentDrive(payload.drive, {
           preserveNotice: true,
           preserveScroll: true,
-          scrollOnAdvance: true,
+          keepDecisionId: payload.id,
         });
-        finishSubmit(payload, true);
+        finishSubmit(payload);
+        if (state.selectedDriveId === payload.drive && getRetainedAnswer()?.id === payload.id) {
+          scrollReceiptIntoView();
+        }
         return;
       }
 
@@ -1068,7 +1128,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         preserveScroll: true,
         keepDecisionId: payload.id,
       });
-      finishSubmit(payload, true);
+      finishSubmit(payload);
       return;
     }
 
@@ -1083,7 +1143,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         preserveNotice: true,
         preserveScroll: true,
       });
-      finishSubmit(payload, true);
+      finishSubmit(payload);
       return;
     }
 
@@ -1103,6 +1163,174 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       text: `Server returned HTTP ${result.status} — private save not confirmed for “${pendingLabel}”. Retry uses the same request ID.`,
     };
     finishSubmit(payload);
+  }
+
+  async function submitUndo(retained) {
+    if (state.inFlightSubmit || !retained) return;
+    if (!isPositiveInt(retained.answer_seq) || !retained.drive || !retained.id) {
+      state.notice = {
+        kind: "error",
+        text: "Cannot undo this decision because its receipt sequence is missing.",
+      };
+      render();
+      return;
+    }
+
+    const payload = {
+      drive: retained.drive,
+      action: `undo:${retained.id}`,
+      answer_seq: retained.answer_seq,
+    };
+    const flight = {
+      undo: true,
+      drive: retained.drive,
+      id: retained.id,
+      answer_seq: retained.answer_seq,
+    };
+    const title = retained.title || retained.id;
+    const prevLabel = retained.label || "";
+
+    state.inFlightSubmit = flight;
+    state.switcherOpen = false;
+    state.showOlderDrives = false;
+    state.pendingRetry = null;
+    state.notice = {
+      kind: "pending",
+      text: `Undoing “${prevLabel || title}”…`,
+    };
+    render();
+
+    let result;
+    try {
+      result = await fetchJson("/act", {
+        method: "POST",
+        headers: buildAuthJsonHeaders(),
+        body: JSON.stringify(payload),
+      });
+    } catch (_) {
+      if (state.selectedDriveId !== flight.drive) {
+        finishSubmit(flight);
+        return;
+      }
+      state.notice = {
+        kind: "error",
+        text: `Could not confirm undo for “${title}”. Try again or refresh.`,
+      };
+      finishSubmit(flight);
+      return;
+    }
+
+    if (state.selectedDriveId !== flight.drive) {
+      finishSubmit(flight);
+      return;
+    }
+
+    if (result.status === 200) {
+      if (result.data && isPositiveInt(result.data.seq)) {
+        state.retainedAnswer = null;
+        state.notice = {
+          kind: "undone",
+          text: prevLabel
+            ? `Undid “${prevLabel}” for “${title}” — choose again.`
+            : `Undid answer for “${title}” — choose again.`,
+        };
+        render();
+        await refreshCurrentDrive(flight.drive, {
+          preserveNotice: true,
+          preserveScroll: false,
+          keepDecisionId: flight.id,
+        });
+        finishSubmit(flight);
+        if (state.selectedDriveId === flight.drive) {
+          focusDecisionTitle();
+        }
+        return;
+      }
+      state.notice = {
+        kind: "error",
+        text: `Undo acknowledgement was missing for “${title}”. Refresh and check the latest state.`,
+      };
+      finishSubmit(flight);
+      return;
+    }
+
+    if (result.status === 409) {
+      const d = result.data && typeof result.data === "object" ? result.data : {};
+      const wonAnswer = nonEmptyText(d.answer);
+      const wonSeq = isPositiveInt(d.answer_seq) ? d.answer_seq : null;
+      if (wonAnswer && wonSeq !== null) {
+        if (
+          state.retainedAnswer &&
+          state.retainedAnswer.drive === flight.drive &&
+          state.retainedAnswer.id === flight.id
+        ) {
+          state.retainedAnswer = { ...state.retainedAnswer, label: wonAnswer, answer_seq: wonSeq };
+        }
+        state.notice = {
+          kind: "conflict",
+          text: `Did not undo — “${title}” already has a newer answer (“${wonAnswer}”, receipt #${wonSeq}). Refreshed.`,
+        };
+      } else if (Object.prototype.hasOwnProperty.call(d, "answer") && d.answer === null) {
+        state.retainedAnswer = null;
+        state.notice = {
+          kind: "conflict",
+          text: `“${title}” was already reopened. Refreshed.`,
+        };
+      } else {
+        if (
+          state.retainedAnswer &&
+          state.retainedAnswer.drive === flight.drive &&
+          state.retainedAnswer.id === flight.id
+        ) {
+          state.retainedAnswer = { ...state.retainedAnswer, undo_until: null };
+        }
+        const errText = nonEmptyText(d.error);
+        state.notice = {
+          kind: "conflict",
+          text: errText
+            ? `Could not undo “${title}” (${errText}). Refreshed.`
+            : `Undo is no longer available for “${title}”. Refreshed.`,
+        };
+      }
+      render();
+      await refreshCurrentDrive(flight.drive, {
+        preserveNotice: true,
+        preserveScroll: true,
+        keepDecisionId: flight.id,
+      });
+      finishSubmit(flight);
+      return;
+    }
+
+    if (result.status === 401 || result.status === 403) {
+      state.notice = {
+        kind: "error",
+        text: "Undo was not authorized; answer unchanged.",
+      };
+      finishSubmit(flight);
+      return;
+    }
+
+    if (result.status >= 400 && result.status < 500) {
+      state.notice = {
+        kind: "error",
+        text: `Undo was rejected (HTTP ${result.status}). Drive refreshed.`,
+      };
+      render();
+      await refreshCurrentDrive(flight.drive, {
+        preserveNotice: true,
+        preserveScroll: true,
+        keepDecisionId: flight.id,
+      });
+      finishSubmit(flight);
+      return;
+    }
+
+    state.notice = {
+      kind: "error",
+      text: `Server returned HTTP ${result.status} — undo not confirmed for “${title}”. Try again or refresh.`,
+    };
+    finishSubmit(flight);
   }
 
   function buildSwitcherOption(drv, { isOlderTag = false } = {}) {
@@ -1405,7 +1633,8 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       return;
     }
 
-    const decision = getSelectedDecision();
+    const retained = getRetainedAnswer();
+    const decision = retained ? retained.decision : getSelectedDecision();
     if (!decision) {
       const box = document.createElement("div");
       box.className = "empty-state";
@@ -1426,37 +1655,40 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       return;
     }
 
-    const blockingCount = summaryMod
-      ? summaryMod.getBlockingCount(decision)
-      : isPositiveInt(decision.blocking)
-        ? decision.blocking
-        : 0;
-    const hasBlocking = blockingCount > 0;
-    const sinceLabel = formatSince(decision.since);
-    if (hasBlocking || sinceLabel) {
-      const meta = document.createElement("div");
-      meta.className = "decision-meta";
-      if (hasBlocking) {
-        const blk = document.createElement("span");
-        blk.className = "badge badge-blocking";
-        blk.textContent = `Waiting for this decision (${blockingCount})`;
-        meta.appendChild(blk);
+    if (!retained) {
+      const blockingCount = summaryMod
+        ? summaryMod.getBlockingCount(decision)
+        : isPositiveInt(decision.blocking)
+          ? decision.blocking
+          : 0;
+      const hasBlocking = blockingCount > 0;
+      const sinceLabel = formatSince(decision.since);
+      if (hasBlocking || sinceLabel) {
+        const meta = document.createElement("div");
+        meta.className = "decision-meta";
+        if (hasBlocking) {
+          const blk = document.createElement("span");
+          blk.className = "badge badge-blocking";
+          blk.textContent = `Waiting for this decision (${blockingCount})`;
+          meta.appendChild(blk);
+        }
+        if (sinceLabel) {
+          const timeEl = document.createElement("time");
+          timeEl.className = "decision-since";
+          timeEl.dateTime = formatSinceIso(decision.since);
+          timeEl.textContent = `Waiting since ${sinceLabel}`;
+          meta.appendChild(timeEl);
+        }
+        el.decisionContent.appendChild(meta);
       }
-      if (sinceLabel) {
-        const timeEl = document.createElement("time");
-        timeEl.className = "decision-since";
-        timeEl.dateTime = formatSinceIso(decision.since);
-        timeEl.textContent = `Waiting since ${sinceLabel}`;
-        meta.appendChild(timeEl);
-      }
-      el.decisionContent.appendChild(meta);
     }
 
     const title = document.createElement("h2");
     title.className = "decision-title";
     title.tabIndex = -1;
     title.textContent =
-      typeof decision.title === "string" && decision.title ? decision.title : decision.id;
+      (retained && retained.title) ||
+      (typeof decision.title === "string" && decision.title ? decision.title : decision.id);
     el.decisionContent.appendChild(title);
 
     const decisionLinks = decisionLinkMap(decision);
@@ -1522,7 +1754,61 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     const pickWrap = document.createElement("div");
     pickWrap.className = "decision-pick";
 
-    if (reason) {
+    if (retained) {
+      const receiptBox = document.createElement("div");
+      receiptBox.className = "decision-receipt";
+      receiptBox.dataset.decisionId = retained.id;
+      if (isPositiveInt(retained.answer_seq)) {
+        receiptBox.dataset.answerSeq = String(retained.answer_seq);
+      }
+      receiptBox.setAttribute("role", "status");
+
+      const copy = document.createElement("div");
+      copy.className = "decision-receipt-copy";
+
+      const badge = document.createElement("span");
+      badge.className = "badge badge-saved";
+      badge.textContent = "Answered";
+      copy.appendChild(badge);
+
+      const text = document.createElement("p");
+      text.className = "decision-receipt-text";
+      const answerEl = document.createElement("strong");
+      answerEl.className = "decision-receipt-label";
+      answerEl.textContent = retained.label;
+      text.appendChild(answerEl);
+      if (isPositiveInt(retained.answer_seq)) {
+        const seqEl = document.createElement("span");
+        seqEl.className = "decision-receipt-seq";
+        seqEl.textContent = ` (receipt #${retained.answer_seq})`;
+        text.appendChild(seqEl);
+      }
+      copy.appendChild(text);
+      receiptBox.appendChild(copy);
+
+      if (canUndoRetained(retained)) {
+        const undoBtn = document.createElement("button");
+        undoBtn.type = "button";
+        undoBtn.className = "btn btn-outline btn-sm decision-undo-btn";
+        undoBtn.dataset.undo = retained.id;
+        undoBtn.dataset.answerSeq = String(retained.answer_seq);
+        const undoingThis = Boolean(
+          state.inFlightSubmit &&
+            state.inFlightSubmit.undo &&
+            state.inFlightSubmit.drive === retained.drive &&
+            state.inFlightSubmit.id === retained.id
+        );
+        undoBtn.textContent = undoingThis ? "Undoing…" : "Undo";
+        if (undoingThis) undoBtn.dataset.pending = "true";
+        undoBtn.disabled = Boolean(state.inFlightSubmit);
+        undoBtn.addEventListener("click", () => submitUndo(retained));
+        receiptBox.appendChild(undoBtn);
+      }
+
+      pickWrap.appendChild(receiptBox);
+    }
+
+    if (!retained && reason) {
       const recBox = document.createElement("div");
       recBox.className = "decision-recommendation";
       const recHeader = document.createElement("div");
@@ -1544,12 +1830,12 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       pickWrap.appendChild(recBox);
     }
 
-    if (options.length === 0) {
+    if (!retained && options.length === 0) {
       const p = document.createElement("p");
       p.className = "muted-state";
       p.textContent = "No answer options are available for this decision.";
       pickWrap.appendChild(p);
-    } else {
+    } else if (!retained) {
       const section = document.createElement("div");
       section.className = "options-section";
 
@@ -1573,10 +1859,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       );
       const submittingThis = Boolean(
         state.inFlightSubmit &&
+          !state.inFlightSubmit.undo &&
           state.inFlightSubmit.drive === state.selectedDriveId &&
           state.inFlightSubmit.id === decision.id
       );
-      const guarded = isOptionGuarded(decision);
 
       for (let idx = 0; idx < options.length; idx += 1) {
         const option = options[idx];
@@ -1607,7 +1893,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           btn.dataset.pending = "true";
         }
 
-        btn.disabled = Boolean(state.inFlightSubmit) || lockedForRetry || guarded;
+        btn.disabled = Boolean(state.inFlightSubmit) || lockedForRetry;
 
         const labelSpan = document.createElement("span");
         labelSpan.className = "option-label";
@@ -1820,7 +2106,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       item.type = "button";
       item.className = "waiting-item";
       item.dataset.decisionId = dec.id;
-      const isSelected = dec.id === state.selectedDecisionId;
+      const isSelected = !getRetainedAnswer() && dec.id === state.selectedDecisionId;
       if (isSelected) {
         item.setAttribute("aria-current", "true");
       }
@@ -1857,11 +2143,11 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
       item.addEventListener("click", () => {
         if (state.inFlightSubmit) return;
-        if (dec.id === state.selectedDecisionId) {
+        if (!getRetainedAnswer() && dec.id === state.selectedDecisionId) {
           focusDecisionTitle();
           return;
         }
-        clearOptionGuard();
+        state.retainedAnswer = null;
         state.selectedDecisionId = dec.id;
         state.pendingRetry = null;
         state.notice = null;
@@ -1929,7 +2215,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
   el.refreshBtn.addEventListener("click", () => {
     if (state.inFlightSubmit) return;
-    clearOptionGuard();
     state.switcherOpen = false;
     state.showOlderDrives = false;
     if (!state.selectedDriveId) {

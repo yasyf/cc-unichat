@@ -1155,22 +1155,17 @@ def _box_in_viewport(box: dict[str, float] | None, viewport_height: int) -> bool
     return box is not None and box["y"] >= 0 and box["y"] + box["height"] <= viewport_height
 
 
-def _assert_receipt_and_next_state_in_view(page: Page, viewport_height: int) -> str:
-    assert page.evaluate("window.scrollY") == 0, "Saved receipt view must return to top of viewport"
-    banner_box = page.locator("#status-banner[data-kind='saved']").bounding_box()
-    assert _box_in_viewport(banner_box, viewport_height), f"Saved receipt out of view: {banner_box}"
-    next_title = page.locator("#decision-content .decision-title:not(.approval-title)")
-    if next_title.count() > 0:
-        title_box = next_title.first.bounding_box()
-        assert _box_in_viewport(title_box, viewport_height), f"Next decision title out of view: {title_box}"
-        return "next_decision"
-    empty_title = page.locator("#decision-content .empty-state .state-title")
-    assert empty_title.count() > 0 and "No decisions waiting" in empty_title.first.inner_text(), (
-        "Expected either next decision title or final-question empty state after answer"
+def _assert_retained_receipt_in_view(page: Page, viewport_height: int, title: str) -> str:
+    retained_title = page.locator("#decision-content .decision-title:not(.approval-title)")
+    assert retained_title.count() > 0 and retained_title.first.inner_text().strip() == title, (
+        f"Expected answered card to stay in place with title {title!r}"
     )
-    empty_box = empty_title.first.bounding_box()
-    assert _box_in_viewport(empty_box, viewport_height), f"Final-question empty state out of view: {empty_box}"
-    return "empty_state"
+    assert page.locator("#decision-content .options-section .option-btn").count() == 0, (
+        "Answered card must replace option buttons with receipt"
+    )
+    receipt_box = page.locator("#decision-content .decision-receipt").bounding_box()
+    assert _box_in_viewport(receipt_box, viewport_height), f"Retained card receipt out of view: {receipt_box}"
+    return "retained_card"
 
 
 def pick_native_decision(
@@ -1213,14 +1208,16 @@ def pick_native_decision(
     assert response.status == 200, f"Native answer POST returned HTTP {response.status}"
     resp_body = response.json()
 
+    receipt_el = page.locator("#decision-content .decision-receipt")
+    receipt_el.wait_for(state="visible", timeout=timeout_ms)
     banner = page.locator("#status-banner[data-kind='saved']")
     banner.wait_for(state="visible", timeout=timeout_ms)
     pick_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     viewport = page.viewport_size
     next_state = (
-        _assert_receipt_and_next_state_in_view(page, int(viewport["height"]))
+        _assert_retained_receipt_in_view(page, int(viewport["height"]), title)
         if viewport and "height" in viewport
-        else "unknown"
+        else "retained_card"
     )
 
     request_id = req_body.get("request_id")
@@ -1233,6 +1230,11 @@ def pick_native_decision(
     assert isinstance(server_label, str) and server_label.strip(), f"Missing server-returned label: {resp_body}"
     receipt_num = resp_body.get("receipt")
     assert isinstance(receipt_num, int) and not isinstance(receipt_num, bool), resp_body
+    receipt_text = receipt_el.inner_text().strip()
+    receipt_matches_label = server_label in receipt_text
+    receipt_matches_seq = f"receipt #{receipt_num}" in receipt_text
+    assert receipt_matches_label and receipt_matches_seq, (receipt_text, server_label, receipt_num)
+    undo_visible = page.locator("#decision-content .decision-receipt .decision-undo-btn").count() > 0
     banner_text = banner.inner_text().strip()
     matches_title = bool(title and title in banner_text)
     matches_label = server_label in banner_text
@@ -1250,7 +1252,11 @@ def pick_native_decision(
         "receipt": receipt_num,
         "saved": True,
         "next_state": next_state,
-        "visible_receipt": banner_text,
+        "card_retained": True,
+        "undo_visible": undo_visible,
+        "visible_receipt": receipt_text,
+        "receipt_matches_label": receipt_matches_label,
+        "receipt_matches_seq": receipt_matches_seq,
         "banner_visible": True,
         "banner_matches_title": matches_title,
         "banner_matches_label": matches_label,

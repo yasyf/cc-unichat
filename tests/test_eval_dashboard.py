@@ -185,13 +185,16 @@ def test_reusable_id_pick_final_empty_state_and_approval_correlate_without_token
     with pytest.raises(ValueError, match="non-loopback"):
         ev._require_loopback_page(SimpleNamespace(url="https://example.com/#/drives/ask-1"))
 
-    # Native pick uses opaque option_id, correlates POST/200 option_id + server label, and accepts final empty state
+    # Native pick uses opaque option_id, correlates POST/200 option_id + server label, and verifies retained receipt
     title_loc = FakeLocator("Ship receipt?")
-    empty_loc = FakeLocator("No decisions waiting", count=0)
+    receipt_loc = FakeLocator("Answered Authoritative stored label (receipt #7)", count=0)
+    undo_loc = FakeLocator("Undo", count=0)
+    opt_btns_loc = FakeLocator("Stale button text", count=1)
 
-    def _finish_final_question() -> None:
-        title_loc._count = 0
-        empty_loc._count = 1
+    def _retain_answered_card() -> None:
+        opt_btns_loc._count = 0
+        receipt_loc._count = 1
+        undo_loc._count = 1
 
     opt_id = "opt-9f2a1c4b8e"
     ans_req = SimpleNamespace(
@@ -223,11 +226,13 @@ def test_reusable_id_pick_final_empty_state_and_approval_correlate_without_token
         "http://127.0.0.1:41330/#/drives/applet-eval",
         {
             "#decision-content .decision-title:not(.approval-title)": title_loc,
-            "#decision-content .empty-state .state-title": empty_loc,
+            "#decision-content .decision-receipt": receipt_loc,
+            "#decision-content .decision-receipt .decision-undo-btn": undo_loc,
+            "#decision-content .options-section .option-btn": opt_btns_loc,
             f'.options-section .option-btn[data-option-id="{opt_id}"]': FakeLocator(
                 "Stale button text",
                 {"data-option-id": opt_id, "data-choice": "Stale button text"},
-                on_click=_finish_final_question,
+                on_click=_retain_answered_card,
             ),
             "#status-banner[data-kind='saved']": FakeLocator(
                 "Saved privately for “Ship receipt?” — “Authoritative stored label” (receipt #7)"
@@ -238,7 +243,9 @@ def test_reusable_id_pick_final_empty_state_and_approval_correlate_without_token
     pick_res = ev.pick_native_decision(pick_page, option_id=opt_id)
     assert pick_res["option_id"] == opt_id and pick_res["request_id"] == "req-pick-1"
     assert pick_res["label"] == "Authoritative stored label"
-    assert pick_res["next_state"] == "empty_state"
+    assert pick_res["next_state"] == "retained_card"
+    assert pick_res["card_retained"] is True and pick_res["undo_visible"] is True
+    assert pick_res["receipt_matches_label"] is True and pick_res["receipt_matches_seq"] is True
     assert pick_res["receipt"] == 7 and "Authoritative stored label" in pick_res["visible_receipt"]
     assert secret_token not in json.dumps(pick_res) and "token" not in json.dumps(pick_res).lower()
 
@@ -259,6 +266,10 @@ def test_reusable_id_pick_final_empty_state_and_approval_correlate_without_token
         "http://127.0.0.1:41330/#/drives/applet-eval",
         {
             "#decision-content .decision-title:not(.approval-title)": FakeLocator("Ship receipt?"),
+            "#decision-content .decision-receipt": FakeLocator(
+                "Answered Authoritative stored label (receipt #8)"
+            ),
+            "#decision-content .options-section .option-btn": FakeLocator(count=0),
             f'.options-section .option-btn[data-option-id="{opt_id}"]': FakeLocator(
                 "Update in place", {"data-option-id": opt_id}
             ),

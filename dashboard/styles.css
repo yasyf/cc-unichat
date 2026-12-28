@@ -452,6 +452,12 @@ body {
   color: var(--rec-fg);
 }
 
+.badge-saved {
+  background: var(--saved-bg);
+  border-color: var(--saved-border);
+  color: var(--saved-fg);
+}
+
 /* Workspace layout: phone-first (decision foremost), desktop 2-column */
 .workspace {
   display: grid;
@@ -490,7 +496,8 @@ body {
   overflow-wrap: anywhere;
 }
 
-.status-banner[data-kind="pending"] {
+.status-banner[data-kind="pending"],
+.status-banner[data-kind="undone"] {
   background: var(--secondary);
   border-color: var(--input);
   color: var(--foreground);
@@ -691,6 +698,46 @@ body {
     color: var(--foreground);
     overflow-wrap: anywhere;
   }
+}
+
+.decision-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--saved-border);
+  border-radius: var(--radius-lg);
+  background: var(--saved-bg);
+  color: var(--saved-fg);
+  scroll-margin-block: 1rem;
+}
+
+.decision-receipt-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.decision-receipt-text {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.decision-receipt-seq {
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-undo-btn {
+  flex-shrink: 0;
 }
 
 .decision-recommendation {
