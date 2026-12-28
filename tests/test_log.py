@@ -2059,13 +2059,14 @@ def _seed_two_drive_legacy(path: Path) -> tuple[Log, dict[str, Any]]:
     ]
     heard0 = Heard(id="heard:f0", wait=None, kind="owner.said", at=99.0)
     legacy = Log(path)
-    base = State(defects=MappingProxyType({"x:Err": 2})).put(shared, solo, ask10, ask11, ask20, *works, *runs, heard0)
+    base = State().put(shared, solo, ask10, ask11, ask20, *works, *runs, heard0)
     sent = {"lane-shared": ("run-30", {"brief": "shared brief"}), "lane-solo": ("run-10", {"brief": "solo brief"})}
     legacy.persist(State(), base, sent, full=True)
     state, _ = legacy.append(base, 100.0, "ruling", "deploys", {"words": "global rule"})
     state, _ = legacy.append(state, 101.0, "ask.deliverable", "ask-10", {"deliverable": "d10"})
     state, _ = legacy.append(state, 102.0, "ask.deliverable", "ask-20", {"deliverable": "d20"})
-    legacy.append(state, 103.0, "budget.configured", BUDGET, cfg)
+    state, _ = legacy.append(state, 103.0, "budget.configured", BUDGET, cfg)
+    legacy.persist(state, replace(state, defects=MappingProxyType({"x:Err": 2})), {}, full=False)
     legacy.db.execute("insert into outbox values ('2.0', 'post', '{\"about\": \"ask-10\"}')")
     legacy.db.execute("insert into outbox values ('3.0', 'post', '{\"about\": \"ask-20\"}')")
     legacy.enqueue("tap", "ask-10", {"frame": "f1"})
