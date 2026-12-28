@@ -722,7 +722,7 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.option("--json", "raw", is_flag=True, help="Print raw JSON instead of the live summary.")
 @click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
 def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
-    """Print what waits on someone and a count of quiet work, or one subject as JSON."""
+    """Print waiting work, or one subject as JSON."""
     if subject or listed or raw:
         send("show", subject, list=listed, **({"json": True} if raw else {}))
     else:
