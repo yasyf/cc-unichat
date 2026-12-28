@@ -2702,7 +2702,13 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         ask_b = next(a.id for a in legacy_daemon.state.of(Ask) if a.id != ask_a)
         legacy_daemon.submit("task", ask_b, {"brief": "remote work", "role": "builder"})
         rem_run = next(r.id for r in legacy_daemon.state.live(Run) if r.role == "builder")
-        legacy_daemon.submit("run.started", rem_run, {"host": "bx-rem", "workspace": "ws-beta", "stream": str(tmp_path / "rem.jsonl"), "pid": 2})
+        rem_start_id = next(eid for eid, e in legacy_daemon.log.pending("run.start") if e.data["run"] == rem_run)
+        legacy_daemon.submit(
+            "run.started",
+            rem_run,
+            {"host": "bx-rem", "workspace": "ws-beta", "stream": str(tmp_path / "rem.jsonl"), "pid": 2},
+            done=rem_start_id,
+        )
 
         for t in list(legacy_daemon.running):
             t.cancel()
@@ -2780,7 +2786,7 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
 
             # 3c. Remote pre-transfer worker POST /ccu WITHOUT drive (authenticated by Tailscale node).
             c_rem, _, b_rem = await http_post_full(tport, "/ccu", {"kind": "show", "subject": rem_run}, None, origin="")
-            assert c_rem == 200 and json.loads(b_rem)["workspace"] == "ws-beta"
+            assert c_rem == 200 and json.loads(b_rem)["workspace"] == "ws-beta", (c_rem, b_rem)
             # Conflicting explicit drive on remote /ccu is refused 403.
             assert (await http_post_full(tport, "/ccu", {"drive": ask_a, "kind": "show", "subject": rem_run}, None, origin=""))[0] == 403
 
