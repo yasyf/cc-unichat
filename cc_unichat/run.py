@@ -1283,10 +1283,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     write_step(stream, str(found.get("pid") or ""), 0)
                     WATCHER.fresh.add((head["host"], head["step"]))
                 else:
-                    base_env = {"CCU_RUN": data["run"], "HOOKS_CCU_RUN": data["run"]} | (
-                        {"CCU_URL": effects.URL} if effects.URL else {}
-                    )
-                    extra = base_env | identities()[1]
+                    extra = dict.fromkeys(("CCU_RUN", "HOOKS_CCU_RUN"), data["run"]) | identities()[1]
+                    extra |= {"CCU_URL": effects.URL} if effects.URL else {}
                     pi_env, env_file = {}, ""
                     if is_pi:
                         secrets = await pi_secrets(role, profile, picked, task_model=task_model)
