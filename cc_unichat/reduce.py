@@ -1354,15 +1354,32 @@ def stop_task(state: State, event: Event) -> Result:
     return state, [*effects, *ce, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
-def reads_mail(run: Run) -> bool:
-    return bool(hosts.PROFILES["role"].get(run.role, {}).get("plugin")) and hosts.local(run)
+def pi_steerable(run: Run) -> bool:
+    live = run.open and run.held is None and run.stream is not None
+    return live and run.role not in ("owner", "judge") and run.driver == pi.DRIVER and hosts.local(run)
+
+
+def reads_mail(run: Run, task: Task | None = None) -> bool:
+    if pi_steerable(run):
+        return True
+    prof = hosts.PROFILES["role"].get(run.role, {})
+    if run.driver == pi.DRIVER or not (prof.get("plugin") and hosts.local(run)):
+        return False
+    return run.stream is not None or not pi.is_pi(run.role, prof, task_model=task.model if task else None)
+
+
+def can_steer(state: State, run: Run) -> bool:
+    if run.role == "owner":
+        return isinstance(ln := state.subjects.get(run.lane), Lane) and ln.stopped is None and resident_lane(ln, run)
+    t = state.subjects.get(run.about)
+    return pi_steerable(run) and not task_stopped(state, run) and isinstance(t, Task) and t.role != "parent"
 
 
 def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
         return f"{subject} is not an open task"
     runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id)
-    if t.role == "parent" or any(reads_mail(r) for r in runs):
+    if t.role == "parent" or any(reads_mail(r, t) for r in runs):
         return None
     return f"{subject} has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
 
@@ -1373,7 +1390,7 @@ RULES["task.answered"] = answer_rule
 @on("task.answered")
 def answer_task(state: State, event: Event) -> Result:
     if (task := state[event.subject]).role != "parent":
-        run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r))
+        run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r, task))
         return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
     state = state.put(replace(task, wait=None, outcome="answered", why=event.data["text"]))
     state, more = schedule(state, event)
@@ -1740,9 +1757,7 @@ def steer_live(before: State, state: State, event: Event, effects: list[Effect])
     steered = {e.data["run"] for e in effects if e.kind == "run.steer"}
     extra: list[Effect] = []
     for r in state.live(Run):
-        if r.role != "owner" or r.stream is None or r.id in steered or r.lane not in state.subjects:
-            continue
-        if not resident_lane(state[r.lane], r):
+        if r.stream is None or r.id in steered or not can_steer(state, r):
             continue
         prev = before.subjects.get(r.id)
         if isinstance(prev, Run) and prev.stream is None and len(r.inbox) > r.read:
