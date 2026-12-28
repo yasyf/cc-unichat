@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+
+import pytest
 
 
 def _load_eval() -> ModuleType:
@@ -76,3 +79,125 @@ def test_eval_dashboard_fixture_usage_transfer_and_goal_summary(tmp_path: Path) 
     assert summary["phone"]["warm"]["median_useful_paint_ms"] == 92.0
     assert summary["phone"]["warm"]["meets_warm_goal"] is True
     assert ev.UNVERIFIED_DELIVERY["status"] == "unverified" and ev.UNVERIFIED_DELIVERY["verified"] is False
+
+
+def test_reusable_pick_and_approval_steps_correlate_without_tokens() -> None:
+    ev = _load_eval()
+    secret_token = "synthetic-secret-token-never-returned"
+
+    class FakeLocator:
+        def __init__(self, text: str = "", attrs: dict[str, str] | None = None, count: int = 1, on_click=None) -> None:
+            self._text, self._attrs, self._count, self._on_click = text, attrs or {}, count, on_click
+
+        @property
+        def first(self) -> FakeLocator:
+            return self
+
+        def wait_for(self, **_kwargs) -> None:
+            return None
+
+        def scroll_into_view_if_needed(self) -> None:
+            return None
+
+        def click(self) -> None:
+            if self._on_click:
+                self._on_click()
+
+        def inner_text(self) -> str:
+            return self._text
+
+        def get_attribute(self, name: str) -> str | None:
+            return self._attrs.get(name)
+
+        def count(self) -> int:
+            return self._count
+
+        def filter(self, **_kwargs) -> FakeLocator:
+            return self
+
+    class FakePage:
+        def __init__(self, url: str, locators: dict[str, FakeLocator], response: SimpleNamespace) -> None:
+            self.url = url
+            self.viewport_size = {"width": 1280, "height": 800}
+            self._locators = locators
+            self._response = response
+
+        def locator(self, selector: str) -> FakeLocator:
+            return self._locators[selector]
+
+        @contextmanager
+        def expect_response(self, predicate, **_kwargs):
+            assert predicate(self._response)
+            yield SimpleNamespace(value=self._response)
+
+    with pytest.raises(ValueError, match="non-loopback"):
+        ev._require_loopback_page(SimpleNamespace(url="https://example.com/#/drives/ask-1"))
+
+    # Native pick step returns selected choice, actual request_id, and visible receipt
+    ans_req = SimpleNamespace(
+        method="POST",
+        post_data=json.dumps(
+            {
+                "drive": "applet-eval",
+                "id": "d-1",
+                "revision": "rev-1",
+                "choice": "Update in place",
+                "request_id": "req-pick-1",
+            }
+        ),
+        headers={},
+    )
+    ans_resp = SimpleNamespace(
+        url="http://127.0.0.1:41330/api/answers",
+        status=200,
+        request=ans_req,
+        json=lambda: {"saved": True, "private": True, "receipt": 7},
+    )
+    pick_page = FakePage(
+        "http://127.0.0.1:41330/#/drives/applet-eval",
+        {
+            "#decision-content .decision-title:not(.approval-title)": FakeLocator("Ship receipt?"),
+            '.options-section .option-btn[data-choice="Update in place"]': FakeLocator(
+                "Update in place", {"data-choice": "Update in place"}
+            ),
+            "#status-banner[data-kind='saved']": FakeLocator("Saved Ship receipt? — Update in place (receipt #7)"),
+        },
+        ans_resp,
+    )
+    fake_cd = SimpleNamespace(_assert_top_and_receipt_in_view=lambda *_a: None)
+    pick_res = ev.pick_native_decision(pick_page, choice="Update in place", check_dashboard=fake_cd)
+    assert pick_res["choice"] == "Update in place" and pick_res["request_id"] == "req-pick-1"
+    assert pick_res["receipt"] == 7 and "receipt #7" in pick_res["visible_receipt"]
+
+    # Invented PR approval step returns head, actual request_id, and visible receipt, never tokens
+    head = "0123456789abcdef0123456789abcdef01234567"
+    app_btn = FakeLocator("Approve")
+
+    def _remove_btn() -> None:
+        app_btn._count = 0
+
+    app_btn._on_click = _remove_btn
+    app_req = SimpleNamespace(
+        method="POST",
+        post_data=json.dumps({"action": "approve", "head": head, "request_id": "req-approve-1"}),
+        headers={"x-ccu-token": secret_token},
+    )
+    app_resp = SimpleNamespace(
+        url="http://127.0.0.1:41330/api/drives/ask-1001/lanes/approve-lane/approval?id=acme%2Fwidgets%237%400123456",
+        status=200,
+        request=app_req,
+        json=lambda: {"request_id": "req-approve-1", "head": head, "action": "approve", "approved": True},
+    )
+    app_page = FakePage(
+        "http://127.0.0.1:41330/#/drives/ask-1001/lanes/approve-lane/approval?id=acme%2Fwidgets%237%400123456",
+        {
+            ".approval-title": FakeLocator("Rename synthetic widget flag"),
+            ".approval-approve": app_btn,
+            ".approval-title ~ [role=status]": FakeLocator("Approved head 0123456789ab."),
+        },
+        app_resp,
+    )
+    app_res = ev.approve_pr_on_page(app_page, expected_head=head)
+    assert app_res["head"] == head and app_res["request_id"] == "req-approve-1"
+    assert app_res["visible_receipt"] == "Approved head 0123456789ab."
+    assert secret_token not in json.dumps(app_res) and "token" not in json.dumps(app_res).lower()

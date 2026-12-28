@@ -10,6 +10,10 @@ Example commands (isolated disposable loopback only, no live sends):
   uv run --with playwright python scripts/eval_dashboard.py --samples 5 --out /tmp/dashboard-eval.json
   uv run --with playwright python scripts/eval_dashboard.py \\
     --card /tmp/local/card.json --page /tmp/local/page.json --usage /tmp/local/usage.json
+
+Reusable browser steps for an already-open isolated loopback Playwright Page (no timing, no tokens returned):
+  pick_native_decision(page, *, choice=None, timeout_ms=5000, check_dashboard=None) -> dict
+  approve_pr_on_page(page, *, expected_head=None, timeout_ms=5000) -> dict
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import time
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, CDPSession, Page
@@ -625,12 +630,156 @@ def _measure_drive_click(
     return sample, None
 
 
+LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+
+def _require_loopback_page(page: Page) -> str:
+    parsed = urlsplit(str(getattr(page, "url", "") or ""))
+    if parsed.scheme != "http" or parsed.hostname not in LOOPBACK_HOSTS:
+        raise ValueError(f"Refusing non-loopback target: {parsed.scheme}://{parsed.hostname or ''}")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def pick_native_decision(
+    page: Page,
+    *,
+    choice: str | None = None,
+    timeout_ms: int = 5000,
+    check_dashboard: ModuleType | None = None,
+) -> dict[str, Any]:
+    """Click one native option on an isolated loopback decision page and correlate request_id + visible receipt."""
+    _require_loopback_page(page)
+    cd = check_dashboard or _load_check_dashboard()
+    title_el = page.locator("#decision-content .decision-title:not(.approval-title)")
+    title_el.wait_for(state="visible", timeout=timeout_ms)
+    title = title_el.inner_text().strip()
+
+    if choice is not None:
+        pick_btn = page.locator(f".options-section .option-btn[data-choice={json.dumps(choice)}]")
+    else:
+        rec = page.locator(".options-section .option-btn[data-recommended='true']:not([disabled])")
+        pick_btn = rec.first if rec.count() > 0 else page.locator(".options-section .option-btn:not([disabled])").first
+    pick_btn.wait_for(state="visible", timeout=timeout_ms)
+    selected_choice = pick_btn.get_attribute("data-choice") or pick_btn.inner_text().strip()
+    pick_btn.scroll_into_view_if_needed()
+
+    t0 = time.perf_counter()
+    with page.expect_response(
+        lambda r: r.request.method == "POST" and urlsplit(r.url).path == "/api/answers",
+        timeout=timeout_ms,
+    ) as resp_info:
+        pick_btn.click()
+    response = resp_info.value
+    req_body = json.loads(response.request.post_data or "{}")
+    assert response.status == 200, f"Native answer POST returned HTTP {response.status}"
+    resp_body = response.json()
+
+    banner = page.locator("#status-banner[data-kind='saved']")
+    banner.wait_for(state="visible", timeout=timeout_ms)
+    pick_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    viewport = page.viewport_size
+    if viewport and "height" in viewport:
+        cd._assert_top_and_receipt_in_view(page, int(viewport["height"]))
+
+    request_id = req_body.get("request_id")
+    assert isinstance(request_id, str) and request_id, f"Missing request_id in answer request: {req_body}"
+    assert req_body.get("choice") == selected_choice, (req_body.get("choice"), selected_choice)
+    assert resp_body.get("saved") is True, resp_body
+    receipt_num = resp_body.get("receipt")
+    banner_text = banner.inner_text().strip()
+    matches_title = bool(title and title in banner_text)
+    matches_choice = selected_choice in banner_text
+    matches_receipt = receipt_num is not None and f"receipt #{receipt_num}" in banner_text
+    assert matches_title and matches_choice and matches_receipt, (banner_text, title, selected_choice, receipt_num)
+    return {
+        "verified": True,
+        "drive": req_body.get("drive"),
+        "decision_id": req_body.get("id"),
+        "title": title,
+        "revision": req_body.get("revision"),
+        "choice": selected_choice,
+        "request_id": request_id,
+        "receipt": receipt_num,
+        "saved": True,
+        "visible_receipt": banner_text,
+        "banner_visible": True,
+        "banner_matches_title": matches_title,
+        "banner_matches_choice": matches_choice,
+        "banner_matches_receipt": matches_receipt,
+        "pick_to_receipt_ms": pick_ms,
+    }
+
+
+def approve_pr_on_page(
+    page: Page,
+    *,
+    expected_head: str | None = None,
+    timeout_ms: int = 5000,
+) -> dict[str, Any]:
+    """Click Approve on an isolated loopback approval page and correlate head, request_id, and visible receipt."""
+    _require_loopback_page(page)
+    title_el = page.locator(".approval-title")
+    title_el.wait_for(state="visible", timeout=timeout_ms)
+    title = title_el.inner_text().strip()
+    approve_btn = page.locator(".approval-approve")
+    approve_btn.wait_for(state="visible", timeout=timeout_ms)
+    status_el = page.locator(".approval-title ~ [role=status]")
+
+    t0 = time.perf_counter()
+    with page.expect_response(
+        lambda r: (
+            r.request.method == "POST"
+            and urlsplit(r.url).path.startswith("/api/drives/")
+            and urlsplit(r.url).path.endswith("/approval")
+        ),
+        timeout=timeout_ms,
+    ) as resp_info:
+        approve_btn.click()
+    response = resp_info.value
+    req_body = json.loads(response.request.post_data or "{}")
+    assert response.status == 200, f"Approval POST returned HTTP {response.status}"
+    resp_body = response.json()
+
+    action = req_body.get("action")
+    head = req_body.get("head")
+    request_id = req_body.get("request_id")
+    assert action == "approve" and isinstance(head, str) and head and isinstance(request_id, str) and request_id, (
+        req_body
+    )
+    if expected_head is not None:
+        assert head == expected_head, (head, expected_head)
+    assert (
+        resp_body.get("approved") is True
+        and resp_body.get("action") == "approve"
+        and resp_body.get("request_id") == request_id
+        and resp_body.get("head") == head
+    ), resp_body
+
+    expected_status = f"Approved head {head[:12]}."
+    status_el.filter(has_text=expected_status).wait_for(state="visible", timeout=timeout_ms)
+    approve_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    removed = approve_btn.count() == 0
+    assert removed, "Approve button should be removed after confirmed receipt"
+    visible_receipt = status_el.inner_text().strip()
+    return {
+        "verified": True,
+        "title": title,
+        "action": "approve",
+        "head": head,
+        "request_id": request_id,
+        "approved": True,
+        "visible_receipt": visible_receipt,
+        "status_matches_head": expected_status in visible_receipt,
+        "approve_button_removed": removed,
+        "approve_to_receipt_ms": approve_ms,
+    }
+
+
 def _verify_trial_and_native_receipt(
     page: Page,
     cd: ModuleType,
     store: object,
     decision: dict[str, Any],
-    viewport_height: int,
 ) -> dict[str, Any]:
     calls: list[dict[str, str]] = getattr(store, "calls")
     calls_before = len(calls)
@@ -643,35 +792,19 @@ def _verify_trial_and_native_receipt(
     assert trial_no_submit, f"Trial control must never submit an answer: {calls}"
 
     choice = decision.get("recommended") or decision["options"][0]
-    pick_btn = page.locator(f".options-section .option-btn[data-choice={json.dumps(choice)}]")
-    pick_btn.scroll_into_view_if_needed()
-    t0 = time.perf_counter()
-    pick_btn.click()
-    banner = page.locator("#status-banner[data-kind='saved']")
-    banner.wait_for(state="visible", timeout=5000)
-    pick_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    cd._assert_top_and_receipt_in_view(page, viewport_height)
-
+    picked = pick_native_decision(page, choice=choice, check_dashboard=cd)
     assert len(calls) == calls_before + 1, f"Expected one native answer POST, got {calls}"
     call = calls[-1]
-    assert call["drive"] == "applet-eval" and call["id"] == decision["id"] and call["choice"] == choice, call
-    receipt_num = int(getattr(store, "seq"))
-    banner_text = banner.inner_text()
-    matches_title = decision["title"] in banner_text
-    matches_choice = choice in banner_text
-    matches_receipt = f"receipt #{receipt_num}" in banner_text
-    assert matches_title and matches_choice and matches_receipt, (banner_text, decision["title"], choice, receipt_num)
-    return {
-        "verified": True,
-        "choice": choice,
-        "receipt": receipt_num,
-        "banner_visible": True,
-        "banner_matches_title": matches_title,
-        "banner_matches_choice": matches_choice,
-        "banner_matches_receipt": matches_receipt,
+    assert (
+        call["drive"] == "applet-eval"
+        and call["id"] == decision["id"]
+        and call["choice"] == choice
+        and call["request_id"] == picked["request_id"]
+    ), call
+    assert picked["receipt"] == int(getattr(store, "seq"))
+    return picked | {
         "store_call_recorded": True,
         "trial_interaction_did_not_submit": trial_no_submit,
-        "pick_to_receipt_ms": pick_ms,
     }
 
 
@@ -745,7 +878,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                             samples.append(warm)
                             if keep and warm_page is not None:
                                 receipt_checks[label] = _verify_trial_and_native_receipt(
-                                    warm_page, cd, store, decision, viewport["height"]
+                                    warm_page, cd, store, decision
                                 )
                                 warm_page.close()
                         finally:
