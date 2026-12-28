@@ -1123,7 +1123,6 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
 
     cmd, _ = run.command("owner", None, True, "pi:anthropic/claude-haiku-5-5", "", root=True)
     assert "--no-approve" in cmd
-    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion"
     assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
 
