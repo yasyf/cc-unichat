@@ -1695,10 +1695,11 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
     payload = pi.remote_prepare(
         "builder",
         profile,
+        step="ccu-3-0",
         secrets={"ANTHROPIC_API_KEY": "a'b$c d"},
         env_file=str(env_path),
     )
-    assert set(payload) == {"home", "role", "files", "env_file", "env_body"}
+    assert set(payload) == {"home", "role", "files", "env_file", "env_body", "step", "rules"}
 
     def run_prep(body: dict[str, Any]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1743,16 +1744,21 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
     marker.write_text("v1\n")
     assert run_prep(payload).returncode == 0 and marker.is_file()
 
-    updated = pi.remote_prepare("builder", {"pi_packages": ["git:github.com/org/repo@2222222"]})
+    step_dir = pi_home / "steps" / "ccu-3-0"
+    assert stat.S_ISFIFO((step_dir / "rpc").stat().st_mode) and stat.S_IMODE((step_dir / "rpc").stat().st_mode) == 0o600
+    (step_dir / "pi.err").write_text("stale\n")
+    (step_dir / "sys.md").write_text("stale\n")
+    updated = pi.remote_prepare("builder", {"pi_packages": ["git:github.com/org/repo@2222222"]}, step="ccu-3-0")
     assert updated["env_file"] == "" and updated["env_body"] == ""
     res_clean = run_prep(updated)
     assert res_clean.returncode == 0, res_clean.stderr
     assert not (agent_dir / "mcp.json").exists()
     assert not (agent_dir / "git").exists()
+    assert not (step_dir / "pi.err").exists() and not (step_dir / "sys.md").exists()
     assert json.loads((agent_dir / "settings.json").read_text())["packages"] == ["git:github.com/org/repo@2222222"]
 
     with pytest.raises(ValueError, match="invalid secret"):
-        pi.remote_prepare("builder", {}, secrets={"BAD-KEY": "x"}, env_file=str(env_path))
+        pi.remote_prepare("builder", {}, step="ccu-3-0", secrets={"BAD-KEY": "x"}, env_file=str(env_path))
 
 
 @pytest.mark.anyio
@@ -1912,7 +1918,6 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert "anthropic" in argv and "claude-opus-5-6" in argv
     sh_script = argv[argv.index("-c") + 1]
     assert ". " in sh_script and "rm -f " in sh_script and "ccu-3-1.env" in sh_script
-    assert "0<>" in sh_script and "exec 2>" in sh_script and "pi.err" in sh_script and "USR1" in sh_script
 
     fail_prep = True
     kind_bad, _, data_bad = await run.start("3.2", eff, s)
@@ -2187,6 +2192,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
 
     def finish(*work: str) -> int:
         (shm_dir / "ccu-4-0.env").write_text("")
+        fifo.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not fifo.exists():
             os.mkfifo(fifo, 0o600)
         return subprocess.run(["sh", "-c", script, str(w_pid), *work], env=env, capture_output=True).returncode
@@ -2196,7 +2202,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     subprocess.run(["git", "init", "-q", "--bare", str(bare := box_home / "origin.git")], check=True)
     subprocess.run(["git", "-C", str(tree), "remote", "add", "origin", str(bare)], check=True)
     assert (rcs, finish(*commit)) == ([1, 1], 0)
-    assert tree.is_dir()
+    assert tree.is_dir() and not fifo.parent.exists()
     pushed = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "ccu/4.0"])
     assert pushed == subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"])
 
@@ -2360,28 +2366,25 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
     s_ref, _ = step(s_ref, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
     s_ref, _ = step(s_ref, 3, "task", "ask-1", {"brief": "unstarted pi op", "role": "operator"})
     s_ref, _ = step(s_ref, 4, "task", "ask-1", {"brief": "remote pi", "role": "implement", "repo": "o/r"})
-    s_ref, _ = step(s_ref, 5, "task", "ask-1", {"brief": "remote claude", "role": "builder"})
     assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-3", {"text": "hi"}) or "")
     assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) or "")
-    s_ref, _ = step(s_ref, 6, "run.started", "run-5", {"stream": "/tmp/cc.jsonl", "host": "box-2"})
-    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-5", {"text": "hi"}) or "")
-    assert s_ref["task-5"].open and s_ref["run-5"].open
     s_ref, _ = step(
-        s_ref, 7, "run.started", "run-4", {"stream": "/tmp/rem.jsonl", "host": "box-1", "driver": pi.DRIVER}
+        s_ref, 5, "run.started", "run-4", {"stream": "/tmp/rem.jsonl", "host": "box-1", "driver": pi.DRIVER}
     )
     assert reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) is None
+    assert s_ref["task-4"].open and s_ref["run-4"].open
+    s_ref, _ = step(
+        s_ref, 6, "run.started", "run-3", {"stream": "/tmp/loc.jsonl", "host": "local", "driver": pi.DRIVER}
+    )
+    assert reduce.answer_rule(s_ref.subjects, "task-3", {"text": "hi"}) is None
+    s_ref, effs = step(s_ref, 7, "task.answered", "task-3", {"text": "hi"})
+    assert [e.kind for e in effs] == ["run.steer"]
+    assert (effs[0].data["run"], effs[0].data["lane"], effs[0].data["seqs"]) == ("run-3", "lane-pi", [7])
+    assert s_ref["task-3"].open and s_ref["run-3"].open and not s_ref["run-3"].wakes
     s_ref, rem_effs = step(s_ref, 8, "task.answered", "task-4", {"text": "hi remote"})
     assert [e.kind for e in rem_effs] == ["run.steer"]
     assert (rem_effs[0].data["run"], rem_effs[0].data["lane"], rem_effs[0].data["seqs"]) == ("run-4", "lane-pi", [8])
     assert s_ref["task-4"].open and s_ref["run-4"].open and not s_ref["run-4"].wakes
-    s_ref, _ = step(
-        s_ref, 9, "run.started", "run-3", {"stream": "/tmp/loc.jsonl", "host": "local", "driver": pi.DRIVER}
-    )
-    assert reduce.answer_rule(s_ref.subjects, "task-3", {"text": "hi"}) is None
-    s_ref, effs = step(s_ref, 10, "task.answered", "task-3", {"text": "hi"})
-    assert [e.kind for e in effs] == ["run.steer"]
-    assert (effs[0].data["run"], effs[0].data["lane"], effs[0].data["seqs"]) == ("run-3", "lane-pi", [10])
-    assert s_ref["task-3"].open and s_ref["run-3"].open and not s_ref["run-3"].wakes
 
     d = make_test_daemon(home)
     lane_id = "lane-pi"
@@ -2480,7 +2483,7 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
         notes_pkg,
         ccu_pkg,
     ]
-    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"])
+    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
     assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
 
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})

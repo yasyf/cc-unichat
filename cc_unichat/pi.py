@@ -11,7 +11,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
@@ -57,11 +56,10 @@ REMOTE_PREP = (
     "for k, v in d['files'].items():\n"
     "    (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
     "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
-    "if s := d.get('step'):\n"
-    "    rd = h / 'steps' / s; rd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "    for n in ('rpc', 'pid'): (rd / n).unlink(missing_ok=True)\n"
-    "    os.mkfifo(rd / 'rpc', 0o600)\n"
-    "    if d.get('rules'): put(rd / 'sys.md', d['rules'])\n"
+    "rd = h / 'steps' / d['step']; rd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
+    "for n in ('rpc', 'pid', 'sys.md', 'pi.err'): (rd / n).unlink(missing_ok=True)\n"
+    "os.mkfifo(rd / 'rpc', 0o600)\n"
+    "if d['rules']: put(rd / 'sys.md', d['rules'])\n"
     "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd)}))\n"
 )
 
@@ -211,10 +209,10 @@ def remote_prepare(
     role: str,
     profile: Mapping[str, Any],
     *,
+    step: str,
     secrets: Mapping[str, str] | None = None,
     env_file: str = "",
     home: str = "~/.local/state/cc-unichat/pi",
-    step: str = "",
     rules: str = "",
 ) -> dict[str, Any]:
     files, sec = home_files(profile, local=False), dict(secrets or ())
@@ -222,7 +220,7 @@ def remote_prepare(
         raise ValueError(f"invalid secret {bad[0]!r}")
     env_body = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sec.items())
     out = {"home": home, "role": role, "files": files, "env_file": env_file if sec else "", "env_body": env_body}
-    return out | ({"step": step} if step else {}) | ({"rules": rules} if step and rules else {})
+    return out | {"step": step, "rules": rules}
 
 
 def prepare_home(
@@ -279,11 +277,6 @@ def pi_argv(
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
     extra = profile.get("args", ())
     return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
-
-
-def rpc_line(command: str, *, req_id: str | None = None, **fields: Any) -> bytes:
-    msg = {"id": req_id or f"ccu-{uuid.uuid4().hex[:12]}", "type": command, **fields}
-    return json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
 
 
 def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:

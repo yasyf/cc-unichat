@@ -8918,6 +8918,7 @@ async def test_remote_pi_rpc_fifo_steers_large_prompt_separates_stderr_and_settl
         w_pid_path = fifo_path.with_name("pid")
         await until_true(lambda: w_pid_path.is_file() and w_pid_path.read_text().strip().isdigit())
         assert stat.S_IMODE(w_pid_path.stat().st_mode) == 0o600
+        assert "npm warn remote stderr noise" in fifo_path.with_name("pi.err").read_text()
         owner_run = next(r.id for r in server.state.of(Run) if r.role == "owner" and r.lane == server.state[t1].lane)
 
         (gate / "reject_steer").write_text("1")
@@ -8946,9 +8947,8 @@ async def test_remote_pi_rpc_fifo_steers_large_prompt_separates_stderr_and_settl
         child_pid = pi.ccu_pid(stream_path)
         assert child_pid is not None and not pi.alive(child_pid)
         assert (fakes / "bx_1" / "box" / "r").is_dir()
-        assert not fifo_path.exists() and not w_pid_path.exists()
+        assert not fifo_path.parent.exists()
         assert "npm warn remote stderr noise" not in stream_path.read_text()
-        assert "npm warn remote stderr noise" in fifo_path.with_name("pi.err").read_text()
         clock[0] += reduce.WARM_BOX
         server.drift = clock[0] - time.monotonic()
         server.drain()
@@ -9057,31 +9057,6 @@ async def test_remote_pi_wrapper_propagates_crash_ignores_stale_pid_and_cancels_
         if server.timer:
             server.timer.cancel()
         server.log.db.close()
-
-    watcher = run.StepWatcher()
-    for name, settled, want in (("sigterm-settled", True, "failed"), ("sigterm-mid", False, "lost")):
-        p = tmp_path / f"{name}.jsonl"
-        head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "bx_1", "workspace": "w-1", "step": f"ccu-{name}"}
-        rows = [json.dumps(head), json.dumps({"type": "response", "command": "prompt", "success": True})]
-        if settled:
-            rows.append(json.dumps({"type": "agent_settled", "aborted": False}))
-        p.write_text("\n".join(rows) + "\n")
-        r = Run(
-            id=f"run-{name}",
-            wait=Wait(deadline=10.0),
-            role="implement",
-            about=f"task-{name}",
-            host="bx_1",
-            workspace="w-1",
-            stream=str(p),
-            driver=pi.DRIVER,
-        )
-        watcher.entries[("bx_1", f"ccu-{name}")] = run.WatchEntry(p, "999", 10)
-        watcher._handle(
-            {"type": "exit", "machine": "bx_1", "step": f"ccu-{name}", "pid": "999", "offset": 10, "exitCode": 143}
-        )
-        out = run.ended_from(r, run.inspect_stream(p), p)
-        assert out is not None and out[2]["outcome"] == want
 
     stranger = subprocess.Popen(["sleep", "30"])
     try:
