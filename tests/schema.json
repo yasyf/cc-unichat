@@ -1440,6 +1440,10 @@
       "default": false,
       "type": "str"
     },
+    "model": {
+      "default": true,
+      "type": "str | None"
+    },
     "needs": {
       "default": true,
       "type": "Mapping[str, Any]"

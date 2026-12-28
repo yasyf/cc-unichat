@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, drive, hosts, pages, run, spend
+from cc_unichat import changes, cli, drive, hosts, pages, pi, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -4471,17 +4471,15 @@ cat "$FAKE_STREAM"
 
 
 @pytest.mark.anyio
-async def test_review_cursor_role_validates_repo_and_never_reuses_prior_agent_across_rework(
+async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_across_rework(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cc_unichat.changes import REPOS, Repo
-
     monkeypatch.setattr(run, "HOME", tmp_path)
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
     Log(tmp_path / "log.db").db.close()
 
-    # Preflight rejects verify="implement" without repo, while allowing it in a partial kind completed by item repo.
     bad_no_repo = {
-        "deliverable": "Missing repo on Cursor reviewer",
+        "deliverable": "Missing repo on implement reviewer",
         "items": [{"id": "a", "worker": "research", "brief": "A", "verify": "implement"}],
     }
     with pytest.raises(drive.DriveError) as exc:
@@ -4489,7 +4487,7 @@ async def test_review_cursor_role_validates_repo_and_never_reuses_prior_agent_ac
     assert any("--role implement needs --repo" in m for _, _, m in exc.value.issues)
 
     good_via_kind = {
-        "deliverable": "Cursor reviewer via kind",
+        "deliverable": "Implement reviewer via kind",
         "kinds": {"crev": {"verify": "implement"}},
         "items": [{"id": "a", "kind": "crev", "worker": "builder", "repo": "o/r", "brief": "A", "max_rework": 1}],
     }
@@ -4499,42 +4497,53 @@ async def test_review_cursor_role_validates_repo_and_never_reuses_prior_agent_ac
     w, rev = f"task-{s}.a", f"task-{s}.a.review"
     assert story.state[rev].role == "implement" and story.state[rev].repo == "o/r"
 
-    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"cursor_env": "app"}))
-    calls: list[tuple[str, str]] = []
+    claims: list[str] = []
+    launched: list[list[str]] = []
 
-    class FakeCursor:
-        async def create(
-            self, text: str, *, model: Any, env: Any, name: str = "", agent_id: str = ""
-        ) -> dict[str, Any]:
-            calls.append(("create", agent_id))
-            return {
-                "agent": {"id": agent_id, "url": f"https://cursor.com/{agent_id}"},
-                "run": {"id": f"cr-{len(calls)}"},
-            }
+    async def no_kept(*args: Any, **kw: Any) -> dict[str, Any] | None:
+        raise AssertionError("review node must never reuse a prior box")
 
-        async def followup(self, aid: str, text: str, *, steer: bool = False) -> dict[str, Any]:
-            calls.append(("followup", aid))
-            raise AssertionError("review node must never reuse a prior Cursor agent")
+    async def fake_claim(step: str, **kw: Any) -> dict[str, Any]:
+        claims.append(step)
+        n = len(claims)
+        return {"type": "ccu.start", **kw, "host": f"bx_{n}", "workspace": f"w-{n}", "step": step}
 
-    async def no_secrets(*, fresh: bool = False) -> list[str]:
-        return []
+    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+        return None
 
-    monkeypatch.setattr(run, "remember_secrets", no_secrets)
-    monkeypatch.setattr(run, "cursor_client", lambda: FakeCursor())
+    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+        if "python3" in argv and pi.REMOTE_PREP in argv:
+            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        return b""
+
+    async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
+        return {}
+
+    def fake_detach(argv: list[str], *args: Any, **kw: Any) -> int:
+        launched.append(argv)
+        return 42
+
+    monkeypatch.setattr(run, "kept", no_kept)
+    monkeypatch.setattr(run, "claim_box", fake_claim)
+    monkeypatch.setattr(run, "keyed", fake_keyed)
+    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+    monkeypatch.setattr(run, "pi_secrets", fake_secrets)
+    monkeypatch.setattr(run, "detach", fake_detach)
 
     eff0 = story("run.ended", live_run(story.state, w), outcome="ok", result="v0")
     st0 = next(e for e in eff0 if e.kind == "run.start" and e.data["about"] == rev)
     k0, r0, d0 = await run.start("c0", st0, story.state)
-    assert k0 == "run.started"
-    aid0 = d0["host"].removeprefix("cursor:")
+    assert k0 == "run.started" and d0["driver"] == pi.DRIVER
     story("run.started", r0, **d0)
-    story("run.ended", r0, outcome="ok", session=aid0, result=_verdict(False, "c1", "needs fix"))
+    story("run.ended", r0, outcome="ok", session="pi-sess-0", result=_verdict(False, "c1", "needs fix"))
 
     eff1 = story("run.ended", live_run(story.state, w), outcome="ok", result="v1")
     st1 = next(e for e in eff1 if e.kind == "run.start" and e.data["about"] == rev)
     k1, r1, d1 = await run.start("c1", st1, story.state)
-    assert k1 == "run.started"
-    assert [c[0] for c in calls] == ["create", "create"] and calls[0][1] != calls[1][1]
+    assert k1 == "run.started" and d1["driver"] == pi.DRIVER
+    assert len(claims) == 2 and d0["workspace"] != d1["workspace"]
+    assert all("--session" not in argv for argv in launched)
 
 
 def test_review_capacity_accounting_and_legacy_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5949,6 +5958,7 @@ def test_compiled_output_started_comparison_noop_gate_rewire_and_exotic_teardown
         ({"id": "w", "worker": "find"}, "worker"),
         ({"id": "w", "repo": "acme/other"}, "repo"),
         ({"id": "w", "effort": "xhigh"}, "effort"),
+        ({"id": "w", "model": "pi:sonnet"}, "model"),
         ({"id": "w", "group": "g2"}, "group"),
         ({"id": "w", "advances": "other"}, "advances"),
         ({"id": "w", "pick": "opt2"}, "pick"),
@@ -8231,6 +8241,11 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
     monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+
+    async def fake_pi_secrets(*_: Any, **__: Any) -> dict[str, str]:
+        return {}
+
+    monkeypatch.setattr(run, "pi_secrets", fake_pi_secrets)
     claims: list[str] = []
     hold_until, hold_iso = [frees_at], [frees_iso]
 
@@ -8240,6 +8255,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             if now[0] < hold_until[0]:
                 return 1, quota_err.format(frees=hold_iso[0])
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        if "python3" in argv and pi.REMOTE_PREP in argv:
+            return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
         return 0, ""
 
     monkeypatch.setattr(run, "spawned", fake_spawned)
@@ -8250,8 +8267,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         if isinstance(task, Task) and hosts.boxed(task):
             return await run.start(effect_id, effect, state)
         started_other.append((effect.data["role"], effect.data["about"]))
-        host = "cursor:bc-1" if effect.data["role"] == "implement" else "local"
-        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": host}
+        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": "local"}
         return "run.started", effect.data["run"], started
 
     async def noop(*_: Any) -> Outcome:
@@ -8278,7 +8294,13 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
                 },
                 {"id": "jbox", "worker": "job", "command": "echo box", "brief": "Run standalone box job"},
                 {"id": "jloc", "worker": "job", "host": "local", "command": "echo local", "brief": "Run local job"},
-                {"id": "impl", "worker": "implement", "repo": "yasyf/cc-unichat", "brief": "Run Cursor implement"},
+                {
+                    "id": "impl",
+                    "worker": "implement",
+                    "repo": "yasyf/cc-unichat",
+                    "after": ["jloc"],
+                    "brief": "Run remote pi implement",
+                },
             ],
         }
         st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
@@ -8287,7 +8309,6 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         chk, rev = f"{w1}.check.boxchk", f"{w1}.review"
         await settle_running(daemon)
 
-        # First box job hits Boat 429, sets named hold-box until freesAt, does not retry, keeps local/Cursor eligible.
         hold = daemon.state[hosts.HOLD_BOX]
         assert isinstance(hold, Hold) and hold.open and hold.wait.deadline == frees_at
         assert "day" in hold.why and "limit 924" in hold.why
@@ -8295,10 +8316,9 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         assert daemon.state[jbox].open and daemon.state[jbox].wait == until(hosts.HOLD_BOX)
         jbox_runs = [r for r in daemon.state.of(Run) if r.about == jbox]
         assert [r.outcome for r in jbox_runs] == ["held"]
-        assert {about for _, about in started_other} >= {w1, jloc, impl}
+        assert {about for _, about in started_other} >= {w1, jloc}
         assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
 
-        # Completing w1 queues box check onto hold-box with zero claim attempts; passing RUN_LEASE causes no lease loss.
         daemon.submit("run.ended", live_run(daemon.state, w1), {"outcome": "ok", "result": "report ready"})
         await settle_running(daemon)
         assert len(claims) == 1 and daemon.state[chk].open and daemon.state[chk].wait == until(hosts.HOLD_BOX)
@@ -8307,7 +8327,6 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         await settle_running(daemon)
         assert len(claims) == 1 and not daemon.state.defects and daemon.state[w1].needs.get("reworks", 0) == 0
 
-        # Named wait, limit, and freesAt surface on task_info, spend.live, projection, and ask_summaries.
         t_st, t_why, _, t_att = pages.task_info(daemon.state, daemon.state[jbox], jbox_runs, at=now[0])
         assert t_st == "held" and t_why and "limit 924" in t_why and "frees" in t_why and not t_att
         live_text = spend.live(daemon.state, now[0])
@@ -8315,8 +8334,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         proj = run.projection(daemon.state, "lane-a")
         assert proj["holds"] and proj["holds"][0]["id"] == hosts.HOLD_BOX and "limit 924" in proj["holds"][0]["why"]
         daemon.submit("run.ended", live_run(daemon.state, jloc), {"outcome": "ok", "result": "local ok"})
-        daemon.submit("run.ended", live_run(daemon.state, impl), {"outcome": "ok", "result": "cursor ok"})
         await settle_running(daemon)
+        assert len(claims) == 1 and daemon.state[impl].open and daemon.state[impl].wait == until(hosts.HOLD_BOX)
         while owner_run := daemon.state["lane-a"].run:
             daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
             await settle_running(daemon)
@@ -8324,19 +8343,18 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         ask_st, ask_why = pages.ask_status(daemon.state[ask_id], summaries)
         assert ask_st == "held" and ask_why and "limit 924" in ask_why and "frees" in ask_why
 
-        # At freesAt, hold-box fires and both box jobs start automatically without rework or defects.
         now[0] = frees_at
         daemon.drain()
         await settle_running(daemon)
-        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 3
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 4
         daemon.submit("run.ended", live_run(daemon.state, jbox), {"outcome": "ok", "result": "box ok"})
+        daemon.submit("run.ended", live_run(daemon.state, impl), {"outcome": "ok", "result": "impl ok"})
         hold_until[0], hold_iso[0] = frees_at2, frees_iso2
         daemon.submit("run.ended", live_run(daemon.state, chk), {"outcome": "ok", "result": "check ok"})
         await settle_running(daemon)
 
-        # Remote review hitting Boat 429 also holds until freesAt2 with zero rework, then recovers automatically.
         hold2 = daemon.state[hosts.HOLD_BOX]
-        assert hold2.open and hold2.wait.deadline == frees_at2 and len(claims) == 4
+        assert hold2.open and hold2.wait.deadline == frees_at2 and len(claims) == 5
         assert daemon.state[rev].open and daemon.state[rev].wait == until(hosts.HOLD_BOX)
         assert daemon.state[w1].needs.get("reworks", 0) == 0 and not daemon.state.defects
         assert not dangling(daemon.state) and not stalled(daemon.state)
@@ -8344,7 +8362,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         now[0] = frees_at2
         daemon.drain()
         await settle_running(daemon)
-        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 5
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 6
         daemon.submit("run.ended", live_run(daemon.state, rev), {"outcome": "ok", "result": _verdict(True)})
         await settle_running(daemon)
         done = (w1, chk, rev, jbox, jloc, impl)

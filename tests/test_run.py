@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, reduce, run, spend
+from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pi, reduce, run, speak, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -1276,7 +1276,7 @@ def test_incidents_outrank_priorities_which_outrank_the_rest() -> None:
     assert CAPS[0] > CAPS[1] > CAPS[2] >= 1
 
 
-COMMAND_ROLES = sorted(role for role, p in PROFILES["role"].items() if p["host"] != "cursor")
+COMMAND_ROLES = sorted(PROFILES["role"])
 
 
 @pytest.mark.parametrize("role", COMMAND_ROLES)
@@ -1319,6 +1319,13 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
         for item in want:
             assert item in overrides
         plugin = [str(run.PLUGIN)] if profile.get("plugin") else []
+    elif pi.is_pi(role, profile):
+        assert pi.resolve_model(role, profile) == ("anthropic", "claude-opus-5-6")
+        assert argv[argv.index("--mode") + 1] == "json"
+        assert argv[argv.index("--provider") + 1] == "anthropic"
+        assert argv[argv.index("--model") + 1] == "claude-opus-5-6"
+        assert argv[argv.index("--thinking") + 1] == profile["effort"]
+        plugin = []
     else:
         assert profile["model"] in ("opus", "sonnet")
         assert "--advisor" not in argv
@@ -1348,6 +1355,9 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
         assert (run.HOME / "codex" / "hooks.json").is_file()
     else:
         assert "CODEX_HOME" not in env
+    if pi.is_pi(role, profile):
+        assert env["PI_CODING_AGENT_DIR"] == str(run.HOME / "pi" / "agents" / role)
+        assert (Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").is_file()
     first, second = tmp_path / "mono", tmp_path / "docs"
     monkeypatch.setattr(
         run,
@@ -2376,7 +2386,7 @@ def test_roles_get_the_models_the_owner_set() -> None:
         "find": ("sonnet", "medium", "local"),
         "research": ("opus", "medium", "local"),
         "review": ("opus", "high", "local"),
-        "implement": ("gemini-4-neon", "high", "cursor"),
+        "implement": ("pi:opus", "high", "remote"),
     }
     advisors = {role: p.get("advisor") for role, p in PROFILES["role"].items() if "advisor" in p}
     assert advisors == {}
@@ -2422,18 +2432,18 @@ def test_every_worker_role_gets_shared_secret_hygiene_guidance_without_altering_
     ):
         assert term in shared
     for role in cli.TASK_ROLES:
-        assert run.worker_rules(role) == shared
+        assert speak.worker_rules(role) == shared
         assert run.told(role).endswith(f"\n{shared}") and run.told(role).count(shared) == 1
         if role in COMMAND_ROLES:
             assert rules_of(command(role, None, True)).count(shared) == 1
             assert rules_of(command(role, "sess-1", True)).count(shared) == 1
     for role in run.ROLES:
-        assert run.worker_rules(role) == ""
+        assert speak.worker_rules(role) == ""
         assert shared not in system(role) and shared not in run.told(role)
         assert shared not in rules_of(command(role, None, True))
     real_raw = config.raw
     monkeypatch.setattr(config, "raw", lambda path: "  \n" if path == "roles/worker.md" else real_raw(path))
-    assert run.worker_rules("implement") == ""
+    assert speak.worker_rules("implement") == ""
     assert run.told("implement") == config.text("roles/implement.md").strip()
 
 
@@ -3149,7 +3159,7 @@ async def test_stopping_a_run_whose_stream_already_holds_its_result_keeps_that_c
     assert data["tokens"]["claude-sonnet-5-5/output"] == done["modelUsage"]["claude-sonnet-5-5"]["outputTokens"]
 
 
-def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path) -> None:
+def test_steps_pairs_tool_calls_with_pagination(tmp_path: Path) -> None:
     claude = Path(__file__).parent / "fixtures/claude-2.1.326.jsonl"
     page = run.steps(claude)
     assert page["next"] is None and len(page["steps"]) == 2
@@ -3165,92 +3175,58 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
     assert (note["tool"], note["description"], note["ok"]) == ("note", "done", True) and "output" not in note
 
     big = "x" * 5000
-    cursor = tmp_path / "cursor.jsonl"
-    cursor.write_text(
+    stream = tmp_path / "steps.jsonl"
+    stream.write_text(
         "\n".join(
             [
                 "not json noise",
-                json.dumps({"type": "cursor.assistant", "text": "Checking "}),
-                json.dumps({"type": "text-delta", "text": "ignored"}),
-                json.dumps({"type": "cursor.assistant", "text": "the test suite."}),
                 json.dumps(
                     {
-                        "type": "cursor.tool_call",
-                        "callId": "c0",
-                        "name": "ToolSearch",
-                        "args": {"query": "select:TaskCreate"},
-                        "result": {"success": {"content": "ok"}},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c1",
-                        "name": "Shell",
-                        "args": {
-                            "command": "pytest",
-                            "explanation": "Run tests",
-                            "parsingResult": {"ast": [1, 2, 3]},
-                            "simpleCommands": ["pytest"],
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "Checking the test suite."},
+                                {
+                                    "type": "tool_use",
+                                    "id": "c0",
+                                    "name": "ToolSearch",
+                                    "input": {"query": "select:TaskCreate"},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "c1",
+                                    "name": "Bash",
+                                    "input": {"command": "pytest", "description": "Run tests"},
+                                },
+                                {"type": "tool_use", "id": "c2", "name": "Read", "input": {"file_path": "a.py"}},
+                                {
+                                    "type": "tool_use",
+                                    "id": "c3",
+                                    "name": "Edit",
+                                    "input": {"file_path": "b.py", "old_string": "a\nb", "new_string": "c\nd"},
+                                },
+                            ]
                         },
                     }
                 ),
                 json.dumps(
                     {
-                        "type": "cursor.tool_call",
-                        "callId": "c1",
-                        "name": "Shell",
-                        "result": {"success": {"stdout": big, "stderr": "", "exitCode": 0}},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c2",
-                        "name": "Read",
-                        "args": {"path": "a.py"},
-                        "result": {"error": {"message": "nope"}},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c3",
-                        "name": "Edit",
-                        "args": {"path": "b.py", "old_string": "a\nb", "new_string": "c\nd"},
-                        "result": {"success": {"content": "ok"}},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c4",
-                        "name": "grep_search",
-                        "args": {"pattern": "foo"},
-                        "result": {
-                            "success": {
-                                "workspaceResults": {
-                                    "/w": {"content": {"matches": [{"file": "x.py"}, {"file": "y.py"}]}},
-                                    "/w2": {"files": {"files": ["z.py"]}},
-                                }
-                            }
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "c0", "content": "ok"},
+                                {"type": "tool_result", "tool_use_id": "c1", "content": big},
+                                {"type": "tool_result", "tool_use_id": "c2", "is_error": True, "content": "nope"},
+                                {"type": "tool_result", "tool_use_id": "c3", "content": "ok"},
+                            ]
                         },
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c5",
-                        "name": "file_search",
-                        "args": {"pattern": "*.py"},
-                        "result": {"success": {"pattern": "*.py", "path": "/w"}},
                     }
                 ),
             ]
         )
         + "\n"
     )
-    first = run.steps(cursor, after=0, size=2)
+    first = run.steps(stream, after=0, size=2)
     assert first["next"] == 2 and [s["id"] for s in first["steps"]] == ["note-0", "c1"]
     assert first["steps"][0]["description"] == "Checking the test suite."
     assert (first["steps"][1]["arg"], first["steps"][1]["description"], first["steps"][1]["input"]) == (
@@ -3259,17 +3235,14 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
         "pytest",
     )
     assert first["steps"][1]["ok"] is True and len(first["steps"][1]["output"]) == 4000
-    assert not first["steps"][1]["output"].startswith("{")
-    second = run.steps(cursor, after=2, size=4)
-    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c2", "c3", "c4", "c5"]
+    second = run.steps(stream, after=2, size=4)
+    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c2", "c3"]
     assert (second["steps"][0]["ok"], second["steps"][0]["output"]) == (False, "nope")
     assert (second["steps"][1]["ok"], second["steps"][1]["input"], second["steps"][1]["output"]) == (
         True,
         "b.py\n- a\n- b\n+ c\n+ d",
         "ok",
     )
-    assert (second["steps"][2]["ok"], second["steps"][2]["output"]) == (True, "z.py\nx.py\ny.py")
-    assert (second["steps"][3]["ok"], second["steps"][3]["output"]) == (True, "")
 
 
 async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
@@ -4462,9 +4435,9 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
             role="implement",
             about="task-3",
             lane="lane-a",
-            host="cursor:bc-1",
+            host="bx_2",
             started=1_796_852_172.0,
-            progress="run_terminal_cmd: uv run pytest",
+            progress="Bash: uv run pytest",
         ),
         Run(
             id="run-4",
@@ -4497,8 +4470,8 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
             "title": "Fix it",
             "status": "running",
             "run": "run-3",
-            "host": "cursor:bc-1",
-            "progress": "run_terminal_cmd: uv run pytest",
+            "host": "bx_2",
+            "progress": "Bash: uv run pytest",
             "started": "Wed 1:36 PM PST",
         },
         {
@@ -4514,174 +4487,6 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
     assert json.loads(prompt(state, wake))["running"] == body["running"]
     task_turn = {"run": "run-3", "about": "task-3", "role": "implement", "events": []}
     assert "running" not in json.loads(prompt(state, task_turn))
-
-
-def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedupes(tmp_path: Path) -> None:
-    def call(name: str, args: Any = None, **extra: Any) -> dict[str, Any]:
-        ev: dict[str, Any] = {"type": "cursor.tool_call", "name": name, **extra}
-        return ev | ({"args": args} if args is not None else {})
-
-    thought = {"type": "cursor.thinking", "text": "**Refining Branch Name**\n\nWeighing options.\n"}
-    assert run.summary(thought) is None
-    assert run.summary({"type": "cursor.thinking", "text": "  "}) is None
-    assert run.summary({"type": "cursor.assistant", "text": "Checking layout\nsecond line"}) == "Checking layout"
-
-    assert run.summary(call("run_terminal_cmd", {"command": "git status", "description": "Check status"})) == (
-        "Check status"
-    )
-    assert run.summary(call("Shell", {"command": "pytest", "explanation": "Run tests"})) == "Run tests"
-    assert (
-        run.summary(
-            call(
-                "mcp",
-                {
-                    "serverIdentifier": "tracker",
-                    "toolName": "read_issue",
-                    "args": {"id": "1", "description": "Fetch issue details"},
-                },
-            )
-        )
-        == "Fetch issue details"
-    )
-
-    assert run.summary(call("read_file", {"path": "app/main.py"})) == "Read app/main.py"
-    assert run.summary(call("edit_file", {"path": "app/main.py"})) == "Edit app/main.py"
-    assert run.summary(call("write_file", {"path": "app/new.py"})) == "Write app/new.py"
-    assert run.summary(call("delete_file", {"path": "app/old.py"})) == "Delete app/old.py"
-    assert run.summary(call("grep_search", {"pattern": "TODO", "path": "app"})) == "Grep TODO"
-    assert run.summary(call("file_search", {"targetDirectory": "/repo", "globPattern": "tests/*.py"})) == (
-        "Glob tests/*.py"
-    )
-    assert run.summary(call("web_fetch", {"url": "https://example.com/docs"})) == "WebFetch https://example.com/docs"
-    assert run.summary(call("web_search", {"searchTerm": "python dataclasses"})) == "WebSearch python dataclasses"
-
-    assert run.summary(call("run_terminal_cmd", {"command": "git status"})) is None
-    assert run.summary(call("Shell", {"command": "ls -la"})) is None
-    assert (
-        run.summary(
-            call(
-                "mcp",
-                {
-                    "name": "cursor-github-compare_commits",
-                    "serverIdentifier": "cursor-github",
-                    "toolName": "compare_commits",
-                    "args": {"base": "2fed723", "head": "13579ab"},
-                },
-            )
-        )
-        is None
-    )
-    assert run.summary(call("get_mcp_tools", {"server": "cursor-github", "toolName": "compare_commits"})) is None
-    assert run.summary(call("list_dir", {"targetDirectory": "/repo"})) is None
-    assert run.summary(call("read_file", {})) is None
-    assert run.summary(call("mcp")) is None
-
-    stream = tmp_path / "cursor-steps.jsonl"
-    events = [
-        {"type": "cursor.thinking", "text": "**Refining Branch Name**"},
-        call("get_mcp_tools", {"server": "cursor-github", "toolName": "compare_commits"}, callId="g1"),
-        call("get_mcp_tools", {"server": "cursor-github", "toolName": "get_commit"}, callId="g2"),
-        call("get_mcp_tools", {"server": "cursor-github", "toolName": "get_file_contents"}, callId="g3"),
-        call("get_mcp_tools", {"server": "cursor-github", "toolName": "get_pull_request"}, callId="g4"),
-        call("mcp", callId="m1"),
-        call(
-            "mcp",
-            {
-                "name": "cursor-github-get_pull_request",
-                "providerIdentifier": "cursor-github",
-                "serverIdentifier": "cursor-github",
-                "toolName": "get_pull_request",
-                "args": {"owner": "o", "base": "2fed723", "head": "13579ab"},
-            },
-            callId="m1",
-            result={"success": {"text": "pr details"}},
-        ),
-        call(
-            "mcp",
-            {
-                "serverIdentifier": "cursor-github",
-                "toolName": "get_file_contents",
-                "args": {"owner": "o", "repo": "r", "path": "docs/notes/a.md"},
-            },
-            callId="f1",
-            result={"success": {"text": "alpha"}},
-        ),
-        call(
-            "mcp",
-            {
-                "serverIdentifier": "cursor-github",
-                "toolName": "get_file_contents",
-                "args": {"owner": "o", "repo": "r", "path": "docs/notes/b.md"},
-            },
-            callId="f2",
-            result={"success": {"text": "beta"}},
-        ),
-        call(
-            "mcp",
-            {
-                "serverIdentifier": "cursor-github",
-                "toolName": "get_file_contents",
-                "args": {"owner": "o", "repo": "r", "path": "docs/notes/b.md"},
-            },
-            callId="f3",
-            result={"success": {"text": "beta"}},
-        ),
-        call("run_terminal_cmd", {"command": "git status"}, callId="s1", result={"success": {"stdout": "clean"}}),
-        call("list_dir", {"targetDirectory": "/repo"}, callId="l1", result={"success": {"files": ["a.py"]}}),
-        call("read_file", callId="r1"),
-        call("read_file", {"path": "a.py"}, callId="r1", result={"success": {"content": "v1"}}),
-        call("read_file", {"path": "a.py"}, callId="r2", result={"success": {"content": "v1"}}),
-        call("edit_file", {"path": "a.py"}, callId="e1", result={"success": {"content": "ok"}}),
-        call("read_file", {"path": "a.py"}, callId="r4", result={"success": {"content": "v2"}}),
-        call("mcp", callId="m2"),
-        call(
-            "mcp",
-            {
-                "serverIdentifier": "tracker",
-                "toolName": "read_issue",
-                "args": {"id": "7", "description": "Fetch issue"},
-            },
-            callId="m2",
-            result={"success": {"text": "open"}},
-        ),
-        call(
-            "mcp",
-            {
-                "serverIdentifier": "tracker",
-                "toolName": "read_issue",
-                "args": {"id": "7", "description": "Fetch issue"},
-            },
-            callId="m3",
-            result={"success": {"text": "open"}},
-        ),
-        {"type": "cursor.thinking", "text": "**Planning Next Edit**"},
-        call("run_terminal_cmd", {"command": "git diff"}, callId="s2", result={"success": {"stdout": "diff --git"}}),
-    ]
-    stream.write_text("\n".join(json.dumps(e) for e in events) + "\n")
-    rows = run.steps(stream)["steps"]
-    assert [(r["id"], r["tool"], r["title"]) for r in rows] == [
-        ("g1", "get_mcp_tools", "cursor-github"),
-        ("m1", "cursor-github: get_pull_request", "cursor-github: get_pull_request"),
-        ("f1", "cursor-github: get_file_contents", "cursor-github: get_file_contents docs/notes/a.md"),
-        ("f2", "cursor-github: get_file_contents", "cursor-github: get_file_contents docs/notes/b.md"),
-        ("s1", "Shell", "git status"),
-        ("l1", "list_dir", "/repo"),
-        ("r1", "Read", "a.py"),
-        ("e1", "Edit", "a.py"),
-        ("r4", "Read", "a.py"),
-        ("m2", "tracker: read_issue", "Fetch issue"),
-        ("s2", "Shell", "git diff"),
-    ]
-    by_id = {r["id"]: r for r in rows}
-    assert by_id["m1"]["description"] == "cursor-github: get_pull_request"
-    assert "arg" not in by_id["m1"] and by_id["m1"]["output"] == "pr details"
-    assert by_id["f1"]["description"] == "cursor-github: get_file_contents docs/notes/a.md"
-    assert by_id["f2"]["description"] == "cursor-github: get_file_contents docs/notes/b.md"
-    assert "arg" not in by_id["f1"] and "arg" not in by_id["f2"] and "f3" not in by_id
-    assert by_id["s1"]["ok"] is True and by_id["s1"]["output"] == "clean"
-    assert by_id["s2"]["ok"] is True and by_id["s2"]["output"] == "diff --git"
-    assert by_id["l1"]["output"] == "a.py"
-    assert run.inspect_stream(stream)[4] == "Fetch issue"
 
 
 def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_told_and_caps(tmp_path: Path) -> None:
@@ -4725,7 +4530,7 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
         role="implement",
         about="task-2",
         lane="lane-child",
-        host="cursor:bc-1",
+        host="bx_2",
         started=1_796_775_000.0,
     )
     ro = Run(
@@ -4785,7 +4590,7 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
             "title": "Spike B",
             "status": "running",
             "run": "run-2",
-            "host": "cursor:bc-1",
+            "host": "bx_2",
             "started": "Tue 4:10 PM PST",
         }
     ]
@@ -6341,7 +6146,7 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     server.log.db.close()
 
 
-def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_shell(tmp_path: Path) -> None:
+def test_steps_titles_prefer_tool_description_and_unwrap_shell(tmp_path: Path) -> None:
     stream = tmp_path / "steps.jsonl"
     stream.write_text(
         "\n".join(
@@ -6367,37 +6172,6 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
                         },
                     }
                 ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c1",
-                        "name": "run_terminal_cmd",
-                        "args": {"command": "pytest -q", "description": "Run unit tests"},
-                        "result": {"success": {"stdout": "ok"}},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c2",
-                        "name": "file_search",
-                        "args": {"targetDirectory": "/repo", "globPattern": "tests/*.py"},
-                        "result": {"success": {"files": ["tests/test_a.py"]}},
-                    }
-                ),
-                json.dumps(
-                    {
-                        "type": "cursor.tool_call",
-                        "callId": "c3",
-                        "name": "mcp",
-                        "args": {
-                            "serverIdentifier": "tracker",
-                            "toolName": "read_issue",
-                            "args": {"url": "https://example.com/1", "description": "Fetch issue details"},
-                        },
-                        "result": {"success": {"text": "done"}},
-                    }
-                ),
             ]
         )
         + "\n"
@@ -6406,14 +6180,19 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
     assert [(r["id"], r["tool"], r["title"]) for r in rows] == [
         ("t1", "Bash", "Check working tree"),
         ("t2", "Bash", "git log -1 --oneline"),
-        ("c1", "Shell", "Run unit tests"),
-        ("c2", "Glob", "tests/*.py"),
-        ("c3", "tracker: read_issue", "Fetch issue details"),
     ]
     summary_event = {
-        "type": "cursor.tool_call",
-        "name": "run_terminal_cmd",
-        "args": {"command": "ls", "description": "List files"},
+        "type": "assistant",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "t3",
+                    "name": "Bash",
+                    "input": {"command": "ls", "description": "List files"},
+                }
+            ]
+        },
     }
     assert run.summary(summary_event) == "List files"
     long_cmd = "/bin/zsh -lc '" + "x" * 130 + "'"
@@ -7503,10 +7282,10 @@ async def test_follow_parses_stream_once_per_tick_preserving_offset_partials_pro
         parses += 1
         return real_parse(raw)
 
-    def count_inspect(stream: Path, *, seen: set[str] | None = None) -> run.Spool:
+    def count_inspect(stream: Path) -> run.Spool:
         nonlocal inspects
         inspects += 1
-        return real_inspect(stream, seen=seen)
+        return real_inspect(stream)
 
     monkeypatch.setattr(run, "parse_json", count_parse)
     monkeypatch.setattr(run, "inspect_stream", count_inspect)
@@ -7596,35 +7375,6 @@ async def test_follow_parses_stream_once_per_tick_preserving_offset_partials_pro
             path.stat().st_size,
         )
         assert (parses, inspects) == (18, 0)
-
-    # Cursor follow entry populates seen & last_id in one inspect_stream pass (no second read_bytes pass).
-    cstream = tmp_path / "cursor.jsonl"
-    chead = {"type": "ccu.start", "driver": run.CURSOR, "host": "cursor:bc-1", "agent_id": "bc-1", "run_id": "cr-1"}
-    clines = [chead] + [{"type": "cursor.assistant", "event_id": f"e{i}", "text": f"step {i}"} for i in range(5)]
-    cstream.write_bytes(b"".join((json.dumps(x) + "\n").encode() for x in clines))
-    seen_last: list[str | None] = []
-
-    class FakeCursor:
-        async def stream(self, aid: str, *, last_event_id: str | None = None) -> Any:
-            seen_last.append(last_event_id)
-            yield ("e4", "assistant", {"text": "dup"})
-            yield ("e5", "assistant", {"text": "fresh"})
-            yield ("e6", "status", {"status": "FINISHED", "text": "all done"})
-
-        async def usage_scoped(self, aid: str, rid: str | None) -> tuple[dict[str, int], float, bool]:
-            return ({"inputTokens": 50, "outputTokens": 5}, 0.05, True)
-
-    monkeypatch.setattr(run, "cursor_client", lambda: FakeCursor())
-    crun = Run(id="run-c", wait=Wait(deadline=1.0), role="implement", about="t-c", stream=str(cstream))
-    parses = inspects = 0
-    ck, _, cd = await run.follow(
-        "2.0", Effect("run.follow", {"run": "run-c", "stream": str(cstream), "offset": 0}), State().put(crun)
-    )
-    assert (ck, cd["outcome"], cd["result"], seen_last) == ("run.ended", "ok", "all done", ["e4"])
-    saved = [json.loads(line) for line in cstream.read_text().splitlines()]
-    assert [e.get("event_id") for e in saved if e.get("event_id")] == ["e0", "e1", "e2", "e3", "e4", "e5", "e6"]
-    # 1 header + 6 entry inspect_stream lines + 8 fresh cursor_settle inspect_stream lines (no duplicate seen pass).
-    assert (parses, inspects) == (1 + 6 + 8, 2)
 
 
 async def test_explicit_kind_and_item_effort_applies_to_every_agent_role_and_omitted_keeps_default(

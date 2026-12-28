@@ -3696,15 +3696,32 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
                 json.dumps({"type": "ccu.start", "host": "local"}),
                 json.dumps(
                     {
-                        "type": "cursor.tool_call",
-                        "callId": "m1",
-                        "name": "mcp",
-                        "args": {
-                            "serverIdentifier": "cursor-github",
-                            "toolName": "get_file_contents",
-                            "args": {"owner": "o", "repo": "r", "path": "f.md"},
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "m1",
+                                    "name": "Read",
+                                    "input": {"path": "f.md"},
+                                }
+                            ]
                         },
-                        "result": {"success": {"text": raw_output}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "m1",
+                                    "is_error": False,
+                                    "content": raw_output,
+                                }
+                            ]
+                        },
                     }
                 ),
             ]
