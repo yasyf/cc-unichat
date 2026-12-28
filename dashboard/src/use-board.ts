@@ -1,16 +1,11 @@
 import * as React from "react";
-import {
-  isPositiveInt,
-  nonEmptyText,
-  pickDefaultDriveId,
-  type DriveHeaderProps,
-  type DriveSummaryItem,
-} from "./types";
+import { createRequestId, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, type DriveHeaderProps, type DriveSummaryItem } from "./types";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
-import type { DecisionBlock, DecisionGlance, DecisionItem, DecisionNotice, DecisionNoticeKind, DecisionOption } from "./decision";
-import { mergeLinkMaps } from "./blocks";
+import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionNoticeKind, type DecisionOption } from "./decision";
+import { mergeLinkMaps, type PageBlock } from "./blocks";
 
-export type { ApprovalDetail, ApproveRequest, ApproveResult, DecisionBlock, DecisionGlance, DecisionOption };
+export { canUndoRetained };
+export type { ApprovalDetail, ApproveRequest, ApproveResult, DecisionGlance, DecisionOption, PageBlock as DecisionBlock };
 export type BoardNoticeKind = DecisionNoticeKind;
 export type BoardNotice = DecisionNotice & { receipt?: number; option_id?: string; label?: string };
 
@@ -49,7 +44,7 @@ export interface ApprovalViewState {
   notice: string | null; hasToken: boolean; driveId: string;
 }
 export interface PageContentPayload {
-  page_blocks: DecisionBlock[]; story: string | null;
+  page_blocks: PageBlock[]; story: string | null;
   glance: DecisionGlance | null; links: Record<string, string | null> | null;
 }
 export interface BoardState {
@@ -95,7 +90,6 @@ const DRIVE_HASH_RE = /^#\/drives\/([^/?#]+)\/?$/;
 // Content-addressed immutable page cache keyed only by page_content_url; never caches drives/decisions/tokens/answers.
 const pageContentCache = new Map<string, PageContentPayload>();
 
-const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const isAbort = (err: unknown): boolean => err instanceof Error && err.name === "AbortError";
 const safeDecode = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
 const approvalUrl = (drive: string, lane: string, id: string): string =>
@@ -129,12 +123,6 @@ export function resolveDecisionForRender(decision: Decision | null): Decision | 
   return cached ? mergeDecisionPage(decision, cached) : decision;
 }
 
-const normalizeOptions = (raw: unknown): DecisionOption[] =>
-  Array.isArray(raw)
-    ? raw.filter((o): o is DecisionOption => isRecord(o) && typeof o.id === "string" && Boolean(o.id) && typeof o.label === "string" && Boolean(o.label))
-        .map((o) => ({ id: o.id, label: o.label }))
-    : [];
-
 const sameOptions = (a: unknown, b: unknown): boolean => {
   const l = normalizeOptions(a), r = normalizeOptions(b);
   return l.length === r.length && l.every((o, i) => o.id === r[i].id && o.label === r[i].label);
@@ -144,14 +132,8 @@ function normalizePastDecision(raw: unknown): PastDecision | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyText(raw.id), answer = nonEmptyText(raw.answer);
   if (!id || !answer) return null;
-  const undo_until = typeof raw.undo_until === "number" && Number.isFinite(raw.undo_until) && raw.undo_until > 0 ? raw.undo_until : null;
+  const undo_until = isPositiveSec(raw.undo_until) ? raw.undo_until : null;
   return { id, title: nonEmptyText(raw.title) || id, answer, answer_seq: isPositiveInt(raw.answer_seq) ? raw.answer_seq : null, undo_until };
-}
-
-export function canUndoRetained(retained: RetainedAnswer | null): boolean {
-  if (!retained || !isPositiveInt(retained.answer_seq)) return false;
-  if (retained.undo_until === undefined) return true;
-  return typeof retained.undo_until === "number" && Number.isFinite(retained.undo_until) && Date.now() / 1000 < retained.undo_until;
 }
 
 function pickRecentUndoablePast(past: readonly PastDecision[]): PastDecision | null {
@@ -166,7 +148,7 @@ function pickRecentUndoablePast(past: readonly PastDecision[]): PastDecision | n
 function pickOldestKnownDecisionId(decisions: readonly Decision[]): string | null {
   let oldest: Decision | null = null;
   for (const d of decisions) {
-    if (typeof d.since === "number" && Number.isFinite(d.since) && d.since > 0 && (!oldest || d.since < (oldest.since as number))) oldest = d;
+    if (isPositiveSec(d.since) && (!oldest || d.since < (oldest.since as number))) oldest = d;
   }
   return oldest?.id ?? decisions[0]?.id ?? null;
 }
@@ -179,11 +161,6 @@ function stabilizeOrder(decisions: readonly Decision[], prev: readonly string[])
   for (const d of decisions) if (!seen.has(d.id)) { ordered.push(d); seen.add(d.id); }
   return { ordered, order: ordered.map((d) => d.id) };
 }
-
-const createRequestId = (): string =>
-  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 function buildAuthJsonHeaders(explicitToken?: string): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -272,13 +249,13 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       rt.pageAbort = ac;
       let res: Response;
       try { res = await fetch(url, { cache: "force-cache", credentials: "same-origin", signal: ac?.signal, headers: { Accept: "application/json" } }); }
-      catch (err) { if (isAbort(err)) return; return; }
+      catch { return; }
       if (!rt.mounted || seq !== rt.pageFetchSeq || !res.ok) return;
       let data: unknown = null;
       try { data = await res.json(); } catch { return; }
       if (!rt.mounted || seq !== rt.pageFetchSeq || !isRecord(data)) return;
       pageContentCache.set(url, {
-        page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as DecisionBlock[]) : [],
+        page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as PageBlock[]) : [],
         story: typeof data.story === "string" ? data.story : null,
         glance: isRecord(data.glance) ? (data.glance as DecisionGlance) : null,
         links: isRecord(data.links) ? (data.links as Record<string, string | null>) : null,

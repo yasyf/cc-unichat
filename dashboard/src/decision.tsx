@@ -1,27 +1,20 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
-import { DecisionBlockers } from "./context";
-import { isPositiveInt, nonEmptyText } from "./types";
+import type { LinkMap, PageBlock } from "./blocks";
+import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
+import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText } from "./types";
 
-export type DecisionLinkMap = Readonly<Record<string, string | null | undefined>>;
 export interface DecisionOption { id: string; label: string }
-export interface DecisionBlocker { id?: string | null; title?: string | null }
 export interface DecisionTable { columns?: readonly unknown[] | null; rows?: readonly unknown[] | null }
 export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null; why?: string | null }
-export interface DecisionBlock {
-  kind: string; title?: string | null; text?: string | null; group?: string | null; fold?: boolean | null; visual?: string | null;
-  columns?: readonly unknown[] | null; rows?: readonly unknown[] | null; recommended?: string | null; reason?: string | null;
-  options?: readonly { label?: string | null; detail?: string | null; cost?: string | null }[] | null;
-  [key: string]: unknown;
-}
 export interface DecisionItem {
   id: string; title?: string | null; revision?: string | null; since?: number | null;
-  blocking?: number | null; blockers?: readonly DecisionBlocker[] | null;
+  blocking?: number | null; blockers?: readonly BlockerInput[] | null;
   story?: string | null; status?: string | null; next?: string | null; glance?: DecisionGlance | null;
   recommended?: string | null; reason?: string | null; options?: readonly DecisionOption[] | null;
   consequences?: Readonly<Record<string, string>> | null; explanation?: string | null;
-  tables?: readonly DecisionTable[] | null; page_url?: string | null; links?: DecisionLinkMap | null;
-  card_blocks?: readonly DecisionBlock[] | null; page_blocks?: readonly DecisionBlock[] | null; blocks?: readonly DecisionBlock[] | null;
+  tables?: readonly DecisionTable[] | null; page_url?: string | null; links?: LinkMap | null;
+  card_blocks?: readonly PageBlock[] | null; page_blocks?: readonly PageBlock[] | null; blocks?: readonly PageBlock[] | null;
 }
 export interface RetainedAnswer {
   id: string; title?: string | null; label: string; answer_seq: number | null;
@@ -34,11 +27,11 @@ export type InFlightAction =
   | { kind: "answer"; decisionId: string; optionId: string }
   | { kind: "undo"; decisionId: string; answerSeq: number };
 export interface RenderBlocksOptions {
-  links?: DecisionLinkMap | null;
+  links?: LinkMap | null;
   section?: "lead" | "glance" | "trial" | "comparison" | "details";
 }
-export type RenderBlocksFn = (blocks: readonly DecisionBlock[], options?: RenderBlocksOptions) => React.ReactNode;
-export type RenderRichTextFn = (text: string, links?: DecisionLinkMap | null) => React.ReactNode;
+export type RenderBlocksFn = (blocks: readonly PageBlock[], options?: RenderBlocksOptions) => React.ReactNode;
+export type RenderRichTextFn = (text: string, links?: LinkMap | null) => React.ReactNode;
 
 export interface DecisionPanelProps {
   decision: DecisionItem | null;
@@ -72,7 +65,6 @@ export interface WaitingListProps {
   onSelect: (decisionId: string) => void;
 }
 
-const DATE_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const BARE_STATUS_RE = /^(?:open|waiting|pending|done|closed|answered|active|running)$/i;
 const SAFE_PAGE_URL_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
 const FOLD_TITLES: Record<string, string> = { compare: "Compare options", table: "Supporting table", links: "Supporting links", code: "Supporting code" };
@@ -99,11 +91,6 @@ const BANNER_CLS: Record<DecisionNoticeKind, string> = {
   error: "border-red-200 bg-red-50 text-red-950 dark:border-red-800/70 dark:bg-red-950/40 dark:text-red-100",
 };
 
-function formatSince(v: unknown): { label: string; iso: string } | null {
-  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return null;
-  const d = new Date(v * 1000);
-  return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
-}
 const isValidPageUrl = (u: unknown): u is string => typeof u === "string" && SAFE_PAGE_URL_RE.test(u) && !u.split("/").includes("..");
 const normText = (v: unknown) => nonEmptyText(v).replace(/\{[^{}|\r\n\s]+\|([^{}|\r\n]+)\}/g, "$1").replace(/\s+/g, " ").toLowerCase();
 const isRedundant = (v: unknown, seen: ReadonlySet<string>) => {
@@ -114,16 +101,11 @@ const isRedundant = (v: unknown, seen: ReadonlySet<string>) => {
 };
 const hasContent = (node: React.ReactNode): boolean =>
   node !== null && node !== undefined && typeof node !== "boolean" && (!Array.isArray(node) || node.some(hasContent));
-const canUndoRetained = (r: RetainedAnswer | null | undefined, nowSec?: number) =>
-  Boolean(r && isPositiveInt(r.answer_seq)) &&
-  (r!.undo_until === undefined || (typeof r!.undo_until === "number" && Number.isFinite(r!.undo_until) && (nowSec ?? Date.now() / 1000) < r!.undo_until));
-const normalizeOptions = (raw: DecisionItem["options"]): DecisionOption[] =>
-  Array.isArray(raw) ? raw.filter((o): o is DecisionOption => Boolean(o && typeof o.id === "string" && o.id && typeof o.label === "string" && o.label)) : [];
-const normalizeBlockers = (raw: DecisionItem["blockers"]) =>
-  Array.isArray(raw) ? raw.flatMap((b) => { const id = nonEmptyText(b?.id), title = nonEmptyText(b?.title); return id || title ? [{ id, title: title || id }] : []; }) : [];
-const getBlockingCount = (dec: DecisionItem, blockers: readonly { id: string; title: string }[]) =>
-  Math.max(isPositiveInt(dec.blocking) ? dec.blocking : 0, blockers.length);
-const blockKey = (b: DecisionBlock) => JSON.stringify([b.kind, nonEmptyText(b.text), nonEmptyText(b.happened), nonEmptyText(b.matters), b.beats]);
+export const canUndoRetained = (r: { answer_seq?: number | null; undo_until?: number | null } | null | undefined, nowSec?: number) =>
+  Boolean(r && isPositiveInt(r.answer_seq)) && (r!.undo_until === undefined || (isPositiveSec(r!.undo_until) && (nowSec ?? Date.now() / 1000) < r!.undo_until));
+export const normalizeOptions = (raw: unknown): DecisionOption[] =>
+  Array.isArray(raw) ? raw.filter((o): o is DecisionOption => isRecord(o) && typeof o.id === "string" && Boolean(o.id) && typeof o.label === "string" && Boolean(o.label)).map((o) => ({ id: o.id, label: o.label })) : [];
+const blockKey = (b: PageBlock) => JSON.stringify([b.kind, nonEmptyText(b.text), nonEmptyText(b.happened), nonEmptyText(b.matters), b.beats]);
 const sameList = (a: readonly string[], b: readonly string[]) => a.length > 0 && a.length === b.length && a.every((v, i) => v === b[i]);
 
 function revealEl(el: HTMLElement | null, block: ScrollLogicalPosition, focus = false): void {
@@ -134,21 +116,21 @@ function revealEl(el: HTMLElement | null, block: ScrollLogicalPosition, focus = 
   if (vh > 0 && (top < 0 || bottom > vh)) el.scrollIntoView({ block });
 }
 
-function storyTexts(b: DecisionBlock | null | undefined): string[] {
+function storyTexts(b: PageBlock | null | undefined): string[] {
   if (!b || b.kind !== "story") return [];
   const h = normText(b.happened), m = normText(b.matters);
   const beats = Array.isArray(b.beats) ? b.beats.map((x: unknown) => normText(typeof x === "string" ? x : (x as { text?: unknown } | null)?.text)) : [];
   return [h, m, h && m ? `${h} ${m}` : "", ...beats].filter(Boolean);
 }
 
-function defaultFoldTitle(b: DecisionBlock): string {
+function defaultFoldTitle(b: PageBlock): string {
   const explicit = nonEmptyText(b.title);
   if (explicit) return explicit;
   const k = b.kind === "visual" ? String(b.visual ?? "") : b.kind;
   return FOLD_TITLES[k] ?? (k.startsWith("code:") ? "Supporting code" : b.kind.replace(/_/g, " "));
 }
 
-function tableFirstCol(b: DecisionBlock): string[] {
+function tableFirstCol(b: PageBlock): string[] {
   if (b.kind !== "table" || !Array.isArray(b.rows)) return [];
   return b.rows.flatMap((row: unknown) => {
     const cells = Array.isArray(row) ? row : row && typeof row === "object" && Array.isArray((row as { cells?: unknown[] }).cells) ? (row as { cells: unknown[] }).cells : null;
@@ -160,7 +142,7 @@ function tableFirstCol(b: DecisionBlock): string[] {
   });
 }
 
-function pageCoversCardTable(pageBlocks: readonly DecisionBlock[], cardTable: DecisionBlock): boolean {
+function pageCoversCardTable(pageBlocks: readonly PageBlock[], cardTable: PageBlock): boolean {
   const cardRows = tableFirstCol(cardTable);
   const cardCols = Array.isArray(cardTable.columns) ? cardTable.columns.map((c: unknown) => normText(String(c ?? ""))) : [];
   return pageBlocks.some((b) => {
@@ -181,9 +163,9 @@ function deriveDecisionView(decision: DecisionItem) {
 
   const storyBlock = [...card, ...page, ...generic].find((b) => storyTexts(b).length > 0) ?? null;
   const summaryText = nonEmptyText(decision.story);
-  const leadBlocks: DecisionBlock[] = [];
+  const leadBlocks: PageBlock[] = [];
   const seenTexts = new Set<string>();
-  const addLead = (b: DecisionBlock, texts: string[]) => { leadBlocks.push(b); texts.forEach((t) => seenTexts.add(t)); };
+  const addLead = (b: PageBlock, texts: string[]) => { leadBlocks.push(b); texts.forEach((t) => seenTexts.add(t)); };
   if (storyBlock) {
     addLead(storyBlock, storyTexts(storyBlock));
     if (summaryText && !isRedundant(summaryText, seenTexts)) addLead({ kind: "text", text: summaryText }, [normText(summaryText)]);
@@ -200,7 +182,7 @@ function deriveDecisionView(decision: DecisionItem) {
   let gStatus = nonEmptyText(rawG?.status) || (!rawG && !BARE_STATUS_RE.test(topStatus) ? topStatus : "");
   let gNext = nonEmptyText(rawG?.next) || (!rawG ? nonEmptyText(decision.next) : "");
   let gChanged = nonEmptyText(rawG?.changed), gWhy = nonEmptyText(rawG?.why), gTone = nonEmptyText(rawG?.tone);
-  let hoisted: DecisionBlock | null = null;
+  let hoisted: PageBlock | null = null;
   if (!gStatus && !gNext && !gChanged) {
     hoisted = [...page, ...card].find((b) => b?.kind === "status" && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.text))) ?? null;
     if (hoisted) {
@@ -212,10 +194,10 @@ function deriveDecisionView(decision: DecisionItem) {
   if (gStatus && isRedundant(gStatus, seenTexts)) gStatus = "";
   const statusNorm = normText(gStatus);
   if (gNext && (isRedundant(gNext, seenTexts) || (statusNorm && isRedundant(gNext, new Set([statusNorm]))))) gNext = "";
-  const glanceBlock: DecisionBlock | null =
+  const glanceBlock: PageBlock | null =
     gStatus || gNext || gChanged ? { kind: "status", tone: gTone || "info", status: gStatus, changed: gChanged, next: gNext, why: gWhy } : null;
 
-  const isDupLead = (b: DecisionBlock): boolean =>
+  const isDupLead = (b: PageBlock): boolean =>
     leadKeys.has(blockKey(b)) ||
     (b.kind === "story" && Boolean(storyBlock) && storyTexts(b).length > 0 && storyTexts(b).every((t) => seenTexts.has(t))) ||
     (b.kind === "text" && isRedundant(b.text, seenTexts)) ||
@@ -226,13 +208,13 @@ function deriveDecisionView(decision: DecisionItem) {
       (!nonEmptyText(b.text) || normText(b.text) === statusNorm || normText(b.text) === normText(gNext)));
 
   const tableIdx = card.findIndex((b) => b?.kind === "table" && Array.isArray(b.rows) && b.rows.length > 0);
-  const usedCardBlocks = new Set<DecisionBlock>(), usedCardTexts = new Set<string>();
+  const usedCardBlocks = new Set<PageBlock>(), usedCardTexts = new Set<string>();
   const hasCardTable = tableIdx !== -1;
-  let comparisonTitle = "", comparisonBlocks: DecisionBlock[] = [];
+  let comparisonTitle = "", comparisonBlocks: PageBlock[] = [];
   if (hasCardTable && (page.length === 0 || !pageCoversCardTable(page, card[tableIdx]))) {
     const cardTable = card[tableIdx];
     usedCardBlocks.add(cardTable);
-    const before: DecisionBlock[] = [], after: DecisionBlock[] = [];
+    const before: PageBlock[] = [], after: PageBlock[] = [];
     const introNorm = normText(cardTable.text), seen = new Set(seenTexts);
     card.forEach((b, i) => {
       if (i === tableIdx || !b || b.kind !== "text" || isDupLead(b)) return;
@@ -249,7 +231,7 @@ function deriveDecisionView(decision: DecisionItem) {
     comparisonBlocks = [...before, { ...cardTable, title: "", text: showIntro ? cardTable.text : "", fold: false }, ...after];
   }
 
-  let detailsSource = "", trialBlocks: DecisionBlock[] = [], detailBlocks: DecisionBlock[] = [];
+  let detailsSource = "", trialBlocks: PageBlock[] = [], detailBlocks: PageBlock[] = [];
   for (const [source, raw] of [["page_blocks", page], ["card_blocks", card], ["blocks", generic]] as const) {
     if (!raw.length) continue;
     const filtered = raw.filter(
@@ -271,11 +253,11 @@ function deriveDecisionView(decision: DecisionItem) {
     (typeof decision.recommended === "string" && decision.recommended) ||
     (nonEmptyText(optionsBlock?.recommended) ? optionsBlock!.recommended! : null);
   const reason = nonEmptyText(decision.reason) || nonEmptyText(optionsBlock?.reason);
-  const links = decision.links && typeof decision.links === "object" && !Array.isArray(decision.links) ? decision.links : null;
+  const links = isRecord(decision.links) ? (decision.links as LinkMap) : null;
   return { leadBlocks, glanceBlock, trialBlocks, comparisonTitle, comparisonBlocks, hasCardTable, detailsSource, detailBlocks, optionsBlock, recommended, reason, links };
 }
 
-function getOptionNote(decision: DecisionItem, option: DecisionOption, optionsBlock: DecisionBlock | null, hideTable: boolean): string {
+function getOptionNote(decision: DecisionItem, option: DecisionOption, optionsBlock: PageBlock | null, hideTable: boolean): string {
   if (hideTable && Array.isArray(optionsBlock?.options)) {
     const entry = optionsBlock.options.find((o) => o?.label === option.label);
     return entry ? [nonEmptyText(entry.detail), nonEmptyText(entry.cost) ? `Cost: ${nonEmptyText(entry.cost)}` : ""].filter(Boolean).join("; ") : "";
@@ -299,7 +281,7 @@ function normalizeTables(tables: DecisionItem["tables"]): NormalizedTable[] {
   });
 }
 
-function LegacyTables({ tables, links, renderRichText }: { tables: readonly NormalizedTable[]; links: DecisionLinkMap | null; renderRichText: RenderRichTextFn }) {
+function LegacyTables({ tables, links, renderRichText }: { tables: readonly NormalizedTable[]; links: LinkMap | null; renderRichText: RenderRichTextFn }) {
   return (
     <div className="evidence-tables flex min-w-0 flex-col gap-3">
       {tables.map((tbl, tIdx) => (
@@ -379,7 +361,7 @@ export function DecisionPanel({
   const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision) : null), [activeDecision]);
   const slots = React.useMemo(() => {
     if (!view) return null;
-    const run = (blocks: readonly DecisionBlock[], section: RenderBlocksOptions["section"]) => {
+    const run = (blocks: readonly PageBlock[], section: RenderBlocksOptions["section"]) => {
       if (!blocks.length) return null;
       const node = renderBlocks(blocks, { links: view.links, section });
       return hasContent(node) ? node : null;
@@ -410,9 +392,8 @@ export function DecisionPanel({
         : "This drive has no open decisions waiting on you.",
     );
   } else {
-    const blockers = normalizeBlockers(activeDecision.blockers);
-    const blockingCount = getBlockingCount(activeDecision, blockers);
-    const since = formatSince(activeDecision.since);
+    const blockingCount = getBlockingCount(activeDecision);
+    const since = formatTimestampSec(activeDecision.since);
     const options = normalizeOptions(activeDecision.options);
     const lockedForRetry = Boolean(pendingRetry && pendingRetry.decisionId === activeDecision.id);
     const canUndo = canUndoRetained(retainedAnswer, nowSec);
@@ -594,8 +575,8 @@ export function WaitingList({
         ) : (
           decisions.map((dec) => {
             const isSelected = !hasRetainedAnswer && dec.id === selectedDecisionId;
-            const blockingCount = getBlockingCount(dec, normalizeBlockers(dec.blockers));
-            const since = formatSince(dec.since);
+            const blockingCount = getBlockingCount(dec);
+            const since = formatTimestampSec(dec.since);
             return (
               <li key={dec.id}>
                 <Button
