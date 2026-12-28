@@ -21,7 +21,7 @@ from cc_unichat import cli, clock, effects, log, reduce, run, web
 from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
-from cc_unichat.daemon import Daemon
+from cc_unichat.daemon import Daemon, logged
 from cc_unichat.intake import Follower, Heard, Transport
 from cc_unichat.log import Log, StateError
 from cc_unichat.meta import Defect
@@ -1573,17 +1573,20 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
         assert selects
         return [r[3] for r in daemon.log.db.execute(f"explain query plan {selects[0]}").fetchall()]
 
-    kind_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "", "data": {"of": "ruling"}}))
+    kind_plan = plan_of(lambda: logged(daemon.log, daemon.state, "", {"of": "ruling"}))
     assert kind_plan == ["SEARCH events USING INDEX events_kind (kind=? AND rowid>? AND rowid<?)"]
 
-    subj_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "lane-a", "data": {}}))
+    subj_plan = plan_of(lambda: logged(daemon.log, daemon.state, "lane-a", {}))
     assert subj_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
 
-    both_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "post-3", "data": {"of": "post.published"}}))
+    both_plan = plan_of(lambda: logged(daemon.log, daemon.state, "post-3", {"of": "post.published"}))
     assert both_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
 
-    text_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "", "data": {"of": "ruling", "text": "keep"}}))
-    assert text_plan == ["SEARCH events USING INDEX events_kind (kind=? AND rowid>? AND rowid<?)"]
+    searched = {"of": "ruling", "text": "keep", "drive": "a"}
+    logged(daemon.log, daemon.state, "", searched)  # FTS5 reads its config on first use; plan the query itself
+    text_plan = plan_of(lambda: logged(daemon.log, daemon.state, "", searched))
+    assert text_plan[0].startswith("SCAN search VIRTUAL TABLE")
+    assert text_plan[1:] == ["SEARCH events USING INTEGER PRIMARY KEY (rowid=?)"]
 
     run_plan = plan_of(lambda: daemon.log.page("kind='post.published' and subject=?", 0, 10, 1, ("post-3",)))
     assert run_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
@@ -1594,6 +1597,37 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
     web_plan = plan_of(channel.page)
     assert web_plan == ["SEARCH events USING INDEX moments (seq>? AND seq<?)"]
     daemon.log.db.close()
+
+
+def test_a_text_search_reads_one_drive_from_its_index_and_history_is_filled_offline(tmp_path: Path) -> None:
+    db_path = tmp_path / "log.db"
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(
+            "create table events (seq integer primary key, at real not null, kind text not null,"
+            " subject text not null, data text not null)"
+        )
+        old = [("lane-a", "ship it before Friday"), ("C1/1.0", "ship it, unrouted"), ("lane-b", "ship it to staging")]
+        rows = [(subject, json.dumps({"words": words})) for subject, words in old]
+        raw.executemany("insert into events values (null, 1.0, 'ruling', ?, ?)", rows)
+    events, state = Log(db_path), State()
+    for lane in ("lane-a", "lane-b"):
+        state, _ = events.append(state, 2.0, "lane.configured", lane, {"channel": "C1"})
+    state, _ = events.append(state, 3.0, "ruling", "lane-a", {"words": "ship it after the freeze"})
+    state, _ = events.append(state, 4.0, "ruling", "lane-b", {"words": "ship it after review"})
+
+    def found(text: str, drive: str = "lane-a") -> list[int] | str:
+        got = logged(events, state, "", {"text": text, "drive": drive})
+        return got.get("refused") or [e["seq"] for e in got["events"]]
+
+    assert (found("ship it"), found("ship it", "lane-b"), found('"words": "ship'), found("Ship")) == ([6], [7], [6], [])
+    assert (found("review"), found("before Friday")) == ([], [])
+    assert events.fill(state) == 2 and events.fill(state) == 0
+    assert (found("ship it"), found("ship it", "lane-b"), found("before Friday")) == ([1, 6], [3, 7], [1])
+    assert found("it") == "a text search needs at least 3 characters"
+    assert logged(events, state, "", {"text": "ship it"}) == {
+        "refused": "a text search reads one drive's events: name it with --drive, or search from its run"
+    }
+    events.db.close()
 
 
 @pytest.mark.anyio

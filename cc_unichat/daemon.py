@@ -187,6 +187,20 @@ def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
     return "claim" if h == "remote" else "checkout" if h == "local" and p.get("checkout") else None
 
 
+def logged(log: Log, state: State, subject: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or state.seq + 1
+    clauses = [("kind = ?", of), ("subject = ?", subject)]
+    where, terms = " and ".join(c for c, v in clauses if v) or "1", tuple(v for _, v in clauses if v)
+    after, limit = data.get("after", 0), data.get("limit", 50)
+    if not text:
+        return {"events": [asdict(e) for e in log.page(where, after, before, limit, terms)]}
+    if not (drive := data.get("drive") or reduce.drive_of(state, data.get("run") or "")):
+        return {"refused": "a text search reads one drive's events: name it with --drive, or search from its run"}
+    if len(text) < 3:
+        return {"refused": "a text search needs at least 3 characters"}
+    return {"events": [asdict(e) for e in log.search(drive, text, where, after, before, limit, terms)]}
+
+
 class Daemon:
     def __init__(
         self,
@@ -403,12 +417,6 @@ class Daemon:
             return {"items": [mail(e) for e in self.log.events(list(fresh))]}
         if kind == "spend":
             return spend.summary(self.state, self.now())
-        if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does
-            of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or self.state.seq + 1
-            clauses = [("kind = ?", of), ("subject = ?", subject), ("instr(data, ?) > 0", text)]
-            where, terms = " and ".join(c for c, v in clauses if v) or "1", tuple(v for _, v in clauses if v)
-            got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
-            return {"events": [asdict(e) for e in got]}
         check = kind == "drive.check"
         ev_kind = "drive.started" if check else kind
         if not check:
@@ -459,6 +467,13 @@ class Daemon:
                 return {"refused": prepared}
             if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
+        if self.ready and request["kind"] == "log":  # read-only off the loop, so no read holds up a write
+
+            def read(state: State = self.state) -> dict[str, Any]:
+                with closing((log := Log(self.log.path, readonly=True)).db):
+                    return logged(log, state, request["subject"], request.get("data") or {})
+
+            return await asyncio.to_thread(read)
         reply = self.answer(request, local=local)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
             done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()

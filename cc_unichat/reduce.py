@@ -133,6 +133,10 @@ def lane_of(state: State, id: str) -> str | None:
     return subject.id if isinstance(subject, Lane) else getattr(subject, "lane", None)
 
 
+def drive_of(state: State, id: str) -> str | None:
+    return lane_of(state, id) or lane_of(state, getattr(state.subjects.get(id), "about", None) or "")
+
+
 def lane_of_run(state: State, run: Run) -> str | None:
     return run.lane or lane_of(state, run.about)
 

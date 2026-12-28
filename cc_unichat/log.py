@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
-from .reduce import reduce
+from .reduce import drive_of, reduce
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -22,9 +22,11 @@ create table if not exists subjects (id text primary key, kind text not null, da
 create table if not exists state (key text primary key, value text not null);
 create table if not exists inbox (id integer primary key, kind text not null,
     subject text not null, data text not null, frame text unique);
+create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
+INDEX = "insert into search(rowid, drive, data) values(?,?,?)"
 SCALARS = (str, int, float, bool, type(None))
 
 Outbox = list[tuple[str, Effect]]
@@ -33,6 +35,18 @@ MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 
 
 class StateError(RuntimeError): ...
+
+
+def quoted(text: str) -> str:
+    return '"' + text.replace('"', '""') + '"'
+
+
+def mark(drive: str) -> str:
+    return f"\x1f{drive}\x1f"
+
+
+def scope(state: State, subject: str, data: Mapping[str, Any]) -> str | None:
+    return mark(drive) if (drive := drive_of(state, subject) or drive_of(state, data.get("run") or "")) else None
 
 
 def kinds(cls: type[Subject] = Subject) -> dict[str, type[Subject]]:
@@ -175,6 +189,27 @@ class Log:
         rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
+    def search(
+        self, drive: str, text: str, where: str, after: int, before: int, limit: int, params: Sequence[str] = ()
+    ) -> list[Event]:
+        query = "select seq, at, kind, subject, events.data from search cross join events on seq = search.rowid where"
+        query += f" search match ? and search.rowid > ? and search.rowid < ? and ({where}) order by search.rowid desc"
+        match = f"drive : {quoted(mark(drive))} AND data : {quoted(text)}"
+        rows = self.db.execute(f"{query} limit ?", (match, after, before, *params, limit)).fetchall()
+        return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
+
+    def fill(self, state: State, batch: int = 1000) -> int:
+        first = self.db.execute("select rowid from search order by rowid limit 1").fetchone()
+        below, filled = first[0] if first else 1 << 62, 0
+        query = "select seq, subject, data from events where seq < ? order by seq desc limit ?"
+        while rows := self.db.execute(query, (below, batch)).fetchall():
+            found = [(seq, to, data) for seq, subject, data in rows if (to := scope(state, subject, json.loads(data)))]
+            self.db.execute("begin immediate")
+            with self.db:
+                self.db.executemany(INDEX, found)
+            below, filled = rows[-1][0], filled + len(found)
+        return filled
+
     def last_at(self, kind: str, subjects: Sequence[str]) -> dict[str, float]:
         if not subjects:
             return {}
@@ -278,6 +313,8 @@ class Log:
         with self.db:
             seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid
             after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+            if drive := scope(after, subject, data):
+                self.db.execute(INDEX, (seq, drive, encoded))
             box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
             self.db.executemany("insert into outbox values(?,?,?)", [(i, e.kind, json.dumps(e.data)) for i, e in box])
             self.db.execute("delete from outbox where id = ?", (done,))

@@ -11,7 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import changes, cli, drive, hosts, pages, pi, run, spend
-from cc_unichat.daemon import Daemon
+from cc_unichat.daemon import Daemon, logged
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
@@ -8578,7 +8578,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         assert [json.loads(raw) for raw in header_path.read_text().splitlines()] == [head]
         assert r1.open and r1.held is None and (r1.stream, r1.host, r1.workspace) == (str(header_path), "bx_1", "ws-1")
         assert r1.attach == ["cc-remote", "attach", "ws-1"] and header_path.with_suffix(".pid").exists()
-        assert len(restarted.answer({"kind": "log", "subject": run1, "data": {"of": "run.started"}})["events"]) == 1
+        assert len(logged(restarted.log, s, run1, {"of": "run.started"})["events"]) == 1
         assert not (restarted.log.pending() or s.defects or dangling(s) or stalled(s))
     finally:
         await close(restarted)
