@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import fcntl
 import functools
 import itertools
 import json
@@ -45,6 +46,7 @@ DEFAULT_VERBS = (
 )
 MCP_VERBS = (*DEFAULT_VERBS, "steer")
 CALL_CTX: contextvars.ContextVar[Any] = contextvars.ContextVar("ccu_call_ctx", default=None)
+LOCK: Path | None = None
 
 
 def call_env() -> Mapping[str, str]:
@@ -227,36 +229,48 @@ async def install_ui(daemon: Daemon) -> None:
 
 
 async def serve() -> None:
-    await changes.load(HOME / "config.toml")
-    config = tomllib.loads((HOME / "config.toml").read_text())
-    table = dict(EXECUTORS)
-    running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
-    table["subscribe"] = intake.subscriber(running.submit, config["owner"])
-    table["cci.follow"] = cci.follower(running)
-    pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+    lock = Path(os.environ.get("CCU_LOG_LOCK") or LOCK or Path.home() / ".local/state/cc-unichat/log.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
     try:
-        async with await running.listen(HOME / "ccu.sock") as server:
-            click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
-            state = await running.replay()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StateError(f"log writer lock {lock} is held; stop the active writer first") from None
+        os.ftruncate(fd, 0)
+        await changes.load(HOME / "config.toml")
+        config = tomllib.loads((HOME / "config.toml").read_text())
+        table = dict(EXECUTORS)
+        running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
+        table["subscribe"] = intake.subscriber(running.submit, config["owner"])
+        table["cci.follow"] = cci.follower(running)
+        pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+        try:
+            async with await running.listen(HOME / "ccu.sock") as server:
+                click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
+                state = await running.replay()
+                pre.cancel()
+                await asyncio.gather(pre, return_exceptions=True)
+                running.finish(state)
+                rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
+                cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
+                running.started()
+                running.submit("budget.configured", spend.BUDGET, cfg)
+                running.resume()
+                running.submit("transport.start", intake.TRANSPORT, {})
+                for drive in cci.drives():
+                    running.submit("cci.start", f"cci:{drive}", {})
+                async with await webhook.listen(running, webhook.secret(HOME)):
+                    running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
+                    task.add_done_callback(running.running.discard)
+                    await server.serve_forever()
+        finally:
             pre.cancel()
             await asyncio.gather(pre, return_exceptions=True)
-            running.finish(state)
-            rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-            cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
-            running.started()
-            running.submit("budget.configured", spend.BUDGET, cfg)
-            running.resume()
-            running.submit("transport.start", intake.TRANSPORT, {})
-            for drive in cci.drives():
-                running.submit("cci.start", f"cci:{drive}", {})
-            async with await webhook.listen(running, webhook.secret(HOME)):
-                running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
-                task.add_done_callback(running.running.discard)
-                await server.serve_forever()
+            await WATCHER.close()
+            running.log.db.close()
     finally:
-        pre.cancel()
-        await asyncio.gather(pre, return_exceptions=True)
-        await WATCHER.close()
+        os.close(fd)
 
 
 @main.command()

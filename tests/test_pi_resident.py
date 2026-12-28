@@ -420,6 +420,8 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
             "binary": str(fake_bin),
             "mcp": False,
             "packages": [],
+            "local_packages": [],
+            "local_plugin_packages": [],
         },
     )
     return home, reg_dir, log_file, gate_dir
@@ -2370,3 +2372,48 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
         assert any(r.get("op") == "steer" and r.get("pid") == pid1 and r.get("seq") == ans["seq"] for r in rows)
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
+async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+    ch_pkg = {"source": "git:github.com/yasyf/captain-hook@027711374b1a6a48b9162ce495a1c5c2a19ba042", "skills": []}
+    notes_pkg = "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9"
+    ccu_pkg = "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b"
+
+    def read_pkgs(env: dict[str, str]) -> list[Any]:
+        return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
+
+    find_pi = await run.environment("run-find-pi", "find", task_model="pi:neon")
+    op_pi = await run.environment("run-op-pi", "operator", task_model="pi:neon")
+    owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
+    assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
+    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+
+    monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
+    find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
+    op_extra = await run.environment("run-op-x", "operator", task_model="pi:neon")
+    assert find_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
+    assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
+
+    existing = ["npm:pi-notify@1.5.0"]
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
+    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [
+        *existing,
+        ch_pkg,
+        notes_pkg,
+    ]
+    assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [
+        *existing,
+        ch_pkg,
+        notes_pkg,
+        ccu_pkg,
+    ]
+    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"])
+    assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
+
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})
+    assert read_pkgs(await run.environment("run-op-over", "operator", task_model="pi:neon")) == []

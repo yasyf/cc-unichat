@@ -109,11 +109,6 @@ def local_source(spec: str) -> bool:
     return not (spec.lower().startswith(("npm:", "git:", "builtin:", "github:")) or "://" in spec)
 
 
-def home_rel(path: Path) -> str:
-    h = Path.home()
-    return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
-
-
 def validate_package(entry: object) -> str | dict[str, Any]:
     src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
     if not isinstance(src, str) or not (spec := src.strip()):
@@ -136,10 +131,13 @@ def validate_package(entry: object) -> str | dict[str, Any]:
 
 
 def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
-    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
+    cfg, raw = PROFILES.get("pi") or {}, profile.get("pi_packages")
+    extra = ("local_packages", "local_plugin_packages")[: 1 + bool(profile.get("plugin"))]
+    keys = ("packages", *(extra if profile.get("host") == "local" else ()))
+    seqs = [raw] if raw is not None else [cfg.get(k, ()) for k in keys]
+    if any(isinstance(seq, str | bytes) or not isinstance(seq, Sequence) for seq in seqs):
         raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
+    items = [validate_package(entry) for seq in seqs for entry in seq]
     return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
 
 
@@ -225,8 +223,9 @@ def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
     agent_dir, sess_dir, pkgs = home / "agents" / role, home / "sessions", resolve_packages(profile)
+    user = Path.home()
     missing = [
-        home_rel(p)
+        f"~/{p.relative_to(user)}" if p.is_relative_to(user) else str(p)
         for e in pkgs
         if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists()
     ]

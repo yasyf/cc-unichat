@@ -1447,7 +1447,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
-        plugin = []
+        plugin = ["ccu@pi"] if profile.get("plugin") else []
     elif is_codex:
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
         overrides = codex_overrides(argv)
@@ -1485,7 +1485,8 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     env = await environment("run-1", role)
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
-    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*PROFILES["session"]["packs"], *plugin]
+    packs = PROFILES["session"]["pi_packs" if is_pi else "packs"]
+    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*packs, *plugin]
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
     assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == PROFILES["session"]["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"]
@@ -8633,3 +8634,140 @@ async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fak
     assert (jk, jdata["pid"], jdata["host"], jdata["workspace"]) == ("run.started", 434343, "m-job", "w-job")
     assert not job_stream.with_suffix(".step").exists()
     assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-old --config c.yaml"]
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_box_sync_reattaches_exited_step_to_drain_tail_and_treats_missing_exit_code_as_unknown(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    line1 = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "mid"}]}})
+    line2 = json.dumps({"type": "result", "subtype": "success", "session_id": "s-gap", "result": "tail result ok"})
+    gate = fakes / "tail-gate"
+    claude_bin = fakes.parent / "bin" / "claude"
+    claude_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, time\n"
+        "sys.stdin.buffer.read()\n"
+        f"print({line1!r}, flush=True)\n"
+        f"p = pathlib.Path({str(gate)!r})\n"
+        "while not p.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"print({line2!r}, flush=True)\n"
+    )
+    claude_bin.chmod(0o755)
+    server1 = daemon(run.HOME)
+    server2 = None
+    try:
+        server1.submit("owner.said", "C1/1.0", {"text": "drain tail", "channel": "C1"})
+        gate.write_text("")
+        await settle(server1)
+        gate.unlink()
+        seq = server1.submit("task", "ask-1", {"brief": "drain tail", "role": "builder"}).seq
+        await until_true(
+            lambda: any(
+                r.about == f"task-{seq}" and r.stream is not None and '"mid"' in Path(r.stream).read_text()
+                for r in server1.state.live(Run)
+            )
+        )
+        [builder] = [r for r in server1.state.live(Run) if r.about == f"task-{seq}"]
+        assert builder.stream is not None
+        stream = Path(builder.stream)
+        head, skip = run.header(stream)
+        step = head["step"]
+        mid_len = len(line1) + 1
+        await until_true(lambda: run.read_step(stream, skip, stream.stat().st_size)[1] == mid_len)
+
+        # Stop daemon mid-turn (cancelling BoxHost.follow): must write no synthetic ccu.exit.
+        pending = list(server1.running)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if server1.timer:
+            server1.timer.cancel()
+        await run.WATCHER.close()
+        server1.log.db.close()
+        assert run.inspect_stream(stream)[3] is None and "ccu.exit" not in stream.read_text()
+        assert run.read_step(stream, skip, stream.stat().st_size)[1] == mid_len
+
+        # Worker finishes during the daemon gap; status omits offset and exitCode on restart.
+        gate.write_text("")
+        await until_true(lambda: (fakes / "steps" / step / "exit").is_file())
+        wrap_cc_remote(
+            fakes,
+            "if args[:2] == ['step', 'status']:\n"
+            "    sd = log / 'steps' / args[3]\n"
+            "    pid = (sd / 'pid').read_text().strip() if (sd / 'pid').is_file() else ''\n"
+            "    extra = {'offset': 0} if os.environ.get('FAKE_STATUS_OFFSET') == 'zero' else {}\n"
+            "    print(json.dumps({'machine': args[2], 'step': args[3], 'pid': pid, 'state': 'exited'} | extra))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['step', 'watch'] and os.environ.get('FAKE_WATCH_OMIT_CODE'):\n"
+            "    for raw in sys.stdin:\n"
+            "        req = json.loads(raw)\n"
+            "        if req.get('op') == 'add':\n"
+            "            sd = log / 'steps' / req['step']\n"
+            "            data = (sd / 'out').read_bytes()\n"
+            "            off = int(req.get('offset', 0))\n"
+            "            pid = (sd / 'pid').read_text().strip() if (sd / 'pid').is_file() else ''\n"
+            "            ev = {'machine': req['machine'], 'step': req['step'], 'pid': pid, 'offset': len(data)}\n"
+            "            if tail := data[off:]:\n"
+            "                print(json.dumps(ev | {'type': 'output', 'data': tail.decode()}), flush=True)\n"
+            "            print(json.dumps(ev | {'type': 'exit'}), flush=True)\n"
+            "    sys.exit(0)\n",
+        )
+        server2 = daemon(run.HOME)
+        server2.started()
+        server2.resume()
+        await settle(server2)
+        ended = server2.state[builder.id]
+        assert ended.outcome == "ok" and ended.result == "tail result ok"
+        assert server2.state[f"task-{seq}"].outcome == "ok"
+        assert stream.read_text().count("tail result ok") == 1
+        assert run.read_step(stream, skip, stream.stat().st_size)[1] == len(line1) + len(line2) + 2
+        assert (exited := run.inspect_stream(stream)[3]) is not None and exited["code"] == 0
+
+        # Missing exitCode without signal/OOM is unknown (None -> lost), even after draining tail on stale zero offset.
+        assert run.exit_code({}) is None and run.exit_code({"exitCode": None}) is None
+        assert run.exit_code({"exitCode": False}) is None and run.exit_code({"exitCode": 0}) == 0
+        assert run.exit_code({"signal": "SIGTERM"}) == 128 and run.exit_code({"oomKilled": True}) == 128
+
+        miss_step = "ccu-miss-0"
+        miss_sd = fakes / "steps" / miss_step
+        miss_sd.mkdir(parents=True)
+        (miss_sd / "pid").write_text("99999")
+        (miss_sd / "out").write_text(f"{line1}\n{line2}\n")
+        (miss_sd / "exit").write_text("0")
+        miss_stream = spool(
+            tmp_path,
+            {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": miss_step},
+            f"{line1}\n".encode(),
+        )
+        run.write_step(miss_stream, "99999", mid_len)
+        r_miss = Run(
+            id="run-miss",
+            wait=Wait(deadline=1.0),
+            role="builder",
+            about="task-miss",
+            host="m-1",
+            workspace="w-1",
+            stream=str(miss_stream),
+        )
+        monkeypatch.setenv("FAKE_STATUS_OFFSET", "zero")
+        monkeypatch.setenv("FAKE_WATCH_OMIT_CODE", "1")
+        mk, _, mdata = await follow_ended("50.1", r_miss, State().put(r_miss))
+        assert mk == "run.ended" and mdata["outcome"] == "lost" and mdata["result"] == "tail result ok"
+        assert miss_stream.read_text().count("tail result ok") == 1
+        assert (miss_ex := run.inspect_stream(miss_stream)[3]) is not None and miss_ex["code"] is None
+        assert run.read_step(miss_stream, run.header(miss_stream)[1], miss_stream.stat().st_size)[1] == (
+            len(line1) + len(line2) + 2
+        )
+    finally:
+        gate.write_text("")
+        await run.WATCHER.close()
+        if server2 is not None:
+            if server2.timer:
+                server2.timer.cancel()
+            server2.log.db.close()
+        else:
+            if server1.timer:
+                server1.timer.cancel()
+            server1.log.db.close()
