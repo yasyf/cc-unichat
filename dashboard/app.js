@@ -1072,7 +1072,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       if (hasBlocking) {
         const blk = document.createElement("span");
         blk.className = "badge badge-blocking";
-        blk.textContent = `Blocking ${blockingCount}`;
+        blk.textContent = `Waiting for this decision (${blockingCount})`;
         meta.appendChild(blk);
       }
       if (sinceLabel) {
@@ -1402,7 +1402,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         if (hasBlocking) {
           const b = document.createElement("span");
           b.className = "waiting-item-blocking";
-          b.textContent = `Blocking ${blockingCount}`;
+          b.textContent = `Waiting for this decision (${blockingCount})`;
           meta.appendChild(b);
         }
         if (sinceText) {

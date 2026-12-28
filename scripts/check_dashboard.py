@@ -595,7 +595,11 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     # and oldest known waiting decision (d-oldest, ignoring since=0)
     assert page.locator("#drive-name").inner_text() == "Orbiter"
     assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
-    assert page.locator(".badge-blocking").inner_text() == "Blocking 2"
+    assert page.locator(".badge-blocking").inner_text() == "Waiting for this decision (2)"
+    assert (
+        page.locator(".waiting-item[data-decision-id='d-oldest'] .waiting-item-blocking").inner_text()
+        == "Waiting for this decision (2)"
+    )
     assert page.locator("#context-card").is_visible()
     assert "$2.75" in page.locator("#context-card").inner_text()
     _assert_orbiter_oldest_evidence(page, is_phone=True)
@@ -1067,6 +1071,8 @@ def _run_drive_summary_flow(
 
         # Decision blockers visible, plain-text safe, and phone choices remain above the fold
         blockers_el = page.locator(".decision-blockers")
+        assert blockers_el.locator(".blockers-title").inner_text() == "Waiting for this decision"
+        assert blockers_el.locator(".badge").inner_text() == "2"
         assert "Run synthetic smoke suite" in blockers_el.inner_text()
         assert "Publish <b>preview</b> notes" in blockers_el.inner_text()
         assert "task-101" in blockers_el.inner_text()
@@ -1102,7 +1108,8 @@ def _run_drive_summary_flow(
         assert "acme/demo#19" in solstice_summary
         assert page.locator(".progress-unknown").inner_text() == "Unknown: not reported yet"
         assert page.locator(".progress-list").count() == 0
-        assert page.locator(".badge-blocking").inner_text() == "Blocking 1"
+        assert page.locator(".badge-blocking").inner_text() == "Waiting for this decision (1)"
+        assert page.locator(".decision-blockers .blockers-title").inner_text() == "Waiting for this decision"
         assert "Close practice bucket" in page.locator(".decision-blockers").inner_text()
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-summary-finished.png"), full_page=True)

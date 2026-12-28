@@ -405,13 +405,13 @@
 
     const section = document.createElement("section");
     section.className = "decision-blockers";
-    section.setAttribute("aria-label", "Decision blockers");
+    section.setAttribute("aria-label", "Waiting for this decision");
 
     const hdr = document.createElement("div");
     hdr.className = "blockers-header";
     const title = document.createElement("span");
     title.className = "blockers-title";
-    title.textContent = "Blocks";
+    title.textContent = "Waiting for this decision";
     const count = getBlockingCount(decision);
     const badge = document.createElement("span");
     badge.className = "badge badge-warn";
