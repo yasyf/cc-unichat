@@ -843,7 +843,7 @@ async def test_a_remote_peer_acts_only_as_its_own_open_run_and_an_unmapped_peer_
 
         before = daemon.state.seq
         status, spent = await ccu_post(port, {"kind": "spend", "subject": ""})
-        assert status == 200 and "by" in spent
+        assert status == 200 and spent == {"unknown": ""}
         status, logged = await ccu_post(port, {"kind": "log", "subject": PR, "data": {"of": "change.reported"}})
         assert status == 200 and [(e["kind"], e["data"]["run"]) for e in logged["events"]] == [
             ("change.reported", run_a)

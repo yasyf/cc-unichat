@@ -17,6 +17,7 @@ from cc_unichat.spend import (
     KEEP,
     Budget,
     Raise,
+    Spent,
     age,
     bounds,
     gate,
@@ -24,6 +25,7 @@ from cc_unichat.spend import (
     lane_of,
     live,
     model_of,
+    scoped,
     stopped,
     summary,
     today,
@@ -1458,7 +1460,7 @@ def test_explicit_owner_answers_undo_and_replay_are_preserved(tmp_path: Path) ->
     assert len(list(st.live(Raise))) == 1 and not st["dec-6.2"].open
 
 
-def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
+def test_drives_isolate_other_spend_holds_raises_and_names_each_drive(monkeypatch: pytest.MonkeyPatch) -> None:
     from cc_unichat.sim.grade import dangling, stalled
     from cc_unichat.spend import brief
 
@@ -1514,9 +1516,13 @@ def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     assert shown["ceilings"][key_a] == pytest.approx([1.0, 1.0])
     assert shown["ceilings"][key_b] == pytest.approx([0.5, 1.0])
     assert sum(u for k, (u, _) in shown["ceilings"].items() if k != "meta") == pytest.approx(1.5)
-    text = brief(shown)
-    assert f"  {key_a}  $1.00 / $1.00  AT CEILING" in text
-    assert f"  {key_b}  $0.50 / $1.00" in text and f"{key_b}  $0.50 / $1.00  AT CEILING" not in text
+    day, midnight = today(story.at, NY), bounds(story.at, NY)[1]
+    monkeypatch.setattr(State, "of", lambda *_: pytest.fail("a drive's spend read walked history"))
+    shown_a = brief(scoped(story.state, ask_a, story.at))
+    assert shown_a == f"Spend {day} for drive Alpha storage: $1.00 / $1.00  AT CEILING"
+    want_b = {"drive": ask_b, "name": "Beta ranking", "day": day, "dollars": 0.5, "ceiling": 1.0}
+    assert scoped(story.state, ask_b, story.at) == want_b and scoped(story.state, ask_b, midnight)["dollars"] == 0.0
+    monkeypatch.undo()
 
     r_b2 = next(r.id for r in story.state.live(Run) if r.about == t_b2)
     story("run.ended", r_b2, outcome="ok", dollars=0.5)
@@ -1549,9 +1555,6 @@ def test_gate_run_scans_stay_flat_as_held_runs_grow(monkeypatch: pytest.MonkeyPa
         lane(story, 1)
         ask_p = f"ask-{story.state.seq - 1}"
         ask_m = Ask(id="ask-meta", wait=OWNER, lane=META, words="meta work", source="C1/m.0")
-        spent_m = Run(
-            id="run-90", wait=None, role="builder", about="ask-meta", lane=META, dollars=0.2, finished=story.at
-        )
         raise_m = Raise(
             id="dec-90",
             wait=OWNER,
@@ -1563,7 +1566,8 @@ def test_gate_run_scans_stay_flat_as_held_runs_grow(monkeypatch: pytest.MonkeyPa
             amount=0.15,
             label="Raise $0 today",
         )
-        state = story.state.put(ask_m, spent_m, raise_m)
+        booked = Spent(id="spent-meta", wait=None, day=today(story.at, NY), dollars=0.2, raises=("dec-90",))
+        state = story.state.put(ask_m, raise_m, booked)
         for n in range(meta_held):
             tid, rid = f"task-{100 + n}", f"run-{100 + n}"
             held_data = {"run": rid, "role": "builder", "about": tid, "lane": META}
@@ -1618,30 +1622,29 @@ def test_gate_mixed_pass_preserves_holds_midpass_releases_and_raises() -> None:
         Ask(id="ask-2", wait=OWNER, lane="lane-2", words="alpha", source="C2/1.0"),
         Ask(id="ask-m", wait=OWNER, lane=META, words="meta", source="CM/1.0"),
     )
-    prior = (
-        Run(id="run-1", wait=None, role="builder", about="ask-1", lane="lane-1", dollars=2.0, finished=story.at),
-        Run(id="run-2", wait=None, role="builder", about="ask-m", lane=META, dollars=0.2, finished=story.at),
-    )
+    day = today(story.at, NY)
+    spends = (("1", 2.0), ("ask-2", 1.0), ("meta", 0.2))
+    booked = [Spent(id=f"spent-{k}", wait=None, day=day, dollars=d) for k, d in spends]
     specs = (
-        ("task-10", "run-10", "ask-0", "lane-0", 0, 0.0, {}),
-        ("task-11", "run-11", "ask-0", "lane-0", 0, 0.0, {}),
-        ("task-20", "run-20", "ask-1", "lane-1", 1, 0.0, {}),
-        ("task-30", "run-30", "ask-2", "lane-2", 2, 1.0, {"node": "work"}),
-        ("task-31", "run-31", "ask-2", "lane-3", 2, 0.0, {}),
-        ("task-40", "run-40", "ask-m", META, 2, 0.0, {}),
+        ("task-10", "run-10", "ask-0", "lane-0", 0, {}),
+        ("task-11", "run-11", "ask-0", "lane-0", 0, {}),
+        ("task-20", "run-20", "ask-1", "lane-1", 1, {}),
+        ("task-30", "run-30", "ask-2", "lane-2", 2, {"node": "work"}),
+        ("task-31", "run-31", "ask-2", "lane-3", 2, {}),
+        ("task-40", "run-40", "ask-m", META, 2, {}),
     )
-    state = story.state.put(*lanes, *asks, *prior)
-    for tid, rid, aid, lid, rnk, usd, needs in specs:
+    state = story.state.put(*lanes, *asks, *booked)
+    for tid, rid, aid, lid, rnk, needs in specs:
         held_data = {"run": rid, "role": "builder", "about": tid, "lane": lid}
         state = state.put(
             Task(id=tid, wait=until(rid), ask=aid, lane=lid, brief=tid, rank=rnk, needs=needs),
-            Run(id=rid, wait=until(BUDGET), role="builder", about=tid, lane=lid, dollars=usd, held=held_data),
+            Run(id=rid, wait=until(BUDGET), role="builder", about=tid, lane=lid, held=held_data),
         )
     ev = Event(state.seq + 1, story.at, "run.alive", "run-1", {})
     after, effects = gate(state, state, ev, [])
 
-    assert {e.data["run"] for e in effects if e.kind == "run.start"} == {"run-10", "run-30"}
-    assert after["run-10"].held is None and after["run-30"].held is None
+    assert {e.data["run"] for e in effects if e.kind == "run.start"} == {"run-10"}
+    assert after["run-10"].held is None and after["run-30"].wait == until(BUDGET)
     assert after["run-11"].held is not None and after["run-11"].wait == until("run-10")
     assert after["run-20"].held is not None and after["run-20"].wait == until(BUDGET)
     assert after["run-31"].held is not None and after["run-31"].wait == until(BUDGET)

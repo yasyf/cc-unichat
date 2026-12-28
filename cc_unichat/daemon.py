@@ -402,7 +402,7 @@ class Daemon:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
             return {"items": [mail(e) for e in self.log.events(list(fresh))]}
         if kind == "spend":
-            return spend.summary(self.state, self.now())
+            return spend.scoped(self.state, subject, self.now())
         if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does
             of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or self.state.seq + 1
             clauses = [("kind = ?", of), ("subject = ?", subject), ("instr(data, ?) > 0", text)]
