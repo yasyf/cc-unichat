@@ -3,7 +3,7 @@
   "summary": "The picture check itself stays as it is. Only the moment a sender first sees a receipt changes, and what a failed check does to it.",
   "glance": {
     "tone": "warn",
-    "status": "Waiting on your pick at the top.",
+    "status": "Waiting on your pick.",
     "next": "Try each option below: tap one, switch the check, then drag the clock."
   },
   "blocks": [
