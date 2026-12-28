@@ -97,14 +97,20 @@ def keep_box(state: State, r: Subject | None) -> bool:
     return not lane_stopped(state, lane_of_run(state, r)) and prof.get("resume", True) and not review
 
 
+def releasing_workspaces(state: State) -> set[str]:
+    rels = (state.subjects.get(x.id.removeprefix("release-")) for x in state.live(model.Release))
+    return {r.workspace for r in rels if isinstance(r, Run) and r.workspace}
+
+
 def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
     if not isinstance(task := state.subjects.get(about), Task):
         return None
+    busy = releasing_workspaces(state) if kept_only else set()
 
     def ok(r: Run) -> bool:
         if r.driver != pi.DRIVER or r.finished is None or r.outcome not in ("ok", "failed"):
             return False
-        kept = bool(r.host and r.workspace and r.session and r.released is not True)
+        kept = bool(r.host and r.workspace and r.session and r.released is not True) and r.workspace not in busy
         return kept and not workspace_held(state, r.workspace) if kept_only else bool(r.head)
 
     def pick(runs: list[Run]) -> Run | None:
@@ -124,9 +130,8 @@ def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
         for r in pool
         if isinstance(pt := state.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
     ]
-    if dep := pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"]):
-        return dep
-    return pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+    dep = pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
+    return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
 
 
 def handoff_box(state: State, run: Run, effects: list[Effect]) -> State:
@@ -136,13 +141,12 @@ def handoff_box(state: State, run: Run, effects: list[Effect]) -> State:
     if prof.get("host") != "remote":
         return state
     for eff in effects:
-        if eff.kind != "run.start" or prior_pi(state, eff.data["about"]) != run:
-            continue
-        task = state[eff.data["about"]]
-        if pi.is_pi(task.role, prof, task_model=task.model):
-            nxt = state[eff.data["run"]]
-            nxt = replace(nxt, host=run.host, workspace=run.workspace, session=run.session, driver=pi.DRIVER)
-            return state.put(nxt)
+        if eff.kind == "run.start" and prior_pi(state, eff.data["about"]) == run:
+            task = state[eff.data["about"]]
+            if pi.is_pi(task.role, prof, task_model=task.model):
+                nxt = state[eff.data["run"]]
+                nxt = replace(nxt, host=run.host, workspace=run.workspace, session=run.session, driver=pi.DRIVER)
+                return state.put(nxt)
     return state
 
 
@@ -156,8 +160,7 @@ def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) 
         prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
         prev = (r for r in prev if not r.open and r.workspace and r.released is not True and seq(r.id) >= fence)
         targets += sorted(prev, key=lambda r: (r.finished or 0.0, seq(r.id), r.id), reverse=True)
-    rels = (state.subjects.get(x.id.removeprefix("release-")) for x in (state.live(model.Release) if targets else ()))
-    seen, effects = {r.workspace for r in rels if isinstance(r, Run) and r.workspace}, []
+    seen, effects = releasing_workspaces(state) if targets else set(), []
     for t in targets:
         if t.stream and f"release-{t.id}" not in state.subjects and t.workspace not in seen:
             if t.workspace and (seen.add(t.workspace) or workspace_held(state, t.workspace)):

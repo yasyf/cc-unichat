@@ -23,6 +23,7 @@ from cc_unichat.reduce import (
     RUN_LEASE,
     deliver,
     place,
+    prior_pi,
     reduce,
     workspace_held,
 )
@@ -2360,6 +2361,34 @@ def test_same_batch_pi_followup_takes_over_box_without_emitting_release() -> Non
     assert [e for e in stopped if e.kind == "host.release"] == [
         Effect("host.release", {"release": f"release-{r3.id}", "stream": "/s/3.jsonl"})
     ]
+
+
+def test_prior_pi_skips_runs_with_in_flight_release_until_released() -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story.at += 10.0
+    ended1 = story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
+    assert Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"}) in ended1
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    assert story.state[r1].released is False
+
+    story("task", "ask-1", brief="second", role="implement", repo="o/r", after=[t1])
+    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r2, host="bx_1", workspace="w-1", stream="/s/2.jsonl", driver=pi.DRIVER, session="pi-sess-1")
+    story.at += 10.0
+    ended2 = story("run.ended", r2, outcome="ok", session="pi-sess-1", head="b" * 40)
+    assert Effect("host.release", {"release": f"release-{r2}", "stream": "/s/2.jsonl"}) in ended2
+    assert story.state[f"release-{r2}"].open
+
+    story("task", "ask-1", brief="next batch follow up", role="implement", repo="o/r", after=[t2])
+    t3 = f"task-{story.state.seq}"
+    assert prior_pi(story.state, t3) is None
+    assert prior_pi(story.state, t3, kept_only=False) == story.state[r2]
+
+    story("host.released", f"release-{r2}", host="bx_1", workspace="w-1", kept=True)
+    assert prior_pi(story.state, t3) == story.state[r2]
 
 
 class WorkGrew(AssertionError):
