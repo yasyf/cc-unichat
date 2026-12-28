@@ -634,6 +634,8 @@ def test_idle_and_settle_bound_to_affected_asks_without_traversing_history(monke
     story("lane.asked", "lane-proj", text="Child work", parent=ask_a)
     ask_child = f"ask-{story.state.seq}"
     story("run.ended", run_a, outcome="ok")
+    if (run_child := story.state["lane-proj"].run) is not None:
+        story("run.ended", run_child, outcome="ok")
     assert story.state[f"idle-{ask_a}"].open
 
     # Add unrelated closed history across subject types and warm the maintained index.
