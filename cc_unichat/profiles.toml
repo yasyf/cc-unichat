@@ -180,7 +180,7 @@ admin_merge = true
 email = "709645+yasyf@users.noreply.github.com"
 
 [pi]
-args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes"]
+args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools", "enter_plan_mode,exit_plan_mode,AskUserQuestion"]
 packages = []
 mcp = true
 exposure = "direct"

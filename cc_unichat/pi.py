@@ -30,7 +30,6 @@ QUIET = frozenset(
     "tool_execution_start tool_execution_update tool_execution_end queue_update "
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
-DEFAULT_FLAGS = ("--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes")
 SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
 NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 GIT_PIN = re.compile(
@@ -256,7 +255,7 @@ def pi_argv(
     extra: Sequence[str] = (),
     local: bool = True,
 ) -> list[str]:
-    base_flags = tuple((PROFILES.get("pi") or {}).get("args", DEFAULT_FLAGS))
+    base_flags = PROFILES["pi"]["args"]
     cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
