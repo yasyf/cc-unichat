@@ -21,6 +21,7 @@ from cc_unichat.reduce import (
     PUBLISH_TRIES,
     RELEASE_LEASE,
     RUN_LEASE,
+    applied,
     deliver,
     place,
     prior_pi,
@@ -575,10 +576,12 @@ def test_expected_run_guards_task_answered_and_task_stopped_across_replacement_a
     rep = next(r.id for r in story.state.live(Run) if r.about == "task-5" and r.id != "run-5")
 
     for kind, body in (("task.answered", {"text": "stale"}), ("task.stopped", {"why": "stale"})):
-        assert refusal(story.state, req(kind, "task-5", expected_run="run-5", **body)) is not None
-        before = story.state.subjects
-        assert story(kind, "task-5", run="run-2", expected_run="run-5", **body) == []
-        assert story.state.subjects is before
+        data = {"run": "run-2", "expected_run": "run-5", **body}
+        assert refusal(story.state, {"kind": kind, "subject": "task-5", "data": data}) is not None
+        with pytest.raises(PermissionError):
+            applied(story.state, Event(story.state.seq + 1, story.at, kind, "task-5", data))
+    assert story.state["task-5"].open and story.state[rep].open and story.state[rep].inbox == ()
+    assert story.state["run-5"].inbox == () and story.state["task-6"].open and story.state["run-6"].open
 
     assert refusal(story.state, req("task.answered", "task-5", text="hit", expected_run=rep)) is None
     assert "run.stop" not in story.kinds(story("task.answered", "task-5", run="run-2", text="hit", expected_run=rep))
