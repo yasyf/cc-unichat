@@ -44,6 +44,7 @@ REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 STEERING: dict[str, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
+EMIT: ContextVar[Callable[[str, str, Mapping[str, Any]], Any] | None] = ContextVar("emit", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
@@ -1692,12 +1693,10 @@ WATCHER = StepWatcher()
 
 
 async def park_box(workspace: str, *, suspend: bool) -> None:
-    if suspend:
+    for verb in ("suspend", "destroy") if suspend else ("destroy",):
         with suppress(RuntimeError):
-            await output(*remote("suspend", workspace))
+            await output(*remote(verb, workspace))
             return
-    with suppress(RuntimeError):
-        await output(*remote("destroy", workspace))
 
 
 async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str, Any] | None:
@@ -1731,6 +1730,8 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
         await output(*remote("resume", prior.workspace))
     except RuntimeError:
         await park_box(prior.workspace, suspend=False)
+        if emit := EMIT.get():
+            emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
         return None
     return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session, "resumed": True}
 
@@ -1860,9 +1861,8 @@ class BoxHost(Host):
         workspace = head.get("workspace")
         shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and reduce.keep_box(state, run)
         if workspace and not shared:
-            verb = ("suspend", workspace) if keep else ("destroy", workspace)
             try:
-                await output(*remote(*verb))
+                await output(*remote("suspend" if keep else "destroy", workspace))
             except RuntimeError:
                 if any(w["name"] == workspace for w in await box_workspaces()):
                     raise

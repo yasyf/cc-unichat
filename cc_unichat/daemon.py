@@ -287,8 +287,10 @@ class Daemon:
         if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
             self.log.drop(id)
             return
-        tok = runner.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
-        cur = runner.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
+        pairs: list[tuple[Any, Any]] = [(runner.PROGRESS, self.progress)] if effect.kind == "run.follow" else []
+        if effect.kind == "run.start":
+            pairs = [(runner.CURRENT, lambda: self.state), (runner.EMIT, self.submit)]
+        tokens = [(var, var.set(val)) for var, val in pairs]
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
@@ -305,10 +307,8 @@ class Daemon:
         finally:
             self.follows.pop(id, None)
             self.publishing.pop(id, None)
-            if tok is not None:
-                runner.PROGRESS.reset(tok)
-            if cur is not None:
-                runner.CURRENT.reset(cur)
+            for var, tok in tokens:
+                var.reset(tok)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
