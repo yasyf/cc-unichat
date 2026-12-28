@@ -980,6 +980,8 @@ function renderDirectedGraphSvg(nodes, edges, ariaLabel) {
   const markerId = `pb-arrow-${++frameSeq}`;
   const svg = svgEl("svg", {
     class: "pb-svg-diagram",
+    width,
+    height,
     viewBox: `0 0 ${width} ${height}`,
     role: "img",
     "aria-label": ariaLabel,
@@ -1110,6 +1112,14 @@ function renderDirectedGraphSvg(nodes, edges, ariaLabel) {
   return { svg, nodeEls, edgeEls };
 }
 
+function createDiagramStage(svg) {
+  const stage = document.createElement("div");
+  stage.className = "pb-diagram-stage";
+  stage.tabIndex = 0;
+  stage.appendChild(svg);
+  return stage;
+}
+
 function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram", links = null) {
   const wrap = document.createElement("div");
   wrap.className = "pb-arch";
@@ -1201,17 +1211,11 @@ function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram", links 
     });
 
     wrap.appendChild(storyBar);
-    const stage = document.createElement("div");
-    stage.className = "pb-diagram-stage";
-    stage.appendChild(graph.svg);
-    wrap.appendChild(stage);
+    wrap.appendChild(createDiagramStage(graph.svg));
     wrap.appendChild(stepsList);
     selectStory(0);
   } else if (graph) {
-    const stage = document.createElement("div");
-    stage.className = "pb-diagram-stage";
-    stage.appendChild(graph.svg);
-    wrap.appendChild(stage);
+    wrap.appendChild(createDiagramStage(graph.svg));
   }
 
   const notes = Array.isArray(archDoc.notes)
@@ -1722,9 +1726,7 @@ function renderStoryBlock(block, links = null) {
     if (rulings.length > 0) {
       const det = document.createElement("details");
       det.className = "pb-fold";
-      const sum = document.createElement("summary");
-      sum.textContent = `Your standing words (${rulings.length})`;
-      det.appendChild(sum);
+      det.appendChild(buildFoldSummary(`Your standing words (${rulings.length})`));
       const inner = document.createElement("div");
       inner.className = "pb-fold-body";
       for (const r of rulings) {
@@ -1839,22 +1841,93 @@ function renderStatusBlock(block, links = null) {
     return ul.childNodes.length > 0 ? ul : null;
   }
 
-  const stateText = nonEmptyText(block.state) || "waiting";
-  const tone = statusTone(stateText);
+  const statusText = nonEmptyText(block.status);
+  const changedText = nonEmptyText(block.changed);
+  const nextText = nonEmptyText(block.next);
+  const whyText = nonEmptyText(block.why);
+  const plainText = nonEmptyText(block.text);
+  const stateText = nonEmptyText(block.state);
+
+  if (statusText || changedText || nextText) {
+    const tone = nonEmptyText(block.tone)
+      ? normalizeTone(block.tone)
+      : statusTone(stateText || statusText);
+    const box = document.createElement("div");
+    box.className = "pb-glance";
+    box.dataset.tone = tone;
+    const addRow = (label, text, cls) => {
+      if (!text) return;
+      const row = document.createElement("div");
+      row.className = `decision-glance-row ${cls}`;
+      const eye = document.createElement("span");
+      eye.className = "pb-eyebrow";
+      eye.textContent = label;
+      const p = document.createElement("p");
+      appendInline(p, text, links);
+      row.append(eye, p);
+      box.appendChild(row);
+    };
+    addRow("Status", statusText, "glance-status");
+    addRow("What changed", changedText, "glance-changed");
+    addRow("Next", nextText ? (whyText ? `${nextText} — ${whyText}` : nextText) : "", "glance-next");
+    if (plainText && plainText !== statusText && plainText !== nextText) {
+      addRow("Note", plainText, "glance-note");
+    }
+    return box;
+  }
+
+  if (!stateText && !plainText) return null;
+  const labelText = stateText || "waiting";
+  const tone = statusTone(labelText);
   const p = document.createElement("p");
   p.className = "pb-status-line";
   p.dataset.tone = tone;
   const pill = document.createElement("span");
   pill.className = "badge pb-status-pill";
   pill.dataset.tone = tone;
-  pill.textContent = stateText;
+  pill.textContent = labelText;
   p.appendChild(pill);
-  if (nonEmptyText(block.text)) {
+  if (plainText) {
     const span = document.createElement("span");
-    appendInline(span, block.text, links);
+    appendInline(span, plainText, links);
     p.appendChild(span);
   }
   return p;
+}
+
+function buildFoldSummary(titleText, subText = "") {
+  const summary = document.createElement("summary");
+  summary.className = "pb-fold-summary";
+
+  const head = document.createElement("span");
+  head.className = "pb-fold-head";
+  const strong = document.createElement("strong");
+  strong.textContent = titleText;
+  head.appendChild(strong);
+  if (subText) {
+    const sub = document.createElement("span");
+    sub.className = "pb-fold-sub";
+    sub.textContent = subText;
+    head.appendChild(sub);
+  }
+
+  const cue = document.createElement("span");
+  cue.className = "pb-fold-cue";
+  cue.setAttribute("aria-hidden", "true");
+  const svg = svgEl("svg", {
+    class: "pb-fold-chevron",
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "1.75",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+  });
+  svg.appendChild(svgEl("path", { d: "M4 6l4 4 4-4" }));
+  cue.appendChild(svg);
+
+  summary.append(head, cue);
+  return summary;
 }
 
 function renderStaticOptionsBlock(block, links = null) {
@@ -1975,15 +2048,12 @@ function renderInner(rawBlock, links = null) {
       const source = typeof block.source === "string" ? block.source : "";
       const parsed = parseSimpleFlow(format, source);
       if (parsed) {
-        const stage = document.createElement("div");
-        stage.className = "pb-diagram-stage";
         const { svg } = renderDirectedGraphSvg(
           parsed.nodes,
           parsed.edges,
           nonEmptyText(block.title) || nonEmptyText(block.caption) || `${format} diagram`
         );
-        stage.appendChild(svg);
-        return wrapVisualFigure(stage, block.caption, format, links);
+        return wrapVisualFigure(createDiagramStage(svg), block.caption, format, links);
       }
       return wrapVisualFigure(renderCodeElement(source, format), block.caption, format, links);
     }
@@ -2133,23 +2203,18 @@ export function renderBlocks(blocks, options = {}) {
       const details = document.createElement("details");
       details.className = "pb-block pb-fold";
       details.dataset.blockKind = block.kind;
-      const summary = document.createElement("summary");
-      summary.className = "pb-fold-summary";
-      const strong = document.createElement("strong");
-      strong.textContent = nonEmptyText(block.title) || block.kind.replace(/_/g, " ");
-      summary.appendChild(strong);
-      if (
+      const showSub =
         nonEmptyText(block.text) &&
         block.kind !== "text" &&
         block.kind !== "callout" &&
         block.kind !== "risk" &&
         block.kind !== "status"
-      ) {
-        const sub = document.createElement("span");
-        sub.className = "pb-fold-sub";
-        sub.textContent = block.text;
-        summary.appendChild(sub);
-      }
+          ? block.text
+          : "";
+      const summary = buildFoldSummary(
+        nonEmptyText(block.title) || block.kind.replace(/_/g, " "),
+        showSub
+      );
       const body = document.createElement("div");
       body.className = "pb-fold-body";
       body.appendChild(inner);

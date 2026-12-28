@@ -75,22 +75,46 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       state.optionGuardTimer = null;
       state.optionGuardDecisionId = null;
       state.optionGuardUntil = 0;
+      const hadTitleFocus =
+        document.activeElement &&
+        document.activeElement.classList &&
+        document.activeElement.classList.contains("decision-title") &&
+        el.decisionContent.contains(document.activeElement);
       renderDecisionCard();
+      if (hadTitleFocus) {
+        const nextTitle = el.decisionContent.querySelector(".decision-title");
+        if (nextTitle) nextTitle.focus({ preventScroll: true });
+      }
     }, AUTO_ADVANCE_GUARD_MS);
+  }
+
+  function focusDecisionTitle() {
+    window.scrollTo(0, 0);
+    const title = el.decisionContent.querySelector(".decision-title");
+    if (!title) return;
+    title.focus({ preventScroll: true });
+    const rect = title.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (rect.top < 0 || rect.bottom > vh) {
+      title.scrollIntoView({ block: "start" });
+    }
   }
 
   function finishSubmit(payload, refreshed = false) {
     if (state.inFlightSubmit !== payload) return;
-    if (
+    const advanced =
       refreshed &&
       state.selectedDriveId === payload.drive &&
       state.selectedDecisionId &&
-      state.selectedDecisionId !== payload.id
-    ) {
+      state.selectedDecisionId !== payload.id;
+    if (advanced) {
       armOptionGuard(state.selectedDecisionId);
     }
     state.inFlightSubmit = null;
     render();
+    if (advanced) {
+      focusDecisionTitle();
+    }
   }
 
   const dateTimeFormat = new Intl.DateTimeFormat("en-US", {
@@ -145,12 +169,29 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     );
   }
 
-  // The page head summary, or else the card's story or first text line, leads above the choices.
-  function pickLeadBlock(decision) {
-    const story = nonEmptyText(decision.story);
-    if (story) return { kind: "text", text: story };
-    const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
-    return card.find((b) => b && b.kind === "story") || card.find((b) => b && b.kind === "text") || null;
+  function normText(v) {
+    return nonEmptyText(v).replace(/\s+/g, " ");
+  }
+
+  function storyBlockTexts(b) {
+    if (!b || b.kind !== "story") return [];
+    const out = [];
+    const happened = normText(b.happened);
+    const matters = normText(b.matters);
+    if (happened) out.push(happened);
+    if (matters) out.push(matters);
+    if (happened && matters) out.push(`${happened} ${matters}`);
+    if (Array.isArray(b.beats)) {
+      for (const beat of b.beats) {
+        const t = normText(typeof beat === "string" ? beat : beat && beat.text);
+        if (t) out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function hasStoryContent(b) {
+    return Boolean(b && b.kind === "story" && storyBlockTexts(b).length > 0);
   }
 
   function blockKey(b) {
@@ -163,26 +204,166 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     ]);
   }
 
+  // Lead with the distinct story (What happened / Why it matters), plus any distinct page summary once.
+  function pickLeadBlocks(decision) {
+    const storyBlock =
+      (Array.isArray(decision.card_blocks) && decision.card_blocks.find(hasStoryContent)) ||
+      (Array.isArray(decision.page_blocks) && decision.page_blocks.find(hasStoryContent)) ||
+      (Array.isArray(decision.blocks) && decision.blocks.find(hasStoryContent)) ||
+      null;
+    const summaryText = nonEmptyText(decision.story);
+    const normSummary = normText(summaryText);
+    const leadBlocks = [];
+    const seenTexts = new Set();
+
+    if (storyBlock) {
+      leadBlocks.push(storyBlock);
+      for (const t of storyBlockTexts(storyBlock)) seenTexts.add(t);
+      if (summaryText && !seenTexts.has(normSummary)) {
+        leadBlocks.push({ kind: "text", text: summaryText });
+        seenTexts.add(normSummary);
+      }
+    } else if (summaryText) {
+      leadBlocks.push({ kind: "text", text: summaryText });
+      seenTexts.add(normSummary);
+    } else {
+      const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
+      const firstText = card.find((b) => b && b.kind === "text" && nonEmptyText(b.text));
+      if (firstText) {
+        leadBlocks.push(firstText);
+        seenTexts.add(normText(firstText.text));
+      }
+    }
+
+    return {
+      leadBlocks,
+      leadKeys: new Set(leadBlocks.map(blockKey)),
+      seenTexts,
+      hasStory: Boolean(storyBlock),
+    };
+  }
+
+  const BARE_STATUS_RE = /^(?:open|waiting|pending|done|closed|answered|active|running)$/i;
+
+  function pickGlance(decision, seenTexts) {
+    const rawGlance =
+      decision && decision.glance && typeof decision.glance === "object" && !Array.isArray(decision.glance)
+        ? decision.glance
+        : null;
+    let status = nonEmptyText(rawGlance && rawGlance.status);
+    let next = nonEmptyText(rawGlance && rawGlance.next);
+    let changed = nonEmptyText(rawGlance && rawGlance.changed);
+    let why = nonEmptyText(rawGlance && rawGlance.why);
+    let tone = nonEmptyText(rawGlance && rawGlance.tone);
+    let hoistedStatusBlock = null;
+
+    if (!rawGlance) {
+      const topStatus = nonEmptyText(decision && decision.status);
+      if (topStatus && !BARE_STATUS_RE.test(topStatus)) status = topStatus;
+      next = nonEmptyText(decision && decision.next);
+    }
+
+    if (!status && !next && !changed) {
+      for (const source of ["page_blocks", "card_blocks"]) {
+        const raw = decision && decision[source];
+        if (!Array.isArray(raw)) continue;
+        const found = raw.find(
+          (b) =>
+            b &&
+            b.kind === "status" &&
+            !Array.isArray(b.items) &&
+            (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.text))
+        );
+        if (found) {
+          hoistedStatusBlock = found;
+          status = nonEmptyText(found.status) || nonEmptyText(found.text);
+          next = nonEmptyText(found.next);
+          changed = nonEmptyText(found.changed);
+          why = nonEmptyText(found.why);
+          tone = nonEmptyText(found.tone) || nonEmptyText(found.state);
+          break;
+        }
+      }
+    }
+
+    if (status && seenTexts.has(normText(status))) status = "";
+    if (next && (seenTexts.has(normText(next)) || (status && normText(next) === normText(status)))) {
+      next = "";
+    }
+    if (!status && !next && !changed) return null;
+    return { tone: tone || "info", status, changed, next, why, hoistedStatusBlock };
+  }
+
+  function isDuplicateLeadBlock(b, leadInfo, glance) {
+    if (leadInfo.leadKeys.has(blockKey(b))) return true;
+    if (b.kind === "story" && leadInfo.hasStory) {
+      const texts = storyBlockTexts(b);
+      if (texts.length > 0 && texts.every((t) => leadInfo.seenTexts.has(t))) return true;
+    }
+    if (b.kind === "text" && leadInfo.seenTexts.has(normText(b.text))) return true;
+    if (glance && glance.hoistedStatusBlock && b === glance.hoistedStatusBlock) return true;
+    if (
+      b.kind === "status" &&
+      glance &&
+      !Array.isArray(b.items) &&
+      (!nonEmptyText(b.status) || normText(b.status) === normText(glance.status)) &&
+      (!nonEmptyText(b.next) || normText(b.next) === normText(glance.next)) &&
+      (!nonEmptyText(b.text) ||
+        normText(b.text) === normText(glance.status) ||
+        normText(b.text) === normText(glance.next))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function defaultFoldTitle(b) {
+    if (nonEmptyText(b.title)) return b.title;
+    const k = b.kind === "visual" ? String(b.visual || "") : b.kind;
+    if (k === "compare") return "Compare options";
+    if (k === "table") return "Supporting table";
+    if (k === "links") return "Supporting links";
+    if (k === "code" || k.startsWith("code:")) return "Supporting code";
+    return b.kind.replace(/_/g, " ");
+  }
+
   // The native daemon sends ordered card_blocks and page_blocks. The page is the
   // interactive form, so it wins; the rest of the card is its summary and would only repeat it.
-  // Options blocks are dropped because the answer buttons are the choices, and the lead is not repeated.
-  function pickDecisionBlocks(decision, lead) {
-    const leadKey = lead ? blockKey(lead) : null;
+  // Interactive custom applets move ahead of the choices as a trial; repetitive supporting blocks
+  // on a page with an interactive trial tuck into obvious folds.
+  function pickDecisionBlocks(decision, leadInfo, glance) {
     for (const source of ["page_blocks", "card_blocks", "blocks"]) {
       const raw = decision[source];
-      const blocks = Array.isArray(raw)
-        ? raw.filter(
-            (b) =>
-              b &&
-              typeof b === "object" &&
-              typeof b.kind === "string" &&
-              b.kind !== "options" &&
-              blockKey(b) !== leadKey
-          )
-        : [];
-      if (blocks.length > 0) return { source, blocks };
+      if (!Array.isArray(raw) || raw.length === 0) continue;
+      const filtered = raw.filter(
+        (b) =>
+          b &&
+          typeof b === "object" &&
+          typeof b.kind === "string" &&
+          b.kind !== "options" &&
+          !isDuplicateLeadBlock(b, leadInfo, glance)
+      );
+      const trialBlocks = filtered.filter(
+        (b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true
+      );
+      const rest = filtered.filter((b) => !trialBlocks.includes(b));
+      const tuckSupporting = source === "page_blocks" && trialBlocks.length > 0;
+      const blocks = rest.map((b) => {
+        const k = b.kind === "visual" ? String(b.visual || "") : b.kind;
+        if (
+          tuckSupporting &&
+          b.fold !== false &&
+          b.fold !== true &&
+          !nonEmptyText(b.group) &&
+          (k === "compare" || k === "table" || k === "links" || k === "code" || k.startsWith("code:"))
+        ) {
+          return { ...b, fold: true, title: defaultFoldTitle(b) };
+        }
+        return b;
+      });
+      return { source, trialBlocks, blocks };
     }
-    return { source: "", blocks: [] };
+    return { source: "", trialBlocks: [], blocks: [] };
   }
 
   function findOptionsBlock(decision) {
@@ -377,7 +558,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return { status: res.status, ok: res.ok, data };
   }
 
-  async function loadDrivesList({ selectIfEmpty = false } = {}) {
+  async function loadDrivesList({ selectIfEmpty = false, preferredDriveId = null } = {}) {
     const seq = ++state.drivesListSeq;
     if (selectIfEmpty && state.drives.length === 0) {
       state.drivesLoading = true;
@@ -424,7 +605,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     if (selectIfEmpty && !state.selectedDriveId) {
-      const nextId = pickDefaultDriveId(state.drives);
+      const hasPreferred =
+        preferredDriveId && state.drives.some((d) => d.id === preferredDriveId);
+      const nextId = hasPreferred ? preferredDriveId : pickDefaultDriveId(state.drives);
       await selectDrive(nextId);
       return;
     }
@@ -447,6 +630,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     state.selectedDriveId = driveId;
+    if (parseDriveHash(location.hash)) {
+      history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
+    }
     state.switcherOpen = false;
     state.showOlderDrives = false;
     state.driveData = null;
@@ -553,7 +739,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     if (preserveScroll && stayedOnSameDecision) {
       window.scrollTo(0, prevScrollY);
     } else if (scrollOnAdvance && !stayedOnSameDecision) {
-      window.scrollTo(0, 0);
+      focusDecisionTitle();
     }
   }
 
@@ -1072,7 +1258,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       if (hasBlocking) {
         const blk = document.createElement("span");
         blk.className = "badge badge-blocking";
-        blk.textContent = `Blocking ${blockingCount}`;
+        blk.textContent = `Waiting for this decision (${blockingCount})`;
         meta.appendChild(blk);
       }
       if (sinceLabel) {
@@ -1087,18 +1273,56 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
     const title = document.createElement("h2");
     title.className = "decision-title";
+    title.tabIndex = -1;
     title.textContent =
       typeof decision.title === "string" && decision.title ? decision.title : decision.id;
     el.decisionContent.appendChild(title);
 
     const decisionLinks = decisionLinkMap(decision);
     const blockOpts = decisionLinks ? { links: decisionLinks } : undefined;
-    const lead = pickLeadBlock(decision);
-    if (lead) {
+    const leadInfo = pickLeadBlocks(decision);
+    if (leadInfo.leadBlocks.length > 0) {
       const leadEl = document.createElement("div");
       leadEl.className = "decision-lead";
-      leadEl.appendChild(renderBlocks([lead], blockOpts));
+      leadEl.appendChild(renderBlocks(leadInfo.leadBlocks, blockOpts));
       el.decisionContent.appendChild(leadEl);
+    }
+
+    const glance = pickGlance(decision, leadInfo.seenTexts);
+    let glanceEl = null;
+    if (glance) {
+      const { hoistedStatusBlock: _hoisted, ...glanceBlock } = glance;
+      const glanceFrag = renderBlocks([{ kind: "status", ...glanceBlock }], blockOpts);
+      if (glanceFrag && glanceFrag.childNodes.length > 0) {
+        glanceEl = document.createElement("div");
+        glanceEl.className = "decision-glance";
+        glanceEl.appendChild(glanceFrag);
+        el.decisionContent.appendChild(glanceEl);
+      }
+    }
+
+    const picked = pickDecisionBlocks(decision, leadInfo, glance);
+    let trialWrap = null;
+    if (picked.trialBlocks.length > 0) {
+      const trialFrag = renderBlocks(picked.trialBlocks, blockOpts);
+      if (trialFrag && trialFrag.childNodes.length > 0) {
+        trialWrap = document.createElement("section");
+        trialWrap.className = "decision-trial";
+        trialWrap.setAttribute("aria-label", "Interactive option trial");
+
+        const trialHead = document.createElement("div");
+        trialHead.className = "decision-trial-head";
+        const trialTag = document.createElement("span");
+        trialTag.className = "pb-eyebrow decision-trial-eyebrow";
+        trialTag.textContent = "Try the options";
+        const trialNote = document.createElement("span");
+        trialNote.className = "decision-trial-note";
+        trialNote.textContent = "Interactive trial — exploring here does not submit your answer";
+        trialHead.append(trialTag, trialNote);
+
+        trialWrap.append(trialHead, trialFrag);
+        el.decisionContent.appendChild(trialWrap);
+      }
     }
 
     const optionsBlock = findOptionsBlock(decision);
@@ -1113,11 +1337,38 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       ? decision.options.filter((o) => typeof o === "string" && o.length > 0)
       : [];
 
+    const reason =
+      nonEmptyText(decision.reason) || (optionsBlock ? nonEmptyText(optionsBlock.reason) : "");
+    const pickWrap = document.createElement("div");
+    pickWrap.className = "decision-pick";
+
+    if (reason) {
+      const recBox = document.createElement("div");
+      recBox.className = "decision-recommendation";
+      const recHeader = document.createElement("div");
+      recHeader.className = "recommendation-header";
+      const recTag = document.createElement("span");
+      recTag.className = "badge badge-recommended";
+      recTag.textContent = "Recommended";
+      recHeader.appendChild(recTag);
+      if (recommended) {
+        const recChoice = document.createElement("span");
+        recChoice.className = "recommendation-choice";
+        recChoice.textContent = recommended;
+        recHeader.appendChild(recChoice);
+      }
+      const recReason = document.createElement("p");
+      recReason.className = "recommendation-reason";
+      appendRichText(recReason, reason, decisionLinks);
+      recBox.append(recHeader, recReason);
+      pickWrap.appendChild(recBox);
+    }
+
     if (options.length === 0) {
       const p = document.createElement("p");
       p.className = "muted-state";
       p.textContent = "No answer options are available for this decision.";
-      el.decisionContent.appendChild(p);
+      pickWrap.appendChild(p);
     } else {
       const section = document.createElement("div");
       section.className = "options-section";
@@ -1125,7 +1376,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       const prompt = document.createElement("p");
       prompt.className = "options-prompt";
       prompt.id = "options-prompt";
-      prompt.textContent = "Tap an option to answer";
+      prompt.textContent = trialWrap
+        ? "Ready to decide? Tap an option to answer"
+        : "Tap an option to answer";
       section.appendChild(prompt);
 
       const group = document.createElement("div");
@@ -1215,15 +1468,15 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       }
 
       section.appendChild(group);
-      el.decisionContent.appendChild(section);
+      pickWrap.appendChild(section);
     }
+    el.decisionContent.appendChild(pickWrap);
 
     const blockersEl = summaryMod ? summaryMod.renderDecisionBlockers(decision) : null;
     if (blockersEl) {
       el.decisionContent.appendChild(blockersEl);
     }
 
-    const picked = pickDecisionBlocks(decision, lead);
     let blocksWrap = null;
     if (picked.blocks.length > 0) {
       const blocksFrag = renderBlocks(picked.blocks, blockOpts);
@@ -1236,7 +1489,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     // Rendered blocks carry the explanation and evidence; the legacy fields would repeat them.
-    const native = Boolean(blocksWrap || lead);
+    const native = Boolean(blocksWrap || trialWrap || leadInfo.leadBlocks.length > 0 || glanceEl);
     const explanation = native ? "" : nonEmptyText(decision.explanation);
     if (explanation) {
       const expEl = document.createElement("p");
@@ -1299,30 +1552,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         tablesWrap.appendChild(scroller);
       }
       el.decisionContent.appendChild(tablesWrap);
-    }
-
-    const reason =
-      nonEmptyText(decision.reason) || (optionsBlock ? nonEmptyText(optionsBlock.reason) : "");
-    if (reason) {
-      const recBox = document.createElement("div");
-      recBox.className = "decision-recommendation";
-      const recHeader = document.createElement("div");
-      recHeader.className = "recommendation-header";
-      const recTag = document.createElement("span");
-      recTag.className = "badge badge-recommended";
-      recTag.textContent = "Recommended";
-      recHeader.appendChild(recTag);
-      if (recommended) {
-        const recChoice = document.createElement("span");
-        recChoice.className = "recommendation-choice";
-        recChoice.textContent = recommended;
-        recHeader.appendChild(recChoice);
-      }
-      const recReason = document.createElement("p");
-      recReason.className = "recommendation-reason";
-      appendRichText(recReason, reason, decisionLinks);
-      recBox.append(recHeader, recReason);
-      el.decisionContent.appendChild(recBox);
     }
 
     if (isValidPageUrl(decision.page_url)) {
@@ -1402,7 +1631,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         if (hasBlocking) {
           const b = document.createElement("span");
           b.className = "waiting-item-blocking";
-          b.textContent = `Blocking ${blockingCount}`;
+          b.textContent = `Waiting for this decision (${blockingCount})`;
           meta.appendChild(b);
         }
         if (sinceText) {
@@ -1414,12 +1643,17 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       }
 
       item.addEventListener("click", () => {
-        if (state.inFlightSubmit || dec.id === state.selectedDecisionId) return;
+        if (state.inFlightSubmit) return;
+        if (dec.id === state.selectedDecisionId) {
+          focusDecisionTitle();
+          return;
+        }
         clearOptionGuard();
         state.selectedDecisionId = dec.id;
         state.pendingRetry = null;
         state.notice = null;
         render();
+        focusDecisionTitle();
       });
 
       li.appendChild(item);
@@ -1547,17 +1781,60 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return btn;
   }
 
+  function safeDecode(raw) {
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  function parseApprovalRoute(hash) {
+    const m = String(hash || "").match(
+      /^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/
+    );
+    return m ? m.slice(1) : null;
+  }
+
+  function parseDriveHash(hash) {
+    const m = String(hash || "").match(/^#\/drives\/([^/?#]+)\/?$/);
+    return m ? safeDecode(m[1]) : null;
+  }
+
+  function createApprovalBackLink(driveId, driveTitle = "") {
+    const link = document.createElement("a");
+    link.className = "approval-back-link";
+    link.href = `#/drives/${encodeURIComponent(driveId)}`;
+    link.textContent = driveTitle ? `← Back to ${driveTitle}` : "← Back to drive";
+    return link;
+  }
+
+  let approvalSeq = 0;
+
   async function loadApproval(drive, lane, id, notice = "", token = "") {
+    const seq = ++approvalSeq;
+    if (state.driveAbort) {
+      state.driveAbort.abort();
+      state.driveAbort = null;
+    }
+    state.drivesListSeq += 1;
+    state.driveFetchSeq += 1;
     document.querySelector(".drive-controls").hidden = true;
     document.getElementById("rail").hidden = true;
-    const path = [drive, lane].map((s) => encodeURIComponent(decodeURIComponent(s)));
-    const url = `/api/drives/${path[0]}/lanes/${path[1]}/approval?id=${encodeURIComponent(decodeURIComponent(id))}`;
+    el.driveState.hidden = true;
+    el.driveWaiting.hidden = true;
+    el.statusBanner.hidden = true;
+    const driveId = safeDecode(drive);
+    const laneId = safeDecode(lane);
+    const prId = safeDecode(id);
+    const url = `/api/drives/${encodeURIComponent(driveId)}/lanes/${encodeURIComponent(laneId)}/approval?id=${encodeURIComponent(prId)}`;
     let result;
     try {
       result = await fetchJson(url);
     } catch (_) {
       result = { ok: false, status: 0, data: null };
     }
+    if (seq !== approvalSeq) return;
     const box = document.createElement("div");
     const h2 = document.createElement("h2");
     const p = document.createElement("p");
@@ -1568,7 +1845,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       el.driveName.textContent = "Approval";
       h2.textContent = result.status === 404 ? "Not open in this lane" : "Could not load this approval";
       p.textContent = result.status === 404 ? "It may be closed, or belong to another lane." : `HTTP ${result.status || "unreachable"}`;
-      box.append(h2, p);
+      box.append(createApprovalBackLink(driveId), h2, p);
       el.decisionContent.replaceChildren(box);
       return;
     }
@@ -1587,7 +1864,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       row.insertCell().textContent = v;
     }
     wrap.appendChild(table);
-    box.append(h2, wrap);
+    const backDrive = nonEmptyText(a.drive_id) || driveId;
+    const backTitle = nonEmptyText(a.drive_title) || nonEmptyText(a.drive_name);
+    box.append(createApprovalBackLink(backDrive, backTitle), h2, wrap);
     const canApprove = Array.isArray(a.actions) && a.actions.includes("approve") && typeof a.head === "string" && a.head;
     if (canApprove && token) {
       p.setAttribute("role", "status");
@@ -1603,11 +1882,28 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
   }
 
   const testApprovalToken = takeTestApprovalToken();
-  addEventListener("hashchange", () => location.reload());
-  const approvalRoute = location.hash.match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
-  if (approvalRoute) {
-    loadApproval(...approvalRoute.slice(1), "", testApprovalToken);
-  } else {
-    loadDrivesList({ selectIfEmpty: true });
+
+  function applyRoute() {
+    const approvalRoute = parseApprovalRoute(location.hash);
+    if (approvalRoute) {
+      loadApproval(...approvalRoute, "", testApprovalToken);
+      return;
+    }
+    approvalSeq += 1;
+    document.querySelector(".drive-controls").hidden = false;
+    document.getElementById("rail").hidden = false;
+    const requestedDrive = parseDriveHash(location.hash);
+    if (state.drives.length > 0) {
+      const target =
+        requestedDrive && state.drives.some((d) => d.id === requestedDrive)
+          ? requestedDrive
+          : state.selectedDriveId || pickDefaultDriveId(state.drives);
+      if (target) selectDrive(target);
+      return;
+    }
+    loadDrivesList({ selectIfEmpty: true, preferredDriveId: requestedDrive });
   }
+
+  window.addEventListener("hashchange", applyRoute);
+  applyRoute();
 })();

@@ -7,7 +7,6 @@
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-  const PROGRESS_SHOWN = 3;
 
   function nonEmptyText(v) {
     return typeof v === "string" ? v.trim() : "";
@@ -35,49 +34,32 @@
     return null;
   }
 
+  function progressCount(v) {
+    if (Array.isArray(v)) return v.map(nonEmptyText).filter(Boolean).length;
+    if (typeof v === "number" && Number.isFinite(v) && Number.isInteger(v) && v >= 0) return v;
+    return null;
+  }
+
   function normalizeProgress(raw) {
-    if (!raw || !Array.isArray(raw.proven) || !Array.isArray(raw.remaining)) return null;
-    const clean = (list) => list.map(nonEmptyText).filter(Boolean);
-    return { proven: clean(raw.proven), remaining: clean(raw.remaining) };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const proven = progressCount(raw.proven);
+    const remaining = progressCount(raw.remaining);
+    if (proven === null || remaining === null) return null;
+    return { proven, remaining };
   }
 
-  function progressItems(texts) {
-    const ul = document.createElement("ul");
-    ul.className = "progress-items";
-    for (const text of texts) {
-      const li = document.createElement("li");
-      const cut = text.indexOf(" — ");
-      if (cut > 0) {
-        const part = document.createElement("strong");
-        part.textContent = text.slice(0, cut);
-        li.append(part, text.slice(cut));
-      } else {
-        li.textContent = text;
-      }
-      ul.appendChild(li);
-    }
-    return ul;
-  }
-
-  function progressList(kind, label, texts, empty) {
-    const grp = document.createElement("div");
-    grp.className = "progress-list";
-    grp.dataset.kind = kind;
-    const lbl = document.createElement("p");
-    lbl.className = "context-label";
-    lbl.textContent = label;
-    const none = document.createElement("p");
-    none.className = "progress-empty";
-    none.textContent = empty;
-    grp.append(lbl, texts.length ? progressItems(texts.slice(0, PROGRESS_SHOWN)) : none);
-    if (texts.length > PROGRESS_SHOWN) {
-      const more = document.createElement("details");
-      const sum = document.createElement("summary");
-      sum.textContent = `${texts.length - PROGRESS_SHOWN} more`;
-      more.append(sum, progressItems(texts.slice(PROGRESS_SHOWN)));
-      grp.appendChild(more);
-    }
-    return grp;
+  function progressStat(kind, label, count) {
+    const chip = document.createElement("span");
+    chip.className = "progress-stat";
+    chip.dataset.kind = kind;
+    const k = document.createElement("span");
+    k.className = "progress-stat-label";
+    k.textContent = label;
+    const v = document.createElement("span");
+    v.className = "progress-stat-count";
+    v.textContent = String(count);
+    chip.append(k, v);
+    return chip;
   }
 
   function renderProgress(progress) {
@@ -94,10 +76,13 @@
       grp.appendChild(unknown);
       return grp;
     }
-    grp.append(
-      progressList("proven", "Proven", progress.proven, "None proven yet"),
-      progressList("remaining", "Remaining", progress.remaining, "Nothing left")
+    const row = document.createElement("div");
+    row.className = "progress-counts";
+    row.append(
+      progressStat("proven", "Proven", progress.proven),
+      progressStat("remaining", "Remaining", progress.remaining)
     );
+    grp.appendChild(row);
     return grp;
   }
 
@@ -406,13 +391,13 @@
 
     const section = document.createElement("section");
     section.className = "decision-blockers";
-    section.setAttribute("aria-label", "Decision blockers");
+    section.setAttribute("aria-label", "Waiting for this decision");
 
     const hdr = document.createElement("div");
     hdr.className = "blockers-header";
     const title = document.createElement("span");
     title.className = "blockers-title";
-    title.textContent = "Blocks";
+    title.textContent = "Waiting for this decision";
     const count = getBlockingCount(decision);
     const badge = document.createElement("span");
     badge.className = "badge badge-warn";

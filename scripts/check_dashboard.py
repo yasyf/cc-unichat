@@ -642,6 +642,9 @@ def _assert_top_and_receipt_in_view(page, viewport_height: int) -> None:
     assert title_box["y"] >= 0 and title_box["y"] + title_box["height"] <= viewport_height, (
         f"New decision title out of view after auto-advance: {title_box}"
     )
+    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
+        "Auto-advance must focus the new decision title"
+    )
 
 
 def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
@@ -658,7 +661,11 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     # and oldest known waiting decision (d-oldest, ignoring since=0)
     assert page.locator("#drive-name").inner_text() == "Orbiter"
     assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
-    assert page.locator(".badge-blocking").inner_text() == "Blocking 2"
+    assert page.locator(".badge-blocking").inner_text() == "Waiting for this decision (2)"
+    assert (
+        page.locator(".waiting-item[data-decision-id='d-oldest'] .waiting-item-blocking").inner_text()
+        == "Waiting for this decision (2)"
+    )
     assert page.locator("#context-card").is_visible()
     assert "$2.75" in page.locator("#context-card").inner_text()
     _assert_orbiter_oldest_evidence(page, is_phone=True)
@@ -690,9 +697,20 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     page.keyboard.press("Escape")
     page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
 
-    # Open unknown-since decision with HTML-like fields and external page_url; verify plain text and rejection
-    page.locator(".waiting-item[data-decision-id='d-unknown']").click()
+    # Open unknown-since decision from Waiting on phone; verify new title scrolls into view and receives focus
+    waiting_unknown = page.locator(".waiting-item[data-decision-id='d-unknown']")
+    waiting_unknown.scroll_into_view_if_needed()
+    assert page.evaluate("window.scrollY") > 200, "Expected scrolled phone state at Waiting list"
+    waiting_unknown.click()
     assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    assert page.evaluate("window.scrollY") == 0, "Selecting from Waiting must scroll new title into view"
+    title_box = page.locator(".decision-title").bounding_box()
+    assert title_box is not None and 0 <= title_box["y"] and title_box["y"] + title_box["height"] <= 844, (
+        f"New decision title out of view after Waiting click: {title_box}"
+    )
+    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
+        "Selecting from Waiting must focus the new decision title"
+    )
     unknown_exp = page.locator(".decision-explanation").inner_text()
     assert "<img src=x onerror=alert(1)>" in unknown_exp
     assert "{page-dec-abc|bad id}" in unknown_exp
@@ -711,9 +729,12 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert page.locator("img").count() == 0
     assert page.locator(".option-consequence em").count() == 0
 
-    # Switch back to d-oldest; verify same-question refresh preserves scroll and save-after-scroll resets to top
+    # Switch back to d-oldest; verify same-question refresh preserves scroll and does not steal focus
     page.locator(".waiting-item[data-decision-id='d-oldest']").click()
+    assert page.evaluate("window.scrollY") == 0
+    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')")
     page.evaluate("window.scrollTo(0, 320)")
+    page.evaluate("document.activeElement?.blur()")
     scroll_before = page.evaluate("window.scrollY")
     assert scroll_before >= 200, f"Expected scrolled state on phone before refresh: {scroll_before}"
     with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
@@ -721,6 +742,9 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     scroll_after_refresh = page.evaluate("window.scrollY")
     assert abs(scroll_after_refresh - scroll_before) <= 2, (
         f"Same-question refresh jumped scroll from {scroll_before} to {scroll_after_refresh}"
+    )
+    assert not page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
+        "Background refresh must not move focus to the decision title"
     )
 
     hold_btn = page.locator(".option-btn[data-choice='Hold']")
@@ -1030,15 +1054,12 @@ def _run_drive_summary_flow(
                     ]
             store.items["orbiter"]["progress"] = {
                 "proven": [
-                    "Drive switcher — one switcher reaches every drive in the phone browser check",
-                    "Answer — a tap shows Saved only after the daemon acknowledges it",
+                    "src/switcher.py:14 — synthetic switcher check",
+                    "src/answer.py:29 — synthetic answer check",
                 ],
                 "remaining": [
-                    "Applet — each option shows its own picture",
-                    "Draft — a typed note follows the owner to a second device",
-                    "Refresh — a stale revision is never submitted",
-                    "Feed — a change arrives inside 250 ms",
-                    "Search — whole-log search answers inside 400 ms",
+                    f"src/checks/rule_{i}.py:{i + 10} — synthetic remaining check {i}"
+                    for i in range(120)
                 ],
             }
             store.items["beacon"]["counts"] = {"queued": 1}
@@ -1114,16 +1135,15 @@ def _run_drive_summary_flow(
         assert page.locator(".approval-group button").count() == 0
         assert len(store.calls) == 0
 
-        # Progress: proven and remaining criteria, long lists one tap away, no ratio, kept apart from stage activity
+        # Progress: compact proven vs remaining counts only, never raw reviewer criteria or file paths
         progress = page.locator(".progress-group")
-        proven = progress.locator(".progress-list[data-kind='proven']")
-        remaining = progress.locator(".progress-list[data-kind='remaining']")
-        assert "Drive switcher — one switcher reaches every drive" in proven.inner_text()
-        assert proven.locator("details").count() == 0
-        assert remaining.locator("li:visible").count() == 3
-        assert remaining.get_by_text("Search — whole-log search").is_hidden()
-        remaining.locator("summary", has_text="2 more").click()
-        assert remaining.get_by_text("Search — whole-log search").is_visible()
+        assert progress.locator(".progress-stat[data-kind='proven'] .progress-stat-label").inner_text() == "Proven"
+        assert progress.locator(".progress-stat[data-kind='proven'] .progress-stat-count").inner_text() == "2"
+        assert progress.locator(".progress-stat[data-kind='remaining'] .progress-stat-label").inner_text() == "Remaining"
+        assert progress.locator(".progress-stat[data-kind='remaining'] .progress-stat-count").inner_text() == "120"
+        assert progress.locator("ul, li, details").count() == 0
+        progress_html = progress.inner_html()
+        assert "src/" not in progress_html and "synthetic remaining check" not in progress_html
         progress_text = progress.inner_text()
         assert not re.search(r"\d+\s*(/|of)\s*\d+|%", progress_text), progress_text
         assert "review" not in progress_text and "done" not in progress_text
@@ -1133,6 +1153,8 @@ def _run_drive_summary_flow(
 
         # Decision blockers visible, plain-text safe, and phone choices remain above the fold
         blockers_el = page.locator(".decision-blockers")
+        assert blockers_el.locator(".blockers-title").inner_text() == "Waiting for this decision"
+        assert blockers_el.locator(".badge").inner_text() == "2"
         assert "Run synthetic smoke suite" in blockers_el.inner_text()
         assert "Publish <b>preview</b> notes" in blockers_el.inner_text()
         assert "task-101" not in blockers_el.inner_text()
@@ -1167,8 +1189,9 @@ def _run_drive_summary_flow(
         assert "$0.00" not in solstice_summary
         assert "acme/demo#19" in solstice_summary
         assert page.locator(".progress-unknown").inner_text() == "Unknown: not reported yet"
-        assert page.locator(".progress-list").count() == 0
-        assert page.locator(".badge-blocking").inner_text() == "Blocking 1"
+        assert page.locator(".progress-stat").count() == 0
+        assert page.locator(".badge-blocking").inner_text() == "Waiting for this decision (1)"
+        assert page.locator(".decision-blockers .blockers-title").inner_text() == "Waiting for this decision"
         assert "Close practice bucket" in page.locator(".decision-blockers").inner_text()
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-summary-finished.png"), full_page=True)
@@ -1284,7 +1307,14 @@ def _synthetic_blocks_decision() -> dict:
             {
                 "kind": "visual",
                 "visual": "mermaid",
-                "source": "flowchart LR\n  router[Router] --> shard[Shard Cache]\n  shard -. miss .-> store[(Store)]",
+                "source": (
+                    "flowchart LR\n"
+                    "  ingest[Ingest] --> validate[Validate]\n"
+                    "  validate --> router[Router]\n"
+                    "  router --> shard[Shard Cache]\n"
+                    "  shard -. miss .-> store[(Store)]\n"
+                    "  store --> audit[Audit Log]"
+                ),
                 "caption": "Lookup flow",
             },
             {
@@ -1398,12 +1428,12 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         blocks_wrap.wait_for(state="visible", timeout=5000)
         _assert_layout_and_banner(page)
 
-        # Ordered blocks rendered in exact sequence
+        # Ordered supporting blocks rendered in exact sequence (custom applet leads as trial)
         kinds = blocks_wrap.locator(":scope > .pb-block").evaluate_all(
             "els => els.map((e) => e.dataset.blockKind)"
         )
         assert kinds == [
-            "text", "links", "table", "visual", "visual", "visual", "visual", "visual", "text", "group", "custom"
+            "text", "links", "table", "visual", "visual", "visual", "visual", "visual", "text", "group"
         ], f"Unexpected block order on {label}: {kinds}"
 
         # Safe text & inline links + XSS and unsafe scheme rejection
@@ -1440,11 +1470,41 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         arch_tabs.nth(1).click()
         assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
         assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 2
+        flow_metrics = blocks_wrap.locator("figure[data-visual='mermaid'] .pb-diagram-stage").evaluate(
+            """stage => {
+              const svg = stage.querySelector('svg.pb-svg-diagram');
+              const vb = svg.viewBox.baseVal;
+              const svgRect = svg.getBoundingClientRect();
+              const stageRect = stage.getBoundingClientRect();
+              const scale = svgRect.width / vb.width;
+              const title = svg.querySelector('.pb-graph-node text');
+              const titleFontPx = parseFloat(title.getAttribute('font-size') || '0') * scale;
+              const titleHeight = title.getBoundingClientRect().height;
+              const scrollable = stage.scrollWidth > stage.clientWidth;
+              stage.scrollLeft = stage.scrollWidth;
+              const scrolled = stage.scrollLeft;
+              const lastRect = svg.querySelector(".pb-graph-node[data-node-id='audit']").getBoundingClientRect();
+              const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
+              stage.scrollLeft = 0;
+              return { scale, titleFontPx, titleHeight, scrollable, scrolled, lastVisible, stageRight: stageRect.right, innerWidth: window.innerWidth };
+            }"""
+        )
+        assert flow_metrics["scale"] >= 0.99, f"Flow diagram shrunk on {label}: {flow_metrics}"
+        assert flow_metrics["titleFontPx"] >= 12 and flow_metrics["titleHeight"] >= 11, (
+            f"Flow diagram text too small on {label}: {flow_metrics}"
+        )
+        assert flow_metrics["scrollable"] and flow_metrics["scrolled"] > 0 and flow_metrics["lastVisible"], (
+            f"Wide flow diagram not scrollable inside stage on {label}: {flow_metrics}"
+        )
+        assert flow_metrics["stageRight"] <= flow_metrics["innerWidth"] + 1, (
+            f"Flow diagram stage overflowed viewport on {label}: {flow_metrics}"
+        )
         assert "shard_for" in blocks_wrap.locator(".pb-code").inner_text()
 
         # Fold and group tabs
         fold = blocks_wrap.locator("details.pb-fold")
         assert fold.evaluate("el => !el.open")
+        assert fold.locator(".pb-fold-cue").is_visible()
         fold.locator("summary").click()
         assert fold.evaluate("el => el.open")
         assert "Collapsed synthetic detail." in fold.inner_text()
@@ -1455,7 +1515,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert "Second tab content." in blocks_wrap.locator(".pb-tabpanel").inner_text()
 
         # Sandboxed custom {html, css, code} contract & zero-privilege enforcement
-        iframe_loc = blocks_wrap.locator("iframe.pb-custom-frame")
+        iframe_loc = page.locator(".decision-trial iframe.pb-custom-frame")
         iframe_loc.wait_for(state="visible", timeout=5000)
         assert iframe_loc.get_attribute("sandbox") == "allow-scripts"
         assert iframe_loc.get_attribute("referrerpolicy") == "no-referrer"
@@ -1548,9 +1608,16 @@ def _native_drive() -> dict:
         "happened": "Two invented hosts were replaced and took their run logs with them.",
         "matters": "Every later run on a replaced host loses its log too.",
     }
+    page_summary = "The synthetic collector stays as it is; only where run logs land changes."
     page_decision = {
         "id": "n-logs",
         "title": "Where should synthetic run logs live?",
+        "story": page_summary,
+        "glance": {
+            "tone": "warn",
+            "status": "Waiting on your storage pick.",
+            "next": "Try Bucket and Host disk below before choosing.",
+        },
         "explanation": "Legacy explanation that the blocks already carry.",
         "reason": "",
         "tables": [{"columns": ["Legacy"], "rows": [["legacy table row"]]}],
@@ -1575,6 +1642,7 @@ def _native_drive() -> dict:
         ],
         "page_blocks": [
             dict(story),
+            {"kind": "text", "text": page_summary},
             custom,
             {
                 "kind": "text",
@@ -1704,25 +1772,49 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert "Copy synthetic logs" in summary
         assert "%" not in summary and " of " not in summary, summary
 
-        # Page blocks render alone, in order, with the options block dropped
+        # Supporting page blocks render in order, with custom hoisted to trial and options/duplicates dropped
         wraps = page.locator(".decision-blocks")
         assert wraps.count() == 1
         assert wraps.get_attribute("data-source") == "page_blocks"
         kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
-        assert kinds == ["custom", "text", "compare", "risk", "table"], f"{label}: {kinds}"
+        assert kinds == ["text", "compare", "risk", "table"], f"{label}: {kinds}"
 
-        # The card's story leads once, above the choices, with the interactive page below them
+        # Distinct story (What happened / Why it matters) leads first, followed by distinct summary once
         lead = page.locator(".decision-lead")
-        assert lead.locator(".pb-story-doc").inner_text().count("took their run logs") == 1
-        assert "loses its log too" in lead.inner_text()
+        story_doc = lead.locator(".pb-story-doc")
+        assert story_doc.inner_text().count("took their run logs") == 1
+        assert "loses its log too" in story_doc.inner_text()
         assert page.locator(".pb-story-doc").count() == 1
-        tops = [page.locator(sel).bounding_box()["y"] for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")]
-        assert tops == sorted(tops), f"{label}: title, story, choices, page out of order {tops}"
-        first = page.locator(".option-btn").first.bounding_box()
-        assert first["y"] + first["height"] <= viewport["height"], f"{label}: first choice below the fold {first}"
+        summary_block = lead.locator(".pb-block[data-block-kind='text']")
+        assert summary_block.count() == 1
+        assert "The synthetic collector stays as it is" in summary_block.inner_text()
+        assert story_doc.bounding_box()["y"] < summary_block.bounding_box()["y"]
 
-        # No repeated card detail, legacy explanation/tables, or second set of choices
+        # Meaningful status and next appear ahead of the obvious applet trial, then recommendation beside choices
+        glance = page.locator(".decision-glance")
+        assert glance.is_visible()
+        assert "Waiting on your storage pick." in glance.inner_text()
+        assert "Try Bucket and Host disk below before choosing." in glance.inner_text()
+        trial = page.locator(".decision-trial")
+        assert "try the options" in trial.inner_text().lower()
+        assert "Interactive trial" in trial.inner_text()
+        tops = [
+            page.locator(sel).bounding_box()["y"]
+            for sel in (
+                ".decision-title",
+                ".decision-lead",
+                ".decision-glance",
+                ".decision-trial",
+                ".decision-recommendation",
+                ".options-section",
+                ".decision-blocks",
+            )
+        ]
+        assert tops == sorted(tops), f"{label}: shared reading order broken {tops}"
+
+        # No repeated summary, card detail, legacy explanation/tables, or second set of choices
         content = page.locator("#decision-content").inner_text()
+        assert content.count("The synthetic collector stays as it is") == 1
         assert "Card summary line" not in content
         assert "Legacy explanation" not in content
         assert "legacy table row" not in content
@@ -1731,11 +1823,22 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert page.locator(".pb-static-options").count() == 0
         assert page.locator(".option-btn").count() == 2
 
-        # Recommendation and its reason come from the card's options block, shown once
+        # Recommendation reason sits directly beside the native one-step choices
         assert page.locator(".option-btn[data-choice='Bucket'][data-recommended='true']").count() == 1
         rec = page.locator(".decision-recommendation")
         assert rec.count() == 1
         assert "Bucket" in rec.inner_text() and "Every synthetic log outlives its host." in rec.inner_text()
+        rec_box = rec.bounding_box()
+        opt_box = page.locator(".options-section").bounding_box()
+        assert 0 <= opt_box["y"] - (rec_box["y"] + rec_box["height"]) <= 40, (rec_box, opt_box)
+
+        # Repetitive compare block tucks into an obvious fold alongside explicit folded detail
+        cmp_fold = wraps.locator("details.pb-fold[data-block-kind='compare']")
+        assert cmp_fold.count() == 1 and cmp_fold.evaluate("el => !el.open")
+        assert cmp_fold.locator(".pb-fold-cue").is_visible()
+        tbl_fold = wraps.locator("details.pb-fold[data-block-kind='table']")
+        assert tbl_fold.count() == 1 and tbl_fold.evaluate("el => !el.open")
+        assert tbl_fold.locator(".pb-fold-cue").is_visible()
 
         # {url|label} links and a relative page_url
         why = wraps.locator(".pb-block[data-block-kind='text']")
@@ -1743,14 +1846,15 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert why.locator("a[href='/pages/dec-8']").inner_text() == "the earlier pick"
         assert page.locator(".decision-page-link").get_attribute("href") == "/pages/dec-7"
 
-        # Interactive page: sandboxed srcdoc, opaque origin, no parent reach, no external loads
-        frame_el = wraps.locator("iframe.pb-custom-frame")
+        # Interactive page trial: sandboxed srcdoc, opaque origin, no parent reach, no external loads
+        frame_el = trial.locator("iframe.pb-custom-frame")
         assert frame_el.get_attribute("sandbox") == "allow-scripts"
         assert "default-src 'none'" in (frame_el.get_attribute("srcdoc") or "")
         page.wait_for_function(
             "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
             timeout=5000,
         )
+        frame_el.scroll_into_view_if_needed()
         frame = page.frame_locator("iframe.pb-custom-frame")
         assert frame.locator("#probe").inner_text() == "parentBlocked:true storageBlocked:true origin:null"
         assert page.evaluate("document.body.dataset.pwned") is None
@@ -1762,6 +1866,10 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         time.sleep(0.1)
         assert len(store.calls) == calls_before, "The page applet must never answer"
         assert page.locator("#status-banner").is_hidden()
+
+        # Expandable supporting detail opens cleanly on click
+        tbl_fold.locator("summary").click()
+        assert tbl_fold.evaluate("el => el.open") and "1.9 s" in tbl_fold.inner_text()
 
         assert page.evaluate(
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
@@ -1785,12 +1893,12 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-06-native-card.png"), full_page=True)
 
-        # Next decision uses decision.story once above choices and resolves decision.links without touching custom code
+        # Next decision uses decision.story once above trial and choices, and resolves decision.links without touching custom code
         page.locator(".option-btn[data-choice='Rename']:not(:disabled)").click()
         page.locator(".decision-title", has_text="Publish the synthetic rollout note?").wait_for(timeout=5000)
         story_tops = [
             page.locator(sel).bounding_box()["y"]
-            for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")
+            for sel in (".decision-title", ".decision-lead", ".decision-trial", ".options-section", ".decision-blocks")
         ]
         assert story_tops == sorted(story_tops), f"{label}: story layout out of order {story_tops}"
         story_content = page.locator("#decision-content").inner_text()
@@ -1806,7 +1914,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         story_kinds = page.locator(".decision-blocks > .pb-block").evaluate_all(
             "els => els.map((e) => e.dataset.blockKind)"
         )
-        assert story_kinds == ["text", "custom"], f"{label}: {story_kinds}"
+        assert story_kinds == ["text"], f"{label}: {story_kinds}"
         assert page.locator(".decision-blocks a[href='/api/pages/page-dec-42']").inner_text() == "brief copy"
         assert page.locator(".decision-blocks a[href='https://docs.example/runbook']").inner_text() == "ops guide"
         assert page.locator(".decision-blocks a").count() == 2
@@ -1833,6 +1941,19 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
     approve_api = "/api/drives/ask-1001/lanes/approve-lane/approval"
     for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
         store.reset()
+        with store.lock:
+            store.items[APPROVAL["drive_id"]] = {
+                "id": APPROVAL["drive_id"],
+                "name": "Synthetic widgets",
+                "waiting": 0,
+                "active": True,
+                "state": "reviewing widget flag",
+                "position": 99,
+                "decisions": [],
+                "counts": {"review": 1},
+                "running": [],
+                "spend": None,
+            }
         ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
@@ -1849,16 +1970,31 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         ]
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
         assert page.locator("#rail").is_hidden()
+        back = page.locator("a.approval-back-link")
+        assert back.is_visible() and back.get_attribute("href") == "#/drives/ask-1001"
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-07-approval.png"), full_page=True)
+
+        back.click()
+        page.locator("#drive-name", has_text="Synthetic widgets").wait_for(timeout=5000)
+        assert page.locator(".drive-controls").is_visible()
+        assert page.locator("#rail").is_visible()
+        assert page.evaluate("location.hash") == "#/drives/ask-1001"
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
         page.goto("about:blank")
         page.goto(origin + APPROVAL_PATH.format(lane="other-lane"), wait_until="networkidle")
         page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=5000)
         assert page.locator(".approval-title").count() == 0
+        back404 = page.locator("a.approval-back-link")
+        assert back404.is_visible() and back404.get_attribute("href") == "#/drives/ask-1001"
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-08-approval-404.png"), full_page=True)
+
+        back404.click()
+        page.locator("#drive-name", has_text="Synthetic widgets").wait_for(timeout=5000)
+        assert page.locator(".drive-controls").is_visible() and page.locator("#rail").is_visible()
 
         page.goto("about:blank")
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
@@ -1876,6 +2012,7 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
             [f"{approve_api}?id={quote(APPROVAL['approval'], safe='')}", APPROVAL["head"]],
         )
         assert unauth_status == 403 and not store.approvals, (unauth_status, store.approvals)
+        assert not store.calls, f"The approval view must never answer: {store.calls}"
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
 

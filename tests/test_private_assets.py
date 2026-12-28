@@ -57,8 +57,9 @@ DRIVE = {
     "decisions": [{
         "id": "dec-7", "title": "Ship the reader?", "since": None, "options": ["Ship", "Hold"], "recommended": "Ship",
         "blockers": [], "bundle": None, "revision": "r1", "explanation": None, "reason": None, "consequences": {}, "tables": [],
-        "page_url": None, "story": None, "card_blocks": [STORY, {"kind": "options", "options": [{"label": "Ship"}, {"label": "Hold"}]}],
-        "page_blocks": [], "links": {},
+        "page_url": None, "story": None, "glance": {"status": "Waiting on {dec-8|the read check}.", "next": "Ship once checks pass."},
+        "card_blocks": [STORY, {"kind": "options", "options": [{"label": "Ship"}, {"label": "Hold"}]}],
+        "page_blocks": [], "links": {"dec-8": "/api/pages/page-dec-8"},
     }],
 }
 
@@ -186,5 +187,15 @@ async def test_chrome_draws_the_shipped_dashboard_story_first_with_its_lane_appr
     with _serving(DASHBOARD, _Store([DRIVE])) as port:
         dom, _ = await picture.capture(f"http://127.0.0.1:{port}/", tmp_path / "profile", wait=_wait("document.querySelector('.approval-open')"))
     assert re.search(r'id="drive-name"[^>]*>Faster reads<', dom), dom[:2000]
-    assert dom.index("decision-lead") < dom.index("Reads got slow.") < dom.index("options-section")
+    assert (
+        dom.index("decision-lead")
+        < dom.index("Reads got slow.")
+        < dom.index("decision-glance")
+        < dom.index("glance-status")
+        < dom.index("Waiting on ")
+        < dom.index("glance-next")
+        < dom.index("Ship once checks pass.")
+        < dom.index("options-section")
+    )
+    assert 'href="/api/pages/page-dec-8"' in dom and ">the read check<" in dom and "{dec-8|" not in dom
     assert 'href="#/drives/ask-7/lanes/lane-a/approval?id=o%2Fr%239%40abc1234"' in dom and ">Index the reader<" in dom
