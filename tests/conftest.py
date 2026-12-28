@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 # scratch first: this machine's ~/.config/unichat/ never reaches a test. Scratch and tmp_path live under /tmp: macOS's
 # TMPDIR overflows a unix socket path's 104 bytes.
 os.environ["XDG_STATE_HOME"] = SCRATCH = tempfile.mkdtemp(prefix="ccu-state-", dir="/tmp")
+# A builder host sets CCU_URL and CCU_RUN to a live daemon; no test, fixture or child it starts inherits them.
+for name in [name for name in os.environ if name.startswith("CCU_")]:
+    del os.environ[name]
 # cc-slack ignores XDG_STATE_HOME and reaches the machine's one daemon, so a test daemon's hear once
 # replaced the live ccu's heard channels. Every test, and every daemon a test spawns, gets this one.
 os.makedirs(SHIMS := os.path.join(SCRATCH, "bin"))
@@ -47,8 +50,9 @@ def pytest_configure(config: pytest.Config) -> None:
     if not config.option.basetemp:
         config.option.basetemp = tempfile.mkdtemp(prefix="ccu-", dir="/tmp")
         atexit.register(shutil.rmtree, config.option.basetemp, ignore_errors=True)
-    from cc_unichat import log, reduce
+    from cc_unichat import effects, log, reduce
 
+    assert effects.HOME.is_relative_to(SCRATCH), f"cc_unichat was imported before conftest and dials {effects.HOME}"
     real = reduce.reduce
     table = log.kinds()
     known = {n: frozenset(f.name for f in log.dataclasses.fields(c) if f.init) for n, c in table.items()}
@@ -75,13 +79,6 @@ def cc_ui() -> None:
     from cc_unichat import pages
 
     asyncio.run(pages.install())
-
-
-@pytest.fixture(autouse=True)
-def no_live_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every builder host sets CCU_URL and CCU_RUN; a test that needs one sets it itself."""
-    for name in [name for name in os.environ if name.startswith("CCU_")]:
-        monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)

@@ -1548,7 +1548,7 @@ async def test_a_secret_set_inherit_false_is_read_only_when_used_and_never_reach
     assert await run.config.secret("DEPLOY_KEY") == "deploy-secret" and asked[-1] == ["keychain", "read", "deploy"]
 
 
-async def test_a_local_job_filters_kept_secrets_from_its_environment(
+async def test_a_local_job_filters_kept_secrets_and_an_inherited_daemon_url_from_its_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
@@ -1560,8 +1560,9 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
     monkeypatch.setenv("DEPLOY_KEY", "deploy-from-shell")
     monkeypatch.setenv("CEREBRAS_API_KEY", "title-from-shell")
     monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CCU_URL", "http://192.0.2.1:9/")
     monkeypatch.delenv("SEARCH_KEY", raising=False)
-    keys = ("SEARCH_KEY", "DEPLOY_KEY", "CEREBRAS_API_KEY", "CLAUDECODE", "CCU_RUN")
+    keys = ("SEARCH_KEY", "DEPLOY_KEY", "CEREBRAS_API_KEY", "CLAUDECODE", "CCU_URL", "CCU_RUN")
     script = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"
     probe = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
     lane = Lane(id="lane-a", wait=OWNER, channel="C1")
@@ -1587,6 +1588,7 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
         "DEPLOY_KEY": None,
         "CEREBRAS_API_KEY": None,
         "CLAUDECODE": None,
+        "CCU_URL": None,
         "CCU_RUN": "run-1",
     }
 

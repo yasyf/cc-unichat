@@ -385,7 +385,7 @@ async def inherited_env(
     extra: Mapping[str, str] | None = None, *, allow: Collection[str] = (), verify: bool = False
 ) -> dict[str, str]:
     await remember_secrets()
-    blocked = config.kept() | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
+    blocked = config.kept() | {"CCU_URL"} | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
     prefixes = ("CLAUDE_CODE_SESSION", "CLAUDECODE")
     env = {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)} | dict(extra or ())
     env |= {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
