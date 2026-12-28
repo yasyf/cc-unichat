@@ -113,7 +113,7 @@ def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_withou
 def test_a_posts_thread_detail_is_posted_as_its_reply_once_it_is_out() -> None:
     story = routed()
     said_effects = story("say", "ask-1", doc={**said("Five picks changed."), "thread": said("Why each changed.")})
-    assert "rewrite" not in story.kinds(said_effects)
+    assert Effect("rewrite", {"post": "post-3", "doc": said("Five picks changed.")}) in said_effects
     story("judge.answered", "post-3", question="post")
     effects = story("post.published", "post-3", ref="C1/9.0")
     reply = story.state["post-3.thread"]
@@ -293,7 +293,7 @@ def test_a_rewritten_outcome_keeps_an_authored_title_and_thread_while_editing_th
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("judge", {"question": "advice", "about": post_id}) in said_effects
-    assert "rewrite" not in story.kinds(said_effects)
+    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
     story.at = 101.0
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
     assert pub == [Effect("publish", {"post": f"{post_id}.thread"})]
@@ -376,7 +376,7 @@ def test_untitled_post_publishes_immediately_and_accepts_one_generated_title_wit
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("publish", {"post": post_id}) in said_effects
-    assert "rewrite" not in story.kinds(said_effects)
+    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
 
     story.at = 2001.0
     story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000002000")
