@@ -24,19 +24,19 @@
 .bubble.bar i{display:block;height:3px;margin-top:4px;border-radius:2px;background:var(--warn)}
 .bubble.ghost{border-style:dashed;color:var(--muted)}
 .strip{display:block;width:100%;max-width:420px;height:auto}
-.strip line{stroke:var(--line);stroke-width:2}
+.strip line{stroke:var(--line);stroke-width:.75}
 .strip .gap{fill:var(--warn);opacity:.18}
 .strip .track{fill:var(--warn);opacity:.35}
 .strip .after.pass{fill:var(--good);opacity:.16}
 .strip .after.fail{fill:var(--bad);opacity:.22}
-.strip .now{stroke:var(--accent);stroke-width:2}
+.strip .now{stroke:var(--accent);stroke-width:.75}
 .strip .ping{fill:var(--accent)}
 .strip .ping.good{fill:var(--good)}
 .strip .ping.bad{fill:var(--bad)}
-.strip .edit{fill:var(--bg);stroke:var(--accent);stroke-width:2}
+.strip .edit{fill:var(--bg);stroke:var(--accent);stroke-width:.75}
 .strip .edit.good{stroke:var(--good)}
 .strip .edit.bad{stroke:var(--bad)}
-.strip text{font-size:10px;fill:var(--muted)}
+.strip text{font-size:3.6px;fill:var(--muted)}
 .strip .lbl.good{fill:var(--good);font-weight:600}
 .strip .lbl.bad{fill:var(--bad);font-weight:600}
 .legend{display:flex;flex-wrap:wrap;gap:4px 10px;white-space:nowrap;font-size:11px;color:var(--muted)}

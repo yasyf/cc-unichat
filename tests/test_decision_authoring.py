@@ -61,7 +61,7 @@ WALK = """(async () => {
   d.querySelector("[data-option='Two messages']").click();
   steps.push(now());
   const clock = d.getElementById("t");
-  clock.value = "45";
+  clock.value = "4.5";
   clock.dispatchEvent(new Event("input", { bubbles: true }));
   steps.push(now());
   d.querySelector("details summary").click();
@@ -249,15 +249,16 @@ def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
     payload = json.loads(ok.output)
     assert payload["ok"] is True and payload["kind"] == "page"
     by_num = {row["number"]: row for row in payload["numbers"]}
-    assert set(by_num) == {"0", "0.2", "1", "2", "4", "5"}
+    assert set(by_num) == {"0", "0.2", "1", "2", "4", "5", "100"}
     assert "blocks[1] (risk)" in by_num["4"]["where"] and "applet" in by_num["4"]["where"]
+    assert "applet code" in by_num["4"]["where"]
     assert all(row["source"] for row in payload["numbers"])
 
-    # CSS dimensions, identifiers, SVG attributes, and unrelated JS code literals do not false-positive
+    # CSS dimensions, identifiers, SVG/DOM attributes, comments, and trivial 0/1 code indices do not false-positive
     noisy = copy.deepcopy(PAGE)
     applet(noisy)["css"] += "\n.extra{width:720px;font-size:15px;opacity:.45;z-index:99}\n"
     applet(noisy)["code"] += (
-        '\nconst pad9 = 42, step_7 = document.querySelector("#opt2");\n'
+        '\n// comment 999\n/* block 888 */\nconst idx = 0, step = 1, step_7 = document.querySelector("#opt2");\n'
         'if (step_7) { step_7.style.width = "120px"; step_7.setAttribute("tabindex", "7"); }\n'
         'const bg = "rgba(0, 0, 0, 0.5)", hex = "#be123c", id = "ink-2";\n'
     )
@@ -277,7 +278,13 @@ def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
         assert res.exit_code == 0 and json.loads(res.output) == {"ok": True, "kind": "page"}
         assert RULES["page"]({}, "ask-1", unrelated) is None
 
-    # Unsourced applet outputs, stale supporting blocks, and missing/incomplete source tables are refused
+    # Unsourced code numbers, applet outputs, stale supporting blocks, and missing/incomplete source tables are refused
+    def break_code_num(p: dict[str, Any]) -> None:
+        applet(p)["code"] += "\nconst pad9 = 42;"
+
+    def break_code_expr(p: dict[str, Any]) -> None:
+        applet(p)["code"] += "\nconst est = `Est ${state.t * 3.5}`;"
+
     def break_js(p: dict[str, Any]) -> None:
         applet(p)["code"] += '\nconst extra = `${state.view === "fail" ? "Costs $180/mo" : "4 s"}`;'
 
@@ -301,6 +308,8 @@ def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
         p["blocks"][-1]["rows"][0][2] = "-"
 
     for mutate, expected in (
+        (break_code_num, "42"),
+        (break_code_expr, "3.5"),
         (break_js, "180"),
         (break_html, "25"),
         (break_support_fold, "180"),

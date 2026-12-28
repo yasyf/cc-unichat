@@ -62,20 +62,20 @@ const state = { option: document.querySelector("[data-option]").dataset.option, 
 const screen = document.getElementById("screen");
 
 const strip = (opt, events) => {
-  const x = (t) => 10 + (t / 5) * 280;
+  const x = (t) => (t / 5) * 100;
   const viewTone = state.view === "pass" ? "good" : "bad";
   const endLabel = state.view === "fail" ? "4 s rejected" : events.some((e) => e.t === 4) ? "4 s sent" : "4 s ok";
   const marks = events.map((e) => {
     const tone = e.t === 4 ? ` ${e.tone}` : "";
-    return `<circle class="${e.ping ? "ping" : "edit"}${tone}" cx="${x(e.t)}" cy="16" r="5"/>`;
+    return `<circle class="${e.ping ? "ping" : "edit"}${tone}" cx="${x(e.t)}" cy="6" r="1.8"/>`;
   }).join("");
-  const gap = opt.gap ? `<rect class="gap" x="${x(0)}" y="8" width="${x(4) - x(0)}" height="16" rx="3"/>` : "";
-  const track = opt.track ? `<rect class="track" x="${x(0.2)}" y="13" width="${x(4) - x(0.2)}" height="6" rx="3"/>` : "";
-  const after = `<rect class="after ${state.view}" x="${x(4)}" y="8" width="${x(5) - x(4)}" height="16" rx="3"/>`;
-  return `<svg class="strip" viewBox="0 0 300 44" role="img" aria-label="Timeline from sending to 5 seconds">` +
-    `${gap}${track}${after}<line x1="10" y1="16" x2="290" y2="16"/>${marks}` +
-    `<line class="now" x1="${x(state.t)}" y1="4" x2="${x(state.t)}" y2="28"/>` +
-    `<text x="10" y="40">0 s</text><text class="lbl ${viewTone}" x="${x(4)}" y="40" text-anchor="middle">${endLabel}</text><text x="290" y="40" text-anchor="end">5 s</text></svg>`;
+  const gap = opt.gap ? `<rect class="gap" x="${x(0)}" y="3" width="${x(4) - x(0)}" height="6" rx="1"/>` : "";
+  const track = opt.track ? `<rect class="track" x="${x(0.2)}" y="5" width="${x(4) - x(0.2)}" height="2" rx="1"/>` : "";
+  const after = `<rect class="after ${state.view}" x="${x(4)}" y="3" width="${x(5) - x(4)}" height="6" rx="1"/>`;
+  return `<svg class="strip" viewBox="-5 0 110 18" role="img" aria-label="Timeline from sending to 5 seconds">` +
+    `${gap}${track}${after}<line x1="0" y1="6" x2="100" y2="6"/>${marks}` +
+    `<line class="now" x1="${x(state.t)}" y1="1.5" x2="${x(state.t)}" y2="10.5"/>` +
+    `<text x="0" y="15">0 s</text><text class="lbl ${viewTone}" x="${x(4)}" y="15" text-anchor="middle">${endLabel}</text><text x="100" y="15" text-anchor="end">5 s</text></svg>`;
 };
 
 const bubble = (e) => {
@@ -129,6 +129,6 @@ document.addEventListener("click", (e) => {
   else return;
   draw();
 });
-document.getElementById("t").addEventListener("input", (e) => { state.t = Number(e.target.value) / 10; draw(); });
+document.getElementById("t").addEventListener("input", (e) => { state.t = Number(e.target.value); draw(); });
 draw();
 document.documentElement.dataset.openedMs = String(Math.round(performance.now()));

@@ -1,10 +1,4 @@
-"""Check a decision card and its page against the authoring-decisions rules.
-
-Usage: python3 lint.py card.json page.json
-
-Prints one line per broken rule and exits 1, or exits 0 when both files pass. It checks only what code can check:
-whether each picture fits its option, and whether each control changes what an option leads to, stay the author's job.
-"""
+"""Check a decision card and its page against the authoring-decisions rules."""
 
 from __future__ import annotations
 
@@ -20,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     Json = dict[str, "Json"] | list["Json"] | str | int | float | bool | None
 
-SHOWN, STORY_WORDS, BADGE = 3, 40, "Recommended"
+SHOWN, STORY_WORDS, BADGE, CODE_TRIVIAL = 3, 40, "Recommended", frozenset(("0", "1"))
 ANSWER_PATHS = ("kit.answer", "kit.answers", "data-kit-answer", "kit.ask", "kit.open", "postMessage")
 NETWORK = re.compile(r"https?://|<script[^>]*\ssrc=|<link\b|@import|url\((?!\s*[\"']?data:)|\bfetch\(|\bimport\s*\(")
 INTERNAL = re.compile(
@@ -33,7 +27,10 @@ TEXT_FIELDS = frozenset(
     " xLabel yLabel before after".split()
 )
 SHOW_LISTS = frozenset("columns rows cells beats rulings options points steps events data".split())
-JS_TOK = re.compile(r'//[^\n]*|/\*.*?\*/|"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`|\$\{|\{|\}', re.S)
+JS_TOK = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`|\$\{|\{|\}'
+    r"|(?<![A-Za-z0-9_$.])((?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+)(?:e[+-]?\d+)?)(?![A-Za-z0-9_])", re.S | re.I,
+)
 CONTROLS = set("button input select textarea details".split())
 VOID = set("area br col embed hr img input link meta source track wbr".split())
 DECISION_OPT, MORE_OPTS = re.compile(r"\bdata-option\b"), re.compile(r"^\d+\s+more\s+options?$", re.I)
@@ -60,8 +57,7 @@ EMPTY_SRC = re.compile(r"[-—–.?/]+|n/?a|none|tbd|todo|unknown", re.I)
 class Applet(HTMLParser):
     def __init__(self, source: str) -> None:
         super().__init__()
-        self.nodes, self.shown, self.top, self.buttons, self.open = [], [], [], [], []
-        self.button: dict[str, Json] | None = None
+        self.nodes, self.shown, self.top, self.buttons, self.open, self.button = [], [], [], [], [], None
         self.feed(source)
         self.close()
 
@@ -72,9 +68,9 @@ class Applet(HTMLParser):
         if tag in CONTROLS and self.top[-1] == "other":
             self.top[-1] = "control"
         if "data-option" in given:
-            b = {"label": given["data-option"], "text": [], "hidden": "details" in self.open, "depth": len(self.open)}
-            self.buttons.append(b)
-            self.button = b
+            btn = {"label": given["data-option"], "text": [], "hidden": "details" in self.open, "depth": len(self.open)}
+            self.buttons.append(btn)
+            self.button = btn
         if tag not in VOID:
             self.open.append(tag)
 
@@ -94,32 +90,34 @@ class Applet(HTMLParser):
             self.button["text"].append(text)
 
 
-def _scan_js(code: str, pos: int = 0, stop: bool = False) -> tuple[int, list[tuple[int, str]]]:
-    n, depth, out = len(code), 0, []
+def _scan_js(code: str, pos: int = 0, stop: bool = False) -> tuple[int, list[tuple[int, str]], list[str]]:
+    n, depth, lits, nums = len(code), 0, [], []
     while (m := JS_TOK.search(code, pos)) is not None:
         tok, pos = m[0], m.end()
         if (lit := m[1] if m[1] is not None else m[2]) is not None:
-            out.append((m.start(), lit))
+            lits.append((m.start(), lit))
+        elif m[3] is not None:
+            nums.append(format(Decimal(m[3].replace("_", "")).normalize(), "f"))
         elif tok == "`":
             j, s0, buf = pos, m.start(), []
             while j < n and code[j] != "`":
                 if code[j : j + 2] == "${":
-                    j, inner = _scan_js(code, j + 2, True)
-                    out.extend(inner)
+                    j, in_l, in_n = _scan_js(code, j + 2, True)
+                    lits, nums = lits + in_l, nums + in_n
                     buf.append(" ")
                 else:
                     buf.append(code[j : (j := j + (2 if code[j] == "\\" else 1))])
-            out.append((s0, "".join(buf)))
+            lits.append((s0, "".join(buf)))
             pos = j + 1
         elif stop and tok in ("{", "}"):
             if tok == "}" and depth == 0:
-                return pos, out
+                return pos, lits, nums
             depth += 1 if tok == "{" else -1
-    return n, out
+    return n, lits, nums
 
 
-def js_display(code: str) -> Iterator[str]:
-    for pos, lit in _scan_js(code)[1]:
+def js_display(code: str, lits: list[tuple[int, str]] | None = None) -> Iterator[str]:
+    for pos, lit in _scan_js(code)[1] if lits is None else lits:
         if (s := lit.strip()) and not (NON_DISP.search(code[max(0, pos - 96) : pos]) or CSS_FN.fullmatch(s)):
             if not (s[0] in "#.[" and " " not in s and "<" not in s):
                 yield from Applet(lit).shown
@@ -167,25 +165,27 @@ def number_audit(page: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[st
         return [], []
     blocks = list(page.get("blocks", ()))
     src_idx, sources, problems = _source_table(blocks)
-    shown: dict[str, list[str]] = {}
     pairs = [(k, v) for k in ("title", "summary") if isinstance(v := page.get(k), str)]
     pairs += [("glance", v) for v in (page.get("glance") or {}).values() if isinstance(v, str)]
+    found: list[tuple[str, str]] = []
     for i, b in enumerate(blocks):
         if i != src_idx and isinstance(b, Mapping):
             if b.get("kind") == "custom":
-                parts = [v for k in ("title", "text") if isinstance(v := b.get(k), str)]
-                parts += [*Applet(str(b.get("html", ""))).shown, *js_display(str(b.get("code", "")))]
-                pairs += [("applet", s) for s in parts]
+                code = str(b.get("code", ""))
+                _, lits, code_nums = _scan_js(code)
+                hdr = [v for k in ("title", "text") if isinstance(v := b.get(k), str)]
+                pairs += [("applet", s) for s in (*hdr, *Applet(str(b.get("html", ""))).shown, *js_display(code, lits))]
+                found += [("applet code", n) for n in code_nums if n not in CODE_TRIVIAL]
             else:
                 pairs += [(f"blocks[{i}] ({b.get('kind', 'block')})", s) for s in strings(b, data_nums=True)]
-    for w, text in pairs:
-        for num in numbers_in(text):
-            shown.setdefault(num, []).append(w) if w not in shown.get(num, ()) else None
+    shown: dict[str, list[str]] = {}
+    for w, num in [(w, n) for w, t in pairs for n in numbers_in(t)] + found:
+        shown.setdefault(num, []).append(w) if w not in shown.get(num, ()) else None
     entries = [{"number": n, "where": w, "source": "; ".join(sources[n])} for n, w in shown.items() if n in sources]
     if missing := [f"{n} ({', '.join(w)})" for n, w in shown.items() if n not in sources]:
         no_tbl = "add a folded 'Where the numbers come from' table (Measure, Value, Source)"
         tail = no_tbl if src_idx is None else "list each with its input fact(s) or derivation"
-        problems.append(f"unsourced displayed number(s): {', '.join(missing)}; {tail}")
+        problems.append(f"unsourced number(s): {', '.join(missing)}; {tail}")
     return entries, problems
 
 
