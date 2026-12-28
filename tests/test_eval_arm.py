@@ -187,6 +187,9 @@ async def test_eval_arm_checkout_reply_and_all_lane_accounting(tmp_path: Path) -
         if is_owner:
             await owner_stops[rid].wait()
             return None
+        if spec["head"] and (tid := state[rid].about):
+            j_call = {"model": "claude-opus-5-6", "dollars": 0.002, "tokens": {"input": 100, "output": 20}}
+            daemon.submit("judge.answered", tid, {"question": "advice", "spent": [j_call]})
         out = {"outcome": "ok", **{k: spec[k] for k in ("result", "model", "dollars", "tokens")}}
         return "run.ended", rid, out | ({"head": spec["head"]} if spec["head"] else {})
 
@@ -220,9 +223,10 @@ async def test_eval_arm_checkout_reply_and_all_lane_accounting(tmp_path: Path) -
         )
         assert rc == 0 and len(out.strip().splitlines()) == 1, err
         got = json.loads(out)
-        assert got["ok"] is True and got["dollars"] == pytest.approx(0.0215)
+        assert got["ok"] is True and got["model"] == "claude-haiku-5-5" and got["driver"] == "pi"
+        assert got["dollars"] == pytest.approx(0.0235)
         toks = (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"], got["cache_write_tokens"])
-        assert toks == (1450, 350, 4500, 250)
+        assert toks == (1550, 370, 4500, 250)
         assert (workdir / "data.txt").read_text() == "fixed\n"
         assert (workdir / ".eval-reply.txt").read_text() == "fixed"
 

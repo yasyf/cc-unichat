@@ -64,7 +64,7 @@ if __name__ == "__main__":
             break
         time.sleep(0.1)
     task = None if owner else call("show", tid)
-    picked = [r for r in runs if (r["role"] == "owner" if owner else r["about"] == tid)]
+    picked = [r for r in runs if r["role"] == a.role]
     primary = picked[-1] if picked else {}
     toks = [(k.rsplit("/", 1)[-1], int(v)) for r in runs for k, v in (r.get("tokens") or {}).items()]
     ok = not why and done and (primary if owner else task).get("outcome") == "ok"
