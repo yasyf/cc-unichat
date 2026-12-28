@@ -1313,7 +1313,6 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
                 "include_apps_instructions=false",
                 "include_collaboration_mode_instructions=false",
                 'model_reasoning_summary="none"',
-                "model_auto_compact_token_limit=60000",
             ]
             inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
             assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
