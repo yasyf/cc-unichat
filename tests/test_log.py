@@ -1833,6 +1833,8 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
     step("owner.said", "C3/1.0", {"text": "unmapped", "channel": "C3"})
     ask_unmapped = f"ask-{st.seq}"
     step("judge.answered", ask_unmapped, {"question": "route", "lane": "lane-c", "channel": "C3"})
+    step("lane.asked", META, {"text": "legit upkeep"})
+    ask_meta = f"ask-{st.seq}"
     assert st[ask_root].open and st[ask_newer].open
 
     # Simulate a legacy saved snapshot with null mail/operator on legacy asks and one established identity.
@@ -1896,16 +1898,16 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
     # 2. Without import, folding two legacy tells produces a false repair that displaces legitimate work.
     log.hand_over(live, unimp_replay := tmp_path / "unimp-replay.db")
     add_trailing_tells(unimp_replay)
+    upkeep_req = {"kind": "task", "subject": ask_meta, "data": {"brief": "legit upkeep", "role": "builder"}}
     d_bad = Daemon(Log(unimp_replay), execs, now=lambda: 200.0)
     try:
         assert d_bad.state.defects.get("tell:PermissionError") == 2
         [repair_task] = [t for t in d_bad.state.live(Task) if t.lane == META]
         repair_run = next(r for r in d_bad.state.live(Run) if r.about == repair_task.id)
-        legit_req = {"kind": "task", "subject": ask_newer, "data": {"brief": "real work", "role": "builder"}}
-        legit_bad = d_bad.answer(legit_req)
-        legit_bad_id = f"task-{legit_bad['seq']}"
-        assert not [r for r in d_bad.state.live(Run) if r.about == legit_bad_id]
-        assert d_bad.state[legit_bad_id].wait == until(repair_run.id)
+        upkeep_bad = d_bad.answer(upkeep_req)
+        upkeep_bad_id = f"task-{upkeep_bad['seq']}"
+        assert not [r for r in d_bad.state.live(Run) if r.about == upkeep_bad_id]
+        assert d_bad.state[upkeep_bad_id].wait == until(repair_run.id)
     finally:
         await close_daemon(d_bad)
 
@@ -1932,7 +1934,11 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
     # 4. Imported copy routes tells from writing lane and newer-plan workers to actual root with no spurious repair.
     d_imp = Daemon(Log(imp), execs, now=lambda: 200.0)
     try:
-        legit_ok = d_imp.answer(legit_req)
+        upkeep_ok = d_imp.answer(upkeep_req)
+        assert [r for r in d_imp.state.live(Run) if r.about == f"task-{upkeep_ok['seq']}"]
+        legit_ok = d_imp.answer(
+            {"kind": "task", "subject": ask_newer, "data": {"brief": "real work", "role": "builder"}}
+        )
         legit_ok_id = f"task-{legit_ok['seq']}"
         worker_run = next(r.id for r in d_imp.state.live(Run) if r.about == legit_ok_id)
         t1 = d_imp.answer(
