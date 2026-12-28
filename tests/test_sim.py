@@ -126,7 +126,7 @@ async def test_a_live_table_with_no_runner_fails_by_name() -> None:
     assert (await live.run('[[bogus]]\nname = "x"\n', 1))[0] == ["no runner for [[bogus]]"]
 
 
-async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
+async def test_fronted_loads_only_the_configured_sim_repo_patches_pictures_and_checks_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def git(*argv: str) -> None:
@@ -156,8 +156,7 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
         seen["home"] = run.HOME
         seen["xdg"] = Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat"
         seen["pictures"] = picture.PICTURES
-        seen["plugin"] = type(changes.REPOS["o/r"]).__name__
-        seen["rules"] = changes.REPOS["o/r"].rules()
+        seen["repos"] = {name: (type(r).__name__, r.rules()) for name, r in changes.REPOS.items()}
         if send_page:
             page = {"title": "Drive", "blocks": [{"kind": "text", "text": "Nothing is running."}]}
             req = {"kind": "page", "subject": "lane-main", "data": {"run": effect.data["run"], **page}}
@@ -167,7 +166,10 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
         assert "seq" in await dial(run.HOME / "ccu.sock", said)
         return "run.ended", effect.data["run"], {"outcome": "ok"}
 
-    monkeypatch.setattr(config, "target", lambda: ("o/r", tmp_path, "deadbeef"))
+    (machine := tmp_path / "home/unichat/config.toml").parent.mkdir(parents=True)
+    machine.write_text(f'[sim]\nrepo = "o/r"\nclone = "{tmp_path}"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(config, "target", lambda: ("o/target", tmp_path, "deadbeef"))
     fakes = {"judge": fake_judge, "title": fake_title, "run.start": fake_start}
     for kind, fn in fakes.items():
         monkeypatch.setitem(EXECUTORS, kind, fn)
@@ -175,13 +177,17 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
     assert await live.fronted({"name": "status", "said": "status?", "answer_s": 30}) == []
     assert seen["home"] == seen["xdg"] and seen["home"] != prod_home
     assert seen["pictures"] == seen["home"] / "pictures" and seen["pictures"] != prod_pictures
-    assert (seen["plugin"], seen["rules"]) == ("Target", "target repo rules")
+    assert seen["repos"] == {"o/r": ("Target", "target repo rules")}
     assert "o/r" not in changes.REPOS and run.HOME == prod_home and picture.PICTURES == prod_pictures
 
     toml = '[[front]]\nname = "drive"\nsaid = "how is the drive going"\npage = true\nanswer_s = 30\n'
     assert await live.run(toml, 2) == (["drive: page", "drive: page"], "")
     send_page = True
     assert await live.run(toml, 1) == ([], "")
+
+    machine.unlink()
+    assert await live.fronted({"name": "status", "said": "status?", "answer_s": 30}) == []
+    assert seen["repos"] == {}
 
 
 async def test_a_missing_expected_id_fails_the_check_without_raising(tmp_path: Path) -> None:

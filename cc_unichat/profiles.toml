@@ -159,6 +159,10 @@ unfurls = []
 # out of every run. [title] key_env is always kept out.
 [secrets]
 
+# Set only in ~/.config/unichat/config.toml: repo = "owner/name" and clone = "~/path" are the one repo ccu sim
+# --live gives its front cases; with none they get no repo.
+[sim]
+
 [title]
 url = "https://api.cerebras.ai/v1"
 model = "gpt-oss-120b"
