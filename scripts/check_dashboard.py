@@ -1,0 +1,1656 @@
+#!/usr/bin/env python3
+"""Scripted same-origin browser check for dashboard/ on phone and desktop."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+from pathlib import Path
+import shutil
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+DASHBOARD_DIR = ROOT / "dashboard"
+ANSWER_KEYS = frozenset(("drive", "id", "revision", "choice", "request_id"))
+
+
+def _initial_drives() -> dict[str, dict]:
+    return {
+        "beacon": {
+            "id": "beacon",
+            "name": "Beacon",
+            "waiting": 0,
+            "active": True,
+            "state": "",
+            "position": 2,
+            "decisions": [],
+            "counts": {},
+            "running": [],
+            "spend": None,
+        },
+        "orbiter": {
+            "id": "orbiter",
+            "name": "Orbiter",
+            "waiting": 2,
+            "active": True,
+            "state": "active",
+            "position": 4,
+            "decisions": [
+                {
+                    "id": "d-unknown",
+                    "title": "Keep <script>alert(1)</script> literal?",
+                    "explanation": (
+                        "Plain text only: <img src=x onerror=alert(1)> must never run; "
+                        "unsupported {page-dec-abc|bad id}, {page-dec-99| }, {page-dec-99|}, and "
+                        "{https://external.example|nope} stay plain."
+                    ),
+                    "reason": "",
+                    "tables": [
+                        {
+                            "columns": ["Field", "Raw value"],
+                            "rows": [
+                                ["Tag", "<b>bold</b>"],
+                                ["Link", "javascript:alert(1)"],
+                            ],
+                        }
+                    ],
+                    "consequences": {
+                        "Keep literal": "Preserves <em>raw</em> characters verbatim.",
+                    },
+                    "page_url": "https://external.example/api/pages/page-dec-9",
+                    "since": 0,
+                    "options": ["Keep literal", "Strip tags"],
+                    "recommended": None,
+                    "blocking": None,
+                    "bundle": "/untrusted/bundle.js",
+                    "revision": "rev-u1",
+                },
+                {
+                    "id": "d-oldest",
+                    "title": "Pick staging region for synthetic rollout",
+                    "explanation": (
+                        "Staging traffic needs a single primary region before synthetic load checks begin. "
+                        "Review {page-dec-42|staging brief} for the baseline probe schedule; unsupported "
+                        "{page-dec-bad|raw fallback} stays literal.\n\n"
+                        "Synthetic traffic replays three hourly batches across two isolated test runners so "
+                        "cold caches, artifact transfer overhead, and failover checks are measured separately "
+                        "without affecting any external systems.\n\n"
+                        "Choosing a region now locks only the synthetic staging target for this practice run "
+                        "and keeps the full comparison table available below the choices for quick reference."
+                    ),
+                    "reason": (
+                        "Matches synthetic artifact storage and keeps median probe latency lowest "
+                        "(see {page-dec-43|latency note})."
+                    ),
+                    "tables": [
+                        {
+                            "columns": [
+                                "Region",
+                                "Median latency",
+                                "Artifact egress",
+                                "Failover readiness",
+                                "Notes",
+                            ],
+                            "rows": [
+                                [
+                                    "US-West",
+                                    "24 ms",
+                                    "$0.00/GB",
+                                    "Warm standby ready",
+                                    "Primary build mirror with {page-dec-44|mirror spec} and automatic regional verification",
+                                ],
+                                [
+                                    "EU-Central",
+                                    "68 ms",
+                                    "$0.02/GB",
+                                    "Cold mirror only",
+                                    "Requires artifact sync across regions before synthetic load probes start",
+                                ],
+                                [
+                                    "Hold",
+                                    "n/a",
+                                    "$0.00/GB",
+                                    "Unchanged",
+                                    "Delays synthetic rollout until another staging practice window opens",
+                                ],
+                            ],
+                        }
+                    ],
+                    "consequences": {
+                        "US-West": (
+                            "Starts synthetic rollout immediately using the local artifact mirror "
+                            "({page-dec-45|rollout checklist})."
+                        ),
+                        "EU-Central": "Copies build artifacts first and adds ~44 ms cross-region probe latency.",
+                        "Hold": "Leaves staging untouched until a later window is chosen.",
+                    },
+                    "page_url": "/api/pages/page-dec-42",
+                    "since": 1700001000,
+                    "options": ["US-West", "EU-Central", "Hold"],
+                    "recommended": "US-West",
+                    "blocking": 2,
+                    "bundle": "/untrusted/other.js",
+                    "revision": "rev-o1",
+                },
+            ],
+            "counts": {"review": 2, "done": 4},
+            "running": [{"id": "w1", "title": "Build preview assets"}],
+            "spend": {"usd": 2.75, "window": "today Pacific"},
+        },
+        "harbor": {
+            "id": "harbor",
+            "name": "Harbor",
+            "waiting": 2,
+            "active": True,
+            "state": "waiting",
+            "position": 7,
+            "decisions": [
+                {
+                    "id": "h-newer",
+                    "title": "Choose nightly backup window",
+                    "explanation": "",
+                    "reason": "",
+                    "tables": [],
+                    "consequences": {},
+                    "page_url": "//external.example/pages/page-dec-abc",
+                    "since": 1700009000,
+                    "options": ["02:00 UTC", "06:00 UTC"],
+                    "recommended": "06:00 UTC",
+                    "blocking": 0,
+                    "bundle": None,
+                    "revision": "rev-h2",
+                },
+                {
+                    "id": "h-stale",
+                    "title": "Approve synthetic retry cap",
+                    "explanation": "",
+                    "reason": "",
+                    "tables": [],
+                    "consequences": {},
+                    "page_url": None,
+                    "since": 1700004000,
+                    "options": ["Cap at 3", "Cap at 5"],
+                    "recommended": "Cap at 3",
+                    "blocking": 1,
+                    "bundle": None,
+                    "revision": "rev-h1",
+                },
+            ],
+            "counts": {},
+            "running": [],
+            "spend": None,
+        },
+        "quiet": {
+            "id": "quiet",
+            "name": "Quiet",
+            "waiting": 0,
+            "active": False,
+            "state": "",
+            "position": 1,
+            "decisions": [],
+            "counts": {},
+            "running": [],
+            "spend": 0,
+        },
+        "archive": {
+            "id": "archive",
+            "name": "Archive",
+            "waiting": 0,
+            "active": False,
+            "state": "idle",
+            "position": 1,
+            "decisions": [],
+            "counts": {},
+            "running": [],
+            "spend": None,
+        },
+    }
+
+
+class SyntheticStore:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self.lock:
+            self.items = _initial_drives()
+            self.calls: list[dict[str, str]] = []
+            self.receipts: dict[str, tuple[dict[str, str], dict]] = {}
+            self.seq = 0
+            self.fail_next_post_status: int | None = None
+            self.stale_next_decision_id: str | None = None
+            self.post_delay_s = 0.0
+            self.drive_delays_s: dict[str, float] = {}
+
+    def drives(self) -> list[dict]:
+        with self.lock:
+            return [
+                {k: d[k] for k in ("id", "name", "waiting", "state", "active")}
+                for d in self.items.values()
+            ]
+
+    def drive(self, drive_id: str) -> dict | None:
+        with self.lock:
+            delay = self.drive_delays_s.get(drive_id, 0.0)
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            item = self.items.get(drive_id)
+            return copy.deepcopy(item) if item is not None else None
+
+    def answer(self, body: dict[str, str]) -> tuple[int, dict]:
+        with self.lock:
+            delay = self.post_delay_s
+        if delay > 0:
+            time.sleep(delay)
+        with self.lock:
+            self.calls.append(dict(body))
+            if self.fail_next_post_status is not None:
+                code = self.fail_next_post_status
+                self.fail_next_post_status = None
+                return code, {"error": "unavailable"}
+
+            prev = self.receipts.get(body["request_id"])
+            if prev is not None:
+                return (200, prev[1]) if prev[0] == body else (409, {"error": "conflict"})
+
+            drv = self.items.get(body["drive"])
+            dec = next(
+                (d for d in (drv["decisions"] if drv else []) if d["id"] == body["id"]),
+                None,
+            )
+            if dec is None:
+                return 404, {"error": "not_found"}
+
+            if self.stale_next_decision_id == dec["id"]:
+                self.stale_next_decision_id = None
+                dec["revision"] = f"{dec['revision']}b"
+                dec["options"] = ["Cap at 3", "Cap at 5", "Cap at 8"]
+                drv["position"] += 1
+                return 409, {"error": "stale"}
+
+            if body["revision"] != dec["revision"]:
+                return 409, {"error": "stale"}
+
+            self.seq += 1
+            drv["decisions"] = [d for d in drv["decisions"] if d["id"] != body["id"]]
+            drv["waiting"] = len(drv["decisions"])
+            drv["position"] += 1
+            res = {"saved": True, "private": True, "receipt": self.seq}
+            self.receipts[body["request_id"]] = (dict(body), res)
+            return 200, res
+
+
+def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
+    assets_root = DASHBOARD_DIR.resolve()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self._send(code, data, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+
+        def _check_origin(self) -> str | None:
+            host = f"127.0.0.1:{self.server.server_port}"
+            hosts = self.headers.get_all("Host") or []
+            origins = self.headers.get_all("Origin") or []
+            parsed = urlsplit(self.path)
+            if len(hosts) != 1 or hosts[0].strip().lower() != host:
+                self._send_json(403, {"error": "forbidden"})
+                return None
+            if len(origins) > 1 or (origins and origins[0].strip().lower() != f"http://{host}"):
+                self._send_json(403, {"error": "forbidden"})
+                return None
+            return parsed.path
+
+        def do_GET(self) -> None:
+            path = self._check_origin()
+            if path is None:
+                return
+            if path == "/api/drives":
+                self._send_json(200, {"drives": store.drives()})
+                return
+            if path.startswith("/api/drives/"):
+                drive_id = unquote(path[12:])
+                item = store.drive(drive_id)
+                if item is None:
+                    self._send_json(404, {"error": "not_found"})
+                else:
+                    self._send_json(200, item)
+                return
+            if path.startswith("/api/pages/page-dec-") and path[20:].isdigit():
+                self._send(
+                    200,
+                    f"Synthetic read-only page for {path[11:]}\n".encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                    {"Cache-Control": "no-store"},
+                )
+                return
+            if path == "/api" or path.startswith("/api/"):
+                self._send_json(404, {"error": "not_found"})
+                return
+
+            rel = "index.html" if path == "/" else unquote(path[1:])
+            target = (assets_root / rel).resolve()
+            if target == assets_root or not target.is_relative_to(assets_root) or not target.is_file():
+                self._send_json(404, {"error": "not_found"})
+                return
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            self._send(200, target.read_bytes(), f"{ctype}; charset=utf-8" if ctype.startswith("text/") else ctype)
+
+        def do_POST(self) -> None:
+            path = self._check_origin()
+            if path is None:
+                return
+            if path != "/api/answers":
+                self._send_json(404, {"error": "not_found"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"error": "unsupported_media_type"})
+                return
+            length = int(self.headers.get("Content-Length") or "-1")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if (
+                not isinstance(body, dict)
+                or body.keys() != ANSWER_KEYS
+                or not all(isinstance(v, str) and v for v in body.values())
+            ):
+                self._send_json(400, {"error": "invalid_body"})
+                return
+            status, payload = store.answer(body)
+            self._send_json(status, payload)
+
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+def _assert_layout_and_banner(page) -> None:
+    banner = page.get_by_text("Private preview — answers stay here")
+    banner.wait_for(state="visible", timeout=5000)
+    box = banner.bounding_box()
+    assert box is not None and box["y"] >= 0 and box["y"] + box["height"] <= 120, f"Banner out of top view: {box}"
+    overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+    assert not overflow, "Horizontal overflow detected"
+
+
+def _attach_guards(page, origin: str) -> tuple[list[str], list[str]]:
+    bad_requests: list[str] = []
+    page_errors: list[str] = []
+
+    def on_request(req) -> None:
+        if not req.url.startswith(f"{origin}/"):
+            bad_requests.append(f"cross-origin: {req.url}")
+        if "/untrusted/" in req.url:
+            bad_requests.append(f"bundle-load: {req.url}")
+
+    page.on("request", on_request)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    return bad_requests, page_errors
+
+
+def _open_switcher(page) -> None:
+    menu = page.locator("#drive-switcher-menu")
+    if menu.is_hidden():
+        page.locator("#drive-switcher").click()
+        menu.wait_for(state="visible", timeout=5000)
+
+
+def _switcher_drive_ids(page) -> list[str]:
+    return page.locator("#drive-switcher-menu .switcher-option").evaluate_all(
+        "els => els.map((e) => e.dataset.driveId)"
+    )
+
+
+def _switch_drive(page, drive_id: str, *, via_older: bool = False) -> None:
+    _open_switcher(page)
+    if via_older:
+        page.locator("#switcher-older-btn").click()
+        page.locator("#switcher-older-list").wait_for(state="visible", timeout=5000)
+    page.locator(f"#drive-switcher-menu .switcher-option[data-drive-id='{drive_id}']").click()
+    page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
+
+
+def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
+    exp = page.locator(".decision-explanation")
+    exp.wait_for(state="visible", timeout=5000)
+    assert "Staging traffic needs a single primary region" in exp.inner_text()
+    assert "{page-dec-bad|raw fallback}" in exp.inner_text()
+    title_box = page.locator(".decision-title").bounding_box()
+    opt_box = page.locator(".options-section").bounding_box()
+    exp_box = exp.bounding_box()
+    assert title_box and opt_box and exp_box
+    assert title_box["y"] < opt_box["y"] < exp_box["y"], (
+        "One-tap choices must appear immediately under title before long details"
+    )
+
+    if is_phone:
+        first_opt = page.locator(".option-btn").first.bounding_box()
+        assert first_opt is not None
+        assert first_opt["y"] >= 0 and first_opt["y"] + first_opt["height"] <= 844, (
+            f"First choice not visible in 390x844 phone viewport: {first_opt}"
+        )
+
+    scroller = page.locator(".evidence-table-wrap")
+    table = page.locator(".evidence-table-wrap table.evidence-table")
+    table.wait_for(state="visible", timeout=5000)
+    expected_headers = ["Region", "Median latency", "Artifact egress", "Failover readiness", "Notes"]
+    headers = table.locator("thead th").all_inner_texts()
+    assert headers == expected_headers
+    assert table.locator("tbody tr").count() == 3
+    assert "Warm standby ready" in table.inner_text()
+    assert "Delays synthetic rollout until another staging practice window opens" in table.inner_text()
+
+    if is_phone:
+        assert scroller.evaluate("el => el.scrollWidth <= el.clientWidth"), (
+            "Phone evidence table must not require sideways scroll"
+        )
+        rows = table.locator("tbody tr")
+        for r_idx in range(rows.count()):
+            row = rows.nth(r_idx)
+            assert row.locator(".evidence-cell-label").all_inner_texts() == expected_headers
+            cells = row.locator("td")
+            for c_idx in range(cells.count()):
+                cell_box = cells.nth(c_idx).bounding_box()
+                assert cell_box is not None and cell_box["width"] > 0 and cell_box["height"] > 0
+                assert cell_box["x"] >= 0 and cell_box["x"] + cell_box["width"] <= 390, (
+                    f"Phone table cell clipped outside 390px viewport: {cell_box}"
+                )
+    else:
+        assert table.locator("thead").evaluate("el => getComputedStyle(el).display") == "table-header-group"
+        assert table.locator("tbody tr").first.evaluate("el => getComputedStyle(el).display") == "table-row"
+        assert table.locator("tbody td").first.evaluate("el => getComputedStyle(el).display") == "table-cell"
+        assert table.locator(".evidence-cell-label").first.evaluate("el => getComputedStyle(el).display") == "none"
+
+    rec_box = page.locator(".decision-recommendation")
+    rec_box.wait_for(state="visible", timeout=5000)
+    assert "US-West" in rec_box.inner_text()
+    assert "Matches synthetic artifact storage" in rec_box.inner_text()
+
+    for choice, expected in (
+        ("US-West", "local artifact mirror"),
+        ("EU-Central", "cross-region probe latency"),
+        ("Hold", "Leaves staging untouched"),
+    ):
+        item = page.locator(f".option-item[data-choice='{choice}']")
+        cons = item.locator(".option-consequence")
+        cons.wait_for(state="visible", timeout=5000)
+        assert expected in cons.inner_text()
+        cons_id = cons.get_attribute("id")
+        assert item.locator(".option-btn").get_attribute("aria-describedby") == cons_id
+
+    card_text = page.locator("#decision-content").inner_text()
+    for raw_token in ("{page-dec-42|", "{page-dec-43|", "{page-dec-44|", "{page-dec-45|"):
+        assert raw_token not in card_text, f"Raw link markup leaked into card text: {raw_token}"
+    assert page.locator(".option-btn a").count() == 0, "Links must never nest inside answer buttons"
+
+    for selector, href, label in (
+        (".decision-explanation a.inline-page-link", "/api/pages/page-dec-42", "staging brief"),
+        (".recommendation-reason a.inline-page-link", "/api/pages/page-dec-43", "latency note"),
+        (".evidence-table tbody td a.inline-page-link", "/api/pages/page-dec-44", "mirror spec"),
+        (
+            ".option-item[data-choice='US-West'] .option-consequence a.inline-page-link",
+            "/api/pages/page-dec-45",
+            "rollout checklist",
+        ),
+    ):
+        link = page.locator(selector)
+        link.wait_for(state="visible", timeout=5000)
+        assert link.inner_text() == label
+        assert link.get_attribute("href") == href
+        assert link.get_attribute("target") == "_blank"
+        assert link.get_attribute("rel") == "noopener noreferrer"
+        assert link.evaluate("el => el.closest('button') === null")
+        assert link.evaluate("el => el.children.length === 0")
+
+    page_link = page.locator(".decision-page-link")
+    page_link.wait_for(state="visible", timeout=5000)
+    assert page_link.get_attribute("href") == "/api/pages/page-dec-42"
+    assert page_link.evaluate("el => el.closest('button') === null"), "Page link must be outside buttons"
+    _assert_layout_and_banner(page)
+
+
+def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: SyntheticStore) -> None:
+    calls_before = len(store.calls)
+    expected_url = f"{origin}/api/pages/page-dec-45"
+    link = page.locator(".option-item[data-choice='US-West'] .option-consequence a.inline-page-link")
+    with ctx.expect_page() as popup_info:
+        link.click()
+    popup = popup_info.value
+    try:
+        popup.wait_for_url(expected_url, wait_until="domcontentloaded", timeout=5000)
+    except PlaywrightTimeoutError as exc:
+        raise AssertionError(
+            f"Popup did not reach {expected_url!r}; observed URL: {popup.url!r}"
+        ) from exc
+    assert popup.url == expected_url, f"Expected popup URL {expected_url!r}; observed URL: {popup.url!r}"
+    assert "Synthetic read-only page for page-dec-45" in popup.locator("body").inner_text()
+    popup.close()
+    assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
+    assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
+    assert page.locator("#status-banner").is_hidden()
+
+
+def _assert_top_and_receipt_in_view(page, viewport_height: int) -> None:
+    assert page.evaluate("window.scrollY") == 0, "Auto-advance must scroll new question to top"
+    banner_box = page.locator("#status-banner[data-kind='saved']").bounding_box()
+    title_box = page.locator(".decision-title").bounding_box()
+    assert banner_box is not None and title_box is not None
+    assert banner_box["y"] >= 0 and banner_box["y"] + banner_box["height"] <= viewport_height, (
+        f"Previous receipt out of view after auto-advance: {banner_box}"
+    )
+    assert title_box["y"] >= 0 and title_box["y"] + title_box["height"] <= viewport_height, (
+        f"New decision title out of view after auto-advance: {title_box}"
+    )
+
+
+def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    store.reset()
+    ctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+
+    page.goto(f"{origin}/", wait_until="networkidle")
+    page.locator(".decision-title").wait_for(state="visible", timeout=5000)
+    _assert_layout_and_banner(page)
+
+    # Default opens first waiting drive (Orbiter, even though active Beacon is listed first)
+    # and oldest known waiting decision (d-oldest, ignoring since=0)
+    assert page.locator("#drive-name").inner_text() == "Orbiter"
+    assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
+    assert page.locator(".badge-blocking").inner_text() == "Blocking 2"
+    assert page.locator("#context-card").is_visible()
+    assert "$2.75" in page.locator("#context-card").inner_text()
+    _assert_orbiter_oldest_evidence(page, is_phone=True)
+    _assert_inline_link_opens_without_submit(ctx, page, origin, store)
+
+    rec_btn = page.locator(".option-btn[data-choice='US-West']")
+    assert rec_btn.get_attribute("data-recommended") == "true"
+    assert rec_btn.get_attribute("aria-pressed") == "false"
+    assert "Recommended" in rec_btn.inner_text()
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "phone-01-initial.png"), full_page=True)
+
+    # Switcher lists waiting first then active; inactive zero-wait drives stay behind one Older entry
+    _open_switcher(page)
+    assert _switcher_drive_ids(page) == ["orbiter", "harbor", "beacon"]
+    older_btn = page.locator("#switcher-older-btn")
+    older_btn.wait_for(state="visible", timeout=5000)
+    assert "Older (2)" in older_btn.inner_text()
+    assert older_btn.get_attribute("aria-expanded") == "false"
+    _assert_layout_and_banner(page)
+    older_btn.click()
+    page.locator("#switcher-older-list").wait_for(state="visible", timeout=5000)
+    assert page.locator("#switcher-older-btn").get_attribute("aria-expanded") == "true"
+    assert _switcher_drive_ids(page) == ["orbiter", "harbor", "beacon", "quiet", "archive"]
+    assert page.locator("#drive-name").inner_text() == "Orbiter"
+    _assert_layout_and_banner(page)
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "phone-01b-switcher-older.png"), full_page=True)
+    page.keyboard.press("Escape")
+    page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
+
+    # Open unknown-since decision with HTML-like fields and external page_url; verify plain text and rejection
+    page.locator(".waiting-item[data-decision-id='d-unknown']").click()
+    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    unknown_exp = page.locator(".decision-explanation").inner_text()
+    assert "<img src=x onerror=alert(1)>" in unknown_exp
+    assert "{page-dec-abc|bad id}" in unknown_exp
+    assert "{page-dec-99| }" in unknown_exp
+    assert "{page-dec-99|}" in unknown_exp
+    assert "{https://external.example|nope}" in unknown_exp
+    assert page.locator("a.inline-page-link").count() == 0
+    assert "<b>bold</b>" in page.locator(".evidence-table").inner_text()
+    assert "<em>raw</em>" in page.locator(".option-item[data-choice='Keep literal'] .option-consequence").inner_text()
+    assert page.locator(".option-item[data-choice='Strip tags'] .option-consequence").count() == 0
+    assert page.locator(".decision-recommendation").count() == 0
+    assert page.locator(".decision-page-link").count() == 0
+    assert page.locator(".badge-blocking").count() == 0
+    assert page.locator("script").count() == 2
+    assert page.locator("script:not([src])").count() == 0
+    assert page.locator("img").count() == 0
+    assert page.locator(".option-consequence em").count() == 0
+
+    # Switch back to d-oldest; verify same-question refresh preserves scroll and save-after-scroll resets to top
+    page.locator(".waiting-item[data-decision-id='d-oldest']").click()
+    page.evaluate("window.scrollTo(0, 320)")
+    scroll_before = page.evaluate("window.scrollY")
+    assert scroll_before >= 200, f"Expected scrolled state on phone before refresh: {scroll_before}"
+    with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
+        page.evaluate("document.getElementById('refresh-btn').click()")
+    scroll_after_refresh = page.evaluate("window.scrollY")
+    assert abs(scroll_after_refresh - scroll_before) <= 2, (
+        f"Same-question refresh jumped scroll from {scroll_before} to {scroll_after_refresh}"
+    )
+
+    hold_btn = page.locator(".option-btn[data-choice='Hold']")
+    hold_box = hold_btn.bounding_box()
+    assert hold_box is not None and 0 <= hold_box["y"] and hold_box["y"] + hold_box["height"] <= 844
+    hold_btn.click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    page.locator(".waiting-item[data-decision-id='d-unknown'][aria-current='true']").wait_for(timeout=5000)
+    _assert_top_and_receipt_in_view(page, 844)
+    assert len(store.calls) == 1
+    assert store.calls[0]["drive"] == "orbiter"
+    assert store.calls[0]["id"] == "d-oldest"
+    assert store.calls[0]["revision"] == "rev-o1"
+    assert store.calls[0]["choice"] == "Hold"
+    assert page.locator("#waiting-count").inner_text() == "1"
+    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    saved_text = page.locator("#status-banner").inner_text()
+    assert "Pick staging region for synthetic rollout" in saved_text
+    assert "Hold" in saved_text
+    assert "receipt #1" in saved_text
+    assert "Keep <script>alert(1)</script> literal?" not in saved_text
+    page.locator(".option-btn[data-choice='Keep literal']:not(:disabled)").wait_for(timeout=5000)
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "phone-02-saved.png"), full_page=True)
+    with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
+        page.locator("#refresh-btn").click()
+    page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
+    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+
+    # Inject 503 uncertain failure on remaining Orbiter decision, verify same request_id on retry
+    store.fail_next_post_status = 503
+    page.locator(".option-btn[data-choice='Keep literal']").click()
+    page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=5000)
+    assert "Saved privately" not in page.locator("#status-banner").inner_text()
+    assert len(store.calls) == 2
+    retry_req_id = store.calls[1]["request_id"]
+
+    page.get_by_role("button", name="Retry same answer").click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    assert len(store.calls) == 3
+    assert store.calls[2] == store.calls[1]
+    assert store.calls[2]["request_id"] == retry_req_id
+    assert store.calls[2]["drive"] == "orbiter"
+    assert store.calls[2]["id"] == "d-unknown"
+    assert store.calls[2]["revision"] == "rev-u1"
+    assert store.calls[2]["choice"] == "Keep literal"
+    assert "receipt #2" in page.locator("#status-banner").inner_text()
+
+    # Switch to Harbor via single switcher; verify empty context hidden and 409 stale flow
+    _switch_drive(page, "harbor")
+    page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+    assert page.locator("#drive-name").inner_text() == "Harbor"
+    assert page.locator("#context-card").is_hidden()
+    assert page.locator(".decision-explanation").count() == 0
+    assert page.locator(".decision-recommendation").count() == 0
+    assert page.locator(".option-consequence").count() == 0
+    assert page.locator(".decision-page-link").count() == 0
+
+    store.stale_next_decision_id = "h-stale"
+    page.locator(".option-btn[data-choice='Cap at 3']").click()
+    page.locator("#status-banner[data-kind='conflict']").wait_for(state="visible", timeout=5000)
+    page.locator(".option-btn[data-choice='Cap at 8']").wait_for(state="visible", timeout=5000)
+    stale_req_id = store.calls[-1]["request_id"]
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "phone-03-harbor-stale.png"), full_page=True)
+
+    with store.lock:
+        store.items["harbor"]["decisions"].append(
+            {
+                "id": "h-later",
+                "title": "Confirm synthetic log retention",
+                "since": 1700012000,
+                "options": ["7 days", "30 days"],
+                "recommended": None,
+                "blocking": None,
+                "bundle": None,
+                "revision": "rev-h3",
+            }
+        )
+        store.items["harbor"]["waiting"] = len(store.items["harbor"]["decisions"])
+
+    page.locator(".option-btn[data-choice='Cap at 5']").click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    page.locator(".waiting-item[data-decision-id='h-newer'][aria-current='true']").wait_for(timeout=5000)
+    assert page.locator(".decision-title").inner_text() == "Choose nightly backup window"
+    assert page.locator(".decision-page-link").count() == 0
+    harbor_saved = page.locator("#status-banner").inner_text()
+    assert "Approve synthetic retry cap" in harbor_saved
+    assert "Cap at 5" in harbor_saved
+    assert "receipt #3" in harbor_saved
+    assert "Choose nightly backup window" not in harbor_saved
+    assert store.calls[-1]["revision"] == "rev-h1b"
+    assert store.calls[-1]["request_id"] != stale_req_id
+    assert store.calls[-1]["choice"] == "Cap at 5"
+    # Explicit waiting-list navigation clears saved confirmation
+    page.locator(".waiting-item[data-decision-id='h-later']").click()
+    page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
+    assert page.locator(".decision-title").inner_text() == "Confirm synthetic log retention"
+
+    # Switch to active zero-wait Beacon -> empty state/running/counts/spend omitted
+    _switch_drive(page, "beacon")
+    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    assert page.locator("#drive-name").inner_text() == "Beacon"
+    assert page.locator("#drive-state").is_hidden()
+    assert page.locator("#context-card").is_hidden()
+
+    # Switch to inactive zero-wait Quiet via Older -> selected older stays visible when reopening switcher
+    _switch_drive(page, "quiet", via_older=True)
+    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    assert page.locator("#drive-name").inner_text() == "Quiet"
+    assert page.locator("#drive-state").is_hidden()
+    assert page.locator("#context-card").is_hidden()
+    _open_switcher(page)
+    assert _switcher_drive_ids(page) == ["harbor", "beacon", "orbiter", "quiet"]
+    assert page.locator("#drive-switcher-menu .switcher-option[data-drive-id='quiet']").get_attribute("aria-current") == "true"
+    assert "Older (1)" in page.locator("#switcher-older-btn").inner_text()
+    page.keyboard.press("Escape")
+    page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
+
+    assert not bad_requests, f"Forbidden requests on phone: {bad_requests}"
+    assert not page_errors, f"Page errors on phone: {page_errors}"
+    ctx.close()
+
+
+def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    store.reset()
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+
+    page.goto(f"{origin}/", wait_until="networkidle")
+    page.locator(".decision-title").wait_for(state="visible", timeout=5000)
+    _assert_layout_and_banner(page)
+    assert page.locator(".decision-title").inner_text() == "Pick staging region for synthetic rollout"
+    _assert_orbiter_oldest_evidence(page, is_phone=False)
+    _assert_inline_link_opens_without_submit(ctx, page, origin, store)
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "desktop-01-initial.png"), full_page=True)
+
+    # Verify waiting-first then active ordering and Older reveal on desktop
+    _open_switcher(page)
+    assert _switcher_drive_ids(page) == ["orbiter", "harbor", "beacon"]
+    assert "Older (2)" in page.locator("#switcher-older-btn").inner_text()
+    page.locator("#switcher-older-btn").click()
+    page.locator("#switcher-older-list").wait_for(state="visible", timeout=5000)
+    assert _switcher_drive_ids(page) == ["orbiter", "harbor", "beacon", "quiet", "archive"]
+    _assert_layout_and_banner(page)
+    page.keyboard.press("Escape")
+    page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
+
+    # Stale drive race: slow Orbiter GET must never overwrite Harbor selection
+    store.drive_delays_s["orbiter"] = 0.25
+    _switch_drive(page, "harbor")
+    page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+    _switch_drive(page, "orbiter")
+    _switch_drive(page, "harbor")
+    page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+    time.sleep(0.4)
+    assert page.locator("#drive-name").inner_text() == "Harbor"
+    assert page.locator(".decision-title").inner_text() == "Approve synthetic retry cap"
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "desktop-02-switched-harbor.png"), full_page=True)
+    store.drive_delays_s.clear()
+
+    # Switch back to Orbiter, verify immediate pending state, double-submit guard, and scroll reset on auto-advance
+    _switch_drive(page, "orbiter")
+    page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+    page.evaluate("window.scrollTo(0, 220)")
+    assert page.evaluate("window.scrollY") >= 150
+    store.post_delay_s = 0.2
+    btn = page.locator(".option-btn[data-choice='EU-Central']")
+    btn.click()
+    page.locator("#status-banner[data-kind='pending']").wait_for(state="visible", timeout=2000)
+    assert btn.is_disabled()
+    page.evaluate("document.querySelector(\".option-btn[data-choice='EU-Central']\")?.click()")
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    assert len(store.calls) == 1
+    assert store.calls[0]["choice"] == "EU-Central"
+    assert store.calls[0]["drive"] == "orbiter"
+    assert store.calls[0]["id"] == "d-oldest"
+    assert store.calls[0]["revision"] == "rev-o1"
+    page.locator("#waiting-count", has_text="1").wait_for(timeout=5000)
+    page.locator(".waiting-item[data-decision-id='d-unknown'][aria-current='true']").wait_for(timeout=5000)
+    _assert_top_and_receipt_in_view(page, 800)
+    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    desktop_saved = page.locator("#status-banner").inner_text()
+    assert "Pick staging region for synthetic rollout" in desktop_saved
+    assert "EU-Central" in desktop_saved
+    assert "receipt #1" in desktop_saved
+    assert "Keep <script>alert(1)</script> literal?" not in desktop_saved
+    page.locator(".option-btn[data-choice='Keep literal']:not(:disabled)").wait_for(timeout=5000)
+    if shot_dir:
+        page.screenshot(path=str(shot_dir / "desktop-03-saved.png"), full_page=True)
+    with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
+        page.locator("#refresh-btn").click()
+    page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
+    assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    # Answer remaining decision and verify drive switch via Older clears saved confirmation and keeps selected older visible
+    store.post_delay_s = 0.0
+    with page.expect_response(lambda r: r.url == f"{origin}/api/drives" and r.status == 200):
+        page.locator(".option-btn[data-choice='Keep literal']").click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+    last_saved = page.locator("#status-banner").inner_text()
+    assert "Keep <script>alert(1)</script> literal?" in last_saved
+    assert "Keep literal" in last_saved
+    assert "receipt #2" in last_saved
+    assert page.locator("script").count() == 2
+    assert page.locator("script:not([src])").count() == 0
+    _switch_drive(page, "quiet", via_older=True)
+    page.locator("#drive-name", has_text="Quiet").wait_for(timeout=5000)
+    page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
+    assert page.locator("#drive-state").is_hidden()
+    assert page.locator("#context-card").is_hidden()
+    _open_switcher(page)
+    assert _switcher_drive_ids(page) == ["harbor", "beacon", "orbiter", "quiet"]
+    assert page.locator("#drive-switcher-menu .switcher-option[data-drive-id='quiet']").get_attribute("aria-current") == "true"
+    assert "Older (1)" in page.locator("#switcher-older-btn").inner_text()
+    page.keyboard.press("Escape")
+    page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
+
+    assert not bad_requests, f"Forbidden requests on desktop: {bad_requests}"
+    assert not page_errors, f"Page errors on desktop: {page_errors}"
+    ctx.close()
+
+
+def _run_rapid_click_flow(browser, origin: str, store: SyntheticStore) -> None:
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+
+    for delay_s in (0.15, 0.30):
+        store.reset()
+        page.goto(f"{origin}/", wait_until="networkidle")
+        _switch_drive(page, "harbor")
+        page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+        box = page.locator(".option-btn[data-choice='Cap at 5']").bounding_box()
+        assert box is not None
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.click(x, y)
+        time.sleep(delay_s)
+        page.mouse.click(x, y)
+        page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+        page.locator(".waiting-item[data-decision-id='h-newer'][aria-current='true']").wait_for(timeout=5000)
+        assert page.locator(".decision-title").inner_text() == "Choose nightly backup window"
+        assert page.locator("#waiting-count").inner_text() == "1"
+        assert page.evaluate(
+            "([px, py]) => Boolean(document.elementFromPoint(px, py)?.closest('.option-btn'))",
+            [x, y],
+        ), f"Click point ({x}, {y}) did not overlap a newly shown option button"
+        assert len(store.calls) == 1 and store.calls[0]["id"] == "h-stale"
+        page.locator(".option-btn[data-choice='06:00 UTC']").click()
+        page.locator("#decision-content", has_text="No decisions waiting").wait_for(timeout=5000)
+        assert len(store.calls) == 2 and store.calls[1]["id"] == "h-newer"
+
+    store.reset()
+    page.goto(f"{origin}/", wait_until="networkidle")
+    _switch_drive(page, "harbor")
+    page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+    store.drive_delays_s["harbor"] = 0.25
+    btn = page.locator(".option-btn[data-choice='Cap at 5']")
+    btn.click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    assert btn.is_disabled()
+    page.locator(".waiting-item[data-decision-id='h-newer'][aria-current='true']").wait_for(timeout=5000)
+    assert len(store.calls) == 1
+
+    assert not bad_requests, f"Forbidden requests on rapid-click check: {bad_requests}"
+    assert not page_errors, f"Page errors on rapid-click check: {page_errors}"
+    ctx.close()
+
+
+def _run_drive_summary_flow(
+    browser, origin: str, store: SyntheticStore, shot_dir: Path | None
+) -> None:
+    """Focused check for compact drive summary, today Pacific spend, read-only PRs, blockers, and finished drive cards."""
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["approvals"] = [
+                {
+                    "id": "acme/demo#21",
+                    "head": "60634c2f5ccf7b163a44f291d418086077e36bcd",
+                    "checks": "green",
+                    "approval": "waiting",
+                    "actions": [],
+                },
+                {
+                    "id": "acme/demo#22",
+                    "head": "9f1e2d3c4b5a6978",
+                    "checks": "red",
+                    "approval": "approved",
+                    "actions": ["approve"],
+                },
+            ]
+            for dec in store.items["orbiter"]["decisions"]:
+                if dec["id"] == "d-oldest":
+                    dec["blockers"] = [
+                        {"id": "task-101", "title": "Run synthetic smoke suite"},
+                        {"id": "task-102", "title": "Publish <b>preview</b> notes"},
+                    ]
+            store.items["beacon"]["counts"] = {"queued": 1}
+            store.items["beacon"]["spend"] = {"usd": 0, "window": "today Pacific"}
+            store.items["solstice"] = {
+                "id": "solstice",
+                "name": "Solstice",
+                "waiting": 1,
+                "active": False,
+                "state": "finished",
+                "position": 9,
+                "decisions": [
+                    {
+                        "id": "s-final",
+                        "title": "Archive practice logs?",
+                        "explanation": "",
+                        "reason": "",
+                        "tables": [],
+                        "consequences": {},
+                        "page_url": None,
+                        "since": 1700015000,
+                        "options": ["Archive", "Keep 7 days"],
+                        "recommended": "Archive",
+                        "blocking": None,
+                        "blockers": [{"id": "task-201", "title": "Close practice bucket"}],
+                        "bundle": None,
+                        "revision": "rev-s1",
+                    }
+                ],
+                "counts": {"done": 5},
+                "running": [],
+                "spend": None,
+                "approvals": [
+                    {
+                        "id": "acme/demo#19",
+                        "head": "1234567890abcdef",
+                        "checks": "green",
+                        "approval": "approved",
+                        "actions": [],
+                    }
+                ],
+            }
+
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".decision-blockers").wait_for(state="visible", timeout=5000)
+        _assert_layout_and_banner(page)
+        assert "Outside drives" not in page.locator("body").inner_text()
+
+        # Summary card: status, today Pacific spend, stage counts, and read-only PRs
+        summary_text = page.locator("#context-card").inner_text()
+        assert "Active" in summary_text
+        assert "$2.75" in summary_text and "today Pacific" in summary_text
+        assert "review" in summary_text and "done" in summary_text
+        assert "Read-only" in summary_text
+        pr1 = page.locator(".approval-item[data-pr-id='acme/demo#21']")
+        pr2 = page.locator(".approval-item[data-pr-id='acme/demo#22']")
+        pr1.wait_for(state="visible", timeout=5000)
+        pr2.wait_for(state="visible", timeout=5000)
+        assert pr1.locator(".approval-head").inner_text() == "60634c2"
+        assert pr1.locator(".approval-head").get_attribute("data-head") == "60634c2f5ccf7b163a44f291d418086077e36bcd"
+        assert "Checks: green" in pr1.inner_text() and "Approval: waiting" in pr1.inner_text()
+        assert pr2.locator(".approval-head").inner_text() == "9f1e2d3"
+        assert "Checks: red" in pr2.inner_text() and "Approval: approved" in pr2.inner_text()
+        assert page.locator(".approval-group button").count() == 0
+        assert len(store.calls) == 0
+
+        # Decision blockers visible, plain-text safe, and phone choices remain above the fold
+        blockers_el = page.locator(".decision-blockers")
+        assert "Run synthetic smoke suite" in blockers_el.inner_text()
+        assert "Publish <b>preview</b> notes" in blockers_el.inner_text()
+        assert "task-101" in blockers_el.inner_text()
+        assert blockers_el.locator("b").count() == 0
+        if is_phone:
+            first_opt = page.locator(".option-btn").first.bounding_box()
+            assert first_opt is not None and first_opt["y"] + first_opt["height"] <= 844
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-summary-orbiter.png"), full_page=True)
+
+        # Explicit zero today Pacific spend renders $0.00 (distinct from null)
+        _switch_drive(page, "beacon")
+        page.locator("#context-spend").wait_for(state="visible", timeout=5000)
+        beacon_summary = page.locator("#context-card").inner_text()
+        assert "$0.00" in beacon_summary and "today Pacific" in beacon_summary
+        _assert_layout_and_banner(page)
+
+        # Finished drive with waiting card stays accessible in single switcher; null spend is omitted (not $0.00)
+        _open_switcher(page)
+        assert "solstice" in _switcher_drive_ids(page)
+        assert "Outside" not in page.locator("#drive-switcher-menu").inner_text()
+        page.locator("#drive-switcher-menu .switcher-option[data-drive-id='solstice']").click()
+        page.locator(".decision-title", has_text="Archive practice logs?").wait_for(timeout=5000)
+        _assert_layout_and_banner(page)
+        assert page.locator("#drive-state").inner_text() == "finished"
+        assert page.locator("#drive-state").get_attribute("data-active") == "false"
+        assert page.locator("#context-card").is_visible()
+        assert page.locator("#context-spend").is_hidden()
+        solstice_summary = page.locator("#context-card").inner_text()
+        assert "Finished" in solstice_summary
+        assert "$0.00" not in solstice_summary
+        assert "acme/demo#19" in solstice_summary
+        assert page.locator(".badge-blocking").inner_text() == "Blocking 1"
+        assert "Close practice bucket" in page.locator(".decision-blockers").inner_text()
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-summary-finished.png"), full_page=True)
+
+        # Card on finished drive remains answerable in one tap
+        page.locator(".option-btn[data-choice='Archive']").click()
+        page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+        assert len(store.calls) == 1 and store.calls[0]["drive"] == "solstice"
+        assert store.calls[0]["id"] == "s-final" and store.calls[0]["choice"] == "Archive"
+
+        assert not bad_requests, f"Forbidden requests on {label} summary check: {bad_requests}"
+        assert not page_errors, f"Page errors on {label} summary check: {page_errors}"
+        ctx.close()
+
+
+def _synthetic_blocks_decision() -> dict:
+    return {
+        "id": "b-interactive",
+        "title": "Compare synthetic cache layouts",
+        "explanation": "",
+        "reason": "",
+        "tables": [],
+        "consequences": {
+            "Partitioned": "Isolates hot keys per synthetic shard.",
+            "Shared": "Uses a single pool with lower baseline overhead.",
+        },
+        "page_url": "/api/pages/page-dec-88",
+        "since": 1700002000,
+        "options": ["Partitioned", "Shared"],
+        "recommended": "Partitioned",
+        "blocking": 1,
+        "bundle": None,
+        "revision": "rev-b1",
+        "blocks": [
+            {
+                "kind": "text",
+                "title": "Overview",
+                "text": (
+                    "Review {page-dec-88|synthetic spec} or [safe guide](https://docs.example/guide). "
+                    "Literal <img src=x onerror=alert(1)> stays text; "
+                    "[blocked js](javascript:alert(1)) and {page-dec-bad|bad ref} stay plain."
+                ),
+            },
+            {
+                "kind": "links",
+                "title": "References",
+                "items": [
+                    {"label": "Spec note", "target": "page-dec-89", "note": "Synthetic baseline"},
+                    {"label": "External doc", "href": "https://docs.example/cache"},
+                    {"label": "Blocked scheme", "href": "javascript:alert(1)"},
+                ],
+            },
+            {
+                "kind": "table",
+                "title": "Synthetic metrics",
+                "columns": ["Layout", "p99", "Memory", "Notes"],
+                "rows": [
+                    ["Partitioned", {"text": "14 ms", "tone": "good"}, "240 MB", "See {page-dec-90|shard plan}"],
+                    {"cells": ["Shared", {"text": "42 ms", "tone": "warn"}, "160 MB", "Contends on burst"], "tone": "warn"},
+                ],
+            },
+            {
+                "kind": "visual",
+                "visual": "chart",
+                "source": json.dumps({
+                    "mark": "bar",
+                    "data": {"values": [
+                        {"layout": "Partitioned", "ms": 14},
+                        {"layout": "Shared", "ms": 42},
+                    ]},
+                    "encoding": {
+                        "x": {"field": "layout", "title": "Layout"},
+                        "y": {"field": "ms", "title": "p99 (ms)"},
+                    },
+                }),
+                "caption": "Synthetic p99 latency by layout",
+            },
+            {
+                "kind": "visual",
+                "visual": "compare",
+                "source": json.dumps({
+                    "options": [
+                        {"name": "Partitioned", "recommended": True, "points": ["+ 3x lower p99", "- +80 MB RAM"]},
+                        {"name": "Shared", "points": ["+ lower memory", "- tail spikes under load"]},
+                    ]
+                }),
+            },
+            {
+                "kind": "visual",
+                "visual": "arch",
+                "source": json.dumps({
+                    "arch": 1,
+                    "title": "Synthetic cache topology",
+                    "nodes": [
+                        {"id": "req", "name": "Router", "role": "Dispatches lookups"},
+                        {"id": "s1", "name": "Shard A", "medium": "memory"},
+                        {"id": "s2", "name": "Shard B", "medium": "memory"},
+                    ],
+                    "edges": [
+                        {"from": "req", "to": "s1", "label": "hash even"},
+                        {"from": "req", "to": "s2", "label": "hash odd"},
+                    ],
+                    "stories": [
+                        {"id": "normal", "label": "Steady state", "steps": [
+                            {"from": "req", "to": "s1", "say": "Even keys hit Shard A directly"},
+                        ]},
+                        {"id": "burst", "label": "Hot key burst", "steps": [
+                            {"from": "req", "to": "s2", "say": "Odd shard isolates burst traffic", "mark": "risk"},
+                        ]},
+                    ],
+                }),
+            },
+            {
+                "kind": "visual",
+                "visual": "mermaid",
+                "source": "flowchart LR\n  router[Router] --> shard[Shard Cache]\n  shard -. miss .-> store[(Store)]",
+                "caption": "Lookup flow",
+            },
+            {
+                "kind": "visual",
+                "visual": "code:python",
+                "source": "def shard_for(key: str) -> int:\n    return hash(key) % 2\n",
+            },
+            {
+                "kind": "text",
+                "title": "Extra notes",
+                "fold": True,
+                "text": "Collapsed synthetic detail.",
+            },
+            {
+                "kind": "text",
+                "group": "Views",
+                "tab": "Summary",
+                "text": "First tab content.",
+            },
+            {
+                "kind": "text",
+                "group": "Views",
+                "tab": "Tradeoff",
+                "text": "Second tab content.",
+            },
+            {
+                "kind": "custom",
+                "title": "Interactive latency calculator",
+                "height": 140,
+                "css": ".sim{display:grid;gap:8px}.sim-out{font-weight:600}",
+                "html": (
+                    '<div class="sim">'
+                    '<button id="bump" class="kit-btn primary" type="button">Simulate burst</button>'
+                    '<button id="try-priv" class="kit-btn" type="button">Attempt privileged call</button>'
+                    '<div id="out" class="sim-out">bursts: 0</div>'
+                    '<div id="sec" class="sim-sec"></div>'
+                    "</div>"
+                ),
+                "code": (
+                    "let n = 0;"
+                    "const out = document.getElementById('out');"
+                    "const sec = document.getElementById('sec');"
+                    "const privKeys = ['answer','answers','ask','open','model'].filter((k) => k in (window.kit || {}));"
+                    "let parentBlocked = false;"
+                    "try { void window.parent.document.title; } catch (_) { parentBlocked = true; }"
+                    "sec.textContent = 'priv:' + privKeys.length + ' parentBlocked:' + parentBlocked;"
+                    "document.getElementById('bump').addEventListener('click', () => {"
+                    "  n += 1;"
+                    "  out.textContent = 'bursts: ' + n;"
+                    "  const extra = document.createElement('p');"
+                    "  extra.textContent = 'Sample row ' + n;"
+                    "  document.body.appendChild(extra);"
+                    "});"
+                    "document.getElementById('try-priv').addEventListener('click', () => {"
+                    "  window.parent.postMessage({ type: 'cc-ui:answer', id: 'forged', card: 'b-interactive', label: 'Shared' }, '*');"
+                    "  window.parent.postMessage({ type: 'cc-ui:open', id: 'forged', route: 'https://evil.example' }, '*');"
+                    "  fetch('/api/answers', { method: 'POST', body: '{}' }).then("
+                    "    () => { sec.textContent += ' fetch:allowed'; },"
+                    "    () => { sec.textContent += ' fetch:blocked'; }"
+                    "  );"
+                    "});"
+                ),
+            },
+        ],
+    }
+
+
+def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    for viewport, label, is_mobile in (
+        ({"width": 390, "height": 844}, "phone", True),
+        ({"width": 1280, "height": 800}, "desktop", False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items["harbor"]["decisions"] = [_synthetic_blocks_decision()]
+            store.items["harbor"]["waiting"] = 1
+            store.items["harbor"]["state"] = "waiting"
+
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".decision-title").wait_for(state="visible", timeout=5000)
+
+        # Direct module contract: renderBlocks(blocks) returns a DocumentFragment in order
+        module_check = page.evaluate(
+            """async () => {
+              const mod = await import('/page-blocks.js');
+              const frag = mod.renderBlocks([
+                { kind: 'text', text: 'First block' },
+                { kind: 'table', columns: ['K', 'V'], rows: [['a', '1']] },
+              ]);
+              const kinds = Array.from(frag.children).map((el) => el.dataset.blockKind);
+              return {
+                isFn: typeof mod.renderBlocks === 'function',
+                isFrag: frag instanceof DocumentFragment,
+                kinds,
+              };
+            }"""
+        )
+        assert module_check == {"isFn": True, "isFrag": True, "kinds": ["text", "table"]}, module_check
+
+        # Decisions without blocks never mount .decision-blocks
+        assert page.locator(".decision-blocks").count() == 0
+
+        # Switch to Harbor, which has decision.blocks
+        _switch_drive(page, "harbor")
+        page.locator(".decision-title", has_text="Compare synthetic cache layouts").wait_for(timeout=5000)
+        blocks_wrap = page.locator(".decision-blocks")
+        blocks_wrap.wait_for(state="visible", timeout=5000)
+        _assert_layout_and_banner(page)
+
+        # Ordered blocks rendered in exact sequence
+        kinds = blocks_wrap.locator(":scope > .pb-block").evaluate_all(
+            "els => els.map((e) => e.dataset.blockKind)"
+        )
+        assert kinds == [
+            "text", "links", "table", "visual", "visual", "visual", "visual", "visual", "text", "group", "custom"
+        ], f"Unexpected block order on {label}: {kinds}"
+
+        # Safe text & inline links + XSS and unsafe scheme rejection
+        overview = blocks_wrap.locator(".pb-block").nth(0)
+        assert "<img src=x onerror=alert(1)>" in overview.inner_text()
+        assert "[blocked js](javascript:alert(1))" in overview.inner_text()
+        assert "{page-dec-bad|bad ref}" in overview.inner_text()
+        assert overview.locator("a[href='/api/pages/page-dec-88']").inner_text() == "synthetic spec"
+        assert overview.locator("a[href='https://docs.example/guide']").inner_text() == "safe guide"
+        assert page.locator("img").count() == 0
+        assert page.locator("script").count() == 2
+        assert page.locator("a[href^='javascript:']").count() == 0
+
+        # Explicit links block
+        links_blk = blocks_wrap.locator(".pb-block").nth(1)
+        assert links_blk.locator("a[href='/api/pages/page-dec-89']").inner_text() == "Spec note"
+        assert links_blk.locator("a[href='https://docs.example/cache']").inner_text() == "External doc"
+        assert links_blk.locator("a").count() == 2
+        assert "Blocked scheme" in links_blk.inner_text()
+
+        # Table block stacks on phone without horizontal scroll
+        tbl_wrap = blocks_wrap.locator(".evidence-table-wrap")
+        tbl_wrap.wait_for(state="visible", timeout=5000)
+        assert tbl_wrap.locator("a[href='/api/pages/page-dec-90']").inner_text() == "shard plan"
+        if is_mobile:
+            assert tbl_wrap.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+        # Visuals: chart SVG, compare cards, interactive arch story switcher, mermaid SVG, code block
+        assert blocks_wrap.locator("svg.pb-svg-chart rect").count() >= 2
+        assert blocks_wrap.locator(".pb-compare-card").count() == 2
+        assert blocks_wrap.locator(".pb-compare-card[data-recommended='true']").count() == 1
+        arch_tabs = blocks_wrap.locator(".pb-arch-stories button[role='tab']")
+        assert arch_tabs.count() == 2
+        arch_tabs.nth(1).click()
+        assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
+        assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 2
+        assert "shard_for" in blocks_wrap.locator(".pb-code").inner_text()
+
+        # Fold and group tabs
+        fold = blocks_wrap.locator("details.pb-fold")
+        assert fold.evaluate("el => !el.open")
+        fold.locator("summary").click()
+        assert fold.evaluate("el => el.open")
+        assert "Collapsed synthetic detail." in fold.inner_text()
+
+        group_tabs = blocks_wrap.locator(".pb-tabs [role='tab']")
+        assert "First tab content." in blocks_wrap.locator(".pb-tabpanel").inner_text()
+        group_tabs.nth(1).click()
+        assert "Second tab content." in blocks_wrap.locator(".pb-tabpanel").inner_text()
+
+        # Sandboxed custom {html, css, code} contract & zero-privilege enforcement
+        iframe_loc = blocks_wrap.locator("iframe.pb-custom-frame")
+        iframe_loc.wait_for(state="visible", timeout=5000)
+        assert iframe_loc.get_attribute("sandbox") == "allow-scripts"
+        assert iframe_loc.get_attribute("referrerpolicy") == "no-referrer"
+        srcdoc = iframe_loc.get_attribute("srcdoc") or ""
+        assert "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:" in srcdoc
+
+        page.wait_for_function(
+            "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+            timeout=5000,
+        )
+        frame = page.frame_locator("iframe.pb-custom-frame")
+        frame.locator("#out").wait_for(state="visible", timeout=5000)
+        assert frame.locator("#out").inner_text() == "bursts: 0"
+        assert "priv:0 parentBlocked:true" in frame.locator("#sec").inner_text()
+
+        height_before = iframe_loc.evaluate("el => el.getBoundingClientRect().height")
+        frame.locator("#bump").click()
+        frame.locator("#bump").click()
+        frame.locator("#bump").click()
+        assert frame.locator("#out").inner_text() == "bursts: 3"
+        page.wait_for_function(
+            "(prev) => document.querySelector('iframe.pb-custom-frame').getBoundingClientRect().height > prev",
+            arg=height_before,
+            timeout=5000,
+        )
+
+        # Forged postMessage and fetch inside custom sandbox must never submit or open
+        calls_before = len(store.calls)
+        frame.locator("#try-priv").click()
+        frame.locator("#sec", has_text="fetch:blocked").wait_for(timeout=5000)
+        time.sleep(0.1)
+        assert len(store.calls) == calls_before, "Custom sandbox must never trigger /api/answers"
+        assert page.locator("#status-banner").is_hidden()
+
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+        ), f"Horizontal overflow on blocks {label}"
+        if shot_dir:
+            iframe_loc.scroll_into_view_if_needed()
+            iframe_loc.screenshot(path=str(shot_dir / f"{label}-04b-custom-frame.png"))
+        page.evaluate("window.scrollTo(0, 0)")
+        _assert_layout_and_banner(page)
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-04-blocks.png"), full_page=True)
+
+        # Host one-tap answer button still submits normally
+        page.locator(".option-btn[data-choice='Partitioned']").click()
+        page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+        assert len(store.calls) == calls_before + 1
+        assert store.calls[-1]["id"] == "b-interactive"
+        assert store.calls[-1]["choice"] == "Partitioned"
+
+        assert not bad_requests, f"Forbidden requests on blocks {label}: {bad_requests}"
+        assert not page_errors, f"Page errors on blocks {label}: {page_errors}"
+        ctx.close()
+
+
+def _native_drive() -> dict:
+    """Invented drive shaped like the private daemon's view: ordered card_blocks and page_blocks."""
+    custom = {
+        "kind": "custom",
+        "title": "Try each option",
+        "height": 120,
+        "html": (
+            '<div class="sim">'
+            '<button id="pick-bucket" class="kit-btn primary" type="button">Bucket</button>'
+            '<button id="pick-host" class="kit-btn" type="button">Host disk</button>'
+            '<p id="said">Pick one to see what follows.</p>'
+            '<p id="probe"></p>'
+            '<img id="ext" alt="" src="https://evil.example/pixel.png">'
+            "</div>"
+        ),
+        "code": (
+            "const said = document.getElementById('said');"
+            "document.getElementById('pick-bucket').onclick = () => { said.textContent = 'Logs outlive a replaced host.'; };"
+            "document.getElementById('pick-host').onclick = () => {"
+            "  said.textContent = 'A replaced host takes its logs.';"
+            "  window.parent.postMessage({ type: 'cc-ui:answer', id: 'forged', label: 'Host disk' }, '*');"
+            "};"
+            "let parentBlocked = false;"
+            "try { window.parent.document.body.dataset.pwned = '1'; } catch (_) { parentBlocked = true; }"
+            "let storageBlocked = false;"
+            "try { void window.localStorage; } catch (_) { storageBlocked = true; }"
+            "document.getElementById('probe').textContent ="
+            "  'parentBlocked:' + parentBlocked + ' storageBlocked:' + storageBlocked + ' origin:' + window.origin;"
+        ),
+    }
+    page_decision = {
+        "id": "n-logs",
+        "title": "Where should synthetic run logs live?",
+        "explanation": "Legacy explanation that the blocks already carry.",
+        "reason": "",
+        "tables": [{"columns": ["Legacy"], "rows": [["legacy table row"]]}],
+        "consequences": {},
+        "page_url": "/pages/dec-7",
+        "since": 1700001000,
+        "options": ["Bucket", "Host disk"],
+        "recommended": None,
+        "blocking": None,
+        "bundle": None,
+        "revision": "rev-n1",
+        "card_blocks": [
+            {"kind": "text", "text": "Card summary line that the page repeats."},
+            {"kind": "table", "columns": ["Option", "Outlives host"], "rows": [["Bucket", "yes"], ["Host disk", "no"]]},
+            {
+                "kind": "options",
+                "options": [{"label": "Bucket"}, {"label": "Host disk"}],
+                "recommended": "Bucket",
+                "reason": "Every synthetic log outlives its host.",
+            },
+        ],
+        "page_blocks": [
+            custom,
+            {
+                "kind": "text",
+                "title": "Why now",
+                "text": "Two invented hosts lost logs; see {https://docs.example/logs|the log note} and {/pages/dec-8|the earlier pick}.",
+            },
+            {
+                "kind": "compare",
+                "options": [
+                    {"title": "Bucket", "recommended": True, "points": ["+ outlives its host", "- opens in 2 s"]},
+                    {"title": "Host disk", "points": ["+ opens in 1 s", "- dies with its host"]},
+                ],
+            },
+            {"kind": "options", "options": [{"label": "Bucket"}, {"label": "Host disk"}], "recommended": "Bucket"},
+            {"kind": "risk", "title": "What would change this", "text": "Needing search across every run."},
+            {"kind": "table", "fold": True, "title": "How it was measured", "columns": ["Measure", "Value"], "rows": [["Open time", "1.9 s"]]},
+        ],
+    }
+    card_decision = {
+        "id": "n-card",
+        "title": "Rename the synthetic nightly job?",
+        "explanation": "",
+        "reason": "",
+        "tables": [],
+        "consequences": {},
+        "page_url": None,
+        "since": 1700002000,
+        "options": ["Rename", "Keep"],
+        "recommended": "Rename",
+        "blocking": None,
+        "bundle": None,
+        "revision": "rev-n2",
+        "card_blocks": [
+            {"kind": "text", "text": "Only a card: {https://docs.example/jobs|job list}."},
+            {"kind": "options", "options": [{"label": "Rename"}, {"label": "Keep"}], "recommended": "Rename"},
+        ],
+        "page_blocks": [],
+    }
+    return {
+        "id": "native",
+        "name": "Native",
+        "waiting": 2,
+        "active": True,
+        "state": "copying synthetic logs",
+        "position": 11,
+        "decisions": [page_decision, card_decision],
+        "counts": {"running": 1, "review": 1},
+        "running": [{"id": "task-7", "title": "Copy synthetic logs"}],
+        "spend": None,
+    }
+
+
+def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    """Native daemon shape: page_blocks win over card_blocks, nothing repeats, sandbox holds."""
+    for viewport, label, is_mobile in (
+        ({"width": 390, "height": 844}, "phone", True),
+        ({"width": 1280, "height": 800}, "desktop", False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items["native"] = _native_drive()
+
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        csp_blocked: list[str] = []
+        page.on("requestfailed", lambda r: r.failure == "csp" and csp_blocked.append(f"cross-origin: {r.url}"))
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".decision-title").wait_for(state="visible", timeout=5000)
+        _switch_drive(page, "native")
+        page.locator(".decision-title", has_text="Where should synthetic run logs live?").wait_for(timeout=5000)
+
+        # Header and summary show the daemon's own state line, never a derived completion fraction
+        assert page.locator("#drive-state").inner_text() == "copying synthetic logs"
+        summary = page.locator("#context-body").inner_text()
+        assert "Active · copying synthetic logs" in summary
+        assert "Copy synthetic logs" in summary
+        assert "%" not in summary and " of " not in summary, summary
+
+        # Page blocks render alone, in order, with the options block dropped
+        wraps = page.locator(".decision-blocks")
+        assert wraps.count() == 1
+        assert wraps.get_attribute("data-source") == "page_blocks"
+        kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
+        assert kinds == ["custom", "text", "compare", "risk", "table"], f"{label}: {kinds}"
+
+        # No repeated card detail, legacy explanation/tables, or second set of choices
+        content = page.locator("#decision-content").inner_text()
+        assert "Card summary line" not in content
+        assert "Legacy explanation" not in content
+        assert "legacy table row" not in content
+        assert page.locator(".decision-explanation").count() == 0
+        assert page.locator(".evidence-tables").count() == 0
+        assert page.locator(".pb-static-options").count() == 0
+        assert page.locator(".option-btn").count() == 2
+
+        # Recommendation and its reason come from the card's options block, shown once
+        assert page.locator(".option-btn[data-choice='Bucket'][data-recommended='true']").count() == 1
+        rec = page.locator(".decision-recommendation")
+        assert rec.count() == 1
+        assert "Bucket" in rec.inner_text() and "Every synthetic log outlives its host." in rec.inner_text()
+
+        # {url|label} links and a relative page_url
+        why = wraps.locator(".pb-block[data-block-kind='text']")
+        assert why.locator("a[href='https://docs.example/logs']").inner_text() == "the log note"
+        assert why.locator("a[href='/pages/dec-8']").inner_text() == "the earlier pick"
+        assert page.locator(".decision-page-link").get_attribute("href") == "/pages/dec-7"
+
+        # Interactive page: sandboxed srcdoc, opaque origin, no parent reach, no external loads
+        frame_el = wraps.locator("iframe.pb-custom-frame")
+        assert frame_el.get_attribute("sandbox") == "allow-scripts"
+        assert "default-src 'none'" in (frame_el.get_attribute("srcdoc") or "")
+        page.wait_for_function(
+            "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+            timeout=5000,
+        )
+        frame = page.frame_locator("iframe.pb-custom-frame")
+        assert frame.locator("#probe").inner_text() == "parentBlocked:true storageBlocked:true origin:null"
+        assert page.evaluate("document.body.dataset.pwned") is None
+        calls_before = len(store.calls)
+        frame.locator("#pick-host").click()
+        assert frame.locator("#said").inner_text() == "A replaced host takes its logs."
+        frame.locator("#pick-bucket").click()
+        assert frame.locator("#said").inner_text() == "Logs outlive a replaced host."
+        time.sleep(0.1)
+        assert len(store.calls) == calls_before, "The page applet must never answer"
+        assert page.locator("#status-banner").is_hidden()
+
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+        ), f"Horizontal overflow on native blocks {label}"
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-05-native-page.png"), full_page=True)
+
+        # One tap answers; the card-only decision follows with card_blocks and no page link
+        page.locator(".option-btn[data-choice='Bucket']").click()
+        page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+        assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["choice"] == "Bucket"
+        page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
+        card_wrap = page.locator(".decision-blocks")
+        assert card_wrap.get_attribute("data-source") == "card_blocks"
+        assert card_wrap.locator(":scope > .pb-block").evaluate_all(
+            "els => els.map((e) => e.dataset.blockKind)"
+        ) == ["text"]
+        assert card_wrap.locator("a[href='https://docs.example/jobs']").inner_text() == "job list"
+        assert page.locator(".pb-static-options").count() == 0
+        assert page.locator(".decision-page-link").count() == 0
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-06-native-card.png"), full_page=True)
+
+        # The applet's external image may be attempted, but its CSP must refuse it before the network
+        loaded = [r for r in bad_requests if r not in csp_blocked]
+        assert not loaded, f"Forbidden requests on native blocks {label}: {loaded}"
+        assert not page_errors, f"Page errors on native blocks {label}: {page_errors}"
+        ctx.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
+    parser.add_argument("--screenshots-dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    if args.screenshots_dir:
+        args.screenshots_dir.mkdir(parents=True, exist_ok=True)
+
+    store = SyntheticStore()
+    server = _make_server(store)
+    origin = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    exe = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+    )
+    launch_kwargs = {"headless": True}
+    if exe:
+        launch_kwargs["executable_path"] = exe
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            try:
+                _run_phone_flow(browser, origin, store, args.screenshots_dir)
+                _run_desktop_flow(browser, origin, store, args.screenshots_dir)
+                _run_rapid_click_flow(browser, origin, store)
+                _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
+                _run_blocks_flow(browser, origin, store, args.screenshots_dir)
+                _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    print("dashboard check passed (phone 390x844 and desktop 1280x800)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
