@@ -3,12 +3,18 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
+import tempfile
+import textwrap
 import time
 import warnings
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -152,6 +158,326 @@ def test_a_handed_over_copy_returns_its_work_whole_and_only_one_copy_returns(tmp
     assert ("3.0", "task-3") in [(id, e.data["about"]) for id, e in held[0] if e.kind == "run.start"]
     assert back.db.execute("select id from later").fetchall() == [("kept",)]
     assert back.append(answered, 7.0, "owner.said", "C1/7.0", {"text": "next", "channel": "C1"})[0].seq == 7
+
+
+def test_give_back_refuses_stale_inbox_outbox_concurrent_and_repeat_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def seed(path: Path) -> State:
+        db = Log(path)
+        state, _ = db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        state, _ = db.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
+        state, _ = db.append(state, 3.0, "task", "ask-1", {"brief": "build"})
+        db.enqueue("owner.said", "C1/4.0", {"text": "queued", "channel": "C1", "frame": "f1"})
+        db.db.close()
+        return state
+
+    # 1. Inbox-only change on live refuses return without losing the queued item.
+    live_in, copy_in = tmp_path / "in.db", tmp_path / "in-copy.db"
+    seed(live_in)
+    assert log.hand_over(live_in, copy_in) == 3
+    with closing((live := Log(live_in)).db):
+        live.enqueue("owner.said", "C1/5.0", {"text": "late", "channel": "C1", "frame": "f2"})
+    with pytest.raises(StateError, match="inbox"):
+        log.give_back(copy_in, live_in)
+    with closing((ro := Log(live_in, readonly=True)).db):
+        assert [row[3]["frame"] for row in ro.queued()] == ["f1", "f2"]
+
+    # 2. Outbox-only change on live refuses return without restoring the dropped effect.
+    live_out, copy_out = tmp_path / "out.db", tmp_path / "out-copy.db"
+    seed(live_out)
+    assert log.hand_over(live_out, copy_out) == 3
+    with closing((live := Log(live_out)).db):
+        live.drop("3.0")
+    with pytest.raises(StateError, match="outbox"):
+        log.give_back(copy_out, live_out)
+    with closing((ro := Log(live_out, readonly=True)).db):
+        assert "3.0" not in {id for id, _ in ro.pending()}
+
+    # 3. Concurrent write during return is refused (never merged) while give_back holds the writer lock.
+    live_race, copy_race = tmp_path / "race.db", tmp_path / "race-copy.db"
+    base_state = seed(live_race)
+    assert log.hand_over(live_race, copy_race) == 3
+    with closing((copy := Log(copy_race)).db):
+        copy.append(copy.replay(), 4.0, "owner.said", "C1/copy", {"text": "from copy", "channel": "C1"})
+    real_replay = Log.replay
+
+    def append_during_replay(self: Log, *, rebuild: bool = False) -> State:
+        out = real_replay(self, rebuild=rebuild)
+        if self.path == copy_race:
+            with pytest.raises(StateError, match="log writer lock"):
+                log.WriterLock("probe")
+            with closing((racer := Log(live_race)).db):
+                racer.append(base_state, 4.0, "owner.said", "C1/live", {"text": "from live", "channel": "C1"})
+        return out
+
+    monkeypatch.setattr(Log, "replay", append_during_replay)
+    with pytest.raises(StateError, match="moved from seq 3 to 4"):
+        log.give_back(copy_race, live_race)
+    monkeypatch.undo()
+    with closing((ro := Log(live_race, readonly=True)).db):
+        assert [e.subject for e in ro.events(after=3)] == ["C1/live"]
+    with log.WriterLock("released"):
+        pass
+
+    # 4. No-new-events return survives pre-backup failure/retry, blocks second return, allows chaining, refuses legacy.
+    names = ("gen.db", "g1.db", "g2.db", "g3.db", "g4.db", "legacy.db")
+    live_gen, first, second, third, fourth, legacy = (tmp_path / n for n in names)
+    seed(live_gen)
+    assert (log.hand_over(live_gen, first), log.hand_over(live_gen, second)) == (3, 3)
+    with closing((c1 := Log(first)).db):
+        c1.drop("3.0")
+    with closing((c2 := Log(second)).db):
+        c2.append(c2.replay(), 4.0, "owner.said", "C1/second", {"text": "stale copy", "channel": "C1"})
+
+    def fail_before_backup(self: Log, *, rebuild: bool = False) -> State:
+        with pytest.raises(StateError, match="log writer lock"):
+            log.WriterLock("probe")
+        raise RuntimeError("crash before backup")
+
+    monkeypatch.setattr(Log, "replay", fail_before_backup)
+    with pytest.raises(RuntimeError, match="crash before backup"):
+        log.give_back(first, live_gen)
+    monkeypatch.undo()
+    with closing((ro := Log(live_gen, readonly=True)).db):
+        assert "3.0" in {id for id, _ in ro.pending()}
+
+    assert log.give_back(first, live_gen) == 3
+    with pytest.raises(StateError, match="gen"):
+        log.give_back(second, live_gen)
+    with closing((ro := Log(live_gen, readonly=True)).db):
+        assert [e.seq for e in ro.events()] == [1, 2, 3]
+        assert "3.0" not in {id for id, _ in ro.pending()}
+        assert ro.replay().seq == 3
+
+    assert (log.hand_over(live_gen, third), log.hand_over(live_gen, fourth)) == (3, 3)
+    assert log.give_back(third, live_gen) == 3
+    with pytest.raises(StateError, match="gen"):
+        log.give_back(fourth, live_gen)
+
+    assert log.hand_over(live_gen, legacy) == 3
+    with closing((old_copy := Log(legacy)).db):
+        old_copy.db.execute(log.UPSERT_META, ("handover", "3"))
+    with pytest.raises(StateError, match="baseline"):
+        log.give_back(legacy, live_gen)
+
+
+def test_writer_lock_across_processes_and_release_on_stop() -> None:
+    with tempfile.TemporaryDirectory(prefix="ccu-lk-", dir="/tmp") as raw_root:
+        root = Path(raw_root)
+        fake_home, cfg = root / "home", root / "cfg"
+        state_old, state_new = root / "a", root / "b"
+        home_old, home_new = state_old / "cc-unichat", state_new / "cc-unichat"
+        for d in (fake_home, cfg, home_old, home_new):
+            d.mkdir(parents=True)
+        for h in (home_old, home_new):
+            (h / "config.toml").write_text('owner = "U1"\n')
+        live, copy = home_old / "log.db", home_new / "log.db"
+        with closing((db := Log(live)).db):
+            db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
+
+        launcher = root / "entry.py"
+        launcher.write_text(
+            textwrap.dedent(
+                """
+                import asyncio, contextlib, sys
+                from pathlib import Path
+                from cc_unichat import cli, log, web
+
+                mode = sys.argv[1]
+                if mode == "old":
+                    mark_log, mark_intake = Path(sys.argv[2]), Path(sys.argv[3])
+                    real_log, real_connect = cli.Log, cli.intake.connect
+
+                    def tracked_log(*args, **kw):
+                        mark_log.write_text("opened")
+                        return real_log(*args, **kw)
+
+                    async def tracked_connect(*args, **kw):
+                        mark_intake.write_text("started")
+                        return await real_connect(*args, **kw)
+
+                    cli.Log = tracked_log
+                    cli.intake.connect = tracked_connect
+                    cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
+                    cli.changes.REPOS = {}
+                    cli.cci.drives = set
+                    cli.intake.SOCKET = cli.HOME / "missing.sock"
+                    cli.intake.subscriber = lambda *_: lambda *_: asyncio.sleep(0)
+                    cli.install_ui = lambda *_: asyncio.sleep(0)
+                    web.Web.listen = lambda *_, **__: asyncio.sleep(0, result=[])
+
+                    async def run_old():
+                        task = asyncio.create_task(cli.serve())
+                        stopper = None
+
+                        async def on_webhook(*_):
+                            nonlocal stopper
+                            print("READY", flush=True)
+                            stopper = asyncio.create_task(asyncio.to_thread(sys.stdin.readline))
+                            stopper.add_done_callback(lambda _: task.cancel())
+                            return contextlib.nullcontext()
+
+                        cli.webhook.listen = on_webhook
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            if stopper is None or not stopper.done():
+                                raise
+                        finally:
+                            if stopper is not None:
+                                stopper.cancel()
+
+                    try:
+                        asyncio.run(run_old())
+                    except log.StateError as error:
+                        print(f"Error: {error}", file=sys.stderr, flush=True)
+                        raise SystemExit(1)
+                elif mode == "rebuilt":
+                    copy_path = Path(sys.argv[2])
+                    try:
+                        with log.WriterLock("rebuilt"):
+                            db = log.Log(copy_path)
+                            try:
+                                state = db.replay()
+                                db.append(state, 9.0, "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
+                                print("READY", flush=True)
+                                sys.stdin.readline()
+                            finally:
+                                db.db.close()
+                    except log.StateError as error:
+                        print(f"Error: {error}", file=sys.stderr, flush=True)
+                        raise SystemExit(1)
+                """
+            )
+        )
+
+        def sub_env(xdg: Path) -> dict[str, str]:
+            base = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")}
+            return base | {"HOME": str(fake_home), "XDG_STATE_HOME": str(xdg), "XDG_CONFIG_HOME": str(cfg)}
+
+        def wait_ready(proc: subprocess.Popen[str]) -> None:
+            assert proc.stdout is not None and proc.stderr is not None
+            for line in proc.stdout:
+                if line == "READY\n":
+                    return
+            raise AssertionError(f"process exited before READY ({proc.poll()}): {proc.stderr.read()}")
+
+        procs: list[subprocess.Popen[str]] = []
+        try:
+            # 1. Old daemon acquires machine-level lock before opening writer/intake and blocks peers across XDG homes.
+            m1_log, m1_in = root / "m1.log", root / "m1.in"
+            old_proc = subprocess.Popen(
+                [sys.executable, str(launcher), "old", str(m1_log), str(m1_in)],
+                env=sub_env(state_old),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append(old_proc)
+            assert old_proc.stdin is not None
+            wait_ready(old_proc)
+            assert m1_log.exists()
+
+            # Competing daemon on a separate XDG_STATE_HOME / copy path is refused before opening Log or intake.
+            m2_log, m2_in = root / "m2.log", root / "m2.in"
+            comp = subprocess.run(
+                [sys.executable, str(launcher), "old", str(m2_log), str(m2_in)],
+                env=sub_env(state_new),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert comp.returncode == 1 and "log writer lock" in comp.stderr
+            assert not m2_log.exists() and not m2_in.exists()
+
+            # Handover is refused while old daemon holds lock.
+            ho_blocked = subprocess.run(
+                [sys.executable, "-m", "cc_unichat", "handover", str(live), str(copy)],
+                env=sub_env(state_old),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert ho_blocked.returncode == 1 and "log writer lock" in (ho_blocked.stderr + ho_blocked.stdout)
+            assert not copy.exists()
+
+            # 2. Clean stop releases lock; handover reads old daemon's final committed position under lock.
+            old_proc.stdin.write("stop\n")
+            old_proc.stdin.flush()
+            old_proc.stdin.close()
+            assert old_proc.wait(timeout=15) == 0
+            with closing((ro := Log(live, readonly=True)).db):
+                final_seq = log.high_water(ro.db)
+            assert final_seq >= 2
+            ho_ok = subprocess.run(
+                [sys.executable, "-m", "cc_unichat", "handover", str(live), str(copy)],
+                env=sub_env(state_old),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert ho_ok.returncode == 0, ho_ok.stderr
+            assert ho_ok.stdout == f"{copy} holds seq {final_seq}\n"
+
+            # 3. Rebuilt daemon on separate copy holds the same machine-level lock, even after live DB replacement.
+            reb_proc = subprocess.Popen(
+                [sys.executable, str(launcher), "rebuilt", str(copy)],
+                env=sub_env(state_new),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append(reb_proc)
+            wait_ready(reb_proc)
+
+            old_ino = live.stat().st_ino
+            replaced = root / "live-replaced.db"
+            shutil.copy2(live, replaced)
+            os.replace(replaced, live)
+            assert live.stat().st_ino != old_ino
+
+            m3_log, m3_in = root / "m3.log", root / "m3.in"
+            old_blocked = subprocess.run(
+                [sys.executable, str(launcher), "old", str(m3_log), str(m3_in)],
+                env=sub_env(state_old),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert old_blocked.returncode == 1 and "log writer lock" in old_blocked.stderr
+            assert not m3_log.exists() and not m3_in.exists()
+
+            gb_blocked = subprocess.run(
+                [sys.executable, "-m", "cc_unichat", "handover", "--back", str(copy), str(live)],
+                env=sub_env(state_old),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert gb_blocked.returncode == 1 and "log writer lock" in (gb_blocked.stderr + gb_blocked.stdout)
+
+            # 4. Hard stop (SIGKILL) releases lock immediately; return completes and transfers rebuilt work.
+            reb_proc.kill()
+            reb_proc.wait(timeout=15)
+            gb_ok = subprocess.run(
+                [sys.executable, "-m", "cc_unichat", "handover", "--back", str(copy), str(live)],
+                env=sub_env(state_old),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert gb_ok.returncode == 0, gb_ok.stderr
+            assert gb_ok.stdout == f"{live} holds seq {final_seq + 1}\n"
+            with closing((ro := Log(live, readonly=True)).db):
+                assert [e.subject for e in ro.events(after=final_seq)] == ["C1/rebuilt"]
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 def test_a_failed_append_rolls_back_so_the_next_append_takes_its_place(

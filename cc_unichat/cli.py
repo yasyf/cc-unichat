@@ -29,7 +29,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import Log, StateError, give_back, hand_over
+from .log import Log, StateError, WriterLock, give_back, hand_over
 from .run import remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
@@ -239,35 +239,44 @@ async def install_ui(daemon: Daemon) -> None:
 
 
 async def serve() -> None:
-    await changes.load(HOME / "config.toml")
-    config = tomllib.loads((HOME / "config.toml").read_text())
-    table = dict(EXECUTORS)
-    running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
-    table["subscribe"] = intake.subscriber(running.submit, config["owner"])
-    table["cci.follow"] = cci.follower(running)
-    pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
-    try:
-        async with await running.listen(HOME / "ccu.sock") as server:
-            click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
-            state = await running.replay()
-            pre.cancel()
-            await asyncio.gather(pre, return_exceptions=True)
-            running.finish(state)
-            rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-            cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
-            running.started()
-            running.submit("budget.configured", spend.BUDGET, cfg)
-            running.resume()
-            running.submit("transport.start", intake.TRANSPORT, {})
-            for drive in cci.drives():
-                running.submit("cci.start", f"cci:{drive}", {})
-            async with await webhook.listen(running, webhook.secret(HOME)):
-                running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
-                task.add_done_callback(running.running.discard)
-                await server.serve_forever()
-    finally:
-        pre.cancel()
-        await asyncio.gather(pre, return_exceptions=True)
+    with WriterLock("daemon"):
+        await changes.load(HOME / "config.toml")
+        config = tomllib.loads((HOME / "config.toml").read_text())
+        table = dict(EXECUTORS)
+        running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
+        pre: asyncio.Task[str] | None = None
+        try:
+            table["subscribe"] = intake.subscriber(running.submit, config["owner"])
+            table["cci.follow"] = cci.follower(running)
+            pre = asyncio.create_task(
+                intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None)
+            )
+            async with await running.listen(HOME / "ccu.sock") as server:
+                click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
+                state = await running.replay()
+                pre.cancel()
+                await asyncio.gather(pre, return_exceptions=True)
+                running.finish(state)
+                rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
+                cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
+                running.started()
+                running.submit("budget.configured", spend.BUDGET, cfg)
+                running.resume()
+                running.submit("transport.start", intake.TRANSPORT, {})
+                for drive in cci.drives():
+                    running.submit("cci.start", f"cci:{drive}", {})
+                async with await webhook.listen(running, webhook.secret(HOME)):
+                    running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
+                    task.add_done_callback(running.running.discard)
+                    await server.serve_forever()
+        finally:
+            tasks: list[asyncio.Task[Any]] = [*((pre,) if pre is not None else ()), *running.running]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if running.timer is not None:
+                running.timer.cancel()
+            running.log.db.close()
 
 
 @main.command()
