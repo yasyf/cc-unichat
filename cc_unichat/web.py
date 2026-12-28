@@ -12,7 +12,6 @@ from collections import defaultdict
 from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
@@ -698,7 +697,7 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float) -> dict[str, Any] | 
         _load_spend(ro, subs, at)
         subs.update(ro.open_subjects(("Ask",)))
         _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
-        return item_row(State(MappingProxyType(subs), seq_n), req_id, at, ro)
+        return item_row(ro.state(subs, seq_n), req_id, at, ro)
     subs.update(ro.by_ids((sid,)))
     if (s := subs.get(sid)) is None:
         return None
@@ -785,7 +784,7 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float) -> dict[str, Any] | 
         subs.update(ro.by_field("about", (sid,), ("Post",)))
         _load_post_replies(ro, subs)
         _walk_refs(ro, subs)
-    return item_row(State(MappingProxyType(subs), seq_n), req_id, at, ro)
+    return item_row(ro.state(subs, seq_n), req_id, at, ro)
 
 
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None, drive: str | None = None) -> dict[str, Any]:
@@ -821,7 +820,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None, d
         if nums:
             subs.update(ro.changes_by_num(nums))
         _walk_refs(ro, subs)
-        state = State(MappingProxyType(subs), seq_n)
+        state = ro.state(subs, seq_n)
         names, works = lane_names(state), live_drives(state)
         for e in reversed(chunk):
             if (m := moment(e, state, names)) and (drive is None or moment_drive(state, works, m) == drive):
@@ -852,7 +851,7 @@ def _load_project(
     open_decs = [s.id for s in subs.values() if isinstance(s, Decision) and s.open]
     if open_decs:
         subs.update(ro.by_field("about", open_decs, ("Post",)))
-    base = State(MappingProxyType(subs), seq_n)
+    base = ro.state(subs, seq_n)
     all_posts, live_asks, works = pages.posts_by(base), list(base.live(Ask)), live_drives(base)
     homes, drive_rows = drives(base, live_asks, works)
     if drive == "" or (drive and isinstance(base.subjects.get(drive), Ask)):
@@ -922,7 +921,7 @@ def _load_project(
             subs.update(ro.by_ids(extra_refs))
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
-    view = project(State(MappingProxyType(subs), seq_n), at, drive, about)
+    view = project(ro.state(subs, seq_n), at, drive, about)
     view["repos"] = ro.change_repos()
     return view
 

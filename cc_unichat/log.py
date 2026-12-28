@@ -201,6 +201,15 @@ class Log:
         row = self.db.execute("select value from state where key = 'seq'").fetchone()
         return int(json.loads(row[0])) if row is not None else 0
 
+    def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
+        ids, ordered = list(subs), list[tuple[int, str]]()
+        for off in range(0, len(ids), 400):
+            chunk = ids[off : off + 400]
+            q = f"select rowid, id from subjects where id in ({','.join('?' * len(chunk))})"
+            ordered.extend(self.db.execute(q, chunk))
+        ordered.sort()
+        return State(MappingProxyType({sid: subs[sid] for _, sid in ordered}), seq_n)
+
     def decode_rows(self, rows: Iterable[tuple[str, str, str]]) -> dict[str, Subject]:
         table = kinds()
         known = {n: frozenset(f.name for f in dataclasses.fields(c) if f.init) for n, c in table.items()}
