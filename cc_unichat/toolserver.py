@@ -347,8 +347,7 @@ class ToolServer:
             unlink_if_same(self.socket_path, self.bound_id)
 
     def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.create_task(self.serve_connection(reader, writer))
-        self.conn_tasks.add(task)
+        self.conn_tasks.add(task := asyncio.create_task(self.serve_connection(reader, writer)))
         task.add_done_callback(self.conn_tasks.discard)
 
     async def notify_tools_changed(self, reason: str = "") -> None:

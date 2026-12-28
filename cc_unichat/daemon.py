@@ -313,10 +313,9 @@ class Daemon:
         finally:
             self.follows.pop(id, None)
             self.publishing.pop(id, None)
-            if tok is not None:
-                runner.PROGRESS.reset(tok)
-            if cur is not None:
-                runner.CURRENT.reset(cur)
+            for var, t in ((runner.PROGRESS, tok), (runner.CURRENT, cur)):
+                if t is not None:
+                    var.reset(t)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:

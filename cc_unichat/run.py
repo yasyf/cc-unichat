@@ -1115,11 +1115,11 @@ async def start_pi_resident(
             raise RuntimeError(str(ack.get("error") or "pi resident message.deliver failed"))
     except BaseException:
         if spawned is not None:
-            smeta, sfifo, ssys = spawned
+            smeta = spawned[0]
             await pi.terminate_resident(pi.read_registry(smeta["session"]), smeta)
             if pi.read_meta(HOME, lane_id).get("pgid") == smeta["pgid"]:
                 pi.remove_meta(HOME, lane_id)
-            created.extend((sfifo, ssys))
+            created.extend(spawned[1:])
         for p in created:
             p.unlink(missing_ok=True)
         raise
@@ -1679,8 +1679,7 @@ class StepWatcher:
         procs = [p for p in (self._proc, *self._retired.values()) if p is not None and p.returncode is None]
         for d in (self.entries, self.fresh, self.syncing, self._retired):
             d.clear()
-        self._proc = self._reader = self._argv = None
-        self._crashes = 0
+        self._proc, self._reader, self._argv, self._crashes = None, None, None, 0
         for p in procs:
             self._close_stdin(p)
         for t in tasks:

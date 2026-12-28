@@ -58,7 +58,8 @@ def run_cmd(
 ) -> subprocess.CompletedProcess[str]:
     if (ctx := CALL_CTX.get()) is not None:
         return ctx.run_cmd(argv, check=check, capture_output=capture_output)
-    return subprocess.run(argv, check=check, capture_output=capture_output, text=capture_output)
+    kw = ({"check": True} if check else {}) | ({"capture_output": True, "text": True} if capture_output else {})
+    return subprocess.run(argv, **kw)
 
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
@@ -414,8 +415,7 @@ def task(ask: str, brief: str, **kw: Any) -> None:
     """
     if kw["at"] is not None and (bad := [f"--{k}" for k in ("eta", "after", "priority") if kw[k] not in (None, ())]):
         raise click.UsageError(f"--at and {', '.join(bad)} cannot be combined: a check-back is not running work")
-    eta = kw.pop("eta")
-    kw["needs"], kw["after"] = ({"eta": eta} if eta is not None else None), list(kw["after"]) or None
+    kw["needs"], kw["after"] = ({"eta": eta} if (eta := kw.pop("eta")) is not None else None), list(kw["after"]) or None
     if kw["role"] == "implement" and kw["repo"] is None:
         raise click.UsageError("--role implement needs --repo")
     brief = click.get_text_stream("stdin").read() if brief == "-" else brief
@@ -706,7 +706,10 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
 def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
     """Print waiting work, or one subject as JSON."""
-    echo_read("show", subject, {"list": listed, "json": raw, "full": full})
+    if subject or listed or raw:
+        send("show", subject, list=listed, **({"json": True} if raw else {}))
+    else:
+        echo_read("show", "", {"full": full})
 
 
 @main.command()
