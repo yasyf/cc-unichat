@@ -30,7 +30,7 @@ from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
 from .log import Log, StateError
-from .run import WATCHER, remember_secrets, replay_remembering_sent
+from .run import PI_HOST, WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
 from .sim.live import prefix_tokens, run, unready
@@ -257,6 +257,7 @@ async def serve() -> None:
         pre.cancel()
         await asyncio.gather(pre, return_exceptions=True)
         await WATCHER.close()
+        await PI_HOST.close()
 
 
 @main.command()

@@ -110,7 +110,7 @@ help = "a mechanical remote task, such as opening a branch's PR"
 
 [role.implement]
 pushes = true
-model = "pi:neon"
+model = "pi:google/gemini-4-neon"
 effort = "high"
 host = "remote"
 help = "code on a remote machine, pushed to a branch"
@@ -172,7 +172,6 @@ fable = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.
 opus = { input_tokens = 4.0, output_tokens = 20.0, cache_read_input_tokens = 0.2, ephemeral_5m_input_tokens = 5.0, ephemeral_1h_input_tokens = 8.0 }
 sonnet = { input_tokens = 2.0, output_tokens = 10.0, cache_read_input_tokens = 0.1, ephemeral_5m_input_tokens = 2.5, ephemeral_1h_input_tokens = 4.0 }
 haiku = { input_tokens = 0.1, output_tokens = 0.5, cache_read_input_tokens = 0.01, ephemeral_5m_input_tokens = 0.125, ephemeral_1h_input_tokens = 0.2 }
-gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0.15, ephemeral_5m_input_tokens = 0.0, ephemeral_1h_input_tokens = 0.0 }
 "gpt-6.2-sol" = { input_tokens = 2.0, output_tokens = 10.0, cache_read_input_tokens = 0.1, cache_write_input_tokens = 2.5 }
 "gpt-6.2-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
 "gpt-6.3-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
@@ -191,10 +190,3 @@ exposure = "direct"
 [pi.env]
 PI_CC_PERMISSION_MODE = "bypassPermissions"
 PI_SKIP_VERSION_CHECK = "1"
-
-[pi.aliases]
-fable = "anthropic/claude-fable-5-2"
-opus = "anthropic/claude-opus-5-6"
-sonnet = "anthropic/claude-sonnet-5-6"
-haiku = "anthropic/claude-haiku-5-5"
-neon = "google/gemini-4-neon"

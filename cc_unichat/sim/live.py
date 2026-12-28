@@ -8,13 +8,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from .. import changes, config, pi, picture
+from .. import changes, config, picture
 from ..daemon import Daemon
 from ..effects import EXECUTORS
 from ..judge import QUESTIONS, Pick, Yes, answer, sonnet
 from ..log import Log
 from ..model import OWNER, Ask, Decision, Event, Lane, State, Subject
 from ..reduce import reduce
+from ..run import PI_HOST
 from ..speak import prefix
 from ..web import Web
 from . import Scenario, play
@@ -154,7 +155,7 @@ async def fronted(case: Mapping[str, Any]) -> list[str]:
                 try:
                     trace = await play(front, home, {kind: EXECUTORS[kind] for kind in REAL})
                 finally:
-                    await pi.terminate_residents(home)
+                    await PI_HOST.close()
     return grade(front, trace) + ["page"] * bool(case.get("page") and "page" not in [e.kind for e in trace.events])
 
 

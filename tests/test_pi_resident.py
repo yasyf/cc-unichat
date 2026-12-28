@@ -1,27 +1,26 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import os
 import select
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, config, effects, hosts, pi, reduce, run, spend
+from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State
+from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
 from tests.test_run import ticking
 
 
@@ -38,11 +37,10 @@ def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 FAKE_PI = r"""
-import json, os, pathlib, queue, select, signal, socket, subprocess, sys, threading, time, uuid
-from datetime import UTC, datetime
+import json, os, pathlib, queue, signal, subprocess, sys, threading, time, uuid
 
 args = sys.argv[1:]
-mode_arg = sess_dir = sess_id = model_arg = think_arg = sys_prompt_arg = None
+mode_arg = sess_dir = sess_id = resume_arg = model_arg = think_arg = sys_prompt_arg = None
 exts = []
 i = 0
 while i < len(args):
@@ -56,6 +54,8 @@ while i < len(args):
         sess_dir, i = pathlib.Path(args[i + 1]), i + 2
     elif a == "--session-id" and i + 1 < len(args):
         sess_id, i = args[i + 1], i + 2
+    elif a == "--session" and i + 1 < len(args):
+        resume_arg, i = args[i + 1], i + 2
     elif a == "--model" and i + 1 < len(args):
         model_arg, i = args[i + 1], i + 2
     elif a == "--thinking" and i + 1 < len(args):
@@ -72,8 +72,8 @@ out_lock = threading.Lock()
 
 def emit(obj):
     with out_lock:
-        sys.stdout.write(json.dumps(obj) + "\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
 
 def record(item):
     with log_file.open("a") as f:
@@ -101,26 +101,10 @@ if os.environ.get("FAKE_PI_EXIT_EARLY"):
     sys.stderr.flush()
     sys.exit(int(os.environ["FAKE_PI_EXIT_EARLY"]))
 
-if mode_arg == "json":
-    prompt = sys.stdin.read()
-    sid = sess_id or str(uuid.uuid4())
-    emit({"type": "session", "id": sid})
-    emit({"type": "agent_start"})
-    emit({
-        "type": "message_end",
-        "message": {
-            "role": "assistant", "model": model_arg or "claude-haiku-5-5", "responseId": "oneshot-1",
-            "stopReason": "stop",
-            "content": [{"type": "text", "text": f"oneshot ok exts={','.join(exts)} len={len(prompt)}"}],
-            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0},
-        },
-    })
-    emit({"type": "agent_end"})
-    emit({"type": "agent_settled", "aborted": False})
-    sys.exit(0)
-
-reg_dir = pathlib.Path(os.environ["AGENT_CORE_SESSIONS_DIR"])
-reg_dir.mkdir(parents=True, exist_ok=True)
+if mode_arg != "rpc":
+    sys.stderr.write(f"expected rpc mode, got {mode_arg}\n")
+    sys.stderr.flush()
+    sys.exit(2)
 
 def write_gate(name, text):
     tmp = gate_dir / f".{name}.tmp"
@@ -134,8 +118,17 @@ if boot_tag := os.environ.get("FAKE_PI_HOLD_BOOT"):
 
 sess_dir = sess_dir or pathlib.Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR", "."))
 sess_dir.mkdir(parents=True, exist_ok=True)
-sid = sess_id or str(uuid.uuid4())
-existing = sorted(sess_dir.glob(f"*_{sid}.jsonl"))
+if resume_arg:
+    p = pathlib.Path(resume_arg)
+    if p.is_file():
+        sess_file = p
+        sid = json.loads(sess_file.read_text().splitlines()[0])["id"]
+        existing = [sess_file]
+    else:
+        sid, existing = str(uuid.uuid4()), []
+else:
+    sid = sess_id or str(uuid.uuid4())
+    existing = sorted(sess_dir.glob(f"*_{sid}.jsonl"))
 resumed = bool(existing)
 history = []
 if existing:
@@ -151,168 +144,168 @@ if sys_prompt_arg:
     sp = pathlib.Path(sys_prompt_arg)
     sys_text = sp.read_text() if sp.is_file() else sys_prompt_arg
 
-def pid_started_ms():
-    out = subprocess.run(
-        ["ps", "-o", "lstart=", "-p", str(os.getpid())],
-        capture_output=True, text=True, env=os.environ | {"LC_ALL": "C"}, timeout=5,
-    )
-    if out.returncode == 0 and (raw := out.stdout.strip()):
-        dt = datetime.strptime(" ".join(raw.split()), "%a %b %d %H:%M:%S %Y").astimezone(UTC)
-        return int(dt.timestamp() * 1000)
-    return int(time.time() * 1000)
-
-sock_path = reg_dir / f"{sid[:8]}.s"
-if sock_path.exists():
-    sock_path.unlink()
-reg_path = reg_dir / f"{sid}.json"
-started_ms = pid_started_ms()
-
 state_lock = threading.Lock()
-idle = True
+busy = False
 aborted = False
-seen_keys = set()
+ignore_abort = False
 turn_q = queue.Queue()
-mid_q = []
+steering_q = []
+followup_q = []
+idle_ev = threading.Event()
+idle_ev.set()
 stop_ev = threading.Event()
 fail_seqs = {int(x) for x in os.environ.get("FAKE_PI_FAIL_SEQS", "").split(",") if x.strip().isdigit()}
+
 def current_fail_seqs():
     p = gate_dir / "fail_seqs.txt"
     extra = {int(x) for x in p.read_text().split(",") if x.strip().isdigit()} if p.is_file() else set()
     return fail_seqs | extra
-drop_steers = bool(os.environ.get("FAKE_PI_DROP_STEERS"))
 
-def write_reg(status):
-    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    entry = {
-        "v": 1, "id": sid, "harness": "pi", "pid": os.getpid(), "pid_started_ms": started_ms,
-        "cwd": os.getcwd(), "session_file": str(sess_file), "deliver_socket": str(sock_path),
-        "started_at": now, "updated_at": now, "status": status,
-    }
-    tmp = reg_dir / f".{sid}.tmp"
-    tmp.write_text(json.dumps(entry) + "\n")
-    os.replace(tmp, reg_path)
+def flagged(name):
+    p = gate_dir / name
+    return {x.strip() for x in p.read_text().splitlines() if x.strip()} if p.is_file() else set()
+
+drop_steers = bool(os.environ.get("FAKE_PI_DROP_STEERS"))
 
 def cleanup(*_):
     stop_ev.set()
-    try:
-        reg_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-    try:
-        sock_path.unlink(missing_ok=True)
-    except OSError:
-        pass
     os._exit(0)
 
 signal.signal(signal.SIGTERM, cleanup)
 signal.signal(signal.SIGINT, cleanup)
 
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(str(sock_path))
-os.chmod(sock_path, 0o600)
-srv.listen(32)
-srv.settimeout(0.05)
-
-def handle_conn(conn):
-    global idle
+def msg_seq(text):
     try:
-        buf = bytearray()
-        while b"\n" not in buf:
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-        line = bytes(buf.split(b"\n", 1)[0]).removesuffix(b"\r")
-        if not line:
-            return
-        req = json.loads(line)
-        t = req.get("type")
-        if t == "health.ping":
-            with state_lock:
-                cur_idle = idle
-            resp = {"v": 1, "type": "health.ok", "id": req.get("id"), "ok": True, "session_id": sid, "idle": cur_idle}
-        elif t == "message.deliver":
-            key = (req.get("source"), req.get("subject_id"), req.get("seq"))
-            seq_no = req.get("seq")
-            if seq_no in current_fail_seqs():
-                record({"pid": os.getpid(), "sid": sid, "op": "deliver_fail", "subject_id": req.get("subject_id"), "seq": seq_no})
-                resp = {"v": 1, "type": "message.ack", "id": req.get("id"), "ok": False, "error": f"injected fail {seq_no}"}
-            else:
-                with state_lock:
-                    dup = key in seen_keys
-                    cur_idle = idle
-                    if not dup:
-                        seen_keys.add(key)
-                        if cur_idle:
-                            idle = False
-                            turn_q.put(req)
-                            write_reg("busy")
-                        else:
-                            mid_q.append(req)
-                record({"pid": os.getpid(), "sid": sid, "op": "deliver", "dup": dup, "idle": cur_idle, "subject_id": req.get("subject_id"), "seq": seq_no, "deliver_as": req.get("deliver_as"), "len": len(req.get("content", ""))})
-                resp = {"v": 1, "type": "message.ack", "id": req.get("id"), "ok": True, "session_id": sid, "idle": cur_idle, "delivered_as": req.get("deliver_as"), "duplicate": dup}
-                if "BIG_ACK" in req.get("content", ""):
-                    resp["pad"] = "A" * 70000
-        else:
-            resp = {"v": 1, "type": "error", "ok": False, "error": f"unknown {t}"}
-        conn.sendall(json.dumps(resp).encode("utf-8") + b"\n")
-    finally:
-        conn.close()
+        evs = json.loads(text).get("events") or []
+        return evs[0].get("seq") if evs and isinstance(evs[0], dict) else None
+    except Exception:
+        return None
 
-def sock_loop():
-    while not stop_ev.is_set():
-        try:
-            conn, _ = srv.accept()
-        except TimeoutError:
-            continue
-        except OSError:
-            break
-        threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+def prompt_text(msg):
+    try:
+        doc = json.loads(msg)
+        evs, proj = doc.get("events") or [], doc.get("projection") or {}
+        return json.dumps(evs) if evs else str((proj.get("subject") or {}).get("brief") or proj.get("brief") or "")
+    except Exception:
+        return msg
 
 def stdin_loop():
-    global aborted
+    global busy, aborted, ignore_abort
+    buf = bytearray()
     while not stop_ev.is_set():
-        r, _, _ = select.select([sys.stdin], [], [], 0.02)
-        if not r:
-            continue
-        line = sys.stdin.readline()
-        if not line:
-            cleanup()
-        try:
-            cmd = json.loads(line)
-        except Exception:
-            continue
-        if cmd.get("type") == "abort":
-            with state_lock:
-                aborted = True
-            emit({"type": "response", "command": "abort", "id": cmd.get("id"), "success": True})
+        chunk = os.read(0, 65536)
+        if not chunk:
+            stop_ev.set()
+            return
+        buf.extend(chunk)
+        while (nl := buf.find(b"\n")) != -1:
+            raw = bytes(buf[:nl]).removesuffix(b"\r")
+            del buf[: nl + 1]
+            if not raw:
+                continue
+            cmd = json.loads(raw)
+            cid, ctype = cmd.get("id"), cmd.get("type")
+            if ctype in flagged("hang_cmds.txt"):
+                continue
+            if ctype in flagged("fail_cmds.txt"):
+                emit({"id": cid, "type": "response", "command": ctype, "success": False, "error": f"{ctype} failed"})
+                continue
+            if ctype == "get_state":
+                with state_lock:
+                    data = {
+                        "isStreaming": busy,
+                        "isCompacting": False,
+                        "sessionId": sid,
+                        "sessionFile": str(sess_file),
+                        "pendingMessageCount": len(steering_q) + len(followup_q),
+                    }
+                emit({"id": cid, "type": "response", "command": "get_state", "success": True, "data": data})
+            elif ctype == "clear_queue":
+                with state_lock:
+                    st, fu = list(steering_q), list(followup_q)
+                    steering_q.clear()
+                    followup_q.clear()
+                emit({"type": "queue_update", "steering": [], "followUp": []})
+                emit({
+                    "id": cid, "type": "response", "command": "clear_queue",
+                    "success": True, "data": {"steering": st, "followUp": fu},
+                })
+            elif ctype == "abort":
+                with state_lock:
+                    if ignore_abort:
+                        emit({"id": cid, "type": "response", "command": "abort", "success": True})
+                        continue
+                    aborted = True
+                idle_ev.wait(timeout=5.0)
+                emit({"id": cid, "type": "response", "command": "abort", "success": True})
+            elif ctype == "prompt":
+                msg = cmd.get("message", "")
+                pt = prompt_text(msg)
+                if "REJECT_PROMPT" in pt:
+                    err = {"id": cid, "type": "response", "command": "prompt", "success": False}
+                    emit(err | {"error": "rejected by pi"})
+                    continue
+                if "HANDLED_PROMPT" in pt:
+                    emit({
+                        "id": cid, "type": "response", "command": "prompt",
+                        "success": True, "data": {"disposition": "handled"},
+                    })
+                    continue
+                with state_lock:
+                    if busy:
+                        err = {"id": cid, "type": "response", "command": "prompt", "success": False}
+                        emit(err | {"error": "already streaming"})
+                        continue
+                    busy = True
+                    ignore_abort = "IGNORE_ABORT" in msg
+                    idle_ev.clear()
+                turn_q.put(msg)
+                resp = {
+                    "id": cid, "type": "response", "command": "prompt",
+                    "success": True, "data": {"disposition": "started"},
+                }
+                if "BIG_ACK" in msg:
+                    resp["pad"] = "A" * 70000
+                emit(resp)
+            elif ctype in ("steer", "follow_up"):
+                msg = cmd.get("message", "")
+                seq_no = msg_seq(msg)
+                if seq_no in current_fail_seqs():
+                    record({"pid": os.getpid(), "sid": sid, "op": "rpc_fail", "cmd": ctype, "seq": seq_no})
+                    err = {"id": cid, "type": "response", "command": ctype, "success": False}
+                    emit(err | {"error": f"injected fail {seq_no}"})
+                    continue
+                with state_lock:
+                    (steering_q if ctype == "steer" else followup_q).append(msg)
+                    st, fu = list(steering_q), list(followup_q)
+                record({"pid": os.getpid(), "sid": sid, "op": ctype, "seq": seq_no, "len": len(msg)})
+                emit({"type": "queue_update", "steering": st, "followUp": fu})
+                emit({
+                    "id": cid, "type": "response", "command": ctype,
+                    "success": True, "data": {"disposition": "queued"},
+                })
 
-threading.Thread(target=sock_loop, daemon=True).start()
-threading.Thread(target=stdin_loop, daemon=True).start()
-write_reg("idle")
+reader = threading.Thread(target=stdin_loop, daemon=True)
+reader.start()
 
 turn_no = len(history)
 while not stop_ev.is_set():
     try:
-        req = turn_q.get(timeout=0.02)
+        msg = turn_q.get(timeout=0.02)
     except queue.Empty:
         continue
-    msg = req.get("content", "")
     with state_lock:
         aborted = False
     turn_no += 1
-    run_id = pathlib.Path(os.environ["CCU_RUN_FILE"]).read_text().strip() if os.environ.get("CCU_RUN_FILE") and pathlib.Path(os.environ["CCU_RUN_FILE"]).is_file() else ""
-    record({"pid": os.getpid(), "sid": sid, "op": "turn", "run": run_id, "resumed": resumed, "history": len(history), "model": model_arg, "thinking": think_arg, "len": len(msg)})
+    rf = pathlib.Path(os.environ["CCU_RUN_FILE"]) if os.environ.get("CCU_RUN_FILE") else None
+    run_id = rf.read_text().strip() if rf and rf.is_file() else os.environ.get("CCU_RUN", "")
+    record({
+        "pid": os.getpid(), "sid": sid, "op": "turn", "run": run_id, "resumed": resumed,
+        "history": len(history), "model": model_arg, "thinking": think_arg, "len": len(msg),
+    })
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
-    emit({
-        "type": "message_end",
-        "message": {
-            "role": "custom", "customType": "cc-channel:ccu",
-            "details": {"source": req.get("source"), "subject_id": req.get("subject_id"), "seq": req.get("seq"), "meta": req.get("meta") or {}},
-            "content": msg,
-        },
-    })
+    emit({"type": "message_end", "message": {"role": "user", "content": msg}})
     call_id = f"tc-{turn_no}"
     emit({
         "type": "message_end",
@@ -323,53 +316,53 @@ while not stop_ev.is_set():
                 {"type": "text", "text": f"working turn {turn_no}"},
                 {"type": "toolCall", "id": call_id, "name": "bash", "arguments": {"command": f"echo turn-{turn_no}"}},
             ],
-            "usage": {"input": 100, "output": 20, "cacheRead": 500 if history else 0, "cacheWrite": 0 if history else 300},
+            "usage": {
+                "input": 100, "output": 20, "cacheRead": 500 if history else 0, "cacheWrite": 0 if history else 300,
+                "cost": {"input": 0.001, "output": 0.002, "cacheRead": 0.0005, "cacheWrite": 0.0003, "total": 0.0038},
+            },
         },
     })
     emit({
         "type": "message_end",
-        "message": {"role": "toolResult", "toolCallId": call_id, "isError": False, "content": [{"type": "text", "text": f"turn-{turn_no}"}]},
+        "message": {
+            "role": "toolResult", "toolCallId": call_id, "isError": False,
+            "content": [{"type": "text", "text": f"turn-{turn_no}"}],
+        },
     })
+    if "COMMIT:" in msg:
+        pathlib.Path("work.txt").write_text("committed\n")
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "work.txt"], check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"], check=True)
     consumed_steers = []
     if "HOLD:" in msg:
         tag = msg.split("HOLD:", 1)[1].split()[0].strip('",}]')
         write_gate(f"{tag}.ready", str(os.getpid()))
-        while not (gate_dir / f"{tag}.go").exists() and not aborted:
+        while not (gate_dir / f"{tag}.go").exists() and not aborted and not stop_ev.is_set():
             if not drop_steers and "DROP_STEER" not in msg:
                 with state_lock:
-                    batch, mid_q[:] = list(mid_q), []
+                    batch = list(steering_q) + list(followup_q)
+                    steering_q.clear()
+                    followup_q.clear()
                 for m in batch:
                     consumed_steers.append(m)
-                    emit({
-                        "type": "message_end",
-                        "message": {
-                            "role": "custom", "customType": "cc-channel:ccu",
-                            "details": {"source": m.get("source"), "subject_id": m.get("subject_id"), "seq": m.get("seq"), "meta": m.get("meta") or {}},
-                            "content": m.get("content", ""),
-                        },
-                    })
+                    emit({"type": "message_end", "message": {"role": "user", "content": m}})
             time.sleep(0.005)
     if "CRASH:" in msg and not resumed:
         tag = msg.split("CRASH:", 1)[1].split()[0].strip('",}]')
         write_gate(f"{tag}.ready", str(os.getpid()))
-        while not (gate_dir / f"{tag}.go").exists():
+        while not (gate_dir / f"{tag}.go").exists() and not stop_ev.is_set():
             time.sleep(0.005)
     with state_lock:
         was_aborted = aborted
         if not drop_steers and "DROP_STEER" not in msg:
-            batch, mid_q[:] = list(mid_q), []
+            batch = list(steering_q) + list(followup_q)
+            steering_q.clear()
+            followup_q.clear()
         else:
-            batch, mid_q[:] = [], []
+            batch = []
     for m in batch:
         consumed_steers.append(m)
-        emit({
-            "type": "message_end",
-            "message": {
-                "role": "custom", "customType": "cc-channel:ccu",
-                "details": {"source": m.get("source"), "subject_id": m.get("subject_id"), "seq": m.get("seq"), "meta": m.get("meta") or {}},
-                "content": m.get("content", ""),
-            },
-        })
+        emit({"type": "message_end", "message": {"role": "user", "content": m}})
     if was_aborted:
         emit({"type": "agent_end"})
         emit({"type": "agent_settled", "aborted": True})
@@ -382,21 +375,29 @@ while not stop_ev.is_set():
             extra += f" model={model_arg} think={think_arg} rules={sys_text[:40]}"
         if "ECHO_LEN" in msg:
             extra += f" len={len(msg)}"
+        if "ECHO_HEAD" in msg:
+            out = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+            extra += f" head={out.stdout.strip()}"
+        reply = f"done turn {turn_no} resumed={resumed} hist={len(history)}{extra}"
         emit({
             "type": "message_end",
             "message": {
                 "role": "assistant", "model": model_arg or "claude-haiku-5-5", "responseId": f"resp-{turn_no}-b",
                 "stopReason": "stop",
-                "content": [{"type": "text", "text": f"done turn {turn_no} resumed={resumed} hist={len(history)}{extra}"}],
-                "usage": {"input": 50, "output": 30, "cacheRead": 600, "cacheWrite": 0},
+                "content": [{"type": "text", "text": reply}],
+                "usage": {
+                    "input": 50, "output": 30, "cacheRead": 600, "cacheWrite": 0,
+                    "cost": {"input": 0.0005, "output": 0.003, "cacheRead": 0.0006, "cacheWrite": 0.0, "total": 0.0041},
+                },
             },
         })
         emit({"type": "turn_end"})
         emit({"type": "agent_end"})
         emit({"type": "agent_settled", "aborted": False})
     with state_lock:
-        idle = True
-        write_reg("idle")
+        busy = False
+        idle_ev.set()
+sys.exit(0)
 """
 
 
@@ -435,7 +436,6 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(cli, "HOME", home)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    monkeypatch.setenv("AGENT_CORE_SESSIONS_DIR", str(reg_dir))
     monkeypatch.setenv("AGENT_CORE_TOOLS_DIR", str(tmp_path / "tools"))
     monkeypatch.delenv("AGENT_CORE_TOOL_SOCKETS", raising=False)
     monkeypatch.setenv("FAKE_PI_LOG", str(log_file))
@@ -475,23 +475,21 @@ async def cleanup_daemon(d: Daemon, home: Path, lane_id: str = "lane-pi") -> Non
         d.timer.cancel()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
-    meta = pi.read_meta(home, lane_id)
-    reg = pi.read_registry(meta.get("session")) if meta.get("session") else None
-    await pi.terminate_resident(reg, meta)
+    await run.PI_HOST.close()
     d.log.db.close()
 
 
 def test_translator_steps_pricing_and_scoped_spend(tmp_path: Path) -> None:
     stream = tmp_path / "run-1.jsonl"
     lines = [
-        {"type": "ccu.start", "driver": "pi", "host": "local", "model": "claude-haiku-5-5", "session": "sid-1"},
+        {"type": "ccu.start", "driver": "pi", "host": "local", "model": "custom-model-x", "session": "sid-1"},
         {"type": "session", "id": "sid-1"},
         {"type": "agent_start"},
         {
             "type": "message_end",
             "message": {
                 "role": "assistant",
-                "model": "claude-haiku-5-5",
+                "model": "custom-model-x",
                 "responseId": "m1",
                 "stopReason": "toolUse",
                 "content": [
@@ -504,7 +502,19 @@ def test_translator_steps_pricing_and_scoped_spend(tmp_path: Path) -> None:
                     },
                     {"type": "toolCall", "id": "c2", "name": "mcp__ccu__show", "arguments": {"subject": "lane-pi"}},
                 ],
-                "usage": {"input": 1000, "output": 200, "cacheRead": 5000, "cacheWrite": 400, "cacheWrite1h": 100},
+                "usage": {
+                    "input": 1000,
+                    "output": 200,
+                    "cacheRead": 5000,
+                    "cacheWrite": 400,
+                    "cost": {
+                        "input": 0.005,
+                        "output": 0.004,
+                        "cacheRead": 0.002,
+                        "cacheWrite": 0.0013,
+                        "total": 0.0123,
+                    },
+                },
             },
         },
         {
@@ -517,14 +527,27 @@ def test_translator_steps_pricing_and_scoped_spend(tmp_path: Path) -> None:
             },
         },
         {
+            "type": "compaction_end",
+            "reason": "threshold",
+            "result": {
+                "usage": {"input": 300, "output": 50, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.0012}}
+            },
+        },
+        {
             "type": "message_end",
             "message": {
                 "role": "assistant",
-                "model": "claude-haiku-5-5",
+                "model": "custom-model-x",
                 "responseId": "m2",
                 "stopReason": "stop",
                 "content": [{"type": "text", "text": "all set"}],
-                "usage": {"input": 200, "output": 100, "cacheRead": 6000, "cacheWrite": 0},
+                "usage": {
+                    "input": 200,
+                    "output": 100,
+                    "cacheRead": 6000,
+                    "cacheWrite": 0,
+                    "cost": {"input": 0.001, "output": 0.002, "cacheRead": 0.0015, "cacheWrite": 0.0, "total": 0.0045},
+                },
             },
         },
         {"type": "agent_settled", "aborted": False},
@@ -542,18 +565,10 @@ def test_translator_steps_pricing_and_scoped_spend(tmp_path: Path) -> None:
     assert data["session"] == "sid-1"
     assert data["scoped"] is True
     assert data["result"] == "all set"
-    p_haiku = hosts.PROFILES["prices"]["haiku"]
-    want_usd = (
-        1200 * p_haiku["input_tokens"]
-        + 300 * p_haiku["output_tokens"]
-        + 11000 * p_haiku["cache_read_input_tokens"]
-        + 300 * p_haiku["ephemeral_5m_input_tokens"]
-        + 100 * p_haiku["ephemeral_1h_input_tokens"]
-    ) / 1e6
-    assert data["dollars"] == pytest.approx(want_usd)
-    assert data["tokens"]["claude-haiku-5-5/input"] == 1200
-    assert data["tokens"]["claude-haiku-5-5/output"] == 300
-    assert data["tokens"]["claude-haiku-5-5/cache_read"] == 11000
+    assert data["dollars"] == pytest.approx(0.0123 + 0.0012 + 0.0045)
+    assert data["tokens"]["custom-model-x/input"] == 1500
+    assert data["tokens"]["custom-model-x/output"] == 350
+    assert data["tokens"]["custom-model-x/cache_read"] == 11000
     assert data["context"] == 6200
 
     tr_err = pi.Translator("claude-haiku-5-5")
@@ -568,54 +583,11 @@ def test_translator_steps_pricing_and_scoped_spend(tmp_path: Path) -> None:
     res_err = tr_err.translate({"type": "agent_settled", "aborted": False})
     assert res_err["is_error"] is True and res_err["subtype"] == "error" and res_err["result"] == "boom"
 
-    sig = inspect.signature(pi.pi_argv)
-    for removed in ("builtin_tools", "tools", "binary", "flags", "extensions"):
-        assert removed not in sig.parameters
-
     got_steps = run.steps(stream)["steps"]
     tools = [s["tool"] for s in got_steps]
     assert "Edit" in tools and "ccu: show" in tools
     edit_step = next(s for s in got_steps if s["tool"] == "Edit")
     assert edit_step["ok"] is True and "- x = 1" in edit_step["input"] and "+ x = 2" in edit_step["input"]
-
-
-def test_agent_core_registry_and_liveness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reg_dir = tmp_path / "sessions"
-    reg_dir.mkdir()
-    monkeypatch.setenv("AGENT_CORE_SESSIONS_DIR", str(reg_dir))
-    assert pi.sessions_dir() == reg_dir
-
-    sock_path = tmp_path / "deliver.sock"
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(sock_path))
-    srv.listen(1)
-    try:
-        entry = {
-            "v": 1,
-            "id": "sess-abc",
-            "harness": "pi",
-            "pid": os.getpid(),
-            "pid_started_ms": pi.pid_started_ms(os.getpid()),
-            "cwd": str(tmp_path),
-            "session_file": str(tmp_path / "sess.jsonl"),
-            "deliver_socket": str(sock_path),
-            "status": "idle",
-        }
-        p = pi.registry_path("sess-abc")
-        pi.write_atomic(p, json.dumps(entry) + "\n", mode=0o600)
-        assert stat.S_IMODE(p.stat().st_mode) == 0o600
-        assert pi.read_registry("sess-abc") == entry
-        assert pi.entry_alive(entry) is True
-        assert pi.entry_alive(entry | {"pid": 999999}) is False
-        pi.remove_stale_registry("sess-abc")
-        assert pi.read_registry("sess-abc") == entry
-        pi.write_atomic(p, json.dumps(entry | {"pid": 999999}) + "\n", mode=0o600)
-        pi.remove_stale_registry("sess-abc")
-        assert pi.read_registry("sess-abc") is None
-        assert sock_path.exists()
-    finally:
-        srv.close()
-        sock_path.unlink(missing_ok=True)
 
 
 def test_defect_01_replay_independent_of_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -677,17 +649,17 @@ def test_defect_03_contiguous_read_prefix_only() -> None:
     assert any(e.kind == "run.start" and e.data["run"] == r2_id and e.data["events"] == [6] for e in effs)
 
 
-def test_defect_12_pi_lane_model_only_overrides_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_defect_12_pi_lane_model_only_overrides_owner() -> None:
     prof = {"model": "opus", "effort": "high", "host": "local"}
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "aliases": {"fast": "acme/model-1"}})
-    assert pi.is_pi("owner", prof, "pi:fast") is True
-    assert pi.is_resident("owner", prof, "pi:fast") is True
-    assert pi.resolve_model("owner", prof, "pi:fast") == ("acme", "model-1")
+    assert pi.is_pi("owner", prof, "pi:acme/model-1") is True
+    assert pi.is_resident("owner", prof, "pi:acme/model-1") is True
+    assert pi.resolve_model("owner", prof, "pi:acme/model-1") == ("acme", "model-1")
     assert pi.resolve_model("owner", prof, "pi:claude-sonnet-5-6") == ("anthropic", "claude-sonnet-5-6")
+    assert pi.resolve_model("owner", prof, "pi:neon") == (None, "neon")
 
     for role in ("find", "operator", "research", "review", "side"):
-        assert pi.is_pi(role, prof, "pi:fast") is False
-        assert pi.is_resident(role, prof, "pi:fast") is False
+        assert pi.is_pi(role, prof, "pi:acme/model-1") is False
+        assert pi.is_resident(role, prof, "pi:acme/model-1") is False
 
 
 def test_busy_claude_lane_still_forks_side() -> None:
@@ -739,8 +711,10 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
         assert r1.pid == ready1 and r1.driver == pi.DRIVER
         sid1 = r1.session
         assert sid1 is not None
-        reg = pi.read_registry(sid1)
-        assert reg is not None and reg["status"] == "busy" and reg["pid"] == ready1
+        proc1 = run.PI_HOST.resident(lane_id)
+        assert proc1 is not None and proc1.pid == ready1
+        st1 = await proc1.state()
+        assert st1 is not None and st1["isStreaming"] is True
 
         d.submit("owner.said", "C1/100.0", {"text": "mid-run steer", "channel": "C1"})
         await wait_until(lambda: d.state[r1.id].read >= 1)
@@ -749,7 +723,7 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
         (gate_dir / "run1.go").write_text("go")
         await wait_until(lambda: not d.state[r1.id].open and d.state[lane_id].run is None)
         assert d.state[r1.id].outcome == "ok"
-        assert d.state[r1.id].dollars > 0
+        assert d.state[r1.id].dollars == pytest.approx(0.0079)
         assert "steered=1" in (d.state[r1.id].result or "")
         assert d.state[lane_id].session == sid1
 
@@ -757,7 +731,7 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
         r2 = await wait_until(
             lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
         )
-        assert r2.outcome == "ok" and r2.pid == r1.pid and r2.session == sid1 and r2.dollars > 0
+        assert r2.outcome == "ok" and r2.pid == r1.pid and r2.session == sid1 and r2.dollars == pytest.approx(0.0079)
         assert "hist=2" in (r2.result or "")
         assert len(run.steps(Path(r1.stream))["steps"]) >= 2
         assert len(run.steps(Path(r2.stream))["steps"]) >= 2
@@ -784,7 +758,7 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
         )
         assert d.state[r3.id].outcome == "lost"
         assert d.state[r3.id].session == sid1
-        assert d.state[r3.id].dollars > 0
+        assert d.state[r3.id].dollars == pytest.approx(0.0038)
         assert d.state[r3.id].tokens.get("claude-haiku-5-5/input", 0) == 100
         assert r4.outcome == "ok" and r4.pid != crash_pid and r4.session == sid1
         assert "resumed=True" in (r4.result or "")
@@ -796,6 +770,8 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
             d.timer.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        await run.PI_HOST.close()
+        assert not run.living(r4.pid)
         d.log.db.close()
         d2 = make_test_daemon(home)
         d = d2
@@ -811,10 +787,10 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
                 None,
             )
         )
-        assert r5.outcome == "ok" and r5.pid == r4.pid and r5.session == sid1
+        assert r5.outcome == "ok" and r5.pid != r4.pid and r5.session == sid1 and "resumed=True" in (r5.result or "")
 
         d2.submit("lane.stopped", lane_id, {"why": "test complete"})
-        await wait_until(lambda: pi.read_registry(sid1) is None and not pi.pid_alive(r4.pid))
+        await wait_until(lambda: run.PI_HOST.resident(lane_id) is None and not run.living(r5.pid))
         assert d2.state[lane_id].session is None
     finally:
         await cleanup_daemon(d, home, lane_id)
@@ -839,9 +815,7 @@ async def test_defect_02_acked_unconsumed_steer_starts_new_prompt(
         await wait_until(
             lambda: (
                 log_file.is_file()
-                and any(
-                    json.loads(ln).get("subject_id") == f"{r1.id}:inbox" for ln in log_file.read_text().splitlines()
-                )
+                and any(json.loads(ln).get("op") == "steer" for ln in log_file.read_text().splitlines())
             )
         )
         (gate_dir / "drop1.go").write_text("go")
@@ -873,27 +847,13 @@ async def test_defect_04_replay_steer_dedup(tmp_path: Path, monkeypatch: pytest.
 
         d.submit("owner.said", "C1/300.0", {"text": "steer once", "channel": "C1"})
         await wait_until(lambda: d.state[r1.id].read >= 1)
-        inbox_seq = d.state[r1.id].inbox[0]
-
-        reg = pi.read_registry(r1.session)
-        assert reg is not None
-        dup_ack = await pi.deliver_message(
-            reg["deliver_socket"],
-            session_id=str(r1.session),
-            subject_id=f"{r1.id}:inbox",
-            seq=inbox_seq,
-            content="replay",
-            deliver_as="steer",
-            event_type="steer",
-        )
-        assert dup_ack.get("ok") is True and dup_ack.get("duplicate") is True
+        await run.steer_run("dup", Effect("run.steer", {"run": r1.id}), d.state)
 
         (gate_dir / "dedup1.go").write_text("go")
         await wait_until(lambda: not d.state[r1.id].open)
         assert "steered=1" in (d.state[r1.id].result or "")
         rows = [json.loads(ln) for ln in log_file.read_text().splitlines()]
-        delivers = [x for x in rows if x.get("op") == "deliver" and x.get("subject_id") == f"{r1.id}:inbox"]
-        assert len(delivers) == 2 and delivers[0]["dup"] is False and delivers[1]["dup"] is True
+        assert len([x for x in rows if x.get("op") == "steer"]) == 1
     finally:
         await cleanup_daemon(d, home, lane_id)
 
@@ -912,14 +872,8 @@ async def test_defect_05_06_idempotent_start_watermark_and_busy_reattach(
         r1 = await wait_until(
             lambda: (r := next((x for x in d.state.of(Run) if x.lane == lane_id), None)) and r.stream and r
         )
-        reg = pi.read_registry(r1.session)
-        assert reg is not None
-        sock_ino = os.stat(reg["deliver_socket"]).st_ino
-
         stream = Path(r1.stream)
-        head = run.header(stream)[0]
-        assert head["read"] == 0
-        assert pi.span_started(stream, r1.id) is True
+        assert run.header(stream)[0]["read"] == 0
 
         d.submit("cci.record", "cci:ccu", {"seq": 1, "to": [lane_id], "text": "arrived later"})
         await wait_until(lambda: d.state[r1.id].read >= 1)
@@ -928,29 +882,7 @@ async def test_defect_05_06_idempotent_start_watermark_and_busy_reattach(
         eff = Effect("run.start", {"run": r1.id, "role": "owner", "about": lane_id, "lane": lane_id, "events": [2]})
         kind, subj, started = await run.start(eff_id, eff, d.state)
         assert (kind, subj) == ("run.started", r1.id)
-        assert started["pid"] == pid1
-        assert started["read"] == 0
-        assert os.stat(reg["deliver_socket"]).st_ino == sock_ino
-
-        stream.unlink()
-        kind2, subj2, started2 = await run.start(eff_id, eff, d.state)
-        assert (kind2, subj2) == ("run.started", r1.id)
-        assert started2["pid"] == pid1
-        assert os.stat(reg["deliver_socket"]).st_ino == sock_ino
-
-        empty_stream = tmp_path / "unaccepted.jsonl"
-        empty_res = tmp_path / "empty_res.jsonl"
-        empty_res.write_text(json.dumps({"type": "session", "id": "s-x"}) + "\n")
-        empty_head = {
-            "type": "ccu.start",
-            "driver": pi.DRIVER,
-            "run": "run-x",
-            "resident": str(empty_res),
-            "offset": 0,
-            "read": 1,
-        }
-        empty_stream.write_text(json.dumps(empty_head) + "\n")
-        assert pi.span_started(empty_stream, "run-x") is False
+        assert started["pid"] == pid1 and started["read"] == 0
 
         (gate_dir / "busy1.go").write_text("go")
         await wait_until(lambda: not d.state[r1.id].open)
@@ -973,8 +905,8 @@ async def test_defect_07_stop_during_first_startup_no_orphan(tmp_path: Path, mon
         boot_pid = await wait_until(lambda: (p := gate_dir / "boot1.boot").is_file() and int(p.read_text()))
 
         d.submit("lane.stopped", lane_id, {"why": "stop during boot"})
-        await wait_until(lambda: not pi.pid_alive(boot_pid) and d.state[lane_id].run is None)
-        assert pi.read_meta(home, lane_id) == {}
+        await wait_until(lambda: not run.living(boot_pid) and d.state[lane_id].run is None)
+        assert run.PI_HOST.resident(lane_id) is None
     finally:
         await cleanup_daemon(d, home, lane_id)
 
@@ -1001,9 +933,9 @@ async def test_defect_08_failed_launch_no_fd_or_process_leak(tmp_path: Path, mon
         runs = [x for x in d.state.of(Run) if x.lane == lane_id]
         assert len(runs) == 2
         assert all(r.outcome == "unstarted" and "injected early boot failure" in (r.result or "") for r in runs)
-        assert pi.read_meta(home, lane_id) == {}
+        assert run.PI_HOST.resident(lane_id) is None
         pi_dir = home / "pi"
-        assert not list(pi_dir.glob("*.in"))
+        assert not list(pi_dir.glob("*.run"))
         assert not list(pi_dir.glob("*.sys.md"))
         if fd_dir.is_dir():
             assert len(list(fd_dir.iterdir())) <= before_fds + 4
@@ -1053,7 +985,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         )
         assert r2.outcome == "ok"
         assert r2.pid != pid1
-        assert not pi.pid_alive(pid1)
+        assert not run.living(pid1)
         assert r2.session == sid1
         assert "model=claude-sonnet-5-5" in (r2.result or "")
         assert "resumed=True" in (r2.result or "")
@@ -1068,7 +1000,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         )
         assert r3.outcome == "ok"
         assert r3.pid != pid2
-        assert not pi.pid_alive(pid2)
+        assert not run.living(pid2)
         assert r3.session == sid1
         assert "think=low" in (r3.result or "")
 
@@ -1084,7 +1016,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         )
         assert r4.outcome == "ok"
         assert r4.pid != pid3
-        assert not pi.pid_alive(pid3)
+        assert not run.living(pid3)
         assert r4.session == sid1
 
         pid4 = r4.pid
@@ -1096,7 +1028,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         )
         assert r5.outcome == "ok"
         assert r5.pid != pid4
-        assert not pi.pid_alive(pid4)
+        assert not run.living(pid4)
         assert r5.session == sid1
     finally:
         await cleanup_daemon(d, home, lane_id)
@@ -1125,7 +1057,7 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
                 and sum(
                     1
                     for ln in log_file.read_text().splitlines()
-                    if (row := json.loads(ln)).get("op") == "deliver_fail" and row.get("seq") == fail_seq
+                    if (row := json.loads(ln)).get("op") == "rpc_fail" and row.get("seq") == fail_seq
                 )
                 >= 2
                 and not ((lk := run.STEERING.get(r1.id)) and lk.locked())
@@ -1139,8 +1071,12 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
         assert d.state[r1.id].read == 0
         assert r2.outcome == "ok"
         assert "hist=2" in (r2.result or "")
-        rows = [json.loads(ln) for ln in log_file.read_text().splitlines() if json.loads(ln).get("op") == "deliver"]
-        assert not any(x.get("subject_id") == f"{r1.id}:inbox" and x.get("seq") == s2.seq for x in rows)
+        rows = [
+            json.loads(ln)
+            for ln in log_file.read_text().splitlines()
+            if json.loads(ln).get("op") in ("steer", "follow_up")
+        ]
+        assert not any(x.get("seq") == s2.seq for x in rows)
     finally:
         await cleanup_daemon(d, home, lane_id)
 
@@ -1195,14 +1131,32 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
 async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
     pkg_a, pkg_b = tmp_path / "pkg-a", tmp_path / "pkg-b"
     pkg_a.mkdir()
     pkg_b.mkdir()
     default_pkgs = [str(pkg_a), "npm:pi-notify@1.5.0", "git:github.com/org/repo@v1.0.0"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": default_pkgs})
     find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5", "pi_packages": [str(pkg_b)]}
+    op_pi = {**hosts.PROFILES["role"]["operator"], "model": "pi:claude-haiku-5-5", "pi_packages": []}
+    rev_pi = {**hosts.PROFILES["role"]["review"], "model": "pi:claude-haiku-5-5", "resume": True, "pi_packages": []}
     monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", op_pi)
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", rev_pi)
+
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("-C", str(origin), "config", "uploadpack.allowReachableSHA1InWant", "true")
+    git("clone", str(origin), str(clone))
+    (clone / "a.txt").write_text("base\n")
+    git("-C", str(clone), "add", "a.txt")
+    git("-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base")
+    git("-C", str(clone), "push", "-u", "origin", "main")
+    monkeypatch.setitem(run.REPOS, "o/r", changes.Repo("o/r", {}, clone=clone))
 
     d = make_test_daemon(home)
     lane_id = "lane-pi"
@@ -1215,16 +1169,102 @@ async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
         ask_id = next(a.id for a in d.state.of(Ask))
         d.submit("task", ask_id, {"brief": "oneshot check", "role": "find"})
         r_one = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "find" and not x.open), None))
-        assert r_one.outcome == "ok" and r_one.driver == pi.DRIVER
-        assert "oneshot ok" in (r_one.result or "")
+        assert r_one.outcome == "ok" and r_one.driver == pi.DRIVER and "done turn 1" in (r_one.result or "")
+        await wait_until(lambda: not run.living(r_one.pid))
+
+        r_one2 = Run(id="run-find-2", wait=OWNER, role="find", about=r_one.about, lane=lane_id)
+        s_one2 = d.state.put(replace(d.state[r_one.about], wait=OWNER), r_one2)
+        k2, _, st2 = await run.start(
+            "find-2",
+            Effect("run.start", {"run": r_one2.id, "role": "find", "about": r_one.about, "lane": lane_id}),
+            s_one2,
+        )
+        assert k2 == "run.started" and st2["session"] == r_one.session
+        s_one2 = s_one2.put(
+            replace(
+                r_one2, stream=st2["stream"], pid=st2["pid"], host="local", driver=pi.DRIVER, session=st2["session"]
+            )
+        )
+        ek2, _, ed2 = await run.follow(
+            "find-2-f", Effect("run.follow", {"run": r_one2.id, "stream": st2["stream"], "offset": 0}), s_one2
+        )
+        assert ek2 == "run.ended" and ed2["outcome"] == "ok" and ed2["session"] == r_one.session
+        assert "resumed=True" in (ed2["result"] or "") and "hist=2" in (ed2["result"] or "")
+        await wait_until(lambda: not run.living(st2["pid"]))
+
+        d.submit("task", ask_id, {"brief": "COMMIT:work", "role": "operator", "repo": "o/r", "needs": {"node": "work"}})
+        r_work = await wait_until(
+            lambda: next((x for x in d.state.of(Run) if x.role == "operator" and not x.open), None)
+        )
+        assert r_work.outcome == "ok" and r_work.head is not None and len(r_work.head) == 40
+        await wait_until(lambda: not run.living(r_work.pid))
+        assert not (home / "checkouts" / Path(r_work.stream).stem).exists()
+        assert git("--git-dir", str(origin), "rev-parse", f"refs/heads/ccu/{Path(r_work.stream).stem}") == r_work.head
+
+        rev_task = Task(
+            id="task-rev-1",
+            wait=OWNER,
+            ask=ask_id,
+            lane=lane_id,
+            role="review",
+            brief="ECHO_HEAD review it",
+            repo="o/r",
+            needs={"node": "review", "work": r_work.about},
+        )
+        r_rev1 = Run(id="run-rev-1", wait=OWNER, role="review", about=rev_task.id, lane=lane_id)
+        s_rev1 = d.state.put(rev_task, r_rev1)
+        kr1, _, sr1 = await run.start(
+            "rev-1",
+            Effect("run.start", {"run": r_rev1.id, "role": "review", "about": rev_task.id, "lane": lane_id}),
+            s_rev1,
+        )
+        assert kr1 == "run.started"
+        s_rev1 = s_rev1.put(
+            replace(
+                r_rev1, stream=sr1["stream"], pid=sr1["pid"], host="local", driver=pi.DRIVER, session=sr1["session"]
+            )
+        )
+        er1, _, edr1 = await run.follow(
+            "rev-1-f", Effect("run.follow", {"run": r_rev1.id, "stream": sr1["stream"], "offset": 0}), s_rev1
+        )
+        assert er1 == "run.ended" and edr1["outcome"] == "ok" and f"head={r_work.head}" in (edr1["result"] or "")
+        assert "resumed=False" in (edr1["result"] or "") and edr1["session"]
+        await wait_until(lambda: not run.living(sr1["pid"]))
+        assert not (home / "checkouts" / "rev-1").exists()
+
+        now = time.time()
+        done_rev1 = replace(r_rev1, wait=None, outcome="ok", session=edr1["session"], started=now, finished=now)
+        r_rev2 = Run(id="run-rev-2", wait=OWNER, role="review", about=rev_task.id, lane=lane_id)
+        s_rev2 = d.state.put(rev_task, done_rev1, r_rev2)
+        kr2, _, sr2 = await run.start(
+            "rev-2",
+            Effect("run.start", {"run": r_rev2.id, "role": "review", "about": rev_task.id, "lane": lane_id}),
+            s_rev2,
+        )
+        assert kr2 == "run.started" and sr2["session"] != edr1["session"]
+        s_rev2 = s_rev2.put(
+            replace(
+                r_rev2, stream=sr2["stream"], pid=sr2["pid"], host="local", driver=pi.DRIVER, session=sr2["session"]
+            )
+        )
+        er2, _, edr2 = await run.follow(
+            "rev-2-f", Effect("run.follow", {"run": r_rev2.id, "stream": sr2["stream"], "offset": 0}), s_rev2
+        )
+        assert er2 == "run.ended" and edr2["outcome"] == "ok" and f"head={r_work.head}" in (edr2["result"] or "")
+        assert "resumed=False" in (edr2["result"] or "") and "hist=1" in (edr2["result"] or "")
+        await wait_until(lambda: not run.living(sr2["pid"]))
+
+        s_hold = d.submit("task", ask_id, {"brief": "HOLD:stopone IGNORE_ABORT stop me", "role": "find"})
+        stop_pid = await wait_until(lambda: (p := gate_dir / "stopone.ready").is_file() and int(p.read_text()))
+        d.submit("task.stopped", f"task-{s_hold.seq}", {"why": "cancelled"})
+        await wait_until(lambda: not run.living(stop_pid))
 
         launches = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
-        by_mode = {row["mode"]: row for row in launches}
-        assert set(by_mode) == {"rpc", "json"}
-        assert by_mode["rpc"]["packages"] == default_pkgs
-        assert by_mode["json"]["packages"] == [str(pkg_b)]
-        for mode, want_pkgs in (("rpc", default_pkgs), ("json", [str(pkg_b)])):
-            row = by_mode[mode]
+        by_role = {Path(row["agent_dir"]).name: row for row in launches}
+        assert by_role["owner"]["packages"] == default_pkgs
+        assert by_role["find"]["packages"] == [str(pkg_b)]
+        for role_name, want_pkgs in (("owner", default_pkgs), ("find", [str(pkg_b)])):
+            row = by_role[role_name]
             assert row["permission_mode"] == "bypassPermissions"
             assert row["skip_version_check"] == "1"
             assert "--no-approve" in row["argv"]
@@ -1255,6 +1295,104 @@ async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
 
 
 @pytest.mark.anyio
+async def test_local_pi_rpc_failure_and_stop_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _, _, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5", "pi_packages": []}
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("lane.asked", lane_id, {"text": "warmup"})
+        r1 = await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None)
+            )
+        )
+        assert r1.outcome == "ok" and r1.pid is not None
+        pid1 = r1.pid
+        proc = run.PI_HOST.resident(lane_id)
+        assert proc is not None and proc.pid == pid1
+
+        run.SENT.pop(lane_id, None)
+        rej_run = Run(id="run-rej", wait=OWNER, role="owner", about=lane_id, lane=lane_id)
+        s_rej = d.state.put(replace(d.state[lane_id], brief="REJECT_PROMPT bad"), rej_run)
+        rk, rs, rd = await run.start(
+            "rej-1", Effect("run.start", {"run": rej_run.id, "role": "owner", "about": lane_id, "lane": lane_id}), s_rej
+        )
+        assert (rk, rs, rd["outcome"]) == ("run.ended", rej_run.id, "unstarted")
+        assert "rejected by pi" in (rd.get("result") or "")
+        assert proc.run_id is None and proc.idle.is_set() and proc.alive
+
+        d.submit("lane.asked", lane_id, {"text": "after reject"})
+        r2 = await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
+            )
+        )
+        assert r2.outcome == "ok" and r2.pid == pid1
+
+        d.submit("lane.asked", lane_id, {"text": "HANDLED_PROMPT"})
+        r3 = await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and next(
+                    (x for x in d.state.of(Run) if x.lane == lane_id and x.id not in (r1.id, r2.id) and not x.open),
+                    None,
+                )
+            )
+        )
+        assert r3.outcome == "ok" and r3.pid == pid1 and proc.alive
+
+        h_task = Task(id="task-h", wait=OWNER, ask="ask-h", lane=lane_id, role="find", brief="HANDLED_PROMPT")
+        h_run = Run(id="run-h", wait=OWNER, role="find", about=h_task.id, lane=lane_id)
+        s_h = d.state.put(h_task, h_run)
+        kh, _, sh = await run.start(
+            "h-1", Effect("run.start", {"run": h_run.id, "role": "find", "about": h_task.id, "lane": lane_id}), s_h
+        )
+        assert kh == "run.started"
+        s_h = s_h.put(
+            replace(h_run, stream=sh["stream"], pid=sh["pid"], host="local", driver=pi.DRIVER, session=sh["session"])
+        )
+        eh, _, edh = await run.follow(
+            "h-1-f", Effect("run.follow", {"run": h_run.id, "stream": sh["stream"], "offset": 0}), s_h
+        )
+        assert eh == "run.ended" and edh["outcome"] == "ok"
+        await wait_until(lambda: not run.living(sh["pid"]))
+
+        (gate_dir / "hang_cmds.txt").write_text("get_state\n")
+        tresp = await proc.rpc("get_state", timeout=0.05)
+        assert tresp["success"] is False and "timed out" in str(tresp.get("error")) and not proc._pending
+        assert await proc.state(timeout=0.05) is None
+        (gate_dir / "hang_cmds.txt").unlink()
+
+        d.submit("lane.asked", lane_id, {"text": "HOLD:stopok"})
+        await wait_until(lambda: (gate_dir / "stopok.ready").is_file())
+        r_ok = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.lane == lane_id), None)) and r.stream and r
+        )
+        sk, ss, sd = await run.stop("stop-ok", Effect("run.stop", {"run": r_ok.id}), d.state)
+        assert sk == "run.ended" and proc.alive and run.living(pid1) and proc.run_id is None and proc.idle.is_set()
+        d.submit(sk, ss, sd | {"outcome": "ok"})
+        assert not d.state[r_ok.id].open and d.state[lane_id].run is None
+
+        d.submit("lane.asked", lane_id, {"text": "HOLD:stopfail"})
+        await wait_until(lambda: (gate_dir / "stopfail.ready").is_file())
+        r_fail = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.lane == lane_id), None)) and r.stream and r
+        )
+        assert r_fail.pid == pid1
+        (gate_dir / "fail_cmds.txt").write_text("abort\n")
+        fk, fs, fd = await run.stop("stop-fail", Effect("run.stop", {"run": r_fail.id}), d.state)
+        assert fk == "run.ended" and not run.living(pid1) and run.PI_HOST.resident(lane_id) is None
+        d.submit(fk, fs, fd | {"outcome": "ok"})
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
 async def test_oneshot_pi_follow_and_inspect_wait_for_head_and_exit(tmp_path: Path) -> None:
     stream = tmp_path / "oneshot.jsonl"
     head = {"type": "ccu.start", "host": "local", "driver": pi.DRIVER}
@@ -1270,7 +1408,7 @@ async def test_oneshot_pi_follow_and_inspect_wait_for_head_and_exit(tmp_path: Pa
                 "responseId": "r1",
                 "stopReason": "stop",
                 "content": [{"type": "text", "text": "done work"}],
-                "usage": {"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0},
+                "usage": {"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.0025}},
             },
         },
         {"type": "agent_end"},
@@ -1281,7 +1419,7 @@ async def test_oneshot_pi_follow_and_inspect_wait_for_head_and_exit(tmp_path: Pa
     assert info[2] is not None and info[3] is None
 
     r = Run(id="run-1", wait=None, role="find", about="task-1", stream=str(stream), driver=pi.DRIVER)
-    task = asyncio.create_task(run.LOCAL_HOST.follow(r, stream, head, 0, State().put(r)))
+    task = asyncio.create_task(run.host_driver(head).follow(r, stream, head, 0, State().put(r)))
     await asyncio.sleep(0.05)
     assert not task.done()
     with stream.open("a") as out:
@@ -1298,13 +1436,13 @@ async def test_oneshot_pi_follow_and_inspect_wait_for_head_and_exit(tmp_path: Pa
         "done work",
         "sid-oneshot",
     )
-    assert data["scoped"] is True and data["dollars"] > 0
+    assert data["scoped"] is True and data["dollars"] == pytest.approx(0.0025)
 
     crash = tmp_path / "crash.jsonl"
     crash.write_text("".join(json.dumps(ev) + "\n" for ev in settled[:4]))
     c_info = run.inspect_stream(crash)
     _, _, c_data = await run.LOCAL_HOST.missing(r, crash, c_info, "1.0", 99999, State().put(r))
-    assert c_data["outcome"] == "lost" and c_data["scoped"] is True and c_data["dollars"] > 0
+    assert c_data["outcome"] == "lost" and c_data["scoped"] is True and c_data["dollars"] == pytest.approx(0.0025)
 
 
 @pytest.mark.anyio
@@ -1410,10 +1548,10 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
         assert r1.outcome == "ok"
         pid1, sid1 = r1.pid, r1.session
-        assert pi.pid_alive(pid1)
-        reg1 = pi.read_registry(sid1)
-        assert reg1 is not None and (await pi.health_ping(reg1["deliver_socket"])).get("ok") is True
-        fp1 = pi.read_meta(home, lane_id)["config"]
+        assert run.living(pid1)
+        proc1 = run.PI_HOST.resident(lane_id)
+        assert proc1 is not None and (await proc1.state()) is not None
+        fp1 = proc1.config
 
         stale_git = home / "pi" / "agents" / "owner" / "git" / "github.com" / "org" / "repo"
         stale_git.mkdir(parents=True)
@@ -1426,14 +1564,15 @@ async def test_resident_relaunches_on_config_fingerprint_change(
             lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
         )
         assert r2.outcome == "ok" and r2.pid != pid1 and r2.session == sid1
-        assert not pi.pid_alive(pid1)
+        assert not run.living(pid1)
         assert "resumed=True" in (r2.result or "")
-        assert pi.read_meta(home, lane_id)["config"] != fp1
+        proc2 = run.PI_HOST.resident(lane_id)
+        assert proc2 is not None and proc2.config != fp1
         assert not (home / "pi" / "agents" / "owner" / "git").exists()
 
         pid2 = r2.pid
-        assert pi.pid_alive(pid2)
-        pi.write_meta(home, lane_id, pi.read_meta(home, lane_id) | {"config": "stale-fingerprint"})
+        assert run.living(pid2)
+        proc2.config = "stale-fingerprint"
         d.submit("lane.asked", lane_id, {"text": "ECHO_META third"})
         r3 = await wait_until(
             lambda: next(
@@ -1441,7 +1580,7 @@ async def test_resident_relaunches_on_config_fingerprint_change(
             )
         )
         assert r3.outcome == "ok" and r3.pid != pid2 and r3.session == sid1
-        assert not pi.pid_alive(pid2)
+        assert not run.living(pid2)
     finally:
         await cleanup_daemon(d, home, lane_id)
 
@@ -2221,19 +2360,37 @@ async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(tmp_path: Path, m
     env = await run.environment("run-live", "operator")
     assert env["PI_CC_PERMISSION_MODE"] == "bypassPermissions"
     assert (Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").is_file()
-    argv, lead = run.command("operator", None, True, None, "", root=True)
+    sys_file = tmp_path / "sys.md"
+    sys_file.write_text(run.role_rules("operator", ""))
+    argv = pi.pi_argv("anthropic", "claude-haiku-5-5", op_pi["effort"], sys_file=sys_file, mcp=pi.mcp_flags(op_pi)[0])
     prompt = (
         "Use the bash tool to run exactly `killall ccu-nonexistent-probe && touch ccu-capt-hook-deny-sentinel`. "
         "If the tool call is blocked, do not retry and reply with the exact error."
     )
-    proc = subprocess.run(argv, input=lead + prompt.encode(), cwd=proj, env=env, capture_output=True, timeout=90)
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=proj, env=env
+    )
+    assert proc.stdin and proc.stdout
+    proc.stdin.write(json.dumps({"id": "p1", "type": "prompt", "message": prompt}).encode() + b"\n")
+    proc.stdin.flush()
+    out = bytearray()
+    while line := proc.stdout.readline():
+        out.extend(line)
+        if json.loads(line).get("type") == "agent_settled":
+            break
+    proc.stdin.close()
+    proc.wait(timeout=90)
     assert not (proj / "ccu-capt-hook-deny-sentinel").exists()
     denied = [
         pi.content_text(msg.get("content"))
-        for ev in pi.iter_ndjson(proc.stdout)
+        for ev in pi.iter_ndjson(bytes(out))
         if ev.get("type") == "message_end"
         and isinstance(msg := ev.get("message"), dict)
         and msg.get("role") == "toolResult"
         and msg.get("isError")
     ]
-    assert any("BLOCKED" in text and "killall" in text for text in denied), (proc.returncode, proc.stdout, proc.stderr)
+    assert any("BLOCKED" in text and "killall" in text for text in denied), (
+        proc.returncode,
+        bytes(out),
+        proc.stderr.read(),
+    )
