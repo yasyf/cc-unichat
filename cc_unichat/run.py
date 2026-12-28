@@ -1268,6 +1268,11 @@ STEP_SKIP = frozenset(
     "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
     "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
 )
+SECRET = re.compile(
+    r"(?i:((?:[?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=|"
+    r"(?:authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+|x-ccu-token[\"']?\s*[:=]\s*[\"']?)))[^&\s\"'\\]+)"
+    r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
+)
 
 
 def tool_step(name: str, a: Any) -> str | None:
@@ -1281,7 +1286,7 @@ def unwrap_shell(cmd: str) -> str:
     return rest[1:-1] if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ("'", '"') else rest
 
 
-def step_input(a: Mapping[str, Any]) -> dict[str, str]:
+def step_input(a: Mapping[str, Any], limit: int | None = 4000) -> dict[str, str]:
     clean = {k: v for k, v in a.items() if k not in STEP_SKIP and v not in (None, "", [], {})}
     pick = next((a[k] for k in STEP_ARGS if isinstance(a.get(k), str) and a[k].strip()), next(iter(clean.values()), ""))
     d, path = a.get("description") or a.get("explanation"), a.get("file_path") or a.get("path") or ""
@@ -1299,30 +1304,30 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
         text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in clean.items())
     arg = str(pick).strip().partition("\n")[0][:120]
     title = desc or (unwrap_shell(cmd).partition("\n")[0][:120] if isinstance(cmd, str) and cmd.strip() else arg)
-    return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:4000])) if v}
+    return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:limit])) if v}
 
 
-def step_output(raw: Any) -> str:
+def step_output(raw: Any, limit: int | None = 4000) -> str:
     if isinstance(raw, list):
-        return "\n".join(p for x in raw if (p := step_output(x)))[:4000]
+        return "\n".join(p for x in raw if (p := step_output(x, limit)))[:limit]
     if not isinstance(raw, Mapping):
-        return "" if raw is None else str(raw)[:4000]
+        return "" if raw is None else str(raw)[:limit]
     if k := next((k for k in ("success", "failure", "error") if k in raw), None):
-        return step_output(raw[k])
+        return step_output(raw[k], limit)
     if any(k in raw for k in ("interleavedOutput", "stdout", "stderr")):
         joined = "\n".join(s for k in ("stdout", "stderr") if isinstance(s := raw.get(k), str) and s)
-        return (out if isinstance(out := raw.get("interleavedOutput"), str) else joined)[:4000]
+        return (out if isinstance(out := raw.get("interleavedOutput"), str) else joined)[:limit]
     if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
-        return step_output(raw[k])
+        return step_output(raw[k], limit)
     if isinstance(wr := raw.get("workspaceResults"), Mapping):
         found = [
             *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
             *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
         ]
-        return "\n".join(found)[:4000]
+        return "\n".join(found)[:limit]
     if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
-        return "\n".join(map(str, fs or ()))[:4000]
-    return json.dumps(raw)[:4000]
+        return "\n".join(map(str, fs or ()))[:limit]
+    return json.dumps(raw)[:limit]
 
 
 def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
@@ -1347,6 +1352,63 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
                 calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
     rows = [next(g) for _, g in groupby(calls.values(), lambda r: (r["tool"], r.get("description") or r["title"]))]
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
+
+
+def _entries(event: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    kind, msg = event.get("type"), event.get("message")
+    if kind == "job.out" and isinstance(t := event.get("text"), str) and t.strip():
+        yield "tool", t
+    elif kind in ("assistant", "user") and isinstance(msg, Mapping):
+        if isinstance(content := msg.get("content"), str):
+            if content.strip():
+                yield kind, content
+            return
+        for b in content if isinstance(content, list) else ():
+            if not isinstance(b, Mapping):
+                continue
+            bt = b.get("type")
+            if bt == "text" and isinstance(t := b.get("text"), str) and t.strip():
+                yield kind, t
+            elif kind == "assistant" and bt == "tool_use" and b.get("name") != "ToolSearch":
+                name, inp = str(b.get("name") or ""), b.get("input")
+                detail = step_input(inp, None).get("input", "") if isinstance(inp, Mapping) else ""
+                if text := (f"{name}: {detail}" if name and detail else name or detail):
+                    yield "tool", text
+            elif kind == "user" and bt == "tool_result" and (out := step_output(b.get("content", ""), None)).strip():
+                yield "tool", out
+
+
+def transcript(stream: Path, after: int = 0) -> dict[str, Any]:
+    head = header(stream)[0]
+    is_pi = head.get("driver") == pi.DRIVER
+    resident = is_pi and isinstance(head.get("resident"), str)
+    src, base = (Path(head["resident"]), int(head.get("offset", 0))) if resident else (stream, 0)
+    if not src.is_file():
+        return {"entries": [], "next": after}
+    tr, pos, entries = pi.Translator() if is_pi else codex.Translator(), after, []
+    if head.get("type") == "ccu.start":
+        tr.translate(head)
+    with src.open("rb") as f:
+        size, abs_pos = f.seek(0, os.SEEK_END), base + after
+        if resident and after > 0 and abs_pos <= size:
+            f.seek(abs_pos - (back := min(after, 4096)))
+            tail = f.read(back)
+            if tail.endswith(b"\n") and parse_json(tail[:-1].rsplit(b"\n", 1)[-1].removesuffix(b"\r")).get("type") in ("agent_settled", "ccu.exit"):
+                return {"entries": [], "next": after}
+        if abs_pos >= size:
+            return {"entries": [], "next": after}
+        f.seek(abs_pos)
+        for raw_line in f:
+            if not raw_line.endswith(b"\n"):
+                break
+            pos += len(raw_line)
+            if not (line := raw_line.removesuffix(b"\n").removesuffix(b"\r")):
+                continue
+            raw_ev = parse_json(line)
+            entries.extend({"cursor": pos, "role": r, "text": SECRET.sub(r"\1…", t)} for r, t in _entries(tr.translate(raw_ev)))
+            if resident and raw_ev.get("type") in ("agent_settled", "ccu.exit"):
+                break
+    return {"entries": entries, "next": pos}
 
 
 def cost(message: Mapping[str, Any]) -> tuple[float, dict[str, int]]:

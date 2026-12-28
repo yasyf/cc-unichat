@@ -395,17 +395,27 @@ class Daemon:
         self.drop({id for id, e in pending if e.kind in RETIRED or (e.kind == "run.stop" and e.data["run"] in runs)})
         return state
 
-    async def listen(self, socket: Path) -> asyncio.Server:
+    async def listen(self, socket: Path, *, owner: bool = False) -> asyncio.Server:
         socket.unlink(missing_ok=True)
-        server = await asyncio.start_unix_server(self.handle, socket, limit=64 * 1024 * 1024)
+        server = await asyncio.start_unix_server(lambda r, w: self.handle(r, w, owner=owner), socket, limit=64 * 1024 * 1024)
+        if owner:
+            socket.chmod(0o600)
         if self.ready:
             self.resume()
         return server
 
-    def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+    def answer(self, request: Mapping[str, Any], *, local: bool = True, owner: bool = False) -> dict[str, Any]:
         if not self.ready:
             return {"refused": STARTING}
         kind, subject, data = request["kind"], request["subject"], request.get("data") or {}
+        if kind == "transcript":
+            if not (local and owner and not data.get("run")):
+                return {"refused": "transcript requires an owner-only channel"}
+            after = request.get("after", data.get("after", 0))
+            if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+                return {"refused": "after must be a non-negative integer"}
+            r = self.state.subjects.get(subject)
+            return runner.transcript(p, after) if isinstance(r, Run) and r.stream and (p := Path(r.stream)).is_file() else {"unknown": subject}
         if kind == "show" and data.get("list"):
             ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
             under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
@@ -478,7 +488,7 @@ class Daemon:
             return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
-    async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+    async def respond(self, request: Mapping[str, Any], *, local: bool = True, owner: bool = False) -> dict[str, Any]:
         if self.ready and request["kind"] in ("say", "decide"):
             subject, data = request["subject"], request.get("data") or {}
             if (found := reduce.named(self.state, subject)) is None:
@@ -487,7 +497,7 @@ class Daemon:
                 return {"refused": prepared}
             if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
-        reply = self.answer(request, local=local)
+        reply = self.answer(request, local=local, owner=owner)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
             done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
 
@@ -553,7 +563,7 @@ class Daemon:
         finally:
             self.followers.pop(moved, None)
 
-    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, owner: bool = False) -> None:
         try:
             if not (line := await reader.readline()):
                 return
@@ -573,7 +583,7 @@ class Daemon:
                         probe.send(b"", socket.MSG_DONTWAIT)
                 except OSError:
                     return
-            reply = await self.respond(request)
+            reply = await self.respond(request, owner=owner)
             writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
             await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -599,29 +609,33 @@ class Drives:
             self.daemons[drive] = d
         return self.daemons[drive]
 
-    def _get(self, req: Mapping[str, Any]) -> Daemon | str:
+    def _get(self, req: Mapping[str, Any], *, local: bool = True, owner: bool = False) -> Daemon | str:
+        if req.get("kind") == "transcript" and not (local and owner and not (req.get("data") or {}).get("run")):
+            return "transcript requires an owner-only channel"
         dr = req.get("drive")
         return self.daemons[dr] if isinstance(dr, str) and dr in self.daemons else ("drive id is required" if not dr else f"unknown drive {dr}")
 
-    def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-        return {"refused": d} if isinstance(d := self._get(request), str) else d.answer(request, local=local)
+    def answer(self, request: Mapping[str, Any], *, local: bool = True, owner: bool = False) -> dict[str, Any]:
+        return {"refused": d} if isinstance(d := self._get(request, local=local, owner=owner), str) else d.answer(request, local=local, owner=owner)
 
-    async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-        return {"refused": d} if isinstance(d := self._get(request), str) else await d.respond(request, local=local)
+    async def respond(self, request: Mapping[str, Any], *, local: bool = True, owner: bool = False) -> dict[str, Any]:
+        return {"refused": d} if isinstance(d := self._get(request, local=local, owner=owner), str) else await d.respond(request, local=local, owner=owner)
 
     def started(self) -> dict[str, State]:
         return {dr: d.started() for dr, d in self.daemons.items()}
 
-    async def listen(self, socket: Path) -> asyncio.Server:
+    async def listen(self, socket: Path, *, owner: bool = False) -> asyncio.Server:
         socket.unlink(missing_ok=True)
-        server = await asyncio.start_unix_server(self.handle, socket, limit=64 * 1024 * 1024)
+        server = await asyncio.start_unix_server(lambda r, w: self.handle(r, w, owner=owner), socket, limit=64 * 1024 * 1024)
+        if owner:
+            socket.chmod(0o600)
         [d.resume() for d in self.daemons.values()]
         return server
 
-    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, owner: bool = False) -> None:
         try:
             if line := await reader.readline():
-                writer.write(json.dumps(await self.respond(json.loads(line)), default=sorted).encode() + b"\n")
+                writer.write(json.dumps(await self.respond(json.loads(line), owner=owner), default=sorted).encode() + b"\n")
                 await writer.drain()
         except (ConnectionError, json.JSONDecodeError):
             pass

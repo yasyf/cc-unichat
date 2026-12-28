@@ -674,6 +674,8 @@ class Translator:
                     item = {"type": "tool_result", "tool_use_id": msg["toolCallId"]}
                     body = item | {"is_error": bool(msg.get("isError")), "content": content_text(msg.get("content"))}
                     return {"type": "user", "message": {"content": [body]}}
+                if role == "user" and (txt := content_text(msg.get("content"))):
+                    return {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": txt}]}}
                 return {}
             case "compaction_end":
                 res = event.get("result")

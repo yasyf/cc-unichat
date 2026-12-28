@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import secrets
 import ssl
 import zlib
@@ -21,8 +20,8 @@ from .hosts import META, seq
 from .log import Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
-from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, digest, lane_of, on, owning, route, undo_until
-from .run import steps
+from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, digest, drive_of, lane_of, on, owning, route, undo_until
+from .run import SECRET, steps, transcript
 from .threads import placed
 
 PORT, TOKEN, ASSET, PAGE, SCAN = 41330, b"{{token}}", b"{{assets}}", 200, 5
@@ -44,10 +43,6 @@ FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the pag
 CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
-SECRET = re.compile(
-    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
-    r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
-)
 
 
 class WebError(ValueError): ...
@@ -751,7 +746,8 @@ class Web:
             qdrive = qs["drive"][0] if "drive" in qs else None
             if path == "/box" and not isinstance(self.daemon, Drives):
                 await self.daemon.wait_ready()
-            api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
+            is_tx = path.startswith("/api/run/") and path.endswith("/transcript")
+            api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps")) or is_tx
             ready = all(d.ready for d in self.daemon.daemons.values()) if isinstance(self.daemon, Drives) else self.daemon.ready
             dm, err = self._dm(qdrive) if method == "GET" and (path in ("/stream", "/history") or api) else (self.daemon, b"")
             if not ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
@@ -761,6 +757,22 @@ class Web:
                     await reader.readexactly(int(headers.get("content-length", "0")))
                 code, out = (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
                 reply = response(code, json.dumps(out).encode())
+            elif method == "GET" and is_tx:
+                raw = None if local or not signed else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
+                who = json.loads(raw) if raw is not None else None
+                owns = local or bool(self.owner and who and (who.get("UserProfile") or {}).get("LoginName") == self.owner)
+                raw_a = qs.get("after", ["0"])[0] or "0"
+                if not (signed and owns):
+                    reply = response(403, json.dumps({"error": FORBIDDEN}).encode())
+                elif err:
+                    reply = err
+                elif not (raw_a.isascii() and raw_a.isdigit()):
+                    reply = response(400, json.dumps({"error": "after must be a non-negative integer"}).encode())
+                else:
+                    r = dm.state.subjects.get(unquote(path[9:-11]))
+                    scoped = self.multi or not qdrive or (isinstance(r, Run) and qdrive in (run_home(dm.state, spend.drives(dm.state), r), getattr(drive_of(dm.state.subjects, r.id), "id", None)))
+                    out = transcript(p, int(raw_a)) if scoped and isinstance(r, Run) and r.stream and (p := Path(r.stream)).is_file() else None
+                    reply = response(200 if out else 404, SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b"")
             elif err:
                 reply = err
             elif method == "GET" and path == "/stream":
