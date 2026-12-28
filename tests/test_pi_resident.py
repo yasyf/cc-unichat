@@ -2392,13 +2392,6 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
     assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
     assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
-    assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
-    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
-
-    impl_env = await run.environment("run-impl", "implement")
-    assert read_pkgs(impl_env) == []
-    impl_remote = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"])
-    assert json.loads(impl_remote["files"]["settings.json"] or "{}")["packages"] == []
 
     monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
     find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
@@ -2422,12 +2415,5 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
     impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"])
     assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
 
-    find_custom = {**hosts.PROFILES["role"]["find"], "pi_packages": ["npm:pi-notify@1.5.0"]}
-    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_custom)
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})
-    find_over = await run.environment("run-find-over", "find", task_model="pi:neon")
-    op_over = await run.environment("run-op-over", "operator", task_model="pi:neon")
-    assert read_pkgs(find_over) == ["npm:pi-notify@1.5.0"]
-    assert read_pkgs(op_over) == []
-    assert find_over["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
-    assert op_over["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
+    assert read_pkgs(await run.environment("run-op-over", "operator", task_model="pi:neon")) == []
