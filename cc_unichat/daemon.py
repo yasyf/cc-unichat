@@ -5,7 +5,7 @@ import json
 import re
 import socket
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import closing, nullcontext
 from dataclasses import asdict
 from itertools import takewhile
@@ -216,9 +216,10 @@ class Daemon:
         self, log: Log, executors: Mapping[str, Executor], now: Callable[[], float] = time.time,
         replay: Callable[[Log], State] = Log.replay, *, defer: bool = False, drive: str = "",
         slots: PhysicalSlots | None = None, prep: dict[str, asyncio.Semaphore] | None = None,
+        notify: Callable[[Collection[str]], None] | None = None,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready, self.drive, self.slots = not defer, drive, slots
+        self.ready, self.drive, self.slots, self.notify = not defer, drive, slots, notify
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
@@ -275,6 +276,9 @@ class Daemon:
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
+        if self.notify and (routed := getattr(self.log, "routed", ())):
+            self.log.routed = ()
+            self.notify(routed)
         return self.state
 
     def drop(self, ids: set[str]) -> None:
@@ -594,10 +598,18 @@ class Drives:
         if not drive:
             raise ValueError("drive id is required")
         if drive not in self.daemons:
-            d = Daemon(self.store.of(drive), self.executors, self.now, lambda lg: lg.replay(), drive=drive, slots=self.slots, prep=self.prep)
+            d = Daemon(
+                self.store.of(drive), self.executors, self.now, lambda lg: lg.replay(),
+                drive=drive, slots=self.slots, prep=self.prep, notify=self._wake,
+            )
             d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
             self.daemons[drive] = d
         return self.daemons[drive]
+
+    def _wake(self, drives: Collection[str]) -> None:
+        for dr in drives:
+            if (dm := self.daemons.get(dr)) is not None and dm.ready:
+                dm.flush()
 
     def _get(self, req: Mapping[str, Any]) -> Daemon | str:
         dr = req.get("drive")
@@ -612,10 +624,13 @@ class Drives:
     def started(self) -> dict[str, State]:
         return {dr: d.started() for dr, d in self.daemons.items()}
 
+    def resume(self) -> None:
+        [d.resume() for d in self.daemons.values()]
+
     async def listen(self, socket: Path) -> asyncio.Server:
         socket.unlink(missing_ok=True)
         server = await asyncio.start_unix_server(self.handle, socket, limit=64 * 1024 * 1024)
-        [d.resume() for d in self.daemons.values()]
+        self.resume()
         return server
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

@@ -74,6 +74,9 @@ class Page(Subject):
     def doc(self) -> dict[str, Any]:
         return {"title": self.title} | (self.head or {}) | {"blocks": list(self.blocks)}
 
+    def edges(self) -> set[tuple[str, str]]:
+        return {("page_about", self.about)}
+
 
 def role_name(name: str) -> str:
     return ROLES.get(name, name.capitalize())

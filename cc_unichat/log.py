@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Ask, Effect, Event, Run, State, Subject, Task, Undo, Wait, until
+from .model import Ask, Effect, Event, Run, State, Subject, Task, Undo, Wait, live_post, ref_changes, ref_targets, until
 from .reduce import reduce
 
 SCHEMA = """
@@ -42,6 +42,9 @@ create table if not exists state (drive text not null check (drive != ''), key t
     primary key (drive, key));
 create table if not exists inbox (id integer primary key, drive text not null check (drive != ''), kind text not null,
     subject text not null, data text not null, frame text, unique (drive, frame));
+create table if not exists refs (drive text not null check (drive != ''), subject text not null,
+    kind text not null, target text not null, primary key (drive, subject, kind, target));
+create index if not exists refs_target on refs (kind, target, drive);
 """
 DRIVE_SUB = "insert into subjects values(?,?,?,?) on conflict(drive, id) do update set kind=excluded.kind, data=excluded.data"
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
@@ -250,6 +253,43 @@ class Log:
         q = f"select subject, at, max(seq) from events where {on}kind = ? and subject in ({marks}) group by subject, at"
         return {subject: seq for subject, at, seq in self.db.execute(q, (*d, kind, *ats)) if at == ats[subject]}
 
+    def _sync_refs(
+        self, drive: str, bsub: Mapping[str, Subject], asub: Mapping[str, Subject], ids: Sequence[str], full: bool
+    ) -> None:
+        if full:
+            if rows := [(drive, s.id, k, t) for s in asub.values() for k, t in ref_targets(s)]:
+                self.db.executemany("insert or ignore into refs values(?,?,?,?)", rows)
+            return
+        drop, add = [], []
+        for i in ids:
+            old, new = bsub.get(i), asub.get(i)
+            if live_post(old) and live_post(new) and old.doc is new.doc and old.about == new.about:
+                continue
+            if (was := ref_targets(old)) != (now := ref_targets(new)):
+                drop.extend((drive, i, k, t) for k, t in was - now)
+                add.extend((drive, i, k, t) for k, t in now - was)
+        if drop:
+            self.db.executemany("delete from refs where drive = ? and subject = ? and kind = ? and target = ?", drop)
+        if add:
+            self.db.executemany("insert or ignore into refs values(?,?,?,?)", add)
+
+    def _route_refs(self, drive: str, seq: int, before: State, after: State) -> tuple[str, ...]:
+        moved, hits = ref_changes(before, after)
+        if not (moved or hits):
+            return ()
+        wanted: dict[tuple[str, str], dict[str, bool]] = {}
+        for kind, targets in (("m", moved), ("h", hits)):
+            if not targets:
+                continue
+            sql = f"select distinct drive, target from refs where kind = ? and target in ({', '.join('?' * len(targets))}) and drive != ?"
+            for dr, target in self.db.execute(sql, (kind, *sorted(targets), drive)):
+                wanted.setdefault((dr, target), {})["moved" if kind == "m" else "hit"] = True
+        if not wanted:
+            return ()
+        rows = [(dr, "ref.changed", t, json.dumps(f), f"ref:{seq}:{t}") for (dr, t), f in sorted(wanted.items())]
+        self.db.executemany("insert or ignore into inbox (drive, kind, subject, data, frame) values (?, ?, ?, ?, ?)", rows)
+        return tuple(dict.fromkeys(dr for dr, _ in sorted(wanted)))
+
     def persist(
         self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Mapping[str, Mapping[str, str]] | None = None
     ) -> None:
@@ -257,14 +297,18 @@ class Log:
         if full:
             self.db.execute(f"delete from subjects where {on}1", d)
             self.db.execute(f"delete from state where {on}key like 'sent:%'", d)
+            if d:
+                self.db.execute("delete from refs where drive = ?", d)
         if full or after.subjects is not before.subjects:
-            bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
+            asub, ids = after.subjects, () if full else after.changed(before)
+            changed = list(asub.values()) if full else [s for i in ids if (s := asub.get(i)) is not None]
+            gone = [(*d, i) for i in ids if i not in asub]
             if changed:
                 self.db.executemany(DRIVE_SUB if d else UPSERT_SUB, [(*d, *row(s)) for s in changed])
-            if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                gone = [(*d, i) for i in bsub.keys() - asub.keys()]
+            if gone:
                 self.db.executemany(f"delete from subjects where {on}id = ?", gone)
+            if d:
+                self._sync_refs(d[0], before.subjects, asub, ids, full)
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
             meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
@@ -319,7 +363,8 @@ class Log:
         self, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
     ) -> tuple[State, Outbox]:
         on, d = self._on
-        qs, encoded = ("?, " if d else ""), json.dumps(data)
+        qs, encoded, routed = ("?, " if d else ""), json.dumps(data), ()
+        self.routed: tuple[str, ...] = ()
         self.db.execute("begin immediate")
         with self.db:
             ev_sql = f"insert into events values(null,{qs}?,?,?,?)"
@@ -331,6 +376,9 @@ class Log:
             self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
             self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
             self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+            if d:
+                routed = self._route_refs(d[0], seq, state, after)
+        self.routed = routed
         return after, box
 
     def pending(self, kind: str = "%") -> Outbox:

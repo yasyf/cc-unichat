@@ -7,8 +7,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal, get_args
 
-from .effects import Refused
-
 REF = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}")
 MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
 BAD_TITLE = re.compile(
@@ -82,8 +80,19 @@ BLOCK_FIELDS: dict[str, tuple[tuple[str, ...], str]] = {
 }
 
 
+class Refused(Exception):
+    """A failure the same effect meets again however often it runs: it is reported once and never retried."""
+
+
 class DocError(Refused, ValueError):
     pass
+
+
+def doc_refs(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    try:
+        return tuple(dict.fromkeys(Doc.of(raw).refs))
+    except DocError:
+        return ()
 
 
 @dataclass(frozen=True)

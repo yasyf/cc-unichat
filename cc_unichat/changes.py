@@ -151,10 +151,19 @@ class Change(Subject):
             return f"GitHub reads it {self.status}"
         return self.why if not self.ready else f"Merges without your tap: {self.kind}" if self.kind else None
 
+    def edges(self) -> set[tuple[str, str]]:
+        return {("change_approval", self.approval)} if self.approval else set()
+
 
 @dataclass(frozen=True, kw_only=True)
 class Approval(Decision):
     change: str
+
+    def edges(self) -> set[tuple[str, str]]:
+        out = super().edges()
+        if self.closed is not None and not out:
+            out.add(("closed_approval", self.change))
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
