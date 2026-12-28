@@ -4833,6 +4833,37 @@ async def test_start_fails_and_destroys_workspace_when_grant_signing_fails(
     assert not any(c.startswith("keys push ") for c in calls)
 
 
+async def test_grant_signer_failure_never_puts_stdout_into_run_result(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    partial = "eyJ.partial-secret-grant-token"
+    signer = fakes.parent / "bin" / "grant-signer"
+    for i, stderr in enumerate(("signing timed out\n", "")):
+        out = f"{partial}\n"
+        signer.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"sys.stdout.write({out!r})\n"
+            f"sys.stderr.write({stderr!r})\n"
+            "sys.exit(2)\n"
+        )
+        signer.chmod(0o755)
+        story = routed()
+        story("task", "ask-1", brief="build it")
+        effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+        kind, subject, data = await run.start(f"6.{i}", effect, story.state)
+        assert (kind, data["outcome"]) == ("run.ended", "unstarted")
+        story(kind, subject, **data)
+        result = story.state["run-3"].result or ""
+        assert partial not in result and "exited 2" in result
+        if stderr:
+            assert stderr.strip() in result
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert calls.count("destroy w-1 --config c.yaml") == 2
+    assert not any(c.startswith("keys push ") for c in calls)
+
+
 def make_remote_config_repo(tmp_path: Path, *, repo_url: str = "https://github.com/acme/mono") -> tuple[Path, Path]:
     def git(*argv: str) -> None:
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)

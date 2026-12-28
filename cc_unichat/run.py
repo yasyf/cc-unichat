@@ -639,7 +639,7 @@ async def keyed(machine: str, run_id: str, repo_name: str | None = None, *, only
         raise RuntimeError("remote credential_url and credential_grant must both be configured")
     repo_args = ["--repo", r] if (r := repo_name or PROFILES["hosts"].get("box_repo")) else []
     argv = [*signer, "--run", run_id, "--box", machine, *repo_args, "--ttl", STEP_TTL]
-    if not (grant := (await output(*argv)).decode().strip()):
+    if not (grant := (await output(*argv, err_only=True)).decode().strip()):
         raise RuntimeError(f"credential grant command returned empty output for {machine}")
     scoped = ["--only", ",".join(only)] if only else []
     push = remote("keys", "push", *scoped, "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
@@ -745,8 +745,8 @@ async def refresh_remote_config(argv: Sequence[str] | None = None) -> None:
             print(f"{msg}: {type(error).__name__}: {error}", file=sys.stderr)
 
 
-async def output(*argv: str, stdin: str | bytes | None = None) -> bytes:
-    code, said = await spawned(*argv, stdin=stdin)
+async def output(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
+    code, said = await spawned(*argv, stdin=stdin, err_only=err_only)
     if code:
         raise RuntimeError(f"{' '.join(argv[:2])} exited {code}: {said.strip()}")
     return said.encode()
