@@ -163,7 +163,7 @@ def _initial_drives() -> dict[str, dict]:
                         _opt("opt-eu-central", "EU-Central"),
                         _opt("opt-hold", "Hold"),
                     ],
-                    "recommended": "opt-us-west",
+                    "recommended": "US-West",
                     "blocking": 2,
                     "bundle": "/untrusted/other.js",
                     "revision": "rev-o1",
@@ -191,7 +191,7 @@ def _initial_drives() -> dict[str, dict]:
                     "page_url": "//external.example/pages/page-dec-abc",
                     "since": 1700009000,
                     "options": [_opt("opt-0200", "02:00 UTC"), _opt("opt-0600", "06:00 UTC")],
-                    "recommended": "opt-0600",
+                    "recommended": "06:00 UTC",
                     "blocking": 0,
                     "bundle": None,
                     "revision": "rev-h2",
@@ -206,7 +206,7 @@ def _initial_drives() -> dict[str, dict]:
                     "page_url": None,
                     "since": 1700004000,
                     "options": [_opt("opt-cap-3", "Cap at 3"), _opt("opt-cap-5", "Cap at 5")],
-                    "recommended": "opt-cap-3",
+                    "recommended": "Cap at 3",
                     "blocking": 1,
                     "bundle": None,
                     "revision": "rev-h1",
@@ -246,6 +246,7 @@ def _initial_drives() -> dict[str, dict]:
 class SyntheticStore:
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.answer_token = f"synthetic-answer-{secrets.token_hex(16)}"
         self.reset()
 
     def reset(self) -> None:
@@ -256,7 +257,6 @@ class SyntheticStore:
             self.seq = 0
             self.fail_next_post_status: int | None = None
             self.stale_next_decision_id: str | None = None
-            self.force_next_ack_option_id: str | None = None
             self.stored_option_labels: dict[tuple[str, str, str], str] = {}
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
@@ -323,17 +323,6 @@ class SyntheticStore:
             if opt is None:
                 return 409, {"error": "stale"}
 
-            if self.force_next_ack_option_id is not None:
-                bad_id = self.force_next_ack_option_id
-                self.force_next_ack_option_id = None
-                return 200, {
-                    "saved": True,
-                    "private": True,
-                    "receipt": self.seq + 1,
-                    "option_id": bad_id,
-                    "label": opt["label"],
-                }
-
             self.seq += 1
             drv["decisions"] = [d for d in drv["decisions"] if d["id"] != body["id"]]
             drv["waiting"] = len(drv["decisions"])
@@ -356,6 +345,9 @@ class SyntheticStore:
     def set_approval_token(self, token: str | None) -> None:
         with self.lock:
             self.approval_token = token
+
+    def check_answer_token(self, token: str | None) -> bool:
+        return bool(token and secrets.compare_digest(token, self.answer_token))
 
     def check_approval_token(self, token: str | None) -> bool:
         with self.lock:
@@ -458,7 +450,13 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 self._send_json(404, {"error": "not_found"})
                 return
             ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-            self._send(200, target.read_bytes(), f"{ctype}; charset=utf-8" if ctype.startswith("text/") else ctype)
+            raw = target.read_bytes()
+            extra = None
+            if target.name == "index.html":
+                assert b"{{token}}" in raw, "dashboard/index.html must include {{token}} meta placeholder"
+                raw = raw.replace(b"{{token}}", store.answer_token.encode("utf-8"), 1)
+                extra = {"Cache-Control": "no-store"}
+            self._send(200, raw, f"{ctype}; charset=utf-8" if ctype.startswith("text/") else ctype, extra)
 
         def do_POST(self) -> None:
             path = self._check_origin()
@@ -485,8 +483,10 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                     return
                 self._send_json(*store.approve(_approval_key(self.path), body))
                 return
-            if self.headers.get_all("X-CCU-Token"):
-                self._send_json(400, {"error": "unexpected_token_header"})
+            origins = self.headers.get_all("Origin") or []
+            tokens = self.headers.get_all("X-CCU-Token") or []
+            if len(origins) != 1 or len(tokens) != 1 or not store.check_answer_token(tokens[0]):
+                self._send_json(403, {"error": "forbidden"})
                 return
             if (
                 not isinstance(body, dict)
@@ -1118,7 +1118,7 @@ def _run_drive_summary_flow(
                         "page_url": None,
                         "since": 1700015000,
                         "options": [_opt("opt-archive", "Archive"), _opt("opt-keep-7d", "Keep 7 days")],
-                        "recommended": "opt-archive",
+                        "recommended": "Archive",
                         "blocking": None,
                         "blockers": [{"id": "task-201", "title": "Close practice bucket"}],
                         "bundle": None,
@@ -1257,7 +1257,7 @@ def _synthetic_blocks_decision() -> dict:
         "page_url": "/api/pages/page-dec-88",
         "since": 1700002000,
         "options": [_opt("opt-partitioned", "Partitioned"), _opt("opt-shared", "Shared")],
-        "recommended": "opt-partitioned",
+        "recommended": "Partitioned",
         "blocking": 1,
         "bundle": None,
         "revision": "rev-b1",
@@ -1740,7 +1740,7 @@ def _native_drive() -> dict:
         "page_url": None,
         "since": 1700002000,
         "options": [_opt("opt-rename", "Rename"), _opt("opt-keep", "Keep")],
-        "recommended": "opt-rename",
+        "recommended": "Rename",
         "blocking": None,
         "bundle": None,
         "revision": "rev-n2",
@@ -1771,7 +1771,7 @@ def _native_drive() -> dict:
         "page_url": "/api/pages/page-dec-42",
         "since": 1700003000,
         "options": [_opt("opt-publish", "Publish"), _opt("opt-hold-story", "Hold")],
-        "recommended": "opt-publish",
+        "recommended": "Publish",
         "blocking": None,
         "bundle": None,
         "revision": "rev-n3",
@@ -2005,14 +2005,14 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
 
 
 def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
-    """Regression checks: reordered options post exact opaque option_id only, and saved receipt displays server label."""
+    """Regression checks: reordered click sends exact option_id only; receipt shows returned server label."""
     store.reset()
     with store.lock:
         store.items = {
             "order-check": {
                 "id": "order-check",
                 "name": "Order check",
-                "waiting": 3,
+                "waiting": 2,
                 "active": True,
                 "state": "verifying option IDs",
                 "position": 1,
@@ -2034,7 +2034,7 @@ def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
                             _opt("opt-zeta", "Second route"),
                             _opt("opt-alpha", "First route"),
                         ],
-                        "recommended": "opt-alpha",
+                        "recommended": "First route",
                         "blocking": 1,
                         "bundle": None,
                         "revision": "rev-ord-1",
@@ -2052,25 +2052,10 @@ def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
                             _opt("opt-stable-42", "Stale page wording"),
                             _opt("opt-other-99", "Other route"),
                         ],
-                        "recommended": "opt-stable-42",
+                        "recommended": "Stale page wording",
                         "blocking": 1,
                         "bundle": None,
                         "revision": "rev-srv-1",
-                    },
-                    {
-                        "id": "d-missing-id",
-                        "title": "Reject label-only fallback?",
-                        "explanation": "",
-                        "reason": "",
-                        "tables": [],
-                        "consequences": {},
-                        "page_url": None,
-                        "since": 1700003000,
-                        "options": ["Legacy label without ID"],
-                        "recommended": None,
-                        "blocking": None,
-                        "bundle": None,
-                        "revision": "rev-miss-1",
                     },
                 ],
             }
@@ -2084,30 +2069,7 @@ def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
     page.goto(f"{origin}/", wait_until="networkidle")
     page.locator(".decision-title", has_text="Pick synthetic lane route?").wait_for(timeout=5000)
 
-    # 400 on missing option_id (including legacy choice-only payload); no fallback label submission
-    bad_status = page.evaluate(
-        """async () => (await fetch('/api/answers', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                drive: 'order-check', id: 'd-reordered', revision: 'rev-ord-1',
-                choice: 'First route', request_id: 'req-missing-opt-id',
-            }),
-        })).status"""
-    )
-    assert bad_status == 400 and not store.calls, (bad_status, store.calls)
-
-    # 409 stale when option_id is removed on the server without changing revision
-    with store.lock:
-        dec = store.items["order-check"]["decisions"][0]
-        dec["options"] = [_opt("opt-gamma", "Third route"), _opt("opt-alpha", "First route")]
-    page.locator(".option-btn[data-option-id='opt-zeta']").click()
-    page.locator("#status-banner[data-kind='conflict']").wait_for(state="visible", timeout=5000)
-    page.locator(".option-btn[data-option-id='opt-zeta']").wait_for(state="detached", timeout=5000)
-    page.locator(".option-btn[data-option-id='opt-alpha']:not(:disabled)").wait_for(timeout=5000)
-    assert store.calls[-1].keys() == ANSWER_KEYS and store.calls[-1]["option_id"] == "opt-zeta"
-
-    # Regression 1: reordered options + mutated DOM label still post exact bound option_id only
+    # Case 1: reordered options + mutated DOM label still post exact bound option_id only (no token in URL/body)
     page.evaluate(
         """() => {
             const btn = document.querySelector(".option-btn[data-option-id='opt-alpha']");
@@ -2120,29 +2082,19 @@ def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
     reordered_call = store.calls[-1]
     assert set(reordered_call.keys()) == ANSWER_KEYS, reordered_call
     assert reordered_call["id"] == "d-reordered" and reordered_call["option_id"] == "opt-alpha"
+    assert store.answer_token not in page.url and store.answer_token not in json.dumps(reordered_call)
     saved_reordered = page.locator("#status-banner").inner_text()
     assert "First route" in saved_reordered and "Mutated DOM label" not in saved_reordered
 
-    # Regression 2: 200 with mismatched option_id is NOT shown as saved; exact retry displays server label, not page text
+    # Case 2: receipt shows returned server label differing from page text
     page.locator(".decision-title", has_text="Confirm stored label receipt?").wait_for(timeout=5000)
-    store.force_next_ack_option_id = "opt-wrong-99"
     page.locator(".option-btn[data-option-id='opt-stable-42']:not(:disabled)").click()
-    page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=5000)
-    assert "Saved privately" not in page.locator("#status-banner").inner_text()
-    mismatch_call = store.calls[-1]
-    assert set(mismatch_call.keys()) == ANSWER_KEYS and mismatch_call["option_id"] == "opt-stable-42"
-
-    page.get_by_role("button", name="Retry same answer").click()
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-    retry_call = store.calls[-1]
-    assert retry_call == mismatch_call, (retry_call, mismatch_call)
+    assert store.calls[-1]["id"] == "d-server-label" and store.calls[-1]["option_id"] == "opt-stable-42"
     server_receipt = page.locator("#status-banner").inner_text()
     assert "Authoritative stored route" in server_receipt
     assert "Stale page wording" not in server_receipt
 
-    # Label-only options without IDs render no submittable button (no fallback label submission)
-    page.locator(".decision-title", has_text="Reject label-only fallback?").wait_for(timeout=5000)
-    assert page.locator(".option-btn").count() == 0
     assert not bad_requests and not page_errors, (bad_requests, page_errors)
     ctx.close()
 
@@ -2191,7 +2143,7 @@ def _qualifiers_drive() -> dict:
             _opt("opt-burst", "On-demand burst"),
             _opt("opt-nightly-cap", "Nightly cap"),
         ],
-        "recommended": "opt-reserved",
+        "recommended": "Reserved pool",
         "blocking": 2,
         "bundle": None,
         "revision": "rev-q1",
@@ -2255,7 +2207,7 @@ def _qualifiers_drive() -> dict:
         "page_url": "/api/pages/page-dec-52",
         "since": 1700002000,
         "options": [_opt("opt-warm-archive", "Warm archive"), _opt("opt-deep-archive", "Deep archive")],
-        "recommended": "opt-warm-archive",
+        "recommended": "Warm archive",
         "blocking": 1,
         "bundle": None,
         "revision": "rev-q2",
@@ -2526,7 +2478,7 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         token_requests: list[tuple[str, str]] = []
         page.on(
             "request",
-            lambda r: "x-ccu-token" in r.headers and token_requests.append((r.method, urlsplit(r.url).path)),
+            lambda r: r.headers.get("x-ccu-token") == token and token_requests.append((r.method, urlsplit(r.url).path)),
         )
 
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")

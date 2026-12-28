@@ -574,9 +574,8 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
   function getConsequence(decision, option) {
     const map = decision && decision.consequences;
     if (!map || typeof map !== "object" || Array.isArray(map) || !option) return "";
-    if (Object.prototype.hasOwnProperty.call(map, option.id)) return nonEmptyText(map[option.id]);
-    if (Object.prototype.hasOwnProperty.call(map, option.label)) return nonEmptyText(map[option.label]);
-    return "";
+    if (!Object.prototype.hasOwnProperty.call(map, option.label)) return "";
+    return nonEmptyText(map[option.label]);
   }
 
   // When a card carries its own comparison table, read per-option notes from the options block
@@ -584,10 +583,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
   function getOptionNote(decision, option, optionsBlock, hideFlattenedTable) {
     if (hideFlattenedTable && optionsBlock && Array.isArray(optionsBlock.options) && option) {
       const entry = optionsBlock.options.find(
-        (o) =>
-          o &&
-          typeof o === "object" &&
-          ((typeof o.id === "string" && o.id === option.id) || o.label === option.label)
+        (o) => o && typeof o === "object" && o.label === option.label
       );
       if (!entry) return "";
       const parts = [];
@@ -911,6 +907,14 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     ]);
   }
 
+  function readAnswerToken() {
+    const meta = document.querySelector('meta[name="ccu-token"]');
+    const raw = meta ? meta.getAttribute("content") : "";
+    const token = typeof raw === "string" ? raw.trim() : "";
+    if (!token || token === "{{token}}" || /[\r\n]/.test(token)) return "";
+    return token;
+  }
+
   async function submitAnswer(decision, option, existingRetry = null) {
     if (state.inFlightSubmit) return;
     if (!existingRetry && isOptionGuarded(decision)) return;
@@ -979,10 +983,13 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     render();
 
     let result;
+    const answerHeaders = { "Content-Type": "application/json" };
+    const answerToken = readAnswerToken();
+    if (answerToken) answerHeaders["X-CCU-Token"] = answerToken;
     try {
       result = await fetchJson("/api/answers", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: answerHeaders,
         body: JSON.stringify(payload),
       });
     } catch (_) {
@@ -1501,7 +1508,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     const optionsBlock = findOptionsBlock(decision);
-    const recommendedRaw =
+    const recommended =
       typeof decision.recommended === "string" && decision.recommended.length > 0
         ? decision.recommended
         : optionsBlock && nonEmptyText(optionsBlock.recommended)
@@ -1509,13 +1516,6 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           : null;
 
     const options = normalizeOptions(decision.options);
-    const recommendedOption =
-      recommendedRaw === null
-        ? null
-        : options.find((o) => o.id === recommendedRaw) ||
-          options.find((o) => o.label === recommendedRaw) ||
-          null;
-    const recommendedDisplay = recommendedOption ? recommendedOption.label : recommendedRaw;
 
     const reason =
       nonEmptyText(decision.reason) || (optionsBlock ? nonEmptyText(optionsBlock.reason) : "");
@@ -1531,10 +1531,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       recTag.className = "badge badge-recommended";
       recTag.textContent = "Recommended";
       recHeader.appendChild(recTag);
-      if (recommendedDisplay) {
+      if (recommended) {
         const recChoice = document.createElement("span");
         recChoice.className = "recommendation-choice";
-        recChoice.textContent = recommendedDisplay;
+        recChoice.textContent = recommended;
         recHeader.appendChild(recChoice);
       }
       const recReason = document.createElement("p");
@@ -1592,7 +1592,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         btn.dataset.choice = option.label;
         btn.setAttribute("aria-pressed", "false");
 
-        const isRecommended = recommendedOption !== null && option.id === recommendedOption.id;
+        const isRecommended = recommended !== null && option.label === recommended;
         if (isRecommended) {
           item.dataset.recommended = "true";
           btn.dataset.recommended = "true";
