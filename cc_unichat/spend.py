@@ -34,6 +34,8 @@ class Budget(Subject):
     caps: Mapping[str, int] | int | None = None
     job_caps: int | None = None
     repo_caps: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    scoped: bool = False
+    day_ceilings: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -143,9 +145,15 @@ def raised(raises: Iterable[Raise], day: str) -> dict[str, float]:
     return adds
 
 
+def keys_of(state: State, run: Run, works: set[str]) -> tuple[str, ...]:
+    k, m = key_of(state, run, works), (("meta",) if lane_of(state, run.id) == META else ())
+    return (k, *(("2",) if k not in RANKS and budget(state).scoped else ()), *m)
+
+
 def ceiling(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
-    rs = raised(state.of(Raise), today(at, budget(state).zone)) if adds is None else adds
-    return allowance(state, key, at, rs) + rs.get(key, 0.0)
+    day = today(at, (plan := budget(state)).zone)
+    rs, caps = raised(state.of(Raise), day) if adds is None else adds, plan.day_ceilings.get(day, {})
+    return max(0.0, (caps[key] if key in caps else allowance(state, key, at, rs)) + rs.get(key, 0.0))
 
 
 def allowance(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
@@ -158,7 +166,7 @@ def allowance(state: State, key: str, at: float, adds: Mapping[str, float] | Non
 def tally(state: State, runs: Iterable[Run], works: set[str], out: dict[str, float] | None = None) -> dict[str, float]:
     by_key = defaultdict(float) if out is None else out
     for r in (r for r in runs if r.dollars):
-        for k in (key_of(state, r, works), *(("meta",) if lane_of(state, r.id) == META else ())):
+        for k in keys_of(state, r, works):
             by_key[k] += r.dollars
     return by_key
 
@@ -170,7 +178,7 @@ def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tupl
     works, by_key, adds, active = book
     task = state.subjects.get(run.about)
     if not (isinstance(task, Task) and (run.role, task.role, task.needs.get("node")) == (JOB, JOB, "check")):
-        for key in (key_of(state, run, works), *(("meta",) if lane_of(state, run.id) == META else ())):
+        for key in keys_of(state, run, works):
             if by_key.get(key, 0.0) >= ceiling(state, key, at, adds):
                 return key, until(BUDGET)
     live = (r for r in active if r.id != run.id and local(r))
@@ -376,6 +384,7 @@ def configured(state: State, event: Event) -> Result:
     wait, get = Wait(deadline=bounds(event.at, data["zone"])[1]), data.get
     floats = {k: float(v) for k in ("drive", "meta_base") if (v := get(k)) is not None}
     optional = {k: get(k) for k in ("caps", "long_run_hours", "job_caps")} | {"repo_caps": get("repo_caps") or {}}
+    optional |= {"scoped": bool(get("scoped", was.scoped if was is not None else False))}
     plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional, **floats)
     lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
     state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
@@ -393,9 +402,15 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(r, held=dict(event.data), started=None)), []
 
 
+def wake_budget(s: State, e: Event, p: Budget) -> Result:
+    day, wait = today(e.at, p.zone), Wait(deadline=bounds(e.at, p.zone)[1])
+    caps = {k: v for k, v in p.day_ceilings.items() if k >= day} if p.day_ceilings else p.day_ceilings
+    return s.put(replace(p, wait=wait, day_ceilings=caps)), []
+
+
 HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, gate])
-WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
+WAKE[Budget] = wake_budget
 
 
 def model_of(run: Run) -> str | None:

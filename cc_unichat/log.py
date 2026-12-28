@@ -211,6 +211,17 @@ def _reconcile_cents(amounts: Mapping[str, Decimal], total: int) -> dict[str, in
     return base
 
 
+def _split_cents(total: Decimal, keys: Sequence[str]) -> dict[str, Decimal]:
+    q, r = divmod(max(0, _cents(total)), len(keys))
+    return {k: Decimal(q + (i < r)) / 100 for i, k in enumerate(keys)}
+
+
+def _bound(wants: Mapping[str, Decimal], cap: Decimal) -> dict[str, Decimal]:
+    if (total := sum(wants.values(), Decimal("0"))) <= cap:
+        return dict(wants)
+    return {d: _floor_cent(w * cap / total) for d, w in wants.items()} if cap > 0 else dict.fromkeys(wants, Decimal())
+
+
 def read_state(legacy: Log) -> State:
     loaded, _, _, _ = load_state(legacy.db)
     state, last = (State() if loaded is None else loaded), None
@@ -772,9 +783,9 @@ def carry(
     legacy_adds = spend.raised(state.of(spend.Raise), day)
     legacy_by = spend.tally(state, legacy_runs, legacy_works)
     budgets_report: dict[str, Any] = {}
-    if budget_sub is not None or any(r.dollars for r in legacy_runs):
-        def_val = legacy_plan.drive if legacy_plan.drive is not None else legacy_plan.ceilings.get("2")
-        default_drive = _dec(def_val if def_val is not None else float(spend.DEFAULT["ceilings"]["2"]))
+    if active_drives and (budget_sub is not None or any(r.dollars for r in legacy_runs)):
+        def_ceil = legacy_plan.ceilings.get("2", float(spend.DEFAULT["ceilings"]["2"]))
+        default_drive = _dec(legacy_plan.drive if legacy_plan.drive is not None else def_ceil)
 
         def old_rem(k: str) -> Decimal:
             return max(Decimal("0"), _dec(spend.ceiling(state, k, at, legacy_adds)) - _dec(legacy_by.get(k, 0.0)))
@@ -782,81 +793,93 @@ def carry(
         def spec_rem(k: str, by_lane: bool) -> Decimal:
             cap = _dec(legacy_plan.ceilings.get(k, float(default_drive))) + _dec(legacy_adds.get(k, 0.0))
             of = spend.lane_of if by_lane else spend.ask_of
-            inc = sum((_dec(r.dollars) for r in legacy_runs if of(state, r.id) == k), Decimal("0"))
+            inc = sum((_dec(r.dollars) for r in legacy_runs if of(state, r.id) == k), Decimal())
             return max(Decimal("0"), cap - inc)
 
-        d_by, d_adds, d_lanes, d_asks, d_ranks = {}, {}, {}, {}, {}
-        d_ceil: dict[str, dict[str, float]] = {d: {} for d in active_drives}
+        def rem_of(d: str, k: str, base: Decimal) -> Decimal:
+            return max(Decimal("0"), base + _dec(d_adds[d].get(k, 0.0)) - _dec(d_by[d].get(k, 0.0)))
+
+        def cap_day(d: str, k: str, base: Decimal, lim: Decimal) -> None:
+            if (b := _dec(d_by[d].get(k, 0.0)) + lim - _dec(d_adds[d].get(k, 0.0))) < base:
+                day_caps[d][k] = float(b)
+
+        def split_ceil(v: float) -> dict[str, Decimal]:
+            return _split_cents(_dec(v), active_drives)
+
+        shares = {rk: split_ceil(legacy_plan.ceilings.get(rk, def_ceil)) for rk in ("0", "1", "2")}
+        meta_shares = split_ceil(legacy_plan.meta_base) if legacy_plan.meta_base is not None else None
+        day_wait = Wait(deadline=spend.bounds(at, zone)[1])
+        d_by, d_adds, d_lanes, d_asks = {}, {}, {}, {}
+        day_caps: dict[str, dict[str, float]] = {d: {} for d in active_drives}
         d_work_rem: dict[str, dict[str, float]] = {d: {} for d in active_drives}
         for d in active_drives:
             s_d = drive_states[d]
+            d_lanes[d], d_asks[d] = {ln.id: str(ln.rank) for ln in s_d.of(Lane)}, {a.id for a in s_d.of(Ask)}
+            ceil_d = {rk: float(shares[rk][d]) for rk in ("0", "1", "2")} | {
+                k: float(v) for k, v in legacy_plan.ceilings.items() if k not in RANKS and k in d_asks[d]
+            }
+            meta_b = float(meta_shares[d]) if meta_shares is not None else None
+            plan_d = dataclasses.replace(
+                legacy_plan, wait=day_wait, ceilings=ceil_d, meta_base=meta_b, scoped=True, day_ceilings={}
+            )
+            s_d = drive_states[d] = s_d.put(plan_d)
             runs_d, works_d = spend.spent(s_d, at, zone), spend.drives(s_d)
             d_by[d], d_adds[d] = spend.tally(s_d, runs_d, works_d), spend.raised(s_d.of(spend.Raise), day)
-            d_lanes[d] = {ln.id: str(ln.rank) for ln in s_d.of(Lane)}
-            d_asks[d] = {a.id for a in s_d.of(Ask)}
-            d_ranks[d] = set(d_lanes[d].values()) | {k for k in d_by[d] if k in RANKS} or {"2"}
             for w in sorted(works_d):
-                w_ln = getattr(state.subjects.get(w), "lane", None)
-                if w in legacy_plan.ceilings or w in legacy_adds:
-                    rem_w = old_rem(w)
-                elif w_ln and (w_ln in legacy_plan.ceilings or w_ln in legacy_adds):
-                    rem_w = spec_rem(w_ln, True)
-                else:
-                    rem_w = min(default_drive, old_rem(w))
-                d_ceil[d][w] = float(_dec(d_by[d].get(w, 0.0)) + rem_w - _dec(d_adds[d].get(w, 0.0)))
-                d_work_rem[d][w] = float(rem_w)
+                w_ln, rem_w = getattr(state.subjects.get(w), "lane", None), old_rem(w)
+                if w_ln and (w_ln in legacy_plan.ceilings or w_ln in legacy_adds):
+                    rem_w = min(rem_w, spec_rem(w_ln, True))
+                base_w = _dec(spend.allowance(s_d, w, at, d_adds[d]))
+                uncon_w = rem_of(d, w, base_w)
+                if uncon_w > rem_w:
+                    cap_day(d, w, base_w, rem_w)
+                d_work_rem[d][w] = float(min(uncon_w, rem_w))
         legacy_rem_ranks, rank_allocs = dict[str, float](), dict[str, dict[str, Decimal]]()
         spec_pool = (set(legacy_plan.ceilings) | set(legacy_adds)) - set(RANKS) - legacy_works
         for rk in ("0", "1", "2"):
             former_r = old_rem(rk)
-            legacy_rem_ranks[rk] = float(former_r)
-            users_r = [d for d in active_drives if rk in d_ranks[d]]
-            wants = {
-                d: (
-                    sum((spec_rem(k, k in d_lanes[d]) for k in spec), Decimal("0"))
-                    if (spec := sorted(spec_pool & (set(d_lanes[d]) | d_asks[d])))
-                    else default_drive
-                )
-                for d in users_r
-            }
-            total_w = sum(wants.values(), Decimal("0"))
-            alloc = {d: _floor_cent(wants[d] * former_r / total_w) for d in users_r} if total_w > former_r > 0 else (
-                dict.fromkeys(users_r, Decimal("0")) if former_r == 0 else wants
-            )
-            rank_allocs[rk] = alloc
+            legacy_rem_ranks[rk], wants = float(former_r), {}
             for d in active_drives:
-                d_ceil[d][rk] = (
-                    float(_dec(d_by[d].get(rk, 0.0)) + alloc[d] - _dec(d_adds[d].get(rk, 0.0))) if d in alloc else 0.0
-                )
-        former_meta = old_rem("meta")
+                rem_d = rem_of(d, rk, shares[rk][d])
+                spec = [
+                    k for k in sorted(spec_pool & (set(d_lanes[d]) | d_asks[d]))
+                    if (d_lanes[d].get(k) or d_lanes[d].get(getattr(state.subjects.get(k), "lane", ""), "2")) == rk
+                ]
+                wants[d] = min(rem_d, sum((spec_rem(k, k in d_lanes[d]) for k in spec), Decimal())) if spec else rem_d
+            alloc = rank_allocs[rk] = _bound(wants, former_r)
+            for d in active_drives:
+                cap_day(d, rk, shares[rk][d], alloc[d])
+        def meta_base_for(d: str) -> Decimal:
+            if meta_shares is not None:
+                return meta_shares[d]
+            mr = str(getattr(drive_states[d].subjects.get(spend.META), "rank", 2))
+            mr_eff = max(Decimal(), _dec(day_caps[d].get(mr, float(shares[mr][d]))) + _dec(d_adds[d].get(mr, 0.0)))
+            return _dec(legacy_plan.meta) * mr_eff
+
+        meta_base_d = {d: meta_base_for(d) for d in active_drives}
+        meta_alloc = _bound({d: rem_of(d, "meta", meta_base_d[d]) for d in active_drives}, old_rem("meta"))
         for d in active_drives:
-            meta_base = (
-                float(_dec(d_by[d].get("meta", 0.0)) + former_meta - _dec(d_adds[d].get("meta", 0.0)))
-                if spend.META in d_lanes[d]
-                else 0.0
-            )
-            drv_cap = (
-                float(min(default_drive, rank_allocs["2"].get(d, Decimal("0"))))
-                if legacy_plan.drive is not None
-                else None
-            )
-            plan_d = dataclasses.replace(legacy_plan, ceilings=d_ceil[d], drive=drv_cap, meta_base=meta_base)
-            drive_states[d] = drive_states[d].put(plan_d)
-        if budget_sub is not None:
-            arch_subs[budget_sub.id] = dataclasses.replace(
-                budget_sub, wait=None, ceilings={"0": 0.0, "1": 0.0, "2": 0.0}, drive=0.0, meta_base=0.0
-            )
+            cap_day(d, "meta", meta_base_d[d], meta_alloc[d])
+            if day_caps[d]:
+                drive_states[d] = drive_states[d].put(
+                    dataclasses.replace(drive_states[d][spend.BUDGET], day_ceilings={day: day_caps[d]})
+                )
         budgets_report = {
             "day": day,
             "legacy_remaining": legacy_rem_ranks | {w: float(old_rem(w)) for w in sorted(legacy_works)},
             "drives": {
                 d: {
-                    "ranks": {rk: float(rank_allocs[rk].get(d, Decimal("0"))) for rk in ("0", "1", "2")},
+                    "daily": {rk: float(shares[rk][d]) for rk in ("0", "1", "2")},
+                    "ranks": {rk: float(rank_allocs[rk].get(d, Decimal())) for rk in ("0", "1", "2")},
                     "work": d_work_rem[d],
                 }
                 for d in active_drives
             },
         }
+    if budget_sub is not None:
+        arch_subs[budget_sub.id] = dataclasses.replace(
+            budget_sub, wait=None, ceilings={"0": 0.0, "1": 0.0, "2": 0.0}, drive=0.0, meta_base=0.0
+        )
 
     sent_by: dict[str, Sent] = {d: {} for d in (*active_drives, archive)}
     for a, pair in legacy.sent().items():
