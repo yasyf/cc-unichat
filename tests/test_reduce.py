@@ -2391,6 +2391,31 @@ def test_prior_pi_skips_runs_with_in_flight_release_until_released() -> None:
     assert prior_pi(story.state, t3) == story.state[r2]
 
 
+def test_handed_off_followup_lost_before_start_releases_box_on_retry() -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2 = f"task-{story.state.seq}"
+    story.at += 10.0
+    handed = story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
+    assert not any(e.kind == "host.release" for e in handed)
+    [r2] = [r for r in story.state.live(Run) if r.about == t2]
+    assert (r2.workspace, r2.stream) == ("w-1", None)
+
+    story.at = r2.wait.deadline
+    lost = story("deadline.fired", r2.id, deadline=story.at)
+    assert Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"}) in lost
+    [r3] = [r for r in story.state.live(Run) if r.about == t2]
+    assert r3.id != r2.id and r3.workspace is None
+    assert prior_pi(story.state, t2) is None
+    assert prior_pi(story.state, t2, kept_only=False) == story.state[r1]
+
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    assert prior_pi(story.state, t2) == story.state[r1]
+
+
 class WorkGrew(AssertionError):
     why = "defects-2: per-event work grows with history (spend.py:237, model.py:249, reduce.py:1552)"
 

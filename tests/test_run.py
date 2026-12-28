@@ -8006,6 +8006,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD^") == r2.head
         calls3 = (fakes / "cc-remote").read_text().splitlines()
         assert calls3.count("resume w-1 --config c.yaml") == 2
+        assert "destroy w-1 --config c.yaml" in calls3
         assert len([c for c in calls3 if c.startswith("pool claim ")]) == 2
         assert "suspend w-2 --config c.yaml" in calls3
         assert not any(c.startswith("extend ") or "--depth" in c for c in calls3)
@@ -8046,7 +8047,8 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert calls4.count("suspend w-3 --config c.yaml") == 2
         assert len([c for c in calls4 if c.startswith("pool claim ")]) == 3
         assert len((fakes / "uv").read_text().splitlines()) == 3
-        assert not any(c.startswith(("destroy ", "extend ")) for c in calls4)
+        assert [c for c in calls4 if c.startswith("destroy ")] == ["destroy w-1 --config c.yaml"]
+        assert not any(c.startswith("extend ") for c in calls4)
         pi_log4 = (fakes / "pi").read_text().splitlines()
         assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
         assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
@@ -8135,6 +8137,70 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     rk3, rs3, rd3 = await run.release("11.0", rel3, story.state)
     assert (rk3, rs3, rd3) == ("host.released", f"release-{r3}", {"host": "bx_2", "workspace": "w-2", "kept": True})
     assert "suspend w-2 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
+
+
+async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    story = routed()
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    story.at += 10.0
+    story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
+
+    monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
+    assert await run.kept(story.state, t2, resume_pi=True) is None
+    assert (fakes / "cc-remote").read_text().splitlines() == [
+        "resume w-1 --config c.yaml",
+        "destroy w-1 --config c.yaml",
+    ]
+    monkeypatch.setenv("FAKE_DESTROY", "1")
+    assert await run.kept(story.state, t2, resume_pi=True) is None
+    monkeypatch.delenv("FAKE_DESTROY")
+    monkeypatch.delenv("FAKE_RESUME_FAIL")
+
+    (fakes / "cc-remote").write_text("")
+    monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
+    k1, _, d1 = await run.start("12.0", start2, story.state)
+    assert (k1, d1["outcome"]) == ("run.ended", "lost")
+    assert (fakes / "cc-remote").read_text().splitlines() == [
+        "resume w-1 --config c.yaml",
+        "suspend w-1 --config c.yaml",
+    ]
+
+    (fakes / "cc-remote").write_text("")
+    monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
+    k2, _, d2 = await run.start("13.0", start2, story.state)
+    assert (k2, d2["outcome"]) == ("run.ended", "lost")
+    assert (fakes / "cc-remote").read_text().splitlines() == [
+        "resume w-1 --config c.yaml",
+        "suspend w-1 --config c.yaml",
+        "destroy w-1 --config c.yaml",
+    ]
+
+    monkeypatch.delenv("FAKE_SUSPEND_FAIL")
+    (fakes / "cc-remote").write_text("")
+    s14 = run.HOME / "runs" / "14.0.jsonl"
+    s14.parent.mkdir(parents=True, exist_ok=True)
+    h14 = {
+        "type": "ccu.start",
+        "host": "bx_1",
+        "workspace": "w-1",
+        "step": "ccu-14-0",
+        "kept": True,
+        "resumed": True,
+        "driver": pi.DRIVER,
+    }
+    s14.write_text(json.dumps(h14) + "\n")
+    story("lane.stopped", "lane-a", why="done")
+    k3, _, d3 = await run.start("14.0", start2, story.state)
+    assert (k3, d3["outcome"]) == ("run.ended", "stopped")
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
 
 
 async def test_shared_step_watcher_multiplexes_concurrent_remote_runs_retires_when_idle_and_recovers_after_crash(
