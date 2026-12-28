@@ -239,7 +239,7 @@ async def install_ui(daemon: Daemon) -> None:
     try:
         await pages.install()
     except Exception as error:
-        daemon.submit("effect.failed", "ui.install", {"kind": "ui.install", "error": repr(error)})
+        await daemon.submit_async("effect.failed", "ui.install", {"kind": "ui.install", "error": repr(error)})
 
 
 async def serve() -> None:
@@ -247,7 +247,7 @@ async def serve() -> None:
     config = tomllib.loads((HOME / "config.toml").read_text())
     table = dict(EXECUTORS)
     running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
-    table["subscribe"] = intake.subscriber(running.submit, config["owner"])
+    table["subscribe"] = intake.subscriber(running.submit_async, config["owner"])
     table["cci.follow"] = cci.follower(running)
     pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
     try:
@@ -260,11 +260,11 @@ async def serve() -> None:
             rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
             cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
             running.started()
-            running.submit("budget.configured", spend.BUDGET, cfg)
+            await running.submit_async("budget.configured", spend.BUDGET, cfg)
             running.resume()
-            running.submit("transport.start", intake.TRANSPORT, {})
+            await running.submit_async("transport.start", intake.TRANSPORT, {})
             for drive in cci.drives():
-                running.submit("cci.start", f"cci:{drive}", {})
+                await running.submit_async("cci.start", f"cci:{drive}", {})
             async with await webhook.listen(running, webhook.secret(HOME)):
                 running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
                 task.add_done_callback(running.running.discard)

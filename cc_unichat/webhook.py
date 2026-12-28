@@ -60,15 +60,37 @@ def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | No
         daemon.submit("config.merged", repo, {"base": data["base"]})
 
 
-def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) -> int:
+async def deliver_async(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | None = None) -> None:
+    if named(daemon.state, repo, data):
+        await daemon.submit_async("github", repo, data)
+    for rec_id, err in check_failed(daemon.state, repo, data):
+        await daemon.submit_async("context.failed", rec_id, err)
+    if data["event"] != "pull_request" or data["state"] != "merged":
+        return
+    if (t := REPOS.get(repo)) and t.context():
+        merged = {"commit": commit or data["head"]} | ({"number": data["numbers"][0]} if data["numbers"] else {})
+        await daemon.submit_async("context.merged", repo, merged)
+    if isinstance(at := found(), tuple) and at[0] == repo:
+        await daemon.submit_async("config.merged", repo, {"base": data["base"]})
+
+
+def parsed(key: bytes, headers: Mapping[str, str], body: bytes) -> tuple[str, dict[str, Any], str | None] | None | int:
     digest = f"sha256={hmac.new(key, body, hashlib.sha256).hexdigest()}"
     if not hmac.compare_digest(digest, headers.get("x-hub-signature-256", "")):
         return 401
     payload, event = json.loads(body), headers["x-github-event"]
     repo = payload["repository"]["full_name"]
-    if (found := facts(event, payload)) is not None:
-        commit = payload["pull_request"].get("merge_commit_sha") if event == "pull_request" else None
-        deliver(daemon, repo, {"guid": headers["x-github-delivery"], "event": event, **found}, commit)
+    if (got := facts(event, payload)) is None:
+        return None
+    commit = payload["pull_request"].get("merge_commit_sha") if event == "pull_request" else None
+    return repo, {"guid": headers["x-github-delivery"], "event": event, **got}, commit
+
+
+def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) -> int:
+    if (got := parsed(key, headers, body)) == 401:
+        return 401
+    if isinstance(got, tuple):
+        deliver(daemon, *got)
     return 200
 
 
@@ -77,7 +99,10 @@ async def handle(daemon: Daemon, key: bytes, reader: asyncio.StreamReader, write
         head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")[1:]
         headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head if line)}
         body = await reader.readexactly(int(headers.get("content-length", "0")))
-        reply = "200 OK" if take(daemon, key, headers, body) == 200 else "401 Unauthorized"
+        got = parsed(key, headers, body)
+        if isinstance(got, tuple):
+            await deliver_async(daemon, *got)
+        reply = "401 Unauthorized" if got == 401 else "200 OK"
         writer.write(f"HTTP/1.1 {reply}\r\nContent-Length: 0\r\n\r\n".encode())
         await writer.drain()
     except (ConnectionError, asyncio.IncompleteReadError):
@@ -90,5 +115,5 @@ async def listen(daemon: Daemon, key: bytes, port: int = PORT) -> asyncio.Server
     """Serve GitHub's signed deliveries on loopback from the daemon's loop, then catch up unless cci follows github."""
     server = await asyncio.start_server(partial(handle, daemon, key), "127.0.0.1", port, limit=25 * 1024 * 1024)
     if not any("github" in repo.config.get("follow", ()) for repo in REPOS.values()):
-        daemon.submit("github.missed", "github", {})
+        await daemon.submit_async("github.missed", "github", {})
     return server

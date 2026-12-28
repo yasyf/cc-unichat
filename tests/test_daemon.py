@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import threading
 import time
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, picture, reduce
+from cc_unichat import cli, log as log_mod, picture, reduce, web as web_mod
 from cc_unichat.daemon import START_PREP, STARTING, Daemon, start_prep
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.log import Log
@@ -1588,6 +1590,134 @@ async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daem
         for pending_gates in gates.values():
             for gate in pending_gates:
                 gate.set()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.parametrize("stall_at", ["apply", "save"])
+async def test_cli_show_and_dashboard_reads_serve_last_committed_state_while_writer_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall_at: str
+) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
+    daemon = Daemon(
+        Log(tmp_path / "log.db"), dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), lambda: 10.0
+    )
+    channel = web_mod.Web(daemon)
+    entered, release = threading.Event(), threading.Event()
+    try:
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        daemon.submit("lane.asked", "lane-a", {"text": "drive a"})
+        ask_a = f"ask-{daemon.state.seq}"
+        daemon.submit("ask.title", ask_a, {"title": "Before title"})
+        daemon.submit("task", ask_a, {"brief": "work a", "needs": {"node": "work"}})
+        daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
+        daemon.submit("lane.asked", "lane-b", {"text": "drive b"})
+        ask_b = f"ask-{daemon.state.seq}"
+        daemon.submit("ask.title", ask_b, {"title": "Other drive"})
+        daemon.submit("task", ask_b, {"brief": "work b", "needs": {"node": "work"}})
+        await settle(daemon)
+        pre_seq = daemon.state.seq
+
+        if stall_at == "apply":
+            orig_reduce = log_mod.reduce
+
+            def stalled_reduce(state: State, event: Any) -> Any:
+                if event.kind == "ask.title" and event.data.get("title") == "After title":
+                    entered.set()
+                    assert release.wait(5.0)
+                return orig_reduce(state, event)
+
+            monkeypatch.setattr(log_mod, "reduce", stalled_reduce)
+        else:
+            orig_persist = daemon.log.persist
+
+            def stalled_persist(before: State, after: State, sent: Any, **kw: Any) -> None:
+                if after.subjects.get(ask_a) and after[ask_a].title == "After title":
+                    entered.set()
+                    assert release.wait(5.0)
+                orig_persist(before, after, sent, **kw)
+
+            monkeypatch.setattr(daemon.log, "persist", stalled_persist)
+
+        sock = tmp_path / "ccu.sock"
+        async with (
+            await daemon.listen(sock),
+            await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0) as http,
+        ):
+            port = http.sockets[0].getsockname()[1]
+
+            async def sock_call(kind: str, subject: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+                r, w = await asyncio.open_unix_connection(str(sock))
+                try:
+                    w.write(json.dumps({"kind": kind, "subject": subject, "data": data or {}}).encode() + b"\n")
+                    await w.drain()
+                    return json.loads(await asyncio.wait_for(r.readline(), 5.0))
+                finally:
+                    w.close()
+
+            async def http_get(path: str, token: str | None = None) -> tuple[int, bytes]:
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    hdr = f"X-CCU-Token: {token}\r\n" if token else ""
+                    w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+                    await w.drain()
+                    raw = await asyncio.wait_for(r.read(), 5.0)
+                finally:
+                    w.close()
+                head, _, body = raw.partition(b"\r\n\r\n")
+                return int(head.split(b" ", 2)[1]), body
+
+            async def sse_first(path: str) -> tuple[int, dict[str, Any]]:
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                    await w.drain()
+                    await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5.0)
+                    dec, buf = zlib.decompressobj(31), b""
+                    while b"\n\n" not in buf:
+                        buf += dec.decompress(await asyncio.wait_for(r.read(65536), 5.0))
+                finally:
+                    w.close()
+                frame = buf.split(b"\n\n", 1)[0].decode().splitlines()
+                return int(frame[0].split(": ", 1)[1]), json.loads(frame[1].split(": ", 1)[1])
+
+            write1 = asyncio.create_task(sock_call("ask.title", ask_a, {"title": "After title"}))
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            write2 = asyncio.create_task(sock_call("ruling", "ordered", {"words": "second write"}))
+
+            # Pre-commit reads succeed before the stalled writer is released and never observe dirty state.
+            shown_pre = await sock_call("show", ask_a)
+            log_pre = await sock_call("log", ask_a, {"of": "ask.title"})
+            code_unauth, _ = await http_get(f"/api/item/{ask_a}")
+            code_pre, body_pre = await http_get(f"/api/item/{ask_a}", channel.token)
+            code_hist, _ = await http_get(f"/history?drive={ask_a}")
+            sse_seq_pre, sse_pre = await sse_first(f"/stream?drive={ask_a}")
+
+            assert not write1.done() and not write2.done()
+            assert shown_pre["title"] == "Before title"
+            assert [e["data"]["title"] for e in log_pre["events"]] == ["Before title"]
+            assert code_unauth == 403 and code_pre == 200 and code_hist == 200
+            assert json.loads(body_pre)["title"] == "Before title"
+            assert sse_seq_pre == pre_seq and sse_pre["view"]["drive"] == ask_a
+            assert sse_pre["view"]["asks"][ask_a]["title"] == "Before title"
+            assert ask_b not in sse_pre["view"]["asks"]
+
+            release.set()
+            r1, r2 = await asyncio.wait_for(asyncio.gather(write1, write2), 5.0)
+            assert r1 == {"seq": pre_seq + 1} and r2 == {"seq": pre_seq + 2}
+
+            # Post-commit reads immediately observe fresh committed state.
+            assert (await sock_call("show", ask_a))["title"] == "After title"
+            code_post, body_post = await http_get(f"/api/item/{ask_a}", channel.token)
+            assert code_post == 200 and json.loads(body_post)["title"] == "After title"
+            sse_seq_post, sse_post = await sse_first(f"/stream?drive={ask_a}")
+            assert sse_seq_post == pre_seq + 2 and sse_post["view"]["asks"][ask_a]["title"] == "After title"
+            assert ask_b not in sse_post["view"]["asks"]
+    finally:
+        release.set()
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()

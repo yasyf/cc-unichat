@@ -13,7 +13,7 @@ from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower
 from .model import Effect, State
 from .reduce import HANDLERS
-from .webhook import deliver
+from .webhook import deliver, deliver_async
 
 ADDRESS = ("127.0.0.1", 7377)
 DRIVES = {"github": ("github",), "trunk": ("ejected",), "context": ("ccu.context",), "ccu": ()}
@@ -47,7 +47,7 @@ def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
     return repo, {"guid": record["id"], "event": EVENTS[record["topic"]], "numbers": numbers, **found}
 
 
-def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
+def _events(state: State, record: Mapping[str, Any]) -> tuple[str, Any]:
     if (drive := record.get("drive")) == "ccu" or drive not in (*DRIVES, None):
         if isinstance(raw_seq := record["seq"], bool):
             raise TypeError("ccu record seq must be an int")
@@ -56,8 +56,8 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
             data["text"] = Path(path).read_text()
         if (to := record.get("to")) is not None and not isinstance(to, list):
             raise TypeError("ccu record to must be a list")
-        daemon.submit("cci.record", f"cci:{drive}", data)
-    elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
+        return "events", [("cci.record", f"cci:{drive}", data)]
+    if record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
         body, path = record["body"], (record.get("refs") or {}).get("path") or ""
         if isinstance(body, Mapping):
             text, raw_name = body["text"] if "text" in body else body["body"], body.get("name") or path
@@ -69,14 +69,34 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
             raise ValueError("empty ccu.context body")
         name = raw_name.replace("\\", "/").rsplit("/", 1)[-1] if isinstance(raw_name, str) and raw_name else ""
         data = {"text": text, "cci": record["seq"]} | ({"name": name} if name else {})
-        daemon.submit("context.put", record.get("lane") or "", data)
-    elif record["drive"] == "trunk":
+        return "events", [("context.put", record.get("lane") or "", data)]
+    if record["drive"] == "trunk":
         name, _, num = record["refs"]["prs"][0].partition("#")
-        for change in named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []}):
-            if change.queued:
-                daemon.submit("change.landing", change.id, {"head": change.queued, "error": record["text"]})
-    elif (found := github(record)) is not None:
-        deliver(daemon, *found)
+        evs = [
+            ("change.landing", change.id, {"head": change.queued, "error": record["text"]})
+            for change in named(state, name, {"numbers": [int(num)] if num.isdigit() else []})
+            if change.queued
+        ]
+        return "events", evs
+    return ("github", found) if (found := github(record)) is not None else ("events", [])
+
+
+def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
+    kind, items = _events(daemon.state, record)
+    if kind == "github":
+        deliver(daemon, *items)
+    else:
+        for ev in items:
+            daemon.submit(*ev)
+
+
+async def take_async(daemon: Daemon, record: Mapping[str, Any]) -> None:
+    kind, items = _events(daemon.state, record)
+    if kind == "github":
+        await deliver_async(daemon, *items)
+    else:
+        for ev in items:
+            await daemon.submit_async(*ev)
 
 
 def follower(daemon: Daemon) -> Executor:
@@ -93,16 +113,16 @@ def follower(daemon: Daemon) -> Executor:
             status = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)).split(b" ", 2)[1]
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
-            daemon.submit("cci.up", subject, attempt)
+            await daemon.submit_async("cci.up", subject, attempt)
             if drive == "github":
-                daemon.submit("github.missed", drive, {})
+                await daemon.submit_async("github.missed", drive, {})
             async for line in reader:
                 if not line.startswith(b"data: "):
                     continue
                 try:
-                    take(daemon, json.loads(line[6:]))
+                    await take_async(daemon, json.loads(line[6:]))
                 except (ValueError, LookupError, TypeError, AttributeError) as error:
-                    daemon.submit("cci.unread", subject, {"error": repr(error)})
+                    await daemon.submit_async("cci.unread", subject, {"error": repr(error)})
             return "cci.lost", subject, {**attempt, "error": "the stream ended"}
         except Exception as error:
             return "cci.lost", subject, {**attempt, "error": repr(error)}

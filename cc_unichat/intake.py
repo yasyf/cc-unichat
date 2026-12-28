@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -101,12 +102,12 @@ async def follow(lines: AsyncIterator[bytes], ack: Ack, submit: Submit, owner: s
             event = event_of(frame, owner)
         except (KeyError, ValueError) as error:
             event = "transport.unread", TRANSPORT, {"frame": frame["id"], "error": repr(error)}
-        if event:
-            submit(*event)
+        if event and inspect.isawaitable(res := submit(*event)):
+            await res
         await ack(frame["id"])
 
 
-async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], None]) -> str:
+async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], Any]) -> str:
     writer: asyncio.StreamWriter | None = None
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(socket), CONNECT)
@@ -114,7 +115,8 @@ async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], 
         hello = json.loads(await asyncio.wait_for(reader.readline(), CONNECT) or "{}")
         if not hello.get("ok"):
             return hello.get("error", "cc-slack closed the subscription")
-        on_up()
+        if inspect.isawaitable(up := on_up()):
+            await up
 
         async def ack(frame: str) -> None:
             writer.write(json.dumps({"ack": frame}).encode() + b"\n")

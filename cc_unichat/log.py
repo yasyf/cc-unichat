@@ -170,9 +170,9 @@ def unfired(state: State, before: float) -> State:
 
 class Log:
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
-        self.path = Path(path)
+        self.path, self.readonly = Path(path), readonly
         target = f"{self.path.resolve().as_uri()}?mode=ro" if readonly else path
-        self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
+        self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0, check_same_thread=False)
         if not readonly:
             self.db.executescript(SCHEMA)
 

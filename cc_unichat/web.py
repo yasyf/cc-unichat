@@ -8,6 +8,7 @@ import ssl
 import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
@@ -172,9 +173,13 @@ def replaced(state: State, id: str, log: Log | None) -> str:
     if log is None or not (id.startswith("dec-") or id.startswith("page-dec-")):
         return id
     prefix, did = ("page-", id[5:]) if id.startswith("page-dec-") else ("", id)
-    if isinstance(state.subjects.get(did), Decision) or not (n := did[4:]).isdigit():
+    if isinstance(state.subjects.get(did), Decision) or not (n := did[4:]).isdigit() or int(n) > state.seq:
         return id
-    events = log.events([int(n)])
+    if getattr(log, "readonly", False):
+        events = log.events([int(n)])
+    else:
+        with closing((ro := Log(log.path, readonly=True)).db):
+            events = ro.events([int(n)])
     if not events or events[0].kind != "decide" or not isinstance(target := events[0].data.get("replaces"), str):
         return id
     resolved = f"{prefix}{target}"
@@ -638,11 +643,12 @@ class Web:
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
         self.timer: asyncio.TimerHandle | None = None
         daemon.watchers.append(self.changed)
-        sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
-        row = db.execute("select sql from sqlite_master where type='index' and name='moments'").fetchone()
-        if not row or row[0].lower() != sql.lower():
-            db.execute("drop index if exists moments")
-            db.execute(sql)
+        with daemon._db_lock:
+            sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
+            row = db.execute("select sql from sqlite_master where type='index' and name='moments'").fetchone()
+            if not row or row[0].lower() != sql.lower():
+                db.execute("drop index if exists moments")
+                db.execute(sql)
 
     def heard(self, action: str, value: str, head: str | None = None) -> Outcome | None:
         """Turn a tap, key, answer or question on the dashboard into the event Slack would produce for it."""
@@ -695,24 +701,28 @@ class Web:
             sent[1] = shown
             woke.set()
 
-    def page(self, after: int = 0, before: int | None = None, drive: str | None = None) -> dict[str, Any]:
-        state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
+    def page(
+        self, after: int = 0, before: int | None = None, drive: str | None = None, state: State | None = None
+    ) -> dict[str, Any]:
+        state = self.daemon.state if state is None else state
+        cursor = min(before, state.seq + 1) if before else state.seq + 1
         names, works, full = lane_names(state), live_drives(state), False
         floor = max(after, seq(drive) - 1) if drive else after
         rows: dict[str | int, dict[str, Any]] = {}
-        for _ in range(SCAN):
-            if len(rows) >= PAGE or not (chunk := self.daemon.log.page(MOMENTS, floor, cursor, PAGE, index="moments")):
-                break
-            cursor, full = chunk[0].seq, len(chunk) == PAGE
-            for e in reversed(chunk):
-                if (m := moment(e, state, names)) and (drive is None or moment_drive(state, works, m) == drive):
-                    rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
-            if not full:
-                break
-        hist = sorted(rows.values(), key=lambda m: m["seq"])
-        extra = len(hist) > PAGE
-        hist = hist[-PAGE:]
-        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, floor, cursor, 1, index="moments")))
+        with closing((log := Log(self.daemon.log.path, readonly=True)).db):
+            for _ in range(SCAN):
+                if len(rows) >= PAGE or not (chunk := log.page(MOMENTS, floor, cursor, PAGE, index="moments")):
+                    break
+                cursor, full = chunk[0].seq, len(chunk) == PAGE
+                for e in reversed(chunk):
+                    if (m := moment(e, state, names)) and (drive is None or moment_drive(state, works, m) == drive):
+                        rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
+                if not full:
+                    break
+            hist = sorted(rows.values(), key=lambda m: m["seq"])
+            extra = len(hist) > PAGE
+            hist = hist[-PAGE:]
+            has_older = extra or (full and bool(log.page(MOMENTS, floor, cursor, 1, index="moments")))
         more = (hist[0]["seq"] if extra else cursor) if has_older else None
         span = {
             "from": hist[0]["at"] if hist else None,
@@ -721,12 +731,15 @@ class Web:
         }
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
-    def snapshot(self, view: Mapping[str, Any], after: int = 0) -> bytes:
-        payload = json.dumps({"view": view, "assets": ASSETS, **self.page(after, drive=view["drive"])}, default=sorted)
-        return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
+    def snapshot(self, view: Mapping[str, Any], after: int = 0, state: State | None = None) -> bytes:
+        state = self.daemon.state if state is None else state
+        page = self.page(after, drive=view["drive"], state=state)
+        payload = json.dumps({"view": view, "assets": ASSETS, **page}, default=sorted)
+        return f"id: {state.seq}\ndata: {payload}\n\n".encode()
 
     async def listen(self, port: int = PORT, home: Path | None = None) -> list[str]:
         """Serve on loopback and on this machine's tailnet addresses; return the links, the tailnet one first."""
+        self.daemon._loop = asyncio.get_running_loop()
         server = await asyncio.start_server(lambda r, w: self.handle(r, w, True), "127.0.0.1", port)
         port = port or server.sockets[0].getsockname()[1]
         if (net := await tailscale() if home else None) is None:
@@ -766,18 +779,27 @@ class Web:
             elif method == "GET" and path == "/history":
                 qs = parse_qs(query, keep_blank_values=True)
                 b, drive = (qs[k][0] if k in qs else None for k in ("before", "drive"))
-                reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=drive)).encode())
+                state = self.daemon.state
+                out = await asyncio.to_thread(self.page, before=int(b) if b else None, drive=drive, state=state)
+                reply = response(200, json.dumps(out).encode())
             elif method == "GET" and api:
-                s, out = self.daemon.state, {"error": FORBIDDEN}
-                if signed and path.startswith("/api/run/"):
-                    r = s.subjects.get(unquote(path[9:-6]))
-                    p = Path(r.stream) if isinstance(r, Run) and r.stream else None
-                    after = int(target.partition("after=")[2].split("&")[0] or 0)
-                    out = steps(p, after) if p and p.is_file() else None
-                elif signed:
-                    out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
-                body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
-                reply = response(403 if not signed else 200 if out else 404, body)
+                if not signed:
+                    reply = response(403, json.dumps({"error": FORBIDDEN}, default=sorted).encode())
+                else:
+                    state, at = self.daemon.state, self.daemon.now()
+
+                    def read_api() -> bytes:
+                        if path.startswith("/api/run/"):
+                            r = state.subjects.get(unquote(path[9:-6]))
+                            p = Path(r.stream) if isinstance(r, Run) and r.stream else None
+                            after = int(target.partition("after=")[2].split("&")[0] or 0)
+                            out: Any = steps(p, after) if p and p.is_file() else None
+                        else:
+                            out = item_row(state, unquote(path[10:]), at, self.daemon.log)
+                        return SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
+
+                    body = await asyncio.to_thread(read_api)
+                    reply = response(200 if body else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
                 raw = None if local else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
@@ -810,18 +832,19 @@ class Web:
     async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
         if not allowed or body.get("fromCustom"):
             return 403, response(403, json.dumps({"error": FORBIDDEN if not allowed else CUSTOM}).encode())
-        try:
-            outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
-        except WebError as error:
-            return 400, response(400, json.dumps({"error": str(error)}).encode())
-        self.daemon.drain()
-        if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
-            return 409, response(409, json.dumps({"error": why}).encode())
-        d = outcome[0] == "decision.undone" and self.daemon.state[outcome[1]]
-        if d and (d.answer_seq is None or d.answer_seq != body.get("answer_seq")):
-            won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
-            return 409, response(409, json.dumps({"error": UNDONE} | won).encode())
-        state = self.daemon.submit(*outcome)
+        async with self.daemon._write_lock():
+            try:
+                outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
+            except WebError as error:
+                return 400, response(400, json.dumps({"error": str(error)}).encode())
+            await self.daemon._drain_async()
+            if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
+                return 409, response(409, json.dumps({"error": why}).encode())
+            d = outcome[0] == "decision.undone" and self.daemon.state[outcome[1]]
+            if d and (d.answer_seq is None or d.answer_seq != body.get("answer_seq")):
+                won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
+                return 409, response(409, json.dumps({"error": UNDONE} | won).encode())
+            state = await self.daemon._submit_unlocked(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
             return 409, response(409, json.dumps({"error": STALE}).encode())
         return 200, response(200, json.dumps({"seq": state.seq}).encode())
@@ -830,16 +853,24 @@ class Web:
         qs = parse_qs(query, keep_blank_values=True)
         drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
-        about = replaced(self.daemon.state, about, self.daemon.log) if about else None
-        shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about))
-        digests, raw = [shown, shown], self.snapshot(view, after)
+        state, at = self.daemon.state, self.daemon.now()
+
+        def initial() -> tuple[dict[str, Any], str, bytes]:
+            target = replaced(state, about, self.daemon.log) if about else None
+            view = project(state, at, drive, target)
+            return fingerprints(view), view["drive"], self.snapshot(view, after, state=state)
+
+        shown, selected, raw = await asyncio.to_thread(initial)
+        digests = [shown, shown]
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
             + gz.compress(raw)
             + gz.flush(zlib.Z_SYNC_FLUSH)
         )
-        self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, view["drive"]
+        self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, selected
+        if self.daemon.state.seq != state.seq and self.timer is None:
+            self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())
         try:

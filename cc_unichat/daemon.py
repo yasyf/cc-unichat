@@ -4,8 +4,9 @@ import asyncio
 import json
 import re
 import socket
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import closing, nullcontext
 from dataclasses import asdict
 from itertools import takewhile
@@ -188,7 +189,8 @@ def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
 
 
 def logged(log: Log, state: State, subject: str, data: Mapping[str, Any]) -> dict[str, Any]:
-    of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or state.seq + 1
+    of, text = data.get("of", ""), data.get("text", "")
+    before = min(b, state.seq + 1) if (b := data.get("before")) else state.seq + 1
     clauses = [("kind = ?", of), ("subject = ?", subject)]
     where, terms = " and ".join(c for c, v in clauses if v) or "1", tuple(v for _, v in clauses if v)
     after, limit = data.get("after", 0), data.get("limit", 50)
@@ -199,6 +201,68 @@ def logged(log: Log, state: State, subject: str, data: Mapping[str, Any]) -> dic
     if len(text) < 3:
         return {"refused": "a text search needs at least 3 characters"}
     return {"events": [asdict(e) for e in log.search(drive, text, where, after, before, limit, terms)]}
+
+
+def shown(state: State, subject: str, data: Mapping[str, Any], at: float) -> dict[str, Any]:
+    if data.get("list"):
+        ties, subjects = ("lane", "ask", "about"), state.subjects.values()
+        under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
+        under = under if subject else [s for s in subjects if isinstance(s, Lane)]
+        return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
+    if (found := state.subjects.get(subject)) is not None:
+        if isinstance(found, Task):
+            runs = [r.id for r in state.of(Run) if r.about == subject and r.role != "judge"]
+            gen = hosts.generations(state).get(found.id, 0) if found.after else 0
+            blk = hosts.blocked_by(state, found) if found.open else {}
+            return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
+        if isinstance(found, Change) and not data.get("json"):
+            return short_change(found)
+        return asdict(found) | runner.ask_facts(state, found)
+    text = spend.live if data.get("full") else lambda s, _: spend.attention(s)
+    bare = spend.hosts if data.get("json") else lambda s, t: {"text": text(s, t)}
+    return {"unknown": subject} if subject else bare(state, at)
+
+
+def check_tool(
+    state: State, at: float, kind: str, subject: str, data: Mapping[str, Any], *, local: bool
+) -> tuple[str, Any, Any]:
+    check = kind == "drive.check"
+    ev_kind = "drive.started" if check else kind
+    if kind == "task" and (data.get("needs") or {}).get("fyi"):
+        subject = found.id if (found := reduce.owning(state, subject)) else subject
+    if kind == "task" and data.get("role") == hosts.JOB:
+        if (t := changes.task_of(state.subjects, data.get("run"))) is not None:
+            subject = subject or t.ask
+            data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
+    if kind == "change.reported":
+        subject, data = normalize_change(subject, data)
+    if ev_kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
+        if (found := reduce.named(state, subject)) is None:
+            return "refused", NAMELESS.format(subject), None
+        subject = found
+    if isinstance(ev_data := prepare(state, ev_kind, subject, data, local=local), str):
+        return "refused", ev_data, None
+    trial = Event(state.seq + 1, at, ev_kind, subject, json.loads(json.dumps(ev_data)))
+    try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
+        reduce.applied(state, trial)
+    except Exception as error:  # still tallied, so a handler bug earns its fix
+        detail = f"{type(error).__name__}: {error}"
+        refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
+        return "error", (subject, refused), f"{ev_kind} {subject} cannot be applied: {detail}"
+    if check:
+        return "check", drive.check_summary(state, ev_data["plan"]), None
+    return "ok", subject, ev_data
+
+
+def tool_reply(kind: str, subject: str, ev_data: Mapping[str, Any], state: State) -> dict[str, Any]:
+    if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
+        more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
+        return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+    if kind in ("drive.started", "drive.revised"):
+        return drive.reply(state, ev_data["plan"]["ask_id"])
+    if kind == "lane.stopped":
+        return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
+    return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
 
 class Daemon:
@@ -223,6 +287,24 @@ class Daemon:
         self.prep: dict[str, asyncio.Semaphore] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
+        self._db_lock = threading.RLock()
+        self._writer: asyncio.Lock | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _write_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._writer is None or self._loop is not loop:
+            self._writer, self._loop = asyncio.Lock(), loop
+        return self._writer
+
+    def _bg(self, coro: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(coro)
+        self.running.add(task)
+        task.add_done_callback(self.running.discard)
+
+    def _db[T](self, fn: Callable[..., T], *args: Any) -> T:
+        with self._db_lock:
+            return fn(*args)
 
     async def replay(self) -> State:
         def fold() -> State:
@@ -243,37 +325,102 @@ class Daemon:
             self.drain()
         return self.append(kind, subject, data, done, queued)
 
+    async def _submit_unlocked(
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+    ) -> State:
+        if not self.ready:
+            raise RuntimeError(STARTING)
+        if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
+            await self._drain_async()
+        return await self._append_async(kind, subject, data, done, queued)
+
+    async def submit_async(
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+    ) -> State:
+        async with self._write_lock():
+            return await self._submit_unlocked(kind, subject, data, done, queued)
+
     def wake(self) -> None:
         if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
             self.append("host.woke", "host", {}, None, None)
         self.drift = drift
 
+    async def _wake_async(self) -> None:
+        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
+            self.drift = drift
+            await self._append_async("host.woke", "host", {}, None, None)
+        self.drift = drift
+
+    def _write_event(
+        self,
+        before: State,
+        at: float,
+        kind: str,
+        subject: str,
+        data: Mapping[str, Any],
+        done: str | None,
+        queued: int | None,
+    ) -> tuple[State, list[tuple[str, Effect]], set[str]]:
+        with self._db_lock:
+            after, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+            dropped: set[str] = set()
+            if kind in ("run.ended", "deadline.fired") and isinstance(moved := after.subjects.get(subject), Run):
+                if not moved.open and (
+                    ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}
+                ):
+                    self.log.drop(*ids)
+                    dropped = ids
+        return after, outbox, dropped
+
+    def _commit(
+        self, before: State, after: State, ev: Event, outbox: list[tuple[str, Effect]], dropped: set[str]
+    ) -> State:
+        def notify() -> None:
+            moved = after.subjects.get(ev.subject)
+            self.awake.set()
+            for woke, task in self.followers.items():
+                if ev.subject == task or (isinstance(moved, Run) and moved.about == task):
+                    woke.set()
+            for watch in self.watchers:
+                watch(before, after, ev)
+            for id in dropped:
+                if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
+                    task.cancel()
+            for id, effect in outbox:
+                self.spawn(id, effect)
+            self.arm()
+
+        self.state = after
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is None and self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(notify)
+        else:
+            notify()
+        return after
+
     def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
         self.wake()
         before, at = self.state, self.now()
-        self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
-        moved = self.state.subjects.get(subject)
-        self.awake.set()
-        for woke, task in self.followers.items():
-            if subject == task or (isinstance(moved, Run) and moved.about == task):
-                woke.set()
-        for watch in self.watchers:
-            watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        if kind in ("run.ended", "deadline.fired") and isinstance(moved, Run):
-            if not moved.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}):
-                self.log.drop(*ids)
-                for id in ids:
-                    if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
-                        task.cancel()
-        for id, effect in outbox:
-            self.spawn(id, effect)
-        self.arm()
-        return self.state
+        after, outbox, dropped = self._write_event(before, at, kind, subject, data, done, queued)
+        return self._commit(before, after, Event(after.seq, at, kind, subject, data), outbox, dropped)
+
+    async def _append_async(
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None
+    ) -> State:
+        await self._wake_async()
+        before, at = self.state, self.now()
+        after, outbox, dropped = await asyncio.to_thread(
+            self._write_event, before, at, kind, subject, data, done, queued
+        )
+        return self._commit(before, after, Event(after.seq, at, kind, subject, data), outbox, dropped)
 
     def drop(self, ids: set[str]) -> None:
         if ids:
-            self.log.drop(*ids)
+            self._db(self.log.drop, *ids)
             for task in [t for t in self.running if t.get_name() in ids]:
                 self.running.discard(task)
                 task.cancel()
@@ -291,15 +438,21 @@ class Daemon:
         r = self.state.subjects.get(run_id)
         return isinstance(r, Run) and r.open and not reduce.task_stopped(self.state, r)
 
+    async def _progress_async(self, run_id: str, data: Mapping[str, Any]) -> None:
+        async with self._write_lock():
+            if self.live_run(run_id):
+                await self._submit_unlocked("run.alive", run_id, data)
+
     def progress(self, run_id: str, data: Mapping[str, Any]) -> bool:
         if not self.live_run(run_id):
             return False
-        self.submit("run.alive", run_id, data)
+        self._bg(self._progress_async(run_id, data))
         return self.live_run(run_id)
 
     async def execute(self, id: str, effect: Effect) -> None:
         if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
-            self.log.drop(id)
+            async with self._write_lock():
+                await asyncio.to_thread(self._db, self.log.drop, id)
             return
         tok = runner.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
         cur = runner.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
@@ -323,58 +476,82 @@ class Daemon:
                 runner.PROGRESS.reset(tok)
             if cur is not None:
                 runner.CURRENT.reset(cur)
-        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
-            outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
-        if outcome is None:
-            self.log.drop(id)
-            return
-        kind, subject, data = outcome
-        if kind == "run.ended" and not (effect.kind == "run.start" and data.get("outcome") == "unstarted"):
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
-        elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
-            if self.live_run(subject) and (stream := self.state[subject].stream):
-                if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
-                    data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
-        elif kind == "titled" and effect.data.get("stale"):
-            queued = sorted({e.data["about"] for _, e in self.log.pending("title") if not e.data.get("stale")})
-            data = {**data, "stale": True} | ({"titling": queued} if queued else {})
-        self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        async with self._write_lock():
+            if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
+                outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
+            if outcome is None:
+                await asyncio.to_thread(self._db, self.log.drop, id)
+                return
+            kind, subject, data = outcome
+            if kind == "run.ended" and not (effect.kind == "run.start" and data.get("outcome") == "unstarted"):
+                data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+            elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
+                if self.live_run(subject) and (stream := self.state[subject].stream):
+                    pending = await asyncio.to_thread(self._db, self.log.pending, "run.follow")
+                    if not any(e.data["run"] == subject for _, e in pending):
+                        data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
+            elif kind == "titled" and effect.data.get("stale"):
+                pending = await asyncio.to_thread(self._db, self.log.pending, "title")
+                queued = sorted({e.data["about"] for _, e in pending if not e.data.get("stale")})
+                data = {**data, "stale": True} | ({"titling": queued} if queued else {})
+            done = None if kind == "effect.failed" and effect.kind == "title" else id
+            await self._submit_unlocked(kind, subject, data, done=done)
+
+    async def _fire_async(self) -> None:
+        async with self._write_lock():
+            await self._drain_async()
+            self.arm()
 
     def arm(self) -> None:
         if self.timer:
             self.timer.cancel()
         at = next((d for d, id in clock.deadlines(self.state) if id not in self.publishing.values()), None)
-        self.timer = None if at is None else asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
+        if at is None:
+            self.timer = None
+            return
+        self._loop = loop = asyncio.get_running_loop()
+        self.timer = loop.call_later(max(0.0, at - self.now()), lambda: self._bg(self._fire_async()))
 
     def drain(self) -> None:
         for deadline, id in clock.deadlines(self.state):
             if deadline <= self.now() and id not in self.publishing.values():
                 self.submit("deadline.fired", id, {"deadline": deadline})
 
+    async def _drain_async(self) -> None:
+        for deadline, id in clock.deadlines(self.state):
+            if deadline <= self.now() and id not in self.publishing.values():
+                await self._append_async("deadline.fired", id, {"deadline": deadline}, None, None)
+
     def fire(self) -> None:
         self.drain()
         self.arm()
 
     def flush(self) -> None:
-        for row_id, kind, subject, data in self.log.queued():
+        for row_id, kind, subject, data in self._db(self.log.queued):
             self.submit(kind, subject, data, queued=row_id)
+
+    async def _flush_async(self) -> None:
+        for row_id, kind, subject, data in await asyncio.to_thread(self._db, self.log.queued):
+            await self._submit_unlocked(kind, subject, data, queued=row_id)
 
     def resume(self) -> None:
         self.flush()
-        for id, effect in self.log.pending():
+        for id, effect in self._db(self.log.pending):
             self.spawn(id, effect)
         self.arm()
 
     def started(self) -> State:
-        pending = self.log.pending()
+        with self._db_lock:
+            pending = self.log.pending()
+            missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
+            answered_at = self.log.last_at("decision.answered", missing)
+            unbound = [d for d in self.state.of(Decision) if d.answer is not None and d.answer_seq is None]
+            ats = {d.id: answered_at.get(d.id, d.answered_at) for d in unbound}
+            answer_seq = self.log.seq_at("decision.answered", ats)
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         stopping = sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         retitling = sum(1 for _, e in pending if e.kind == "title" and e.data.get("stale"))
-        missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
-        answered_at = self.log.last_at("decision.answered", missing)
-        unbound = [d for d in self.state.of(Decision) if d.answer is not None and d.answer_seq is None]
-        answer_seq = self.log.seq_at("decision.answered", {d.id: answered_at.get(d.id, d.answered_at) for d in unbound})
         pairs = (("titling", titling), ("retitling", retitling), ("answered_at", answered_at), ("stopping", stopping))
         pairs += (("answer_seq", answer_seq),)
         extra = {k: v for k, v in pairs if v}
@@ -384,6 +561,7 @@ class Daemon:
         return state
 
     async def listen(self, socket: Path) -> asyncio.Server:
+        self._loop = asyncio.get_running_loop()
         socket.unlink(missing_ok=True)
         server = await asyncio.start_unix_server(self.handle, socket, limit=64 * 1024 * 1024)
         if self.ready:
@@ -394,89 +572,70 @@ class Daemon:
         if not self.ready:
             return {"refused": STARTING}
         kind, subject, data = request["kind"], request["subject"], request.get("data") or {}
-        if kind == "show" and data.get("list"):
-            ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
-            under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
-            under = under if subject else [s for s in subjects if isinstance(s, Lane)]
-            return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
         if kind == "show":
-            if (found := self.state.subjects.get(subject)) is not None:
-                if isinstance(found, Task):
-                    runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
-                    gen = hosts.generations(self.state).get(found.id, 0) if found.after else 0
-                    blk = hosts.blocked_by(self.state, found) if found.open else {}
-                    return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
-                if isinstance(found, Change) and not data.get("json"):
-                    return short_change(found)
-                return asdict(found) | runner.ask_facts(self.state, found)
-            text = spend.live if data.get("full") else lambda s, _: spend.attention(s)
-            bare = spend.hosts if data.get("json") else lambda s, t: {"text": text(s, t)}
-            return {"unknown": subject} if subject else bare(self.state, self.now())
+            return shown(self.state, subject, data, self.now())
         if kind == "inbox":
             if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
-            return {"items": [mail(e) for e in self.log.events(list(fresh))]}
+            return {"items": [mail(e) for e in self._db(self.log.events, list(fresh))]}
         if kind == "spend":
             return spend.summary(self.state, self.now())
-        check = kind == "drive.check"
-        ev_kind = "drive.started" if check else kind
-        if not check:
+        if kind != "drive.check":
             self.flush()
             self.drain()
             self.wake()
-        if kind == "task" and (data.get("needs") or {}).get("fyi"):
-            subject = found.id if (found := reduce.owning(self.state, subject)) else subject
-        if kind == "task" and data.get("role") == hosts.JOB:
-            if (t := changes.task_of(self.state.subjects, data.get("run"))) is not None:
-                subject = subject or t.ask
-                data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
-        if kind == "change.reported":
-            subject, data = normalize_change(subject, data)
-        if ev_kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
-            if (found := reduce.named(self.state, subject)) is None:
-                return {"refused": NAMELESS.format(subject)}
-            subject = found
-        if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local), str):
-            return {"refused": ev_data}
-        trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
-        try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
-            reduce.applied(self.state, trial)
-        except Exception as error:  # still tallied, so a handler bug earns its fix
-            detail = f"{type(error).__name__}: {error}"
-            if not check:
-                refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
-                self.submit("tool.refused", subject, refused)
-            return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
-        if check:
-            return drive.check_summary(self.state, ev_data["plan"])
-        state = self.append(kind, subject, ev_data, None, None)
-        if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
-            more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
-            return {"seq": state.seq, "id": op.record, "path": op.path, **more}
-        if kind in ("drive.started", "drive.revised"):
-            return drive.reply(state, ev_data["plan"]["ask_id"])
-        if kind == "lane.stopped":
-            return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
-        return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
+        tag, a, b = check_tool(self.state, self.now(), kind, subject, data, local=local)
+        if tag == "refused":
+            return {"refused": a}
+        if tag == "error":
+            if kind != "drive.check":
+                self.submit("tool.refused", a[0], a[1])
+            return {"refused": b}
+        return a if tag == "check" else tool_reply(kind, a, b, self.append(kind, a, b, None, None))
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-        if self.ready and request["kind"] in ("say", "decide"):
-            subject, data = request["subject"], request.get("data") or {}
+        if not self.ready:
+            return {"refused": STARTING}
+        kind, subject, data = request["kind"], request["subject"], request.get("data") or {}
+        if kind == "show":
+            return await asyncio.to_thread(shown, self.state, subject, data, self.now())
+        if kind == "spend":
+            return await asyncio.to_thread(spend.summary, self.state, self.now())
+        if kind == "log":  # read-only off the loop, so no read holds up a write
+            state = self.state
+
+            def read() -> dict[str, Any]:
+                with closing((log := Log(self.log.path, readonly=True)).db):
+                    return logged(log, state, subject, data)
+
+            return await asyncio.to_thread(read)
+        if kind == "drive.check":
+            tag, a, b = await asyncio.to_thread(check_tool, self.state, self.now(), kind, subject, data, local=local)
+            return a if tag == "check" else {"refused": a if tag == "refused" else b}
+        if kind in ("say", "decide"):
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
-            if isinstance(prepared := prepare(self.state, request["kind"], found, data, local=local), str):
+            if isinstance(prepared := prepare(self.state, kind, found, data, local=local), str):
                 return {"refused": prepared}
             if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
-        if self.ready and request["kind"] == "log":  # read-only off the loop, so no read holds up a write
-
-            def read(state: State = self.state) -> dict[str, Any]:
-                with closing((log := Log(self.log.path, readonly=True)).db):
-                    return logged(log, state, request["subject"], request.get("data") or {})
-
-            return await asyncio.to_thread(read)
-        reply = self.answer(request, local=local)
-        if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
+        async with self._write_lock():
+            if kind == "inbox":
+                if fresh := (run := self.state[subject]).inbox[run.read :]:
+                    await self._submit_unlocked("inbox.read", subject, {"read": len(run.inbox)})
+                evs = await asyncio.to_thread(self._db, self.log.events, list(fresh)) if fresh else []
+                return {"items": [mail(e) for e in evs]}
+            await self._flush_async()
+            await self._drain_async()
+            await self._wake_async()
+            tag, a, b = await asyncio.to_thread(check_tool, self.state, self.now(), kind, subject, data, local=local)
+            if tag == "refused":
+                return {"refused": a}
+            if tag == "error":
+                await self._submit_unlocked("tool.refused", a[0], a[1])
+                return {"refused": b}
+            reply = tool_reply(kind, a, b, await self._append_async(kind, a, b, None, None))
+        if kind == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
             done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
 
             def watch(before: State, after: State, event: Event) -> None:
@@ -509,7 +668,7 @@ class Daemon:
             needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
             data = {"run": caller.id, "brief": body.get("command"), "role": hosts.JOB, "repo": body.get("repo")}
             data["needs"] = needs | {"follow": caller.id}
-            ans = self.answer({"kind": "task", "subject": "", "data": data}, local=local)
+            ans = await self.respond({"kind": "task", "subject": "", "data": data}, local=local)
             task = f"task-{ans.get('seq')}"
         elif not isinstance(t := self.state.subjects.get(task), Task) or (t.role, t.lane) != (hosts.JOB, caller.lane):
             ans = {"refused": f"{task} is not a box job of this run's lane"}
