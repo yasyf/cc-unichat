@@ -16,6 +16,7 @@ from cc_unichat.speak import ROLES, prefix, problems, system
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, Story, routed
 
+WORDS = " ".join(f"w{i}" for i in range(50))
 PREFIX_SHA256 = "370e649c6b4790ed019ad3b9fb1eaf4c30303ee7a16367e8f3dd39015e46a65e"
 
 
@@ -65,13 +66,12 @@ def test_a_post_with_a_raw_url_goes_out_like_any_other() -> None:
     assert story("say", "ask-1", doc=doc) == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
-        Effect("rewrite", {"post": "post-3", "doc": doc}),
     ]
 
 
-def test_a_post_publishes_at_once_then_its_rewrite_edits_it_in_place() -> None:
+def test_a_post_of_fifty_body_words_publishes_at_once_then_its_rewrite_edits_it_in_place() -> None:
     story = routed()
-    doc, short = said("The fix is now live for every single customer."), said("The fix is live for every customer.")
+    doc, short = {"title": "The fix is live", **said(WORDS)}, {"title": "The fix is live", **said("w0")}
     assert story("say", "ask-1", doc=doc) == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
@@ -81,6 +81,8 @@ def test_a_post_publishes_at_once_then_its_rewrite_edits_it_in_place() -> None:
     assert story("post.published", "post-3", ref="C1/3.0") == []
     assert story("post.rewritten", "post-3", doc=short, was=doc) == [Effect("publish", {"post": "post-3"})]
     assert story.state["post-3"].doc == short
+    fewer = said(f"{WORDS.rsplit(' ', 1)[0]} https://ci.example/b/9")
+    assert "rewrite" not in story.kinds(story("say", "ask-1", doc=fewer))
 
 
 def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_without_waking() -> None:
@@ -91,7 +93,6 @@ def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_withou
     assert effects == [
         Effect("publish", {"post": "post-4"}),
         Effect("judge", {"question": "advice", "about": "post-4"}),
-        Effect("rewrite", {"post": "post-4", "doc": doc}),
     ]
     assert not story.state["post-4"].draft and story.state["post-4"].returned == ()
     pending = story.state["lane-a"].pending
@@ -112,8 +113,8 @@ def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_withou
 
 def test_a_posts_thread_detail_is_posted_as_its_reply_once_it_is_out() -> None:
     story = routed()
-    said_effects = story("say", "ask-1", doc={**said("Five picks changed."), "thread": said("Why each changed.")})
-    assert Effect("rewrite", {"post": "post-3", "doc": said("Five picks changed.")}) in said_effects
+    said_effects = story("say", "ask-1", doc={**said(WORDS), "thread": said("Why each changed.")})
+    assert Effect("rewrite", {"post": "post-3", "doc": said(WORDS)}) in said_effects
     story("judge.answered", "post-3", question="post")
     effects = story("post.published", "post-3", ref="C1/9.0")
     reply = story.state["post-3.thread"]
@@ -293,7 +294,6 @@ def test_a_rewritten_outcome_keeps_an_authored_title_and_thread_while_editing_th
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("judge", {"question": "advice", "about": post_id}) in said_effects
-    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
     story.at = 101.0
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
     assert pub == [Effect("publish", {"post": f"{post_id}.thread"})]
@@ -376,7 +376,6 @@ def test_untitled_post_publishes_immediately_and_accepts_one_generated_title_wit
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("publish", {"post": post_id}) in said_effects
-    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
 
     story.at = 2001.0
     story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000002000")
@@ -604,7 +603,7 @@ def test_change_decide_page_link_and_task_posts_get_no_rewrite() -> None:
 
     task_doc = {
         "task": {"id": "task-99", "ask": "ask-1", "lane": "lane-a", "brief": "t"},
-        "blocks": [{"kind": "text", "text": "t"}],
+        "blocks": [{"kind": "text", "text": WORDS}],
     }
     task_eff = story("say", "ask-1", doc=task_doc)
     assert "rewrite" not in story.kinds(task_eff)

@@ -15,6 +15,7 @@ WORDLESS, BARE_NUMBER = re.compile(r"\{([^{}|\s]+)\}"), re.compile(r"(?<![\w&/#]
 RAW_URL = re.compile(r"https?://[^\s<>()|,]*[^\s<>()|,.;:!?]")
 LINK_LINE = re.compile(rf"^\s*(?:[-*•]\s*)?(?:{REF.pattern}|{MARKDOWN_LINK.pattern})\s*$")
 MD_URL, ADDRESS = re.compile(r"\[([^\]\n]+)\]\((https://[^)\s]+)\)"), re.compile(rf"[UW][A-Z0-9]+$|{WEB}|https://")
+REWRITE_WORDS = 50
 NOWHERE = "--to {} is no thread or person: give a Slack permalink, a person's Slack id, or an ask, decision or post"
 
 
@@ -44,6 +45,10 @@ def told(role: str) -> str:
 def flat(doc: Mapping[str, Any]) -> str:
     drawn = Doc.of(doc)
     return "\n".join(MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", text)) for text in (drawn.title, *drawn.texts) if text)
+
+
+def words(doc: Mapping[str, Any]) -> int:
+    return len(RAW_URL.sub("", REF.sub(r"\2", " ".join(Doc.of(doc).texts))).split())
 
 
 def problems(doc: Doc, state: State) -> list[str]:
@@ -119,7 +124,11 @@ def say(state: State, event: Event) -> Result:
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
     d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
-    rw = lid and any(a.lane == lid and not (post.done and a.id == post.about) for a in state.live(Ask))
+    rw = (
+        lid
+        and words(d) >= REWRITE_WORDS
+        and any(a.lane == lid and not (post.done and a.id == post.about) for a in state.live(Ask))
+    )
     more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]
     more += [] if ch or "task" in d or not rw else [Effect("rewrite", {"post": post.id, "doc": d})]
     state, woken = settle(state, lane, event) if operator else (state, [])
