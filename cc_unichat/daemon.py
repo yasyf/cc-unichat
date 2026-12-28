@@ -421,8 +421,8 @@ class Daemon:
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 drv = reduce.drive_of(self.state.subjects, found.id) if isinstance(found, Lane) else None
-                mail = {"mail": drv.mail, "operator": drv.operator or "operator"} if drv and drv.mail else {}
-                return asdict(found) | runner.ask_facts(self.state, found) | mail
+                box = {"mail": drv.mail, "operator": drv.operator or "operator"} if drv and drv.mail else {}
+                return asdict(found) | runner.ask_facts(self.state, found) | box
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":

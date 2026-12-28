@@ -170,7 +170,7 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
             await asyncio.wait_for(frames(reader), 0.15)
         da.submit("decide", da_ask, {"doc": QUESTION | {"title": "Alpha only?"}})
         second = await asyncio.wait_for(frames(reader), 1.0)
-        assert any(m["subject"].startswith("dec-") for m in second.get("moments", []))
+        assert any(d and d.get("title") == "Alpha only?" for d in second["view"].get("decisions", {}).values())
     finally:
         if stream_writer is not None:
             stream_writer.close()
@@ -212,13 +212,13 @@ async def test_saved_state_import_backfills_drive_mail_and_delivers_legacy_pendi
             legacy.persist(State(), base, {}, full=True)
             legacy.db.execute(
                 "insert into outbox values(?,?,?)",
-                ("1.0", "operator.tell", json.dumps({"about": "run-1", "lane": "lane-a", "text": "status update"})),
+                ("99.0", "operator.tell", json.dumps({"about": "run-1", "lane": "lane-a", "text": "status update"})),
             )
         # Legacy pending mail lacking mail/operator routes to the drive's namespace without crashing.
-        out = await meta.tell("1.0", legacy.pending()[0][1], base)
+        out = await meta.tell("99.0", legacy.pending()[0][1], base)
         assert out == ("operator.told", "run-1", {})
         assert seen.read_text().splitlines()[0] == (
-            "post --drive ccu-ask-1 --lane lane-a --kind report --id ccu-1.0 --to operator@ccu-ask-1 --path -"
+            "post --drive ccu-ask-1 --lane lane-a --kind report --id ccu-99.0 --to operator@ccu-ask-1 --path -"
         )
 
         async def noop(_id: str, _effect: Effect, _state: State) -> None:

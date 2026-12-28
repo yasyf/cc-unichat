@@ -674,9 +674,9 @@ class Web:
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
-        dms = self.daemon.daemons if isinstance(self.daemon, Drives) else {}
+        dms, kw = (self.daemon.daemons, {"isolated": True}) if isinstance(self.daemon, Drives) else ({}, {})
         views = {
-            d: (v := project((dm := dms.get(d, self.daemon)).state, dm.now(), d, isolated=self.multi), fingerprints(v), dm.state.seq)
+            d: (v := project((dm := dms.get(d, self.daemon)).state, dm.now(), d, **kw), fingerprints(v), dm.state.seq)
             for d in set(self.drives.values())
         }
         for woke, p in self.streams.items():
@@ -764,7 +764,8 @@ class Web:
             elif err:
                 reply = err
             elif method == "GET" and path == "/stream":
-                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query, dm)
+                args = (reader, writer, int(headers.get("last-event-id") or 0), query)
+                return await self.stream(*args, *((dm,) if self.multi else ()))
             elif method == "GET" and path == "/history":
                 b = qs["before"][0] if "before" in qs else None
                 reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=qdrive)).encode())
@@ -800,7 +801,7 @@ class Web:
                 else:
                     same = headers.get("origin", "").partition("://")[2] == headers.get("host")
                     owns = local or (who is not None and who["UserProfile"]["LoginName"] == self.owner)
-                    _, reply = await self.act(body, same and signed and owns, dm)
+                    _, reply = await self.act(body, same and signed and owns, *((dm,) if self.multi else ()))
             else:
                 _, reply = served(path, self.token, headers.get("accept-encoding", ""))
             writer.write(reply)
@@ -836,7 +837,7 @@ class Web:
         drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
         about = replaced(dm.state, about, dm.log) if about else None
-        shown = fingerprints(view := project(dm.state, dm.now(), drive, about, isolated=self.multi))
+        shown = fingerprints(view := project(dm.state, dm.now(), drive, about, **({"isolated": True} if self.multi else {})))
         key = drive if self.multi and drive is not None else view["drive"]
         digests, raw = [shown, shown], self.snapshot(view, after, dm, key)
         writer.write(
