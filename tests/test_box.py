@@ -62,14 +62,14 @@ async def test_keyed_rejects_empty_grant_and_missing_keys_without_leaking_secret
         'credential_grant = ["/opt/signer", "sign"]\n'
     )
 
-    async def empty_signer(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def empty_signer(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
         return b"   \n"
 
     monkeypatch.setattr(run, "output", empty_signer)
     with pytest.raises(RuntimeError, match="empty output"):
         await run.keyed("bx_1", "run-1", "o/r")
 
-    async def missing_keys(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def missing_keys(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
         if argv[0] == "/opt/signer":
             return b"grant-secret-xyz\n"
         return json.dumps({"machine": "bx_1", "missing": {"claude": "secret-val"}}).encode()

@@ -767,13 +767,13 @@ async def test_drive_proof_4_review_launch_guard_on_lane_stop(
         await release_claim.wait()
         return await real_claim(step, **extra)
 
-    async def gated_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def gated_output(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
         if "sh" in argv and "-c" in argv:
             setup_entered.set()
             await release_setup.wait()
         if "--detach" in argv:
             detached.append(list(argv))
-        return await real_output(*argv, stdin=stdin)
+        return await real_output(*argv, stdin=stdin, err_only=err_only)
 
     def spy_detach(*args: Any, **kwargs: Any) -> int:
         detached.append(list(args[0]))
