@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
 from cc_unichat import meta, pages
+from cc_unichat.changes import Change
 from cc_unichat.hosts import META
 from cc_unichat.meta import Defect
-from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
+from cc_unichat.model import Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story, refusal
 from tests.test_web import spoken
@@ -313,3 +316,70 @@ def test_tallied_skips_empty_put_so_no_op_status_shown_skips_idle_scan(monkeypat
     monkeypatch.setattr(pages, "stranded_targets", lambda _: pytest.fail("idle scan ran"))
     story("status.shown", "https://acme.slack.com/archives/C1/p1", text="Reading your message")
     assert story.state.subjects is before
+
+
+def test_tallied_updates_from_changed_subjects_without_traversing_unrelated_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    history = State().put(*(Hold(id=f"hold-{i}", wait=None, why="old") for i in range(200)))
+    s1, _ = meta.tallied(history, history, Event(1, 1.0, "reacted", "x", {}), [])
+    s1 = replace(s1, seq=1)
+
+    def whole(*_: object) -> object:
+        raise AssertionError("unrelated history traversed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(State, "of", whole)
+        mp.setattr(meta, "build", whole)
+        mp.setattr(meta, "seed_trees", whole)
+
+        s2 = s1.put(Hold(id="hold-new", wait=None, why="new"))
+        s2_out, eff = meta.tallied(s1, s2, Event(2, 2.0, "reacted", "x", {}), [])
+        assert s2_out.subjects is s2.subjects and eff == []
+        s2 = replace(s2_out, seq=2)
+
+        assert s2.changed(s2) is None
+        s2_noop, eff = meta.tallied(s2, s2, Event(3, 3.0, "status.shown", "x", {}), [])
+        assert s2_noop is s2 and eff == []
+
+        s3, eff = meta.tallied(s2, s2.defect(FAULT), Event(4, 4.0, "no.such.kind", "x", {}), [])
+        s3 = replace(s3, seq=4)
+        assert s3["defect-4.0"].ask is None and not eff
+
+        s4, eff = meta.tallied(s3, s3.defect(FAULT), Event(5, 5.0, "no.such.kind", "x", {}), [])
+        s4 = replace(s4, seq=5)
+        ask1 = s4["defect-4.0"].ask
+        assert ask1 == "ask-5.defect-4.0" and s4["defect-4.0"].tasked == 2
+
+        merged = Change(
+            id="acme/app#1",
+            wait=None,
+            repo="acme/app",
+            number=1,
+            ask=ask1,
+            lane=META,
+            head="a" * 40,
+            active=5.0,
+            status="merged",
+        )
+        closed_task = replace(s4["task-5.defect-4.0"], wait=None)
+        s5, _ = meta.tallied(s4, s4.put(merged, closed_task), Event(6, 6.0, "github", "acme/app", {}), [])
+        s5 = replace(s5, seq=6)
+
+        s6, _ = meta.tallied(s5, s5.defect(FAULT), Event(7, 7.0, "no.such.kind", "x", {}), [])
+        s6 = replace(s6, seq=7)
+        assert (s6["defect-4.0"].ask, s6["defect-4.0"].tasked) == (None, 2)
+
+        s7, _ = meta.tallied(s6, s6.defect(FAULT), Event(8, 8.0, "no.such.kind", "x", {}), [])
+        s7 = replace(s7, seq=8)
+        ask2 = s7["defect-4.0"].ask
+        assert ask2 == "ask-8.defect-4.0" and s7["defect-4.0"].tasked == 4
+
+        s8, _ = meta.tallied(s7, s7.put(replace(s7[ask2], wait=None)), Event(9, 9.0, "say", ask2, {}), [])
+        assert (s8["defect-4.0"].ask, s8["defect-4.0"].tasked) == (None, 4)
+
+    fresh = State(MappingProxyType(dict(s7.subjects)), s7.seq, s7.defects)
+    closed = State(MappingProxyType({**s7.subjects, ask2: replace(s7[ask2], wait=None)}), s7.seq, s7.defects)
+    assert closed.changed(fresh) is None
+    done, _ = meta.tallied(fresh, closed, Event(9, 9.0, "say", ask2, {}), [])
+    assert (done["defect-4.0"].ask, done["defect-4.0"].tasked) == (None, 4)
