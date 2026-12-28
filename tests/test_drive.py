@@ -7436,17 +7436,22 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-pushed"]).returncode != 0
 
     bh_own = set_box_home("own", clone_rel="baked")
-    wt = json.dumps(str(tmp_path / "own-wt"))
+    wt, sib = json.dumps(str(tmp_path / "own-wt")), json.dumps(str(tmp_path / "sib-wt"))
     own_py = (
-        f"import json, subprocess; g = {json.dumps(real_git)}; "
+        f"import json, os, subprocess; g = {json.dumps(real_git)}; "
         f"subprocess.run([g, 'worktree', 'add', '-q', '-b', 'own', {wt}], check=True); "
         f"subprocess.run([g, '-C', {wt}, 'commit', '-q', '--allow-empty', '-m', 'own'], check=True); "
         f"subprocess.run([g, '-C', {wt}, 'push', '-q', 'origin', 'own'], check=True); "
+        "other = os.environ | {'GIT_CONFIG_PARAMETERS': ''}; "
+        f"subprocess.run([g, 'worktree', 'add', '-q', '-b', 'sib', {sib}], check=True, env=other); "
+        f"subprocess.run([g, '-C', {sib}, 'commit', '-q', '--allow-empty', '-m', 'sib'], check=True, env=other); "
+        f"subprocess.run([g, '-C', {sib}, 'push', '-q', 'origin', 'sib'], check=True, env=other); "
         "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}))"
     )
     _, _, _, _, own_data = await run_box_work("bx-own", own_py)
     own_sha = git("-C", str(bare), "rev-parse", "refs/heads/own")
-    assert own_sha != git("-C", str(bh_own / "baked"), "rev-parse", "HEAD")
+    sib_sha = git("-C", str(bare), "rev-parse", "refs/heads/sib")
+    assert own_sha not in {git("-C", str(bh_own / "baked"), "rev-parse", "HEAD"), sib_sha}
     assert own_data["outcome"] == "ok" and own_data["head"] == own_sha
 
     set_box_home("nocheckout")
