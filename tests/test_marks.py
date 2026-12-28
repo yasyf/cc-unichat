@@ -103,14 +103,13 @@ def test_a_lane_run_marks_only_the_ask_whose_event_started_it_while_other_open_a
     story("run.ended", "run-13", outcome="ok")
 
     undone = story("decision.undone", "dec-11")
-    assert [e for e in undone if e.kind in ("react", "status")] == [
-        Effect("status", {"ref": LINK, "text": "Reading your message"}),
-    ]
+    assert [e for e in undone if e.kind in ("react", "status")] == []
     assert all("run-16" in story.state[id].wait.until for id in ("ask-1", "ask-5", "ask-9"))
     stopped = story("task.stopped", "task-14", why="You undid your pick")
     assert [e for e in stopped if e.kind in ("react", "status")] == [
         Effect("react", {"ref": LINK, "emoji": "eyes"}),
         Effect("react", {"ref": LINK, "emoji": "construction", "remove": True}),
+        Effect("status", {"ref": LINK, "text": "Reading your message"}),
     ]
     finished = story("run.ended", "run-16", outcome="ok")
     assert [e for e in finished if e.kind in ("react", "status")] == [
