@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from types import MappingProxyType
@@ -246,15 +246,36 @@ class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    # (seq, base, ids, subjects): this event's puts and drops changed only ids since base, so a save skips the rest.
+    trail: tuple[int, Mapping[str, Subject], Mapping[str, None], Mapping[str, Subject]] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        new = {s.id: s for s in subjects}
+        return self.moved(MappingProxyType({**self.subjects, **new}), new)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        return self.moved(MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}), ids)
+
+    def moved(self, subjects: Mapping[str, Subject], ids: Iterable[str]) -> State:
+        seq, base, seen, at = self.trail or (self.seq, self.subjects, {}, self.subjects)
+        if seq != self.seq or at is not self.subjects:
+            base, seen = self.subjects, {}
+        seen = dict(seen)
+        for id in ids:
+            if id not in self.subjects:
+                seen.pop(id, None)
+            seen[id] = None
+        return replace(self, subjects=subjects, trail=(self.seq, base, seen, subjects))
+
+    def changed(self, before: State) -> Mapping[str, None] | None:
+        """Ids whose subjects may differ from before's, or None when puts and drops did not lead here from it."""
+        t = self.trail
+        return t[2] if t is not None and t[1] is before.subjects and t[3] is self.subjects else None
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))

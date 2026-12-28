@@ -332,6 +332,22 @@ def test_dropped_subjects_are_deleted_from_subjects_table(tmp_path: Path) -> Non
     assert Log(db_path).replay() == state
 
 
+def test_append_saves_only_the_subjects_its_event_touched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path, written, real_row = tmp_path / "log.db", [], log.row
+    events = Log(db_path)
+    history = replace(State().put(*(Hold(id=f"hold-{i}", wait=None, why="old") for i in range(500))), seq=1)
+    events.persist(State(), history, {}, full=True)
+    monkeypatch.setattr(log, "row", lambda s: written.append(s.id) or real_row(s))
+    first, _ = events.append(history, 1.0, "owner.said", "C1/1.0", {"text": "first", "channel": "C1", "frame": "f1"})
+    later, _ = events.append(first, 20000.0, "owner.said", "C1/2.0", {"text": "later", "channel": "C1", "frame": "f2"})
+    one, two = first.changed(history), later.changed(first)
+    assert one is not None and two is not None and "heard:f1" in two
+    assert not any(i.startswith("hold-") for i in (*one, *two))
+    assert written and set(written) <= {*one, *two}
+    assert log.load_state(Log(db_path).db)[0] == later
+    assert [r[0] for r in events.db.execute("select id from subjects order by rowid")] == list(later.subjects)
+
+
 @pytest.mark.anyio
 async def test_persisted_sent_baseline_keeps_warm_owner_resume_across_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
