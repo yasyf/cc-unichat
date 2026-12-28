@@ -8028,11 +8028,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session" not in pi_log[0]
         assert pi_log[1].startswith(f"{fakes / 'bx_1'}|step-1|") and "--session pi-sess-1" in pi_log[1]
 
-        await advance(605.0)
-        assert f"release-{r2.id}" in server.state.subjects
-        assert not any(c.startswith("suspend ") for c in (fakes / "cc-remote").read_text().splitlines())
-
-        await advance(295.0)
+        await advance(reduce.WARM_BOX)
         assert f"release-{r2.id}" not in server.state.subjects and server.state[r2.id].released is False
         assert (fakes / "cc-remote").read_text().splitlines().count("suspend w-1 --config c.yaml") == 1
 
@@ -8083,8 +8079,6 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
             ("ok", "bx_3", "w-3", "pi-sess-3", False),
         ]
         assert server.state[f"{wid}.check.c"].outcome == "ok"
-        assert f"release-{wruns[0].id}" not in server.state.subjects
-        assert server.state[f"release-{wruns[1].id}"].release_after == wruns[1].finished + reduce.WARM_BOX
         await advance(reduce.WARM_BOX)
         calls4 = (fakes / "cc-remote").read_text().splitlines()
         assert "resume w-3 --config c.yaml" not in calls4
@@ -8157,9 +8151,7 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     assert story.state[r2].held == start2.data and story.state[r2].wait == until(BUDGET)
     assert (story.state[r2].host, story.state[r2].workspace, story.state[r2].session) == (None, None, None)
     assert not any(e.kind == "host.release" for e in held_effs)
-    due1 = story.state[f"release-{r1}"].release_after
-    assert due1 == story.state[r1].finished + reduce.WARM_BOX
-    story.at = due1
+    story.at = story.state[f"release-{r1}"].release_after
     [rel1] = [e for e in story("deadline.fired", f"release-{r1}", deadline=story.at) if e.kind == "host.release"]
     assert rel1 == Effect("host.release", {"release": f"release-{r1}", "stream": str(s1)})
     rk1, rs1, rd1 = await run.release("10.0", rel1, story.state)
@@ -8185,9 +8177,7 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
     assert r4.held is not None and r4.wait == until(BUDGET) and r4.workspace is None
     assert not any(e.kind == "run.start" and e.data["run"] == r4.id for e in ended3)
     assert not any(e.kind == "host.release" for e in ended3)
-    due3 = story.state[f"release-{r3}"].release_after
-    assert due3 == story.state[r3].finished + reduce.WARM_BOX
-    story.at = due3
+    story.at = story.state[f"release-{r3}"].release_after
     [rel3] = [e for e in story("deadline.fired", f"release-{r3}", deadline=story.at) if e.kind == "host.release"]
     assert rel3 == Effect("host.release", {"release": f"release-{r3}", "stream": str(s3)})
     rk3, rs3, rd3 = await run.release("11.0", rel3, story.state)

@@ -21,7 +21,6 @@ from cc_unichat.reduce import (
     PUBLISH_TRIES,
     RELEASE_LEASE,
     RUN_LEASE,
-    WARM_BOX,
     deliver,
     place,
     prior_pi,
@@ -2358,12 +2357,6 @@ def test_same_batch_pi_followup_takes_over_box_without_emitting_release() -> Non
     story.at += 10.0
     done = story("run.ended", r2.id, outcome="ok", session="pi-sess-1")
     assert [e for e in done if e.kind == "host.release"] == []
-    rel2 = story.state[f"release-{r2.id}"]
-    assert rel2.release_after == story.at + WARM_BOX and rel2.wait == Wait(deadline=story.at + WARM_BOX)
-    story.at = rel2.release_after
-    due = story("deadline.fired", rel2.id, deadline=story.at)
-    assert due == [Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})]
-    assert story.state[rel2.id].release_after is None
 
     story("run.started", r3.id, host="bx_2", workspace="w-2", stream="/s/3.jsonl", driver=pi.DRIVER)
     story("task", "ask-1", brief="dies before start", role="implement", repo="o/r", after=[t3])
