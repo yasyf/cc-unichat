@@ -1435,10 +1435,10 @@ def published(state: State, event: Event) -> Result:
 
 @on("host.released")
 def host_released(state: State, event: Event) -> Result:
-    rid, ok = event.subject.removeprefix("release-"), not bool(event.data.get("shared"))
+    rid, ok = event.subject.removeprefix("release-"), not (event.data.get("shared") or event.data.get("kept"))
     if isinstance(r := state.subjects.get(rid), Run):
         ws = (event.data.get("workspace") or r.workspace) if ok else None
-        sibs = (replace(s, released=True) for s in state.of(Run) if ws and s.workspace == ws and s.about == r.about)
+        sibs = (replace(s, released=True) for s in state.of(Run) if ws and s.workspace == ws)
         state = state.put(*(s for s in sibs if not s.open), replace(r, released=ok))
     return state.drop(event.subject), []
 
