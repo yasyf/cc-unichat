@@ -1133,7 +1133,7 @@ def test_packaged_wheel_serves_only_its_own_shared_dashboard_assets_isolated_fro
         names = set(zf.namelist())
         record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
         record_paths = {line.rsplit(",", 2)[0] for line in zf.read(record_name).decode().splitlines()}
-        assert {n for n in names if n.startswith("cc_unichat/dashboard/")} == set(rels)
+        assert {n for n in names if n.startswith("cc_unichat/dashboard/") and not n.endswith("/")} == set(rels)
         for forbidden in ("trial-runtime", "page-blocks", "drive-summary", "node_modules", "dashboard/src/", "dashboard/dist/"):
             assert not any(forbidden in n for n in names), f"forbidden wheel entry matching {forbidden}"
         for name, rel in zip(assets, rels, strict=True):
@@ -1205,20 +1205,40 @@ print("BOARD_WHEEL_OK")
 
 
 def test_clean_git_tool_install_serves_packaged_dashboard_assets(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
     repo_root = Path(__file__).resolve().parent.parent
+    clean = tmp_path / "repo"
+    clean.mkdir()
+    tar = subprocess.run(["git", "archive", "HEAD"], cwd=repo_root, check=True, capture_output=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
+        tf.extractall(clean, filter="data")
+    assert not (clean / "dashboard/dist").exists()
+    git_env = os.environ | {
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=clean, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=clean, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "snapshot"], cwd=clean, env=git_env, check=True)
+
     tools_dir, bin_dir = tmp_path / "tools", tmp_path / "bin"
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {
         "UV_TOOL_DIR": str(tools_dir),
         "UV_TOOL_BIN_DIR": str(bin_dir),
     }
-    subprocess.run(
-        ["uv", "tool", "install", "-q", "-p", sys.executable, f"git+file://{repo_root.as_posix()}"],
+    py = f"{sys.version_info.major}.{sys.version_info.minor}"
+    inst = subprocess.run(
+        ["uv", "tool", "install", "-q", "-p", py, f"git+file://{clean.as_posix()}"],
         cwd=tmp_path,
         env=env,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert inst.returncode == 0, inst.stderr + inst.stdout
     subprocess.run([str(bin_dir / "ccu"), "--help"], cwd=tmp_path, env=env, check=True, capture_output=True, text=True)
     probe = """
 import sys
