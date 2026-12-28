@@ -152,7 +152,7 @@ def handoff_box(state: State, run: Run, effects: list[Effect]) -> State:
 
 def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) -> Result:
     targets = [run] if run.stream is not None and holds(run) else []
-    if drain and run.stream is None and run.workspace and holds(run):
+    if run.stream is None and run.workspace and holds(run):
         owned = (r for r in state.of(Run) if r.workspace == run.workspace and r.stream and r.released is False)
         targets += sorted(owned, key=lambda r: (r.finished or 0.0, seq(r.id)), reverse=True)
     if drain and seq(run.id) >= fence and host(run) == "remote":
