@@ -20,6 +20,7 @@ from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Event, State
 from cc_unichat.reduce import reduce
+from cc_unichat.run import projection
 from cc_unichat.webhook import facts, listen, secret, take
 from tests.test_changes import H1, H2, built
 from tests.test_config import fresh, git, layers, published
@@ -44,15 +45,21 @@ PULL = {
 
 class Recorder:
     def __init__(self, state: State) -> None:
-        self.state, self.submitted = state, []
+        self.state, self.submitted, self.log = state, [], self
 
     def submit(self, kind: str, subject: str, data: dict[str, Any]) -> None:
         self.submitted.append((kind, subject, data))
 
+    def receive(self, frame: str, rows: list[tuple[str, str, dict[str, Any]]]) -> None:
+        self.submitted += rows
 
-def headers(body: bytes, event: str = "pull_request", key: bytes = KEY) -> dict[str, str]:
+    def flush(self) -> None:
+        pass
+
+
+def headers(body: bytes, event: str = "pull_request", key: bytes = KEY, guid: str = "g1") -> dict[str, str]:
     signature = f"sha256={hmac.new(key, body, hashlib.sha256).hexdigest()}"
-    return {"x-github-event": event, "x-github-delivery": "g1", "x-hub-signature-256": signature}
+    return {"x-github-event": event, "x-github-delivery": guid, "x-hub-signature-256": signature}
 
 
 def test_each_delivery_kind_becomes_the_facts_a_change_reads() -> None:
@@ -86,8 +93,11 @@ def test_each_delivery_kind_becomes_the_facts_a_change_reads() -> None:
 
 def test_an_unsigned_delivery_is_refused_and_one_naming_no_change_is_dropped() -> None:
     daemon = Recorder(built().state)
-    body = json.dumps(PULL).encode()
+    body = json.dumps(PULL | {"sender": {"login": "raw-only-marker"}}).encode()
     assert take(daemon, KEY, headers(body, key=b"wrong"), body) == 401
+    ping = json.dumps({"zen": "keep it simple"}).encode()
+    ping_sig = f"sha256={hmac.new(KEY, ping, hashlib.sha256).hexdigest()}"
+    assert take(daemon, KEY, {"x-github-event": "ping", "x-hub-signature-256": ping_sig}, ping) == 200
     other = json.dumps({**PULL, "pull_request": {**PULL["pull_request"], "number": 8}}).encode()
     assert take(daemon, KEY, headers(other), other) == 200
     assert daemon.submitted == []
@@ -95,6 +105,10 @@ def test_an_unsigned_delivery_is_refused_and_one_naming_no_change_is_dropped() -
     assert daemon.submitted == [
         ("github", "o/r", {"guid": "g1", "event": "pull_request", **facts("pull_request", PULL)})
     ]
+    kind, subject, data = daemon.submitted[0]
+    after, _ = reduce(daemon.state, Event(seq=daemon.state.seq + 1, at=0.0, kind=kind, subject=subject, data=data))
+    for about in ("lane-a", "o/r#7"):
+        assert "raw-only-marker" not in json.dumps(projection(after, about), default=sorted)
 
 
 def test_only_a_merge_into_the_config_repo_asks_for_its_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -510,21 +524,66 @@ async def test_restart_during_config_fetch_backoff_replays_outbox_and_refreshes(
 
 
 @pytest.mark.anyio
-async def test_the_daemon_loop_serves_deliveries_and_catches_up_when_it_starts(tmp_path: Path) -> None:
-    daemon, key = Recorder(built().state), secret(tmp_path)
-    server = await listen(daemon, key, port=0)
-    addr = server.sockets[0].getsockname()[:2]
-    (await asyncio.open_connection(*addr))[1].close()
-    for payload in (PULL, PULL | {"pull_request": PULL["pull_request"] | {"body": "x" * 100_000}}):
-        body = json.dumps(payload).encode()
-        head = b"".join(f"{k}: {v}\r\n".encode() for k, v in headers(body, key=key).items())
-        reader, writer = await asyncio.open_connection(*addr)
-        writer.write(b"POST /github HTTP/1.1\r\n" + head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-        await writer.drain()
-        assert (await reader.readline()).startswith(b"HTTP/1.1 200")
-    server.close()
-    assert [kind for kind, _, _ in daemon.submitted] == ["github.missed", "github", "github"]
-    assert len(daemon.submitted[-1][2]["body"]) == 100_000
+async def test_a_signed_delivery_is_answered_before_it_applies_and_applies_once_across_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(webhook, "found", lambda: ("o/r", Path("/clone"), H1))
+    merged = PULL["pull_request"] | {"merged": True, "state": "closed", "body": "x" * 100_000}
+    raw = PULL | {"pull_request": merged, "sender": {"login": "raw-only-marker"}}
+    body, key, fetched = json.dumps(raw).encode(), secret(tmp_path), []
+
+    async def post(daemon: Daemon, *, guid: str = "g1", sig_key: bytes | None = None) -> bytes:
+        async with await listen(daemon, key, port=0) as server:
+            addr = server.sockets[0].getsockname()[:2]
+            _, drop = await asyncio.open_connection(*addr)
+            drop.close()
+            await drop.wait_closed()
+            reader, writer = await asyncio.open_connection(*addr)
+            head = b"".join(f"{k}: {v}\r\n".encode() for k, v in headers(body, key=sig_key or key, guid=guid).items())
+            writer.write(b"POST /github HTTP/1.1\r\n" + head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            await writer.drain()
+            line = await reader.readline()
+            writer.close()
+            await writer.wait_closed()
+            return line
+
+    async def hang(id: str, effect: Effect, state: State) -> None:
+        await asyncio.Event().wait()
+
+    async def fetch(id: str, effect: Effect, state: State) -> None:
+        fetched.append(effect.data)
+
+    held, flushed = Daemon(Log(tmp_path / "log.db"), {}), []
+    monkeypatch.setattr(held, "flush", lambda: flushed.append(1))
+    assert (await post(held, sig_key=b"wrong")).startswith(b"HTTP/1.1 401")
+    await asyncio.sleep(0)
+    assert flushed == [] and held.log.queued() == []
+    assert (await post(held)).startswith(b"HTTP/1.1 200")
+    assert (await post(held)).startswith(b"HTTP/1.1 200")
+    assert held.log.queued() == [(1, "config.merged", "o/r", {"base": "main"})]
+    assert [e.kind for e in held.log.events()] == ["github.missed", "github.missed", "github.missed"]
+    held.log.db.close()
+
+    applied = Daemon(Log(tmp_path / "log.db"), {"config.fetch": hang})
+    applied.resume()
+    for task in list(applied.running):
+        task.cancel()
+    await asyncio.gather(*applied.running, return_exceptions=True)
+    applied.log.db.close()
+
+    again = Daemon(Log(tmp_path / "log.db"), {"config.fetch": fetch})
+    assert (await post(again)).startswith(b"HTTP/1.1 200")
+    again.resume()
+    await asyncio.gather(*again.running)
+    assert [e.kind for e in again.log.events()].count("config.merged") == 1
+    assert fetched == [{"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
+    assert (await post(again, guid="g2")).startswith(b"HTTP/1.1 200")
+    await asyncio.sleep(0)
+    await asyncio.gather(*again.running)
+    assert [e.kind for e in again.log.events()].count("config.merged") == 2
+    assert fetched == [{"base": "main"}, {"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
+    assert "raw-only-marker" not in json.dumps([e.data for e in again.log.events()])
+    again.log.db.close()
     assert (tmp_path / "webhook-secret").stat().st_mode & 0o777 == 0o600
 
 

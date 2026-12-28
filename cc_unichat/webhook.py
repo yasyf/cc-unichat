@@ -15,6 +15,8 @@ from .changes import REPOS, named
 from .config import found
 from .context import check_failed
 from .daemon import Daemon
+from .log import Row
+from .model import State
 
 PORT = 40990
 
@@ -46,18 +48,22 @@ def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | None = None) -> None:
-    if named(daemon.state, repo, data):
-        daemon.submit("github", repo, data)
-    for rec_id, err in check_failed(daemon.state, repo, data):
-        daemon.submit("context.failed", rec_id, err)
+def deliveries(state: State, repo: str, data: Mapping[str, Any], commit: str | None = None) -> list[Row]:
+    out: list[Row] = [("github", repo, data)] if named(state, repo, data) else []
+    out += [("context.failed", rec_id, err) for rec_id, err in check_failed(state, repo, data)]
     if data["event"] != "pull_request" or data["state"] != "merged":
-        return
+        return out
     if (t := REPOS.get(repo)) and t.context():
         merged = {"commit": commit or data["head"]} | ({"number": data["numbers"][0]} if data["numbers"] else {})
-        daemon.submit("context.merged", repo, merged)
+        out.append(("context.merged", repo, merged))
     if isinstance(at := found(), tuple) and at[0] == repo:
-        daemon.submit("config.merged", repo, {"base": data["base"]})
+        out.append(("config.merged", repo, {"base": data["base"]}))
+    return out
+
+
+def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | None = None) -> None:
+    for kind, subject, fields in deliveries(daemon.state, repo, data, commit):
+        daemon.submit(kind, subject, fields)
 
 
 def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) -> int:
@@ -65,25 +71,30 @@ def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) ->
     if not hmac.compare_digest(digest, headers.get("x-hub-signature-256", "")):
         return 401
     payload, event = json.loads(body), headers["x-github-event"]
-    repo = payload["repository"]["full_name"]
     if (found := facts(event, payload)) is not None:
+        repo, guid = payload["repository"]["full_name"], headers["x-github-delivery"]
         commit = payload["pull_request"].get("merge_commit_sha") if event == "pull_request" else None
-        deliver(daemon, repo, {"guid": headers["x-github-delivery"], "event": event, **found}, commit)
+        if rows := deliveries(daemon.state, repo, {"guid": guid, "event": event, **found}, commit):
+            daemon.log.receive(f"github:{repo}:{guid}", rows)
     return 200
 
 
 async def handle(daemon: Daemon, key: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    accepted = False
     try:
         head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")[1:]
         headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head if line)}
         body = await reader.readexactly(int(headers.get("content-length", "0")))
-        reply = "200 OK" if take(daemon, key, headers, body) == 200 else "401 Unauthorized"
+        accepted = take(daemon, key, headers, body) == 200
+        reply = "200 OK" if accepted else "401 Unauthorized"
         writer.write(f"HTTP/1.1 {reply}\r\nContent-Length: 0\r\n\r\n".encode())
         await writer.drain()
     except (ConnectionError, asyncio.IncompleteReadError):
         pass
     finally:
         writer.close()
+        if accepted:
+            asyncio.get_running_loop().call_soon(daemon.flush)
 
 
 async def listen(daemon: Daemon, key: bytes, port: int = PORT) -> asyncio.Server:

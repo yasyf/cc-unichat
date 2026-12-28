@@ -22,12 +22,14 @@ create table if not exists subjects (id text primary key, kind text not null, da
 create table if not exists state (key text primary key, value text not null);
 create table if not exists inbox (id integer primary key, kind text not null,
     subject text not null, data text not null, frame text unique);
+create table if not exists heard (frame text primary key) without rowid;
 """
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
 SCALARS = (str, int, float, bool, type(None))
 
 Outbox = list[tuple[str, Effect]]
+Row = tuple[str, str, Mapping[str, Any]]
 Sent = dict[str, tuple[str, dict[str, Any]]]
 MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 
@@ -258,6 +260,17 @@ class Log:
                 "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)",
                 (kind, subject, json.dumps(data), data.get("frame")),
             )
+
+    def receive(self, frame: str, rows: Sequence[Row]) -> None:
+        if not rows:
+            return
+        self.db.execute("begin immediate")
+        with self.db:
+            if self.db.execute("insert or ignore into heard values (?)", (frame,)).rowcount:
+                self.db.executemany(
+                    "insert into inbox (kind, subject, data) values (?, ?, ?)",
+                    [(kind, subject, json.dumps(data)) for kind, subject, data in rows],
+                )
 
     def queued(self) -> list[tuple[int, str, str, dict[str, Any]]]:
         rows = self.db.execute("select id, kind, subject, data from inbox order by id")
