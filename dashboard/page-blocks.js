@@ -52,6 +52,7 @@ const KIT_CSS = `
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent;color:var(--ink);overflow-x:hidden;max-width:100%}
 body{padding:8px;min-width:0}
+p:last-child{margin-bottom:0}
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 .kit-btn{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-weight:600}
@@ -1528,8 +1529,94 @@ function buildKitScript(frameId) {
     }
   });
 
+  const CTRL_SEL = "button,input,select,textarea,[role='button'],[role='tab'],[role='radio'],[role='checkbox']";
+  const isControl = (n) => Boolean(n && n.nodeType === 1 && n.matches(CTRL_SEL));
+  let interactTrigger = null;
+  let revealTimer = 0;
+  let revealRaf = 0;
+  const changedNodes = new Set();
+
+  const collectMutation = (m) => {
+    if (!revealTimer) return;
+    if (m.type === "characterData") {
+      const p = m.target && m.target.parentElement;
+      if (p && (!interactTrigger || !interactTrigger.contains(p))) changedNodes.add(p);
+      return;
+    }
+    if (m.type === "childList") {
+      let added = false;
+      for (const n of m.addedNodes) {
+        if (n.nodeType === 1) {
+          if (!interactTrigger || !interactTrigger.contains(n)) { changedNodes.add(n); added = true; }
+        } else if (n.nodeType === 3 && n.textContent && n.textContent.trim() && m.target && m.target.nodeType === 1) {
+          if (!interactTrigger || !interactTrigger.contains(m.target)) { changedNodes.add(m.target); added = true; }
+        }
+      }
+      if (!added && m.removedNodes.length && m.target && m.target.nodeType === 1 && !isControl(m.target)) {
+        changedNodes.add(m.target);
+      }
+      return;
+    }
+    if (m.type === "attributes" && m.target && m.target.nodeType === 1 && m.target !== document.documentElement && m.target !== document.body && !isControl(m.target)) {
+      changedNodes.add(m.target);
+    }
+  };
+
+  const flushReveal = () => {
+    revealRaf = 0;
+    if (revealObs) for (const m of revealObs.takeRecords()) collectMutation(m);
+    const list = Array.from(changedNodes).filter((n) => n && n.isConnected);
+    const nonCtrl = list.filter((n) => !isControl(n));
+    const targets = nonCtrl.length ? nonCtrl : list;
+    const sy = window.scrollY || 0;
+    let top = Infinity, bottom = -Infinity;
+    for (const n of targets) {
+      const r = n.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        if (r.top + sy < top) top = r.top + sy;
+        if (r.bottom + sy > bottom) bottom = r.bottom + sy;
+      }
+    }
+    if (bottom > top) {
+      window.parent.postMessage({
+        type: "cc-ui:reveal",
+        id: FRAME_ID,
+        top: Math.floor(top),
+        bottom: Math.ceil(bottom),
+        height: measureHeight(),
+      }, "*");
+      changedNodes.clear();
+    }
+  };
+
+  const revealObs = typeof MutationObserver !== "undefined" ? new MutationObserver((list) => {
+    for (const m of list) collectMutation(m);
+    if (revealTimer && changedNodes.size && !revealRaf) revealRaf = requestAnimationFrame(flushReveal);
+  }) : null;
+
+  const onInteract = (e) => {
+    const t = e.target && e.target.nodeType === 1 ? e.target : null;
+    interactTrigger = t ? (t.closest(CTRL_SEL) || t) : null;
+    changedNodes.clear();
+    if (revealObs && document.body) {
+      revealObs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    }
+    if (revealTimer) clearTimeout(revealTimer);
+    revealTimer = setTimeout(() => {
+      revealTimer = 0;
+      interactTrigger = null;
+      if (revealObs) revealObs.disconnect();
+    }, 250);
+    if (!revealRaf) revealRaf = requestAnimationFrame(flushReveal);
+  };
+
+  for (const ev of ["click", "change", "input"]) {
+    document.addEventListener(ev, onInteract, true);
+  }
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(reportHeight).observe(document.documentElement);
+    const ro = new ResizeObserver(reportHeight);
+    ro.observe(document.documentElement);
+    if (document.body) ro.observe(document.body);
   }
   addEventListener("load", () => {
     window.parent.postMessage({ type: "cc-ui:ready", id: FRAME_ID }, "*");
@@ -1601,6 +1688,37 @@ function ensureMessageListener() {
           entry.iframe.style.height = `${clampFrameHeight(msg.height, entry.minHeight)}px`;
         }
         break;
+      case "cc-ui:reveal": {
+        if (typeof msg.height === "number" && Number.isFinite(msg.height) && msg.height > 0) {
+          entry.iframe.style.height = `${clampFrameHeight(msg.height, entry.minHeight)}px`;
+        }
+        if (
+          typeof msg.top === "number" &&
+          typeof msg.bottom === "number" &&
+          Number.isFinite(msg.top) &&
+          Number.isFinite(msg.bottom) &&
+          msg.bottom > msg.top
+        ) {
+          const rect = entry.iframe.getBoundingClientRect();
+          const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+          if (vh > 0) {
+            const pad = 16;
+            const resTop = rect.top + Math.max(0, Math.min(rect.height, msg.top));
+            const resBottom = rect.top + Math.max(0, Math.min(rect.height, msg.bottom));
+            if (resBottom > vh - pad) {
+              const delta = Math.min(
+                Math.ceil(resBottom - (vh - pad)),
+                Math.max(0, Math.floor(resTop - pad))
+              );
+              if (delta > 0) window.scrollBy({ top: delta, behavior: "auto" });
+            } else if (resTop < pad) {
+              const delta = Math.floor(resTop - pad);
+              if (delta < 0) window.scrollBy({ top: delta, behavior: "auto" });
+            }
+          }
+        }
+        break;
+      }
       case "cc-ui:state":
         if (typeof msg.state === "string") entry.iframe.dataset.kitState = msg.state;
         if (typeof msg.error === "string" && msg.error) {
