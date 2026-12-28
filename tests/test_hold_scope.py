@@ -336,7 +336,9 @@ def test_scoped_operator_hold_eval_fixture_and_checks() -> None:
     assert case.id == "scoped-operator-hold" and case.role == "owner"
     payload = ev.build_wake_payload(case)
     assert payload["events"][0]["kind"] == "cci.record"
+    assert payload["events"][0]["subject"] == "cci:ccu-ask-8800"
     assert payload["events"][0]["data"]["lane"] == "operator"
+    assert payload["events"][0]["data"]["to"] == ["lane-sync@ccu-ask-8800"]
     assert "ccu context put" in payload["events"][0]["data"]["text"]
     assert payload["events"][1]["kind"] == "run.ended"
     assert "RS-powersync.md" in case.stub_files

@@ -1016,6 +1016,11 @@ def daemon_started(state: State, event: Event) -> Result:
         for p in () if wait or landed else cards[dec.id]:
             updates.append(replace(p, wait=Wait(deadline=event.at + PUBLISH_LEASE)))
             effects.append(Effect("publish", {"post": p.id}))
+    roots = {t.ask for t in state.of(Task) if t.needs.get("node") == "work"} | {a.id for a in state.of(Ask) if a.kinds}
+    updates += [
+        replace(a, mail=a.mail or f"ccu-{a.id}", operator=a.operator or "operator")
+        for id in roots if isinstance(a := state.subjects.get(id), Ask) and not (a.mail and a.operator)
+    ]
     return (state.put(*updates) if updates else state), effects
 
 
@@ -1313,11 +1318,11 @@ HANDLERS["judge:checkback_note"] = lambda s, e: (advise(s, e) if s[e.subject].op
 
 @on("tell")
 def tell(state: State, event: Event) -> Result:
-    lane = state[state[event.subject].lane]
+    lane, drive = state[state[event.subject].lane], drive_of(state.subjects, event.subject)
     state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
         to = {"to": event.data["to"]} if "to" in event.data else {}
-        return state, [mail(drive_of(state.subjects, event.subject), event.subject, lane.id, event.data["text"], **to)]
+        return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
     return deliver(state, lane.id, event, wake=False, live=True), []
 
 
@@ -1558,7 +1563,11 @@ def stop_lane(state: State, event: Event) -> Result:
     for dep in deps_ln:
         state = state.put(replace(dep, cleanup_owner=eff_owner))
         msg = f"Cleanup owner {lane_id} for stopped {dep.id} stopped; reassigned to {eff_owner}."
-        effects += [mail(found, dep.id, dep.id, msg)] if (found := drive_of(state.subjects, dep.id)) else []
+        if found := drive_of(state.subjects, dep.id) or drive_of(state.subjects, eff_owner):
+            effects.append(mail(found, dep.id, dep.id, msg))
+        else:
+            state = state if eff_owner in state.subjects else state.put(Lane(id=eff_owner, wait=None, channel=model.dashboard(eff_owner)))
+            state = deliver(state, eff_owner, event, wake=False, live=True)
     state, sched = schedule(state, event)
     return state, [*effects, *sched]
 

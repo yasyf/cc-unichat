@@ -16,7 +16,7 @@ from . import changes, clock, context, curate, doc, drive, hosts, picture, prcar
 from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
-from .log import Log
+from .log import DriveLog, Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
@@ -187,27 +187,45 @@ def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
     return "claim" if h == "remote" else "checkout" if h == "local" and p.get("checkout") else None
 
 
+class PhysicalSlots:
+    """Machine-wide physical slot arbiter shared across isolated drives; exposes no drive state."""
+
+    def __init__(self, *, local: int = hosts.LOCAL, boxes: int = hosts.BOXES) -> None:
+        self.caps, self.held, self.woke = {"local": local, "box": boxes}, {"local": set(), "box": set()}, asyncio.Event()
+
+    async def acquire(self, drive: str, run: str, state: State, data: Mapping[str, Any]) -> None:
+        role, t = data.get("role", ""), state.subjects.get(data.get("about", ""))
+        h = hosts.PROFILES["role"].get(role, {}).get("host")
+        kind = ("local" if isinstance(t, Task) and t.needs.get("host") == "local" else "box") if role == hosts.JOB else "local" if h == "local" else "box" if h == "remote" else None
+        while kind and len(self.held[kind]) >= self.caps[kind] and (drive, run) not in self.held[kind]:
+            self.woke.clear()
+            await self.woke.wait()
+        if kind:
+            self.held[kind].add((drive, run))
+
+    def release(self, drive: str, *runs: str, state: State | None = None) -> None:
+        for pool in self.held.values():
+            gone = {(d, r) for d, r in pool if d == drive and not (isinstance(s := state.subjects.get(r), Run) and s.open)} if state else set()
+            if drop := ({(drive, r) for r in runs} | gone) & pool:
+                pool -= drop
+                self.woke.set()
+
+
 class Daemon:
     def __init__(
-        self,
-        log: Log,
-        executors: Mapping[str, Executor],
-        now: Callable[[], float] = time.time,
-        replay: Callable[[Log], State] = Log.replay,
-        *,
-        defer: bool = False,
+        self, log: Log, executors: Mapping[str, Executor], now: Callable[[], float] = time.time,
+        replay: Callable[[Log], State] = Log.replay, *, defer: bool = False, drive: str = "",
+        slots: PhysicalSlots | None = None, prep: dict[str, asyncio.Semaphore] | None = None,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready = not defer
+        self.ready, self.drive, self.slots = not defer, drive, slots
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
         self.followers: dict[asyncio.Event, str] = {}
-        self.awake = asyncio.Event()
-        self.publishing: dict[str, str] = {}
-        self.prep: dict[str, asyncio.Semaphore] = {}
-        self.watchers: list[Watcher] = []
+        self.awake, self.publishing, self.watchers = asyncio.Event(), dict[str, str](), list[Watcher]()
+        self.prep: dict[str, asyncio.Semaphore] = {} if prep is None else prep
         self.drift = now() - time.monotonic()
 
     async def replay(self) -> State:
@@ -252,6 +270,8 @@ class Daemon:
                 for id in ids:
                     if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
                         task.cancel()
+        if self.slots and before.subjects is not self.state.subjects:
+            self.slots.release(self.drive, state=self.state)
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -289,9 +309,13 @@ class Daemon:
             return
         tok = runner.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
         cur = runner.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
+        slotted, outcome = False, None
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
+            if self.slots and effect.kind == "run.start":
+                await self.slots.acquire(self.drive, effect.data["run"], self.state, effect.data)
+                slotted = True
             key = start_prep(self.state, effect.data) if effect.kind == "run.start" else None
             async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP)) if key else nullcontext():
                 outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
@@ -303,6 +327,8 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         finally:
+            if slotted and self.slots and (outcome is None or outcome[0] != "run.started"):
+                self.slots.release(self.drive, effect.data["run"])
             self.follows.pop(id, None)
             self.publishing.pop(id, None)
             if tok is not None:
@@ -394,7 +420,9 @@ class Daemon:
                     return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
-                return asdict(found) | runner.ask_facts(self.state, found)
+                drv = reduce.drive_of(self.state.subjects, found.id) if isinstance(found, Lane) else None
+                mail = {"mail": drv.mail, "operator": drv.operator or "operator"} if drv and drv.mail else {}
+                return asdict(found) | runner.ask_facts(self.state, found) | mail
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":
@@ -549,6 +577,53 @@ class Daemon:
             writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
             await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+
+class Drives:
+    """One process, disk, socket and physical slot arbiter hosting strictly isolated per-drive Daemons."""
+
+    def __init__(self, store: DriveLog, executors: Mapping[str, Executor], now: Callable[[], float] = time.time, *, slots: PhysicalSlots | None = None) -> None:
+        self.store, self.executors, self.now, self.slots = store, executors, now, slots or PhysicalSlots()
+        self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
+        [self.open(d) for d in store.drives()]
+
+    def open(self, drive: str) -> Daemon:
+        if not drive:
+            raise ValueError("drive id is required")
+        if drive not in self.daemons:
+            d = Daemon(self.store.of(drive), self.executors, self.now, lambda lg: lg.replay(), drive=drive, slots=self.slots, prep=self.prep)
+            d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
+            self.daemons[drive] = d
+        return self.daemons[drive]
+
+    def _get(self, req: Mapping[str, Any]) -> Daemon | str:
+        dr = req.get("drive")
+        return self.daemons[dr] if isinstance(dr, str) and dr in self.daemons else ("drive id is required" if not dr else f"unknown drive {dr}")
+
+    def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+        return {"refused": d} if isinstance(d := self._get(request), str) else d.answer(request, local=local)
+
+    async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+        return {"refused": d} if isinstance(d := self._get(request), str) else await d.respond(request, local=local)
+
+    def started(self) -> dict[str, State]:
+        return {dr: d.started() for dr, d in self.daemons.items()}
+
+    async def listen(self, socket: Path) -> asyncio.Server:
+        socket.unlink(missing_ok=True)
+        server = await asyncio.start_unix_server(self.handle, socket, limit=64 * 1024 * 1024)
+        [d.resume() for d in self.daemons.values()]
+        return server
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            if line := await reader.readline():
+                writer.write(json.dumps(await self.respond(json.loads(line)), default=sorted).encode() + b"\n")
+                await writer.drain()
+        except (ConnectionError, json.JSONDecodeError):
             pass
         finally:
             writer.close()

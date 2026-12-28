@@ -36,10 +36,18 @@ def open_deliverable_story(
 
 def test_a_tell_that_finishes_an_ask_closes_it_with_no_post_so_it_never_strands() -> None:
     story, ask_id, run_id = open_deliverable_story()
+    story("drive.started", ask_id, drive={"deliverable": "Ship it", "items": [{"id": "w", "worker": "builder", "brief": "build"}]})
     bad = {"kind": "tell", "subject": run_id, "data": {"run": run_id, "text": "x", "done": "ask-9"}}
     assert refusal(story.state, bad) == "--done names an open ask of your lane, not 'ask-9'"
-    told = story("tell", run_id, run=run_id, text="priced at +6 lines", done=ask_id)
-    assert told == [] and not story.state[ask_id].open
+    told = story("tell", run_id, run=run_id, text="priced at +6 lines", operator=True, done=ask_id)
+    want = {
+        "about": run_id,
+        "lane": "lane-proj",
+        "text": "priced at +6 lines",
+        "mail": f"ccu-{ask_id}",
+        "operator": f"operator@ccu-{ask_id}",
+    }
+    assert told == [Effect("operator.tell", want)] and not story.state[ask_id].open
     story("run.ended", run_id, outcome="ok")
     assert f"idle-{ask_id}" not in story.state.subjects
 

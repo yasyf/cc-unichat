@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, unquote
 
 from . import config, context, effects, hosts, pages, prcard, spend, webhook
 from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
-from .daemon import STARTING, Daemon
+from .daemon import STARTING, Daemon, Drives
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
 from .hosts import META, seq
@@ -122,22 +122,13 @@ def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, A
 
 
 def ask_row(
-    state: State,
-    a: Ask,
-    summary: pages.AskSummary | None,
-    held: Mapping[str, set[str]],
-    names: Mapping[str, str],
-    posts: Sequence[dict[str, Any]],
-    ask_pages: Sequence[pages.Page],
-    tasks: Sequence[Task],
-    changes: Sequence[Change],
-    decs: Sequence[Decision],
+    state: State, a: Ask, summary: pages.AskSummary | None, held: Mapping[str, set[str]], names: Mapping[str, str],
+    posts: Sequence[dict[str, Any]], ask_pages: Sequence[pages.Page], tasks: Sequence[Task],
+    changes: Sequence[Change], decs: Sequence[Decision], words: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     s = summary or pages.AskSummary("stopped" if a.stopped is not None else "done", a.stopped, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
-    extra = {
-        k: v for k, v in (("your_words", pages.owner_words(state, a)), ("deliverable", context.deliverable_of(a))) if v
-    }
+    extra = {k: v for k, v in (("your_words", pages.owner_words(state, a, words)), ("deliverable", context.deliverable_of(a))) if v}
     row = {f: getattr(a, f) for f in ("id", "lane", "about", "words", "open")} | {"progress": s.progress, "pages": made}
     row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects} | extra
     row |= {"title": pages.ask_heading(state, a, 72), "status": s.status, "reason": s.reason}
@@ -224,9 +215,9 @@ def live_drives(state: State) -> set[str]:
     return spend.drives(state) & {a.id for a in state.live(Ask)}
 
 
-def run_home(state: State, works: set[str], r: Run) -> str:
+def run_home(state: State, works: set[str], r: Run, memo: dict[str, str | None] | None = None) -> str:
     ids = r.asks if isinstance(state.subjects.get(r.about), Lane) else (spend.ask_of(state, r.about),)
-    return max((spend.ask_drive(state, works, a) or "" for a in ids), key=lambda d: seq(d) if d else 0, default="")
+    return max((spend.ask_drive(state, works, a, memo) or "" for a in ids), key=lambda d: seq(d) if d else 0, default="")
 
 
 def moment_drive(state: State, works: set[str], m: Mapping[str, Any]) -> str:
@@ -235,27 +226,27 @@ def moment_drive(state: State, works: set[str], m: Mapping[str, Any]) -> str:
     return run_home(state, works, sub) if isinstance(sub := state.subjects.get(m["subject"]), Run) else ""
 
 
-def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    homes = {a.id: spend.ask_drive(state, works, a.id) or "" for a in live_asks}
+def drives(state: State, live_asks: Sequence[Ask], works: set[str], memo: dict[str, str | None] | None = None) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    homes = {a.id: spend.ask_drive(state, works, a.id, memo) or "" for a in live_asks}
     recent: dict[str, int] = {}
     for r in state.live(Run):
-        if r.role != "judge" and (d := run_home(state, works, r)):
+        if r.role != "judge" and (d := run_home(state, works, r, memo)):
             recent[d] = max(recent.get(d, 0), seq(r.id))
     ordered = sorted({*works, ""}, key=lambda d: (not d, -recent.get(d, 0), -seq(d) if d else 0))
     rows = [{"id": d, "title": pages.ask_heading(state, state[d], 72) if d else "Outside drives"} for d in ordered]
     return homes, rows
 
 
-def project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+def project(state: State, at: float, drive: str | None = None, about: str | None = None, *, isolated: bool = False) -> dict[str, Any]:
     """Everything the dashboard draws for one drive at time `at`, as one JSON value: a pure function of state."""
     all_posts, live_asks = pages.posts_by(state), list(state.live(Ask))
-    all_tasks, works = list(state.of(Task)), live_drives(state)
-    homes, drive_rows = drives(state, live_asks, works)
+    all_tasks, works, memo = list(state.of(Task)), live_drives(state), dict[str, str | None]()
+    homes, drive_rows = drives(state, live_asks, works, memo)
     bare = about.removeprefix("page-") if about else ""
     if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
     elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = spend.ask_drive(state, works, aid) or ""
+        selected = spend.ask_drive(state, works, aid, memo) or ""
     elif about and isinstance(
         ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
     ):
@@ -266,7 +257,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     else:
         waiting = {homes.get(d.ask or "") for d in state.live(Decision) if not pages.rejected(state, d, all_posts)}
         selected = next((r["id"] for r in drive_rows if r["id"] and r["id"] in waiting), drive_rows[0]["id"])
-    held, asks = holders(state), [a for a in live_asks if homes[a.id] == selected]
+    if isolated:
+        drive_rows = [{"id": selected, "title": pages.ask_heading(state, state[selected], 72)}] if selected in state.subjects else []
+    asks = [a for a in live_asks if homes[a.id] == selected]
     asked = {a.id for a in asks}
     tasks = [t for t in all_tasks if t.ask in asked or (t.open and not selected and t.ask not in homes)]
     live_changes = [c for c in state.live(Change) if homes.get(c.ask or "", "") == selected]
@@ -276,8 +269,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and not selected and d.ask not in homes))
         and not pages.rejected(state, d, all_posts)
     ]
+    held = holders(state)
     zone = spend.budget(state).zone
-    today_all = [r for r in spend.spent(state, at, zone) if run_home(state, works, r) == selected]
+    today_all = [r for r in spend.spent(state, at, zone) if run_home(state, works, r, memo) == selected]
     cost, today = spend.summary(state, at, today_all), [r for r in today_all if r.role != "judge"]
     ids, today_ids = asked | {s.id for s in (*tasks, *decisions, *live_changes)}, {r.id for r in today}
     lane_ids = (
@@ -363,7 +357,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         runs.append(row)
     inc = [
         {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
-        for a in live_asks
+        for a in (asks if isolated else live_asks)
         if rank(state, a) == 0
     ]
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
@@ -384,19 +378,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
+    words_memo: dict[str, str | None] = {}
     out["asks"] = {
-        a.id: ask_row(
-            state,
-            a,
-            sums[a.id],
-            held,
-            names,
-            posts_by[a.id],
-            pages_by[a.id],
-            tasks_by[a.id],
-            chgs_by[a.id],
-            decs_by[a.id],
-        )
+        a.id: ask_row(state, a, sums[a.id], held, names, posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id], words_memo)
         for a in asks
     }
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at, full=False) for t in tasks}
@@ -627,13 +611,14 @@ def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[st
 class Web:
     """The web channel: serves the dashboard from the daemon's own loop and pushes each change over one SSE stream."""
 
-    def __init__(self, daemon: Daemon, owner: str | None = None) -> None:
-        self.daemon, self.owner = daemon, owner
-        self.drives: dict[asyncio.Event, str] = {}
-        self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
-        self.streams: dict[asyncio.Event, dict[str, Any]] = {}
-        self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
-        self.timer: asyncio.TimerHandle | None = None
+    def __init__(self, daemon: Daemon | Drives, owner: str | None = None) -> None:
+        self.daemon, self.owner, self.multi = daemon, owner, isinstance(daemon, Drives)
+        self.drives, self.streams, self.digests, self.timer = dict[asyncio.Event, str](), dict[asyncio.Event, dict[str, Any]](), dict[asyncio.Event, list[dict[str, Any]]](), None
+        root = daemon.store.path.parent if isinstance(daemon, Drives) else daemon.log.path.parent
+        self.token = webhook.secret(root, "web-token").decode()
+        if isinstance(daemon, Drives):
+            daemon.watchers.append(lambda dr, b, a, e: self.changed(b, a, e, dr))
+            return
         daemon.watchers.append(self.changed)
         sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
         row = db.execute("select sql from sqlite_master where type='index' and name='moments'").fetchone()
@@ -641,10 +626,19 @@ class Web:
             db.execute("drop index if exists moments")
             db.execute(sql)
 
-    def heard(self, action: str, value: str, head: str | None = None) -> Outcome | None:
+    def _dm(self, drive: str | None) -> tuple[Daemon | None, bytes]:
+        if not isinstance(self.daemon, Drives):
+            return self.daemon, b""
+        if not drive or drive not in self.daemon.daemons:
+            code, msg = (400, "drive id is required") if not drive else (404, f"unknown drive {drive}")
+            return None, response(code, json.dumps({"error": msg}).encode())
+        return self.daemon.daemons[drive], b""
+
+    def heard(self, action: str, value: str, head: str | None = None, daemon: Daemon | None = None) -> Outcome | None:
         """Turn a tap, key, answer or question on the dashboard into the event Slack would produce for it."""
+        dm = daemon or self.daemon
         verb, _, rest = action.partition(":")
-        match verb, self.daemon.state.subjects.get(rest):
+        match verb, dm.state.subjects.get(rest):
             case "answer", Decision(id=id):
                 return "decision.answered", id, {"answer": value, "source": "web", "head": head}
             case "undo", Decision(id=id):
@@ -661,15 +655,15 @@ class Web:
                 return "owner.said", f"{WEB}{id}", {"text": value} | ({"about": about} if about else {})
         raise WebError(f"not a control the dashboard draws: {action}")
 
-    def changed(self, before: State, after: State, event: Event) -> None:
-        if not self.streams:
+    def changed(self, before: State, after: State, event: Event, drive: str | None = None) -> None:
+        if not self.streams or (drive is not None and drive not in self.drives.values()):
             return
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
-        m_drive = moment_drive(after, live_drives(after), said[0]) if said else None
+        m_drive = drive if drive is not None else moment_drive(after, live_drives(after), said[0]) if said else None
         for woke, p in self.streams.items():
-            if told:
+            if told and (drive is None or self.drives[woke] == drive):
                 p["news"] = [*p.get("news", []), *told][-PAGE:]
             if said and self.drives[woke] == m_drive:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
@@ -680,36 +674,40 @@ class Web:
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
-        after, now = self.daemon.state, self.daemon.now()
-        views = {d: (v := project(after, now, d), fingerprints(v)) for d in set(self.drives.values())}
+        dms = self.daemon.daemons if isinstance(self.daemon, Drives) else {}
+        views = {
+            d: (v := project((dm := dms.get(d, self.daemon)).state, dm.now(), d, isolated=self.multi), fingerprints(v), dm.state.seq)
+            for d in set(self.drives.values())
+        }
         for woke, p in self.streams.items():
-            sent, (view, shown) = self.digests[woke], views[self.drives[woke]]
+            sent, (view, shown, seq_now) = self.digests[woke], views[self.drives[woke]]
             told, said = p.get("news", []), p.get("moments", [])
             if shown == sent[1] and not told and not said:
                 continue
             delta = diff_view(sent[0], shown, view)
-            p |= {"seq": after.seq, "view": delta, "news": told, "moments": said}
+            p |= {"seq": seq_now, "view": delta, "news": told, "moments": said}
             sent[1] = shown
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None, drive: str | None = None) -> dict[str, Any]:
-        state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
+        dm = self.daemon.daemons[drive] if isinstance(self.daemon, Drives) and drive else self.daemon
+        state, cursor, idx = dm.state, before or dm.state.seq + 1, "" if self.multi else "moments"
         names, works, full = lane_names(state), live_drives(state), False
-        floor = max(after, seq(drive) - 1) if drive else after
+        floor = max(after, seq(drive) - 1) if drive and not self.multi else after
         rows: dict[str | int, dict[str, Any]] = {}
         for _ in range(SCAN):
-            if len(rows) >= PAGE or not (chunk := self.daemon.log.page(MOMENTS, floor, cursor, PAGE, index="moments")):
+            if len(rows) >= PAGE or not (chunk := dm.log.page(MOMENTS, floor, cursor, PAGE, index=idx)):
                 break
             cursor, full = chunk[0].seq, len(chunk) == PAGE
             for e in reversed(chunk):
-                if (m := moment(e, state, names)) and (drive is None or moment_drive(state, works, m) == drive):
+                if (m := moment(e, state, names)) and (self.multi or drive is None or moment_drive(state, works, m) == drive):
                     rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
             if not full:
                 break
         hist = sorted(rows.values(), key=lambda m: m["seq"])
         extra = len(hist) > PAGE
         hist = hist[-PAGE:]
-        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, floor, cursor, 1, index="moments")))
+        has_older = extra or (full and bool(dm.log.page(MOMENTS, floor, cursor, 1, index=idx)))
         more = (hist[0]["seq"] if extra else cursor) if has_older else None
         span = {
             "from": hist[0]["at"] if hist else None,
@@ -718,9 +716,11 @@ class Web:
         }
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
-    def snapshot(self, view: Mapping[str, Any], after: int = 0) -> bytes:
-        payload = json.dumps({"view": view, "assets": ASSETS, **self.page(after, drive=view["drive"])}, default=sorted)
-        return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
+    def snapshot(self, view: Mapping[str, Any], after: int = 0, daemon: Daemon | None = None, drive: str | None = None) -> bytes:
+        dm = daemon or self.daemon
+        dr = view["drive"] if drive is None else drive
+        payload = json.dumps({"view": view, "assets": ASSETS, **self.page(after, drive=dr)}, default=sorted)
+        return f"id: {dm.state.seq}\ndata: {payload}\n\n".encode()
 
     async def listen(self, port: int = PORT, home: Path | None = None) -> list[str]:
         """Serve on loopback and on this machine's tailnet addresses; return the links, the tailnet one first."""
@@ -747,54 +747,60 @@ class Web:
             method, target, _ = head[0].split(" ", 2)
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path, _, query = target.partition("?")
-            signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
-            if path == "/box":  # a box caller rides through a restart: hold it till ready
+            qs, signed = parse_qs(query, keep_blank_values=True), secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
+            qdrive = qs["drive"][0] if "drive" in qs else None
+            if path == "/box" and not isinstance(self.daemon, Drives):
                 await self.daemon.wait_ready()
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
-            if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
+            ready = all(d.ready for d in self.daemon.daemons.values()) if isinstance(self.daemon, Drives) else self.daemon.ready
+            dm, err = self._dm(qdrive) if method == "GET" and (path in ("/stream", "/history") or api) else (self.daemon, b"")
+            if not ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
                 if path == "/stream":
                     return
                 if method == "POST":
                     await reader.readexactly(int(headers.get("content-length", "0")))
                 code, out = (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
                 reply = response(code, json.dumps(out).encode())
+            elif err:
+                reply = err
             elif method == "GET" and path == "/stream":
-                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query)
+                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query, dm)
             elif method == "GET" and path == "/history":
-                qs = parse_qs(query, keep_blank_values=True)
-                b, drive = (qs[k][0] if k in qs else None for k in ("before", "drive"))
-                reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=drive)).encode())
+                b = qs["before"][0] if "before" in qs else None
+                reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=qdrive)).encode())
             elif method == "GET" and api:
-                s, out = self.daemon.state, {"error": FORBIDDEN}
+                s, out = dm.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
                     r = s.subjects.get(unquote(path[9:-6]))
                     p = Path(r.stream) if isinstance(r, Run) and r.stream else None
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
-                    out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
+                    out = item_row(s, unquote(path[10:]), dm.now(), dm.log)
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
-                raw = None if local else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
+                dm, err = self._dm(body.get("drive") or qdrive)
+                raw = None if local or err else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
                 who = json.loads(raw) if raw is not None else None
-                if path != "/act":
-                    node, runs = who["Node"]["Name"].partition(".")[0] if who else None, self.daemon.state.live(Run)
+                if err:
+                    reply = err
+                elif path != "/act":
+                    node, runs = who["Node"]["Name"].partition(".")[0] if who else None, dm.state.live(Run)
                     live = [r for r in runs if node and r.workspace == node and hosts.host(r) == "remote"]
                     if len(live) != 1:
-                        err = {"refused": f"no open remote run for {node or 'peer'}"}
-                        reply = response(403, json.dumps(err).encode())
+                        reply = response(403, json.dumps({"refused": f"no open remote run for {node or 'peer'}"}).encode())
                     elif path == "/box":
-                        return await self.daemon.box(writer, live[0], body, local=False)
+                        return await dm.box(writer, live[0], body, local=False)
                     else:
                         data = {**(body.get("data") or {}), "run": live[0].id}
-                        ans = await self.daemon.respond({**body, "data": data}, local=False)
+                        ans = await dm.respond({**body, "data": data}, local=False)
                         reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                 else:
                     same = headers.get("origin", "").partition("://")[2] == headers.get("host")
                     owns = local or (who is not None and who["UserProfile"]["LoginName"] == self.owner)
-                    _, reply = await self.act(body, same and signed and owns)
+                    _, reply = await self.act(body, same and signed and owns, dm)
             else:
                 _, reply = served(path, self.token, headers.get("accept-encoding", ""))
             writer.write(reply)
@@ -804,39 +810,42 @@ class Web:
         finally:
             writer.close()
 
-    async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+    async def act(self, body: Mapping[str, Any], allowed: bool, daemon: Daemon | None = None) -> tuple[int, bytes]:
+        dm = daemon or self.daemon
         if not allowed or body.get("fromCustom"):
             return 403, response(403, json.dumps({"error": FORBIDDEN if not allowed else CUSTOM}).encode())
         try:
-            outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
+            outcome = self.heard(body["action"], body.get("value", ""), body.get("head"), dm)
         except WebError as error:
             return 400, response(400, json.dumps({"error": str(error)}).encode())
-        self.daemon.drain()
-        if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
+        dm.drain()
+        if (rule := RULES.get(outcome[0])) and (why := rule(dm.state.subjects, outcome[1], outcome[2])):
             return 409, response(409, json.dumps({"error": why}).encode())
-        d = outcome[0] == "decision.undone" and self.daemon.state[outcome[1]]
+        d = outcome[0] == "decision.undone" and dm.state[outcome[1]]
         if d and (d.answer_seq is None or d.answer_seq != body.get("answer_seq")):
             won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
             return 409, response(409, json.dumps({"error": UNDONE} | won).encode())
-        state = self.daemon.submit(*outcome)
+        state = dm.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
             return 409, response(409, json.dumps({"error": STALE}).encode())
         return 200, response(200, json.dumps({"seq": state.seq}).encode())
 
-    async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str) -> None:
+    async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str, daemon: Daemon | None = None) -> None:
+        dm = daemon or self.daemon
         qs = parse_qs(query, keep_blank_values=True)
         drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
-        about = replaced(self.daemon.state, about, self.daemon.log) if about else None
-        shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about))
-        digests, raw = [shown, shown], self.snapshot(view, after)
+        about = replaced(dm.state, about, dm.log) if about else None
+        shown = fingerprints(view := project(dm.state, dm.now(), drive, about, isolated=self.multi))
+        key = drive if self.multi and drive is not None else view["drive"]
+        digests, raw = [shown, shown], self.snapshot(view, after, dm, key)
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
             + gz.compress(raw)
             + gz.flush(zlib.Z_SYNC_FLUSH)
         )
-        self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, view["drive"]
+        self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, key
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())
         try:

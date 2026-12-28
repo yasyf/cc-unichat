@@ -224,9 +224,12 @@ def test_cli_ledger_forwards_on_action_verbs_and_lane(monkeypatch: pytest.Monkey
 
 def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[str, Any]] = []
-    monkeypatch.setattr(
-        cli, "rpc", lambda kind, subject, **data: events.append(("rpc", (kind, subject, data))) or {"seq": 9}
-    )
+
+    def fake_rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+        events.append(("rpc", (kind, subject, data)))
+        return {"id": subject, "mail": "ccu-ask-1", "operator": "operator"} if kind == "show" else {"seq": 9}
+
+    monkeypatch.setattr(cli, "rpc", fake_rpc)
     monkeypatch.setattr(
         cli,
         "subprocess",
@@ -241,6 +244,7 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     plain = runner.invoke(main, ["steer", "lane-a", "Check PR #12"])
     assert plain.exit_code == 0 and plain.output == ""
     assert events == [
+        ("rpc", ("show", "lane-a", {})),
         (
             "cci",
             (
@@ -248,13 +252,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-1",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-1",
                     "Check PR #12",
                 ],
                 True,
@@ -263,8 +267,8 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     ]
 
     events.clear()
-    with_ledger = runner.invoke(main, ["steer", "lane-a@ccu", "Use DAG dispatch", "--ledger", "Operator: use DAG"])
-    assert with_ledger.exit_code == 0 and with_ledger.output == ""
+    explicit = runner.invoke(main, ["steer", "lane-a@ccu-ask-2", "Use DAG dispatch", "--ledger", "Operator: use DAG"])
+    assert explicit.exit_code == 0 and explicit.output == ""
     assert events == [
         ("rpc", ("lane.configured", "lane-a", {"ledger": "Operator: use DAG"})),
         (
@@ -274,13 +278,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-2",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-2",
                     "Use DAG dispatch",
                 ],
                 True,
@@ -302,6 +306,7 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     )
     assert superseded.exit_code == 0 and superseded.output == ""
     assert events == [
+        ("rpc", ("show", "lane-a", {})),
         (
             "rpc",
             ("lane.configured", "lane-a", {"brief": "", "fresh": True, "ledger": "Operator: withdrew serial brief"}),
@@ -313,13 +318,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-1",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-1",
                     "Withdraw serial brief",
                 ],
                 True,
@@ -334,6 +339,7 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     )
     assert replaced.exit_code == 0 and replaced.output == ""
     assert events == [
+        ("rpc", ("show", "lane-a", {})),
         (
             "rpc",
             (
@@ -349,13 +355,13 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
                     "cci",
                     "post",
                     "--drive",
-                    "ccu",
+                    "ccu-ask-1",
                     "--lane",
                     "operator",
                     "--kind",
                     "note",
                     "--to",
-                    "lane-a@ccu",
+                    "lane-a@ccu-ask-1",
                     "Switch to DAG",
                 ],
                 True,
@@ -366,14 +372,19 @@ def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monk
     events.clear()
     fresh_only = runner.invoke(main, ["steer", "lane-a", "Reset", "--fresh", "--ledger", "Operator: fresh"])
     assert fresh_only.exit_code == 0 and fresh_only.output == ""
-    assert events[0] == ("rpc", ("lane.configured", "lane-a", {"fresh": True, "ledger": "Operator: fresh"}))
-    assert events[1][0] == "cci" and events[1][1][0][-1] == "Reset"
+    assert events[1] == ("rpc", ("lane.configured", "lane-a", {"fresh": True, "ledger": "Operator: fresh"}))
+    assert events[2][0] == "cci" and events[2][1][0][-1] == "Reset"
 
     events.clear()
     cleared_brief = runner.invoke(main, ["steer", "lane-a", "Clear", "--brief", ""])
     assert cleared_brief.exit_code == 0 and cleared_brief.output == ""
-    assert events[0] == ("rpc", ("lane.configured", "lane-a", {"brief": "", "fresh": True}))
-    assert events[1][0] == "cci" and events[1][1][0][-1] == "Clear"
+    assert events[1] == ("rpc", ("lane.configured", "lane-a", {"brief": "", "fresh": True}))
+    assert events[2][0] == "cci" and events[2][1][0][-1] == "Clear"
+
+    events.clear()
+    monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: {"id": subject})
+    no_drive = runner.invoke(main, ["steer", "lane-orphan", "Hello"])
+    assert no_drive.exit_code == 1 and "works in no drive" in no_drive.output and events == []
 
     events.clear()
 

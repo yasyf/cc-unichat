@@ -10,7 +10,7 @@ from typing import Any
 
 from .effects import HOME, Executor, Outcome
 from .model import Ask, Effect, Event, Lane, State, Subject, Wait
-from .reduce import AFTER, WAKE, Result, deliver, on, permalink, settle
+from .reduce import AFTER, WAKE, Result, deliver, drive_of, on, permalink, settle
 
 UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
@@ -194,10 +194,13 @@ def mailboxes(state: State) -> list[str]:
     )
 
 
+MAIL_EVENTS = frozenset({"daemon.started", "drive.started", "lane.stopped", "tell", "post.published", "owner.deleted"})
+
+
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
     arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
-    if not (up and (arrived or len(before.subjects) != len(after.subjects))):
+    if not (up and (arrived or len(before.subjects) != len(after.subjects) or event.kind in MAIL_EVENTS)):
         return after, effects
     if (now := mailboxes(after)) == mailboxes(before) and not arrived:
         return after, effects
@@ -223,9 +226,12 @@ def cci_record(state: State, event: Event) -> Result:
     if (rec_seq := int(event.data["seq"])) <= stream.cursor:
         return state, []
     state, effects = state.put(replace(stream, cursor=rec_seq)), []
-    box = f"@{event.subject.removeprefix('cci:')}"
-    for target in dict.fromkeys(t.removesuffix(box) for t in event.data.get("to") or () if isinstance(t, str)):
-        if isinstance(state.subjects.get(target), Lane):
+    mail_ns = event.subject.removeprefix("cci:")
+    box = f"@{mail_ns}"
+    raw_to = (t for t in event.data.get("to") or () if isinstance(t, str) and (mail_ns == "ccu" or t.endswith(box) or "@" not in t))
+    for target in dict.fromkeys(t.removesuffix(box) for t in raw_to):
+        ok = mail_ns == "ccu" or any(getattr(drive_of(state.subjects, a.id), "mail", None) == mail_ns for a in state.of(Ask) if a.lane == target)
+        if isinstance(state.subjects.get(target), Lane) and ok:
             state, more = settle(deliver(state, target, event, live=True), target, event)
             effects += more
     return state, effects

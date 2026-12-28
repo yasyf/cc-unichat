@@ -552,11 +552,17 @@ def lane_data(kw: Mapping[str, Any], *, auto_fresh: bool = False) -> dict[str, A
 @click.argument("text")
 @lane_options
 def steer(lane: str, text: str, **kw: Any) -> None:
-    """Steer a lane's coordinator as its operator: TEXT is its next turn, never an ask or a post to the owner."""
-    target = lane.removesuffix("@ccu")
+    """Steer a lane's coordinator as its drive's operator: TEXT is its next turn, never an ask or post to the owner."""
+    target, _, box = lane.partition("@")
+    op = "operator"
+    if not box or box == "ccu":
+        shown = rpc("show", target)
+        if not (isinstance(shown, Mapping) and (box := shown.get("mail"))):
+            raise click.ClickException(f"{target} works in no drive; pass LANE@ccu-<ask> or start a drive first")
+        op = shown.get("operator") or op
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
-    note = ["--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", f"{target}@ccu", text]
+    note = ["--drive", box, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
     run_cmd(["cci", "post", *note], check=True)
 
 

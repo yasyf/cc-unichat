@@ -26,7 +26,7 @@ from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_anc
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Run, State, Subject, Task, Wait
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
-from .spend import BUDGET, Raise, answered_card, clock, lane_of, summary
+from .spend import BUDGET, Raise, Spent, answered_card, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
@@ -746,11 +746,19 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
     return out
 
 
-def owner_words(state: State, ask: Ask) -> str | None:
-    while isinstance(ask := state.subjects.get(ask.parent or ""), Ask):
-        if ask.parent is None and ask.source not in state.subjects:
-            return ask.words
-    return None
+def owner_words(state: State, ask: Ask, memo: dict[str, str | None] | None = None) -> str | None:
+    trail, cur, found = [], ask.parent, None
+    while cur and cur not in trail and (memo is None or cur not in memo) and isinstance(up := state.subjects.get(cur), Ask):
+        trail.append(cur)
+        if up.parent is None and up.source not in state.subjects:
+            found = up.words
+            break
+        cur = up.parent
+    found = memo[cur] if found is None and memo is not None and cur in memo else found
+    if memo is not None:
+        memo.update(dict.fromkeys(trail, found))
+        memo[ask.id] = found if ask.parent else (ask.words if ask.source not in state.subjects else None)
+    return found
 
 
 def posts_by(state: State) -> dict[str, list[Post]]:
@@ -891,10 +899,10 @@ def watch_idle(before: State, after: State, event: Event, effects: list[Effect])
     was_s, now_s, sid = before.subjects, after.subjects, event.subject
     if was_s is now_s and event.kind != "daemon.started":
         return after, effects
-    if event.kind == "run.alive" and len(was_s) == len(now_s):
+    if event.kind == "run.alive":
         was, now = was_s.get(sid), now_s.get(sid)
-        if isinstance(was, Run) and isinstance(now, Run) and was.open and now.open:
-            if was.held is None and now.held is None and all(k == sid or was_s.get(k) is v for k, v in now_s.items()):
+        if isinstance(was, Run) and isinstance(now, Run) and was.open and now.open and was.held is now.held is None:
+            if was_s.keys() <= now_s.keys() and all(k == sid or isinstance(v, Spent) or was_s.get(k) is v for k, v in now_s.items()):
                 return after, effects
     existing, by_id = list(after.of(Idle)), stranded_targets(after)
     due = Wait(deadline=event.at + IDLE_GRACE)

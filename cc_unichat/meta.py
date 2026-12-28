@@ -97,7 +97,8 @@ def forwarded(before: State, after: State, event: Event, effects: list[Effect]) 
     ask, was = after.subjects.get(id), before.subjects.get(id)
     if event.kind not in ("owner.said", "judge.answered") or not isinstance(ask, Ask) or ask.lane != META:
         return after, effects
-    if getattr(was, "lane", None) == META or (drive := drive_of(after.subjects, META)) is None:
+    drive = drive_of(after.subjects, ask.id) or drive_of(after.subjects, META)
+    if getattr(was, "lane", None) == META or drive is None:
         return after, effects
     text = f"The owner wrote to lane-meta ({ask.id}): “{ask.words}” {ask.source}"
     return after, [*effects, mail(drive, ask.id, META, text, kind="owner")]
@@ -108,9 +109,15 @@ AFTER.append(forwarded)
 
 @executor("operator.tell")
 async def tell(id: str, effect: Effect, state: State) -> Outcome:
-    data = effect.data
-    argv = ["--drive", data["mail"], "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
-    argv += ["--to", data.get("to") or data["operator"], "--path", "-"]
+    data, box, op = effect.data, effect.data.get("mail"), effect.data.get("operator")
+    if not box or (not data.get("to") and not op):
+        found = drive_of(state.subjects, data.get("about")) or drive_of(state.subjects, data.get("lane"))
+        if found is None and (works := {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}):
+            found = next((a for a in state.of(Ask) if a.id in works and a.lane == data.get("lane")), None)
+        box = box or (found.mail or f"ccu-{found.id}" if isinstance(found, Ask) else "ccu")
+        op = op or f"{(found.operator if isinstance(found, Ask) else None) or 'operator'}@{box}"
+    argv = ["--drive", box, "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
+    argv += ["--to", data.get("to") or op, "--path", "-"]
     while (posted := await spawned("cci", "post", *argv, stdin=data["text"], warned=True))[0] == BUS_DOWN:
         await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
     code, said = posted

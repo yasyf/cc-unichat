@@ -115,12 +115,18 @@ def drives(state: State) -> set[str]:
     return {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}
 
 
-def ask_drive(state: State, works: set[str], aid: str | None) -> str | None:
-    while isinstance(ask := state.subjects.get(aid or ""), Ask):
-        if ask.id in works:
-            return ask.id
-        aid = ask.parent or (getattr(state.subjects.get(ask.about), "ask", None) if ask.about else None)
-    return None
+def ask_drive(state: State, works: set[str], aid: str | None, memo: dict[str, str | None] | None = None) -> str | None:
+    trail, cur, found = [], aid if works else None, None
+    while cur and cur not in trail and (memo is None or cur not in memo) and isinstance(a := state.subjects.get(cur), Ask):
+        trail.append(cur)
+        if cur in works:
+            found = cur
+            break
+        cur = a.parent or (getattr(state.subjects.get(a.about), "ask", None) if a.about else None)
+    found = memo[cur] if found is None and memo is not None and cur in memo else found
+    if memo is not None and trail:
+        memo.update(dict.fromkeys(trail, found))
+    return found
 
 
 def key_of(state: State, run: Run, works: set[str]) -> str:
@@ -297,15 +303,29 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
     return state, effects
 
 
+def rebook(state: State, at: float, zone: str) -> State:
+    day, (start, end), works = today(at, zone), bounds(at, zone), drives(state)
+    runs = [r for r in state.of(Run) if r.dollars and (r.open or r.finished is not None and start <= r.finished < end)]
+    by_key, raises = tally(state, runs, works), defaultdict[str, list[str]](list)
+    [raises[r.key].append(r.id) for r in state.of(Raise) if r.day == day]
+    keep = by_key.keys() | raises.keys()
+    stale = [s.id for s in state.of(Spent) if s.id.removeprefix("spent-") not in keep]
+    fresh = [Spent(id=f"spent-{k}", wait=None, day=day, dollars=by_key[k], raises=tuple(raises[k])) for k in keep]
+    return (state.drop(*stale) if stale else state).put(*fresh) if (stale or fresh) else state
+
+
 def count(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
+    zone, day = budget(state).zone, today(event.at, budget(state).zone)
+    if event.kind == "daemon.started" and (not (sp := tuple(state.of(Spent))) or any(s.day != day for s in sp)):
+        return rebook(state, event.at, zone), effects
     calls = event.data.get("spent") if event.kind in ("judge.answered", "post.rewritten") else None
     for id in (event.subject, *(f"run-{event.seq}.jev{n}" for n in range(len(calls or ())))):
-        if isinstance(run := state.subjects.get(id), Run) and (
-            usd := run.dollars - getattr(before.subjects.get(id), "dollars", 0.0)
-        ):
-            works, day = drives(state) if rank(state, run) == "2" else set(), today(event.at, budget(state).zone)
-            tallied = (booked(state, k, day) for k in keys(state, run, works))
-            state = state.put(*(replace(s, dollars=s.dollars + usd) for s in tallied))
+        run = state.subjects.get(id)
+        if isinstance(run, Run) and (usd := run.dollars - getattr(before.subjects.get(id), "dollars", 0.0)):
+            if run.finished is None or today(run.finished, zone) == day:
+                ks = keys(state, run, drives(state) if rank(state, run) == "2" else set())
+                tallied = (booked(state, k, day) for k in ks)
+                state = state.put(*(replace(s, dollars=s.dollars + (usd if s is state.subjects.get(s.id) else run.dollars)) for s in tallied))
     return state, effects
 
 
@@ -411,6 +431,8 @@ def configured(state: State, event: Event) -> Result:
     plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional, **floats)
     lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
     state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
+    if (was.zone if isinstance(was, Budget) else DEFAULT["zone"]) != plan.zone:
+        state = rebook(state, event.at, plan.zone)
     regrade = [read(c) for c in state.live(Change) if c.kind is None and not setting(c.repo, "approval", True)]
     widened = was is not None and (plan.job_caps, plan.repo_caps) != (was.job_caps, was.repo_caps)
     state, more = reduce.schedule(state, event) if widened else (state, [])
@@ -427,7 +449,7 @@ def unlaunched(state: State, event: Event) -> Result:
 
 HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, count, gate])
-WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
+WAKE[Budget] = lambda s, e, p: (rebook(s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), e.at, p.zone), [])
 
 
 def model_of(run: Run) -> str | None:

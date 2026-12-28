@@ -9,7 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Task, Undo, Wait, until
+from .model import Ask, Effect, Event, Run, State, Subject, Task, Undo, Wait, until
 from .reduce import reduce
 
 SCHEMA = """
@@ -31,20 +31,19 @@ create table if not exists events (seq integer primary key, drive text not null 
 create index if not exists events_drive on events (drive, seq);
 create table if not exists outbox (drive text not null check (drive != ''), id text primary key, kind text not null,
     data text not null);
-create table if not exists subjects (drive text not null check (drive != ''), id text primary key, kind text not null,
-    data text not null);
-create index if not exists subjects_drive on subjects (drive);
-create trigger if not exists one_drive before update of drive on subjects when old.drive != new.drive
+create table if not exists subjects (drive text not null check (drive != ''), id text not null, kind text not null,
+    data text not null, primary key (drive, id));
+create index if not exists subjects_id on subjects (id);
+create trigger if not exists one_drive before insert on subjects
+    when new.kind not in ('Budget', 'Spent', 'Heard', 'Hold', 'Follower') and new.id not in ('lane-meta', 'lane-main')
+    and exists (select 1 from subjects where id = new.id and drive != new.drive)
     begin select raise(abort, 'subject id belongs to another drive'); end;
 create table if not exists state (drive text not null check (drive != ''), key text not null, value text not null,
     primary key (drive, key));
 create table if not exists inbox (id integer primary key, drive text not null check (drive != ''), kind text not null,
-    subject text not null, data text not null, frame text unique);
+    subject text not null, data text not null, frame text, unique (drive, frame));
 """
-DRIVE_SUB = (
-    "insert into subjects values(?,?,?,?) on conflict(id) do update set drive=excluded.drive, kind=excluded.kind, "
-    "data=excluded.data"
-)
+DRIVE_SUB = "insert into subjects values(?,?,?,?) on conflict(drive, id) do update set kind=excluded.kind, data=excluded.data"
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
 OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record", "target", "lane")
 CREATED = re.compile(r"[a-z]+-(\d+)")
@@ -212,6 +211,8 @@ def unfired(state: State, before: float) -> State:
 
 
 class Log:
+    _on: tuple[str, tuple[str, ...]] = ("", ())
+
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path = Path(path)
         target = f"{self.path.resolve().as_uri()}?mode=ro" if readonly else path
@@ -220,56 +221,56 @@ class Log:
             self.db.executescript(SCHEMA)
 
     def events(self, seqs: Sequence[int] | None = None, *, after: int = 0) -> list[Event]:
-        where = f"where seq in ({', '.join('?' * len(seqs))})" if seqs is not None else "where seq > ?" if after else ""
-        params: Sequence[int] = seqs if seqs is not None else (after,) if after else ()
-        rows = self.db.execute(f"select seq, at, kind, subject, data from events {where} order by seq", params)
+        on, d = self._on
+        cond = f"seq in ({', '.join('?' * len(seqs))})" if seqs is not None else "seq > ?" if after else "1"
+        params: Sequence[Any] = (*d, *(seqs if seqs is not None else (after,) if after else ()))
+        rows = self.db.execute(f"select seq, at, kind, subject, data from events where {on}{cond} order by seq", params)
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
 
     def page(
         self, where: str, after: int, before: int, limit: int, params: Sequence[str] = (), *, index: str = ""
     ) -> list[Event]:
-        source = f"events indexed by {index}" if index else "events"
-        query = f"select seq, at, kind, subject, data from {source} where seq > ? and seq < ? and ({where})"
-        rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
+        on, d = self._on
+        source = f"events indexed by {index}" if index and not d else "events"
+        query = f"select seq, at, kind, subject, data from {source} where {on}seq > ? and seq < ? and ({where})"
+        rows = self.db.execute(f"{query} order by seq desc limit ?", (*d, after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
     def last_at(self, kind: str, subjects: Sequence[str]) -> dict[str, float]:
         if not subjects:
             return {}
+        on, d = self._on
         marks = ", ".join("?" * len(subjects))
-        query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject"
-        return {subject: at for subject, at, _ in self.db.execute(query, (kind, *subjects))}
+        query = f"select subject, at, max(seq) from events where {on}kind = ? and subject in ({marks}) group by subject"
+        return {subject: at for subject, at, _ in self.db.execute(query, (*d, kind, *subjects))}
 
     def seq_at(self, kind: str, ats: Mapping[str, float | None]) -> dict[str, int]:
+        on, d = self._on
         marks = ", ".join("?" * len(ats))
-        query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject, at"
-        return {subject: seq for subject, at, seq in self.db.execute(query, (kind, *ats)) if at == ats[subject]}
+        q = f"select subject, at, max(seq) from events where {on}kind = ? and subject in ({marks}) group by subject, at"
+        return {subject: seq for subject, at, seq in self.db.execute(q, (*d, kind, *ats)) if at == ats[subject]}
 
     def persist(
-        self,
-        before: State,
-        after: State,
-        sent: Sent,
-        *,
-        full: bool = False,
-        refresh: Mapping[str, Mapping[str, str]] | None = None,
+        self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Mapping[str, Mapping[str, str]] | None = None
     ) -> None:
+        on, d = self._on
         if full:
-            self.db.execute("delete from subjects")
-            self.db.execute("delete from state where key like 'sent:%'")
+            self.db.execute(f"delete from subjects where {on}1", d)
+            self.db.execute(f"delete from state where {on}key like 'sent:%'", d)
         if full or after.subjects is not before.subjects:
             bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
             changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
             if changed:
-                self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
+                self.db.executemany(DRIVE_SUB if d else UPSERT_SUB, [(*d, *row(s)) for s in changed])
             if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
+                gone = [(*d, i) for i in bsub.keys() - asub.keys()]
+                self.db.executemany(f"delete from subjects where {on}id = ?", gone)
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
             meta.append(("schema", json.dumps(schema() if refresh is None else refresh, sort_keys=True)))
         meta += [("defects", json.dumps(dict(after.defects)))] if full or after.defects is not before.defects else []
         meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
-        self.db.executemany(UPSERT_META, meta)
+        self.db.executemany(DRIVE_META if d else UPSERT_META, [(*d, k, v) for k, v in meta])
 
     def replay(self, *, rebuild: bool = False) -> State:
         loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db)
@@ -298,48 +299,58 @@ class Log:
         return state
 
     def sent(self) -> Sent:
-        return baselines(self.db.execute("select key, value from state where key like 'sent:%' order by rowid"))
+        on, d = self._on
+        return baselines(self.db.execute(f"select key, value from state where {on}key like 'sent:%' order by rowid", d))
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        _, d = self._on
+        cols, qs = ("drive, ", "?, ") if d else ("", "")
         self.db.execute("begin immediate")
         with self.db:
-            self.db.execute(
-                "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)",
-                (kind, subject, json.dumps(data), data.get("frame")),
-            )
+            sql = f"insert or ignore into inbox ({cols}kind, subject, data, frame) values ({qs}?, ?, ?, ?)"
+            self.db.execute(sql, (*d, kind, subject, json.dumps(data), data.get("frame")))
 
     def queued(self) -> list[tuple[int, str, str, dict[str, Any]]]:
-        rows = self.db.execute("select id, kind, subject, data from inbox order by id")
+        on, d = self._on
+        rows = self.db.execute(f"select id, kind, subject, data from inbox where {on}1 order by id", d)
         return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
 
     def append(
-        self,
-        state: State,
-        at: float,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None = None,
-        queued: int | None = None,
+        self, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
     ) -> tuple[State, Outbox]:
-        encoded = json.dumps(data)
+        on, d = self._on
+        qs, encoded = ("?, " if d else ""), json.dumps(data)
         self.db.execute("begin immediate")
         with self.db:
-            seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid
+            ev_sql = f"insert into events values(null,{qs}?,?,?,?)"
+            seq = self.db.execute(ev_sql, (*d, at, kind, subject, encoded)).lastrowid
             after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
             box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            self.db.executemany("insert into outbox values(?,?,?)", [(i, e.kind, json.dumps(e.data)) for i, e in box])
-            self.db.execute("delete from outbox where id = ?", (done,))
-            self.db.execute("delete from inbox where id = ?", (queued,))
+            out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
+            self.db.executemany(f"insert into outbox values({qs}?,?,?)", out_rows)
+            self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
+            self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
             self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
         return after, box
 
     def pending(self, kind: str = "%") -> Outbox:
-        rows = self.db.execute("select id, kind, data from outbox where kind like ? order by rowid", (kind,))
+        on, d = self._on
+        rows = self.db.execute(f"select id, kind, data from outbox where {on}kind like ? order by rowid", (*d, kind))
         return [(id, Effect(kind, json.loads(data))) for id, kind, data in rows]
 
     def drop(self, *ids: str) -> None:
-        self.db.execute(f"delete from outbox where id in ({', '.join('?' * len(ids))})", ids)
+        on, d = self._on
+        self.db.execute(f"delete from outbox where {on}id in ({', '.join('?' * len(ids))})", (*d, *ids))
+
+
+class DriveSlice(Log):
+    """One drive's Log view over a DriveLog; every read and write is bound to that drive."""
+
+    def __init__(self, store: DriveLog, drive: str) -> None:
+        self.store, self.drive, self._on, self.path, self.db = store, drive, ("drive = ? and ", (drive,)), store.path, store.db
+
+    def replay(self, *, rebuild: bool = False) -> State:
+        return self.store.load(self.drive)
 
 
 class DriveLog:
@@ -349,6 +360,9 @@ class DriveLog:
         self.path = Path(path)
         self.db = sqlite3.connect(path, isolation_level=None, timeout=30.0)
         self.db.executescript(DRIVE_SCHEMA)
+
+    def of(self, drive: str) -> DriveSlice:
+        return DriveSlice(self, drive)
 
     def drives(self) -> list[str]:
         return [d for (d,) in self.db.execute("select drive from state where key = 'seq' order by drive")]
@@ -366,70 +380,10 @@ class DriveLog:
                 self.persist(drive, State(), loaded, {})
         return State() if loaded is None else loaded
 
-    def events(self, drive: str, *, after: int = 0) -> list[Event]:
-        query = "select seq, at, kind, subject, data from events where drive = ? and seq > ? order by seq"
-        return [Event(seq, at, k, s, json.loads(d)) for seq, at, k, s, d in self.db.execute(query, (drive, after))]
-
-    def sent(self, drive: str) -> Sent:
-        query = "select key, value from state where drive = ? and key like 'sent:%' order by rowid"
-        return baselines(self.db.execute(query, (drive,)))
-
-    def persist(self, drive: str, before: State, after: State, sent: Sent) -> None:
-        if after.subjects is not before.subjects:
-            bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            if changed := [s for k, s in asub.items() if s is not bget(k)]:
-                self.db.executemany(DRIVE_SUB, [(drive, *row(s)) for s in changed])
-            if len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
-                gone = [(drive, i) for i in bsub.keys() - asub.keys()]
-                self.db.executemany("delete from subjects where drive = ? and id = ?", gone)
-        meta = [("seq", json.dumps(after.seq))] + [("schema", json.dumps(schema(), sort_keys=True))] * (not before.seq)
-        meta += [("defects", json.dumps(dict(after.defects)))] if after.defects is not before.defects else []
-        meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
-        self.db.executemany(DRIVE_META, [(drive, k, v) for k, v in meta])
-
-    def append(
-        self,
-        drive: str,
-        state: State,
-        at: float,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None = None,
-        queued: int | None = None,
-    ) -> tuple[State, Outbox]:
-        encoded = json.dumps(data)
-        self.db.execute("begin immediate")
-        with self.db:
-            values = (drive, at, kind, subject, encoded)
-            seq = self.db.execute("insert into events values(null,?,?,?,?,?)", values).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            rows = [(drive, i, e.kind, json.dumps(e.data)) for i, e in box]
-            self.db.executemany("insert into outbox values(?,?,?,?)", rows)
-            self.db.execute("delete from outbox where drive = ? and id = ?", (drive, done))
-            self.db.execute("delete from inbox where drive = ? and id = ?", (drive, queued))
-            self.persist(drive, state, after, projected(began) if (began := owned(after, effects)) else {})
-        return after, box
-
-    def enqueue(self, drive: str, kind: str, subject: str, data: Mapping[str, Any]) -> None:
-        self.db.execute("begin immediate")
-        with self.db:
-            values = (drive, kind, subject, json.dumps(data), data.get("frame"))
-            self.db.execute(
-                "insert or ignore into inbox (drive, kind, subject, data, frame) values (?,?,?,?,?)", values
-            )
-
-    def queued(self, drive: str) -> list[tuple[int, str, str, dict[str, Any]]]:
-        rows = self.db.execute("select id, kind, subject, data from inbox where drive = ? order by id", (drive,))
-        return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
-
-    def pending(self, drive: str, kind: str = "%") -> Outbox:
-        query = "select id, kind, data from outbox where drive = ? and kind like ? order by rowid"
-        return [(id, Effect(kind, json.loads(data))) for id, kind, data in self.db.execute(query, (drive, kind))]
-
-    def drop(self, drive: str, *ids: str) -> None:
-        self.db.execute(f"delete from outbox where drive = ? and id in ({', '.join('?' * len(ids))})", (drive, *ids))
+    def __getattr__(self, name: str) -> Any:
+        if name in ("events", "sent", "persist", "append", "enqueue", "queued", "pending", "drop", "page", "last_at", "seq_at"):
+            return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
+        raise AttributeError(name)
 
 
 def carry(legacy: Log, store: DriveLog, assign: Mapping[str, str] | None = None) -> list[str]:
@@ -452,9 +406,13 @@ def carry(legacy: Log, store: DriveLog, assign: Mapping[str, str] | None = None)
             values = (seq, one(f"event {seq}", seq, subject, json.loads(data)), at, kind, subject, data)
             store.db.execute("insert into events values(?,?,?,?,?,?)", values)
         for id, e in legacy.pending():
-            ev = legacy.events([int(id.split(".")[0])])[0]
-            values = (one(f"effect {id}", ev.seq, ev.subject, ev.data), id, e.kind, json.dumps(e.data))
-            store.db.execute("insert into outbox values(?,?,?,?)", values)
+            evs = legacy.events([int(id.split(".")[0])]) if id.split(".")[0].isdigit() else []
+            sub, edata = (evs[0].subject, evs[0].data) if evs else (e.data.get("about", ""), e.data)
+            dr, ed = one(f"effect {id}", evs[0].seq if evs else None, sub, edata), dict(e.data)
+            if e.kind == "operator.tell" and not (ed.get("mail") and (ed.get("to") or ed.get("operator"))):
+                ed["mail"] = ed.get("mail") or f"ccu-{dr}"
+                ed["operator"] = ed.get("operator") or f"operator@{ed['mail']}"
+            store.db.execute("insert into outbox values(?,?,?,?)", (dr, id, e.kind, json.dumps(ed)))
         for id, kind, subject, data in legacy.queued():
             values = (id, one(f"queued {id}", None, subject, data), kind, subject, json.dumps(data), data.get("frame"))
             store.db.execute("insert into inbox values(?,?,?,?,?,?)", values)
@@ -467,7 +425,9 @@ def carry(legacy: Log, store: DriveLog, assign: Mapping[str, str] | None = None)
             )
             raise StateError(f"{len(bad)} rows have no single owning drive: {shown[:4000]}")
         for drive in sorted(used):
-            subs = MappingProxyType({id: s for id, s in state.subjects.items() if homes[id] == drive})
-            mine = State(subs, state.seq, state.defects if drive == keep else MappingProxyType({}))
+            subs = {id: s for id, s in state.subjects.items() if homes[id] == drive}
+            if isinstance(root := subs.get(drive), Ask) and not (root.mail and root.operator):
+                subs[drive] = dataclasses.replace(root, mail=root.mail or f"ccu-{drive}", operator=root.operator or "operator")
+            mine = State(MappingProxyType(subs), state.seq, state.defects if drive == keep else MappingProxyType({}))
             store.persist(drive, State(), mine, {a: p for a, (d, p) in sent.items() if d == drive})
     return sorted(used)
