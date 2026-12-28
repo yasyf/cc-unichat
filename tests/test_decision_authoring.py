@@ -38,26 +38,34 @@ WALK = """(async () => {
     look();
   });
   const d = frame.contentDocument;
-  const now = () => ({
-    option: d.querySelector("[data-option][aria-pressed=true]").dataset.option,
-    view: d.querySelector("[data-view][aria-pressed=true]").dataset.view,
-    at: d.getElementById("at").textContent,
-    say: d.getElementById("say").textContent,
-    screen: d.getElementById("screen").innerHTML,
-  });
+  const unclipped = (el) => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1;
+  const now = () => {
+    const screen = d.getElementById("screen"), say = d.getElementById("say");
+    const box = say.getBoundingClientRect();
+    return {
+      option: d.querySelector("[data-option][aria-pressed=true]").dataset.option,
+      view: d.querySelector("[data-view][aria-pressed=true]").dataset.view,
+      at: d.getElementById("at").textContent,
+      say: say.textContent,
+      screen: screen.innerHTML,
+      visible: unclipped(screen) && unclipped(say) && box.height > 0 && box.bottom <= innerHeight,
+    };
+  };
   const steps = [now()];
+  d.querySelector("[data-view=fail]").click();
+  steps.push(now());
+  d.querySelector("[data-option='Two messages']").click();
+  steps.push(now());
   const clock = d.getElementById("t");
   clock.value = "45";
   clock.dispatchEvent(new Event("input", { bubbles: true }));
-  steps.push(now());
-  d.querySelector("[data-view=fail]").click();
   steps.push(now());
   d.querySelector("details summary").click();
   const hidden = d.querySelector("[data-option='Wait for the check']");
   hidden.click();
   steps.push(now());
   const pressed = hidden.getBoundingClientRect(), result = d.getElementById("result").getBoundingClientRect();
-  d.querySelector("[data-option='Update in place']").click();
+  d.querySelector("[data-option='Two messages']").click();
   steps.push(now());
   document.documentElement.dataset.trial = JSON.stringify({
     opened: Number(d.documentElement.dataset.openedMs),
@@ -205,15 +213,19 @@ async def test_the_example_opens_at_once_and_each_trial_keeps_what_came_before(
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/index.html"
         dom, _ = await picture.capture(url, tmp_path / "profile", size=size, wait=WALK)
     trial = json.loads(html.unescape(re.search(r'data-trial="([^"]*)"', dom)[1]))
-    first, clock, fail, hidden, back = trial["steps"]
+    first, fail_early, two_early, two_late, hidden, back = trial["steps"]
     assert trial["opened"] <= 200, trial["opened"]
     assert (trial["errors"], trial["together"], trial["open"]) == ([], True, True)
+    assert all(s["visible"] for s in trial["steps"])
     assert [(s["option"], s["view"], s["at"]) for s in trial["steps"]] == [
         ("Update in place", "pass", "At 1.0 s"),
-        ("Update in place", "pass", "At 4.5 s"),
-        ("Update in place", "fail", "At 4.5 s"),
+        ("Update in place", "fail", "At 1.0 s"),
+        ("Two messages", "fail", "At 1.0 s"),
+        ("Two messages", "fail", "At 4.5 s"),
         ("Wait for the check", "fail", "At 4.5 s"),
-        ("Update in place", "fail", "At 4.5 s"),
+        ("Two messages", "fail", "At 4.5 s"),
     ]
-    assert len({first["screen"], clock["screen"], fail["screen"], hidden["screen"]}) == 4
-    assert (back["screen"], back["say"]) == (fail["screen"], fail["say"])
+    assert len({first["screen"], fail_early["screen"], two_early["screen"], two_late["screen"], hidden["screen"]}) == 5
+    assert fail_early["say"] != first["say"] and two_early["say"] != two_late["say"]
+    assert "1 ping" in two_early["screen"] and "2 pings" not in two_early["say"] and "2 pings" in two_late["say"]
+    assert (back["screen"], back["say"]) == (two_late["screen"], two_late["say"])
