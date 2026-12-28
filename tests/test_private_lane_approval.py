@@ -197,16 +197,16 @@ async def test_chrome_exercises_gated_approval_client_on_published_board_with_si
     )
     out: dict[str, object] = {}
 
-    async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
-        async def wait_js(session: str, expr: str, label: str, timeout: float = 8.0) -> object:
-            end = time.monotonic() + timeout
-            while time.monotonic() < end:
-                if val := await devtools.evaluate(expr, session):
-                    return val
-                await asyncio.sleep(0.02)
-            raise AssertionError(f"timeout:{label}")
+    async def wait_js(devtools: picture.DevTools, session: str, expr: str, label: str, timeout: float = 8.0) -> object:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if val := await devtools.evaluate(expr, session):
+                return val
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"timeout:{label}")
 
-        async def open_tab(url: str, size: tuple[int, int], mobile: bool, inject: str = "") -> str:
+    async def run_tab(url: str, size: tuple[int, int], mobile: bool, step, inject: str = "") -> None:
+        async def drive(devtools: picture.DevTools, nav_url: str, *_: object) -> tuple[str, bytes]:
             target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
             session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=session)
@@ -218,50 +218,55 @@ async def test_chrome_exercises_gated_approval_client_on_published_board_with_si
             )
             if inject:
                 await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": inject}, session)
-            await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
-            return session
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": nav_url}, session))["loaderId"])
+            await step(devtools, session)
+            return "", b""
 
-        s_ro = await open_tab(ro_origin + route, (390, 844), True)
-        await wait_js(s_ro, "Boolean(document.querySelector('.approval-title'))", "ro-title")
+        monkeypatch.setattr(picture, "drive", drive)
+        await picture.capture(url, tmp_path / "profile", size=size)
+
+    async def check_ro(devtools: picture.DevTools, session: str) -> None:
+        await wait_js(devtools, session, "Boolean(document.querySelector('.approval-title'))", "ro-title")
         out["ro"] = await devtools.evaluate(
             "({title: document.querySelector('.approval-title').textContent,"
             " buttons: document.querySelectorAll('.approval-approve').length,"
             " fit: document.documentElement.scrollWidth <= document.documentElement.clientWidth})",
-            s_ro,
+            session,
         )
 
-        s_no_tok = await open_tab(rw_origin + route, (1280, 800), False)
-        await wait_js(s_no_tok, "Boolean(document.querySelector('.approval-title'))", "no-tok-title")
+    async def check_no_tok(devtools: picture.DevTools, session: str) -> None:
+        await wait_js(devtools, session, "Boolean(document.querySelector('.approval-title'))", "no-tok-title")
         out["no_tok"] = await devtools.evaluate(
             "({buttons: document.querySelectorAll('.approval-approve').length,"
             " status: document.querySelector('.approval-title ~ .muted-state').textContent,"
             " fit: document.documentElement.scrollWidth <= document.documentElement.clientWidth})",
-            s_no_tok,
+            session,
         )
 
-        s_rw = await open_tab(rw_origin + route, (390, 844), True, inject=init_js)
-        await wait_js(s_rw, "Boolean(document.querySelector('.approval-approve'))", "approve-btn")
+    async def check_rw(devtools: picture.DevTools, session: str) -> None:
+        await wait_js(devtools, session, "Boolean(document.querySelector('.approval-approve'))", "approve-btn")
         out["hygiene"] = await devtools.evaluate(
             "({leaked: '__ccuTestApprovalToken' in window,"
             " storage: localStorage.length + sessionStorage.length + document.cookie.length,"
             f" urlHasToken: location.href.includes({json.dumps(token)}),"
             " fit: document.documentElement.scrollWidth <= document.documentElement.clientWidth})",
-            s_rw,
+            session,
         )
-        await devtools.evaluate("document.querySelector('.approval-approve').click(); true", s_rw)
-        await wait_js(s_rw, "document.querySelector('.approval-approve')?.textContent === 'Retry approval'", "retry-btn")
-        await devtools.evaluate("document.querySelector('.approval-approve').click(); true", s_rw)
+        await devtools.evaluate("document.querySelector('.approval-approve').click(); true", session)
+        await wait_js(devtools, session, "document.querySelector('.approval-approve')?.textContent === 'Retry approval'", "retry-btn")
+        await devtools.evaluate("document.querySelector('.approval-approve').click(); true", session)
         await wait_js(
-            s_rw,
+            devtools,
+            session,
             "!document.querySelector('.approval-approve') && document.querySelector('.approval-title ~ [role=status]')?.textContent.includes('Approved head')",
             "approved-status",
         )
-        out["approved"] = await devtools.evaluate("document.querySelector('.approval-title ~ [role=status]').textContent", s_rw)
-        return "", b""
+        out["approved"] = await devtools.evaluate("document.querySelector('.approval-title ~ [role=status]').textContent", session)
 
-    monkeypatch.setattr(picture, "drive", drive)
     try:
-        await picture.capture(ro_origin + route, tmp_path / "profile", size=(390, 844))
+        await run_tab(ro_origin + route, (390, 844), True, check_ro)
+        await run_tab(rw_origin + route, (1280, 800), False, check_no_tok)
+        await run_tab(rw_origin + route, (390, 844), True, check_rw, inject=init_js)
         assert _call(box["rw"].server_port, "GET", "ask-root", "lane-a", ID)[1]["actions"] == []
     finally:
         for key in ("ro", "rw"):
