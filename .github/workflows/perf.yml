@@ -47,7 +47,10 @@ jobs:
             for build in base candidate; do
               rc=0
               "$RUNNER_TEMP/base-env/bin/python" evals/perf.py fixture "$fix" --scale "$scale" >> "$out" || rc=$?
-              [ "$rc" = 3 ] && break
+              if [ "$rc" = 3 ]; then
+                failed=1
+                break
+              fi
               [ "$rc" = 0 ] || exit "$rc"
               python3 evals/perf.py measure "$RUNNER_TEMP/$build-env/bin/ccu" "$fix" "$RUNNER_TEMP/$build-$scale.json" \
                 2>> "$out" || { echo "$build was not measured" >> "$out"; failed=1; }
@@ -56,8 +59,38 @@ jobs:
             if [ -f "$RUNNER_TEMP/base-$scale.json" ] && [ -f "$RUNNER_TEMP/candidate-$scale.json" ]; then
               python3 evals/perf.py compare "$RUNNER_TEMP/base-$scale.json" "$RUNNER_TEMP/candidate-$scale.json" \
                 >> "$out" 2>&1 || failed=1
+            else
+              echo "${scale}x missing measurement" >> "$out"
+              failed=1
             fi
             cat "$out"
             printf '### %sx\n```\n%s\n```\n' "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
           done
+          exit "${failed:-0}"
+
+      - name: Time Log.append per event on synthetic history per scale
+        env:
+          SCALES: ${{ inputs.scales || '1' }}
+        run: |
+          out="$RUNNER_TEMP/append-compare.txt"
+          : > "$out"
+          for build in base candidate; do
+            rc=0
+            "$RUNNER_TEMP/$build-env/bin/python" evals/perf.py append-eval \
+              --scales $SCALES --workdir "$RUNNER_TEMP" --label "$build" \
+              --out "$RUNNER_TEMP/$build-append.json" > "$RUNNER_TEMP/$build-append.log" 2>&1 || rc=$?
+            if [ "$rc" != 0 ]; then
+              cat "$RUNNER_TEMP/$build-append.log" >> "$out"
+              failed=1
+            fi
+          done
+          if [ -f "$RUNNER_TEMP/base-append.json" ] && [ -f "$RUNNER_TEMP/candidate-append.json" ]; then
+            python3 evals/perf.py compare-append "$RUNNER_TEMP/base-append.json" "$RUNNER_TEMP/candidate-append.json" \
+              --scales $SCALES >> "$out" 2>&1 || failed=1
+          else
+            echo "missing append-eval output for scales: $SCALES" >> "$out"
+            failed=1
+          fi
+          cat "$out"
+          printf '### Log.append (%s)\n```\n%s\n```\n' "$SCALES" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
           exit "${failed:-0}"

@@ -20,9 +20,11 @@ the same build measured twice on a shared VM differed by up to 2.7x in a median 
 A cold figure never fails, since one first read swung from 15 to 860 ms. Any time over 100 ms is named.
 
 Commands:
-    BASE_PYTHON evals/perf.py fixture OUT.db [--scale 1]    history plus the base build's saved state
-    python3 evals/perf.py measure CCU FIXTURE OUT.json      one build's numbers; CCU is its ccu executable
-    python3 evals/perf.py compare BASE.json CANDIDATE.json  prints both, exits 1 on a regression
+    BASE_PYTHON evals/perf.py fixture OUT.db [--scale 1]      history plus the base build's saved state
+    python3 evals/perf.py measure CCU FIXTURE OUT.json        one build's numbers; CCU is its ccu executable
+    python3 evals/perf.py compare BASE.json CANDIDATE.json    prints both, exits 1 on a regression
+    PYTHON evals/perf.py append-eval [--scales 1 10 100]      per-event Log.append latency and CPU across scales
+    python3 evals/perf.py compare-append BASE.json CAND.json  prints per-event report, exits 1 on failure/regression
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from __future__ import annotations
 import argparse
 import heapq
 import http.client
+import importlib.metadata
 import json
 import multiprocessing
 import os
@@ -44,12 +47,31 @@ import sys
 import tempfile
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 EVENTS_1X, DRIVES_1X, STEP, UNDO, CURATE, HORIZON, BYTES_PER_EVENT = 820_000, 24, 0.5, 600.0, 1800.0, 1300, 400
+SUBJECT_UNITS_1X, ACTIVE_LANES, IDLE_LANES, EVENT_ROUNDS = 10_000, 4, 20, 12
+EVENT_SCALES, EVENT_MEDIAN_MS, EVENT_MAX_MS = (1.0, 10.0, 100.0), 5.0, 100.0
+EVENT_HIST_BYTES, EVENT_SUB_BYTES, BATCH = 180, 340, 50_000
+EVENT_KINDS = (
+    "task", "task.updated", "task.stopped", "run.alive", "run.ended",
+    "change.reported", "change.read", "github", "change.graded",
+)
+HIST_EVENTS = (
+    ("run.alive", "run-{}.w", '{"progress":"step"}'),
+    ("run.alive", "run-{}.w", '{"progress":"step"}'),
+    ("run.alive", "run-{}.w", '{"progress":"step"}'),
+    ("run.alive", "run-{}.w", '{"progress":"step"}'),
+    ("task", "ask-{}", '{"brief":"synthetic task"}'),
+    ("task.updated", "task-{}", '{"priority":1}'),
+    ("run.ended", "run-{}.w", '{"outcome":"ok","dollars":0.1}'),
+    ("change.reported", "acme/repo#{}", '{"head":"0000000000000000000000000000000000000000"}'),
+    ("github", "acme/repo", '{"event":"check_run","check":{"ci/test":"success"}}'),
+    ("change.graded", "acme/repo#{}", '{"verdict":"green"}'),
+)
 PORT, ABSENT, COLD, WARM, MISS_MS = 41330, "perf-absent-text", 3, 5, 100.0
 VOCAB = "the queue claim host retry page card drive build merge test review store read write slot lane".split()
 CLI = {
@@ -373,6 +395,359 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
     return rows + failed, regressed
 
 
+class DiskLimitError(RuntimeError): ...
+
+
+def scale_key(scale: float) -> str:
+    return f"{scale:g}"
+
+
+def event_disk_need(scale: float) -> int:
+    events_n = max(1, int(EVENTS_1X * scale))
+    subjects_n = IDLE_LANES + 8 * max(1, int(SUBJECT_UNITS_1X * scale))
+    return int((EVENT_HIST_BYTES * events_n + EVENT_SUB_BYTES * subjects_n) * 2)
+
+
+def percentile(values: Sequence[float], q: float) -> float:
+    ordered = sorted(values)
+    pos = q * (len(ordered) - 1)
+    lo = int(pos)
+    return ordered[lo] + (ordered[min(lo + 1, len(ordered) - 1)] - ordered[lo]) * (pos - lo)
+
+
+def summarize_samples(wall: Sequence[float], cpu: Sequence[float]) -> dict[str, Any]:
+    return {
+        "n": len(wall),
+        "wall_median_ms": percentile(wall, 0.5),
+        "wall_p99_ms": percentile(wall, 0.99),
+        "wall_max_ms": max(wall),
+        "cpu_median_ms": percentile(cpu, 0.5),
+        "cpu_p99_ms": percentile(cpu, 0.99),
+        "cpu_max_ms": max(cpu),
+        "cpu_total_ms": sum(cpu),
+    }
+
+
+def read_payload(head: str, branch: str, title: str, check: str) -> dict[str, Any]:
+    return {
+        "head": head, "asked": head, "title": title, "body": "", "base": "main", "branch": branch,
+        "checks": {"ci/test": check}, "state": "open", "files": ["src/app.py"], "comments": [],
+    }
+
+
+def event_fixture(path: Path, scale: float) -> tuple[Any, Any, list[tuple[str, str, str, str, str]], float]:
+    import cc_unichat  # noqa: F401
+    from cc_unichat.changes import Change
+    from cc_unichat.log import UPSERT_META, UPSERT_SUB, Log, row, schema
+    from cc_unichat.model import Ask, Decision, Lane, Post, Run, Task
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    if (need := event_disk_need(scale)) > (free := shutil.disk_usage(path.parent).free):
+        raise DiskLimitError(f"{scale:g}x not measured: needs ~{need / 1e9:.1f} GB, {free / 1e9:.1f} GB free")
+    history, units, now = max(1, int(EVENTS_1X * scale)), max(1, int(SUBJECT_UNITS_1X * scale)), time.time()
+    hist_start = now - 2 * 86400.0 - history * STEP
+    dec_doc = {"title": "Choice?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}], "recommended": "Yes"}]}
+    post_doc, hist_ref = {"blocks": [{"kind": "text", "text": "history"}]}, "https://slack.example/archives/C0000/p1"
+    def tpl(subject: Any) -> dict[str, Any]:
+        return json.loads(row(subject)[2])
+
+    base_kw: dict[str, Any] = {"wait": None, "lane": "lane-h0"}
+    run_kw = base_kw | {"outcome": "ok", "started": hist_start, "finished": hist_start}
+    ask_t = tpl(Ask(id="ask-1", words="history", source="C0000/h1.0", **base_kw))
+    task_t = tpl(Task(id="task-1", ask="ask-1", brief="hist", outcome="ok", **base_kw))
+    owner_t = tpl(Run(id="run-1.o", role="owner", about="lane-h0", dollars=0.1, **run_kw))
+    work_t = tpl(Run(id="run-1.w", role="builder", about="task-1", dollars=0.5, **run_kw))
+    dec_t = tpl(Decision(id="dec-1", ask="ask-1", doc=dec_doc, answer="Yes", answered_at=hist_start, **base_kw))
+    post_t = tpl(
+        Post(
+            id="post-1.d", wait=None, about="dec-1", channel="C0000",
+            doc=post_doc, at=hist_start, ref=hist_ref, done=True,
+        )
+    )
+    chg_t = tpl(
+        Change(
+            id="acme/repo#10001", repo="acme/repo", number=10001, ask="ask-1",
+            head="0" * 40, active=hist_start, status="merged", **base_kw,
+        )
+    )
+
+    log = Log(path)
+    try:
+        log.db.execute("begin immediate")
+        with log.db:
+            log.db.execute("drop index if exists events_kind")
+            log.db.execute("drop index if exists events_subject")
+            for base in range(0, history, BATCH):
+                stop = min(base + BATCH, history)
+                log.db.executemany(
+                    "insert into events values(?,?,?,?,?)",
+                    (
+                        (
+                            seq,
+                            hist_start + seq * STEP,
+                            (tmpl := HIST_EVENTS[seq % len(HIST_EVENTS)])[0],
+                            tmpl[1].format(10_000 + (seq % units) + 1 if "#" in tmpl[1] else (seq % units) + 1)
+                            if "{}" in tmpl[1] else tmpl[1],
+                            tmpl[2],
+                        )
+                        for seq in range(base + 1, stop + 1)
+                    ),
+                )
+            log.db.execute("create index events_kind on events (kind)")
+            log.db.execute("create index events_subject on events (subject)")
+            idle_rows = [row(Lane(id=f"lane-h{k}", wait=None, channel=f"C{k:04}")) for k in range(IDLE_LANES)]
+            log.db.executemany(UPSERT_SUB, idle_rows)
+            step_u = max(1, BATCH // 8)
+            for base in range(1, units + 1, step_u):
+                batch: list[tuple[str, str, str]] = []
+                for i in range(base, min(base + step_u, units + 1)):
+                    at_i, lane, ch = hist_start + i * STEP, f"lane-h{i % IDLE_LANES}", f"C{i % IDLE_LANES:04}"
+                    ask, task, dec, head = f"ask-{i}", f"task-{i}", f"dec-{i}", f"{i:040x}"
+                    ro, rw, pd, ps = f"run-{i}.o", f"run-{i}.w", f"post-{i}.d", f"post-{i}.s"
+                    pr_n, pr_id = 10_000 + i, f"acme/repo#{10_000 + i}"
+                    span, ref = {"started": at_i, "finished": at_i}, f"https://slack.example/archives/{ch}/p"
+                    on_lane, p_at = {"ask": ask, "lane": lane}, {"channel": ch, "at": at_i}
+                    c_ov = {"id": pr_id, "number": pr_n, "head": head, "active": at_i} | on_lane
+                    batch.extend((
+                        (ask, "Ask", json.dumps(ask_t | {"id": ask, "source": f"{ch}/h{i}.0", "lane": lane})),
+                        (task, "Task", json.dumps(task_t | {"id": task} | on_lane)),
+                        (ro, "Run", json.dumps(owner_t | {"id": ro, "about": lane, "lane": lane} | span)),
+                        (rw, "Run", json.dumps(work_t | {"id": rw, "about": task, "lane": lane} | span)),
+                        (dec, "Decision", json.dumps(dec_t | {"id": dec, "answered_at": at_i} | on_lane)),
+                        (pd, "Post", json.dumps(post_t | {"id": pd, "about": dec, "ref": f"{ref}d{i}"} | p_at)),
+                        (ps, "Post", json.dumps(post_t | {"id": ps, "about": ask, "ref": f"{ref}s{i}"} | p_at)),
+                        (pr_id, "Change", json.dumps(chg_t | c_ov)),
+                    ))
+                log.db.executemany(UPSERT_SUB, batch)
+            meta = [("seq", json.dumps(history)), ("schema", json.dumps(schema(), sort_keys=True)), ("defects", "{}")]
+            log.db.executemany(UPSERT_META, meta)
+
+        state, at = log.replay(), now
+
+        def step_ev(kind: str, subject: str, data: Mapping[str, Any]) -> int:
+            nonlocal state, at
+            at += STEP
+            state, _ = log.append(state, at, kind, subject, data)
+            return state.seq
+
+        budget_cfg = DEFAULT | {"ceilings": {"0": 1e6, "1": 1e6, "2": 1e6}, "drive": 1e6, "caps": 20, "job_caps": 20}
+        step_ev("budget.configured", BUDGET, budget_cfg)
+        active: list[tuple[str, str, str, str, str]] = []
+        for k in range(ACTIVE_LANES):
+            lane, ch, pr_id, branch, head = f"lane-a{k}", f"C{k:04}", f"acme/repo#{k + 1}", f"feat-{k}", f"{k + 1:040x}"
+            ask = f"ask-{step_ev('owner.said', f'{ch}/active-{k}.0', {'text': f'active ask {k}', 'channel': ch})}"
+            step_ev("judge.answered", ask, {"question": "route", "lane": lane, "channel": ch})
+            if owner_run := state[lane].run:
+                end_o = {"outcome": "ok", "dollars": 0.01, "consumed": list(state[owner_run].inbox)}
+                step_ev("run.ended", owner_run, end_o)
+            t_kw = {"brief": f"active pr task {k}", "role": "builder", "repo": "acme/repo"}
+            pr_run = f"run-{step_ev('task', ask, t_kw)}"
+            step_ev("change.reported", pr_id, {"run": pr_run, "head": head, "ready": True})
+            step_ev("change.read", pr_id, read_payload(head, branch, f"Synthetic active PR {k}", "success"))
+            step_ev("change.graded", pr_id, {"head": head, "read": head, "verdict": "green", "kind": "no approval"})
+            active.append((lane, ask, pr_id, pr_run, branch))
+        if state.defects:
+            raise RuntimeError(f"event fixture setup defects: {dict(state.defects)}")
+        log.db.execute("pragma wal_checkpoint(truncate)")
+        return log, state, active, at
+    except BaseException:
+        log.db.close()
+        raise
+
+
+def measure_events_scale(scale: float, *, rounds: int = EVENT_ROUNDS, workdir: Path | None = None) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix=f"ccu-events-{scale:g}x-", dir=workdir) as tmp:
+        try:
+            log, state, active, at = event_fixture(Path(tmp) / "log.db", scale)
+        except DiskLimitError as error:
+            return {"scale": scale, "status": "disk_limited", "error": str(error)}
+        try:
+            history_events = int(log.db.execute("select count(*) from events").fetchone()[0])
+            saved_subjects = int(log.db.execute("select count(*) from subjects").fetchone()[0])
+            loaded_subjects = len(state.subjects)
+            active_subjects = sum(s.open for s in state.subjects.values())
+            wall: dict[str, list[float]] = defaultdict(list)
+            cpu: dict[str, list[float]] = defaultdict(list)
+
+            def timed_append(kind: str, subject: str, data: Mapping[str, Any]) -> int:
+                nonlocal state, at
+                at += STEP
+                w0, c0 = time.perf_counter(), time.process_time()
+                state, _ = log.append(state, at, kind, subject, data)
+                wall[kind].append((time.perf_counter() - w0) * 1000)
+                cpu[kind].append((time.process_time() - c0) * 1000)
+                return state.seq
+
+            def end_owner(lane: str) -> None:
+                if owner_run := state[lane].run:
+                    end_o = {"outcome": "ok", "dollars": 0.01, "consumed": list(state[owner_run].inbox)}
+                    timed_append("run.ended", owner_run, end_o)
+
+            for r in range(rounds):
+                lane, ask, pr_id, pr_run, branch = active[r % len(active)]
+                t_kw = {"brief": f"synthetic task {r}", "role": "builder", "repo": "acme/repo"}
+                t_seq = timed_append("task", ask, t_kw)
+                timed_append("task.updated", f"task-{t_seq}", {"priority": (r % 5) + 1})
+                for step in range(8):
+                    alive = {"progress": f"step {r}.{step}", "pid": 1000 + r, "context": (step + 1) * 1000}
+                    timed_append("run.alive", f"run-{t_seq}", alive)
+                timed_append("run.ended", f"run-{t_seq}", {"outcome": "ok", "dollars": 0.01, "result": f"done {r}"})
+                end_owner(lane)
+                if r % 2 == 1:
+                    s_kw = {"brief": f"stopped task {r}", "role": "builder", "repo": "acme/repo"}
+                    s_seq = timed_append("task", ask, s_kw)
+                    timed_append("task.stopped", f"task-{s_seq}", {"why": "superseded"})
+                    timed_append("run.ended", f"run-{s_seq}", {"outcome": "stopped", "dollars": 0.0})
+                    end_owner(lane)
+                head = f"{r + 1:08x}" + "a" * 32
+                timed_append("change.reported", pr_id, {"run": pr_run, "head": head})
+                timed_append("change.read", pr_id, read_payload(head, branch, f"Synthetic PR {r}", "in_progress"))
+                for tag, status in (("start", "in_progress"), ("done", "success")):
+                    gh = {"guid": f"gh-{tag}-{r}", "event": "check_run", "head": head, "check": {"ci/test": status}}
+                    timed_append("github", "acme/repo", gh)
+                graded = {"head": head, "read": head, "verdict": "green", "kind": "no approval"}
+                timed_append("change.graded", pr_id, graded)
+
+            all_wall = [x for kind in EVENT_KINDS for x in wall.get(kind, ())]
+            all_cpu = [x for kind in EVENT_KINDS for x in cpu.get(kind, ())]
+            by_kind = {kind: summarize_samples(wall[kind], cpu[kind]) for kind in EVENT_KINDS if wall.get(kind)}
+            after_active = sum(s.open for s in state.subjects.values())
+            return {
+                "scale": scale, "status": "ok", "history_events": history_events,
+                "saved_subjects": saved_subjects, "loaded_subjects": loaded_subjects,
+                "active_subjects": active_subjects, "active_subjects_after": after_active,
+                "defects": dict(state.defects), "overall": summarize_samples(all_wall, all_cpu), "by_kind": by_kind,
+            }
+        finally:
+            log.db.close()
+
+
+def measure_events(
+    scales: Sequence[float] = EVENT_SCALES,
+    *,
+    rounds: int = EVENT_ROUNDS,
+    workdir: Path | None = None,
+    label: str = "",
+) -> dict[str, Any]:
+    if not label:
+        try:
+            label = f"cc-unichat {importlib.metadata.version('cc-unichat')}"
+        except importlib.metadata.PackageNotFoundError:
+            label = "cc-unichat"
+    results = {scale_key(s): measure_events_scale(s, rounds=rounds, workdir=workdir) for s in scales}
+    return {
+        "build": label,
+        "rounds": rounds,
+        "targets": {"median_ms": EVENT_MEDIAN_MS, "max_ms": EVENT_MAX_MS},
+        "requested_scales": [float(s) for s in scales],
+        "scales": results,
+    }
+
+
+def format_event_scale(key: str, entry: Mapping[str, Any] | None) -> list[str]:
+    if entry is None:
+        return [f"{key}x  MISSING"]
+    if entry.get("status") != "ok":
+        return [f"{key}x  {str(entry.get('status', 'error')).upper()}: {entry.get('error', 'unmeasured')}"]
+    hdr = (
+        f"{key}x  history={entry['history_events']:,}  saved_subjects={entry['saved_subjects']:,}"
+        f"  active_subjects={entry['active_subjects']}->{entry.get('active_subjects_after', entry['active_subjects'])}"
+    )
+    cols = (
+        f"{'kind':16} {'n':>5} {'w.med':>8} {'w.p99':>8} {'w.max':>8}"
+        f" {'c.med':>8} {'c.p99':>8} {'c.max':>8} {'c.sum':>9}  (ms, excl setup)"
+    )
+    rows = [hdr, cols]
+    for name, s in [("overall", entry["overall"]), *entry.get("by_kind", {}).items()]:
+        over_med = name == "overall" and max(s["wall_median_ms"], s["cpu_median_ms"]) > EVENT_MEDIAN_MS
+        over_max = name == "overall" and max(s["wall_max_ms"], s["cpu_max_ms"]) >= EVENT_MAX_MS
+        notes = [*(["over 5 ms med"] if over_med else []), *(["over 100 ms max"] if over_max else [])]
+        rows.append(
+            f"{name:16} {s['n']:5d} {s['wall_median_ms']:8.2f} {s['wall_p99_ms']:8.2f} {s['wall_max_ms']:8.2f}"
+            f" {s['cpu_median_ms']:8.2f} {s['cpu_p99_ms']:8.2f} {s['cpu_max_ms']:8.2f}"
+            f" {s['cpu_total_ms']:9.1f}  {' '.join(notes)}".rstrip()
+        )
+    if entry.get("defects"):
+        rows.append(f"defects: {entry['defects']}")
+    return rows
+
+
+def grade_events(
+    report: Mapping[str, Any], required_scales: Sequence[float] = EVENT_SCALES
+) -> tuple[list[str], list[str]]:
+    title = (
+        f"Log.append eval: {report.get('build', 'unknown')}"
+        f" (targets: <= {EVENT_MEDIAN_MS:g} ms med, < {EVENT_MAX_MS:g} ms max)"
+    )
+    lines, failures = [title], []
+    scales = report.get("scales", {})
+    for scale in required_scales:
+        key, entry = scale_key(scale), scales.get(scale_key(scale))
+        lines.extend(format_event_scale(key, entry))
+        if entry is None:
+            failures.append(f"{key}x missing")
+            continue
+        if entry.get("status") != "ok":
+            failures.append(f"{key}x {entry.get('status', 'error')}: {entry.get('error', 'unmeasured')}")
+            continue
+        if entry.get("defects"):
+            failures.append(f"{key}x defects: {entry['defects']}")
+        by_kind = entry.get("by_kind", {})
+        if missing_kinds := [k for k in EVENT_KINDS if by_kind.get(k, {}).get("n", 0) <= 0]:
+            failures.append(f"{key}x missing kinds: {', '.join(missing_kinds)}")
+        ov = entry.get("overall", {})
+        if ov.get("n", 0) <= 0:
+            failures.append(f"{key}x no samples")
+            continue
+        if ov["wall_median_ms"] > EVENT_MEDIAN_MS:
+            failures.append(f"{key}x wall median {ov['wall_median_ms']:.2f} ms > {EVENT_MEDIAN_MS:g} ms")
+        if ov["cpu_median_ms"] > EVENT_MEDIAN_MS:
+            failures.append(f"{key}x cpu median {ov['cpu_median_ms']:.2f} ms > {EVENT_MEDIAN_MS:g} ms")
+        if ov["wall_max_ms"] >= EVENT_MAX_MS:
+            failures.append(f"{key}x wall max {ov['wall_max_ms']:.2f} ms >= {EVENT_MAX_MS:g} ms")
+        if ov["cpu_max_ms"] >= EVENT_MAX_MS:
+            failures.append(f"{key}x cpu max {ov['cpu_max_ms']:.2f} ms >= {EVENT_MAX_MS:g} ms")
+    return lines, failures
+
+
+def compare_events(
+    base: Mapping[str, Any], cand: Mapping[str, Any], required_scales: Sequence[float] | None = None
+) -> tuple[list[str], list[str]]:
+    seen = required_scales or list(
+        dict.fromkeys([*(base.get("requested_scales") or ()), *(cand.get("requested_scales") or ())])
+    )
+    if not seen:
+        seen = [float(k) for k in dict.fromkeys([*base.get("scales", {}), *cand.get("scales", {})])]
+    lines, failed = [f"Log.append compare: base {base.get('build', '')} vs candidate {cand.get('build', '')}"], []
+    for scale in seen:
+        key = scale_key(scale)
+        b, c = base.get("scales", {}).get(key), cand.get("scales", {}).get(key)
+        lines.extend(format_event_scale(key, c))
+        if b is None or b.get("status") != "ok":
+            why = "missing" if b is None else f"{b.get('status')}: {b.get('error', 'unmeasured')}"
+            failed.append(f"{key}x base {why}")
+            lines.append(f"  base {why}")
+        if c is None or c.get("status") != "ok":
+            why = "missing" if c is None else f"{c.get('status')}: {c.get('error', 'unmeasured')}"
+            failed.append(f"{key}x candidate {why}")
+            continue
+        if c.get("defects"):
+            failed.append(f"{key}x candidate defects: {c['defects']}")
+        if missing_kinds := [k for k in EVENT_KINDS if c.get("by_kind", {}).get(k, {}).get("n", 0) <= 0]:
+            failed.append(f"{key}x candidate missing kinds: {', '.join(missing_kinds)}")
+        if b is None or b.get("status") != "ok":
+            continue
+        for metric in ("wall_median_ms", "wall_p99_ms", "wall_max_ms", "cpu_median_ms", "cpu_max_ms"):
+            was, now = b["overall"][metric], c["overall"][metric]
+            worse = metric.endswith("median_ms") and now > was * 3 + 50
+            if worse:
+                failed.append(f"{key}x {metric} regressed ({was:.2f} -> {now:.2f} ms)")
+            delta = (now - was) / max(was, 0.1)
+            tag = " REGRESSED" if worse else ""
+            lines.append(f"  vs base {metric:16} {was:9.2f} -> {now:9.2f} ({delta:+6.0%}){tag}")
+    return lines, failed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -385,6 +760,17 @@ def main() -> None:
     compared = sub.add_parser("compare")
     for arg in ("base", "candidate"):
         compared.add_argument(arg, type=Path)
+    appended = sub.add_parser("append-eval")
+    appended.add_argument("--scales", type=float, nargs="+", default=list(EVENT_SCALES))
+    appended.add_argument("--rounds", type=int, default=EVENT_ROUNDS)
+    appended.add_argument("--workdir", type=Path, default=None)
+    appended.add_argument("--out", type=Path, default=None)
+    appended.add_argument("--label", default="")
+    appended.add_argument("--check", action="store_true")
+    compared_app = sub.add_parser("compare-append")
+    for arg in ("base", "candidate"):
+        compared_app.add_argument(arg, type=Path)
+    compared_app.add_argument("--scales", type=float, nargs="*", default=None)
     a = parser.parse_args()
     match a.command:
         case "fixture":
@@ -396,6 +782,28 @@ def main() -> None:
             rows, regressed = compare(base, cand)
             print(f"{base['events']:,} events; base {base['build']}, candidate {cand['build']}", *rows, sep="\n")
             sys.exit(f"regressed: {', '.join(regressed)}" if regressed else 0)
+        case "append-eval":
+            report = measure_events(a.scales, rounds=a.rounds, workdir=a.workdir, label=a.label)
+            if a.out is not None:
+                a.out.write_text(json.dumps(report, indent=1))
+            lines, failures = grade_events(report, a.scales)
+            print(*lines, sep="\n")
+            incomplete = [
+                f"{scale_key(s)}x {e.get('status', 'missing') if e else 'missing'}"
+                for s in a.scales
+                if (e := report["scales"].get(scale_key(s))) is None or e.get("status") != "ok" or e.get("defects")
+            ]
+            if a.check and failures:
+                sys.exit(f"failed: {'; '.join(failures)}")
+            if incomplete:
+                disk = any((report["scales"].get(scale_key(s)) or {}).get("status") == "disk_limited" for s in a.scales)
+                print(f"incomplete: {'; '.join(incomplete)}", file=sys.stderr)
+                sys.exit(3 if disk else 1)
+        case "compare-append":
+            base, cand = (json.loads(p.read_text()) for p in (a.base, a.candidate))
+            lines, failed = compare_events(base, cand, a.scales or None)
+            print(*lines, sep="\n")
+            sys.exit(f"failed: {'; '.join(failed)}" if failed else 0)
 
 
 if __name__ == "__main__":
