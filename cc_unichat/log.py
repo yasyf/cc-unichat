@@ -602,6 +602,8 @@ def carry(
             if ln is not None
             else resolve_refs(getattr(s, f, None) for f in OWNING)
         )
+        if not found and type(s).__name__ == "Defect":
+            found = frozenset({lane_drive.get(spend.META, archive)})
         memo[id] = found
         return found
 

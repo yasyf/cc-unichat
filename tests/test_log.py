@@ -1817,8 +1817,8 @@ def test_carry_one_lane_one_drive_paused_closed_and_closed_ask_open_work(tmp_pat
     legacy.enqueue("tap", "dec-22", {"frame": "f-22"})
     legacy.db.execute("insert into outbox values ('1.0', 'run.start', '{\"about\": \"task-22\", \"run\": \"run-99\"}')")
     legacy.db.execute("insert into outbox values ('2.0', 'publish', '{\"post\": \"post-22\", \"about\": \"dec-22\"}')")
-    legacy_snapshot = legacy_path.read_bytes()
     legacy.db.close()
+    legacy_snapshot = legacy_path.read_bytes()
 
     ro_legacy = Log(legacy_path, readonly=True)
     store = log.DriveLog(tmp_path / "drives.db")
