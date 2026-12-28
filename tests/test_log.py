@@ -2066,7 +2066,7 @@ def _seed_two_drive_legacy(path: Path) -> tuple[Log, dict[str, Any]]:
     state, _ = legacy.append(state, 101.0, "ask.deliverable", "ask-10", {"deliverable": "d10"})
     state, _ = legacy.append(state, 102.0, "ask.deliverable", "ask-20", {"deliverable": "d20"})
     state, _ = legacy.append(state, 103.0, "budget.configured", BUDGET, cfg)
-    legacy.persist(state, replace(state, defects=MappingProxyType({"x:Err": 2})), {}, full=False)
+    legacy.persist(state, replace(state, defects=MappingProxyType({"x:Err": 1})), {}, full=False)
     legacy.db.execute("insert into outbox values ('2.0', 'post', '{\"about\": \"ask-10\"}')")
     legacy.db.execute("insert into outbox values ('3.0', 'post', '{\"about\": \"ask-20\"}')")
     legacy.enqueue("tap", "ask-10", {"frame": "f1"})
@@ -2103,7 +2103,7 @@ def test_carry_back_round_trips_post_carry_work_into_fresh_legacy_log(
     a, _ = store.append("ask-10", a, 107.0, "budget.configured", BUDGET, a_cfg)
     store.enqueue("ask-10", "tap", "ask-11", {"frame": "f-new"})
     b, _ = store.append("ask-20", b, 108.0, "ruling", "ask-20", {"words": "keep 20"})
-    b = b.defect("x:Err")
+    b = b.defect("y:Err")
     store.persist("ask-20", store.load("ask-20"), b, {})
 
     expected_events = [
@@ -2145,7 +2145,7 @@ def test_carry_back_round_trips_post_carry_work_into_fresh_legacy_log(
         assert reverted["lane-shared"].asks == frozenset({"ask-20"})
         assert ro.sent()["lane-shared"] == ("run-30", {"brief": "shared brief"})
         assert ro.sent()["lane-solo"][0] == reverted["lane-solo"].run
-        assert reverted.defects == {"x:Err": 3}
+        assert reverted.defects == {"x:Err": 1, "y:Err": 1}
         assert reverted[BUDGET].ceilings == {"0": 5000.0, "1": 3000.0, "2": 3500.0, "ask-10": 1500.0, "ask-20": 800.0}
         summary = spend.summary(reverted, 110.0)
         assert summary["dollars"] == 186.0
