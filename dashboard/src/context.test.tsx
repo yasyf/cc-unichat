@@ -29,7 +29,8 @@ test("DriveContext renders today and all-time spend with budget timezone, zero s
   );
   expect(olderHtml).toContain('data-slot="collapsible"');
   expect(olderHtml).toContain('data-slot="collapsible-trigger"');
-  expect(olderHtml).toContain('data-slot="button"');
+  expect(olderHtml).toContain('data-variant="ghost"');
+  expect(olderHtml).toContain('data-slot="collapsible-content"');
   expect(olderHtml).toContain('aria-expanded="true"');
   expect(olderHtml).toContain('data-kind="today"');
   expect(olderHtml).toContain(">$0.00</span>");

@@ -2199,7 +2199,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
     channel = web.Web(drives)
     try:
         da, db = drives.open("drive-a"), drives.open("drive-b")
-        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/New_York"})
+        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/New_York", "scoped": True})
         da.submit("lane.configured", "lane-a", {"channel": "C1"})
         da.submit("lane.asked", "lane-a", {"text": "Alpha drive"})
         ask_a = f"ask-{da.state.seq}"
@@ -2217,7 +2217,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
         da.state = store.load("drive-a")
         da.submit("run.usage", "run-old-late", {"dollars": 0.5, "tokens": {"m/input": 10}, "scoped": True})
 
-        db.submit("budget.configured", BUDGET, DEFAULT | {"zone": "UTC"})
+        db.submit("budget.configured", BUDGET, DEFAULT | {"zone": "UTC", "scoped": True})
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
         db.submit("lane.asked", "lane-b", {"text": "Beta drive"})
 
@@ -2283,7 +2283,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
         }
 
         # Switching budget zone to America/Los_Angeles formats window as "today Pacific".
-        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/Los_Angeles"})
+        da.submit("budget.configured", BUDGET, DEFAULT | {"zone": "America/Los_Angeles", "scoped": True})
         code_la, _, body_la = await http_get_full(port, "/api/drives/drive-a")
         assert code_la == 200
         assert json.loads(body_la)["spend"] == {"usd": 0.0, "window": "today Pacific", "zone": "America/Los_Angeles"}
