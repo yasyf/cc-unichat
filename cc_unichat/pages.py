@@ -597,27 +597,22 @@ def rows(
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
-            extra = {
-                k: v
-                for k, v in (
-                    ("reason", opts.get("reason")),
-                    ("happened", story.get("happened")),
-                    ("matters", story.get("matters")),
-                    ("picked", list(s.picked)),
-                )
-                if v
-            }
+            pairs = (
+                ("reason", opts.get("reason")),
+                ("happened", story.get("happened")),
+                ("matters", story.get("matters")),
+                ("picked", list(s.picked)),
+            )
             tail = {"answered": {"label": item["answer"]}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
-            out["decisions"].append(item | choices | extra | tail)
+            out["decisions"].append(item | choices | {k: v for k, v in pairs if v} | tail)
     order = {"working": 0, "held": 0, "failed": 1, "done": 2, "stopped": 3}
-    out["tasks"].sort(
-        key=lambda t: (
-            order.get(t["state"], 0),
-            -(t["finished"] or t["started"] or 0.0) if t["state"] in ("done", "stopped") else 0.0,
-            -seq(t["id"]) if t["state"] in ("done", "stopped") else 0,
-        )
-    )
+
+    def task_key(t: Mapping[str, Any]) -> tuple[int, float, int]:
+        o = order.get(t["state"], 0)
+        return (o, -(t["finished"] or t["started"] or 0.0), -seq(t["id"])) if o >= 2 else (o, 0.0, 0)
+
+    out["tasks"].sort(key=task_key)
     if n := len({state[t["id"]].ask for t in out["tasks"]}):
         out["asks"] = n
     return out
@@ -711,12 +706,8 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
 def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
-        return {
-            "id": COST,
-            "title": "Where the money goes",
-            "blocks": [{"id": "b0", "kind": "cost"}],
-            "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
-        }
+        r = rows(state, blk := {"id": "b0", "kind": "cost"}, at, {}, {}, {})
+        return {"id": COST, "title": "Where the money goes", "blocks": [blk], "rows": {"b0": r}}
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     target = state.subjects.get(id.removeprefix("page-"))
     if isinstance(target, Decision):

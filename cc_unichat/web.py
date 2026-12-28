@@ -272,8 +272,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     tasks = [t for t in all_tasks if t.ask in asked or (t.open and not selected and t.ask not in homes)]
     live_changes = [c for c in state.live(Change) if homes.get(c.ask or "", "") == selected]
     decisions = [
-        d
-        for d in state.of(Decision)
+        d for d in state.of(Decision)
         if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and not selected and d.ask not in homes))
         and not pages.rejected(state, d, all_posts)
     ]
@@ -311,13 +310,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if a.about and a.wait and a.wait.until:
             busy_decs.add(a.about)
     staff = [
-        r
-        for r in state.of(Run)
-        if r.role != "judge"
-        and (
-            r.about in ids
-            or bool(r.asks & asked)
-            or r.id in today_ids
+        r for r in state.of(Run)
+        if r.role != "judge" and (
+            r.about in ids or bool(r.asks & asked) or r.id in today_ids
             or (r.open and r.about in lane_ids and not r.asks)
         )
     ]
@@ -374,10 +369,8 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": inc}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
     all_pages = [
-        p
-        for p in state.of(pages.Page)
-        if p.about in ids
-        or p.id.removeprefix("page-") in ids
+        p for p in state.of(pages.Page)
+        if p.about in ids or p.id.removeprefix("page-") in ids
         or (not p.id.startswith("page-dec-") and p.about in lane_ids)
         or (not selected and p.about not in state.subjects)
     ]
@@ -714,11 +707,8 @@ class Web:
         hist = hist[-PAGE:]
         has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, floor, cursor, 1, index="moments")))
         more = (hist[0]["seq"] if extra else cursor) if has_older else None
-        span = {
-            "from": hist[0]["at"] if hist else None,
-            "to": hist[-1]["at"] if hist else None,
-            "complete": more is None,
-        }
+        lo, hi = (hist[0]["at"], hist[-1]["at"]) if hist else (None, None)
+        span = {"from": lo, "to": hi, "complete": more is None}
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, view: Mapping[str, Any], after: int = 0) -> bytes:
@@ -808,23 +798,26 @@ class Web:
             writer.close()
 
     async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        def out(code: int, data: Mapping[str, Any]) -> tuple[int, bytes]:
+            return code, response(code, json.dumps(data).encode())
+
         if not allowed or body.get("fromCustom"):
-            return 403, response(403, json.dumps({"error": FORBIDDEN if not allowed else CUSTOM}).encode())
+            return out(403, {"error": FORBIDDEN if not allowed else CUSTOM})
         try:
             outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
         except WebError as error:
-            return 400, response(400, json.dumps({"error": str(error)}).encode())
+            return out(400, {"error": str(error)})
         self.daemon.drain()
         if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
-            return 409, response(409, json.dumps({"error": why}).encode())
+            return out(409, {"error": why})
         d = outcome[0] == "decision.undone" and self.daemon.state[outcome[1]]
         if d and (d.answer_seq is None or d.answer_seq != body.get("answer_seq")):
             won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
-            return 409, response(409, json.dumps({"error": UNDONE} | won).encode())
+            return out(409, {"error": UNDONE} | won)
         state = self.daemon.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
-            return 409, response(409, json.dumps({"error": STALE}).encode())
-        return 200, response(200, json.dumps({"seq": state.seq}).encode())
+            return out(409, {"error": STALE})
+        return out(200, {"seq": state.seq})
 
     async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str) -> None:
         qs = parse_qs(query, keep_blank_values=True)

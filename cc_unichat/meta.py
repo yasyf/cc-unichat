@@ -32,7 +32,7 @@ def detach(state: State, event: Event, defect: Defect, pre: int, origin: int = 0
     asks = {ask.id}
     while extra := {a.id for a in state.of(Ask) if a.parent in asks and a.id not in asks}:
         asks |= extra
-    if ask.front is not None or any(s.open and child_of(s) in asks for s in state.subjects.values()):
+    if ask.front is not None or any(child_of(s) in asks for s in state.opened.values()):
         return state, []
     if not any(c.ask in asks and c.status == "merged" for c in state.of(Change)):
         return state, []
@@ -50,8 +50,7 @@ def earns(state: State, defect: Defect) -> bool:
 
 
 def earn(state: State, event: Event, defect: Defect) -> Result:
-    total = count(state, defect)
-    seen = total - defect.tasked
+    seen = (total := count(state, defect)) - defect.tasked
     words = (
         f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log, which `ccu log`"
         " reads from any host, and make the whole class impossible, removing the patches it made necessary."
@@ -89,9 +88,6 @@ def tallied(before: State, state: State, event: Event, effects: list[Effect]) ->
     return state, effects
 
 
-AFTER.append(tallied)
-
-
 def forwarded(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     id = event.subject if event.kind == "judge.answered" else f"ask-{event.seq}"
     ask, was = after.subjects.get(id), before.subjects.get(id)
@@ -103,7 +99,7 @@ def forwarded(before: State, after: State, event: Event, effects: list[Effect]) 
     return after, [*effects, mail(drive, ask.id, META, text, kind="owner")]
 
 
-AFTER.append(forwarded)
+AFTER.extend([tallied, forwarded])
 
 
 @executor("operator.tell")

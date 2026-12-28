@@ -188,11 +188,10 @@ def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
 
 
 def logged(log: Log, state: State, subject: str, data: Mapping[str, Any]) -> dict[str, Any]:
-    of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or state.seq + 1
-    clauses = [("kind = ?", of), ("subject = ?", subject)]
+    clauses = [("kind = ?", data.get("of", "")), ("subject = ?", subject)]
     where, terms = " and ".join(c for c, v in clauses if v) or "1", tuple(v for _, v in clauses if v)
-    after, limit = data.get("after", 0), data.get("limit", 50)
-    if not text:
+    after, before, limit = data.get("after", 0), data.get("before") or state.seq + 1, data.get("limit", 50)
+    if not (text := data.get("text", "")):
         return {"events": [asdict(e) for e in log.page(where, after, before, limit, terms)]}
     if not (drive := data.get("drive") or reduce.drive_lane(state, data.get("run") or "")):
         return {"refused": "a text search reads one drive's events: name it with --drive, or search from its run"}
@@ -212,17 +211,12 @@ class Daemon:
         defer: bool = False,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready = not defer
-        self.state = State() if defer else replay(log)
+        self.ready, self.state = not defer, State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
-        self.running: set[asyncio.Task[None]] = set()
-        self.follows: dict[str, asyncio.Task[None]] = {}
-        self.followers: dict[asyncio.Event, str] = {}
-        self.awake = asyncio.Event()
-        self.publishing: dict[str, str] = {}
-        self.prep: dict[str, asyncio.Semaphore] = {}
-        self.watchers: list[Watcher] = []
-        self.drift = now() - time.monotonic()
+        self.running, self.follows = set[asyncio.Task[None]](), dict[str, asyncio.Task[None]]()
+        self.followers, self.awake = dict[asyncio.Event, str](), asyncio.Event()
+        self.publishing, self.prep = dict[str, str](), dict[str, asyncio.Semaphore]()
+        self.watchers, self.drift = list[Watcher](), now() - time.monotonic()
 
     async def replay(self) -> State:
         def fold() -> State:
@@ -367,18 +361,19 @@ class Daemon:
 
     def started(self) -> State:
         pending = self.log.pending()
-        following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
-        stopping = sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"})
-        titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
-        retitling = sum(1 for _, e in pending if e.kind == "title" and e.data.get("stale"))
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
         unbound = [d for d in self.state.of(Decision) if d.answer is not None and d.answer_seq is None]
         answer_seq = self.log.seq_at("decision.answered", {d.id: answered_at.get(d.id, d.answered_at) for d in unbound})
-        pairs = (("titling", titling), ("retitling", retitling), ("answered_at", answered_at), ("stopping", stopping))
-        pairs += (("answer_seq", answer_seq),)
-        extra = {k: v for k, v in pairs if v}
-        state = self.submit("daemon.started", "daemon", {"following": following} | extra)
+        extra = {
+            "titling": sorted({e.data["about"] for _, e in pending if e.kind == "title"}),
+            "retitling": sum(1 for _, e in pending if e.kind == "title" and e.data.get("stale")),
+            "answered_at": answered_at,
+            "stopping": sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"}),
+            "answer_seq": answer_seq,
+        }
+        follow = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
+        state = self.submit("daemon.started", "daemon", {"following": follow} | {k: v for k, v in extra.items() if v})
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
         self.drop({id for id, e in pending if e.kind in RETIRED or (e.kind == "run.stop" and e.data["run"] in runs)})
         return state
@@ -409,9 +404,11 @@ class Daemon:
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | runner.ask_facts(self.state, found)
-            text = spend.live if data.get("full") else lambda s, _: spend.attention(s)
-            bare = spend.hosts if data.get("json") else lambda s, t: {"text": text(s, t)}
-            return {"unknown": subject} if subject else bare(self.state, self.now())
+            if subject:
+                return {"unknown": subject}
+            if data.get("json"):
+                return spend.hosts(self.state, self.now())
+            return {"text": spend.live(self.state, self.now()) if data.get("full") else spend.attention(self.state)}
         if kind == "inbox":
             if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
@@ -469,12 +466,7 @@ class Daemon:
             if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
         if self.ready and request["kind"] == "log":  # read-only off the loop, so no read holds up a write
-
-            def read(state: State = self.state) -> dict[str, Any]:
-                with closing((log := Log(self.log.path, readonly=True)).db):
-                    return logged(log, state, request["subject"], request.get("data") or {})
-
-            return await asyncio.to_thread(read)
+            return await asyncio.to_thread(self._read_log, self.state, request["subject"], request.get("data") or {})
         reply = self.answer(request, local=local)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
             done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
@@ -493,6 +485,10 @@ class Daemon:
             err = " ".join(str(ev.data.get("error") or "").split())
             reply |= {"pr": ev.data.get("pr")} if ev.kind == "context.written" else {"failed": err}
         return reply
+
+    def _read_log(self, state: State, subject: str, data: Mapping[str, Any]) -> dict[str, Any]:
+        with closing((log := Log(self.log.path, readonly=True)).db):
+            return logged(log, state, subject, data)
 
     async def wait_ready(self) -> None:
         while not self.ready:
@@ -535,8 +531,8 @@ class Daemon:
                     continue
                 with open(live[-1], "rb") as spool, runner.watched(spool) as wake:
                     waits = [asyncio.ensure_future(wake()), asyncio.ensure_future(moved.wait())]
-                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                    for waiting in waits:
+                    _, pending = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    for waiting in pending:
                         waiting.cancel()
         finally:
             self.followers.pop(moved, None)

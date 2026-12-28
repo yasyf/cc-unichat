@@ -24,10 +24,6 @@ def is_codex(model: str) -> bool:
     return model.startswith("gpt-")
 
 
-def instructions_file(name: str | Path, package: Path = PACKAGE) -> Path:
-    return p if (p := Path(name)).is_absolute() else package / p
-
-
 def argv(
     model: str,
     effort: str,
@@ -101,13 +97,8 @@ def dollars(
     output: int,
     prices: Mapping[str, Mapping[str, float]] = PRICES,
 ) -> float:
-    usage = {
-        "input_tokens": uncached,
-        "cache_read_input_tokens": cache_read,
-        "cache_write_input_tokens": cache_write,
-        "output_tokens": output,
-    }
-    return price(model, usage, prices)
+    u = {"input_tokens": uncached, "cache_read_input_tokens": cache_read, "cache_write_input_tokens": cache_write}
+    return price(model, u | {"output_tokens": output}, prices)
 
 
 class Translator:

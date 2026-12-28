@@ -205,20 +205,9 @@ def has_usage(dollars: float | None, tokens: Mapping[str, int] | None) -> bool:
     return (dollars or 0) > 0 or any(v > 0 for v in (tokens or {}).values())
 
 
-def settled(run: Run) -> bool:
-    return run.usage in ("scoped", "cumulative") or (run.usage is None and has_usage(run.dollars, run.tokens))
-
-
-def session_of(run: Run, data: Mapping[str, Any] | None = None) -> str | None:
-    return (data or {}).get("session") or run.session
-
-
-def cumulative(run: Run) -> bool:
-    return run.usage == "cumulative" or (run.usage is None and not run.open and has_usage(run.dollars, run.tokens))
-
-
 def late_usage(run: Run, data: Mapping[str, Any]) -> dict[str, Any]:
-    if run.open or settled(run) or not has_usage(data.get("dollars"), data.get("tokens")):
+    settled = run.usage in ("scoped", "cumulative") or (run.usage is None and has_usage(run.dollars, run.tokens))
+    if run.open or settled or not has_usage(data.get("dollars"), data.get("tokens")):
         return {}
     keys = ("dollars", "tokens", "session", "model", "scoped")
     return {k: data[k] for k in keys if data.get(k) is not None and (k != "scoped" or data[k])}
@@ -239,22 +228,30 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
             partial = has_usage(dollars, tokens) and (event.kind == "run.alive" or not cur.open)
             kind, sid = "partial" if partial else was.usage, cur.session or d.get("session") or was.session
             return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sid)), effects
-        is_scoped, sid = bool(d.get("scoped")), session_of(was, d)
-        peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and session_of(r) == sid]
+        is_scoped, sid = bool(d.get("scoped")), d.get("session") or was.session
+        peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and r.session == sid]
         by_start = all(r.started is not None for r in (was, *peers))
 
         def order(r: Run) -> tuple[float, int, str] | tuple[int, str]:
             return (r.started, seq(r.id), r.id) if by_start and r.started is not None else (seq(r.id), r.id)
 
         earlier = [r for r in peers if order(r) < order(was)]
-        later_cum = [r for r in peers if order(r) > order(was) and cumulative(r)]
-        ear_usd, ear_tok = sum(r.dollars for r in earlier), sum((Counter(r.tokens) for r in earlier), Counter())
+        later_cum = [
+            r
+            for r in peers
+            if order(r) > order(was)
+            and (r.usage == "cumulative" or (r.usage is None and not r.open and has_usage(r.dollars, r.tokens)))
+        ]
+        def totals(runs: Iterable[Run], init: Mapping[str, int] = ()) -> tuple[float, Counter[str]]:
+            return sum(r.dollars for r in runs), sum((Counter(r.tokens) for r in runs), Counter(init))
+
+        ear_usd, ear_tok = totals(earlier)
         if later_cum:
             cut = order(max(later_cum, key=order))
             covered = [r for r in peers if order(r) <= cut or (not is_scoped and (r.open or r.usage == "partial"))]
-            base_usd, base_tok = (was.dollars, dict(was.tokens)) if session_of(was) == sid else (0.0, {})
-            cov_usd = base_usd + sum(r.dollars for r in covered)
-            cov_tok = sum((Counter(r.tokens) for r in covered), Counter(base_tok))
+            base_usd, base_tok = (was.dollars, dict(was.tokens)) if was.session == sid else (0.0, {})
+            cov_usd, cov_tok = totals(covered, base_tok)
+            cov_usd += base_usd
             if raw_usd is not None:
                 dollars = base_usd + max(0.0, (ear_usd + dollars if is_scoped else dollars) - cov_usd)
             if raw_tok is not None:
@@ -264,11 +261,9 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
                     if (ex := max(0, (ear_tok[k] + v if is_scoped else v) - cov_tok[k]))
                 }
         elif not is_scoped and (sub := [r for r in peers if order(r) < order(was) or r.open or r.usage == "partial"]):
-            sub_usd, sub_tok = sum(r.dollars for r in sub), sum((Counter(r.tokens) for r in sub), Counter())
-            if raw_usd is not None:
-                dollars = max(0.0, dollars - sub_usd)
-            if raw_tok is not None:
-                tokens = {k: max(0, v - sub_tok[k]) for k, v in tokens.items()}
+            sub_usd, sub_tok = totals(sub)
+            dollars = max(0.0, dollars - sub_usd) if raw_usd is not None else dollars
+            tokens = {k: max(0, v - sub_tok[k]) for k, v in tokens.items()} if raw_tok is not None else tokens
         kind, sess = "scoped" if is_scoped else "cumulative", cur.session or d.get("session") or was.session
         extra = {"model": cur.model or d.get("model")} if late else {}
         return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sess, **extra)), effects
@@ -447,7 +442,7 @@ def hosts(state: State, at: float) -> dict[str, Any]:
         for r in state.of(Run)
         if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
     ]
-    rel = sum(1 for r in runs if r.finished is not None and r.stream and host.holds(r))
+    rel = sum(1 for r in runs if r.finished is not None and r.stream and host.boxed(r))
     return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
 
 
@@ -468,6 +463,17 @@ def card_row(state: State, d: Decision) -> str:
     cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
     title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
     return f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}"
+
+
+def hold_row(state: State, h: model.Hold) -> str:
+    return f"  {h.id}  {h.why}" + (f", frees {clock(state, h.wait.deadline)}" if h.wait.deadline is not None else "")
+
+
+def section(name: str, rows: list[str], total: int | None = None, top: int | None = None) -> str:
+    if not rows:
+        return f"{name}: none"
+    more = [f"  +{len(rows) - top} more"] if top is not None and len(rows) > top else []
+    return "\n".join([f"{name} ({len(rows) if total is None else total}):", *rows[:top], *more])
 
 
 def live(state: State, at: float) -> str:
@@ -496,11 +502,7 @@ def live(state: State, at: float) -> str:
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  held ({why_held(r)}, {r.about})"
         for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
     ]
-    holds = [
-        f"  {h.id}  {h.why}, frees {clock(state, h.wait.deadline)}"
-        for h in sorted(state.live(model.Hold), key=lambda h: h.id)
-        if h.wait.deadline is not None
-    ]
+    holds = [hold_row(state, h) for h in sorted(state.live(model.Hold), key=lambda h: h.id) if h.wait.deadline]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
         for t in sorted(state.live(Task), key=lambda t: seq(t.id))
@@ -509,11 +511,10 @@ def live(state: State, at: float) -> str:
     cards = [card_row(state, d) for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id))]
     parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), *(("Holds", holds),) * bool(holds))
     parts = (*parts, *(("Blocked", blocked),) * bool(blocked), ("Open cards", cards))
-    return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
+    return "\n".join(section(name, rows) for name, rows in parts)
 
 
 def attention(state: State, top: int = 10) -> str:
-    """What waits on the owner or cannot finish alone, from the open subjects only; quiet work is only counted."""
     subs = list(state.opened.values())
     runs = [s for s in subs if isinstance(s, Run) and s.role != "judge"]
     held = Counter(why_held(r) for r in runs if r.held is not None)
@@ -521,31 +522,20 @@ def attention(state: State, top: int = 10) -> str:
     tasks = [s for s in subs if isinstance(s, Task) and s.id not in {r.about for r in runs}]
     stuck = sorted(((t, f) for t in tasks if (f := host.blockers(state, t)[1])), key=lambda tf: seq(tf[0].id))
     ready = sum(host.runnable(state, t) for t in tasks)
-    pauses = sorted((s for s in subs if isinstance(s, model.Hold)), key=lambda h: h.id)
-    red = sorted((c for c in subs if isinstance(c, Change) and RED & set(c.checks.values())), key=lambda c: c.id)
-    cards = [
-        card_row(state, d) for d in sorted((s for s in subs if isinstance(s, Decision)), key=lambda d: (d.lane, d.id))
-    ]
-    holds = [
-        f"  {h.id}  {h.why}" + (f", frees {clock(state, h.wait.deadline)}" if h.wait.deadline else "") for h in pauses
-    ]
-    holds += [f"  {n} run{'s' * (n > 1)} held for {why}" for why, n in stops]
+    pauses = sorted(state.live(model.Hold), key=lambda h: h.id)
+    red = sorted((c for c in state.live(Change) if RED & set(c.checks.values())), key=lambda c: c.id)
+    cards = [card_row(state, d) for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id))]
+    holds = [hold_row(state, h) for h in pauses] + [f"  {n} run{'s' * (n > 1)} held for {why}" for why, n in stops]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{d} ({host.dep_state(state, d)})' for d in f)}"
         for t, f in stuck
     ]
     faults = [f"  {c.id}  {c.lane}  red: {', '.join(n for n, v in c.checks.items() if v in RED)}" for c in red]
-    parts = [("Waiting on you", cards, len(cards)), ("Holds", holds, len(pauses) + sum(n for _, n in stops))]
-    parts += [("Blocked", blocked, len(blocked)), ("Faults", faults, len(faults))]
-    lines = []
-    for name, rows, total in parts:
-        more = [f"  +{len(rows) - top} more"] if len(rows) > top else []
-        lines.append("\n".join([f"{name} ({total}):", *rows[:top], *more]) if rows else f"{name}: none")
-    quiet = {
-        "running": len(runs) - held.total(),
-        "ready to start": ready + held["slot"],
-        "waiting on other work": len(tasks) - ready - len(stuck),
-        "open lanes": sum(isinstance(s, Lane) for s in subs),
-    }
-    counted = ", ".join(f"{n} {what}" for what, n in quiet.items())
-    return "\n".join([*lines, f"Quiet: {counted}; `ccu show --all` lists every row."])
+    parts = (("Waiting on you", cards, None), ("Holds", holds, len(pauses) + sum(n for _, n in stops)))
+    parts += (("Blocked", blocked, None), ("Faults", faults, None))
+    quiet = (
+        f"{len(runs) - held.total()} running, {ready + held['slot']} ready to start, "
+        f"{len(tasks) - ready - len(stuck)} waiting on other work, {sum(isinstance(s, Lane) for s in subs)} open lanes"
+    )
+    tail = f"Quiet: {quiet}; `ccu show --all` lists every row."
+    return "\n".join([*(section(n, r, t, top) for n, r, t in parts), tail])

@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from types import MappingProxyType
@@ -38,16 +38,9 @@ MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 class StateError(RuntimeError): ...
 
 
-def quoted(text: str) -> str:
-    return '"' + text.replace('"', '""') + '"'
-
-
-def mark(drive: str) -> str:
-    return f"\x1f{drive}\x1f"
-
-
 def scope(state: State, subject: str, data: Mapping[str, Any]) -> str | None:
-    return mark(drive) if (drive := drive_lane(state, subject) or drive_lane(state, data.get("run") or "")) else None
+    d = drive_lane(state, subject) or drive_lane(state, data.get("run") or "")
+    return f"\x1f{d}\x1f" if d else None
 
 
 def kinds(cls: type[Subject] = Subject) -> dict[str, type[Subject]]:
@@ -168,6 +161,10 @@ def unfired(state: State, before: float) -> State:
     return state.put(*quiet).drop(*(s.id for s in stale if isinstance(s, Undo))) if quiet else state
 
 
+def _events(rows: Iterable[tuple[int, float, str, str, str]]) -> list[Event]:
+    return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
+
+
 class Log:
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path = Path(path)
@@ -179,8 +176,7 @@ class Log:
     def events(self, seqs: Sequence[int] | None = None, *, after: int = 0) -> list[Event]:
         where = f"where seq in ({', '.join('?' * len(seqs))})" if seqs is not None else "where seq > ?" if after else ""
         params: Sequence[int] = seqs if seqs is not None else (after,) if after else ()
-        rows = self.db.execute(f"select seq, at, kind, subject, data from events {where} order by seq", params)
-        return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
+        return _events(self.db.execute(f"select seq, at, kind, subject, data from events {where} order by seq", params))
 
     def page(
         self, where: str, after: int, before: int, limit: int, params: Sequence[str] = (), *, index: str = ""
@@ -188,16 +184,15 @@ class Log:
         source = f"events indexed by {index}" if index else "events"
         query = f"select seq, at, kind, subject, data from {source} where seq > ? and seq < ? and ({where})"
         rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
-        return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
+        return _events(reversed(rows))
 
     def search(
         self, drive: str, text: str, where: str, after: int, before: int, limit: int, params: Sequence[str] = ()
     ) -> list[Event]:
         query = "select seq, at, kind, subject, events.data from search cross join events on seq = search.rowid where"
         query += f" search match ? and search.rowid > ? and search.rowid < ? and ({where}) order by search.rowid desc"
-        match = f"drive : {quoted(mark(drive))} AND data : {quoted(text)}"
-        rows = self.db.execute(f"{query} limit ?", (match, after, before, *params, limit)).fetchall()
-        return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
+        match = f'drive : "\x1f{drive.replace('"', '""')}\x1f" AND data : "{text.replace('"', '""')}"'
+        return _events(reversed(self.db.execute(f"{query} limit ?", (match, after, before, *params, limit)).fetchall()))
 
     def fill(self, state: State, batch: int = 1000) -> int:
         first = self.db.execute("select rowid from search order by rowid limit 1").fetchone()
@@ -239,13 +234,10 @@ class Log:
             bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
             if full:
                 changed, gone = list(asub.values()), []
-            elif (ids := after.changed(before)) is not None:
-                changed = [s for i in ids if (s := asub.get(i)) is not None and s is not bget(i)]
-                gone = [i for i in ids if i in bsub and i not in asub]
             else:
-                changed = [s for k, s in asub.items() if s is not bget(k)]
-                dropped = len(bsub) - len(asub) + sum(s.id not in bsub for s in changed)
-                gone = list(bsub.keys() - asub.keys()) if dropped else []
+                keys = asub if (ids := after.changed(before)) is None else ids
+                changed = [s for k in keys if (s := asub.get(k)) is not None and s is not bget(k)]
+                gone = [k for k in (bsub.keys() - asub.keys() if ids is None else ids) if k in bsub and k not in asub]
             if changed:
                 self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
             if gone:
@@ -296,12 +288,10 @@ class Log:
         return out
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        sql = "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)"
         self.db.execute("begin immediate")
         with self.db:
-            self.db.execute(
-                "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)",
-                (kind, subject, json.dumps(data), data.get("frame")),
-            )
+            self.db.execute(sql, (kind, subject, json.dumps(data), data.get("frame")))
 
     def queued(self) -> list[tuple[int, str, str, dict[str, Any]]]:
         rows = self.db.execute("select id, kind, subject, data from inbox order by id")

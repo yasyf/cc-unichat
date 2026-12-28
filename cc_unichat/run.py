@@ -17,7 +17,7 @@ import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -326,7 +326,8 @@ def command(
         mcp = pi.mcp_flags(profile, local=local)[0]
         return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extra=extra, local=local)
     if codex.is_codex(picked := task_model or profile["model"]):
-        inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
+        raw = profile.get("instructions")
+        inst = (p if (p := Path(raw)).is_absolute() else codex.PACKAGE / p) if raw else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
         return codex.argv(picked, effort, rules, resume=resume, instructions=inst, config=cfg), b""
@@ -394,21 +395,26 @@ async def inherited_env(
     return env
 
 
-async def anthropic_key() -> dict[str, str]:
-    k = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
-    return {"ANTHROPIC_API_KEY": k} if k else {}
+def mcp_allow(profile: Mapping[str, Any]) -> set[str]:
+    return set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
+
+
+async def pi_auth(
+    role: str, profile: Mapping[str, Any], lane_model: str | None, task_model: str | None = None
+) -> tuple[set[str], dict[str, str]]:
+    prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
+    key = await config.secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") if prov == "anthropic" else ""
+    return ({"OPENAI_API_KEY"} if prov == "openai" else set()), ({"ANTHROPIC_API_KEY": key} if key else {})
 
 
 async def pi_secrets(
     role: str, profile: Mapping[str, Any], lane_model: str | None, *, task_model: str | None = None
 ) -> dict[str, str]:
     await remember_secrets()
-    prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
-    allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
-    allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
+    extra_allow, extra_env = await pi_auth(role, profile, lane_model, task_model)
+    allow = mcp_allow(profile) | extra_allow
     names = (config.settings()["secrets"].keys() | allow) - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
-    out = {k: v for k in sorted(names) if (v := os.environ.get(k))}
-    return out | (await anthropic_key() if prov == "anthropic" else {})
+    return {k: v for k in sorted(names) if (v := os.environ.get(k))} | extra_env
 
 
 async def environment(
@@ -433,15 +439,15 @@ async def environment(
         "HOOKS_CCN_LEDGER_NOTE": "off",
         "CAPT_HOOK_PACKS": packs,
     }
-    allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
+    allow = mcp_allow(profile)
     if is_pi:
         if not pi.is_resident(role, profile, lane_model):
             verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
             agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
             extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
-        prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
-        allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
-        extra |= (await anthropic_key() if prov == "anthropic" else {}) | PROFILES["pi"].get("env", {})
+        pi_allow, pi_key = await pi_auth(role, profile, lane_model, task_model)
+        allow |= pi_allow
+        extra |= pi_key | PROFILES["pi"].get("env", {})
     elif is_codex:
         allow |= {"OPENAI_API_KEY"}
     return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, allow=allow, verify=verify)
@@ -855,25 +861,23 @@ def detach(
     err, cwd = stream.with_suffix(".log"), trees[0] if trees else stream.parent
     cmd = ["sh", "-c", script, str(gate), *argv]
     if fifo is not None:
-        made = False
-        if not fifo.exists():
+        made = not fifo.exists()
+        if made:
             os.mkfifo(fifo, 0o600)
             os.chmod(fifo, 0o600)
-            made = True
-        try:
-            with open(stream, "ab", opener=PRIVATE) as out, open(err, "ab", opener=PRIVATE) as log:
-                return subprocess.Popen(
-                    cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=log, env=env, cwd=cwd, start_new_session=True
-                ).pid
-        except BaseException:
-            if made:
-                with suppress(OSError):
-                    fifo.unlink()
-            raise
-    fed = stream.with_suffix(".in")
-    write_private(fed, stdin, "wb")
-    with fed.open("rb") as feed, open(stream, "ab", opener=PRIVATE) as out, open(err, "ab", opener=PRIVATE) as log:
-        return subprocess.Popen(cmd, stdin=feed, stdout=out, stderr=log, env=env, cwd=cwd, start_new_session=True).pid
+        feed_cm: Any = suppress()
+    else:
+        write_private(fed := stream.with_suffix(".in"), stdin, "wb")
+        made, feed_cm = False, fed.open("rb")
+    try:
+        with feed_cm as feed, open(stream, "ab", opener=PRIVATE) as out, open(err, "ab", opener=PRIVATE) as log:
+            src = subprocess.DEVNULL if fifo is not None else feed
+            proc = subprocess.Popen(cmd, stdin=src, stdout=out, stderr=log, env=env, cwd=cwd, start_new_session=True)
+            return proc.pid
+    except BaseException:
+        if made and fifo is not None:
+            fifo.unlink(missing_ok=True)
+        raise
 
 
 def header(stream: Path) -> tuple[dict[str, Any], int]:
@@ -951,6 +955,40 @@ async def wait_resident_idle(sock: str, state: State, cur: Run, *, timeout: floa
     raise TimeoutError("resident pi stayed busy past timeout")
 
 
+async def live_resident(sid: str | None, *, timeout: float = 5.0) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    if (reg := pi.read_registry(sid)) and pi.entry_alive(reg):
+        return reg, await pi.health_ping(reg["deliver_socket"], timeout=timeout)
+    return reg, {}
+
+
+async def drop_resident(lane_id: str, sid: str | None = None) -> None:
+    meta = pi.read_meta(HOME, lane_id) if lane_id else {}
+    use_sid = sid or meta.get("session")
+    await pi.terminate_resident(pi.read_registry(str(use_sid)) if use_sid else None, meta)
+    if lane_id:
+        pi.remove_meta(HOME, lane_id)
+
+
+async def deliver_events(
+    sock: str, sid: str, run_id: str, subject: str, state: State, seqs: Sequence[int], wakes: Collection[int] = ()
+) -> None:
+    events = {ev["seq"]: ev for ev in load_events(state, seqs)}
+    now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
+    for s in seqs:
+        if (ev := events.get(s)) is None:
+            if wakes or subject.endswith(":inbox"):
+                break
+            continue
+        mode = "steer" if s in wakes else "follow_up"
+        body = json.dumps({"now": now, "events": [ev]}, default=sorted)
+        ack = await pi.deliver_message(
+            sock, session_id=sid, subject_id=subject, seq=s, content=body, deliver_as=mode, event_type=mode,
+            meta={"run": run_id, "seq": str(s)},
+        )
+        if subject.endswith(":inbox") and (ack.get("type") != "message.ack" or not ack.get("ok") or ack.get("idle")):
+            break
+
+
 async def start_pi_resident(
     data: Mapping[str, Any],
     state: State,
@@ -988,11 +1026,8 @@ async def start_pi_resident(
     curated_fresh = bound.curated > 0.0 and last is not None and (last.started or 0.0) < bound.curated
     meta = pi.read_meta(HOME, lane_id)
     sid = head.get("session") or bound.session or meta.get("session")
-    reg = pi.read_registry(sid) if sid else None
-    alive = reg if reg and pi.entry_alive(reg) else None
-    ping = await pi.health_ping(alive["deliver_socket"]) if alive else {}
-    if not ping.get("ok"):
-        alive = None
+    reg, ping = await live_resident(sid)
+    alive = reg if ping.get("ok") else None
     if alive is not None and not ping.get("idle"):
         res_path = Path(head["resident"]) if head.get("resident") else (Path(meta["out"]) if meta.get("out") else None)
         if res_path is not None and res_path.is_file():
@@ -1009,21 +1044,7 @@ async def start_pi_resident(
                 attach_fifo, aid = head.get("fifo") or meta.get("fifo"), str(alive["id"])
                 write_head(aid, alive["pid"], meta.get("pgid"), res_path, attach_fifo, attach_off, attach_model)
                 if adopted and (extra := [s for s in data.get("events", ()) if s not in adopted]):
-                    evs_map = {ev["seq"]: ev for ev in load_events(state, extra)}
-                    now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
-                    for s in extra:
-                        if (ev := evs_map.get(s)) is not None:
-                            body_ev = json.dumps({"now": now, "events": [ev]}, default=sorted)
-                            await pi.deliver_message(
-                                alive["deliver_socket"],
-                                session_id=aid,
-                                subject_id=f"{run_id}:adopt",
-                                seq=s,
-                                content=body_ev,
-                                deliver_as="follow_up",
-                                event_type="follow_up",
-                                meta={"run": run_id, "seq": str(s)},
-                            )
+                    await deliver_events(alive["deliver_socket"], aid, run_id, f"{run_id}:adopt", state, extra)
                 return started_out(alive["pid"], attach_model, aid)
         await wait_resident_idle(alive["deliver_socket"], state, cur)
         if not (await pi.health_ping(alive["deliver_socket"])).get("ok"):
@@ -1100,8 +1121,7 @@ async def start_pi_resident(
                 pi.remove_meta(HOME, lane_id)
             created.extend((sfifo, ssys))
         for p in created:
-            with suppress(OSError):
-                p.unlink()
+            p.unlink(missing_ok=True)
         raise
     if current is not None:
         SENT[data["about"]] = (run_id, current)
@@ -1206,7 +1226,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 if found and found["step"]:
                     guard_stopped(state, cur)
                     write_step(stream, str(found.get("pid") or ""), 0)
-                    WATCHER.note_fresh((head["host"], head["step"]))
+                    WATCHER.fresh.add((head["host"], head["step"]))
                 else:
                     base_env = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {})
                     extra = base_env | identities()[1]
@@ -1491,7 +1511,7 @@ async def detach_step(stream: Path, head: Mapping[str, Any], argv: Sequence[str]
     cmd = remote("step", "--detach", "--ttl", STEP_TTL, "--id", head["step"], *extra, head["host"])
     pid = str(json.loads((await output(*cmd, "--", *argv, stdin=stdin)).decode())["pid"])
     write_step(stream, pid, 0)
-    WATCHER.note_fresh((head["host"], head["step"]))
+    WATCHER.fresh.add((head["host"], head["step"]))
     return pid
 
 
@@ -1516,26 +1536,23 @@ class StepWatcher:
         self.entries: dict[tuple[str, str], WatchEntry] = {}
         self.fresh: set[tuple[str, str]] = set()
         self.syncing: dict[tuple[str, str], asyncio.Task[Outcome]] = {}
+        self._retired: dict[asyncio.Task[None], asyncio.subprocess.Process] = {}
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
-        self._retired: dict[asyncio.Task[None], asyncio.subprocess.Process] = {}
         self._argv: tuple[str, ...] | None = None
-        self._lock = asyncio.Lock()
-        self._crashes = 0
+        self._lock, self._crashes = asyncio.Lock(), 0
 
-    def note_fresh(self, key: tuple[str, str]) -> None:
-        self.fresh.add(key)
-
-    def take_fresh(self, key: tuple[str, str]) -> bool:
-        return (key in self.fresh) and (self.fresh.discard(key) is None)
+    @staticmethod
+    def _close_stdin(proc: asyncio.subprocess.Process) -> None:
+        if proc.stdin is not None and not proc.stdin.is_closing():
+            with suppress(OSError):
+                proc.stdin.close()
 
     def _retire(self, proc: asyncio.subprocess.Process | None) -> None:
         if proc is None or self._proc is not proc:
             return
         reader, self._proc, self._reader, self._argv = self._reader, None, None, None
-        if proc.stdin is not None and not proc.stdin.is_closing():
-            with suppress(OSError):
-                proc.stdin.close()
+        self._close_stdin(proc)
         if reader is not None and not reader.done():
             self._retired[reader] = proc
             reader.add_done_callback(lambda t: self._retired.pop(t, None))
@@ -1551,24 +1568,19 @@ class StepWatcher:
         self._reader = asyncio.create_task(self._read_loop(proc), name="step.watch")
         return proc
 
-    @staticmethod
-    def _add_line(machine: str, step: str, entry: WatchEntry) -> bytes:
-        msg: dict[str, Any] = {"op": "add", "machine": machine, "step": step, "offset": entry.offset}
-        return (json.dumps(msg | ({"pid": entry.pid} if entry.pid else {})) + "\n").encode()
-
-    async def _send_all(self, proc: asyncio.subprocess.Process) -> None:
+    async def _send(self, proc: asyncio.subprocess.Process, items: Iterable[tuple[tuple[str, str], Any]]) -> None:
         assert proc.stdin is not None
-        for (machine, step), entry in list(self.entries.items()):
-            proc.stdin.write(self._add_line(machine, step, entry))
+        for (machine, step), entry in items:
+            msg: dict[str, Any] = {"op": "add", "machine": machine, "step": step, "offset": entry.offset}
+            proc.stdin.write((json.dumps(msg | ({"pid": entry.pid} if entry.pid else {})) + "\n").encode())
         await proc.stdin.drain()
 
     async def add(self, machine: str, step: str, pid: str, stream: Path, offset: int) -> WatchEntry:
         want, key = tuple(remote("step", "watch")), (machine, step)
         self.fresh.discard(key)
-        if existing := self.entries.get(key):
-            existing.offset = max(existing.offset, offset) if existing.stream == stream else offset
-            existing.stream, existing.pid = stream, pid or existing.pid
-            entry = existing
+        if entry := self.entries.get(key):
+            entry.offset = max(entry.offset, offset) if entry.stream == stream else offset
+            entry.stream, entry.pid = stream, pid or entry.pid
         else:
             entry = self.entries[key] = WatchEntry(stream, pid, offset)
         async with self._lock:
@@ -1579,15 +1591,10 @@ class StepWatcher:
             fresh = self._proc is None or self._proc.returncode is not None
             proc = await self._spawn(want)
             try:
-                if fresh:
-                    await self._send_all(proc)
-                else:
-                    assert proc.stdin is not None
-                    proc.stdin.write(self._add_line(machine, step, entry))
-                    await proc.stdin.drain()
+                await self._send(proc, list(self.entries.items()) if fresh else [(key, entry)])
             except OSError:
                 self._retire(proc)
-                await self._send_all(await self._spawn(want))
+                await self._send(await self._spawn(want), list(self.entries.items()))
         return entry
 
     def remove(self, machine: str, step: str) -> None:
@@ -1633,6 +1640,13 @@ class StepWatcher:
         if not self.entries:
             self._retire(self._proc)
 
+    @staticmethod
+    async def _kill(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+
     async def _read_loop(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdout is not None
         try:
@@ -1641,15 +1655,11 @@ class StepWatcher:
                     self._handle(ev)
         finally:
             if proc.returncode is None:
-                if proc.stdin is not None and not proc.stdin.is_closing():
-                    with suppress(OSError):
-                        proc.stdin.close()
+                self._close_stdin(proc)
                 try:
                     await asyncio.wait_for(proc.wait(), 2.0)
                 except TimeoutError:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
+                    await self._kill(proc)
         if self._proc is not proc:
             return
         self._proc = self._reader = self._argv = None
@@ -1660,32 +1670,25 @@ class StepWatcher:
         async with self._lock:
             if self.entries and self._proc is None:
                 with suppress(OSError):
-                    await self._send_all(await self._spawn(tuple(remote("step", "watch"))))
+                    await self._send(await self._spawn(tuple(remote("step", "watch"))), list(self.entries.items()))
 
     async def close(self) -> None:
         for entry in list(self.entries.values()):
             entry.changed.set()
-        self.entries.clear()
-        self.fresh.clear()
         tasks = [t for t in (*self.syncing.values(), self._reader, *self._retired) if t is not None and not t.done()]
         procs = [p for p in (self._proc, *self._retired.values()) if p is not None and p.returncode is None]
-        self.syncing.clear()
-        self._retired.clear()
+        for d in (self.entries, self.fresh, self.syncing, self._retired):
+            d.clear()
         self._proc = self._reader = self._argv = None
         self._crashes = 0
         for p in procs:
-            if p.stdin is not None and not p.stdin.is_closing():
-                with suppress(OSError):
-                    p.stdin.close()
+            self._close_stdin(p)
         for t in tasks:
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for p in procs:
-            if p.returncode is None:
-                with suppress(ProcessLookupError):
-                    p.kill()
-                await p.wait()
+            await self._kill(p)
 
 
 WATCHER = StepWatcher()
@@ -1694,9 +1697,8 @@ WATCHER = StepWatcher()
 def keep_box(state: State, r: Subject | None) -> bool:
     if not (isinstance(r, Run) and r.driver == pi.DRIVER and r.outcome in ("ok", "failed") and r.session):
         return False
-    if reduce.lane_stopped(state, reduce.lane_of_run(state, r)):
-        return False
-    if not PROFILES["role"].get(r.role, {}).get("resume", True):
+    resumes = PROFILES["role"].get(r.role, {}).get("resume", True)
+    if reduce.lane_stopped(state, reduce.lane_of_run(state, r)) or not resumes:
         return False
     return not (isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review")
 
@@ -1705,16 +1707,9 @@ def prior_pi(state: State, about: str) -> Run | None:
     if not isinstance(task := state.subjects.get(about), Task):
         return None
     pool = [
-        r
-        for r in state.of(Run)
-        if r.driver == pi.DRIVER
-        and r.finished is not None
-        and r.host
-        and r.workspace
-        and r.session
-        and r.released is not True
-        and r.outcome in ("ok", "failed")
-        and not reduce.workspace_held(state, r.workspace)
+        r for r in state.of(Run)
+        if r.driver == pi.DRIVER and r.finished is not None and r.host and r.workspace and r.session
+        and r.released is not True and r.outcome in ("ok", "failed") and not reduce.workspace_held(state, r.workspace)
     ]
 
     def pick(runs: Sequence[Run]) -> Run | None:
@@ -1729,13 +1724,11 @@ def prior_pi(state: State, about: str) -> Run | None:
         *(w for d in task.after if isinstance(dt := state.subjects.get(d), Task) and (w := dt.needs.get("work"))),
     }
     matched = [
-        (r, pt)
-        for r in pool
+        (r, pt) for r in pool
         if isinstance(pt := state.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
     ]
-    if dep := pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"]):
-        return dep
-    return pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+    dep = pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
+    return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
 
 
 async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str, Any] | None:
@@ -1755,12 +1748,9 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
             st = await step_status(last.host, step, step_pid)
         except Exception:
             return at
-        st_state = st.get("state")
-        if st_state == "running" or (st_state == "exited" and exit_code(st) == 0):
-            pid = str(st.get("pid") or step_pid)
-            return at | ({"pid": pid} if pid else {})
-        err = str(st.get("error") or "").lower()
-        if st_state == "lost" and "sandbox" in err:
+        if st.get("state") == "running" or (st.get("state") == "exited" and exit_code(st) == 0):
+            return at | ({"pid": pid} if (pid := str(st.get("pid") or step_pid)) else {})
+        if st.get("state") == "lost" and "sandbox" in str(st.get("error") or "").lower():
             return None
         evs = (parse_json(line) for line in stream.read_bytes().splitlines())
         sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
@@ -1841,8 +1831,7 @@ class BoxHost(Host):
                 WATCHER.remove(*key)
                 return done
             c_head, skip, _, _, progress, _, size = cur
-            step_meta = {"progress": progress} if progress else {}
-            step_pid, saved = read_step(stream, skip, size)
+            step_meta, (step_pid, saved) = {"progress": progress} if progress else {}, read_step(stream, skip, size)
             try:
                 st = await step_status(key[0], key[1], step_pid)
             except Exception:
@@ -1881,19 +1870,17 @@ class BoxHost(Host):
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         renew(host := head.get("host") or run.host, only := scope(head))
         tok = PROGRESS.set(lambda r, d: (renew(host, only), emit(r, d))[1]) if (emit := PROGRESS.get()) else None
-        key = (head["host"], head["step"])
-        done_watching = False
+        key, done_watching = (head["host"], head["step"]), False
         try:
             if done := ended_from(run, info := inspect_stream(stream), stream):
                 return done
-            entry = WATCHER.entries.get(key)
-            if entry is None:
-                if WATCHER.take_fresh(key):
+            if (entry := WATCHER.entries.get(key)) is None:
+                if key in WATCHER.fresh:
+                    WATCHER.fresh.discard(key)
                     pid, saved = read_step(stream, info[1], info[6])
                     entry = await WATCHER.add(*key, pid, stream, saved)
                 else:
-                    res = await self.sync(run, stream, info)
-                    if res[0] == "run.ended":
+                    if (res := await self.sync(run, stream, info))[0] == "run.ended":
                         return res
                     if (entry := WATCHER.entries.get(key)) is None:
                         return ended_from(run, inspect_stream(stream), stream)
@@ -1918,13 +1905,12 @@ class BoxHost(Host):
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         host, step = head["host"], head["step"]
         WATCHER.remove(host, step)
-        pid, _ = read_step(stream, 0, 0)
+        pid = read_step(stream, 0, 0)[0]
         argv = remote("step", "stop", host, step, *(["--pid", pid] if pid else []))
         try:
             await asyncio.wait_for(output(*argv), 30.0)
         except RuntimeError as error:
-            msg = str(error).lower()
-            if not any(s in msg for s in ("not found", "no step ", "lost", "sandbox_not_ready")):
+            if not any(s in str(error).lower() for s in ("not found", "no step ", "lost", "sandbox_not_ready")):
                 raise
         return None
 
@@ -1963,18 +1949,16 @@ class PiHost(Host):
             return done
         head = info[0]
         sid = str(head.get("session") or run.session or "")
-        reg = pi.read_registry(sid)
-        if reg and pi.entry_alive(reg):
-            ping = await pi.health_ping(reg["deliver_socket"], timeout=5.0)
-            if ping.get("ok") and not ping.get("idle"):
-                pid = reg.get("pid") or run.pid
-                out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
-                return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-            if done := ended_from(run, inspect_stream(stream), stream):
-                return done
-            if ping.get("ok") and ping.get("idle"):
-                why = f"lost: resident pi for {run.lane or run.id} went idle without settling"
-                return closed(stream, run.id, info[2], why=why, paid=info[5], head=head)
+        reg, ping = await live_resident(sid)
+        if ping.get("ok") and not ping.get("idle"):
+            pid = reg.get("pid") or run.pid
+            out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
+            return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
+        if reg is not None and (done := ended_from(run, inspect_stream(stream), stream)):
+            return done
+        if ping.get("ok"):
+            why = f"lost: resident pi for {run.lane or run.id} went idle without settling"
+            return closed(stream, run.id, info[2], why=why, paid=info[5], head=head)
         if sid:
             pi.remove_stale_registry(sid)
         why = f"lost: resident pi for {run.lane or run.id} is gone"
@@ -1982,14 +1966,9 @@ class PiHost(Host):
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         lane_id = str(head.get("lane") or run.lane or "")
-        sid = str(head.get("session") or run.session or "")
         if reduce.lane_stopped(state, lane_id or None):
-            meta = pi.read_meta(HOME, lane_id) if lane_id else {}
-            await pi.terminate_resident(pi.read_registry(sid), meta)
-            if lane_id:
-                pi.remove_meta(HOME, lane_id)
-            return None
-        if fifo := head.get("fifo"):
+            await drop_resident(lane_id, str(head.get("session") or run.session or ""))
+        elif fifo := head.get("fifo"):
             pi.fifo_write(fifo, {"id": f"abort-{run.id}", "type": "abort"})
         return None
 
@@ -2115,16 +2094,7 @@ def read_pid(path: Path) -> int | None:
         return None
 
 
-def living(pid: int | None) -> bool:
-    if pid is None:
-        return False
-    try:
-        return not os.waitpid(pid, os.WNOHANG)[0]
-    except ChildProcessError:
-        try:
-            return os.kill(pid, 0) is None
-        except (ProcessLookupError, PermissionError):
-            return False
+living = pi.pid_alive
 
 
 def inspect_stream(stream: Path) -> Spool:
@@ -2218,40 +2188,13 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
         if info[3] is not None or not (pending := list(run.inbox[run.read :])):
             return None
         sid = str(info[0].get("session") or run.session or "")
-        reg = pi.read_registry(sid)
-        if not reg or not pi.entry_alive(reg):
-            return None
-        ping = await pi.health_ping(reg["deliver_socket"], timeout=5.0)
-        if not ping.get("ok") or ping.get("idle"):
-            return None
-        events = {ev["seq"]: ev for ev in load_events(state, pending)}
-        now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
-        for s in pending:
-            if (ev := events.get(s)) is None:
-                break
-            mode = "steer" if s in run.wakes else "follow_up"
-            payload = json.dumps({"now": now, "events": [ev]}, default=sorted)
-            ack = await pi.deliver_message(
-                reg["deliver_socket"],
-                session_id=sid,
-                subject_id=f"{run.id}:inbox",
-                seq=s,
-                content=payload,
-                deliver_as=mode,
-                event_type=mode,
-                meta={"run": run.id, "seq": str(s)},
-            )
-            if ack.get("type") != "message.ack" or not ack.get("ok") or ack.get("idle"):
-                break
+        reg, ping = await live_resident(sid)
+        if ping.get("ok") and not ping.get("idle"):
+            await deliver_events(reg["deliver_socket"], sid, run.id, f"{run.id}:inbox", state, pending, run.wakes)
         return None
 
 
 @executor("lane.stop")
 async def stop_lane_resident(id: str, effect: Effect, state: State) -> Outcome | None:
-    lane_id = str(effect.data.get("lane") or "")
-    meta = pi.read_meta(HOME, lane_id) if lane_id else {}
-    sid = effect.data.get("session") or meta.get("session")
-    await pi.terminate_resident(pi.read_registry(str(sid)) if sid else None, meta)
-    if lane_id:
-        pi.remove_meta(HOME, lane_id)
+    await drop_resident(str(effect.data.get("lane") or ""), effect.data.get("session"))
     return None

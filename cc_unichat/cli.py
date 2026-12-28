@@ -10,7 +10,6 @@ import os
 import re
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -24,7 +23,7 @@ from typing import IO, Any
 import click
 import httpx
 
-from ccu import brief
+import ccu
 
 from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
@@ -59,10 +58,7 @@ def run_cmd(
 ) -> subprocess.CompletedProcess[str]:
     if (ctx := CALL_CTX.get()) is not None:
         return ctx.run_cmd(argv, check=check, capture_output=capture_output)
-    kw: dict[str, Any] = ({"check": True} if check else {}) | (
-        {"capture_output": True, "text": True} if capture_output else {}
-    )
-    return subprocess.run(argv, **kw)
+    return subprocess.run(argv, check=check, capture_output=capture_output, text=capture_output)
 
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
@@ -112,32 +108,22 @@ class Eta(click.ParamType):
 
 
 def current_run() -> str | None:
-    env, ctx = call_env(), CALL_CTX.get()
-    if p := env.get("CCU_RUN_FILE"):
-        path = Path(p) if Path(p).is_absolute() or ctx is None else ctx.cwd / p
-        if path.is_file() and (rid := path.read_text().strip()):
-            return rid
-    return env.get("CCU_RUN")
+    return ccu.current_run(call_env(), ctx.cwd if (ctx := CALL_CTX.get()) is not None else None)
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := call_env().get("CCU_DRIVE")) else {}
-    request = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
-    if (ctx := CALL_CTX.get()) is not None:
-        line = ctx.rpc(request)
-    elif url := os.environ.get("CCU_URL"):
-        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
-        line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
-    else:
-        with socket.socket(socket.AF_UNIX) as client:
-            client.connect(str(HOME / "ccu.sock"))
-            client.sendall(json.dumps(request).encode() + b"\n")
-            line = client.makefile().readline().strip()
-    if not line:
-        raise click.ClickException("daemon dropped the request")
-    if why := (reply := json.loads(line)).get("refused") or reply.get("failed"):
-        raise click.ClickException(str(why))
-    return reply
+    req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
+    line = ctx.rpc(req) if (ctx := CALL_CTX.get()) is not None else ccu.wire(req, HOME, os.environ.get("CCU_URL"))
+    got, why = ccu.reply(line)
+    if why is not None:
+        raise click.ClickException(why)
+    return got
+
+
+def echo_read(verb: str, subject: str, opts: Mapping[str, Any]) -> None:
+    for line in ccu.read(verb, subject, opts, rpc):
+        click.echo(line)
 
 
 def command(verb: str) -> click.Command:
@@ -632,10 +618,7 @@ def drive_command(name: str, help_text: str) -> click.Command:
         except ValueError as err:
             raise click.BadParameter(str(err), param_hint=arg.upper()) from None
         data = {key: raw} | ({"ledger": ledger} if ledger is not None else {})
-        if name == "check":
-            click.echo(rpc(kind, target, **data)["text"])
-        else:
-            send(kind, target, **data)
+        click.echo(rpc(kind, target, **data)["text"]) if name == "check" else send(kind, target, **data)
 
     names = ("kind or item", "kind_fields"), ("item", "item_base"), ("criterion", "criterion"), ("check", "check")
     fields = "; ".join(f"{n}: {', '.join(drive.SCHEMA['$defs'][d]['properties'])}" for n, d in names)
@@ -723,10 +706,7 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
 def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
     """Print waiting work, or one subject as JSON."""
-    if subject or listed or raw:
-        send("show", subject, list=listed, **({"json": True} if raw else {}))
-    else:
-        click.echo(rpc("show", "", **({"full": True} if full else {}))["text"])
+    echo_read("show", subject, {"list": listed, "json": raw, "full": full})
 
 
 @main.command()
@@ -744,8 +724,7 @@ def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
 @main.command()
 def inbox() -> None:
     """Print what reached this run since its last check, one `kind: text` line each, and mark it read."""
-    for item in rpc("inbox", current_run() or call_env()["CCU_RUN"])["items"]:
-        click.echo(f"{item['kind']}: {item['text']}")
+    echo_read("inbox", current_run() or call_env()["CCU_RUN"], {})
 
 
 @main.command()
@@ -766,9 +745,7 @@ def problem(words: str) -> None:
 @click.option("--limit", type=int, default=50, help="At most this many, the newest in the range.")
 def logged(subject: str, kind: str, text: str, drive: str, after: int, before: int, limit: int) -> None:
     """Print the event log's rows about SUBJECT, or every subject, one JSON line each, oldest first."""
-    found = rpc("log", subject, of=kind, text=text, drive=drive, after=after, before=before, limit=limit)
-    for event in found["events"]:
-        click.echo(json.dumps(event, default=sorted))
+    echo_read("log", subject, dict(of=kind, text=text, drive=drive, after=after, before=before, limit=limit))
 
 
 @main.command(name="index", hidden=True)
@@ -783,8 +760,7 @@ def index_history(path: Path) -> None:
 @click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
 def spent(raw: bool) -> None:
     """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
-    got = rpc("spend", "")
-    click.echo(json.dumps(got, default=sorted) if raw else brief(got))
+    echo_read("spend", "", {"json": raw})
 
 
 @main.command()

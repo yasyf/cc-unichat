@@ -226,9 +226,9 @@ async def notes_for(ctx: str, lane: str) -> dict[str, str]:
     repo_name, base = split_context(ctx)
     if (target := REPOS.get(repo_name)) is None or (clone := target.clone) is None:
         return {}
-    path, git = f"{base}/lanes/{lane}/notes.md", ("git", "-C", str(clone))
+    path, cmd = f"{base}/lanes/{lane}/notes.md", ("git", "-C", str(clone))
     (_, commit), (code, text) = await asyncio.gather(
-        spawned(*git, "rev-parse", "origin/HEAD"), spawned(*git, "show", f"origin/HEAD:{path}")
+        spawned(*cmd, "rev-parse", "origin/HEAD"), spawned(*cmd, "show", f"origin/HEAD:{path}")
     )
     return {"read": commit.strip(), "text": text} if code == 0 else {}
 
@@ -652,12 +652,6 @@ def checkout_dir(repo_name: str, home: Path | None = None) -> Path:
     return (home or HOME) / "context" / f"{check(owner, 'repo owner')}__{check(name, 'repo name')}"
 
 
-def diff_paths(out: str) -> tuple[list[str], list[str]]:
-    rows = [line.split("\t") for line in out.splitlines() if "\t" in line]
-    removed = [p[1] for p in rows if p[0] == "D" or (p[0].startswith("R") and len(p) >= 3)]
-    return [p[-1] for p in rows if p[0] != "D"], removed
-
-
 def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None:
     meta, body = parse(content)
     kind, lane = str(meta.get("kind") or "").strip(), str(meta["lane"]).strip() if meta.get("lane") else None
@@ -758,11 +752,11 @@ async def sync_mirror(dest: Path, clone: Path, sha: str) -> None:
     code, cur = await spawned("git", "-C", str(dest), "rev-parse", "-q", "--verify", "HEAD^{commit}")
     cur_sha = cur.strip() if code == 0 else ""
     if cur_sha != sha:
-        if cur_sha and (await spawned("git", "-C", str(clone), "merge-base", "--is-ancestor", sha, cur_sha))[0] == 0:
-            return
-        await git(dest, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(clone), sha)
-        if cur_sha and (await spawned("git", "-C", str(dest), "merge-base", "--is-ancestor", sha, cur_sha))[0] == 0:
-            return
+        for tree in (clone, dest):
+            if cur_sha and (await spawned("git", "-C", str(tree), "merge-base", "--is-ancestor", sha, cur_sha))[0] == 0:
+                return
+            if tree is clone:
+                await git(dest, "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(clone), sha)
     await git(dest, "checkout", "--detach", "--force", sha)
     await git(dest, "clean", "-fdx")
 
@@ -786,9 +780,10 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
                 g, s = ("git", "-C", str(target.clone)), data.get("since") or []
                 code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
                 if s and code == 0:
-                    present, removed = diff_paths(
-                        await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha)
-                    )
+                    diff_out = await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha)
+                    rows = [line.split("\t") for line in diff_out.splitlines() if "\t" in line]
+                    removed = [p[1] for p in rows if p[0] == "D" or (p[0].startswith("R") and len(p) >= 3)]
+                    present = [p[-1] for p in rows if p[0] != "D"]
                 else:
                     listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
                     present = listed.splitlines()

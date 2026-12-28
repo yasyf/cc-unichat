@@ -10,7 +10,7 @@ from typing import Any
 
 from . import hosts, model, pi, prcard
 from .doc import Change, Doc
-from .hosts import JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
+from .hosts import JOB, META, blockers, boxed, capped, deps, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_MAX = 20.0, 600.0, 60.0, 3, 86400.0
@@ -90,7 +90,7 @@ def workspace_held(state: State, ws: str | None) -> bool:
 
 
 def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) -> Result:
-    targets = [run] if run.stream is not None and holds(run) else []
+    targets = [run] if run.stream is not None and boxed(run) else []
     if drain and seq(run.id) >= fence and host(run) == "remote":
         live = any(r.about == run.about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
         prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
@@ -134,10 +134,8 @@ def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
             return sub
         case Ask(parent=up, about=about, lane=lane):
             return drive_of(subjects, up or getattr(subjects.get(about or ""), "ask", None) or lane)
-        case Task(ask=up) | Decision(ask=up):
+        case Task(ask=up) | Decision(ask=up) | Run(about=up):
             return drive_of(subjects, up)
-        case Run(about=about):
-            return drive_of(subjects, about)
         case Lane(id=lane):
             drives = (a for a in subjects.values() if isinstance(a, Ask) and a.lane == lane and a.mail)
             return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
@@ -869,7 +867,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             if ls and outcome == "lost" and host(run) == "local" and "stop did not finish" in (text or ""):
                 state, told = notify_cleanup(state, event, lid)
                 effects += told
-            if (keep_ws := kept and not ls) or (run.stream is None and holds(run) and (run.workspace or run.host)):
+            if (keep_ws := kept and not ls) or (run.stream is None and boxed(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
             drain = not (retry or yielded or holding)
             state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, drain)
@@ -970,7 +968,7 @@ def started(state: State, event: Event) -> Result:
     ws = ["workspace"] * (run.open or ls)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", "session", "driver", *ws) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open or ls else None
-    state, rel = (state, []) if run.open or ls or not holds(run) else release(state, event, run.id, data["stream"])
+    state, rel = (state, []) if run.open or ls or not boxed(run) else release(state, event, run.id, data["stream"])
     lapses, fin = (max(run.lapses, 1), None if not run.open else run.finished) if ls else (run.lapses, run.finished)
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, lapses=lapses, finished=fin)
     run = replace(run, read=max(run.read, data.get("read", 0)))
@@ -1025,7 +1023,7 @@ def daemon_started(state: State, event: Event) -> Result:
 
 @on("host.woke")
 def host_woke(state: State, event: Event) -> Result:
-    live = [r for r in state.live(Run) if r.held is None and r.stream and not task_stopped(state, r) and holds(r)]
+    live = [r for r in state.live(Run) if r.held is None and r.stream and not task_stopped(state, r) and boxed(r)]
     updates = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
     return (state.put(*updates) if updates else state), [Effect("run.check", {"run": r.id}) for r in live]
 
@@ -1254,17 +1252,10 @@ def task(state: State, event: Event) -> Result:
     if needs.get("yield") or needs.get("for"):
         caller = state[state[data["run"]].about] if needs.get("yield") else state[needs["for"]]
         needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
-    fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
-    fields |= dict(
-        rank=state[ask.lane].rank,
-        role=data.get("role", "builder"),
-        repo=data.get("repo"),
-        effort=data.get("effort"),
-        model=data.get("model"),
-    )
-    fields |= {k: data[k] for k in ("advances", "pick", "priority") if k in data} | (
-        {"after": raw_after} if raw_after else {}
-    )
+    fields = {k: data.get(k) for k in ("group", "repo", "effort", "model")} | {"role": data.get("role", "builder")}
+    fields |= dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, rank=state[ask.lane].rank)
+    fields |= {k: data[k] for k in ("advances", "pick", "priority") if k in data}
+    fields |= {"after": raw_after} if raw_after else {}
     if fields["role"] == "parent":
         pa, n = ask.parent, fields["needs"]
         up, fyi, done = state[pa].lane if pa else state[ask.lane].parent, bool(n.get("fyi")), bool(n.get("done"))
@@ -1348,10 +1339,7 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
 
 
 RULES["tell"] = tell_refusal
-HANDLERS["inbox.read"] = lambda s, e: (
-    s.put(replace(r := s[e.subject], read=max(r.read, e.data["read"]))),
-    [],
-)
+HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(r := s[e.subject], read=max(r.read, e.data["read"]))), [])
 
 
 @on("lane.asked")
@@ -1520,9 +1508,7 @@ def stop_lane(state: State, event: Event) -> Result:
     owner_run: Run | None = None
     stopping_owner = False
     keep = {t.id for t in state.live(Task) if t.lane == lane_id and (t.ask, t.needs.get("item")) in tds}
-    for s in state.subjects.values():
-        if not s.open:
-            continue
+    for s in state.opened.values():
         match s:
             case Task(lane=ln) if ln == lane_id and s.id not in keep:
                 updates.append(replace(s, wait=None, outcome="stopped", why=why))
@@ -1670,23 +1656,20 @@ RULES["decision.undone"] = undo_rule
 def steer_live(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     if before.subjects is state.subjects:
         return state, effects
-    steered = {e.data["run"] for e in effects if e.kind == "run.steer"}
-    extra: list[Effect] = []
+    steered, extra = {e.data["run"] for e in effects if e.kind == "run.steer"}, []
     for r in state.live(Run):
         if r.role != "owner" or r.stream is None or r.id in steered or r.lane not in state.subjects:
             continue
-        if not resident_lane(state[r.lane], r):
+        if not (resident_lane(state[r.lane], r) and isinstance(prev := before.subjects.get(r.id), Run)):
             continue
-        prev = before.subjects.get(r.id)
-        if isinstance(prev, Run) and prev.stream is None and len(r.inbox) > r.read:
-            seqs = list(r.inbox[r.read :])
-            extra.append(Effect("run.steer", {"run": r.id, "lane": r.lane, "seqs": seqs, "mode": "steer"}))
-        elif isinstance(prev, Run) and len(r.inbox) > len(prev.inbox):
-            if added := [s for s in r.inbox[len(prev.inbox) :] if s not in prev.inbox]:
-                mode = "steer" if any(s in r.wakes for s in added) else "follow_up"
-                extra.append(Effect("run.steer", {"run": r.id, "lane": r.lane, "seqs": added, "mode": mode}))
+        if prev.stream is None and len(r.inbox) > r.read:
+            seqs, mode = list(r.inbox[r.read :]), "steer"
+        elif seqs := [s for s in r.inbox[len(prev.inbox) :] if s not in prev.inbox]:
+            mode = "steer" if any(s in r.wakes for s in seqs) else "follow_up"
+        else:
+            continue
+        extra.append(Effect("run.steer", {"run": r.id, "lane": r.lane, "seqs": seqs, "mode": mode}))
     return state, [*effects, *extra]
 
 
-AFTER.append(closed_child)
-AFTER.append(steer_live)
+AFTER.extend([closed_child, steer_live])

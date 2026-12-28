@@ -14,13 +14,8 @@ from .reduce import AFTER, WAKE, Result, deliver, on, permalink, settle
 
 UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
-TRANSPORT = "transport"
-CONNECT = 10.0
-LEASE = 3 * CONNECT
-NAMESPACE = "ccu"
-REDELIVERY = 3 * 3600.0
-HEALTHY = 60.0
-CCU = "cci:ccu"
+TRANSPORT, NAMESPACE, CCU = "transport", "ccu", "cci:ccu"
+CONNECT, LEASE, REDELIVERY, HEALTHY = 10.0, 30.0, 3 * 3600.0, 60.0
 
 Submit = Callable[[str, str, Mapping[str, Any]], Any]
 
@@ -183,15 +178,9 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
     return after, [*effects, *[Effect("hear", {"channels": now})] * (event.kind == "transport.up" or was != now)]
 
 
-AFTER.append(hearing)
-
-
 def mailboxes(state: State) -> list[str]:
-    return sorted(
-        f"{s.id}@ccu" if isinstance(s, Lane) else f"{s.lane}@{s.mail}"
-        for s in state.subjects.values()
-        if isinstance(s, Lane) or isinstance(s, Ask) and s.open and s.mail
-    )
+    lanes = (f"{ln.id}@ccu" for ln in state.of(Lane))
+    return sorted([*lanes, *(f"{a.lane}@{a.mail}" for a in state.live(Ask) if a.mail)])
 
 
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -207,7 +196,7 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
     return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
 
-AFTER.append(reading)
+AFTER.extend([hearing, reading])
 
 
 @on("cci.unread")

@@ -14,7 +14,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
-from . import doc, reduce
+from . import doc, pi, reduce
 from .effects import HOME, executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
@@ -243,11 +243,7 @@ def push_guard(home: Path | None = None, prior: str = "") -> str:
     if home is not None:
         path = home.resolve() / "pre-push"
         if not (path.is_file() and os.access(path, os.R_OK | os.X_OK) and path.read_bytes() == PRE_PUSH.encode()):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f".{path.name}.{os.getpid()}")
-            tmp.write_text(PRE_PUSH)
-            tmp.chmod(0o755)
-            tmp.replace(path)
+            pi.write_atomic(path, PRE_PUSH, mode=0o755)
         cmd = shlex.quote(str(path))
     quoted = "'" + cmd.replace("'", r"'\''") + "'"
     return f"{prior.strip()} 'hook.ccu-history.event'='pre-push' 'hook.ccu-history.command'={quoted}".strip()

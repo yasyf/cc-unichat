@@ -13,19 +13,15 @@ from pathlib import Path
 from typing import Any
 
 HOME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "cc-unichat"
-FLAG, LOGGED = None, {"of": "", "text": "", "drive": "", "after": 0, "before": 0, "limit": 50}
-LOG = {
-    "--kind": ("of", str),
-    "--text": ("text", str),
-    "--drive": ("drive", str),
-    "--after": ("after", int),
-    "--before": ("before", int),
-    "--limit": ("limit", int),
-}
-READS = {
-    "show": ({"--list": ("list", FLAG), "--json": ("json", FLAG), "--all": ("full", FLAG)}, 1),
-    "log": (LOG, 1),
-    "spend": ({"--json": ("json", FLAG)}, 0),
+LOGGED = {"of": "", "text": "", "drive": "", "after": 0, "before": 0, "limit": 50}
+READS: dict[str, tuple[dict[str, tuple[str, Any]], int]] = {
+    "show": ({"--list": ("list", None), "--json": ("json", None), "--all": ("full", None)}, 1),
+    "log": (
+        {"--kind": ("of", str), "--text": ("text", str), "--drive": ("drive", str)}
+        | {"--after": ("after", int), "--before": ("before", int), "--limit": ("limit", int)},
+        1,
+    ),
+    "spend": ({"--json": ("json", None)}, 0),
     "inbox": ({}, 0),
 }
 
@@ -48,34 +44,44 @@ def parsed(verb: str, argv: list[str]) -> tuple[str, dict[str, Any]] | None:
     return (args or [""])[0], opts
 
 
-def current_run() -> str | None:
-    if (p := os.environ.get("CCU_RUN_FILE")) and Path(p).is_file() and (rid := Path(p).read_text().strip()):
-        return rid
-    return os.environ.get("CCU_RUN")
+def current_run(env: Mapping[str, str] = os.environ, cwd: Path | None = None) -> str | None:
+    if p := env.get("CCU_RUN_FILE"):
+        path = Path(p) if Path(p).is_absolute() or cwd is None else cwd / p
+        if path.is_file() and (rid := path.read_text().strip()):
+            return rid
+    return env.get("CCU_RUN")
+
+
+def wire(request: Mapping[str, Any], home: Path = HOME, url: str | None = None) -> str:
+    body = json.dumps(request).encode()
+    if url:
+        posted = urllib.request.Request(f"{url.rstrip('/')}/ccu", body, {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(posted, timeout=30.0) as r:
+                return r.read().decode().strip()
+        except urllib.error.HTTPError as error:
+            if error.code != 403:
+                raise
+            return error.read().decode().strip()
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(str(home / "ccu.sock"))
+        client.sendall(body + b"\n")
+        return client.makefile().readline().strip()
+
+
+def reply(line: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not line:
+        return None, "daemon dropped the request"
+    if why := (data := json.loads(line)).get("refused") or data.get("failed"):
+        return None, str(why)
+    return data, None
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := os.environ.get("CCU_DRIVE")) else {}
-    request = json.dumps({"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}).encode()
-    if url := os.environ.get("CCU_URL"):
-        posted = urllib.request.Request(f"{url.rstrip('/')}/ccu", request, {"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(posted, timeout=30.0) as r:
-                line = r.read().decode().strip()
-        except urllib.error.HTTPError as error:
-            if error.code != 403:
-                raise
-            line = error.read().decode().strip()
-    else:
-        with socket.socket(socket.AF_UNIX) as client:
-            client.connect(str(HOME / "ccu.sock"))
-            client.sendall(request + b"\n")
-            line = client.makefile().readline().strip()
-    if not line:
-        sys.exit("Error: daemon dropped the request")
-    if why := (reply := json.loads(line)).get("refused") or reply.get("failed"):
-        sys.exit(f"Error: {why}")
-    return reply
+    req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
+    got, why = reply(wire(req, HOME, os.environ.get("CCU_URL")))
+    return got if why is None else sys.exit(f"Error: {why}")
 
 
 def brief(out: Mapping[str, Any], top: int = 10) -> str:
@@ -99,30 +105,28 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
     return "\n".join([*head, *rows, *tail, f"Meta share: {out['meta_share']:.0%}"])
 
 
-def read(verb: str, subject: str, opts: Mapping[str, Any]) -> list[str]:
+def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> list[str]:
     match verb:
-        case "show" if subject or "list" in opts or "json" in opts:
-            return [json.dumps(rpc("show", subject, **{"list": False} | {k: v for k, v in opts.items() if k != "full"}))]
+        case "show" if subject or opts.get("list") or opts.get("json"):
+            got = send("show", subject, list=bool(opts.get("list")), **({"json": True} if opts.get("json") else {}))
+            return [json.dumps(got, default=sorted)]
         case "show":
-            return [rpc("show", "", **opts)["text"]]
+            return [send("show", "", **({"full": True} if opts.get("full") else {}))["text"]]
         case "log":
-            return [json.dumps(event) for event in rpc("log", subject, **LOGGED | opts)["events"]]
+            return [json.dumps(ev, default=sorted) for ev in send("log", subject, **LOGGED | opts)["events"]]
         case "spend":
-            return [json.dumps(got) if opts else brief(got) for got in [rpc("spend", "")]]
+            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got) for got in [send("spend", "")]]
         case _:
-            return [f"{i['kind']}: {i['text']}" for i in rpc("inbox", current_run() or os.environ["CCU_RUN"])["items"]]
-
-
-def program() -> None:
-    from cc_unichat.cli import main
-
-    main()
+            who = subject or current_run() or os.environ["CCU_RUN"]
+            return [f"{i['kind']}: {i['text']}" for i in send("inbox", who)["items"]]
 
 
 def main() -> None:
     """Answer a read on its own, or hand any other command line to the full program."""
     verb, *argv = sys.argv[1:] or [""]
     if verb not in READS or (got := parsed(verb, argv)) is None:
+        from cc_unichat.cli import main as program
+
         return program()
     for line in read(verb, *got):
         print(line)

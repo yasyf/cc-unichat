@@ -294,10 +294,6 @@ def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
     }
 
 
-def holds(run: Run) -> bool:
-    return host(run) in ("remote", BOX)
-
-
 def parse_json(raw: bytes | str) -> dict[str, Any]:
     try:
         return val if isinstance(val := json.loads(raw), dict) else {}

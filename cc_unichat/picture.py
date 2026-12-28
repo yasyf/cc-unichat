@@ -36,13 +36,12 @@ CHROME_APPS = (
 )
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
 REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
-TYPES = {
-    ".js": "text/javascript",
-    ".mjs": "text/javascript",
-    ".css": "text/css",
-    ".html": "text/html",
-    ".wasm": "application/wasm",
-}
+TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".html": "text/html"}
+TYPES[".wasm"] = "application/wasm"
+CHROME_FLAGS = (
+    "--headless=new --incognito --disable-gpu --no-first-run "
+    "--hide-scrollbars --use-mock-keychain --remote-debugging-pipe"
+).split()
 PAGE = """<!doctype html>
 <html data-print><head><meta charset="utf-8"><style>
 html,body{margin:0;background:#fff}
@@ -286,17 +285,7 @@ async def capture(
     clip: Clip | None = None,
 ) -> tuple[str, bytes]:
     width, height = size
-    flags = (
-        "--headless=new",
-        "--incognito",
-        "--disable-gpu",
-        "--no-first-run",
-        "--hide-scrollbars",
-        f"--user-data-dir={profile}",
-        "--use-mock-keychain",
-        "--remote-debugging-pipe",
-        f"--window-size={width},{height}",
-    )
+    flags = (*CHROME_FLAGS, f"--user-data-dir={profile}", f"--window-size={width},{height}")
     executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()
     argv = (sys.executable, "-IS", "-c", REMAP, str(to_r), str(from_w), executable, *flags)
     unowned, closables = {to_r, to_w, from_r, from_w}, []
