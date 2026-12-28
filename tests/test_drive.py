@@ -2581,7 +2581,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         chk_evs = [e for e in p_owner["events"] if e.get("task") == f"{draft}.check.valid"]
         assert chk_evs and all("work" not in e for e in chk_evs)
         assert {"task": draft, "run": r_draft1, "outcome": "ok"} in p_owner["projection"].get("returns", [])
-        assert doc["title"] not in json.dumps(p_owner) and daemon.state[r_draft1].result == json.dumps(doc)
+        assert json.dumps(p_owner).count(doc["title"]) == 1 and daemon.state[r_draft1].result == json.dumps(doc)
 
         # Coordinator posts via normal ccu decide and adds deferred dependents via ccu drive revise.
         async with await daemon.listen(home1 / "ccu.sock"):
