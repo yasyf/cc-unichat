@@ -1,0 +1,144 @@
+name: concurrent-eval
+
+on:
+  push:
+    paths:
+      - cc_unichat/**
+      - evals/concurrent.py
+      - evals/perf.py
+      - .github/workflows/concurrent-eval.yml
+      - pyproject.toml
+      - uv.lock
+  workflow_dispatch:
+    inputs:
+      candidate_ref:
+        description: "Exact SHA or branch to measure (e.g. daemon-event-joined SHA); empty measures this workflow ref"
+        default: ""
+      scales:
+        description: "Scales to time, space-separated; 1 is 820,000 events over 24 drives"
+        default: "1"
+      arrival_hz:
+        description: "Target arriving event rate in Hz during concurrent reads"
+        default: "20"
+      duration_s:
+        description: "Warm concurrent read/write window in seconds"
+        default: "15"
+      pause_ms:
+        description: "Controlled pre-commit writer pause in ms"
+        default: "800"
+      check:
+        description: "Fail run if concurrency gate fails (validity always fails on missing/unavailable/no-overlap)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: concurrent-eval-${{ github.ref }}-${{ inputs.candidate_ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  concurrent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Install target build in an isolated venv
+        id: target
+        env:
+          CANDIDATE_REF: ${{ inputs.candidate_ref }}
+        run: |
+          WORKFLOW_SHA=$(git rev-parse HEAD)
+          if [ -n "$CANDIDATE_REF" ]; then
+            if ! git rev-parse --verify "${CANDIDATE_REF}^{commit}" >/dev/null 2>&1; then
+              git fetch --depth=1 origin "$CANDIDATE_REF"
+            fi
+            TARGET_SHA=$(git rev-parse "${CANDIDATE_REF}^{commit}")
+            TARGET_REF="$CANDIDATE_REF"
+          else
+            TARGET_SHA="$WORKFLOW_SHA"
+            TARGET_REF="${GITHUB_REF_NAME:-HEAD}"
+          fi
+          git worktree add --detach "$RUNNER_TEMP/target" "$TARGET_SHA"
+          uv venv "$RUNNER_TEMP/target-env"
+          uv pip install --python "$RUNNER_TEMP/target-env/bin/python" "$RUNNER_TEMP/target"
+          echo "workflow_sha=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          echo "workflow_pin=$WORKFLOW_SHA target_ref=$TARGET_REF target_sha=$TARGET_SHA chrome=$(command -v google-chrome || command -v chromium || echo missing)"
+
+      - name: Measure concurrent read/write performance over real serving paths
+        env:
+          SCALES: ${{ inputs.scales || '1' }}
+          ARRIVAL_HZ: ${{ inputs.arrival_hz || '20' }}
+          DURATION_S: ${{ inputs.duration_s || '15' }}
+          PAUSE_MS: ${{ inputs.pause_ms || '800' }}
+          WORKFLOW_SHA: ${{ steps.target.outputs.workflow_sha }}
+          TARGET_REF: ${{ steps.target.outputs.target_ref }}
+          TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+          ENFORCE_CHECK: ${{ github.event_name == 'workflow_dispatch' && inputs.check }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          failed=0
+          check_flag=""
+          if [ "$ENFORCE_CHECK" = "true" ]; then
+            check_flag="--check"
+          fi
+          for scale in $SCALES; do
+            fix="$RUNNER_TEMP/fix-$scale.db"
+            ap="$RUNNER_TEMP/apply-$scale.json"
+            rep="$RUNNER_TEMP/reports/concurrent-$scale.json"
+            out="$RUNNER_TEMP/concurrent-$scale.txt"
+            : > "$out"
+            rc=0
+            "$RUNNER_TEMP/target-env/bin/python" evals/concurrent.py apply-save \
+              --scale "$scale" --workdir "$RUNNER_TEMP" --out "$ap" >> "$out" 2>&1 || rc=$?
+            if [ "$rc" != 0 ]; then
+              echo "scale ${scale}x: apply-save failed (exit $rc)" >> "$out"
+              failed=1
+            fi
+            rc=0
+            "$RUNNER_TEMP/target-env/bin/python" evals/concurrent.py fixture \
+              "$fix" --scale "$scale" >> "$out" 2>&1 || rc=$?
+            if [ "$rc" = 0 ]; then
+              python3 evals/concurrent.py measure \
+                --ccu "$RUNNER_TEMP/target-env/bin/ccu" \
+                --fixture "$fix" \
+                --apply-save "$ap" \
+                --scale "$scale" \
+                --arrival-hz "$ARRIVAL_HZ" \
+                --duration-s "$DURATION_S" \
+                --pause-ms "$PAUSE_MS" \
+                --target-ref "$TARGET_REF" \
+                --target-sha "$TARGET_SHA" \
+                --workflow-sha "$WORKFLOW_SHA" \
+                --out "$rep" \
+                $check_flag >> "$out" 2>&1 || failed=1
+            else
+              echo "scale ${scale}x: fixture failed (exit $rc)" >> "$out"
+              failed=1
+            fi
+            rm -f "$fix" "$fix.meta.json"
+            cat "$out"
+            {
+              printf '### Concurrent eval (%sx)\n' "$scale"
+              printf 'Workflow pin: `%s` · Target: `%s` (`%s`)\n' "$WORKFLOW_SHA" "$TARGET_REF" "$TARGET_SHA"
+              printf '```\n%s\n```\n' "$(cat "$out")"
+              printf 'Rerun against another SHA:\n```bash\ngh workflow run concurrent-eval.yml --ref daemon-concurrent-eval -f candidate_ref=<TARGET_SHA> -f scales=%s\n```\n' "$scale"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+
+      - name: Upload concurrent eval reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: concurrent-eval-reports
+          path: ${{ runner.temp }}/reports/*.json
+          if-no-files-found: ignore
