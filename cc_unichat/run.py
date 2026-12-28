@@ -420,7 +420,7 @@ async def environment(
     is_pi = pi.is_pi(role, profile, lane_model, task_model=task_model)
     is_codex = not is_pi and codex.is_codex(task_model or profile["model"])
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if is_codex else {}
-    packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
+    plugin = ["ccu@pi" if is_pi else str(PLUGIN)] if profile.get("plugin") else []
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
         "CCU_RUN": run,
@@ -428,7 +428,7 @@ async def environment(
         "HOOKS_CCU_RUN": run,
         "HOOKS_CCN_REPOS": repos,
         "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": packs,
+        "CAPT_HOOK_PACKS": os.pathsep.join([*session["pi_packs" if is_pi else "packs"], *plugin]),
     }
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
     if is_pi:

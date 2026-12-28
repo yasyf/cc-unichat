@@ -1447,7 +1447,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
-        plugin = []
+        plugin = ["ccu@pi"] if profile.get("plugin") else []
     elif is_codex:
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
         overrides = codex_overrides(argv)
@@ -1485,7 +1485,8 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     env = await environment("run-1", role)
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
-    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*PROFILES["session"]["packs"], *plugin]
+    packs = PROFILES["session"]["pi_packs" if is_pi else "packs"]
+    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*packs, *plugin]
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
     assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == PROFILES["session"]["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"]
