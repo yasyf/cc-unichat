@@ -2104,18 +2104,24 @@ def _qualifiers_drive() -> dict:
     sim_custom = {
         "kind": "custom",
         "title": "Simulate nightly burst volume",
-        "height": 140,
+        "height": 120,
         "html": (
             '<div class="sim">'
+            '<div style="display:flex;flex-wrap:wrap;gap:6px">'
             '<button id="tier-res" class="kit-btn primary" type="button">Reserved pool</button>'
             '<button id="tier-burst" class="kit-btn" type="button">On-demand burst</button>'
+            '<button id="tier-cap" class="kit-btn" type="button">Nightly cap</button>'
+            "</div>"
             '<p id="sim-out">Reserved pool absorbs a 14,000-job spike at flat unit cost.</p>'
             "</div>"
         ),
         "code": (
             "const out = document.getElementById('sim-out');"
-            "document.getElementById('tier-res').onclick = () => { out.textContent = 'Reserved pool absorbs a 14,000-job spike at flat unit cost.'; };"
-            "document.getElementById('tier-burst').onclick = () => { out.textContent = 'On-demand burst clears the spike at $0.75 per 1,000 jobs.'; };"
+            "const btns = ['tier-res', 'tier-burst', 'tier-cap'].map((id) => document.getElementById(id));"
+            "const pick = (id, msg) => { btns.forEach((b) => b.classList.toggle('primary', b.id === id)); out.textContent = msg; };"
+            "btns[0].onclick = () => pick('tier-res', 'Reserved pool absorbs a 14,000-job spike at flat unit cost.');"
+            "btns[1].onclick = () => pick('tier-burst', 'On-demand burst clears the spike at $0.75 per 1,000 jobs.');"
+            "btns[2].onclick = () => pick('tier-cap', 'Nightly cap defers excess jobs at $0.15 per 1,000 jobs.');"
         ),
     }
     table_text_decision = {
@@ -2237,9 +2243,23 @@ def _qualifiers_drive() -> dict:
             {
                 "kind": "custom",
                 "title": "Estimate monthly restore cost",
-                "height": 110,
-                "html": '<p id="arch-out">Warm archive restores immediately with no wait.</p>',
-                "code": "",
+                "height": 96,
+                "html": (
+                    '<div class="sim">'
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px">'
+                    '<button id="arch-warm" class="kit-btn primary" type="button">Warm archive</button>'
+                    '<button id="arch-deep" class="kit-btn" type="button">Deep archive</button>'
+                    "</div>"
+                    '<p id="arch-out">Warm archive restores immediately with no wait.</p>'
+                    "</div>"
+                ),
+                "code": (
+                    "const out = document.getElementById('arch-out');"
+                    "const btns = ['arch-warm', 'arch-deep'].map((id) => document.getElementById(id));"
+                    "const pick = (id, msg) => { btns.forEach((b) => b.classList.toggle('primary', b.id === id)); out.textContent = msg; };"
+                    "btns[0].onclick = () => pick('arch-warm', 'Warm archive restores immediately with no wait.');"
+                    "btns[1].onclick = () => pick('arch-deep', 'Deep archive cuts storage 80% with a 6-hour restore.');"
+                ),
             },
             {
                 "kind": "risk",
@@ -2292,16 +2312,35 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         )
         _assert_layout_and_banner(page)
 
-        # Trial starts inside the first phone viewport (with its interactive frame visible)
+        # Trial starts inside the first viewport; first tap reveals the changed result immediately at both widths
+        vh = viewport["height"]
         trial_box = page.locator(".decision-trial").bounding_box()
         frame_box = page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()
         assert trial_box is not None and frame_box is not None
         if is_mobile:
-            assert trial_box["y"] < 700 and frame_box["y"] < 844, (
+            assert trial_box["y"] < 700 and frame_box["y"] < vh, (
                 f"Trial started too low on phone 390x844: trial={trial_box}, frame={frame_box}"
             )
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "phone-06b-qualifiers-viewport.png"), full_page=False)
+
+        frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+        assert page.evaluate("window.scrollY") == 0
+        burst_btn = frame.locator("#tier-burst")
+        burst_btn_box = burst_btn.bounding_box()
+        assert burst_btn_box is not None and 0 <= burst_btn_box["y"] and burst_btn_box["y"] + burst_btn_box["height"] <= vh, (
+            f"Trial button outside initial {label} viewport ({vh}): {burst_btn_box}"
+        )
+        burst_btn.click()
+        assert "$0.75 per 1,000 jobs" in frame.locator("#sim-out").inner_text()
+        page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        out_box = frame.locator("#sim-out").bounding_box()
+        assert out_box is not None and 0 <= out_box["y"] and out_box["y"] + out_box["height"] <= vh, (
+            f"Changed trial result outside {label} viewport ({vh}) on first tap: {out_box}"
+        )
+        assert len(store.calls) == 0
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-06c-trial-first-tap.png"), full_page=False)
 
         # Trial-before-pick order preserved, followed by card comparison and then distinct page details
         tops = [
@@ -2351,12 +2390,6 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         page_fold.locator("summary").click()
         assert page_fold.evaluate("el => el.open") and "14,000 jobs" in page_fold.inner_text()
 
-        # Interactive trial works without submitting an answer
-        frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
-        frame.locator("#tier-burst").click()
-        assert "$0.75 per 1,000 jobs" in frame.locator("#sim-out").inner_text()
-        assert len(store.calls) == 0
-
         if shot_dir:
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(shot_dir / f"{label}-06b-qualifiers.png"), full_page=True)
@@ -2370,11 +2403,28 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
             "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
             timeout=5000,
         )
+        _assert_top_and_receipt_in_view(page, vh)
         assert page.locator(".decision-lead .pb-block[data-block-kind='text']").count() == 0
         assert page.locator("#decision-content").inner_text().count("Archive retention doubled last month") == 1
-        if is_mobile:
-            trial2_frame = page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()
-            assert trial2_frame is not None and trial2_frame["y"] < 844, f"Second trial below phone viewport: {trial2_frame}"
+        frame2 = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+        for sel_name, box in (
+            ("second trial frame", page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()),
+            ("second trial control", frame2.locator("#arch-deep").bounding_box()),
+            ("second trial result", frame2.locator("#arch-out").bounding_box()),
+            ("next answer button", page.locator(".option-btn[data-option-id='opt-warm-archive']").bounding_box()),
+        ):
+            assert box is not None and 0 <= box["y"] and box["y"] + box["height"] <= vh, (
+                f"{sel_name} pushed outside {label} viewport ({vh}) with saved receipt: {box}"
+            )
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-06d-receipt-next-controls.png"), full_page=False)
+        frame2.locator("#arch-deep").click()
+        assert "80%" in frame2.locator("#arch-out").inner_text()
+        page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        out2_box = frame2.locator("#arch-out").bounding_box()
+        assert out2_box is not None and 0 <= out2_box["y"] and out2_box["y"] + out2_box["height"] <= vh, (
+            f"Second trial result outside {label} viewport ({vh}) on first tap: {out2_box}"
+        )
         assert page.locator(".option-consequence").count() == 0
         cmp2 = page.locator(".decision-comparison")
         assert "Quoted storage rates are monthly per GiB in USD" in cmp2.inner_text()

@@ -1499,7 +1499,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         trialTag.textContent = "Try the options";
         const trialNote = document.createElement("span");
         trialNote.className = "decision-trial-note";
-        trialNote.textContent = "Interactive trial — exploring here does not submit your answer";
+        trialNote.textContent = "Interactive trial — does not submit";
         trialHead.append(trialTag, trialNote);
 
         trialWrap.append(trialHead, trialFrag);
