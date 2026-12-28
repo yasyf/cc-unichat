@@ -1191,7 +1191,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not active_gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
-        repo_name = sub.repo if isinstance(sub, Task) else None
         wrun: Run | None = None
         if isinstance(sub, Task):
             if fresh and (w := sub.needs.get("work")):
