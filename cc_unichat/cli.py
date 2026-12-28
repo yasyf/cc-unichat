@@ -593,8 +593,9 @@ def check(kind: str, doc: str) -> None:
 
     Reuses the exact parser, schema and limit checks with no daemon, events, judges or Slack posts; pass `-` for stdin.
     """
-    check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
-    click.echo(json.dumps({"ok": True, "kind": kind}))
+    raw = check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
+    nums = pages.decision_numbers(raw) if kind == "page" else None
+    click.echo(json.dumps({"ok": True, "kind": kind} | ({"numbers": nums} if nums is not None else {})))
 
 
 @main.group(name="drive")

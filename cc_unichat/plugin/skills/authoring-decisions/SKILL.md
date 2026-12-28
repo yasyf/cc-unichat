@@ -5,35 +5,35 @@ description: Builds a decision card and page applet so the owner tries every opt
 
 # Authoring a decision
 
-Build card and page from one record. The page lets the owner try options safely before picking on the card's native buttons (one tap saves; never assume position).
+1. **Ground every number (first rule):** every number shown is a supplied fact or calculated from those facts in code driven by reader inputs. Between known points, show the nearest known point and say so; never infer a rate from one example. Outside the interaction, never repeat a figure that is not recomputed. Add a folded `"Where the numbers come from"` table (`Measure`, `Value`, `Source`) listing each displayed number with its input fact(s) or derivation; `lint.py`, `ccu check page`, and `ccu page` list them and refuse unsourced decision pages before posting.
 
-## The card
+One record drives card and page; owner picks on card buttons only (one tap saves; never assume position).
 
-Write the card first; the page reuses its title and labels.
+## Card
 
-- **Title:** question ending in `?`.
-- **Story first:** one `story`/`text` block, ≤40 words: what happened and why it matters.
-- **Options:** all real options, recommended first then ranked tradeoffs, no cap; labels ≤4 words, verbatim everywhere.
-- **Verdict:** `recommended` names option 1 with a one-line `reason` in `options` only; applet shows only a "Recommended" badge.
+Write first; page reuses title and labels verbatim.
+
+- **Title:** `?` question. **Story:** one `story`/`text` block, ≤40 words (what happened, why it matters).
+- **Options:** all real options, recommended first then ranked tradeoffs, no cap; labels ≤4 words. `recommended` names option 1 with one-line `reason` in `options` only; applet shows only a "Recommended" badge.
 - **Table:** option labels in card order (col 1) and differing facts.
 
-## The page and trial
+## Page and trial
 
 Order: `summary`, `glance`, one `custom` applet, `risk`, folds (no `options` or second choices table). Build for **this decision**, not a template/slideshow:
 
-- **Real trial, distinct pictures:** offer a safe local action (reorder items, vary a supported input, toggle a boundary). Show today beside each option; show each option's distinctive consequence in its own picture, including where alternatives win or fail.
-- **One truthful model:** store named facts once; derive outcome, picture, highlights, labels, narrative, and costs from them and state (no hard-coded parallel numbers/prose). Use only supported inputs; never infer a rate from one example; label assumptions and preserve bounds (`≤`), qualifiers ("about", "estimated"), and exceptions at point of use.
-- **Controls & state:** static `<button data-option="<label>">` in `html` in card order (2-3 visible, extras in one `<details>` with count; label alone). One state object: each control updates its field, redraws from whole state, and keeps prior settings. Add a control only if it visibly changes the initial picture.
-- **Layout & frame:** one `aria-live` result right after controls using `min-height` (never fixed `height` + `overflow: hidden`) so controls, picture, and verdicts stay unclipped at `390px`. Use only frame primitives (`kit.{patch,esc,prose,ring,time}`; `.kit-{btn,btn.primary,card,ring}`; `--{ink,ink-2,muted,line,panel,accent,accent-soft,good,warn,bad}`). No network, imports, or links. Draw on first run; set `data-opened-ms`.
+- **Distinct pictures:** safe local action (reorder items, vary supported input, toggle boundary). Show today beside each option and its distinctive consequence, including where alternatives win/fail.
+- **One truthful model:** store named facts once; derive outcome, picture, highlights, labels, narrative, costs from them and state. Supported inputs only; label assumptions and keep bounds (`≤`), qualifiers ("about", "estimated"), exceptions at point of use.
+- **Controls & state:** static `<button data-option="<label>">` in `html` in card order (2-3 visible, rest in `<details>` with count; label alone). One state object: each control updates its field, redraws from state, keeps prior settings; add a control only if it visibly changes initial picture.
+- **Layout & frame:** one `aria-live` result right after controls (`min-height`, never fixed `height` + `overflow: hidden`) so controls, picture, verdicts stay unclipped at `390px`. Frame primitives only (`kit.{patch,esc,prose,ring,time}`; `.kit-{btn,btn.primary,card,ring}`; `--{ink,ink-2,muted,line,panel,accent,accent-soft,good,warn,bad}`). No network/imports/links. Draw on first run; set `data-opened-ms`.
 - **No answer path:** never call `kit.{answer,answers,ask,open}`, `data-kit-answer`, or `postMessage`.
 
 ## Say each thing once
 
-Put each fact once (table for numbers, applet for behavior, `risk` for what overturns the pick) and avoid duplicate numbers in supporting blocks. Omit internal IDs, paths, and code names. While open, correct one field only with `ccu decide ASK JSON_VALUE --correct DECISION --field /blocks/1/text` (JSON Pointer), no whole-card replace; once answered, the page stays as the outcome and a new question gets a new decision.
+Put each fact once (table: numbers, applet: behavior, `risk`: what overturns pick); omit internal IDs, paths, code names. While open, fix one field via `ccu decide ASK JSON_VALUE --correct DECISION --field /blocks/1/text` (JSON Pointer), no whole-card replace; once answered, page stays and a new question gets a new decision.
 
 ## Check, then send
 
-In this skill's dir, run `pack.py` (inlines `applet/applet.{html,css,js}`) and `lint.py`:
+From skill dir (`pack.py` inlines `applet/applet.{html,css,js}`):
 
 ```bash
 python3 pack.py <dir> && python3 lint.py <dir>/card.json <dir>/page.json
@@ -43,7 +43,7 @@ ccu page <lane> "$(cat page.json)" --page page-<decision>
 ```
 
 Check phone (`390px`) and desktop before sending:
-1. Readability and usable controls on phone: legible text/pictures, unclipped verdicts/warnings beside controls; first use visibly changes the picture and keeps state.
-2. **Changed-fact check:** change an underlying fact independently of controls so the result flips; verify applet outputs and supporting blocks update (or omit duplicate numbers) with bounds, assumptions, and exceptions intact.
+1. Readable text/pictures, usable controls, unclipped verdicts/warnings; first use changes picture and keeps state.
+2. **Changed-fact check:** flip a fact independently; verify applet outputs and supporting blocks update (or omit non-recomputed figures) with bounds, assumptions, exceptions intact.
 
-[examples/receipt/](examples/receipt/) is for frame mechanics only; never copy its scenario or numbers.
+[examples/receipt/](examples/receipt/): frame mechanics only; never copy scenario/numbers.
