@@ -2123,11 +2123,19 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run([*git, "init", "-q", str(tree := box_home / "box" / "r")], check=True)
     subprocess.run([*git, "-C", str(tree), "commit", "-q", "--allow-empty", "-m", "base"], check=True)
-    script, env, rcs = sh_script.replace("/dev/shm/", f"{shm_dir}/"), os.environ | {"HOME": str(box_home)}, []
-    for work in (["true"], [*git, "commit", "-q", "--allow-empty", "-m", "change"]):
+    script, env = sh_script.replace("/dev/shm/", f"{shm_dir}/"), os.environ | {"HOME": str(box_home)}
+
+    def finish(*work: str) -> int:
         (shm_dir / "ccu-4-0.env").write_text("")
-        rcs.append(subprocess.run(["sh", "-c", script, "_", *work], env=env, capture_output=True).returncode)
-    assert rcs == [1, 0]
+        return subprocess.run(["sh", "-c", script, "_", *work], env=env, capture_output=True).returncode
+
+    commit = (*git, "commit", "-q", "--allow-empty", "-m", "change")
+    rcs = [finish("true"), finish(*commit)]
+    subprocess.run(["git", "init", "-q", "--bare", str(bare := box_home / "origin.git")], check=True)
+    subprocess.run(["git", "-C", str(tree), "remote", "add", "origin", str(bare)], check=True)
+    assert (rcs, finish(*commit)) == ([1, 1], 0)
+    pushed = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "ccu/4.0"])
+    assert pushed == subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"])
 
     cases = (
         ("implement", "openai/gpt-6.3-astra", "openai", "gpt-6.3-astra", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
