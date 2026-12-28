@@ -1087,7 +1087,7 @@ def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[st
         "reason": reason,
         "consequences": consequences,
         "tables": tables,
-        "page_url": f"/api/pages/{pg.id}" if pg else None,
+        "page_url": f"/api/pages/{pg.id}" if pg and split else None,
         "page_content_url": page_content_url,
         "card_blocks": card_blks,
         "links": _scoped_links(state, posts, card_blks),
