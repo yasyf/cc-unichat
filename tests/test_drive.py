@@ -7422,7 +7422,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
     noop_py = "import json; print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok'}))"
     _, _, _, _, nc_data = await run_box_work("bx-nocommit", noop_py)
-    assert nc_data["outcome"] == "failed" and nc_data["head"] == main2
+    assert nc_data["outcome"] == "failed" and "head" not in nc_data
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-nocommit"]).returncode != 0
 
     bh_pushed = set_box_home("pushed", clone_rel="baked")
@@ -7434,6 +7434,20 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     assert pushed_data["outcome"] == "ok" and pushed_data["head"] == pushed_sha
     assert git("-C", str(bare), "rev-parse", "refs/heads/already-pushed") == pushed_sha
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-pushed"]).returncode != 0
+
+    bh_own = set_box_home("own", clone_rel="baked")
+    wt = json.dumps(str(tmp_path / "own-wt"))
+    own_py = (
+        f"import json, subprocess; g = {json.dumps(real_git)}; "
+        f"subprocess.run([g, 'worktree', 'add', '-q', '-b', 'own', {wt}], check=True); "
+        f"subprocess.run([g, '-C', {wt}, 'commit', '-q', '--allow-empty', '-m', 'own'], check=True); "
+        f"subprocess.run([g, '-C', {wt}, 'push', '-q', 'origin', 'own'], check=True); "
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}))"
+    )
+    _, _, _, _, own_data = await run_box_work("bx-own", own_py)
+    own_sha = git("-C", str(bare), "rev-parse", "refs/heads/own")
+    assert own_sha != git("-C", str(bh_own / "baked"), "rev-parse", "HEAD")
+    assert own_data["outcome"] == "ok" and own_data["head"] == own_sha
 
     set_box_home("nocheckout")
     monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
