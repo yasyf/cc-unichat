@@ -7358,7 +7358,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
         await asyncio.Future()
 
     raw = stream.read_bytes()
-    before_exit = raw.rindex(b'{"type":"ccu.exit"')
+    before_exit = raw.rindex(b"\n", 0, raw.rindex(b'"ccu.exit"')) + 1
     for off in (0, before_exit):
         with stream.open("rb") as fh:
             ak, _, adata = await run.appended(fh, st.state[live_run(st.state, wid)], off, never)
