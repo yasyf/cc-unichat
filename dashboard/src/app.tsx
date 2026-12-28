@@ -16,6 +16,7 @@ import { useBoard, type UseBoardOptions } from "./use-board";
 
 export { Blocks, RichText, hasLinkMap, mergeLinkMaps, resolveLinkTarget, resolveSafeHref } from "./blocks";
 export { ApprovalView, DecisionBlockers, DriveContext } from "./context";
+export { FinishedWorkers, RunSteps, buildRunsUrl, buildStepsUrl, fetchFinishedRuns, fetchRunSteps } from "./run-steps";
 export { DecisionPanel, WaitingList } from "./decision";
 export { DriveHeader, DriveSwitcherMenu, type DriveSwitcherMenuProps } from "./drive-header";
 export { CUSTOM_CSP, TrialFrame, trialDocument, type TrialAssets, type TrialBlock, type TrialFrameProps } from "./trial";

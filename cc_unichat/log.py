@@ -414,6 +414,29 @@ class Log:
         q = f"select id, kind, data from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ?{hi} order by rowid"
         return self.decode_rows(_indexed(self.db, "subjects_run_finished", q, params))
 
+    def has_finished_runs(self) -> bool:
+        on, d = self._on
+        q = (
+            f"select 1 from subjects where {on}kind = 'Run' and json_valid(data)"
+            " and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null"
+            " and coalesce(json_extract(data, '$.role'), '') != 'judge' limit 1"
+        )
+        return _indexed(self.db, "subjects_run_finished", q, d).fetchone() is not None
+
+    def finished_runs_page(self, limit: int, before: tuple[float, str] | None = None) -> list[Run]:
+        on, d = self._on
+        cond = " and json_extract(data, '$.finished') <= ? and (json_extract(data, '$.finished') < ? or id < ?)" if before is not None else ""
+        params: tuple[Any, ...] = (*d, before[0], before[0], before[1], limit) if before is not None else (*d, limit)
+        q = (
+            f"select id, kind, data from subjects where {on}kind = 'Run' and json_valid(data)"
+            " and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null"
+            f" and coalesce(json_extract(data, '$.role'), '') != 'judge'{cond}"
+            " order by json_extract(data, '$.finished') desc, id desc limit ?"
+        )
+        rows = _indexed(self.db, "subjects_run_finished", q, params).fetchall()
+        decoded = self.decode_rows(rows)
+        return [s for sid, _, _ in rows if isinstance(s := decoded.get(sid), Run)]
+
     def drive_work_rows(self) -> dict[str, Subject]:
         on, d = self._on
         q = f"select id, kind, data from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' group by json_extract(data, '$.ask')"

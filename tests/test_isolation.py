@@ -1063,6 +1063,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             ("/no-such-file", None),
             ("/api/drives", None),
             ("/api/drives/drive-a", None),
+            ("/api/drives/drive-a/runs", None),
             ("/api/drives/missing", None),
             (page_url, None),
             (f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}", None),
@@ -1106,6 +1107,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         assert (await http_get(tport, "/styles.css"))[0] == 200
         assert (await http_get(tport, "/api/drives"))[0] == 200
         assert (await http_get(tport, "/api/drives/drive-a"))[0] == 200
+        assert (await http_get(tport, "/api/drives/drive-a/runs"))[0] == 200
         c_pg, h_pg, b_pg = await http_get_full(tport, page_url)
         assert c_pg == 200 and h_pg["cache-control"] == "private, max-age=31536000, immutable" and b"secret-applet" in b_pg
         assert (await http_get(tport, f"/api/pages/page-{d1}"))[0] == 200
@@ -1115,6 +1117,144 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
     finally:
         tailnet.close()
         await tailnet.wait_closed()
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_drive_runs_pagination_and_worker_steps_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
+    def make_stream(name: str, lines: Sequence[str]) -> Path:
+        p = tmp_path / f"{name}.jsonl"
+        rows = [
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": f"t-{i}", "name": "Bash", "input": {"command": f"echo {txt}"}}]}})
+            + "\n"
+            + json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t-{i}", "content": txt}]}})
+            for i, txt in enumerate(lines, 1)
+        ]
+        p.write_text("\n".join(rows) + "\n")
+        return p
+
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), now=lambda: 1_700_020_000.0, slots=PhysicalSlots())
+    da, db = drives.open("drive:a"), drives.open("drive-b")
+    da.ready = db.ready = True
+    ch = web.Web(drives)
+    try:
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Drive A work"})
+        ask_a = f"ask-{da.state.seq}"
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Drive B work"})
+        ask_b = f"ask-{db.state.seq}"
+        for dm in (da, db):
+            while dm.running:
+                await asyncio.gather(*list(dm.running), return_exceptions=True)
+
+        s_live = make_stream("live", ("live-step-1", "live-step-2"))
+        s_fin = make_stream("fin", ("fin-step-1",))
+        s_b = make_stream("other", ("other-drive-secret",))
+        t_a = Task(id="task-a", wait=None, ask=ask_a, lane="lane-a", brief="Verify synthetic cache", title="Verify synthetic cache")
+        _persist_subjects(
+            store,
+            "drive:a",
+            t_a,
+            Run(id="run-live", wait=OWNER, role="implement", about="task-a", lane="lane-a", model="sonnet", started=1_700_019_900.0, title="Live worker", stream=str(s_live)),
+            Run(id="run-judge", wait=None, role="judge", about=ask_a, lane="lane-a", outcome="ok", finished=1_700_019_800.0, title="Internal judge"),
+            Run(id="run-f3", wait=None, role="builder", about="task-a", lane="lane-a", model="sonnet", outcome="ok", started=1_700_018_000.0, finished=1_700_019_000.0, title="Newest finished", stream=str(s_fin)),
+            Run(id="run-f2", wait=None, role="review", about="task-a", lane="lane-a", model="sonnet", outcome="failed", started=1_700_017_000.0, finished=1_700_018_000.0, title="Tied finished B"),
+            Run(id="run-f1", wait=None, role="builder", about="task-a", lane="lane-a", model="sonnet", outcome="ok", started=1_700_016_000.0, finished=1_700_018_000.0),
+            Run(id="run-f0", wait=None, role="builder", about="task-a", lane="lane-a", model="sonnet", outcome="ok", started=1_700_000_000.0, finished=1_700_000_500.0, title="Older day run"),
+        )
+        _persist_subjects(
+            store,
+            "drive-b",
+            Run(id="run-b-fin", wait=None, role="builder", about=ask_b, lane="lane-b", outcome="ok", finished=1_700_019_500.0, title="Foreign finished", stream=str(s_b)),
+        )
+        # Inert archive with an old finished worker should advertise has_finished_runs and remain readable.
+        arc_ask = Ask(id="archive-c", wait=None, words="Archived", source="C3/1.0", lane="lane-c", title="Archived drive", title_digest="manual")
+        arc_run = Run(id="run-arc", wait=None, role="builder", about="archive-c", lane="lane-c", outcome="ok", finished=1_699_000_000.0, title="Archived worker", stream=str(s_fin))
+        store.of("archive-c").persist(State(), State({s.id: s for s in (arc_ask, arc_run)}, 5), {})
+        store.db.execute("insert or replace into state values('archive-c', 'inert', '1')")
+
+        [url] = await ch.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+        sql_log: list[str] = []
+        opened: list[str] = []
+        assert ch._ro_store is not None and ch._loop is not None
+        orig_of = ch._ro_store.of
+        monkeypatch.setattr(ch._ro_store, "of", lambda did: (opened.append(did), orig_of(did))[1])
+        done = threading.Event()
+        ch._loop.call_soon_threadsafe(lambda: (ch._ro_store.db.set_trace_callback(sql_log.append), done.set()))
+        assert await asyncio.to_thread(done.wait, 5.0)
+
+        det_a = json.loads((await http_get(port, "/api/drives/drive%3Aa"))[1])
+        assert det_a["has_finished_runs"] is True
+        assert all(set(r) == {"id", "title", "about", "role", "model", "started"} for r in det_a["running"])
+        det_arc = json.loads((await http_get(port, "/api/drives/archive-c"))[1])
+        assert det_arc["has_finished_runs"] is True
+
+        # Paginate finished runs (limit=2) across tied timestamps while a newer run finishes mid-pagination.
+        sql_log.clear()
+        opened.clear()
+        c1, h1, b1 = await http_get_full(port, "/api/drives/drive%3Aa/runs?limit=2")
+        assert c1 == 200 and h1["cache-control"] == "no-store" and h1["x-content-type-options"] == "nosniff"
+        assert set(opened) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        p1 = json.loads(b1)
+        assert [r["id"] for r in p1["runs"]] == ["run-f3", "run-f2"]
+        assert p1["runs"][0]["has_steps"] is True and p1["runs"][1]["has_steps"] is False
+        assert p1["next_before"] == "1700018000.0:run-f2"
+
+        # Insert a newer finished run before requesting page 2: stable before cursor must not duplicate or skip tied run-f1.
+        _persist_subjects(
+            store,
+            "drive:a",
+            Run(id="run-f4", wait=None, role="builder", about="task-a", lane="lane-a", outcome="ok", finished=1_700_019_950.0, title="Arrived later"),
+        )
+        c2, _, b2 = await http_get_full(port, f"/api/drives/drive%3Aa/runs?limit=2&before={quote(p1['next_before'], safe='')}")
+        assert c2 == 200
+        p2 = json.loads(b2)
+        assert [r["id"] for r in p2["runs"]] == ["run-f1", "run-f0"]
+        assert p2["runs"][0]["title"] == "Verify synthetic cache"
+        assert p2["next_before"] is None
+
+        # Archived drive readable; invalid cursors/limits return 400 no-store; unknown drive 404.
+        c_arc, h_arc, b_arc = await http_get_full(port, "/api/drives/archive-c/runs")
+        assert c_arc == 200 and h_arc["cache-control"] == "no-store"
+        assert [r["id"] for r in json.loads(b_arc)["runs"]] == ["run-arc"]
+        for bad in (
+            "/api/drives/drive%3Aa/runs?before=not-a-cursor",
+            "/api/drives/drive%3Aa/runs?before=nan:run-1",
+            "/api/drives/drive%3Aa/runs?limit=0",
+            "/api/drives/drive%3Aa/runs?limit=abc",
+        ):
+            cb, hb, _ = await http_get_full(port, bad)
+            assert cb == 400 and hb["cache-control"] == "no-store", bad
+        assert (await http_get_full(port, "/api/drives/missing/runs"))[0] == 404
+
+        # Signed /api/run/:id/steps scoped by drive works for both running and finished workers; blocks unsigned/cross-drive/bad after.
+        tok = {"X-CCU-Token": ch.token}
+        assert (await http_get(port, "/api/run/run-live/steps?drive=drive%3Aa"))[0] == 403
+        assert (await http_get(port, "/api/run/run-live/steps", tok))[0] == 400
+        assert (await http_get(port, "/api/run/run-live/steps?drive=drive%3Aa&after=bad", tok))[0] == 400
+        assert (await http_get(port, "/api/run/run-b-fin/steps?drive=drive%3Aa", tok))[0] == 404
+
+        c_sl, _, b_sl = await http_get_full(port, "/api/run/run-live/steps?drive=drive%3Aa&after=0", tok)
+        assert c_sl == 200 and [s["output"] for s in json.loads(b_sl)["steps"]] == ["live-step-1", "live-step-2"]
+        c_sf, _, b_sf = await http_get_full(port, "/api/run/run-f3/steps?drive=drive%3Aa&after=0", tok)
+        assert c_sf == 200 and [s["output"] for s in json.loads(b_sf)["steps"]] == ["fin-step-1"]
+        c_sa, _, b_sa = await http_get_full(port, "/api/run/run-arc/steps?drive=archive-c&after=0", tok)
+        assert c_sa == 200 and [s["output"] for s in json.loads(b_sa)["steps"]] == ["fin-step-1"]
+    finally:
         await ch.close()
         for d in drives.daemons.values():
             if d.timer is not None:
