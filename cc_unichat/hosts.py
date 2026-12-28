@@ -70,7 +70,7 @@ def deps(task: Task) -> tuple[str, ...]:
     return tuple(dict.fromkeys(d for d in task.after if isinstance(d, str) and d))
 
 
-def generations(state: State) -> dict[str, int]:
+def generations(state: State, tasks: Iterable[Task] | None = None) -> dict[str, int]:
     memo: dict[str, int] = {}
 
     def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
@@ -82,7 +82,7 @@ def generations(state: State) -> dict[str, int]:
         g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
         return memo.setdefault(tid, g)
 
-    return {t.id: depth(t.id) for t in state.of(Task)}
+    return {t.id: depth(t.id) for t in (state.of(Task) if tasks is None else tasks)}
 
 
 def run_fenced(state: State, run: Run) -> bool:
@@ -164,11 +164,12 @@ def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
 
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
-    stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
     live = [t for t in state.live(Task) if t.id not in busy]
-    tds = {k for lid in stopped & {t.lane for t in live} for k in teardowns(state, lid)}
+    lanes = (ln for i in {t.lane for t in live} if isinstance(ln := state.subjects.get(i), Lane))
+    stopped = {ln.id for ln in lanes if ln.stopped is not None}
+    tds = {k for lid in stopped for k in teardowns(state, lid)}
     live = [t for t in live if t.lane not in stopped or (t.ask, t.needs.get("item")) in tds]
-    waiting = [t for t in live if runnable(state, t)]
+    gens = generations(state, waiting := [t for t in live if runnable(state, t)])
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 

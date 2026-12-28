@@ -108,12 +108,20 @@ def drives(state: State) -> set[str]:
     return {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}
 
 
+def ask_drives(state: State, works: set[str], ids: Iterable[str | None]) -> dict[str | None, str | None]:
+    found: dict[str | None, str | None] = {}
+    for start in ids:
+        path, aid = [start], start
+        while aid not in found and isinstance(ask := state.subjects.get(aid or ""), Ask) and aid not in works:
+            aid = ask.parent or (getattr(state.subjects.get(ask.about), "ask", None) if ask.about else None)
+            path.append(aid)
+        hit = found[aid] if aid in found else aid if isinstance(state.subjects.get(aid or ""), Ask) else None
+        found |= dict.fromkeys(path, hit)
+    return found
+
+
 def ask_drive(state: State, works: set[str], aid: str | None) -> str | None:
-    while isinstance(ask := state.subjects.get(aid or ""), Ask):
-        if ask.id in works:
-            return ask.id
-        aid = ask.parent or (getattr(state.subjects.get(ask.about), "ask", None) if ask.about else None)
-    return None
+    return ask_drives(state, works, (aid,))[aid]
 
 
 def key_of(state: State, run: Run, works: set[str]) -> str:

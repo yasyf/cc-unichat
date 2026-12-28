@@ -1600,7 +1600,7 @@ def test_gate_run_scans_stay_flat_as_held_runs_grow(monkeypatch: pytest.MonkeyPa
 
     one = run_gate(1)
     sixteen = run_gate(15, extra_slot_held=True)
-    assert sixteen == one == (2, 1)
+    assert sixteen == one == (1, 1)
 
 
 def test_gate_mixed_pass_preserves_holds_midpass_releases_and_raises() -> None:

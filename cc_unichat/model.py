@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from types import MappingProxyType
@@ -50,6 +50,10 @@ class Subject:
     @property
     def open(self) -> bool:
         return self.wait is not None
+
+    @property
+    def working(self) -> bool:
+        return self.open
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,6 +115,10 @@ class Task(Subject):
     pick: str = ""
     after: tuple[str, ...] = ()
     priority: int = 0
+
+    @property
+    def working(self) -> bool:
+        return self.open or "pending" in self.needs
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -246,21 +254,60 @@ class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    # (seq, base, ids, subjects): this event's puts and drops changed only ids since base, so a save skips the rest.
+    trail: tuple[int, Mapping[str, Subject], Mapping[str, None], Mapping[str, Subject]] | None = field(
+        default=None, compare=False, repr=False
+    )
+    index: dict[str, Subject] | None = field(default=None, compare=False, repr=False)
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
+    @property
+    def active(self) -> Mapping[str, Subject]:
+        """The working subjects, kept current by each put and drop so a scheduling pass never reads history."""
+        if (idx := self.index) is None:
+            idx = {k: s for k, s in self.subjects.items() if s.working}
+            object.__setattr__(self, "index", idx)
+        return idx
+
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        new, act = {s.id: s for s in subjects}, dict(self.active)
+        for s in subjects:
+            if s.working:
+                act[s.id] = s
+            else:
+                act.pop(s.id, None)
+        return self.moved(MappingProxyType({**self.subjects, **new}), new, act)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        kept = MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids})
+        return self.moved(kept, ids, {k: v for k, v in self.active.items() if k not in ids})
+
+    def moved(self, subjects: Mapping[str, Subject], ids: Iterable[str], index: dict[str, Subject]) -> State:
+        seq, base, seen, at = self.trail or (self.seq, self.subjects, {}, self.subjects)
+        if seq != self.seq or at is not self.subjects:
+            base, seen = self.subjects, {}
+        seen = dict(seen)
+        for id in ids:
+            if id not in self.subjects:
+                seen.pop(id, None)
+            seen[id] = None
+        return replace(self, subjects=subjects, trail=(self.seq, base, seen, subjects), index=index)
+
+    def changed(self, before: State) -> Mapping[str, None] | None:
+        """Ids whose subjects may differ from before's, or None when puts and drops did not lead here from it."""
+        t = self.trail
+        return t[2] if t is not None and t[1] is before.subjects and t[3] is self.subjects else None
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))
 
+    def working[S: Subject](self, cls: type[S]) -> Iterator[S]:
+        return (s for s in self.active.values() if isinstance(s, cls))
+
     def live[S: Subject](self, cls: type[S]) -> Iterator[S]:
-        return (s for s in self.of(cls) if s.open)
+        return (s for s in self.working(cls) if s.open)
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
