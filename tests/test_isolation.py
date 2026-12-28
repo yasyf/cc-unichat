@@ -2156,8 +2156,9 @@ async def test_drive_detail_spend_reports_today_all_time_timezone_zero_without_h
         older_2 = Run(id="run-old-2", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=5.5, started=day2_late_est - 60, finished=day2_late_est)
         today_done = Run(id="run-tod-1", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="ok", dollars=1.25, started=day3_noon - 120, finished=day3_noon - 30)
         today_live = Run(id="run-tod-2", wait=Wait(deadline=day3_noon + 600), role="builder", about=ask_a, lane="lane-a", dollars=0.75, started=day3_noon - 10)
-        held_run = Run(id="run-held-1", wait=until(BUDGET), role="builder", about=ask_a, lane="lane-a", dollars=9.99, held={"run": "run-held-1"})
-        _persist_subjects(store, "drive-a", older_1, older_2, today_done, today_live, held_run)
+        held_run = Run(id="run-held-1", wait=until("hold-box"), role="builder", about=ask_a, lane="lane-a", dollars=9.99, held={"run": "run-held-1", "role": "builder", "about": ask_a})
+        box_hold = Hold(id="hold-box", wait=Wait(deadline=day4_noon + 3600), why="quota")
+        _persist_subjects(store, "drive-a", older_1, older_2, today_done, today_live, held_run, box_hold)
         da.state = store.load("drive-a")
         # Late usage on an older finished run with $0 recorded updates all-time without entering today.
         late_old = Run(id="run-old-late", wait=None, role="builder", about=ask_a, lane="lane-a", outcome="lost", dollars=0.0, started=day1_early - 30, finished=day1_early)
