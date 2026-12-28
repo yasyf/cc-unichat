@@ -470,6 +470,8 @@ def target_lane(subjects: Mapping[str, Subject], subject: str) -> tuple[Lane, As
         fail(subject, "permission", f"{subject} is not a lane or ask")
     if ln.stopped is not None:
         fail(ln.id, "permission", f"{ln.id} is stopped: {ln.stopped}")
+    if ln.paused is not None:
+        fail(ln.id, "permission", f"{ln.id} is paused: {ln.paused}")
     return ln, t
 
 
@@ -682,8 +684,9 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
         if kd or dd:
             kinds = {k: v for k, v in ask.kinds.items() if k not in dd} | {k: walk(v) for k, v in kd.items()}
             ask = replace(ask, kinds=kinds)
-        if event.kind == "drive.started":
-            ask = replace(ask, **reduce.drive_mail(aid))
+        if event.kind == "drive.started" and not any(a.lane == lane.id and a.mail for a in state.live(Ask)):
+            want = {k: v for k, v in reduce.drive_mail(aid).items() if getattr(ask, k) is None}
+            ask = replace(ask, **want) if want else ask
         if ask is not state.subjects.get(aid):
             state = state.put(ask)
         for wid in dp.get("drop", ()):

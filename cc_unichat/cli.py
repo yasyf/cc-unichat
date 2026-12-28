@@ -634,6 +634,33 @@ for spec in (
 drive_group.add_command(stop_lane, name="stop")
 
 
+@drive_group.command("operator")
+@click.argument("drive")
+@click.option("--session", help="Session id to bind as this drive's operator (defaults to $CCI_SESSION_ID).")
+@click.option("--unbind", is_flag=True, help="Unbind this drive's operator session.")
+def drive_operator(drive: str, session: str | None, unbind: bool) -> None:
+    """Bind or unbind a session as DRIVE's operator."""
+    sid = None if unbind else (session or call_env().get("CCI_SESSION_ID"))
+    if not unbind and not sid:
+        raise click.UsageError("pass --session ID, set CCI_SESSION_ID, or pass --unbind")
+    send("operator.bound", drive, session=sid)
+
+
+@drive_group.command("pause")
+@click.argument("drive")
+@click.argument("why", required=False, default="paused")
+def drive_pause(drive: str, why: str) -> None:
+    """Pause DRIVE's listening and wakes until explicitly resumed."""
+    send("drive.paused", drive, why=why)
+
+
+@drive_group.command("resume")
+@click.argument("drive")
+def drive_resume(drive: str) -> None:
+    """Explicitly resume a paused DRIVE."""
+    send("drive.resumed", drive)
+
+
 @main.command()
 @click.argument("lane")
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")

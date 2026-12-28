@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .effects import HOME, Executor, Outcome
-from .model import Ask, Effect, Event, Lane, State, Subject, Wait
-from .reduce import AFTER, WAKE, Result, deliver, on, permalink, settle
+from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait
+from .reduce import AFTER, WAKE, Result, deliver, on, permalink, schedule, settle
 
 UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
@@ -135,11 +135,22 @@ def subscriber(submit: Submit, owner: str, socket: Path | None = None) -> Execut
     return subscribe
 
 
+def active_drives(state: State) -> dict[str, Ask]:
+    return {
+        f"cci:{a.mail}": a
+        for a in state.live(Ask)
+        if a.mail and a.lane and isinstance(ln := state.subjects.get(a.lane), Lane) and not (ln.stopped or ln.paused)
+    }
+
+
 def connecting(state: State, event: Event, stream: Follower) -> Result:
-    stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
     if isinstance(stream, Transport):
+        stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
         return state.put(stream), [Effect("subscribe", {"attempt": stream.attempt})]
     drive = stream.id.removeprefix("cci:")
+    if stream.id != CCU and any(a.mail == drive for a in state.of(Ask)) and stream.id not in active_drives(state):
+        return (state.drop(stream.id) if stream.id in state.subjects else state), []
+    stream = replace(stream, wait=Wait(deadline=event.at + LEASE), attempt=stream.attempt + 1)
     return state.put(stream), [Effect("cci.follow", {"drive": drive, "attempt": stream.attempt})]
 
 
@@ -150,7 +161,10 @@ WAKE[Follower] = connecting
 @on("transport.start")
 def start(state: State, event: Event) -> Result:
     id, cls = (TRANSPORT, Transport) if event.kind == "transport.start" else (event.subject, Follower)
-    return (state, []) if id in state.subjects else connecting(state, event, cls(id=id, wait=None))
+    if id in state.subjects:
+        return state, []
+    cur = active_drives(state)[id].mail_cursor if event.kind == "cci.start" and id in active_drives(state) else 0
+    return connecting(state, event, cls(id=id, wait=None, **({"cursor": cur} if cur else {})))
 
 
 @on("cci.up")
@@ -179,19 +193,39 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
 
 
 def mailboxes(state: State) -> list[str]:
-    lanes = (f"{ln.id}@ccu" for ln in state.of(Lane))
-    return sorted([*lanes, *(f"{a.lane}@{a.mail}" for a in state.live(Ask) if a.mail)])
+    lanes = (f"{ln.id}@ccu" for ln in state.of(Lane) if ln.stopped is None and ln.paused is None)
+    ops = (f"{a.operator}@{a.mail}" for a in active_drives(state).values() if a.operator and not a.operator_session)
+    return sorted([*lanes, *(f"{a.lane}@{a.mail}" for a in active_drives(state).values()), *ops])
 
 
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
     arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
-    if not (up and (arrived or len(before.subjects) != len(after.subjects))):
+    touched = after.changed(before)
+    moved_box = before.subjects is not after.subjects and (
+        touched is None
+        or any(isinstance(s, Lane | Ask) for k in touched for s in (before.subjects.get(k), after.subjects.get(k)))
+    )
+    if not (arrived or event.kind == "daemon.started" or moved_box):
         return after, effects
-    if (now := mailboxes(after)) == mailboxes(before) and not arrived:
+    active, by_mail = active_drives(after), {f"cci:{a.mail}": a for a in after.of(Ask) if a.mail}
+    stale = sorted(sid for sid in by_mail if sid not in active and isinstance(after.subjects.get(sid), Follower))
+    saves = {a.id: replace(a, operator_session=None) for a in after.of(Ask) if a.operator_session and not a.open}
+    for sid in stale:
+        if isinstance(fl := after.subjects.get(sid), Follower) and (a := by_mail[sid]).mail_cursor < fl.cursor:
+            cur = saves.get(a.id, a)
+            saves[a.id] = replace(cur, mail_cursor=max(cur.mail_cursor, fl.cursor))
+    after = after.put(*saves.values()) if saves else after
+    after = after.drop(*stale) if stale else after
+    if not up:
         return after, effects
-    for stream in sorted({f"cci:{box.partition('@')[2]}" for box in now} - after.subjects.keys()):
-        after, more = connecting(after, event, Follower(id=stream, wait=None))
+    now = mailboxes(after)
+    missing = sorted({f"cci:{box.partition('@')[2]}" for box in now} - after.subjects.keys())
+    if not (arrived or missing or stale or now != mailboxes(before)):
+        return after, effects
+    for stream in missing:
+        cur = active[stream].mail_cursor if stream in active else 0
+        after, more = connecting(after, event, Follower(id=stream, wait=None, cursor=cur))
         effects = [*effects, *more]
     return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
@@ -207,16 +241,49 @@ def unread(state: State, event: Event) -> Result:
 
 @on("cci.record")
 def cci_record(state: State, event: Event) -> Result:
-    if not isinstance(stream := state.subjects.get(event.subject), Follower):
-        stream = Follower(id=event.subject, wait=None)
-    if (rec_seq := int(event.data["seq"])) <= stream.cursor:
+    box, rec_seq = f"@{event.subject.removeprefix('cci:')}", int(event.data["seq"])
+    to = (t for t in event.data.get("to") or () if isinstance(t, str) and ("@" not in t or t.endswith(box)))
+    targets = list(dict.fromkeys(t.removesuffix(box) for t in to))
+    fl = state.subjects.get(event.subject)
+    if event.subject == CCU:
+        stream = fl if isinstance(fl, Follower) else Follower(id=CCU, wait=None)
+        if rec_seq <= stream.cursor:
+            return state, []
+        state, effects = state.put(replace(stream, cursor=rec_seq)), []
+        for target in targets:
+            if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
+                state, more = settle(deliver(state, target, event, live=True), target, event)
+                effects += more
+        return state, effects
+    if (drive := active_drives(state).get(event.subject)) is None:
         return state, []
-    state, effects = state.put(replace(stream, cursor=rec_seq)), []
-    box = f"@{event.subject.removeprefix('cci:')}"
-    for target in dict.fromkeys(t.removesuffix(box) for t in event.data.get("to") or () if isinstance(t, str)):
-        if isinstance(state.subjects.get(target), Lane):
-            state, more = settle(deliver(state, target, event, live=True), target, event)
+    if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
+        return state, []
+    stream = replace(fl, cursor=rec_seq) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None)
+    state, effects = state.put(replace(stream, cursor=rec_seq), replace(drive, mail_cursor=rec_seq)), []
+    for target in targets:
+        if target == drive.lane:
+            state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)
             effects += more
+        elif drive.operator and target == drive.operator and not drive.operator_session:
+            kind = f" ({event.data['kind']})" if event.data.get("kind") else ""
+            brief = (
+                f"Operator mail on {drive.mail} from {event.data.get('lane') or 'unknown'}{kind}: "
+                f"{event.data.get('text') or ''}"
+            )
+            task = Task(
+                id=f"task-{event.seq}.operator",
+                wait=OWNER,
+                ask=drive.id,
+                lane=drive.lane,
+                brief=brief,
+                role="operator",
+                rank=state[drive.lane].rank,
+                needs={"operator_mail": rec_seq, "mail": drive.mail},
+            )
+            state, more = schedule(state.put(task), event)
+            state, settled = settle(state, drive.lane, event)
+            effects += [*more, *settled]
     return state, effects
 
 

@@ -22,10 +22,11 @@ from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
 STARTING = "daemon is starting up; try again shortly"
+DRIVE_OPS = frozenset({"operator.bound", "drive.paused", "drive.resumed"})
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
     "lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
-)
+) | DRIVE_OPS
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 RETIRED = ("canvas", "rewrite")
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -45,6 +46,8 @@ def prepare(
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
+    if kind in DRIVE_OPS and (not local or (isinstance(run, Run) and run.role != "operator")):
+        return f"{kind} requires a local operator session"
     if kind in ("task.stopped", "lane.stopped", "task.updated"):
         t = subjects.get(subject)
         if kind == "task.stopped" and not isinstance(t, Task):
@@ -260,6 +263,12 @@ class Daemon:
                 for id in ids:
                     if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
                         task.cancel()
+        if gone := {
+            id.removeprefix("cci:")
+            for id in (self.state.changed(before) or ())
+            if id.startswith("cci:") and id not in self.state.subjects
+        }:
+            self.drop({eid for eid, e in self.log.pending("cci.follow") if e.data.get("drive") in gone})
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -295,6 +304,9 @@ class Daemon:
         if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
             self.log.drop(id)
             return
+        if effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects:
+            self.log.drop(id)
+            return
         tok = runner.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
         cur = runner.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
         try:
@@ -305,6 +317,8 @@ class Daemon:
                 outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
+                return
+            if effect.kind == "cci.follow" and f"cci:{effect.data['drive']}" not in self.state.subjects:
                 return
             raise
         except Exception as error:
@@ -374,7 +388,14 @@ class Daemon:
         follow = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         state = self.submit("daemon.started", "daemon", {"following": follow} | {k: v for k, v in extra.items() if v})
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
-        self.drop({id for id, e in pending if e.kind in RETIRED or (e.kind == "run.stop" and e.data["run"] in runs)})
+        stale = {
+            id
+            for id, e in pending
+            if e.kind in RETIRED
+            or (e.kind == "run.stop" and e.data["run"] in runs)
+            or (e.kind == "cci.follow" and f"cci:{e.data['drive']}" not in state.subjects)
+        }
+        self.drop(stale)
         return state
 
     async def listen(self, socket: Path) -> asyncio.Server:
@@ -428,6 +449,10 @@ class Daemon:
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
             subject, data = normalize_change(subject, data)
+        if ev_kind in DRIVE_OPS:
+            if (drv := reduce.drive_named(self.state.subjects, subject)) is None:
+                return {"refused": f"{subject} names no drive"}
+            subject = drv.id
         if ev_kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}

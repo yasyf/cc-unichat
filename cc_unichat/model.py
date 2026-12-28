@@ -68,6 +68,7 @@ class Lane(Subject):
     briefed: int = 0
     curated: float = 0.0
     parent: str | None = None
+    paused: str | None = None
     stopped: str | None = None
     stopped_at: float | None = None
     cleanup_owner: str | None = None
@@ -93,6 +94,8 @@ class Ask(Subject):
     kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     mail: str | None = None
     operator: str | None = None
+    operator_session: str | None = None
+    mail_cursor: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

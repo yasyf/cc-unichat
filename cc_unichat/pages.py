@@ -866,7 +866,7 @@ def stranded_targets(state: State) -> dict[str, tuple[Ask, str, list[str], bool]
     live = [
         a for a in state.live(Ask) if not a.deleted and a.lane in state.subjects and answered_card(state, a) is None
     ]
-    live = sorted((a for a in live if not reduce.lane_stopped(state, a.lane)), key=lambda a: (seq(a.id), a.id))
+    live = sorted((a for a in live if not reduce.lane_inactive(state, a.lane)), key=lambda a: (seq(a.id), a.id))
     goals, recs = {a.id: context.deliverable_of(a) for a in live}, open_record_lanes(state)
     has_goal = {a.lane for a in live if goals[a.id]}
     failed_asks = {

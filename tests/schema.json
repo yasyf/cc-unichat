@@ -98,11 +98,19 @@
       "default": true,
       "type": "str | None"
     },
+    "mail_cursor": {
+      "default": true,
+      "type": "int"
+    },
     "misses": {
       "default": true,
       "type": "int"
     },
     "operator": {
+      "default": true,
+      "type": "str | None"
+    },
+    "operator_session": {
       "default": true,
       "type": "str | None"
     },
@@ -771,6 +779,10 @@
       "type": "str | None"
     },
     "parent": {
+      "default": true,
+      "type": "str | None"
+    },
+    "paused": {
       "default": true,
       "type": "str | None"
     },

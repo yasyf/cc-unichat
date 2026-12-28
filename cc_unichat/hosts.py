@@ -167,8 +167,9 @@ def queued(state: State) -> list[Task]:
     live = [t for t in state.live(Task) if t.id not in busy]
     lanes = (ln for i in {t.lane for t in live} if isinstance(ln := state.subjects.get(i), Lane))
     stopped = {ln.id for ln in lanes if ln.stopped is not None}
+    paused = {ln.id for ln in lanes if ln.paused is not None}
     tds = {k for lid in stopped for k in teardowns(state, lid)}
-    live = [t for t in live if t.lane not in stopped or (t.ask, t.needs.get("item")) in tds]
+    live = [t for t in live if t.lane not in paused and (t.lane not in stopped or (t.ask, t.needs.get("item")) in tds)]
     gens = generations(state, waiting := [t for t in live if runnable(state, t)])
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 

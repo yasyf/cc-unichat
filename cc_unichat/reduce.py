@@ -196,13 +196,24 @@ def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
         case Ask(mail=str()):
             return sub
         case Ask(parent=up, about=about, lane=lane):
-            return drive_of(subjects, up or getattr(subjects.get(about or ""), "ask", None) or lane)
-        case Task(ask=up) | Decision(ask=up) | Run(about=up):
+            for cand in (up, getattr(subjects.get(about or ""), "ask", None), lane):
+                if cand and (found := drive_of(subjects, cand)) is not None:
+                    return found
+        case Decision(ask=up, lane=lane):
+            return drive_of(subjects, up or lane)
+        case Task(ask=up) | Run(about=up):
             return drive_of(subjects, up)
         case Lane(id=lane):
             drives = (a for a in subjects.values() if isinstance(a, Ask) and a.lane == lane and a.mail)
             return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
     return None
+
+
+def drive_named(subjects: Mapping[str, Subject], ref: str) -> Ask | None:
+    if (found := drive_of(subjects, ref)) is not None:
+        return found
+    drives = (a for a in subjects.values() if isinstance(a, Ask) and a.mail == ref)
+    return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
 
 
 def drive_mail(ask_id: str) -> dict[str, str]:
@@ -229,6 +240,10 @@ def lane_of_run(state: State, run: Run) -> str | None:
 
 def lane_stopped(state: State, id: str | None) -> bool:
     return bool(id and isinstance(ln := state.subjects.get(id), Lane) and ln.stopped is not None)
+
+
+def lane_inactive(state: State, id: str | None) -> bool:
+    return bool(id and isinstance(ln := state.subjects.get(id), Lane) and (ln.stopped, ln.paused) != (None, None))
 
 
 def stopped_msg(s: Mapping[str, Subject], id: str | None) -> str | None:
@@ -477,7 +492,7 @@ def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
-    if lane_stopped(state, ask.lane):
+    if lane_inactive(state, ask.lane):
         return state, []
     return settle(deliver(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id), ask.lane, event)
 
@@ -582,7 +597,7 @@ def unanswered(state: State, post: Post) -> list[Ask]:
 
 def settle(state: State, lane_id: str, event: Event) -> Result:
     """Wake the lane if it has news, then wait each ask on what is open under it, or on the owner once nothing is."""
-    if lane_stopped(state, lane_id):
+    if lane_inactive(state, lane_id):
         return state, []
     asks, effects, lane = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], [], state[lane_id]
     if lane.run is None and lane.pending:
@@ -800,7 +815,7 @@ def flush_pending(state: State, event: Event, work: Task, outcome: str = "ok", w
 
 def schedule(state: State, event: Event) -> Result:
     effects: list[Effect] = []
-    for w in [t for t in state.working(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
+    for w in [t for t in state.working(Task) if "pending" in t.needs and not lane_inactive(state, t.lane)]:
         state, more = flush_pending(state, event, w)
         effects += more
     state, _ = sync_waits(state)
@@ -1409,6 +1424,65 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
 
 RULES["tell"] = tell_refusal
 HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(r := s[e.subject], read=max(r.read, e.data["read"]))), [])
+
+
+def operator_bound_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if (drv := drive_named(subjects, subject)) is None or not (drv.mail and drv.operator):
+        return f"{subject} names no drive"
+    if (session := data.get("session")) in (None, ""):
+        return None
+    if not isinstance(session, str) or not (sid := session.strip()):
+        return "session must be a non-empty string or null"
+    if not drv.open:
+        return f"{drv.id} is closed"
+    if why := stopped_msg(subjects, drv.lane):
+        return why
+    if drv.lane and isinstance(ln := subjects.get(drv.lane), Lane) and ln.paused is not None:
+        return f"{drv.lane} is paused: {ln.paused}"
+    other = next(
+        (
+            a.id
+            for a in subjects.values()
+            if isinstance(a, Ask) and a.open and a.id != drv.id and a.operator_session == sid
+        ),
+        None,
+    )
+    return f"session {sid!r} is already bound to {other}" if other else None
+
+
+def drive_pause_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if (drv := drive_named(subjects, subject)) is None or not drv.lane or not isinstance(subjects.get(drv.lane), Lane):
+        return f"{subject} names no drive"
+    return f"{drv.id} is closed" if not drv.open else stopped_msg(subjects, drv.lane)
+
+
+RULES |= {"operator.bound": operator_bound_rule, "drive.paused": drive_pause_rule, "drive.resumed": drive_pause_rule}
+
+
+@on("operator.bound")
+def bind_operator(state: State, event: Event) -> Result:
+    drv = drive_named(state.subjects, event.subject)
+    session = (s.strip() or None) if isinstance(s := event.data.get("session"), str) else None
+    return (state if drv.operator_session == session else state.put(replace(drv, operator_session=session))), []
+
+
+@on("drive.paused")
+def pause_drive(state: State, event: Event) -> Result:
+    drv = drive_named(state.subjects, event.subject)
+    ln, why = state[drv.lane], (s.strip() if isinstance(s := event.data.get("why"), str) else "") or "paused"
+    updates: list[Subject] = [replace(ln, paused=why)] if ln.paused is None else []
+    updates += [replace(drv, operator_session=None)] if drv.operator_session is not None else []
+    return (state.put(*updates) if updates else state), []
+
+
+@on("drive.resumed")
+def resume_drive(state: State, event: Event) -> Result:
+    drv = drive_named(state.subjects, event.subject)
+    if (ln := state[drv.lane]).paused is None:
+        return state, []
+    state, more = schedule(state.put(replace(ln, paused=None)), event)
+    state, settled = settle(state, ln.id, event)
+    return state, [*more, *settled]
 
 
 @on("lane.asked")

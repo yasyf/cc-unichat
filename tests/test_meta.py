@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cc_unichat import meta, pages
+from cc_unichat import effects, log, meta, pages
+from cc_unichat.daemon import Daemon
 from cc_unichat.hosts import META
+from cc_unichat.intake import Follower, mailboxes
+from cc_unichat.log import Log
 from cc_unichat.meta import Defect
 from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -159,7 +166,7 @@ def test_a_drive_mails_its_own_operator_in_its_own_namespace_and_hears_the_reply
     story("cci.start", "cci:ccu")
     assert story("cci.up", "cci:ccu", attempt=1) == [
         Effect("cci.follow", {"drive": mail, "attempt": 1}),
-        Effect("cci.reads", {"lanes": ["lane-a@ccu", f"lane-a@{mail}", "lane-meta@ccu"]}),
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", f"lane-a@{mail}", "lane-meta@ccu", f"operator@{mail}"]}),
     ]
     story("cci.record", f"cci:{mail}", kind="report", lane="operator", text="ack", seq=1, to=[f"lane-a@{mail}"])
     assert story.state[coordinator].inbox[-1] == story.state.seq
@@ -313,3 +320,265 @@ def test_tallied_skips_empty_put_so_no_op_status_shown_skips_idle_scan(monkeypat
     monkeypatch.setattr(pages, "stranded_targets", lambda _: pytest.fail("idle scan ran"))
     story("status.shown", "https://acme.slack.com/archives/C1/p1", text="Reading your message")
     assert story.state.subjects is before
+
+
+@pytest.mark.anyio
+async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    reads: list[list[str]] = []
+    followed: list[tuple[str, int]] = []
+    tells: list[Effect] = []
+    starts: list[Effect] = []
+    streams: dict[str, list[dict[str, Any]]] = {}
+    live_follows: dict[str, asyncio.Event] = {}
+    cur_daemon: list[Daemon] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def fake_reads(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        reads.append(list(effect.data["lanes"]))
+        return "cci.read", "cci:ccu", {}
+
+    async def fake_start(id: str, effect: Effect, state: State) -> None:
+        starts.append(effect)
+        return None
+
+    async def fake_follow(id: str, effect: Effect, state: State) -> None:
+        drv = effect.data["drive"]
+        fl = state.subjects.get(f"cci:{drv}")
+        since = fl.cursor if isinstance(fl, Follower) else 0
+        followed.append((drv, since))
+        cur_daemon[0].submit("cci.up", f"cci:{drv}", {"attempt": effect.data["attempt"]})
+        for rec in list(streams.get(drv, ())):
+            cur_daemon[0].submit("cci.record", f"cci:{drv}", rec)
+        gate = live_follows.setdefault(drv, asyncio.Event())
+        try:
+            await gate.wait()
+        finally:
+            if live_follows.get(drv) is gate:
+                live_follows.pop(drv, None)
+
+    async def fake_tell(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        tells.append(effect)
+        d = effect.data
+        box = d["mail"]
+        seq_n = len(streams.setdefault(box, [])) + 1
+        rec = {
+            "kind": d.get("kind", "report"),
+            "lane": d["lane"],
+            "text": d["text"],
+            "seq": seq_n,
+            "to": [d.get("to") or d["operator"]],
+        }
+        streams[box].append(rec)
+        if box in live_follows and f"cci:{box}" in cur_daemon[0].state.subjects:
+            cur_daemon[0].submit("cci.record", f"cci:{box}", rec)
+        return "operator.told", d["about"], {}
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {
+        "cci.follow": fake_follow,
+        "cci.reads": fake_reads,
+        "operator.tell": fake_tell,
+        "run.start": fake_start,
+    }
+
+    async def open_daemon(path: Path) -> Daemon:
+        d = Daemon(Log(path), execs, now=lambda: 200.0)
+        cur_daemon[:] = [d]
+        d.started()
+        d.resume()
+        return d
+
+    async def close_daemon(d: Daemon) -> None:
+        for ev in list(live_follows.values()):
+            ev.set()
+        if d.timer:
+            d.timer.cancel()
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        live_follows.clear()
+        d.log.db.close()
+
+    async def settle_io() -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    # 1. Two open drives + two plans in lane-a; second plan gets no mail/operator and tells stay on main ask.
+    d1 = await open_daemon(db)
+    try:
+        d1.submit("budget.configured", BUDGET, DEFAULT)
+        d1.submit("cci.start", "cci:ccu", {})
+        await settle_io()
+        d1.submit("owner.said", "C1/1.0", {"text": "main a", "channel": "C1"})
+        ask_a = f"ask-{d1.state.seq}"
+        d1.submit("judge.answered", ask_a, {"question": "route", "lane": "lane-a", "channel": "C1"})
+        coord_a = d1.state["lane-a"].run
+        assert coord_a is not None
+        r1 = d1.answer({"kind": "drive.started", "subject": ask_a, "data": {"drive": DRIVE}})
+        assert "seq" in r1
+        mail_a = f"ccu-{ask_a}"
+        assert (d1.state[ask_a].mail, d1.state[ask_a].operator) == (mail_a, "operator")
+        w1_run = next(r.id for r in d1.state.live(Run) if r.about == r1["tasks"]["w"])
+        d1.submit("run.ended", w1_run, {"outcome": "ok"})
+
+        # Second plan in lane-a must NOT overwrite or steal lane-a's mailbox.
+        p2 = d1.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"text": "plan two"}})
+        ask_a2 = p2["id"]
+        d2_spec = {"deliverable": "plan two", "items": [{"id": "w2", "worker": "builder", "brief": "two"}]}
+        r2 = d1.answer({"kind": "drive.started", "subject": ask_a2, "data": {"drive": d2_spec}})
+        assert "seq" in r2
+        assert (d1.state[ask_a2].mail, d1.state[ask_a2].operator) == (None, None)
+        w2_run = next(r.id for r in d1.state.live(Run) if r.about == r2["tasks"]["w2"])
+
+        # Second open drive on lane-b.
+        d1.submit("owner.said", "C2/1.0", {"text": "main b", "channel": "C2"})
+        ask_b = f"ask-{d1.state.seq}"
+        d1.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-b", "channel": "C2"})
+        coord_b = d1.state["lane-b"].run
+        assert coord_b is not None
+        assert "seq" in d1.answer({"kind": "drive.started", "subject": ask_b, "data": {"drive": DRIVE}})
+        mail_b = f"ccu-{ask_b}"
+        await settle_io()
+
+        # Both drives announced separately; no cross-drive operator@ccu listener.
+        assert f"operator@{mail_a}" in reads[-1] and f"operator@{mail_b}" in reads[-1]
+        assert f"lane-a@ccu-{ask_a2}" not in reads[-1] and "operator@ccu" not in reads[-1]
+
+        # 2. Bind Drive A as operator by drive name; refuse cross-drive reuse of same session.
+        assert "seq" in d1.answer({"kind": "operator.bound", "subject": "lane-a", "data": {"session": "sess-a"}})
+        assert "already bound" in d1.answer(
+            {"kind": "operator.bound", "subject": mail_b, "data": {"session": "sess-a"}}
+        )["refused"]
+        await settle_io()
+        assert f"operator@{mail_a}" not in reads[-1] and f"lane-a@{mail_a}" in reads[-1]
+        assert f"operator@{mail_b}" in reads[-1]
+
+        # 3. Tells from lane-a coordinator & plan-2 worker both reach ask_a's mailbox; bound Drive A does not wake.
+        starts.clear()
+        assert "seq" in d1.answer(
+            {"kind": "tell", "subject": coord_a, "data": {"run": coord_a, "text": "coord ping", "operator": True}}
+        )
+        assert "seq" in d1.answer(
+            {"kind": "tell", "subject": w2_run, "data": {"run": w2_run, "text": "plan2 ping", "operator": True}},
+            local=False,
+        )
+        await settle_io()
+        assert all(e.data["mail"] == mail_a and e.data["operator"] == f"operator@{mail_a}" for e in tells[-2:])
+        assert not [e for e in starts if e.data["role"] == "operator"]
+
+        # Unbound Drive B wakes its operator role via normal lane work.
+        assert "seq" in d1.answer(
+            {"kind": "tell", "subject": coord_b, "data": {"run": coord_b, "text": "need release", "operator": True}}
+        )
+        await settle_io()
+        op_b = [e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-b"]
+        assert len(op_b) == 1
+        assert d1.state[op_b[0].data["about"]].ask == ask_b and d1.state[ask_b].mail_cursor == 1
+        assert not [e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-a"]
+
+        # Cross-drive & global operator records are ignored.
+        d1.submit("cci.record", "cci:ccu", {"seq": 1, "lane": "x", "text": "bad", "to": ["operator@ccu"]})
+        d1.submit("cci.record", f"cci:{mail_b}", {"seq": 99, "lane": "x", "text": "bad", "to": [f"operator@{mail_a}"]})
+        assert len([e for e in starts if e.data["role"] == "operator"]) == 1
+    finally:
+        await close_daemon(d1)
+
+    # 4. Reopen without repeated delivery; two-plan tells in lane-a still reach main ask_a.
+    starts.clear()
+    tells.clear()
+    followed.clear()
+    d2 = await open_daemon(db)
+    try:
+        await settle_io()
+        # Inert transport replayed existing stream records on reconnect, but cursor deduplicated them.
+        assert (mail_b, 99) in followed
+        assert not [e for e in starts if e.data["role"] == "operator"]
+        assert d2.state[ask_a].operator_session == "sess-a"
+        assert (d2.state[ask_a2].mail, d2.state[ask_a2].operator) == (None, None)
+        assert "seq" in d2.answer(
+            {"kind": "tell", "subject": w2_run, "data": {"run": w2_run, "text": "after restart", "operator": True}},
+            local=False,
+        )
+        await settle_io()
+        assert tells[-1].data["mail"] == mail_a and tells[-1].data["operator"] == f"operator@{mail_a}"
+        assert not [e for e in starts if e.data["role"] == "operator"]
+
+        # 5. Pause Drive B: follower dropped, no listening or wakes before explicit resume (including across reopen).
+        assert "seq" in d2.answer({"kind": "drive.paused", "subject": mail_b, "data": {"why": "holding"}})
+        await settle_io()
+        assert f"cci:{mail_b}" not in d2.state.subjects
+        assert not any(e.data.get("drive") == mail_b for _, e in d2.log.pending("cci.follow"))
+        assert not any(mail_b in box or box == "lane-b@ccu" for box in mailboxes(d2.state))
+        assert "paused" in d2.answer(
+            {"kind": "operator.bound", "subject": "lane-b", "data": {"session": "sess-b"}}
+        )["refused"]
+        d2.submit("cci.start", f"cci:{mail_b}", {})
+        d2.submit("cci.record", f"cci:{mail_b}", {"seq": 100, "lane": "lane-b", "text": "ignored", "to": ["operator"]})
+        assert f"cci:{mail_b}" not in d2.state.subjects and not [e for e in starts if e.data["role"] == "operator"]
+    finally:
+        await close_daemon(d2)
+
+    d2b = await open_daemon(db)
+    try:
+        await settle_io()
+        assert f"cci:{mail_b}" not in d2b.state.subjects
+        assert not [e for e in starts if e.data["role"] == "operator"]
+
+        # Explicit resume restores follower with preserved cursor; old seq ignored, new seq wakes once.
+        assert "seq" in d2b.answer({"kind": "drive.resumed", "subject": "lane-b", "data": {}})
+        await settle_io()
+        assert f"cci:{mail_b}" in d2b.state.subjects and f"operator@{mail_b}" in mailboxes(d2b.state)
+        assert not [e for e in starts if e.data["role"] == "operator"]
+        d2b.submit("cci.record", f"cci:{mail_b}", {"seq": 100, "lane": "lane-b", "text": "resumed", "to": ["operator"]})
+        await settle_io()
+        assert len([e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-b"]) == 1
+
+        # 6. Archive closed Drive A without operator activity.
+        starts.clear()
+        done_req = {"kind": "tell", "subject": coord_a, "data": {"run": coord_a, "text": "ok", "done": ask_a}}
+        assert "seq" in d2b.answer(done_req)
+        await settle_io()
+        assert not d2b.state[ask_a].open and d2b.state[ask_a].operator_session is None
+        assert f"cci:{mail_a}" not in d2b.state.subjects
+        assert not any(e.data.get("drive") == mail_a for _, e in d2b.log.pending("cci.follow"))
+        assert not any(mail_a in box for box in mailboxes(d2b.state))
+        assert not [e for e in starts if e.data["role"] == "operator"]
+        assert "closed" in d2b.answer(
+            {"kind": "operator.bound", "subject": ask_a, "data": {"session": "sess-x"}}
+        )["refused"]
+    finally:
+        await close_daemon(d2b)
+
+    # 7. Imported drive on snapshot where cci:ccu was already up gets its operator listener on open.
+    imp_db = tmp_path / "imported.db"
+    src, st = Log(imp_db), State()
+    st, _ = src.append(st, 100.0, "budget.configured", BUDGET, DEFAULT)
+    st, _ = src.append(st, 100.0, "cci.start", "cci:ccu", {})
+    st, _ = src.append(st, 100.0, "cci.up", "cci:ccu", {"attempt": 1})
+    st, _ = src.append(st, 100.0, "owner.said", "C3/1.0", {"text": "legacy drive", "channel": "C3"})
+    ask_imp = f"ask-{st.seq}"
+    st, _ = src.append(st, 100.0, "judge.answered", ask_imp, {"question": "route", "lane": "lane-imp", "channel": "C3"})
+    if stale_out := [eid for eid, _ in src.pending()]:
+        src.drop(*stale_out)
+    src.db.close()
+    assert log.import_mail(imp_db, {"lane-imp": ask_imp}) == {ask_imp: (f"ccu-{ask_imp}", "operator")}
+    with closing(sqlite3.connect(imp_db, isolation_level=None)) as raw:
+        assert raw.execute("select id from subjects where id = ?", (f"cci:ccu-{ask_imp}",)).fetchone() is None
+
+    starts.clear()
+    reads.clear()
+    d3 = await open_daemon(imp_db)
+    try:
+        await settle_io()
+        mail_imp = f"ccu-{ask_imp}"
+        assert f"cci:{mail_imp}" in d3.state.subjects
+        assert f"operator@{mail_imp}" in reads[-1] and f"lane-imp@{mail_imp}" in reads[-1]
+        d3.submit("cci.record", f"cci:{mail_imp}", {"seq": 1, "lane": "lane-imp", "text": "hi", "to": ["operator"]})
+        await settle_io()
+        assert len([e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-imp"]) == 1
+    finally:
+        await close_daemon(d3)
+
