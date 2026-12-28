@@ -1932,17 +1932,18 @@ class PiHost(Host):
     async def steer_run(self, request: Mapping[str, Any], *, state: State | None = None) -> dict[str, Any]:
         req = request if isinstance(request, Mapping) else {}
         run_id = req.get("run") if isinstance(req.get("run"), str) else ""
-        bad = next((k for k in ("run", "drive", "text") if not isinstance(req.get(k), str) or not req[k].strip()), None)
-        why: str | None = f"{bad} is required" if bad else None
+        drive_id = req.get("drive") if isinstance(req.get("drive"), str) else ""
+        text = req.get("text") if isinstance(req.get("text"), str) else ""
+        fields = (("run", run_id), ("drive", drive_id), ("text", text))
+        why = next((f"{k} is required" for k, v in fields if not v.strip()), None)
         if why is None and state is not None:
-            why = reduce.steer_refusal(state, run_id, req["text"])
+            why = reduce.steer_refusal(state, run_id, text)
         if why is None:
-            drive_id = req["drive"]
             if (proc := self.run_proc(run_id, drive=drive_id)) is None or proc.resident:
                 why = f"{run_id} has no live local pi worker in {drive_id}"
             else:
                 async with STEERING.setdefault(run_id, asyncio.Lock()):
-                    why = await self._steer_locked(proc, run_id, drive_id, req["text"])
+                    why = await self._steer_locked(proc, run_id, drive_id, text)
         return {"run": run_id, "status": "refused", "reason": why} if why else {"run": run_id, "status": "queued"}
 
     async def close(self) -> None:
@@ -2212,11 +2213,9 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
     worker = run.role != "owner"
     drive_id = effect.data.get("drive") or run_drive(state, run, run.lane)
+    if worker and (not drive_id or reduce.steer_refusal(state, run.id, "x")):
+        return None
     async with STEERING.setdefault(run.id, asyncio.Lock()):
-        if inspect_stream(Path(run.stream))[3] is not None:
-            return None
-        if worker and not (drive_id and reduce.pi_steerable(run) and not reduce.task_stopped(state, run)):
-            return None
         proc = PI_HOST.run_proc(run.id, drive=drive_id if worker else None)
         if proc is None or (worker and proc.resident):
             return None

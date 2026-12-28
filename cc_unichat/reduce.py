@@ -1360,10 +1360,9 @@ def reads_mail(run: Run, task: Task | None = None) -> bool:
     if pi_steerable(run):
         return True
     prof = hosts.PROFILES["role"].get(run.role, {})
-    unstarted_pi = (
-        run.driver is None and run.stream is None and pi.is_pi(run.role, prof, task_model=task.model if task else None)
-    )
-    return run.driver != pi.DRIVER and not unstarted_pi and bool(prof.get("plugin")) and hosts.local(run)
+    if run.driver == pi.DRIVER or not (prof.get("plugin") and hosts.local(run)):
+        return False
+    return run.stream is not None or not pi.is_pi(run.role, prof, task_model=task.model if task else None)
 
 
 def steer_refusal(state: State, run_id: str, text: str) -> str | None:
