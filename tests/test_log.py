@@ -2005,3 +2005,66 @@ def test_carry_applies_unambiguous_ask_ownership_to_scoped_rulings_and_runs_with
     reasons = dict(store.db.execute("select row, why from carried where drive = 'upkeep'").fetchall())
     assert reasons["ruling-4"] == "ambiguous: ask-10 ask-20" and reasons["ruling-5"] == "unowned"
     assert reasons["run-none"] == "ambiguous: ask-10 ask-20" and reasons["run-both"] == "ambiguous: ask-10 ask-20"
+
+
+def test_carry_routes_earned_defect_pending_start_through_reopen_despite_ambiguous_judge_charge(tmp_path: Path) -> None:
+    spent = [{"model": "claude-sonnet-4-6", "tokens": {"input": 10, "output": 5}, "dollars": 0.01}]
+    legacy = Log(tmp_path / "log.db")
+    state, out = legacy.append(State(), 1.0, "lane.asked", "lane-meta", {"text": "prior upkeep"})
+    start1 = next(i for i, e in out if e.kind == "run.start")
+    state, _ = legacy.append(state, 2.0, "run.started", "run-1", {"stream": "/s/1.jsonl", "pid": 1}, done=start1)
+    state, _ = legacy.append(state, 3.0, "run.ended", "run-1", {"outcome": "ok"})
+    state, out = legacy.append(state, 4.0, "problem", "daemon", {"words": "one-off noise"})
+    state, _ = legacy.append(
+        state,
+        5.0,
+        "judge.answered",
+        "defect-4.0",
+        {"question": "defect", "cluster": "new", "spent": spent},
+        done=next(i for i, e in out if e.kind == "judge"),
+    )
+    state, out = legacy.append(state, 6.0, "problem", "daemon", {"words": "first fault"})
+    state, _ = legacy.append(
+        state,
+        7.0,
+        "judge.answered",
+        "defect-6.0",
+        {"question": "defect", "cluster": "new", "spent": spent},
+        done=next(i for i, e in out if e.kind == "judge"),
+    )
+    state, out = legacy.append(state, 8.0, "problem", "daemon", {"words": "repeat fault"})
+    state, _ = legacy.append(
+        state,
+        9.0,
+        "judge.answered",
+        "defect-8.0",
+        {"question": "defect", "cluster": "defect-6.0", "spent": spent},
+        done=next(i for i, e in out if e.kind == "judge"),
+    )
+
+    drive, task_id, run_id = "ask-9.defect-6.0", "task-9.defect-6.0", "run-9-task-9.defect-6.0"
+    assert state[task_id].wait == until(run_id) and state[run_id].stream is None and "run-9.jev0" in state.subjects
+    store = log.DriveLog(tmp_path / "drives.db")
+    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-1", drive, "upkeep"]
+
+    reopened = log.DriveLog(tmp_path / "drives.db")
+    assert reopened.owner(task_id) == drive and reopened.owner(run_id) == drive
+    assert 9 in [e.seq for e in reopened.events(drive)] and 5 in [e.seq for e in reopened.events("upkeep")]
+    reasons = dict(reopened.db.execute("select row, why from carried where drive = 'upkeep'").fetchall())
+    assert reasons["run-9.jev0"] == f"ambiguous: ask-1 {drive}"
+    assert reasons["run-5.jev0"] == f"ambiguous: ask-1 {drive}" and reasons["event 5"] == "unowned"
+
+    starts = reopened.pending(drive, "run.start")
+    assert len(starts) == 1 and starts[0][1].data["run"] == run_id
+    assert reopened.pending("ask-1", "run.start") == [] and reopened.pending("upkeep", "run.start") == []
+
+    start_id = starts[0][0]
+    after, box = reopened.append(
+        drive, reopened.load(drive), 10.0, "run.started", run_id, {"stream": "/s/9.jsonl", "pid": 42}, done=start_id
+    )
+    assert after[run_id].stream == "/s/9.jsonl" and after[run_id].pid == 42 and not after.defects
+    assert [e.kind for _, e in box] == ["run.follow"]
+
+    again = log.DriveLog(tmp_path / "drives.db")
+    assert again.load(drive)[run_id].stream == "/s/9.jsonl" and again.pending(drive, "run.start") == []
+    assert [e.subject for e in again.events(drive) if e.kind == "run.started"] == [run_id]

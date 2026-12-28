@@ -483,8 +483,8 @@ def carry(
         dict(legacy.db.execute("select key, value from state")),
         list[tuple[str, str, str, str]](),
     )
-    for id in state.subjects:
-        if m := CREATED.match(id):
+    for id, s in state.subjects.items():
+        if not (isinstance(s, Run) and s.role == "judge") and (m := CREATED.match(id)):
             made.setdefault(int(m[1]), []).append(id)
 
     def one(label: str, seq: int | None, subject: str, data: Mapping[str, Any], original: str) -> str:
@@ -511,7 +511,9 @@ def carry(
             values = (seq, one(f"event {seq}", seq, subject, json.loads(data), data), at, kind, subject, data)
             store.db.execute("insert into events values(?,?,?,?,?,?)", values)
         for id, kind, data in legacy.db.execute("select id, kind, data from outbox order by rowid"):
-            store.db.execute("insert into outbox values(?,?,?,?)", (of(int(id.split(".")[0])), id, kind, data))
+            found = first(json.loads(data).get(f) for f in OWNING)
+            drive = next(iter(found)) if len(found) == 1 else of(int(id.split(".")[0]))
+            store.db.execute("insert into outbox values(?,?,?,?)", (drive, id, kind, data))
         for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
             values = (id, one(f"queued {id}", None, subject, json.loads(data), data), kind, subject, data, frame)
             store.db.execute("insert into inbox values(?,?,?,?,?,?)", values)
