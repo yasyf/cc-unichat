@@ -202,7 +202,7 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
 
 def kept() -> set[str]:
     kept = {n for n, s in settings()["secrets"].items() if isinstance(s, Mapping) and s.get("inherit") is False}
-    return kept | {settings()["title"]["key_env"]}
+    return kept | {settings()["title"]["key_env"], "ANTHROPIC_API_KEY"}
 
 
 def described() -> str:

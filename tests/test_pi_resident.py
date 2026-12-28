@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cli, codex, hosts, pi, reduce, run, spend
+from cc_unichat import cli, codex, config, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
@@ -699,11 +699,11 @@ def test_defect_12_pi_lane_model_only_overrides_owner() -> None:
     owner_prof = hosts.PROFILES["role"]["owner"]
     assert pi.is_pi("owner", owner_prof, "pi:haiku") is True
     assert pi.is_resident("owner", owner_prof, "pi:haiku") is True
-    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("amazon-bedrock", "us.anthropic.claude-haiku-5-5")
-    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-5") == (
-        "amazon-bedrock",
-        "us.anthropic.claude-sonnet-5-5",
-    )
+    assert pi.resolve_model("owner", owner_prof, "pi:fable") == ("anthropic", "claude-fable-5-2")
+    assert pi.resolve_model("owner", owner_prof, "pi:opus") == ("anthropic", "claude-opus-5-6")
+    assert pi.resolve_model("owner", owner_prof, "pi:sonnet") == ("anthropic", "claude-sonnet-5-6")
+    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("anthropic", "claude-haiku-5-5")
+    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-6") == ("anthropic", "claude-sonnet-5-6")
 
     for role in ("find", "operator", "research", "review", "side"):
         prof = hosts.PROFILES["role"][role]
@@ -1064,7 +1064,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         d.submit("lane.asked", lane_id, {"text": "ECHO_META first"})
         r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
         assert r1.outcome == "ok"
-        assert "model=us.anthropic.claude-haiku-5-5" in (r1.result or "")
+        assert "model=claude-haiku-5-5" in (r1.result or "")
         pid1, sid1 = r1.pid, r1.session
 
         d.submit("lane.configured", lane_id, {"model": "pi:claude-sonnet-5-5", "driver": pi.DRIVER})
@@ -1076,7 +1076,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         assert r2.pid != pid1
         assert not pi.pid_alive(pid1)
         assert r2.session == sid1
-        assert "model=us.anthropic.claude-sonnet-5-5" in (r2.result or "")
+        assert "model=claude-sonnet-5-5" in (r2.result or "")
         assert "resumed=True" in (r2.result or "")
 
         pid2 = r2.pid
@@ -1751,8 +1751,12 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
 
     cases = (
         ({"host": "remote", "model": "pi:google/gemini-4-neon"}, ("google", "gemini-4-neon")),
-        ({"host": "remote", "model": "pi:opus"}, ("amazon-bedrock", "us.anthropic.claude-opus-5-5")),
-        ({"host": "remote", "model": "pi:anthropic/claude-opus-5-5"}, ("anthropic", "claude-opus-5-5")),
+        ({"host": "remote", "model": "pi:fable"}, ("anthropic", "claude-fable-5-2")),
+        ({"host": "remote", "model": "pi:opus"}, ("anthropic", "claude-opus-5-6")),
+        ({"host": "remote", "model": "pi:sonnet"}, ("anthropic", "claude-sonnet-5-6")),
+        ({"host": "remote", "model": "pi:haiku"}, ("anthropic", "claude-haiku-5-5")),
+        ({"host": "remote", "model": "pi:claude-opus-5-6"}, ("anthropic", "claude-opus-5-6")),
+        ({"host": "remote", "model": "pi:anthropic/claude-opus-5-6"}, ("anthropic", "claude-opus-5-6")),
         ({"host": "remote", "model": "pi:openai/gpt-6.3-astra"}, ("openai", "gpt-6.3-astra")),
         ({"host": "remote", "driver": "pi", "model": "google/gemini-4-neon"}, ("google", "gemini-4-neon")),
         ({"host": "local", "model": "pi:google/gemini-4-neon"}, ("google", "gemini-4-neon")),
@@ -1762,6 +1766,7 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
         assert pi.is_resident("builder", prof) is False
         assert pi.resolve_model("builder", prof) == want
 
+    assert not {"AWS_PROFILE", "AWS_REGION"} & set(hosts.PROFILES["pi"]["env"])
     claude_builder = hosts.PROFILES["role"]["builder"]
     assert pi.is_pi("builder", claude_builder, "pi:google/gemini-4-neon") is False
 
@@ -1769,8 +1774,10 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     assert pi.resolve_binary(local=False) == "pi"
     assert pi.resolve_extensions({}, local=False) == ("~/.pi/box-bridge", "builtin:tool-search", "~/box-ext.ts")
     assert pi.mcp_flags({}, "~/.pi/box-bridge", local=True) == (False, False)
-    assert pi.mcp_flags({}, "~/.pi/box-bridge", local=False) == (True, True)
-    assert pi.mcp_flags({"pi_mcp": False}, "~/.pi/box-bridge", local=False) == (False, False)
+    assert pi.mcp_flags({}, "~/.pi/box-bridge", local=False) == (False, False)
+    with_mcp = {"mcp": {"search": {"url": "https://example.invalid"}}}
+    assert pi.mcp_flags(with_mcp, "~/.pi/box-bridge", local=False) == (True, False)
+    assert pi.mcp_flags(with_mcp | {"pi_mcp": False}, "~/.pi/box-bridge", local=False) == (False, False)
 
     builder_pi = {**claude_builder, "model": "pi:google/gemini-4-neon"}
     monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
@@ -1780,9 +1787,9 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     assert tail[tail.index("--provider") + 1] == "google"
     assert tail[tail.index("--model") + 1] == "gemini-4-neon"
     assert tail[tail.index("--session") + 1] == "sess-9"
+    assert "--no-mcp" in tail
     ext_pairs = [(tail[i], tail[i + 1]) for i in range(len(tail) - 1) if tail[i] == "-e"]
     assert ext_pairs == [
-        ("-e", "builtin:mcp"),
         ("-e", "~/.pi/box-bridge"),
         ("-e", "builtin:tool-search"),
         ("-e", "~/box-ext.ts"),
@@ -1808,19 +1815,15 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     assert not any(e.kind == "lane.stop" for e in effs)
 
 
-def test_remote_prepare_home_writes_box_files_secrets_and_fails_closed(
+def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "ccu.sock").touch()
-
+    mac_home = tmp_path / "mac-home"
     box_home = tmp_path / "box-home"
     daemons_body = '{"daemons": {"ccx": {"exposure": "direct"}}}\n'
-    box_bridge = make_bridge(box_home / ".pi" / "bridge", daemons=daemons_body)
-    box_ext = box_home / ".pi" / "extra.ts"
-    box_ext.write_text("export default function() {}\n")
+    make_bridge(mac_home / ".pi" / "bridge", daemons=daemons_body)
+    monkeypatch.setenv("HOME", str(mac_home))
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
@@ -1845,10 +1848,10 @@ def test_remote_prepare_home_writes_box_files_secrets_and_fails_closed(
     payload = pi.remote_prepare(
         "builder",
         profile,
-        ("show", "problem", "tell"),
-        secrets={"GEMINI_API_KEY": "a'b$c d"},
+        secrets={"ANTHROPIC_API_KEY": "a'b$c d"},
         env_file=str(env_path),
     )
+    assert set(payload) == {"home", "role", "extensions", "files", "env_file", "env_body"}
 
     def run_prep(body: dict[str, Any]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1865,66 +1868,49 @@ def test_remote_prepare_home_writes_box_files_secrets_and_fails_closed(
     assert json.loads(res.stdout) == {
         "agent_dir": str(agent_dir),
         "sess_dir": str(pi_home / "sessions"),
-        "extensions": [str(box_bridge), "builtin:tool-search", str(box_ext)],
-        "env_file": str(env_path),
+        "extensions": [str(box_home / ".pi" / "bridge"), "builtin:tool-search", str(box_home / ".pi" / "extra.ts")],
     }
     assert not (agent_dir / "settings.json").is_symlink()
     assert victim.read_text() == "untouched\n"
     assert json.loads((agent_dir / "settings.json").read_text()) == {"cacheWarming": "off", "quietStartup": True}
     mcp_doc = json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]
-    assert mcp_doc["ccu"]["command"] == "ccu" and mcp_doc["ccu"]["args"] == ["mcp", "show", "problem", "tell"]
-    assert mcp_doc["search"] == {"url": "https://example.invalid", "exposure": "direct"}
+    assert mcp_doc == {"search": {"url": "https://example.invalid", "exposure": "direct"}}
     assert (agent_dir / "tool-daemons.json").read_text() == daemons_body
     for path in (agent_dir / "settings.json", agent_dir / "mcp.json", agent_dir / "tool-daemons.json", env_path):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE((pi_home / "sessions").stat().st_mode) == 0o700
     sourced = subprocess.run(
-        ["sh", "-c", '. "$1" && printf %s "$GEMINI_API_KEY"', "_", str(env_path)],
+        ["sh", "-c", '. "$1" && printf %s "$ANTHROPIC_API_KEY"', "_", str(env_path)],
         capture_output=True,
         text=True,
         check=True,
     )
     assert sourced.stdout == "a'b$c d"
 
-    (box_bridge / pi.TOOL_DAEMONS).unlink()
-    res_clean = run_prep(pi.remote_prepare("builder", {"pi_mcp": False}, ("show",)))
+    (mac_home / ".pi" / "bridge" / pi.TOOL_DAEMONS).unlink()
+    clean_payload = pi.remote_prepare("builder", {})
+    assert clean_payload["env_file"] == "" and clean_payload["env_body"] == ""
+    res_clean = run_prep(clean_payload)
     assert res_clean.returncode == 0, res_clean.stderr
-    assert json.loads(res_clean.stdout)["env_file"] == ""
     assert not (agent_dir / "mcp.json").exists()
     assert not (agent_dir / "tool-daemons.json").exists()
 
-    box_ext.unlink()
-    bad_ext = run_prep(payload)
-    assert bad_ext.returncode != 0 and "missing pi extension ~/.pi/extra.ts" in bad_ext.stderr
-    assert str(box_home) not in bad_ext.stderr
-
-    box_ext.write_text("export default function() {}\n")
-    (box_bridge / ".git" / "HEAD").write_text("2222222222222222222222222222222222222222\n")
-    bad_rev = run_prep(payload)
-    assert bad_rev.returncode != 0 and "[pi].bridge HEAD does not match [pi].bridge_rev" in bad_rev.stderr
-
-    (box_bridge / ".git" / "HEAD").unlink()
-    bad_git = run_prep(payload)
-    assert bad_git.returncode != 0 and "[pi].bridge is not a git checkout" in bad_git.stderr
-
-    (box_bridge / pi.BRIDGE_ENTRY).unlink()
-    bad_entry = run_prep(payload)
-    assert bad_entry.returncode != 0
-    assert f"invalid [pi].bridge ~/.pi/bridge (missing {pi.BRIDGE_ENTRY})" in bad_entry.stderr
-    assert str(box_home) not in bad_entry.stderr
+    with pytest.raises(ValueError, match="invalid secret"):
+        pi.remote_prepare("builder", {}, secrets={"BAD-KEY": "x"}, env_file=str(env_path))
 
 
 @pytest.mark.anyio
 async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
     (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
-    builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:google/gemini-4-neon"}
+    builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:opus"}
     monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
     monkeypatch.setitem(
         hosts.PROFILES,
         "hosts",
         {**hosts.PROFILES["hosts"], "box_checkout": "~/work/repo", "box_repo": "o/r"},
     )
+    monkeypatch.setattr(effects, "URL", "https://mac.tail.ts.net:41330/")
 
     claims: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
@@ -1951,7 +1937,6 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert claims == [] and not log_file.exists()
 
     box_home = tmp_path / "box-home"
-    box_bridge = make_bridge(box_home / ".pi" / "bridge")
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
@@ -1961,17 +1946,14 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             "bridge_rev": BRIDGE_REV,
             "extensions": ["builtin:tool-search"],
             "mcp": True,
-            "env": {
-                "AWS_PROFILE": "local-prof",
-                "AWS_REGION": "us-east-1",
-                "PI_CC_PERMISSION_MODE": "bypassPermissions",
-            },
+            "env": {"PI_CC_PERMISSION_MODE": "bypassPermissions"},
         },
     )
     monkeypatch.setitem(
         hosts.PROFILES,
         "secrets",
         {
+            "ANTHROPIC_API_KEY": [sys.executable, "-c", "print('sk-ant-box-secret')"],
             "GEMINI_API_KEY": ["fake"],
             "OPENAI_API_KEY": ["fake"],
             "EXA_API_KEY": ["fake"],
@@ -1979,6 +1961,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             "NON_INHERIT": {"command": ["fake"], "inherit": False},
         },
     )
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "gem-secret-val")
     monkeypatch.setenv("OPENAI_API_KEY", "oai-secret-val")
     monkeypatch.setenv("EXA_API_KEY", "exa-secret-val")
@@ -1993,6 +1976,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
 
     prep_seen: list[dict[str, Any]] = []
     destroyed: list[str] = []
+    fail_prep = False
     shm_dir = tmp_path / "box-shm"
 
     async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
@@ -2001,6 +1985,8 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             return b""
         if "python3" in argv and pi.REMOTE_PREP in argv:
             assert stdin is not None
+            if fail_prep:
+                raise RuntimeError("remote prep failed")
             body = json.loads(stdin)
             prep_seen.append(body)
             local_body = body | {"env_file": str(shm_dir / Path(body["env_file"]).name)}
@@ -2042,21 +2028,29 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     assert run.scope(head) is None
 
     assert len(prep_seen) == 1
-    assert prep_seen[0]["secrets"] == {"GEMINI_API_KEY": "gem-secret-val"}
     assert prep_seen[0]["env_file"] == "/dev/shm/ccu-3-1.env"
-    assert "gem-secret-val" not in " ".join(argv) and b"gem-secret-val" not in fed
+    assert "export ANTHROPIC_API_KEY=sk-ant-box-secret\n" in prep_seen[0]["env_body"]
+    assert "export GEMINI_API_KEY=gem-secret-val\n" in prep_seen[0]["env_body"]
+    for hidden in ("OPENAI_API_KEY", "EXA_API_KEY", "CEREBRAS_API_KEY", "NON_INHERIT"):
+        assert hidden not in prep_seen[0]["env_body"]
+    assert "ANTHROPIC_API_KEY" not in os.environ
+    assert "sk-ant-box-secret" not in " ".join(argv) and b"sk-ant-box-secret" not in fed
+    assert f"CCU_RUN={eff.data['run']}" in argv
+    assert "CCU_URL=https://mac.tail.ts.net:41330/" in argv
     assert f"PI_CODING_AGENT_DIR={box_home}/.local/state/cc-unichat/pi/agents/builder" in argv
     assert f"PI_CODING_AGENT_SESSION_DIR={box_home}/.local/state/cc-unichat/pi/sessions" in argv
     assert "PI_CC_PERMISSION_MODE=bypassPermissions" in argv
     assert not any(a.startswith(("AWS_PROFILE=", "AWS_REGION=")) for a in argv)
-    assert str(box_bridge) in argv and "google" in argv and "gemini-4-neon" in argv
+    assert "--no-mcp" in argv and "builtin:mcp" not in argv
+    assert not (box_home / ".local/state/cc-unichat/pi/agents/builder/mcp.json").exists()
+    assert str(box_home / ".pi" / "bridge") in argv and "anthropic" in argv and "claude-opus-5-6" in argv
     sh_script = argv[argv.index("-c") + 1]
     assert ". " in sh_script and "rm -f " in sh_script and "ccu-3-1.env" in sh_script
 
-    (box_bridge / ".git" / "HEAD").write_text("2222222222222222222222222222222222222222\n")
+    fail_prep = True
     kind_bad, _, data_bad = await run.start("3.2", eff, s)
     assert kind_bad == "run.ended" and data_bad["outcome"] == "unstarted"
-    assert "[pi].bridge HEAD does not match [pi].bridge_rev" in data_bad["result"]
+    assert "remote prep failed" in data_bad["result"]
     assert destroyed == ["w-1"]
 
     lost_stream = tmp_path / "lost-pi.jsonl"
@@ -2094,6 +2088,107 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
         "step": None,
         "session": "pi-sess-42",
     }
+
+
+@pytest.mark.anyio
+async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "secrets",
+        {
+            "ANTHROPIC_API_KEY": [sys.executable, "-c", "print('sk-ant-from-secret')"],
+            "OPENAI_API_KEY": [sys.executable, "-c", "print('sk-oai-from-secret')"],
+        },
+    )
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    assert await run.remember_secrets() == []
+    assert "ANTHROPIC_API_KEY" not in os.environ
+    assert os.environ.get("OPENAI_API_KEY") == "sk-oai-from-secret"
+
+    for claude_role in ("operator", "find", "research", "review"):
+        env = await run.environment("run-cc", claude_role)
+        assert "ANTHROPIC_API_KEY" not in env and "OPENAI_API_KEY" not in env
+    codex_env = await run.environment("run-codex", "owner")
+    assert "ANTHROPIC_API_KEY" not in codex_env and codex_env.get("OPENAI_API_KEY") == "sk-oai-from-secret"
+    assert "ANTHROPIC_API_KEY" not in await run.inherited_env({"CCU_RUN": "run-job"})
+
+    pi_owner_env = await run.environment("run-pi-owner", "owner", lane_model="pi:opus")
+    assert pi_owner_env.get("ANTHROPIC_API_KEY") == "sk-ant-from-secret"
+    assert "OPENAI_API_KEY" not in pi_owner_env
+
+    pi_oai_env = await run.environment("run-pi-oai", "owner", lane_model="pi:openai/gpt-6.3-astra")
+    assert "ANTHROPIC_API_KEY" not in pi_oai_env and pi_oai_env.get("OPENAI_API_KEY") == "sk-oai-from-secret"
+
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "pi:sonnet"})
+    pi_op_env = await run.environment("run-pi-op", "operator")
+    assert pi_op_env.get("ANTHROPIC_API_KEY") == "sk-ant-from-secret"
+
+    assert await run.pi_secrets("builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:opus"}, None) == {
+        "ANTHROPIC_API_KEY": "sk-ant-from-secret"
+    }
+    assert await run.pi_secrets(
+        "builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:openai/gpt-6.3-astra"}, None
+    ) == {"OPENAI_API_KEY": "sk-oai-from-secret"}
+    assert (
+        await run.pi_secrets(
+            "builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:google/gemini-4-neon"}, None
+        )
+        == {}
+    )
+
+    monkeypatch.setattr(config, "KEYS", {})
+    monkeypatch.setitem(hosts.PROFILES, "secrets", {})
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-from-env")
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "opus"})
+    assert "ANTHROPIC_API_KEY" not in await run.environment("run-cc-env", "operator")
+    assert "ANTHROPIC_API_KEY" not in await run.environment("run-cc-find", "find")
+    assert "ANTHROPIC_API_KEY" not in await run.inherited_env({"CCU_RUN": "run-job-env"})
+    assert (await run.environment("run-pi-env", "owner", lane_model="pi:haiku")).get("ANTHROPIC_API_KEY") == (
+        "sk-ant-from-env"
+    )
+    assert await run.pi_secrets("builder", {**hosts.PROFILES["role"]["builder"], "model": "pi:fable"}, None) == {
+        "ANTHROPIC_API_KEY": "sk-ant-from-env"
+    }
+
+    launched: list[tuple[list[str], bytes]] = []
+
+    async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "ccu.start", **kwargs, "host": "box-cc", "workspace": "w-cc", "step": args[0]}
+
+    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+        return None
+
+    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+        assert pi.REMOTE_PREP not in argv
+        return b""
+
+    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kwargs: Any) -> int:
+        launched.append((argv, stdin))
+        return 5151
+
+    monkeypatch.setattr(run, "claim_box", fake_claim)
+    monkeypatch.setattr(run, "keyed", fake_keyed)
+    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+    monkeypatch.setattr(run, "detach", fake_detach)
+
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "claude build", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-cc"})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "remote claude build", "role": "builder"})
+    eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "builder")
+    kind, _, _ = await run.start("3.0", eff, s)
+    assert kind == "run.started"
+    cc_argv, cc_stdin = launched[0]
+    assert "ANTHROPIC_API_KEY" not in " ".join(cc_argv) and "sk-ant-from-env" not in " ".join(cc_argv)
+    assert b"sk-ant-from-env" not in cc_stdin and "/dev/shm/" not in " ".join(cc_argv)
 
 
 @pytest.mark.skipif(

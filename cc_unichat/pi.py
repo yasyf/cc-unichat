@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -32,55 +33,29 @@ QUIET = frozenset(
 DEFAULT_FLAGS = ("--offline", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes")
 SAFE_ID, SHA40 = re.compile(r"[^A-Za-z0-9._-]+"), re.compile(r"[0-9a-f]{40}")
 BRIDGE_ENTRY, TOOL_DAEMONS = "packages/pi-cc/extensions/capt-hook.ts", "packages/pi-cc/config/tool-daemons.json"
-REMOTE_ENV_DROP = frozenset({"AWS_PROFILE", "AWS_REGION"})
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
     'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
 )
 REMOTE_PREP = (
-    "import json, os, shlex, sys, tempfile\n"
+    "import json, os, sys, tempfile\n"
     "from pathlib import Path\n"
+    "os.umask(0o077)\n"
     "d = json.load(sys.stdin)\n"
-    "def fail(m): sys.exit(print(m, file=sys.stderr) or 1)\n"
-    "def lex(s): return not (s.lower().startswith(('builtin:', 'npm:', 'git:', 'github:')) or '://' in s)\n"
-    "def hrel(p):\n"
-    "    h = Path.home()\n"
-    "    return f'~/{p.relative_to(h)}' if p.is_relative_to(h) else str(p)\n"
-    "def put(p, data):\n"
+    "def put(p, s):\n"
     "    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "    fd, tmp = tempfile.mkstemp(prefix=f'.{p.name}.', dir=p.parent)\n"
-    "    try:\n"
-    "        os.fchmod(fd, 0o600)\n"
-    "        with os.fdopen(fd, 'w') as out: out.write(data)\n"
-    "        os.replace(tmp, p)\n"
-    "    except BaseException:\n"
-    "        try: os.unlink(tmp)\n"
-    "        except OSError: pass\n"
-    "        raise\n"
-    "b = Path(d['bridge']).expanduser()\n"
-    "if not (b / d['entry']).is_file(): fail(f\"invalid [pi].bridge {hrel(b)} (missing {d['entry']})\")\n"
-    "try: got = h.read_text().strip() if (h := b / '.git' / 'HEAD').is_file() else None\n"
-    "except OSError: fail('[pi].bridge HEAD is unreadable')\n"
-    "if got is None: fail('[pi].bridge is not a git checkout')\n"
-    "if got != d['bridge_rev']: fail('[pi].bridge HEAD does not match [pi].bridge_rev')\n"
-    "rest = [str(Path(e).expanduser()) if lex(e) else e for e in d['extensions']]\n"
-    "if miss := [hrel(p) for e in rest if lex(e) and not (p := Path(e)).exists()]:\n"
-    "    fail('missing pi extension ' + ', '.join(miss))\n"
-    "home = Path(d['home']).expanduser()\n"
-    "ad, sd = home / 'agents' / d['role'], home / 'sessions'\n"
+    "    fd, t = tempfile.mkstemp(dir=p.parent)\n"
+    "    os.fchmod(fd, 0o600)\n"
+    "    with os.fdopen(fd, 'w') as f: f.write(s)\n"
+    "    os.replace(t, p)\n"
+    "h = Path(d['home']).expanduser()\n"
+    "ad, sd = h / 'agents' / d['role'], h / 'sessions'\n"
     "sd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "df = b / d['daemons']\n"
-    "files = dict(d['files']) | {'tool-daemons.json': df.read_text() if df.is_file() else None}\n"
-    "for name, want in files.items():\n"
-    "    (ad / name).unlink(missing_ok=True) if want is None else put(ad / name, want)\n"
-    "ef = ''\n"
-    "if d['secrets']:\n"
-    "    for k in d['secrets']:\n"
-    "        if not (k.isidentifier() and k.isascii()): fail(f'invalid secret {k!r}')\n"
-    "    ef = d['env_file']\n"
-    "    put(Path(ef), ''.join(f'export {k}={shlex.quote(v)}\\n' for k, v in d['secrets'].items()))\n"
-    "exts = list(dict.fromkeys([str(b), *rest]))\n"
-    "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd), 'extensions': exts, 'env_file': ef}))\n"
+    "for k, v in d['files'].items():\n"
+    "    (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
+    "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
+    "exts = list(dict.fromkeys(os.path.expanduser(e) for e in d['extensions']))\n"
+    "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd), 'extensions': exts}))\n"
 )
 
 
@@ -106,7 +81,7 @@ def resolve_model(role: str, profile: Mapping[str, Any], lane_model: str | None 
         return p, m
     if spec.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai", spec
-    return ("amazon-bedrock", f"us.anthropic.{spec}") if spec.startswith("claude-") else (None, spec)
+    return ("anthropic" if spec.startswith("claude-") else None), spec
 
 
 def resolve_binary(*, local: bool = True) -> str:
@@ -198,24 +173,23 @@ def ccu_daemon_registered(bridge: str | Path) -> bool:
 
 def mcp_flags(profile: Mapping[str, Any], bridge: str | Path, *, local: bool = True) -> tuple[bool, bool]:
     want = bool(profile.get("pi_mcp", (PROFILES.get("pi") or {}).get("mcp", True)))
-    ccu = want and (not local or not ccu_daemon_registered(bridge))
+    ccu = want and local and not ccu_daemon_registered(bridge)
     return want and (ccu or bool(profile.get("mcp"))), ccu
 
 
 def home_files(
     profile: Mapping[str, Any],
     bridge: str | Path,
-    verbs: Sequence[str],
+    verbs: Sequence[str] = (),
     *,
     local: bool = True,
     python: str = sys.executable,
 ) -> dict[str, str | None]:
     exp, servers = (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
     if mcp_flags(profile, bridge, local=local)[1]:
-        cmd, args = (python, ["-P", "-m", "cc_unichat", "mcp", *verbs]) if local else ("ccu", ["mcp", *verbs])
         servers["ccu"] = {
-            "command": cmd,
-            "args": args,
+            "command": python,
+            "args": ["-P", "-m", "cc_unichat", "mcp", *verbs],
             "exposure": profile.get("pi_exposure", exp),
             "description": "cc-unichat live state, posts, tasks, spend, and logs",
         }
@@ -223,27 +197,30 @@ def home_files(
         servers[name] = {k: v for k, v in spec.items() if k != "type"} | {"exposure": spec.get("exposure", exp)}
     cfg = json.dumps({"cacheWarming": "off", "quietStartup": True}, indent=2) + "\n"
     mcp = json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None
-    return {"settings.json": cfg, "mcp.json": mcp}
-
-
-def remote_env() -> dict[str, str]:
-    return {k: str(v) for k, v in ((PROFILES.get("pi") or {}).get("env") or {}).items() if k not in REMOTE_ENV_DROP}
+    daemons = f.read_text() if (f := Path(bridge).expanduser() / TOOL_DAEMONS).is_file() else None
+    return {"settings.json": cfg, "mcp.json": mcp, "tool-daemons.json": daemons}
 
 
 def remote_prepare(
     role: str,
     profile: Mapping[str, Any],
-    verbs: Sequence[str],
     *,
     secrets: Mapping[str, str] | None = None,
     env_file: str = "",
     home: str = "~/.local/state/cc-unichat/pi",
 ) -> dict[str, Any]:
-    exts, rev = resolve_extensions(profile, local=False), str((PROFILES.get("pi") or {}).get("bridge_rev") or "")
-    files = home_files(profile, exts[0], verbs, local=False)
-    base = {"home": home, "role": role, "bridge": exts[0], "bridge_rev": rev.strip(), "extensions": list(exts[1:])}
-    meta = {"entry": BRIDGE_ENTRY, "daemons": TOOL_DAEMONS, "files": files}
-    return base | meta | {"secrets": dict(secrets or ()), "env_file": env_file}
+    exts, sec = resolve_extensions(profile, local=False), dict(secrets or ())
+    if bad := [k for k in sec if not (k.isidentifier() and k.isascii())]:
+        raise ValueError(f"invalid secret {bad[0]!r}")
+    env_body = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sec.items())
+    return {
+        "home": home,
+        "role": role,
+        "extensions": list(exts),
+        "files": home_files(profile, exts[0], local=False),
+        "env_file": env_file if sec else "",
+        "env_body": env_body,
+    }
 
 
 def prepare_home(
@@ -254,9 +231,7 @@ def prepare_home(
     if missing := [home_rel(p) for e in rest if local_ext(e) and not (p := Path(e)).exists()]:
         raise FileNotFoundError(f"missing pi extension {', '.join(missing)}")
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    daemons = f.read_text() if (f := Path(bridge) / TOOL_DAEMONS).is_file() else None
-    files = home_files(profile, bridge, verbs, python=python) | {"tool-daemons.json": daemons}
-    for name, want in files.items():
+    for name, want in home_files(profile, bridge, verbs, python=python).items():
         (agent_dir / name).unlink(missing_ok=True) if want is None else write_atomic(agent_dir / name, want)
     return agent_dir, sess_dir
 
