@@ -75,22 +75,46 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       state.optionGuardTimer = null;
       state.optionGuardDecisionId = null;
       state.optionGuardUntil = 0;
+      const hadTitleFocus =
+        document.activeElement &&
+        document.activeElement.classList &&
+        document.activeElement.classList.contains("decision-title") &&
+        el.decisionContent.contains(document.activeElement);
       renderDecisionCard();
+      if (hadTitleFocus) {
+        const nextTitle = el.decisionContent.querySelector(".decision-title");
+        if (nextTitle) nextTitle.focus({ preventScroll: true });
+      }
     }, AUTO_ADVANCE_GUARD_MS);
+  }
+
+  function focusDecisionTitle() {
+    window.scrollTo(0, 0);
+    const title = el.decisionContent.querySelector(".decision-title");
+    if (!title) return;
+    title.focus({ preventScroll: true });
+    const rect = title.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (rect.top < 0 || rect.bottom > vh) {
+      title.scrollIntoView({ block: "start" });
+    }
   }
 
   function finishSubmit(payload, refreshed = false) {
     if (state.inFlightSubmit !== payload) return;
-    if (
+    const advanced =
       refreshed &&
       state.selectedDriveId === payload.drive &&
       state.selectedDecisionId &&
-      state.selectedDecisionId !== payload.id
-    ) {
+      state.selectedDecisionId !== payload.id;
+    if (advanced) {
       armOptionGuard(state.selectedDecisionId);
     }
     state.inFlightSubmit = null;
     render();
+    if (advanced) {
+      focusDecisionTitle();
+    }
   }
 
   const dateTimeFormat = new Intl.DateTimeFormat("en-US", {
@@ -553,7 +577,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     if (preserveScroll && stayedOnSameDecision) {
       window.scrollTo(0, prevScrollY);
     } else if (scrollOnAdvance && !stayedOnSameDecision) {
-      window.scrollTo(0, 0);
+      focusDecisionTitle();
     }
   }
 
@@ -1087,6 +1111,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
     const title = document.createElement("h2");
     title.className = "decision-title";
+    title.tabIndex = -1;
     title.textContent =
       typeof decision.title === "string" && decision.title ? decision.title : decision.id;
     el.decisionContent.appendChild(title);
@@ -1414,12 +1439,17 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       }
 
       item.addEventListener("click", () => {
-        if (state.inFlightSubmit || dec.id === state.selectedDecisionId) return;
+        if (state.inFlightSubmit) return;
+        if (dec.id === state.selectedDecisionId) {
+          focusDecisionTitle();
+          return;
+        }
         clearOptionGuard();
         state.selectedDecisionId = dec.id;
         state.pendingRetry = null;
         state.notice = null;
         render();
+        focusDecisionTitle();
       });
 
       li.appendChild(item);

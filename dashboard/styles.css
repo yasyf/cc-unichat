@@ -393,6 +393,7 @@ body {
 .switcher-older-btn:focus-visible,
 .option-btn:focus-visible,
 .waiting-item:focus-visible,
+.decision-title:focus-visible,
 .decision-page-link:focus-visible,
 .inline-page-link:focus-visible,
 .evidence-table-wrap:focus-visible {
@@ -407,6 +408,7 @@ body {
   .switcher-older-btn:focus-visible,
   .option-btn:focus-visible,
   .waiting-item:focus-visible,
+  .decision-title:focus-visible,
   .decision-page-link:focus-visible,
   .inline-page-link:focus-visible,
   .evidence-table-wrap:focus-visible {
@@ -553,6 +555,11 @@ body {
   line-height: 1.28;
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
+  scroll-margin-top: 1rem;
+}
+
+.decision-title:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .decision-explanation {

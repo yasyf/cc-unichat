@@ -579,6 +579,9 @@ def _assert_top_and_receipt_in_view(page, viewport_height: int) -> None:
     assert title_box["y"] >= 0 and title_box["y"] + title_box["height"] <= viewport_height, (
         f"New decision title out of view after auto-advance: {title_box}"
     )
+    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
+        "Auto-advance must focus the new decision title"
+    )
 
 
 def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
@@ -627,9 +630,20 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     page.keyboard.press("Escape")
     page.locator("#drive-switcher-menu").wait_for(state="hidden", timeout=5000)
 
-    # Open unknown-since decision with HTML-like fields and external page_url; verify plain text and rejection
-    page.locator(".waiting-item[data-decision-id='d-unknown']").click()
+    # Open unknown-since decision from Waiting on phone; verify new title scrolls into view and receives focus
+    waiting_unknown = page.locator(".waiting-item[data-decision-id='d-unknown']")
+    waiting_unknown.scroll_into_view_if_needed()
+    assert page.evaluate("window.scrollY") > 200, "Expected scrolled phone state at Waiting list"
+    waiting_unknown.click()
     assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
+    assert page.evaluate("window.scrollY") == 0, "Selecting from Waiting must scroll new title into view"
+    title_box = page.locator(".decision-title").bounding_box()
+    assert title_box is not None and 0 <= title_box["y"] and title_box["y"] + title_box["height"] <= 844, (
+        f"New decision title out of view after Waiting click: {title_box}"
+    )
+    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
+        "Selecting from Waiting must focus the new decision title"
+    )
     unknown_exp = page.locator(".decision-explanation").inner_text()
     assert "<img src=x onerror=alert(1)>" in unknown_exp
     assert "{page-dec-abc|bad id}" in unknown_exp
@@ -648,9 +662,12 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert page.locator("img").count() == 0
     assert page.locator(".option-consequence em").count() == 0
 
-    # Switch back to d-oldest; verify same-question refresh preserves scroll and save-after-scroll resets to top
+    # Switch back to d-oldest; verify same-question refresh preserves scroll and does not steal focus
     page.locator(".waiting-item[data-decision-id='d-oldest']").click()
+    assert page.evaluate("window.scrollY") == 0
+    assert page.evaluate("document.activeElement === document.querySelector('.decision-title')")
     page.evaluate("window.scrollTo(0, 320)")
+    page.evaluate("document.activeElement?.blur()")
     scroll_before = page.evaluate("window.scrollY")
     assert scroll_before >= 200, f"Expected scrolled state on phone before refresh: {scroll_before}"
     with page.expect_response(lambda r: r.url == f"{origin}/api/drives/orbiter" and r.status == 200):
@@ -658,6 +675,9 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     scroll_after_refresh = page.evaluate("window.scrollY")
     assert abs(scroll_after_refresh - scroll_before) <= 2, (
         f"Same-question refresh jumped scroll from {scroll_before} to {scroll_after_refresh}"
+    )
+    assert not page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
+        "Background refresh must not move focus to the decision title"
     )
 
     hold_btn = page.locator(".option-btn[data-choice='Hold']")
