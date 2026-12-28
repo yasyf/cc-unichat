@@ -291,13 +291,14 @@ class Proc:
         resident: bool = False,
         config: str = "",
         lane: str | None = None,
+        drive: str | None = None,
         session: str | None = None,
         run_file: Path | None = None,
         cleanup: Sequence[Path] = (),
         on_done: Callable[[Proc], Awaitable[None]] | None = None,
     ) -> None:
         self.proc, self.err_path, self.home, self.resident = proc, err_path, home, resident
-        self.config, self.lane, self.session, self.run_file = config, lane, session, run_file
+        self.config, self.lane, self.drive, self.session, self.run_file = config, lane, drive, session, run_file
         self.cleanup, self._on_done = tuple(cleanup), on_done
         self.run_id: str | None = None
         self.stream: Path | None = None

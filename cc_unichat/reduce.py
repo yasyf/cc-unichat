@@ -1351,15 +1351,36 @@ def stop_task(state: State, event: Event) -> Result:
     return state, [*effects, *ce, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
-def reads_mail(run: Run) -> bool:
-    return bool(hosts.PROFILES["role"].get(run.role, {}).get("plugin")) and hosts.local(run)
+def pi_steerable(run: Run) -> bool:
+    live = run.open and run.held is None and run.stream is not None
+    return live and run.role not in ("owner", "judge") and run.driver == pi.DRIVER and hosts.local(run)
+
+
+def reads_mail(run: Run, task: Task | None = None) -> bool:
+    if pi_steerable(run):
+        return True
+    prof = hosts.PROFILES["role"].get(run.role, {})
+    unstarted_pi = (
+        run.driver is None and run.stream is None and pi.is_pi(run.role, prof, task_model=task.model if task else None)
+    )
+    return run.driver != pi.DRIVER and not unstarted_pi and bool(prof.get("plugin")) and hosts.local(run)
+
+
+def steer_refusal(state: State, run_id: str, text: str) -> str | None:
+    r = state.subjects.get(run_id)
+    if not (isinstance(r, Run) and pi_steerable(r) and not task_stopped(state, r)):
+        return f"{run_id} is not a live local pi worker run"
+    if not (isinstance(t := state.subjects.get(r.about), Task) and t.role != "parent"):
+        return f"{r.about} is not a worker task"
+    return answer_rule(state.subjects, t.id, {"text": text})
 
 
 def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
         return f"{subject} is not an open task"
-    runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id)
-    if t.role == "parent" or any(reads_mail(r) for r in runs):
+    fence = t.needs.get("fence_seq", 0)
+    runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id and seq(r.id) >= fence)
+    if t.role == "parent" or any(reads_mail(r, t) for r in runs):
         return None
     return f"{subject} has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
 
@@ -1370,8 +1391,10 @@ RULES["task.answered"] = answer_rule
 @on("task.answered")
 def answer_task(state: State, event: Event) -> Result:
     if (task := state[event.subject]).role != "parent":
-        run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r))
-        return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
+        fence = task.needs.get("fence_seq", 0)
+        run = next(r for r in state.live(Run) if r.about == task.id and r.role != "judge" and seq(r.id) >= fence)
+        wakes = run.wakes | ({event.seq} if pi_steerable(run) else set())
+        return state.put(replace(run, inbox=(*run.inbox, event.seq), wakes=wakes)), []
     state = state.put(replace(task, wait=None, outcome="answered", why=event.data["text"]))
     state, more = schedule(state, event)
     state, effects = settle(deliver(state, task.lane, event, task.ask), task.lane, event)
@@ -1737,9 +1760,11 @@ def steer_live(before: State, state: State, event: Event, effects: list[Effect])
     steered = {e.data["run"] for e in effects if e.kind == "run.steer"}
     extra: list[Effect] = []
     for r in state.live(Run):
-        if r.role != "owner" or r.stream is None or r.id in steered or r.lane not in state.subjects:
+        if r.stream is None or r.id in steered or r.lane not in state.subjects:
             continue
-        if not resident_lane(state[r.lane], r):
+        if not (
+            resident_lane(state[r.lane], r) if r.role == "owner" else pi_steerable(r) and not task_stopped(state, r)
+        ):
             continue
         prev = before.subjects.get(r.id)
         if isinstance(prev, Run) and prev.stream is None and len(r.inbox) > r.read:

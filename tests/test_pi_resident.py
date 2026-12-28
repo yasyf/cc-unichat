@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -2402,3 +2403,184 @@ async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(tmp_path: Path, m
         bytes(out),
         proc.stderr.read(),
     )
+
+
+@pytest.mark.anyio
+async def test_local_pi_worker_reply_steers_and_refuses_without_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
+    op_pi = {**hosts.PROFILES["role"]["operator"], "model": "pi:claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", op_pi)
+
+    s_ref = State()
+    s_ref, _ = step(s_ref, 1, "owner.said", "C1/1.0", {"text": "start", "channel": "C1"})
+    s_ref, _ = step(s_ref, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s_ref, _ = step(s_ref, 3, "task", "ask-1", {"brief": "unstarted pi op", "role": "operator"})
+    s_ref, _ = step(s_ref, 4, "task", "ask-1", {"brief": "remote pi", "role": "implement", "repo": "o/r"})
+    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-3", {"text": "hi"}) or "")
+    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) or "")
+    s_ref, _ = step(
+        s_ref, 5, "run.started", "run-4", {"stream": "/tmp/rem.jsonl", "host": "box-1", "driver": pi.DRIVER}
+    )
+    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) or "")
+
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("lane.asked", lane_id, {"text": "HOLD:coord1 coordinator"})
+        await wait_until(lambda: (gate_dir / "coord1.ready").is_file())
+        coord = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.role == "owner"), None)) and r.stream and r
+        )
+        ask_id = next(a.id for a in d.state.of(Ask))
+
+        d.submit("task", ask_id, {"brief": "HOLD:w1 check parser", "role": "find"})
+        await wait_until(lambda: (gate_dir / "w1.ready").is_file())
+        w1 = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        t1_id = w1.about
+
+        ans = d.answer({"kind": "task.answered", "subject": t1_id, "data": {"run": coord.id, "text": "lexer only"}})
+        assert ans == {"seq": d.state.seq}
+        await wait_until(lambda: d.state[w1.id].read >= 1)
+        assert d.state[t1_id].open and d.state[w1.id].open
+
+        ref_res = await run.PI_HOST.steer_run({"drive": lane_id, "run": coord.id, "text": "no lane fallback"})
+        assert ref_res["status"] == "refused" and ref_res["run"] == coord.id and ref_res.get("reason")
+        assert d.state[coord.id].read == 0
+
+        for bad_req in (
+            {"drive": "", "run": w1.id, "text": "x"},
+            {"drive": ask_id, "run": "", "text": "x"},
+            {"drive": ask_id, "run": w1.id, "text": "   "},
+            {"drive": "wrong-drive", "run": w1.id, "text": "x"},
+        ):
+            r_bad = await run.PI_HOST.steer_run(bad_req, state=d.state)
+            assert r_bad["status"] == "refused" and r_bad.get("reason")
+
+        (gate_dir / "fail_cmds.txt").write_text("steer\n")
+        r_fail = await run.PI_HOST.steer_run({"drive": ask_id, "run": w1.id, "text": "rpc fail"}, state=d.state)
+        (gate_dir / "fail_cmds.txt").unlink()
+        assert r_fail == {"run": w1.id, "status": "refused", "reason": "steer failed"}
+        assert d.state[t1_id].open and (p1 := run.PI_HOST.run_proc(w1.id, drive=ask_id)) is not None and p1.alive
+
+        (gate_dir / "w1.go").write_text("go")
+        await wait_until(lambda: not d.state[w1.id].open)
+        assert d.state[w1.id].outcome == "ok" and "steered=1" in (d.state[w1.id].result or "")
+        await wait_until(lambda: not run.living(w1.pid))
+
+        r_closed = await run.PI_HOST.steer_run({"drive": ask_id, "run": w1.id, "text": "after exit"}, state=d.state)
+        assert r_closed["status"] == "refused" and r_closed["run"] == w1.id
+        assert "not an open task" in str(
+            d.answer({"kind": "task.answered", "subject": t1_id, "data": {"run": coord.id, "text": "late"}}).get(
+                "refused"
+            )
+        )
+
+        d.submit("task", ask_id, {"brief": "HOLD:wdrop DROP_STEER ignore steer", "role": "find"})
+        await wait_until(lambda: (gate_dir / "wdrop.ready").is_file())
+        wdrop = await wait_until(
+            lambda: (r := next((x for x in d.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        q_res = await run.PI_HOST.steer_run({"drive": ask_id, "run": wdrop.id, "text": "accepted only"}, state=d.state)
+        assert q_res == {"run": wdrop.id, "status": "queued"}
+        (gate_dir / "wdrop.go").write_text("go")
+        await wait_until(lambda: not d.state[wdrop.id].open)
+        assert d.state[wdrop.id].outcome == "ok" and d.state[wdrop.id].read == 0
+        assert "steered=" not in (d.state[wdrop.id].result or "")
+
+        (gate_dir / "coord1.go").write_text("go")
+        await wait_until(lambda: not d.state[coord.id].open)
+
+        t_a = Task(id="task-a", wait=OWNER, ask="ask-a", lane="lane-a", role="find", brief="HOLD:da work A")
+        t_b = Task(id="task-b", wait=OWNER, ask="ask-b", lane="lane-b", role="find", brief="HOLD:db work B")
+        r_a = Run(id="run-same", wait=OWNER, role="find", about="task-a", lane="lane-a")
+        r_b = Run(id="run-same", wait=OWNER, role="find", about="task-b", lane="lane-b")
+        s_a = State().put(Lane(id="lane-a", wait=OWNER, channel="C1"), t_a, r_a)
+        s_b = State().put(Lane(id="lane-b", wait=OWNER, channel="C2"), t_b, r_b)
+        eff_a = Effect("run.start", {"run": "run-same", "role": "find", "about": "task-a", "lane": "lane-a"})
+        eff_b = Effect("run.start", {"run": "run-same", "role": "find", "about": "task-b", "lane": "lane-b"})
+        tok_a = run.DRIVE.set("drive-a")
+        try:
+            ka, _, sta = await run.start("da-1", eff_a, s_a)
+        finally:
+            run.DRIVE.reset(tok_a)
+        tok_b = run.DRIVE.set("drive-b")
+        try:
+            kb, _, stb = await run.start("db-1", eff_b, s_b)
+        finally:
+            run.DRIVE.reset(tok_b)
+        assert ka == "run.started" and kb == "run.started"
+        await wait_until(lambda: (gate_dir / "da.ready").is_file() and (gate_dir / "db.ready").is_file())
+        s_a = s_a.put(replace(r_a, stream=sta["stream"], pid=sta["pid"], host="local", driver=pi.DRIVER))
+        s_b = s_b.put(replace(r_b, stream=stb["stream"], pid=stb["pid"], host="local", driver=pi.DRIVER))
+
+        assert await run.PI_HOST.steer_run({"drive": "drive-b", "run": "run-same", "text": "only B"}, state=s_b) == {
+            "run": "run-same",
+            "status": "queued",
+        }
+        wrong_drv = await run.PI_HOST.steer_run({"drive": "drive-c", "run": "run-same", "text": "nope"})
+        assert wrong_drv["status"] == "refused" and wrong_drv["run"] == "run-same"
+
+        r_old = Run(id="run-old", wait=None, role="find", about="task-b", lane="lane-b", outcome="lost")
+        s_b2 = s_b.put(r_old)
+        no_retarget = await run.PI_HOST.steer_run({"drive": "drive-b", "run": "run-old", "text": "old"}, state=s_b2)
+        assert no_retarget["status"] == "refused" and no_retarget["run"] == "run-old"
+
+        (gate_dir / "da.go").write_text("go")
+        (gate_dir / "db.go").write_text("go")
+        tok_a = run.DRIVE.set("drive-a")
+        try:
+            _, _, eda = await run.follow(
+                "da-f", Effect("run.follow", {"run": "run-same", "stream": sta["stream"], "offset": 0}), s_a
+            )
+        finally:
+            run.DRIVE.reset(tok_a)
+        tok_b = run.DRIVE.set("drive-b")
+        try:
+            _, _, edb = await run.follow(
+                "db-f", Effect("run.follow", {"run": "run-same", "stream": stb["stream"], "offset": 0}), s_b
+            )
+        finally:
+            run.DRIVE.reset(tok_b)
+        assert eda["outcome"] == "ok" and "steered=" not in (eda["result"] or "")
+        assert edb["outcome"] == "ok" and "steered=1" in (edb["result"] or "")
+        await wait_until(lambda: not run.living(sta["pid"]) and not run.living(stb["pid"]))
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.skipif(not shutil.which("pi"), reason="pi binary not installed")
+def test_profiled_pi_loads_only_profile_selected_skills(tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    for name in ("cc-ui", "excluded-skill"):
+        sdir = pkg / "skills" / name
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name} skill\n---\nbody\n")
+    (pkg / "package.json").write_text(
+        json.dumps(
+            {"name": "demo-pkg", "version": "0.1.0", "pi": {"skills": ["./skills/cc-ui", "./skills/excluded-skill"]}}
+        )
+    )
+    harness = tmp_path / "harness"
+    pdir = harness / "profiles" / "remote"
+    pdir.mkdir(parents=True)
+    (pdir / "settings.json").write_text(json.dumps({"packages": [{"source": str(pkg), "skills": ["skills/cc-ui"]}]}))
+    ad, sd = pi.prepare_home(
+        tmp_path / "pi", "implement", {"pi_harness": str(harness), "pi_profile": "profiles/remote"}, ()
+    )
+    argv = pi.pi_argv("google", "gemini-4-neon", "high", agent_dir=ad, session_dir=sd, mcp=False)
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin and proc.stdout
+    proc.stdin.write(json.dumps({"id": "1", "type": "get_commands"}).encode() + b"\n")
+    proc.stdin.flush()
+    resp = json.loads(proc.stdout.readline())
+    proc.stdin.close()
+    assert proc.wait(timeout=15) == 0
+    skills = [c["name"] for c in resp["data"]["commands"] if c.get("source") == "skill"]
+    assert skills == ["skill:cc-ui"]

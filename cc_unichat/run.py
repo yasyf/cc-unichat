@@ -46,6 +46,7 @@ STEERING: dict[str, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
 EMIT: ContextVar[Callable[[str, str, Mapping[str, Any]], Any] | None] = ContextVar("emit", default=None)
+DRIVE: ContextVar[str | None] = ContextVar("drive", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
@@ -957,6 +958,18 @@ async def finalize_trees(proc: pi.Proc, trees: Sequence[Path], rec: str | None, 
     await cleanup_trees(trees)
 
 
+def run_drive(state: State, sub: Subject | None, lane_id: str | None = None) -> str | None:
+    if d := DRIVE.get():
+        return d
+    cur = state.subjects.get(sub.about) if isinstance(sub, Run) else sub
+    cur = state.subjects.get(cur.ask) or cur if isinstance(cur, Task) else cur
+    seen = {cur.id} if isinstance(cur, Ask) else set()
+    while isinstance(cur, Ask) and isinstance(up := state.subjects.get(cur.parent or ""), Ask) and up.id not in seen:
+        seen.add(up.id)
+        cur = up
+    return cur.id if isinstance(cur, Ask) else (cur.ask or lane_id) if isinstance(cur, Task) else lane_id
+
+
 async def start_local_pi(
     id: str,
     data: Mapping[str, Any],
@@ -971,6 +984,7 @@ async def start_local_pi(
     sub: Subject | None,
 ) -> Outcome:
     run_id, role, lane_id = data["run"], data["role"], bound.id if bound is not None else None
+    drive_id = data.get("drive") or run_drive(state, sub, lane_id)
     picked = bound.model if bound is not None and role == "owner" else None
     resident = bound is not None and pi.is_resident(role, profile, bound.model)
     repo_name, task_model = (sub.repo, sub.model) if isinstance(sub, Task) else (None, None)
@@ -983,7 +997,7 @@ async def start_local_pi(
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
         return "run.started", run_id, info | {"driver": pi.DRIVER, "read": mark}
 
-    if (existing := PI_HOST.run_proc(run_id)) is not None:
+    if (existing := PI_HOST.run_proc(run_id, drive=drive_id)) is not None:
         mark = int(head["read"]) if "read" in head else existing.read
         return started_out(existing.pid, head.get("model") or model_id, existing.session or head.get("session"), mark)
 
@@ -1001,7 +1015,7 @@ async def start_local_pi(
         finished = [r for r in state.of(Run) if r.about == data["about"] and r.finished is not None and r.id != run_id]
         last = max(finished, key=lambda r: r.finished) if finished else None
         curated_fresh = bound.curated > 0.0 and last is not None and (last.started or 0.0) < bound.curated
-        proc = PI_HOST.resident(lane_id)
+        proc = PI_HOST.resident(lane_id, drive=drive_id)
         if proc is not None and (curated_fresh or proc.config != cfg):
             await proc.close()
             proc = None
@@ -1085,6 +1099,7 @@ async def start_local_pi(
                 resident=resident,
                 config=cfg,
                 lane=lane_id,
+                drive=drive_id,
                 session=new_sid,
                 run_file=run_file,
                 cleanup=[p for p in (sys_file, run_file) if p is not None],
@@ -1888,15 +1903,47 @@ class BoxHost(Host):
 
 
 class PiHost(Host):
-    def run_proc(self, run_id: str, *, alive: bool = True) -> pi.Proc | None:
-        return next((p for p in pi.LIVE if p.run_id == run_id and (not alive or p.alive)), None)
+    def _procs(self, drive: str | None = None) -> list[pi.Proc]:
+        want = DRIVE.get() if drive is None else drive
+        return [p for p in list(pi.LIVE) if (p.home is None or p.home == HOME) and (want is None or p.drive == want)]
 
-    def resident(self, lane_id: str) -> pi.Proc | None:
-        return next((p for p in pi.LIVE if p.resident and p.lane == lane_id and p.home == HOME and p.alive), None)
+    def run_proc(self, run_id: str, *, alive: bool = True, drive: str | None = None) -> pi.Proc | None:
+        return next((p for p in self._procs(drive) if p.run_id == run_id and (not alive or p.alive)), None)
 
-    async def stop_lane(self, lane_id: str) -> None:
-        if targets := [p for p in list(pi.LIVE) if p.lane == lane_id and p.home == HOME]:
+    def resident(self, lane_id: str, *, drive: str | None = None) -> pi.Proc | None:
+        return next((p for p in self._procs(drive) if p.resident and p.lane == lane_id and p.alive), None)
+
+    async def stop_lane(self, lane_id: str, *, drive: str | None = None) -> None:
+        if targets := [p for p in self._procs(drive) if p.lane == lane_id]:
             await asyncio.gather(*(p.close() for p in targets), return_exceptions=True)
+
+    async def _steer_locked(
+        self, proc: pi.Proc, run_id: str, drive_id: str | None, text: str, mode: str = "steer"
+    ) -> str | None:
+        if not (proc.alive and proc.run_id == run_id and proc.drive == drive_id and proc.settled_code is None):
+            return f"{run_id} is no longer live"
+        if proc.stream is not None and inspect_stream(proc.stream)[3] is not None:
+            return f"{run_id} already exited"
+        if not (st := await proc.state()) or not (st.get("isStreaming") or st.get("isCompacting")):
+            return f"{run_id} is not streaming"
+        resp = await proc.rpc(mode, message=text, timeout=15.0)
+        return None if resp.get("success") else str(resp.get("error") or "pi steer failed")
+
+    async def steer_run(self, request: Mapping[str, Any], *, state: State | None = None) -> dict[str, Any]:
+        req = request if isinstance(request, Mapping) else {}
+        run_id = req.get("run") if isinstance(req.get("run"), str) else ""
+        bad = next((k for k in ("run", "drive", "text") if not isinstance(req.get(k), str) or not req[k].strip()), None)
+        why: str | None = f"{bad} is required" if bad else None
+        if why is None and state is not None:
+            why = reduce.steer_refusal(state, run_id, req["text"])
+        if why is None:
+            drive_id = req["drive"]
+            if (proc := self.run_proc(run_id, drive=drive_id)) is None or proc.resident:
+                why = f"{run_id} has no live local pi worker in {drive_id}"
+            else:
+                async with STEERING.setdefault(run_id, asyncio.Lock()):
+                    why = await self._steer_locked(proc, run_id, drive_id, req["text"])
+        return {"run": run_id, "status": "refused", "reason": why} if why else {"run": run_id, "status": "queued"}
 
     async def close(self) -> None:
         if targets := list(pi.LIVE):
@@ -2163,26 +2210,27 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
     run = state.subjects.get(effect.data["run"])
     if not isinstance(run, Run) or not run.open or not run.stream:
         return None
+    worker = run.role != "owner"
+    drive_id = effect.data.get("drive") or run_drive(state, run, run.lane)
     async with STEERING.setdefault(run.id, asyncio.Lock()):
-        info = inspect_stream(Path(run.stream))
-        if info[3] is not None or not (pending := list(run.inbox[run.read :])):
+        if inspect_stream(Path(run.stream))[3] is not None:
             return None
-        if (proc := PI_HOST.run_proc(run.id)) is None:
+        if worker and not (drive_id and reduce.pi_steerable(run) and not reduce.task_stopped(state, run)):
             return None
+        proc = PI_HOST.run_proc(run.id, drive=drive_id if worker else None)
+        if proc is None or (worker and proc.resident):
+            return None
+        pending = list(effect.data.get("seqs") or run.inbox[run.read :]) if worker else list(run.inbox[run.read :])
         if not (unsent := [s for s in pending if s not in proc.sent_seqs]):
-            return None
-        st = await proc.state()
-        if not st or not (st.get("isStreaming") or st.get("isCompacting")):
             return None
         events = {ev["seq"]: ev for ev in load_events(state, unsent)}
         now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
         for s in unsent:
             if (ev := events.get(s)) is None:
                 break
-            mode = "steer" if s in run.wakes else "follow_up"
+            mode = "steer" if worker or s in run.wakes else "follow_up"
             payload = json.dumps({"now": now, "events": [ev]}, default=sorted)
-            resp = await proc.rpc(mode, message=payload, timeout=15.0)
-            if not resp.get("success"):
+            if await PI_HOST._steer_locked(proc, run.id, drive_id if worker else proc.drive, payload, mode):
                 break
             proc.sent_seqs.add(s)
         return None
