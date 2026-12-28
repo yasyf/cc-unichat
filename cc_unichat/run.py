@@ -631,8 +631,8 @@ def box_script(command: str | None, ref: str | None = None, repo: str | None = N
     q = tree if at else f"~/box/{shlex.quote(tree.removeprefix('~/box/'))}"
     url = shlex.quote(f"{PUBLIC_GIT}/{repo}.git" if at else f"https://github.com/{repo}")
     head = f"cd {tree}" if baked else f"git init -q {q} && cd {q} && git remote add origin {url}"
-    prep = f"{head} && git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
-    return f"{prep} && {command}" if command is not None else prep
+    got = f"{head} && git fetch -q --filter=blob:none origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
+    return f"{got} && {command}" if command is not None else got
 
 
 def push_keys(machine: str, only: list[str] | None) -> list[str]:

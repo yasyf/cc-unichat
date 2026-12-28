@@ -104,12 +104,32 @@ def test_a_box_for_another_repos_ref_fetches_it_from_that_repo_in_a_fresh_clone(
     hosts = run.PROFILES["hosts"] | {"box_checkout": "~/app", "box_repo": "acme/app"}
     monkeypatch.setitem(run.PROFILES, "hosts", hosts)
     clone = "git init -q ~/box/cc-slack && cd ~/box/cc-slack && git remote add origin https://github.com/yasyf/cc-slack"
-    fetch = "git fetch -q --depth 1 origin 107ce88 && git checkout -q FETCH_HEAD && go test ./..."
+    fetch = "git fetch -q --filter=blob:none origin 107ce88 && git checkout -q FETCH_HEAD && go test ./..."
     assert run.box_script("go test ./...", "107ce88", "yasyf/cc-slack") == f"{clone} && {fetch}"
-    assert run.box_script("make", "dev", "ACME/app").startswith("cd ~/app && git fetch -q --depth 1 origin dev && ")
+    assert run.box_script("make", "dev", "ACME/app").startswith(
+        "cd ~/app && git fetch -q --filter=blob:none origin dev && "
+    )
     monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
     with pytest.raises(RuntimeError, match="box_checkout"):
         run.box_script("make", ref="dev")
+
+
+def test_a_box_clone_of_a_branch_merges_its_advanced_main_and_passes_the_push_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(run, "PUBLIC_GIT", f"file://{tmp_path}")
+    setup, config = identities()
+    names = {f"GIT_{who}_{what}": "t" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
+    env = os.environ | names | {"HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"} | config
+    clone = run.box_script(None, "feat", "remote", at=tmp_path / "work")
+    tip = "(cd seed && git checkout -q {} && git commit -q --allow-empty -m tip && git push -q ../remote.git {})"
+    merge = "git -C work fetch -q origin main && git -C work merge -q -m merge FETCH_HEAD"
+    script = " && ".join([setup, SEED, tip.format("-b feat", "feat"), f"({clone})", tip.format("main", "main"), merge])
+    subprocess.run(["sh", "-c", script], cwd=tmp_path, env=env, check=True)
+    pushed = subprocess.run(["git", "-C", "work", "push", "-q", "origin", "HEAD:feat"], cwd=tmp_path, env=env)
+    read = "git -C work rev-parse --is-shallow-repository && git -C work config --get remote.origin.partialclonefilter"
+    said = subprocess.run(["sh", "-c", read], cwd=tmp_path, env=env, capture_output=True, text=True).stdout
+    assert (pushed.returncode, said) == (0, "false\nblob:none\n")
 
 
 @pytest.mark.parametrize(
