@@ -39,6 +39,7 @@ WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
+JOB_KEYS = ("github", "github_app")
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 STEERING: dict[str, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
@@ -630,20 +631,19 @@ def box_script(command: str | None, ref: str | None = None, repo: str | None = N
     return f"{got} && {command}" if command is not None else got
 
 
-async def keyed(machine: str, run_id: str, repo_name: str | None = None) -> None:
+async def keyed(machine: str, run_id: str, repo_name: str | None = None, *, only: Sequence[str] | None = None) -> None:
     cc = remote_config()
     url, signer = cc.get("credential_url"), cc.get("credential_grant")
-    if url is None and signer is None:
-        return
     valid_signer = isinstance(signer, list) and bool(signer) and all(isinstance(a, str) and a for a in signer)
     if not (isinstance(url, str) and url.strip() and valid_signer):
         raise RuntimeError("remote credential_url and credential_grant must both be configured")
     grant_repo = repo_name or PROFILES["hosts"].get("box_repo") or ""
-    ttl = str(cc.get("credential_ttl") or STEP_TTL)
-    argv = [*signer, "--run", run_id, "--box", machine, *(["--repo", grant_repo] if grant_repo else []), "--ttl", ttl]
+    repo_args = ["--repo", grant_repo] if grant_repo else []
+    argv = [*signer, "--run", run_id, "--box", machine, *repo_args, "--ttl", STEP_TTL]
     if not (grant := (await output(*argv)).decode().strip()):
         raise RuntimeError(f"credential grant command returned empty output for {machine}")
-    push = remote("keys", "push", "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
+    scoped = ["--only", ",".join(only)] if only else []
+    push = remote("keys", "push", *scoped, "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
     if missing := parse_json(await output(*push, stdin=f"{grant}\n")).get("missing"):
         raise RuntimeError(f"{machine} missing required keys: {', '.join(sorted(missing))}")
 
@@ -916,7 +916,7 @@ async def start_job(
         head = head or await claim_box(step, driver=BOX)
         if not step_gate.exists():
             write_private(stream, json.dumps(head) + "\n")
-            await keyed(head["host"], data["run"], task.repo)
+            await keyed(head["host"], data["run"], task.repo, only=JOB_KEYS)
             spec = remote_config().get("ccu", CCU)
             await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
             args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
