@@ -538,11 +538,11 @@ def event_fixture(path: Path, scale: float) -> tuple[Any, Any, list[tuple[str, s
             lane, ch, pr_id, branch, head = f"lane-a{k}", f"C{k:04}", f"acme/repo#{k + 1}", f"feat-{k}", f"{k + 1:040x}"
             ask = f"ask-{step_ev('owner.said', f'{ch}/active-{k}.0', {'text': f'active ask {k}', 'channel': ch})}"
             step_ev("judge.answered", ask, {"question": "route", "lane": lane, "channel": ch})
+            t_kw = {"brief": f"active pr task {k}", "role": "builder", "repo": "acme/repo"}
+            pr_run = f"run-{step_ev('task', ask, t_kw)}"
             if owner_run := state[lane].run:
                 end_o = {"outcome": "ok", "dollars": 0.01, "consumed": list(state[owner_run].inbox)}
                 step_ev("run.ended", owner_run, end_o)
-            t_kw = {"brief": f"active pr task {k}", "role": "builder", "repo": "acme/repo"}
-            pr_run = f"run-{step_ev('task', ask, t_kw)}"
             step_ev("change.reported", pr_id, {"run": pr_run, "head": head, "ready": True})
             step_ev("change.read", pr_id, read_payload(head, branch, f"Synthetic active PR {k}", "success"))
             step_ev("change.graded", pr_id, {"head": head, "read": head, "verdict": "green", "kind": "no approval"})
