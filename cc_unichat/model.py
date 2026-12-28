@@ -246,15 +246,33 @@ class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    index: Mapping[str, Subject] | None = field(default=None, repr=False, compare=False)
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
+    @property
+    def opened(self) -> Mapping[str, Subject]:
+        """The open subjects: found once, then kept by put and drop at the cost of open work, not of history."""
+        if (index := self.index) is None:
+            index = MappingProxyType({k: s for k, s in self.subjects.items() if s.open})
+            object.__setattr__(self, "index", index)
+        return index
+
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        index = None if self.index is None else dict(self.index)
+        for s in () if index is None else subjects:
+            if s.open:
+                index[s.id] = s
+            else:
+                index.pop(s.id, None)
+        kept = None if index is None else MappingProxyType(index)
+        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}), index=kept)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        kept = None if self.index is None else MappingProxyType({k: v for k, v in self.index.items() if k not in ids})
+        subjects = MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids})
+        return replace(self, subjects=subjects, index=kept)
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))

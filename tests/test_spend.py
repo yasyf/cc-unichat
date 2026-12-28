@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -9,8 +10,9 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from cc_unichat import judge, run
+from cc_unichat.changes import Change
 from cc_unichat.hosts import JOB, LOCAL, META, local, queued
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task, Wait, until
 from cc_unichat.spend import (
     BUDGET,
     DEFAULT,
@@ -18,7 +20,9 @@ from cc_unichat.spend import (
     Budget,
     Raise,
     age,
+    attention,
     bounds,
+    clock,
     gate,
     hosts,
     lane_of,
@@ -328,6 +332,54 @@ def test_show_counts_the_hosts_released_today_and_lists_local_runs() -> None:
     shown = hosts(story.state, 0.0)
     assert shown["released"] == 1 and shown["held"] == []
     assert [r["run"] for r in shown["local"]] == ["run-2"]
+
+
+def test_attention_lists_what_waits_and_counts_quiet_work_from_the_kept_open_index() -> None:
+    cards = [
+        Decision(id=f"dec-{i}", wait=OWNER, ask="ask-1", lane="lane-a", doc={"title": f"Pick {i}"}) for i in range(12)
+    ]
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        *cards,
+        Decision(id="dec-old", wait=None, ask="ask-1", lane="lane-a", doc={"title": "Answered"}, answer="Yes"),
+        Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="Base", outcome="failed"),
+        Task(id="task-2", wait=OWNER, ask="ask-1", lane="lane-a", brief="On base", after=("task-1",)),
+        Task(id="task-3", wait=OWNER, ask="ask-1", lane="lane-a", brief="Ready"),
+        Task(id="task-4", wait=OWNER, ask="ask-1", lane="lane-a", brief="After ready", after=("task-3",)),
+        Run(id="run-7", wait=Wait(deadline=900.0), role="builder", about="task-7", lane="lane-a"),
+        Run(id="run-8", wait=until(BUDGET), role="builder", about="task-8", lane="lane-a", held={"run": "run-8"}),
+        Run(id="run-9", wait=until("slot"), role="builder", about="task-9", lane="lane-a", held={"run": "run-9"}),
+        Hold(id="hold-box", wait=Wait(deadline=1800.0), why="box quota"),
+        Change(
+            id="o/r#5",
+            wait=OWNER,
+            repo="o/r",
+            number=5,
+            ask="ask-1",
+            lane="lane-a",
+            head="abc",
+            active=1.0,
+            checks={"ci": "failure", "lint": "success"},
+        ),
+    )
+    assert attention(state) == "\n".join(
+        [
+            "Waiting on you (12):",
+            *(f"  dec-{i}  decision  lane-a  Pick {i}" for i in sorted(range(12), key=str)[:10]),
+            "  +2 more",
+            "Holds (2):",
+            f"  hold-box  box quota, frees {clock(state, 1800.0)}",
+            "  1 run held for spend",
+            "Blocked (1):",
+            "  task-2  builder  lane-a  blocked by task-1 (failed)",
+            "Faults (1):",
+            "  o/r#5  lane-a  red: ci",
+            "Quiet: 1 running, 2 ready to start, 1 waiting on other work, 1 open lanes;"
+            " `ccu show --all` lists every row.",
+        ]
+    )
+    later = state.put(replace(cards[0], wait=None), cards[1]).drop("task-4")
+    assert dict(later.opened) == {k: s for k, s in later.subjects.items() if s.open} and "dec-0" not in later.opened
 
 
 def test_live_summary_reports_empty_state_and_formats_ages() -> None:

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import hosts as host
 from . import model, reduce
-from .changes import Approval, Change, PastQueue, read, setting
+from .changes import RED, Approval, Change, PastQueue, read, setting
 from .hosts import JOB, META, PROFILES, capped, local, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
@@ -450,6 +450,18 @@ def age(started: float | None, at: float) -> str:
     return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{(s % 3600) // 60}m"
 
 
+def why_held(r: Run) -> str:
+    ids = r.wait.until if r.wait else ()
+    return "spend" if BUDGET in ids else "quota" if host.HOLD_BOX in ids else "slot"
+
+
+def card_row(state: State, d: Decision) -> str:
+    pr = isinstance(d, Approval | PastQueue)
+    cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
+    title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
+    return f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}"
+
+
 def live(state: State, at: float) -> str:
     def ref(id: str) -> str:
         return s.change if isinstance(s := state.subjects.get(id), Approval | PastQueue) else id
@@ -469,10 +481,6 @@ def live(state: State, at: float) -> str:
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
     gens = host.generations(state)
-    def why_held(r: Run) -> str:
-        ids = r.wait.until if r.wait else ()
-        return "spend" if BUDGET in ids else "quota" if host.HOLD_BOX in ids else "slot"
-
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
         for t in host.queued(state)
@@ -490,15 +498,49 @@ def live(state: State, at: float) -> str:
         for t in sorted(state.live(Task), key=lambda t: seq(t.id))
         if (blk := host.blocked_by(state, t))
     ]
-    cards = []
-    for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):
-        pr = isinstance(d, Approval | PastQueue)
-        cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
-        title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
-        cards.append(f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}")
+    cards = [card_row(state, d) for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id))]
     parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), *(("Holds", holds),) * bool(holds))
     parts = (*parts, *(("Blocked", blocked),) * bool(blocked), ("Open cards", cards))
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
+
+
+def attention(state: State, top: int = 10) -> str:
+    """What waits on the owner or cannot finish alone, from the open subjects only; quiet work is only counted."""
+    subs = list(state.opened.values())
+    runs = [s for s in subs if isinstance(s, Run) and s.role != "judge"]
+    held = Counter(why_held(r) for r in runs if r.held is not None)
+    stops = sorted((why, n) for why, n in held.items() if why != "slot")
+    tasks = [s for s in subs if isinstance(s, Task) and s.id not in {r.about for r in runs}]
+    stuck = sorted(((t, f) for t in tasks if (f := host.blockers(state, t)[1])), key=lambda tf: seq(tf[0].id))
+    ready = sum(host.runnable(state, t) for t in tasks)
+    pauses = sorted((s for s in subs if isinstance(s, model.Hold)), key=lambda h: h.id)
+    red = sorted((c for c in subs if isinstance(c, Change) and RED & set(c.checks.values())), key=lambda c: c.id)
+    cards = [
+        card_row(state, d) for d in sorted((s for s in subs if isinstance(s, Decision)), key=lambda d: (d.lane, d.id))
+    ]
+    holds = [
+        f"  {h.id}  {h.why}" + (f", frees {clock(state, h.wait.deadline)}" if h.wait.deadline else "") for h in pauses
+    ]
+    holds += [f"  {n} run{'s' * (n > 1)} held for {why}" for why, n in stops]
+    blocked = [
+        f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{d} ({host.dep_state(state, d)})' for d in f)}"
+        for t, f in stuck
+    ]
+    faults = [f"  {c.id}  {c.lane}  red: {', '.join(n for n, v in c.checks.items() if v in RED)}" for c in red]
+    parts = [("Waiting on you", cards, len(cards)), ("Holds", holds, len(pauses) + sum(n for _, n in stops))]
+    parts += [("Blocked", blocked, len(blocked)), ("Faults", faults, len(faults))]
+    lines = []
+    for name, rows, total in parts:
+        more = [f"  +{len(rows) - top} more"] if len(rows) > top else []
+        lines.append("\n".join([f"{name} ({total}):", *rows[:top], *more]) if rows else f"{name}: none")
+    quiet = {
+        "running": len(runs) - held.total(),
+        "ready to start": ready + held["slot"],
+        "waiting on other work": len(tasks) - ready - len(stuck),
+        "open lanes": sum(isinstance(s, Lane) for s in subs),
+    }
+    counted = ", ".join(f"{n} {what}" for what, n in quiet.items())
+    return "\n".join([*lines, f"Quiet: {counted}; `ccu show --all` lists every row."])
 
 
 def brief(out: Mapping[str, Any], top: int = 10) -> str:

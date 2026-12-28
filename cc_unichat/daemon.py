@@ -395,7 +395,8 @@ class Daemon:
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | runner.ask_facts(self.state, found)
-            bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
+            text = spend.live if data.get("full") else lambda s, _: spend.attention(s)
+            bare = spend.hosts if data.get("json") else lambda s, t: {"text": text(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":
             if fresh := (run := self.state[subject]).inbox[run.read :]:

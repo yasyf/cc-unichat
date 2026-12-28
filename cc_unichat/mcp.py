@@ -129,7 +129,7 @@ def param_schema(p: click.Parameter) -> dict[str, Any]:
 
 def tool_spec(verb: str) -> dict[str, Any]:
     name, cmd = verb.replace(" ", "_"), cli.command(verb)
-    params = [p for p in cmd.params if (name, named(p)) != ("show", "json")]
+    params = [p for p in cmd.params if name != "show" or named(p) not in ("json", "all")]
     props = {named(p): param_schema(p) for p in params} | (READ_PROPS if name in DESCRIPTIONS else {})
     schema = {"type": "object", "properties": props, "required": [named(p) for p in params if p.required]}
     return {"name": name, "description": DESCRIPTIONS.get(name, cmd.help), "inputSchema": schema}
@@ -138,7 +138,7 @@ def tool_spec(verb: str) -> dict[str, Any]:
 def live_rows(subject: str) -> list[str]:
     own = {subject, *(k for k, v in cli.rpc("show", subject, list=True).items() if v.endswith(" open"))}
     section, rows = "", []
-    for line in cli.rpc("show", "")["text"].splitlines():
+    for line in cli.rpc("show", "", full=True)["text"].splitlines():
         if not line.startswith("  "):
             section = line.split(" (", 1)[0].split(":", 1)[0]
         elif (text := line.strip()) and text.split()[0] in own:
@@ -148,7 +148,7 @@ def live_rows(subject: str) -> list[str]:
 
 def run_show(subject: str = "", list: bool = False, fields: Sequence[str] = (), budget: int = DEFAULT_BUDGET) -> str:
     if list or not subject:
-        reply = cli.rpc("show", subject, list=list)
+        reply = cli.rpc("show", subject, list=list, full=True)
         return compact(reply, fields, budget) if list else clip(reply["text"], budget)
     found = cli.rpc("show", subject)
     parts = [found, *([cli.rpc("show", found["runs"][-1])] if found.get("runs") else [])]
