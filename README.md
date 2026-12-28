@@ -7,7 +7,7 @@
 
 ## Hosts
 
-Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`), `remote` claims a Sprite through `cc-remote` (`builder`, `rote`), and `cursor` (`implement`) drives the Cursor Cloud API v1 in-daemon using `CURSOR_API_KEY` or `~/.config/cursor/api-key` and the target repo's `.claude/unichat/config.toml` `cursor_env`.
+Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`, `find`, `research`, `review`), and `remote` claims a remote box through `cc-remote` (`builder`, `rote`, `implement`).
 
 ## Renamed repos and merge methods
 
