@@ -8524,3 +8524,118 @@ def test_projection_reads_snapshot_links_without_traversing_unrelated_history(
         "ruling-6",
         "ruling-7",
     ]
+
+
+def test_projection_bounds_same_lane_history_with_full_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    def mk_task(id: str, brief: str, **kw: Any) -> Task:
+        return Task(id=id, wait=kw.pop("wait", None), ask="ask-1", lane="lane-a", brief=brief, **kw)
+
+    def mk_run(id: str, about: str, **kw: Any) -> Run:
+        return Run(id=id, wait=kw.pop("wait", None), role=kw.pop("role", "builder"), about=about, lane="lane-a", **kw)
+
+    head = (
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-open-run", "task-open-next"), words="handoff", source="web/1", lane="lane-a"),
+        Post(
+            id="post-1",
+            wait=None,
+            about="ask-1",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "Update sent"}]},
+            at=500.0,
+            ref="C1/500",
+        ),
+    )
+    tail = (
+        mk_run("run-500", "lane-a", role="owner", outcome="ok", started=1000.0, finished=1010.0),
+        mk_run("run-501", "lane-a", role="owner", outcome="failed", started=1015.0, finished=1020.0),
+        mk_task("task-unseen-a", "unseen a", outcome="ok"),
+        mk_run("run-602", "task-unseen-a", outcome="ok", finished=1008.0, result="res-a"),
+        mk_task("task-unseen-b", "unseen b", outcome="ok"),
+        mk_run("run-601", "task-unseen-b", outcome="failed", finished=1005.0, result="try-1"),
+        mk_run("run-603", "task-unseen-b", outcome="ok", finished=1008.0, result="try-2"),
+        mk_task("task-unseen-nores", "no result", outcome="failed"),
+        mk_run("run-604", "task-unseen-nores", outcome="failed", finished=1006.0),
+        mk_task("task-judge-only", "judge only", outcome="ok"),
+        mk_run("run-605", "task-judge-only", role="judge", outcome="ok", finished=1009.0, result="j"),
+        mk_task("task-open-run", "open running", wait=until("run-611")),
+        mk_run("run-610", "task-open-run", outcome="failed", finished=900.0, result="earlier"),
+        mk_run("run-611", "task-open-run", wait=OWNER, started=1012.0),
+        mk_task("task-open-next", "open dep", wait=Wait(deadline=2000.0), after=("task-unseen-a", "task-open-run")),
+    )
+    history: list[Any] = [
+        mk_run(f"run-{i}", "lane-a", role="owner", outcome="ok", started=float(i * 10), finished=float(i * 10 + 5))
+        for i in range(1, 81)
+    ]
+    for i in range(1, 201):
+        tid = f"task-seen-{i}"
+        history += [
+            mk_task(tid, f"seen {i}", outcome="ok"),
+            mk_run(f"run-seen-{i}", tid, outcome="ok", finished=float(800 + i), result=f"done {i}"),
+        ]
+    for i in range(1, 21):
+        tid = f"task-stop-{i}"
+        history += [
+            mk_task(tid, f"stop {i}", outcome="stopped"),
+            mk_run(f"run-stop-{i}", tid, outcome="ok", finished=float(1001 + i), result=f"stopped {i}"),
+        ]
+    base, big = State().put(*head, *tail), State().put(*head, *history, *tail)
+    assert big.subjects.links == Subjects(dict(big.subjects)).links
+    want = run.projection(base, "lane-a")
+
+    touched: set[str] = set()
+    queried: list[tuple[str, str]] = []
+    real_get, real_linked = State.__getitem__, State.linked
+
+    def spy_get(s: State, key: str) -> Any:
+        touched.add(key)
+        return real_get(s, key)
+
+    def spy_linked(s: State, link: str, id: str) -> Any:
+        queried.append((link, id))
+        return real_linked(s, link, id)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("full scan during projection")
+
+    monkeypatch.setattr(State, "__getitem__", spy_get)
+    monkeypatch.setattr(State, "linked", spy_linked)
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(State, "live", fail_scan)
+    monkeypatch.setattr(Subjects, "values", fail_scan)
+
+    got = run.projection(big, "lane-a")
+    assert got == want
+    assert [t["id"] for t in got["tasks"]] == [
+        "task-unseen-a",
+        "task-unseen-b",
+        "task-unseen-nores",
+        "task-open-run",
+        "task-open-next",
+    ]
+    assert [r["id"] for r in got["runs"]] == ["run-610", "run-611"]
+    assert got["returns"] == [
+        {"task": "task-unseen-b", "run": "run-601", "outcome": "failed"},
+        {"task": "task-unseen-a", "run": "run-602", "outcome": "ok"},
+        {"task": "task-unseen-b", "run": "run-603", "outcome": "ok"},
+    ]
+    assert got["open"][0]["last_told"]["post"] == "post-1"
+    assert not any(i.startswith(("task-seen-", "run-seen-", "task-stop-", "run-stop-")) for i in touched)
+    assert not any(f"run-{i}" in touched for i in range(1, 81))
+    assert ("of_ask", "ask-1") not in queried and ("run_of", "lane-a") not in queried
+
+    advanced = big.put(
+        mk_run("run-700", "lane-a", role="owner", outcome="ok", started=1008.0, finished=1015.0),
+        mk_run("run-701", "task-unseen-a", outcome="ok", finished=1016.0, result="fresh"),
+    )
+    assert advanced.subjects.links == Subjects(dict(advanced.subjects)).links
+    touched.clear()
+    queried.clear()
+    after_adv = run.projection(advanced, "lane-a")
+    assert [t["id"] for t in after_adv["tasks"]] == ["task-unseen-a", "task-open-run", "task-open-next"]
+    assert after_adv["returns"] == [{"task": "task-unseen-a", "run": "run-701", "outcome": "ok"}]
+    assert not any(i.startswith(("task-seen-", "run-seen-", "task-stop-", "run-stop-")) for i in touched)
+
+    rolled = advanced.drop("run-700", "run-701")
+    assert rolled.subjects.links == Subjects(dict(rolled.subjects)).links
+    assert run.projection(rolled, "lane-a") == want
