@@ -1945,7 +1945,8 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
             {"kind": "tell", "subject": coord, "data": {"run": coord, "text": "status", "operator": True}}
         )
         t2 = d_imp.answer(
-            {"kind": "tell", "subject": worker_run, "data": {"run": worker_run, "text": "note", "to": "peer"}}
+            {"kind": "tell", "subject": worker_run, "data": {"run": worker_run, "text": "note", "to": "peer"}},
+            local=False,
         )
         assert "seq" in t1 and "seq" in t2
         boxes = mailboxes(d_imp.state)
