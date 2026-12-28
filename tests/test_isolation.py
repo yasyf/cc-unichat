@@ -294,3 +294,114 @@ def test_budget_zone_change_preserves_booked_spend_per_drive_and_rank() -> None:
     story("task", ask_o, brief="o3", role="builder")
     run_o3 = next(r for r in story.state.live(Run) if r.about == f"task-{story.state.seq}")
     assert run_o3.held is not None and run_o3.wait == until(BUDGET)
+
+
+async def http_post(port: int, path: str, body: dict[str, Any], token: str) -> tuple[int, bytes]:
+    raw = json.dumps(body).encode()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        req = (
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+            f"X-CCU-Token: {token}\r\nContent-Length: {len(raw)}\r\n\r\n"
+        ).encode()
+        writer.write(req + raw)
+        await writer.drain()
+        head, _, resp = (await reader.read()).partition(b"\r\n\r\n")
+        return int(head.split(b" ", 2)[1]), resp
+    finally:
+        writer.close()
+
+
+@pytest.mark.anyio
+async def test_question_receipt_correlates_across_restart_dedups_retries_and_blocks_wrong_drive(tmp_path: Path) -> None:
+    clock, db_path, delivered = [100.0], tmp_path / "drives.db", list[dict[str, Any]]()
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        pid = effect.data["post"]
+        return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
+
+    async def deliver(_id: str, effect: Effect, _state: State) -> None:
+        delivered.append(dict(effect.data))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    inert = ("run.follow", "run.check", "run.stop", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")
+    executors = {"run.start": start_run, "publish": publish, "deliver_answer": deliver, **{k: noop for k in inert}}
+
+    async def boot() -> tuple[log.DriveLog, Drives, web.Web, asyncio.Server, int]:
+        st = log.DriveLog(db_path)
+        dr = Drives(st, executors, now=lambda: clock[0])
+        ch = web.Web(dr)
+        srv = await asyncio.start_server(lambda r, w: ch.handle(r, w, True), "127.0.0.1", 0)
+        return st, dr, ch, srv, srv.sockets[0].getsockname()[1]
+
+    async def shutdown(st: log.DriveLog, dr: Drives, ch: web.Web, srv: asyncio.Server) -> None:
+        for d in dr.daemons.values():
+            while d.running:
+                await asyncio.gather(*list(d.running))
+            if d.timer is not None:
+                d.timer.cancel()
+        if ch.timer is not None:
+            ch.timer.cancel()
+        srv.close()
+        st.db.close()
+
+    st, dr, ch, srv, _ = await boot()
+    try:
+        da, db = dr.open("drive-a"), dr.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}})
+        da_ask = next(a.id for a in da.state.live(Ask) if a.mail)
+        da_task = next(t.id for t in da.state.live(Task) if t.ask == da_ask)
+        run_a = next(r.id for r in da.state.live(Run) if r.about == da_task)
+
+        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": "lane-a", "data": {"run": run_a, "request_id": "req-orig-1", "doc": QUESTION}})
+        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"request_id": "req-orig-1", "doc": QUESTION}})
+        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "", "doc": QUESTION}})
+        asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": da_ask, "data": {"run": run_a, "request_id": "req-orig-1", "doc": QUESTION}})
+        dec_id = f"dec-{asked['seq']}"
+        assert (da.state[dec_id].ask, da.state[dec_id].run, da.state[dec_id].request_id) == (da_ask, run_a, "req-orig-1")
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, db = dr.daemons["drive-a"], dr.daemons["drive-b"]
+        assert (da.state[dec_id].open, da.state[dec_id].ask, da.state[dec_id].run, da.state[dec_id].request_id) == (
+            True, da_ask, run_a, "req-orig-1"
+        )
+        assert (await http_post(port, "/act", {"drive": "drive-b", "action": f"answer:{dec_id}", "value": "Yes"}, ch.token))[0] == 400
+        assert (await http_post(port, "/act", {"action": f"answer:{dec_id}", "value": "Yes"}, ch.token))[0] == 400
+        db.submit("decision.answered", dec_id, {"answer": "Yes", "frame": "wrong-drive-key"})
+        assert da.state[dec_id].open and da.state[dec_id].answer is None and delivered == []
+
+        da.submit("decision.answered", dec_id, {"answer": "Yes", "frame": "ans-retry-1", "request_id": "ans-req-1"})
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        ans_seq = da.state[dec_id].answer_seq
+        expected = {"drive": da_ask, "run": run_a, "request_id": "req-orig-1", "decision": dec_id, "answer": "Yes", "answer_seq": ans_seq}
+        assert isinstance(ans_seq, int) and delivered == [expected] and da.log.pending("deliver_answer") == []
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+    st, dr, ch, srv, port = await boot()
+    try:
+        dr.started()
+        [d.resume() for d in dr.daemons.values()]
+        da = dr.daemons["drive-a"]
+        da.submit("decision.answered", dec_id, {"answer": "No", "frame": "ans-retry-2", "request_id": "ans-req-2"})
+        assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{dec_id}", "value": "No"}, ch.token))[0] == 200
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert delivered == [expected]
+        assert da.state[dec_id].answer == "Yes" and da.state[dec_id].answer_seq == ans_seq
+        assert da.log.pending("deliver_answer") == []
+    finally:
+        await shutdown(st, dr, ch, srv)

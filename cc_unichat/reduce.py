@@ -580,14 +580,8 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
 
 
 def fence_task(
-    state: State,
-    event: Event,
-    task: Task,
-    *,
-    after: tuple[str, ...] | None = None,
-    close: str | None = None,
-    why: str | None = None,
-    needs: Mapping[str, Any] = (),
+    state: State, event: Event, task: Task, *, after: tuple[str, ...] | None = None,
+    close: str | None = None, why: str | None = None, needs: Mapping[str, Any] = (),
 ) -> Result:
     live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
@@ -1063,6 +1057,11 @@ def label(state: State, doc: Mapping[str, Any]) -> str:
 def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if why := stopped_msg(subjects, subject):
         return why
+    if (req := data.get("request_id")) is not None:
+        if not (isinstance(req, str) and req and isinstance(data.get("run"), str) and data["run"]):
+            return "request_id and run must be non-empty strings"
+        if not isinstance(subjects.get(subject), Ask):
+            return f"{subject} is not an ask"
     if (old_id := data.get("replaces")) is None:
         return None
     if type(old := subjects.get(old_id)) is not Decision:
@@ -1097,7 +1096,9 @@ def decide(state: State, event: Event) -> Result:
             raise ValueError(f"{event.subject} cannot own a decision")
     if (old_id := event.data.get("replaces")) is not None:
         return replace_card(state, event, state[old_id], doc)
-    decision = Decision(id=f"dec-{event.seq}", wait=OWNER, ask=ask_id, lane=lane, doc=doc)
+    req = event.data.get("request_id")
+    run = event.data.get("run") if req else None
+    decision = Decision(id=f"dec-{event.seq}", wait=OWNER, ask=ask_id, lane=lane, doc=doc, run=run, request_id=req)
     state = state.put(decision)
     card = addressed(state, event, f"post-{event.seq}", decision.id, doc, apart=bool(event.data.get("apart")))
     state, effects = publish(state, event, card)
@@ -1115,11 +1116,9 @@ def decided(state: State, event: Event) -> Result:
     wait, answer, at, seq = (OWNER, None, None, None) if undo else (None, event.data["answer"], event.at, event.seq)
     updated = replace(decision, wait=wait, answer=answer, answered_at=at, answer_seq=seq, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
-    if undo:
-        state, woken = fence_dependents(state, event, (decision.id,), reopen=True)
-    else:
-        state, _ = sync_waits(state)
-        state, woken = schedule(state, event)
+    state, woken = (
+        fence_dependents(state, event, (decision.id,), reopen=True) if undo else schedule(sync_waits(state)[0], event)
+    )
     options = [o for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
     picked = [o for o in options if o["label"] == answer]
     asks = [Effect("judge", {"question": "picks", "about": decision.id})] if options and not undo and not picked else []
@@ -1128,6 +1127,12 @@ def decided(state: State, event: Event) -> Result:
     if quiet and isinstance(ask := state.subjects.get(decision.ask or ""), Ask) and not waiting(state, ask):
         state = state.put(replace(ask, wait=None)) if ask.open else state
     state, effects = settle(state, decision.lane, event)
+    if not undo and decision.run and decision.request_id and decision.ask:
+        drv = drive_of(state.subjects, decision.id)
+        effects.append(Effect("deliver_answer", {
+            "drive": drv.id if drv else decision.ask, "run": decision.run, "request_id": decision.request_id,
+            "decision": decision.id, "answer": answer, "answer_seq": seq,
+        }))
     return state, [*drawn, *woken, *effects, *asks]
 
 
@@ -1142,16 +1147,11 @@ def picks(state: State, event: Event) -> Result:
 
 
 def has_cycle(
-    subjects: Mapping[str, Subject],
-    node: str,
-    start_deps: Collection[str],
+    subjects: Mapping[str, Subject], node: str, start_deps: Collection[str],
     extra: Mapping[str, Collection[str]] | None = None,
 ) -> bool:
     def adj(u: str) -> Collection[str]:
-        if extra and u in extra:
-            return extra[u]
-        return deps(n) if isinstance(n := subjects.get(u), Task) else ()
-
+        return extra[u] if extra and u in extra else deps(n) if isinstance(n := subjects.get(u), Task) else ()
     return node in reachable(start_deps, adj)
 
 

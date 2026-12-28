@@ -44,6 +44,14 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -554,6 +562,14 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -914,6 +930,14 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -1127,6 +1151,14 @@
     "picked": {
       "default": true,
       "type": "tuple[str, ...]"
+    },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
     },
     "title": {
       "default": true,

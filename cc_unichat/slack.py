@@ -218,7 +218,7 @@ def marked(before: State, after: State, event: Event, effects: list[Effect]) -> 
 
 
 def tapped(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    tap = event.kind in ("decision.answered", "decision.undone") and "frame" in event.data
+    tap = event.kind in ("decision.answered", "decision.undone") and "frame" in event.data and "ref" in event.data
     if not tap or before.subjects.get(event.subject) is after.subjects.get(event.subject):
         return after, effects
     mark = {"ref": event.data["ref"], "emoji": TICK} | ({"remove": True} if event.kind == "decision.undone" else {})
