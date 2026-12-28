@@ -2725,10 +2725,24 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         finally:
             legacy_ro.db.close()
 
+        async def check_run(eid: str, effect: Effect, state: State) -> Any:
+            if effect.data["run"] == rem_run:
+                return "run.alive", rem_run, {}
+            return await _effects.EXECUTORS["run.check"](eid, effect, state)
+
+        async def follow_run(eid: str, effect: Effect, state: State) -> Any:
+            if effect.data["run"] == rem_run:
+                return None
+            return await _effects.EXECUTORS["run.follow"](eid, effect, state)
+
         async def noop(_id: str, _effect: Effect, _state: State) -> None:
             return None
 
-        execs = dict(_effects.EXECUTORS) | {k: noop for k in ("publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")}
+        execs = dict(_effects.EXECUTORS) | {
+            "run.check": check_run,
+            "run.follow": follow_run,
+            **{k: noop for k in ("publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")},
+        }
         drives = Drives(carried_store, execs, slots=PhysicalSlots(local=4, jobs=2))
         channel = web.Web(drives, owner="owner@example.test")
         peer_node = ["ws-beta"]
