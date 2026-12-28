@@ -114,7 +114,8 @@ def current_run() -> str | None:
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     drive = {"drive": d} if (d := call_env().get("CCU_DRIVE")) else {}
-    req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **data}}
+    body = {k: v for k, v in data.items() if k != "drive" or v}
+    req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **body}}
     if (ctx := CALL_CTX.get()) is not None:
         got, why = ccu.reply(ctx.rpc(req))
     elif kind in ccu.LOCAL_READS and not os.environ.get("CCU_URL"):

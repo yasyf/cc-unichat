@@ -927,7 +927,7 @@ def _load_project(
             subs.update(ro.by_ids(extra_refs))
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
-    view = project(ro.state(subs, seq_n), at, drive, about, isolated=isolated)
+    view = project(ro.state(subs, seq_n), at, drive, about, **({"isolated": True} if isolated else {}))
     view["repos"] = ro.change_repos()
     return view
 
@@ -970,6 +970,15 @@ class Web:
             db.execute("drop index if exists moments")
             db.execute(sql)
 
+    def _is_inert(self, drive: str) -> bool:
+        if self._ro_store is not None and threading.current_thread() is self._thread:
+            return self._ro_store.inert(drive)
+        ro_store = DriveLog(self._db_path, readonly=True)
+        try:
+            return ro_store.inert(drive)
+        finally:
+            ro_store.db.close()
+
     def _dm(self, drive: str | None, *, read_only: bool = False) -> tuple[Daemon | None, bytes]:
         if not isinstance(self.daemon, Drives):
             return self.daemon, b""
@@ -977,9 +986,10 @@ class Web:
             return None, response(400, json.dumps({"error": "drive id is required"}).encode())
         if drive in self.daemon.daemons:
             return self.daemon.daemons[drive], b""
-        if read_only and self.daemon.store.inert(drive):
+        inert = self._is_inert(drive)
+        if read_only and inert:
             return None, b""
-        code = 409 if self.daemon.store.inert(drive) else 404
+        code = 409 if inert else 404
         msg = f"drive {drive} is inert" if code == 409 else f"unknown drive {drive}"
         return None, response(code, json.dumps({"error": msg}).encode())
 

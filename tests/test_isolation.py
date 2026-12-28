@@ -307,9 +307,9 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     ask99 = Ask(id="ask-99", wait=None, words="Archived old ask", source="C3/99.0", lane="lane-closed")
     work10 = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-shared", brief="work 10", needs={"node": "work"})
     work20 = Task(id="task-20.w", wait=Wait(deadline=at_transfer + 600), ask="ask-20", lane="lane-other", brief="work 20", needs={"node": "work"})
-    run_local = Run(id="run-10", wait=OWNER, role="owner", about="lane-shared", lane="lane-shared", inbox=(2,), read=0, dollars=10.0, started=at_transfer)
+    run_local = Run(id="run-10", wait=OWNER, role="owner", about="lane-shared", lane="lane-shared", inbox=(102,), read=0, dollars=10.0, started=at_transfer)
     run_remote = Run(id="run-11", wait=OWNER, role="builder", about="task-10.w", lane="lane-shared", host="bx-9", workspace="bx-9", dollars=0.0, started=at_transfer)
-    run_b = Run(id="run-20", wait=None, role="builder", about="task-20.w", lane="lane-other", dollars=60.0, finished=at_transfer)
+    run_b = Run(id="run-20", wait=None, role="builder", about="ask-20", lane="lane-other", dollars=60.0, finished=at_transfer)
     run_arch = Run(id="run-99", wait=None, role="builder", about="ask-99", lane="lane-closed", dollars=10.0, finished=at_transfer)
 
     legacy = Log(tmp_path / "legacy.db")
@@ -318,16 +318,16 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     legacy.db.executemany(
         "insert into events values(?,?,?,?,?)",
         [
-            (1, at_transfer, "owner.said", "C1/10.0", json.dumps({"text": "no-lane imported needle alpha"})),
-            (2, at_transfer, "tell", "run-10", json.dumps({"text": "shared inbox ping"})),
-            (3, at_transfer, "ask.deliverable", "ask-20", json.dumps({"deliverable": "beta paused secret"})),
-            (4, at_transfer, "ask.deliverable", "ask-99", json.dumps({"deliverable": "archive fossil token"})),
+            (101, at_transfer, "owner.said", "C1/10.0", json.dumps({"text": "no-lane imported needle alpha"})),
+            (102, at_transfer, "tell", "run-10", json.dumps({"text": "shared inbox ping"})),
+            (103, at_transfer, "ask.deliverable", "ask-20", json.dumps({"deliverable": "beta paused secret"})),
+            (104, at_transfer, "ask.deliverable", "ask-99", json.dumps({"deliverable": "archive fossil token"})),
         ],
     )
-    legacy.db.execute("insert into state values('seq', '4') on conflict(key) do update set value='4'")
+    legacy.db.execute("insert into state values('seq', '104') on conflict(key) do update set value='104'")
     state = legacy.replay()
     legacy.append(state, at_transfer, "budget.configured", BUDGET, cfg)
-    legacy.db.execute("insert into outbox values('9.0', 'run.start', '{\"about\": \"task-20.w\", \"run\": \"run-20x\"}')")
+    legacy.db.execute("insert into outbox values('109.0', 'run.start', '{\"about\": \"task-20.w\", \"run\": \"run-20x\"}')")
     legacy.db.close()
 
     state_root = tmp_path / "xdg"
@@ -340,7 +340,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
         store,
         {"lane-shared": "ask-10", "lane-other": "ask-20"},
         paused={"ask-20"},
-        assign={"event 1": "ask-10"},
+        assign={"event 101": "ask-10"},
         at=at_transfer,
     )
     assert report.drives == ("ask-10", "ask-20") and report.paused == ("ask-20",)
@@ -389,7 +389,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
 
     # Log search hits & misses: imported event with no lane indexed under owning drive, never lane; short text refused.
     hit_imp = await drives.respond({"drive": "ask-10", "kind": "log", "subject": "", "data": {"text": "imported needle alpha"}})
-    assert [e["seq"] for e in hit_imp["events"]] == [1]
+    assert [e["seq"] for e in hit_imp["events"]] == [101]
     assert (await drives.respond({"drive": "ask-20", "kind": "log", "subject": "", "data": {"text": "imported needle alpha"}}))["events"] == []
     assert (await drives.respond({"drive": "ask-10", "kind": "log", "subject": "", "data": {"text": "beta paused secret"}}))["events"] == []
     assert (await drives.respond({"drive": "ask-10", "kind": "log", "subject": "", "data": {"text": "IMPORTED"}}))["events"] == []
@@ -398,7 +398,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     }
     # Closed archive is readable and searchable, yet inert.
     arch_hit = await drives.respond({"drive": "archive", "kind": "log", "subject": "", "data": {"text": "archive fossil token"}})
-    assert [e["seq"] for e in arch_hit["events"]] == [4]
+    assert [e["seq"] for e in arch_hit["events"]] == [104]
     assert drives.answer({"drive": "archive", "kind": "show", "subject": "ask-99"})["id"] == "ask-99"
     assert "inert" in drives.answer({"drive": "archive", "kind": "ruling", "subject": "x", "data": {"words": "no"}})["refused"]
 
@@ -417,7 +417,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
         drives.respond({"drive": "ask-20", "kind": "show", "subject": "ask-20"}),
         drives.respond({"drive": "ask-20", "kind": "spend", "subject": ""}),
     )
-    assert [e["seq"] for e in res_search["events"]] == [1]
+    assert [e["seq"] for e in res_search["events"]] == [101]
     assert res_show["id"] == "ask-20" and res_spend["dollars"] == 60.0
 
     # Caller restriction: local read refuses remote run; remote (local=False) allows it.
