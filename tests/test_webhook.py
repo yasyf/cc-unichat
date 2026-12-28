@@ -663,7 +663,7 @@ async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_app
     def run_stalled() -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        first = Daemon(Log(db), {"change.read": noop, "change.grade": noop})
+        first = Daemon(Log(db), {"change.read": noop, "change.grade": noop}, now=lambda: 2.0)
 
         def block_apply(*_: Any) -> None:
             stalled.set()
@@ -723,7 +723,7 @@ async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_app
         graded.append(id)
         return "change.graded", effect.data["change"], {"head": H1, "read": H1, "kind": None, "verdict": "pending"}
 
-    restarted = Daemon(Log(db), {"change.read": noop, "change.grade": grade_exec})
+    restarted = Daemon(Log(db), {"change.read": noop, "change.grade": grade_exec}, now=lambda: 2.0)
     try:
         async with await listen(restarted, key, port=0) as srv2:
             addr2 = srv2.sockets[0].getsockname()[:2]
