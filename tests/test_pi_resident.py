@@ -15,12 +15,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from cc_unichat import cli, codex, config, effects, hosts, pi, reduce, run, spend
+from cc_unichat import cli, codex, config, drive, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State
+from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
 from tests.test_run import ticking
 
 
@@ -2015,6 +2016,185 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
     cc_argv, cc_stdin = launched[0]
     assert "ANTHROPIC_API_KEY" not in " ".join(cc_argv) and "sk-ant-from-env" not in " ".join(cc_argv)
     assert b"sk-ant-from-env" not in cc_stdin and "/dev/shm/" not in " ".join(cc_argv)
+
+
+def test_implement_role_host_predicates_and_model_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    prof = hosts.PROFILES["role"]["implement"]
+    assert (prof["model"], prof["effort"], prof["host"]) == ("pi:opus", "high", "remote")
+    assert "cursor" not in prof["help"].lower()
+    assert "model" in drive.SCHEMA["$defs"]["kind_fields"]["properties"]
+
+    impl_run = Run(id="run-1", wait=None, role="implement", about="task-1", lane="lane-a")
+    impl_task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", role="implement", brief="fix", repo="o/r")
+    assert hosts.host(impl_run) == "remote"
+    assert hosts.boxed(impl_run) is True and hosts.boxed(impl_task) is True
+    assert hosts.holds(impl_run) is True and hosts.local(impl_run) is False
+
+    assert hosts.valid_work("implement", {}) == ["--role implement needs --repo"]
+    for model in (None, "sonnet", "pi:fable", "google/gemini-2.5-pro", "openai/gpt-6.3-astra"):
+        assert hosts.valid_work("implement", {"repo": "o/r", "model": model}) == []
+    for bad in ("", "   ", "pi:", "pi:opus extra", 123):
+        errs = hosts.valid_work("implement", {"repo": "o/r", "model": bad})
+        assert errs and "invalid model" in errs[0]
+    assert hosts.valid_work("job", {"command": "pytest", "model": "pi:opus"}) == ["job cannot set model"]
+
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
+    runner = CliRunner()
+    miss = runner.invoke(cli.main, ["task", "ask-1", "Fix it", "--role", "implement"])
+    assert miss.exit_code != 0 and "--role implement needs --repo" in miss.output
+    ok = runner.invoke(
+        cli.main,
+        ["task", "ask-1", "Fix it", "--role", "implement", "--repo", "o/r", "--model", "google/gemini-2.5-pro"],
+    )
+    assert ok.exit_code == 0, ok.output
+    assert sent == [
+        ("task", "ask-1", {"brief": "Fix it", "role": "implement", "repo": "o/r", "model": "google/gemini-2.5-pro"})
+    ]
+    helped = runner.invoke(cli.main, ["task", "--help"])
+    assert helped.exit_code == 0 and "--model" in helped.output and "cursor" not in helped.output.lower()
+
+
+@pytest.mark.anyio
+async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setitem(hosts.PROFILES, "hosts", {**hosts.PROFILES["hosts"], "box_checkout": "", "box_repo": ""})
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "secrets",
+        {
+            "ANTHROPIC_API_KEY": [sys.executable, "-c", "print('sk-ant-impl')"],
+            "OPENAI_API_KEY": [sys.executable, "-c", "print('sk-oai-impl')"],
+            "GEMINI_API_KEY": [sys.executable, "-c", "print('gem-impl-key')"],
+        },
+    )
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(effects, "URL", "https://mac.tail.ts.net:41330/")
+
+    box_home = tmp_path / "box-home"
+    shm_dir = tmp_path / "box-shm"
+    claims: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    prep_seen: list[dict[str, Any]] = []
+    shell_cmds: list[str] = []
+    launched: list[tuple[list[str], Path, bytes]] = []
+
+    async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        claims.append((args, kwargs))
+        return {"type": "ccu.start", **kwargs, "host": "box-1", "workspace": "w-1", "step": args[0]}
+
+    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+        return None
+
+    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+        if "python3" in argv and pi.REMOTE_PREP in argv:
+            assert stdin is not None
+            body = json.loads(stdin)
+            prep_seen.append(body)
+            local_body = body | {"env_file": str(shm_dir / Path(body["env_file"]).name)}
+            proc = subprocess.run(
+                [sys.executable, "-c", pi.REMOTE_PREP],
+                input=json.dumps(local_body),
+                capture_output=True,
+                text=True,
+                env=os.environ | {"HOME": str(box_home)},
+                timeout=15,
+            )
+            if proc.returncode:
+                raise RuntimeError(proc.stderr.strip())
+            return proc.stdout.encode()
+        if "sh" in argv and "-c" in argv:
+            shell_cmds.append(argv[argv.index("-c") + 1])
+        return b""
+
+    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kwargs: Any) -> int:
+        launched.append((argv, stream, stdin))
+        return 4242
+
+    monkeypatch.setattr(run, "claim_box", fake_claim)
+    monkeypatch.setattr(run, "keyed", fake_keyed)
+    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+    monkeypatch.setattr(run, "detach", fake_detach)
+
+    s = State()
+    s, _ = step(s, 1, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10})
+    s, _ = step(s, 2, "owner.said", "C1/1.0", {"text": "code", "channel": "C1"})
+    s, _ = step(s, 3, "judge.answered", "ask-2", {"question": "route", "lane": "lane-pi"})
+    s, effs = step(s, 4, "task", "ask-2", {"brief": "implement default", "role": "implement", "repo": "o/r"})
+    eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "implement")
+    kind, _, data = await run.start("4.0", eff, s)
+    assert kind == "run.started"
+    assert (data["driver"], data["host"], data["workspace"]) == (pi.DRIVER, "box-1", "w-1")
+    assert claims[-1] == (("ccu-4-0",), {"driver": pi.DRIVER})
+    assert any("https://github.com/o/r" in c and "~/box/r" in c for c in shell_cmds)
+    assert "export ANTHROPIC_API_KEY=sk-ant-impl\n" in prep_seen[-1]["env_body"]
+    assert "export GEMINI_API_KEY=gem-impl-key\n" in prep_seen[-1]["env_body"]
+    assert "OPENAI_API_KEY" not in prep_seen[-1]["env_body"]
+    argv = launched[-1][0]
+    assert argv[argv.index("--provider") + 1] == "anthropic"
+    assert argv[argv.index("--model") + 1] == "claude-opus-5-6"
+    assert argv[argv.index("--thinking") + 1] == "high"
+    sh_script = argv[argv.index("-c") + 1]
+    assert 'cd "$HOME/"box/r' in sh_script and "refs/heads/ccu/4.0" in sh_script and "ccu.head" in sh_script
+
+    cases = (
+        ("implement", "openai/gpt-6.3-astra", "openai", "gpt-6.3-astra", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),
+        ("implement", "google/gemini-2.5-pro", "google", "gemini-2.5-pro", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"),
+        ("implement", "sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        ("builder", "pi:sonnet", "anthropic", "claude-sonnet-5-6", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+    )
+    seq_no = 5
+    for role, model, want_prov, want_mod, want_key, hide_key in cases:
+        payload: dict[str, Any] = {"brief": f"run {model}", "role": role, "model": model}
+        if role == "implement":
+            payload["repo"] = "o/r"
+        s, effs = step(s, seq_no, "task", "ask-2", payload)
+        eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+        kind, _, data = await run.start(f"{seq_no}.0", eff, s)
+        assert kind == "run.started" and data["driver"] == pi.DRIVER
+        argv = launched[-1][0]
+        assert argv[argv.index("--provider") + 1] == want_prov
+        assert argv[argv.index("--model") + 1] == want_mod
+        assert want_key in prep_seen[-1]["env_body"]
+        assert hide_key not in prep_seen[-1]["env_body"]
+        seq_no += 1
+
+    s, _ = step(s, seq_no, "lane.configured", "lane-drv", {"channel": "C1"})
+    seq_no += 1
+    s, effs = step(
+        s,
+        seq_no,
+        "drive.started",
+        "lane-drv",
+        {
+            "drive": {
+                "deliverable": "Verify model propagation",
+                "kinds": {"fast": {"worker": "implement", "repo": "o/r", "model": "sonnet"}},
+                "items": [
+                    {"id": "i_kind", "kind": "fast", "brief": "Use kind model"},
+                    {"id": "i_over", "kind": "fast", "model": "openai/gpt-6.3-astra", "brief": "Override model"},
+                    {"id": "i_clear", "kind": "fast", "model": None, "brief": "Clear kind model"},
+                ],
+            }
+        },
+    )
+    starts = [e for e in effs if e.kind == "run.start"]
+    assert len(starts) == 3
+    by_item: dict[str, list[str]] = {}
+    for idx, eff in enumerate(starts):
+        item = s[eff.data["about"]].needs["item"]
+        kind, _, _ = await run.start(f"d-{idx}", eff, s)
+        assert kind == "run.started"
+        by_item[item] = launched[-1][0]
+    assert by_item["i_kind"][by_item["i_kind"].index("--model") + 1] == "claude-sonnet-5-6"
+    assert by_item["i_over"][by_item["i_over"].index("--model") + 1] == "gpt-6.3-astra"
+    assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == "claude-opus-5-6"
 
 
 @pytest.mark.skipif(

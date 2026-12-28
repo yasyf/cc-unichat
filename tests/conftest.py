@@ -80,10 +80,6 @@ def cc_ui() -> None:
 @pytest.fixture(autouse=True)
 def no_live_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every builder host sets CCU_URL and CCU_RUN; a test that needs one sets it itself."""
-    from cc_unichat import hosts
-
-    hosts.CURSOR_ENVS.clear()
-    hosts.ENV_INFLIGHT.clear()
     for name in [name for name in os.environ if name.startswith("CCU_")]:
         monkeypatch.delenv(name)
 

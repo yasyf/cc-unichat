@@ -7,16 +7,15 @@ from pathlib import Path
 from random import Random
 from typing import Any
 
-import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, marks, pages, reduce, run, web
-from cc_unichat.changes import REPOS, Approval, Change, Repo
+from cc_unichat import cli, marks, pages, pi, reduce, run, web
+from cc_unichat.changes import Approval, Change
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
-from cc_unichat.hosts import CURSOR, META, PROFILES
+from cc_unichat.hosts import META, PROFILES
 from cc_unichat.log import Log
 from cc_unichat.model import (
     OWNER,
@@ -36,7 +35,6 @@ from cc_unichat.model import (
 from cc_unichat.reduce import MAIN
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
-from tests.test_cursor import configure
 from tests.test_reduce import ASKED, Story
 from tests.test_run import fakes
 from tests.walk import CEILINGS, closed, moves, spending
@@ -550,67 +548,57 @@ def test_late_local_unconfirmed_stop_and_release_exhaustion_wake_cleanup_owner()
     assert dangling(story.state) == [] and stalled(story.state) == []
 
 
-async def test_cursor_late_launch_release_never_conflates_harness_with_external_cloud(
+async def test_remote_implement_late_launch_release_and_non_lane_cleanup_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cancelled, archived = [], []
+    destroyed: list[str] = []
 
-    def c_handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path.endswith("/cancel"):
-            cancelled.append(req.url.path)
-            return httpx.Response(200, json={})
-        if req.url.path.endswith("/archive"):
-            archived.append(req.url.path)
-            return httpx.Response(200, json={})
-        if req.url.path.endswith("/usage"):
-            return httpx.Response(200, json={"totalUsage": {"inputTokens": 5}})
-        raise AssertionError(req.url.path)
+    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+        if "destroy" in argv:
+            destroyed.append(argv[-1])
+        return b""
 
-    cur_dir = tmp_path / "cur"
-    cur_dir.mkdir()
-    configure(cur_dir, monkeypatch, c_handler)
-    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"cursor_env": "app"}))
+    monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
+    monkeypatch.setattr(run, "output", fake_output)
 
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "lane-a", channel="C1")
-    story("lane.asked", "lane-a", text="cloud")
+    story("lane.asked", "lane-a", text="box")
     ask_a = next(a.id for a in story.state.live(Ask) if a.lane == "lane-a")
     story("run.ended", story.state["lane-a"].run, outcome="ok")
-    story("task", ask_a, brief="cur impl", role="implement", repo="o/r")
-    cur_rid = next(r.id for r in story.state.live(Run) if r.role == "implement")
-    # Non-lane owner ("operator") falls back to MAIN without queuing a verification task or wake.
-    story("lane.stopped", "lane-a", why="stop cloud", owner="operator")
+    story("task", ask_a, brief="impl box", role="implement", repo="o/r")
+    impl_rid = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    story("lane.stopped", "lane-a", why="stop box", owner="operator")
     assert story.state["lane-a"].cleanup_owner == MAIN
     assert f"task-cleanup-lane-a.{MAIN}" not in story.state.subjects
     assert MAIN not in story.state.subjects
 
-    cs = tmp_path / "late-cur.jsonl"
-    cs.write_text(
+    bs = tmp_path / "late-impl.jsonl"
+    bs.write_text(
         json.dumps(
             {
                 "type": "ccu.start",
-                "driver": CURSOR,
-                "host": f"{CURSOR}:bc-late",
-                "agent_id": "bc-late",
-                "run_id": "cr-late",
+                "driver": pi.DRIVER,
+                "host": "bx_late",
+                "workspace": "w-late",
+                "step": "ccu-late",
             }
         )
         + "\n"
     )
-    late_c = story("run.started", cur_rid, host=f"{CURSOR}:bc-late", stream=str(cs), pid=None)
-    assert Effect("run.stop", {"run": cur_rid}) in late_c
+    late_c = story("run.started", impl_rid, host="bx_late", workspace="w-late", stream=str(bs), pid=None)
+    assert Effect("run.stop", {"run": impl_rid}) in late_c
     assert story.state[MAIN].run is not None
-    kc, sc, dc = await run.stop("10.0", Effect("run.stop", {"run": cur_rid}), story.state)
-    assert cancelled == ["/v1/agents/bc-late/runs/cr-late/cancel"]
+    kc, sc, dc = await run.stop("10.0", Effect("run.stop", {"run": impl_rid}), story.state)
     ended_effs = story(kc, sc, **dc)
-    assert Effect("host.release", {"release": f"release-{cur_rid}", "stream": str(cs)}) in ended_effs
+    assert Effect("host.release", {"release": f"release-{impl_rid}", "stream": str(bs)}) in ended_effs
     kr, sr, dr = await run.release(
-        "10.1", Effect("host.release", {"release": f"release-{cur_rid}", "stream": str(cs)}), story.state
+        "10.1", Effect("host.release", {"release": f"release-{impl_rid}", "stream": str(bs)}), story.state
     )
-    assert archived == ["/v1/agents/bc-late/archive"]
+    assert destroyed == ["w-late"]
     story(kr, sr, **dr)
-    assert story.state[cur_rid].released is True and f"release-{cur_rid}" not in story.state.subjects
+    assert story.state[impl_rid].released is True and f"release-{impl_rid}" not in story.state.subjects
     assert story.state["lane-a"].cleanup_owner == MAIN
 
 

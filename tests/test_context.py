@@ -11,12 +11,11 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cci, cli, context, pages, run, slack, threads, web, webhook
+from cc_unichat import cci, cli, context, pages, pi, run, slack, threads, web, webhook
 from cc_unichat import daemon as daemon_mod
 from cc_unichat.changes import REPOS, Change, Repo
 from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.effects import Outcome, Refused
-from cc_unichat.hosts import CursorCloud
 from cc_unichat.log import Log
 from cc_unichat.model import Decision, Effect, Event, Lane, Record, Ruling, State, until
 from cc_unichat.reduce import RULES, reduce
@@ -755,10 +754,10 @@ def test_deviation_in_fresh_or_ask_closed_lane_creates_answerable_decision_card(
 
 
 @pytest.mark.anyio
-async def test_run_command_and_cursor_full_apply_lane_model_and_project_rules(
+async def test_run_command_and_implement_start_apply_lane_model_and_project_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"cursor_env": "app", "rules": "Repo rule."}))
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"rules": "Repo rule."}))
     claude_owner = {"model": "opus", "advisor": "fable", "effort": "high", "host": "local", "plugin": True}
     monkeypatch.setitem(run.PROFILES["role"], "owner", claude_owner)
     owner_argv, owner_lead = run.command("owner", None, True, model="fable", project_rules="Project rule.")
@@ -788,19 +787,35 @@ async def test_run_command_and_cursor_full_apply_lane_model_and_project_rules(
     git(clone, "commit", "-qm", "rules")
     git(clone, "update-ref", "refs/remotes/origin/HEAD", "HEAD")
     monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
     monkeypatch.setattr(run, "HOME", tmp_path)
 
     sent: dict[str, Any] = {}
 
-    class StubClient(CursorCloud):
-        def __init__(self) -> None:
-            pass
+    async def fake_claim(step: str, **kw: Any) -> dict[str, Any]:
+        return {"type": "ccu.start", **kw, "host": "bx_1", "workspace": "w-1", "step": step}
 
-        async def create(self, prompt: str, **kw: Any) -> dict[str, Any]:
-            sent["prompt"] = prompt
-            return {"agent": {"id": "a-1", "url": "https://cursor.com/a-1"}, "run": {"id": "r-1"}}
+    async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
+        return None
 
-    monkeypatch.setattr(run, "cursor_client", lambda: StubClient())
+    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+        if "python3" in argv and pi.REMOTE_PREP in argv:
+            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        return b""
+
+    async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
+        return {}
+
+    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kw: Any) -> int:
+        sent["stdin"] = stdin
+        return 42
+
+    monkeypatch.setattr(run, "claim_box", fake_claim)
+    monkeypatch.setattr(run, "keyed", fake_keyed)
+    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+    monkeypatch.setattr(run, "pi_secrets", fake_secrets)
+    monkeypatch.setattr(run, "detach", fake_detach)
     log = Log(tmp_path / "log.db")
     state, _ = replay(
         log,
@@ -815,7 +830,7 @@ async def test_run_command_and_cursor_full_apply_lane_model_and_project_rules(
     effect = Effect("run.start", {"run": "run-4", "role": "implement", "about": "task-4", "lane": "lane-store"})
     kind, _, _ = await run.start("4.0", effect, state)
     assert kind == "run.started"
-    assert "\n\nRepo rule.\n\nProject rule from git.\n\n{" in sent["prompt"]
+    assert "\n\nRepo rule.\n\nProject rule from git.{" in sent["stdin"].decode()
 
 
 def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_edges(tmp_path: Path) -> None:

@@ -15,20 +15,16 @@ from pathlib import Path
 from random import Random
 from typing import Any
 
-import httpx
 import pytest
 
 from cc_unichat import picture, run
-from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
-from cc_unichat.hosts import CURSOR
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Event, Run, State, Task, Wait
 from cc_unichat.reduce import CHECK_LEASE, HEARTBEAT_LIMIT, RUN_LEASE, reduce
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT, Budget
-from tests.test_cursor import SSEStream, configure, sse, task_state
 from tests.test_reduce import Story
 from tests.test_run import SPRITE, dead, fakes, judge, prompt, publish, react, settle, ticking, title, until_true
 from tests.walk import CEILINGS, closed, moves, spending
@@ -194,123 +190,9 @@ async def test_box_run_reattaches_from_status_and_reaps_with_reason_only_when_bo
     assert dg["result"] == "lost: box bx_live (w-gone) is gone"
 
 
-async def test_cursor_retry_after_lost_uses_fresh_agent_stop_cancels_latest_and_cancelled_settles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_box_runs_survive_daemon_restart_and_queue_finished_while_down_results(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    posted_ids: list[str] = []
-    cancelled: list[str] = []
-    archived: list[str] = []
-    latest_by_agent = {"bc-shared": "r-old", "bc-busy": "r-new", "bc-solo": "r-solo"}
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        match (req.method, req.url.path):
-            case ("POST", "/v1/agents"):
-                aid = json.loads(req.content)["agentId"]
-                posted_ids.append(aid)
-                return httpx.Response(201, json={"agent": {"id": aid}, "run": {"id": f"cr-{len(posted_ids)}"}})
-            case ("POST", path) if path.endswith("/cancel"):
-                cancelled.append(path)
-                return httpx.Response(200, json={})
-            case ("POST", path) if path.endswith("/archive"):
-                archived.append(path)
-                return httpx.Response(200, json={})
-            case ("GET", "/v1/agents/bc-solo/usage"):
-                assert req.url.params["runId"] == "r-solo"
-                return httpx.Response(200, json={"runs": [{"usage": {"inputTokens": 7}, "cost": {"chargedCents": 2}}]})
-            case ("GET", "/v1/agents/bc-shared/usage"):
-                return httpx.Response(200, json={"totalUsage": {"inputTokens": 100, "outputTokens": 50}})
-            case ("GET", path) if path.startswith("/v1/agents/") and path.count("/") == 3:
-                aid = path.rsplit("/", 1)[1]
-                if aid in latest_by_agent:
-                    return httpx.Response(200, json={"id": aid, "latestRunId": latest_by_agent[aid]})
-            case ("GET", "/v1/agents/bc-shared/runs/r-old"):
-                return httpx.Response(200, json={"id": "r-old", "status": "CANCELLED"})
-            case ("GET", "/v1/agents/bc-404/runs/r-404"):
-                return httpx.Response(404, json={"error": {"code": "not_found"}})
-            case ("GET", "/v1/agents/bc-cancel/runs/r-cancel"):
-                return httpx.Response(200, json={"id": "r-cancel", "status": "CANCELLED"})
-            case ("GET", "/v1/agents/bc-cancel/usage"):
-                return httpx.Response(200, json={"totalUsage": {"inputTokens": 10, "outputTokens": 5}})
-        raise AssertionError(f"unexpected {req.method} {req.url}")
-
-    configure(tmp_path, monkeypatch, handler)
-    budget = live_budget()
-    # Part A: retry after lost gets a brand new agentId instead of colliding with the prior started run's agent.
-    state = task_state().put(budget)
-    eff1 = Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"})
-    k1, _, d1 = await run.start("1.0", eff1, state)
-    assert k1 == "run.started"
-    lost_first = Run(
-        id="run-1", wait=None, role="implement", about="task-1", outcome="lost", host=d1["host"], stream=d1["stream"]
-    )
-    retry = Run(id="run-2", wait=Wait(deadline=1.0), role="implement", about="task-1")
-    eff2 = Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-1"})
-    k2, _, d2 = await run.start("2.0", eff2, state.put(lost_first, retry))
-    assert k2 == "run.started" and d2["host"] != d1["host"] and len(set(posted_ids)) == 2
-
-    def write_head(name: str, aid: str, rid: str | None = None) -> Path:
-        p = tmp_path / name
-        doc = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
-        p.write_text(json.dumps(doc | ({"run_id": rid} if rid else {})) + "\n")
-        return p
-
-    def make_run(rid: str, aid: str, stream: Path, *, outcome: str | None = None) -> Run:
-        w = None if outcome else Wait(deadline=1.0)
-        return Run(
-            id=rid,
-            wait=w,
-            role="implement",
-            about="task-1",
-            outcome=outcome,
-            host=f"{CURSOR}:{aid}",
-            stream=str(stream),
-        )
-
-    # Part B: stop with no run_id cancels the agent's latest run (Finding 2), still protecting a live sibling's rid;
-    # release never archives a shared live agent.
-    s_solo = write_head("solo.jsonl", "bc-solo")
-    r_solo = make_run("run-9", "bc-solo", s_solo)
-    await run.stop("9.0", Effect("run.stop", {"run": "run-9"}), State().put(budget, r_solo))
-    assert cancelled == ["/v1/agents/bc-solo/runs/r-solo/cancel"]
-
-    s_none, s_live = write_head("none.jsonl", "bc-shared"), write_head("live.jsonl", "bc-shared", "r-new")
-    r_none, r_live = make_run("run-10", "bc-shared", s_none), make_run("run-11", "bc-shared", s_live)
-    await run.stop("10.0", Effect("run.stop", {"run": "run-10"}), State().put(budget, r_none, r_live))
-    assert cancelled[-1] == "/v1/agents/bc-shared/runs/r-old/cancel"
-
-    s_busy_none, s_busy_live = write_head("bnone.jsonl", "bc-busy"), write_head("blive.jsonl", "bc-busy", "r-new")
-    r_bnone, r_blive = make_run("run-10b", "bc-busy", s_busy_none), make_run("run-11b", "bc-busy", s_busy_live)
-    before_cancel = list(cancelled)
-    await run.stop("10.2", Effect("run.stop", {"run": "run-10b"}), State().put(budget, r_bnone, r_blive))
-    assert cancelled == before_cancel
-
-    rel_eff = Effect("host.release", {"release": "release-run-10", "stream": str(s_none)})
-    await run.release("10.1", rel_eff, State().put(budget, r_live))
-    assert archived == []
-
-    # Part C: unset run_id reads its status instead of reporting alive forever on a cancelled sibling (Finding 1b).
-    s_old, s_noid = write_head("old.jsonl", "bc-shared", "r-old"), write_head("noid.jsonl", "bc-shared")
-    r_old = make_run("run-12", "bc-shared", s_old, outcome="lost")
-    r_noid = make_run("run-13", "bc-shared", s_noid)
-    ka, _, da = await run.check("13.0", Effect("run.check", {"run": "run-13"}), State().put(budget, r_old, r_noid))
-    assert (ka, da["outcome"]) == ("run.ended", "lost")
-    assert da["result"] == "lost: cursor run bc-shared ended with status CANCELLED"
-
-    # Part D: 404 and CANCELLED both record lost with explicit reasons.
-    r_404 = make_run("run-14", "bc-404", write_head("404.jsonl", "bc-404", "r-404"))
-    k4, _, d4 = await run.check("14.0", Effect("run.check", {"run": "run-14"}), State().put(budget, r_404))
-    assert k4 == "run.ended" and d4["outcome"] == "lost" and d4["result"] == "lost: cursor agent bc-404 is gone (404)"
-
-    r_can = make_run("run-15", "bc-cancel", write_head("can.jsonl", "bc-cancel", "r-cancel"))
-    kc, _, dc = await run.check("15.0", Effect("run.check", {"run": "run-15"}), State().put(budget, r_can))
-    assert (kc, dc["outcome"]) == ("run.ended", "lost")
-    assert dc["result"] == "lost: cursor run r-cancel ended with status CANCELLED"
-
-
-async def test_cursor_and_box_runs_survive_daemon_restart_and_queue_finished_while_down_results(
-    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Part 1: Box runs across restart (one live with dead attach & no step header, one finished with no outbox follow).
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     boxes = json.dumps([{"name": "w-live", "machine": "bx_live"}, {"name": "w-done", "machine": "bx_done"}])
     monkeypatch.setenv("FAKE_RECORDED", boxes)
@@ -365,85 +247,6 @@ async def test_cursor_and_box_runs_survive_daemon_restart_and_queue_finished_whi
     assert restarted.state[r_live_id].outcome == "ok" and restarted.state[r_live_id].result == "finished"
     assert not any(r.outcome == "lost" for r in restarted.state.of(Run))
     restarted.log.db.close()
-
-    # Part 2: Cursor runs across restart (one resuming Last-Event-ID, one finished while down with no outbox follow).
-    seen_last_ids: list[str | None] = []
-    live_done = False
-
-    def c_handler(req: httpx.Request) -> httpx.Response:
-        nonlocal live_done
-        match (req.method, req.url.path):
-            case ("GET", "/v1/agents/bc-live/runs/cr-live"):
-                if not live_done:
-                    return httpx.Response(200, json={"id": "cr-live", "status": "RUNNING"})
-                return httpx.Response(200, json={"id": "cr-live", "status": "FINISHED", "result": "live-done"})
-            case ("GET", "/v1/agents/bc-live/stream"):
-                seen_last_ids.append(req.headers.get("Last-Event-ID"))
-                live_done = True
-                chunks = [
-                    sse("assistant", {"text": "after restart"}, eid="e2"),
-                    sse("status", {"agentId": "bc-live", "runId": "cr-live", "status": "FINISHED"}, eid="e3"),
-                ]
-                return httpx.Response(200, stream=SSEStream(chunks))
-            case ("GET", "/v1/agents/bc-live/usage"):
-                return httpx.Response(200, json={"totalUsage": {"inputTokens": 50, "outputTokens": 25}})
-            case ("GET", "/v1/agents/bc-down/runs/cr-down"):
-                return httpx.Response(200, json={"id": "cr-down", "status": "FINISHED", "result": "done-down"})
-            case ("GET", "/v1/agents/bc-down/stream"):
-                return httpx.Response(410, json={"error": {"code": "stream_expired"}})
-            case ("GET", "/v1/agents/bc-down/usage"):
-                return httpx.Response(200, json={"totalUsage": {"inputTokens": 80, "outputTokens": 40}})
-            case ("POST", path) if path.endswith("/archive"):
-                return httpx.Response(200, json={"status": "ARCHIVED"})
-        raise AssertionError(f"unexpected {req.method} {req.url}")
-
-    cur_root = tmp_path / "cur"
-    cur_root.mkdir()
-    configure(cur_root, monkeypatch, c_handler)
-    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"cursor_env": "app"}))
-    c_home = cur_root / "home"
-    cs_live, cs_down = c_home / "runs" / "c1.jsonl", c_home / "runs" / "c2.jsonl"
-    cs_live.parent.mkdir(parents=True, exist_ok=True)
-    head_l = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-live", "agent_id": "bc-live"}
-    head_d = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-down", "agent_id": "bc-down"}
-    cs_live.write_text(
-        json.dumps(head_l | {"run_id": "cr-live"})
-        + "\n"
-        + json.dumps({"type": "cursor.assistant", "event_id": "e1", "text": "before"})
-        + "\n"
-    )
-    cs_down.write_text(json.dumps(head_d | {"run_id": "cr-down"}) + "\n")
-    c_log_path = c_home / "cursor-restart.db"
-    c_log, c_state = Log(c_log_path), State()
-    for at, kind, subject, data in (
-        (0.0, "budget.configured", BUDGET, DEFAULT),
-        (1.0, "owner.said", "C1/1.0", {"text": "run cursor", "channel": "C1"}),
-        (2.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
-        (3.0, "run.ended", "run-3", {"outcome": "ok"}),
-        (4.0, "task", "ask-2", {"brief": "cur live", "role": "implement", "repo": "o/r"}),
-        (5.0, "task", "ask-2", {"brief": "cur down", "role": "implement", "repo": "o/r"}),
-    ):
-        c_state, _ = c_log.append(c_state, at, kind, subject, data)
-    cl_id, cd_id = sorted(r.id for r in c_state.live(Run) if r.role == "implement")
-    c_state, _ = c_log.append(
-        c_state, 6.0, "run.started", cl_id, {"host": f"{CURSOR}:bc-live", "stream": str(cs_live), "pid": None}
-    )
-    c_state, _ = c_log.append(
-        c_state, 7.0, "run.started", cd_id, {"host": f"{CURSOR}:bc-down", "stream": str(cs_down), "pid": None}
-    )
-    c_log.db.execute("delete from outbox")
-    c_log.db.close()
-
-    c_execs = {**EXECUTORS, "run.start": stub_owner, "judge": judge, "react": react, "publish": publish, "title": title}
-    c_daemon = Daemon(Log(c_log_path), c_execs, now=lambda: 2000.0)
-    c_daemon.resume()
-    c_daemon.started()
-    await settle(c_daemon)
-    assert c_daemon.state[cd_id].outcome == "ok" and c_daemon.state[cd_id].result == "done-down"
-    assert c_daemon.state[cl_id].outcome == "ok" and c_daemon.state[cl_id].result == "live-done"
-    assert seen_last_ids == ["e1"]
-    assert not any(r.outcome == "lost" for r in c_daemon.state.of(Run))
-    c_daemon.log.db.close()
 
 
 def _write_fake_claude(bin_dir: Path, gate_live: Path, gate_down: Path) -> Path:
@@ -966,18 +769,21 @@ def test_long_running_run_tells_lane_once_without_killing_and_uses_configured_ho
     state, effs2 = log.append(state, 3.0 + 5 * 3600.0, "run.alive", "run-4", {"progress": "still running"})
     assert effs2 == [] and state["lane-a"].run is None and state["run-4"].open
 
-    # Cursor run stuck RUNNING also tells the lane once past configured hours, without killing it.
-    state, _ = log.append(state, 10.0, "task", "ask-2", {"brief": "stuck cursor", "role": "implement", "repo": "o/r"})
-    cur_rid = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = log.append(state, 10.0, "task", "ask-2", {"brief": "stuck remote", "role": "implement", "repo": "o/r"})
+    impl_rid = next(r.id for r in state.live(Run) if r.role == "implement")
     state, _ = log.append(
-        state, 11.0, "run.started", cur_rid, {"host": f"{CURSOR}:bc-stuck", "stream": "/s/c.jsonl", "pid": None}
+        state,
+        11.0,
+        "run.started",
+        impl_rid,
+        {"host": "bx_stuck", "workspace": "w-stuck", "stream": "/s/c.jsonl", "pid": None},
     )
-    state, effs_c = log.append(state, 10.0 + 2 * 3600.0, "run.alive", cur_rid, {"progress": "RUNNING"})
-    assert state[cur_rid].open and state[cur_rid].warned is True
+    state, effs_c = log.append(state, 10.0 + 2 * 3600.0, "run.alive", impl_rid, {"progress": "running"})
+    assert state[impl_rid].open and state[impl_rid].warned is True
     [wake_c] = [e for _, e in effs_c if e.kind == "run.start" and e.data["role"] == "owner"]
     payload_c = json.loads(prompt(state, wake_c.data))
-    [alert_c] = [e for e in payload_c["events"] if e["kind"] == "run.alive" and e["subject"] == cur_rid]
-    assert alert_c["long_running"] == {"task": state[cur_rid].about, "hours": 2.0, "host": f"{CURSOR}:bc-stuck"}
+    [alert_c] = [e for e in payload_c["events"] if e["kind"] == "run.alive" and e["subject"] == impl_rid]
+    assert alert_c["long_running"] == {"task": state[impl_rid].about, "hours": 2.0, "host": "bx_stuck"}
     log.db.close()
 
     # A coordinator (owner) run on a top-level lane (no parent) reports once as a defect without killing the run.
