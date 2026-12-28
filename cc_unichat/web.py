@@ -286,7 +286,8 @@ def project(
         and not pages.rejected(state, d, all_posts)
     ]
     zone = spend.budget(state).zone
-    today_all = [r for r in spend.spent(state, at, zone) if run_home(state, works, r) == selected]
+    spent_today = spend.spent(state, at, zone)
+    today_all = spent_today if isolated else [r for r in spent_today if run_home(state, works, r) == selected]
     cost, today = spend.summary(state, at, today_all), [r for r in today_all if r.role != "judge"]
     ids, today_ids = asked | {s.id for s in (*tasks, *decisions, *live_changes)}, {r.id for r in today}
     lane_ids = (
@@ -882,7 +883,11 @@ def _load_project(
     decs = [s for s in subs.values() if isinstance(s, Decision) and (s.ask in asked or (not selected and (s.open or undo_until(base, s.id) is not None) and s.ask not in homes))]
     tasks = [s for s in subs.values() if isinstance(s, Task) and (s.ask in asked or (s.open and not selected and s.ask not in homes))]
     zone = spend.budget(base).zone
-    today = [r for r in spend.spent(base, at, zone) if run_home(base, works, r) == selected and r.role != "judge"]
+    today = [
+        r
+        for r in spend.spent(base, at, zone)
+        if (isolated or run_home(base, works, r) == selected) and r.role != "judge"
+    ]
     lane_ids = (
         {s.lane for s in (*asks, *tasks, *decs, *live_chgs) if s.lane}
         | {p for a in asks for p in a.priorities}
