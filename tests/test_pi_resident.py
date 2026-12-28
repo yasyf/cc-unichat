@@ -1187,6 +1187,7 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
 
     cmd, _ = run.command("owner", None, True, "pi:anthropic/claude-haiku-5-5", "", root=True)
     assert "--no-approve" in cmd
+    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion"
     assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
 
@@ -2119,6 +2120,14 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     default_model = argv[argv.index("--model") + 1]
     sh_script = argv[argv.index("-c") + 1]
     assert 'cd "$HOME/"box/r' in sh_script and "refs/heads/ccu/4.0" in sh_script and "ccu.head" in sh_script
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q", str(tree := box_home / "box" / "r")], check=True)
+    subprocess.run([*git, "-C", str(tree), "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    script, env, rcs = sh_script.replace("/dev/shm/", f"{shm_dir}/"), os.environ | {"HOME": str(box_home)}, []
+    for work in (["true"], [*git, "commit", "-q", "--allow-empty", "-m", "change"]):
+        (shm_dir / "ccu-4-0.env").write_text("")
+        rcs.append(subprocess.run(["sh", "-c", script, "_", *work], env=env, capture_output=True).returncode)
+    assert rcs == [1, 0]
 
     cases = (
         ("implement", "openai/gpt-6.3-astra", "openai", "gpt-6.3-astra", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"),

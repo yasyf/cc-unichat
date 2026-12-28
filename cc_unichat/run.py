@@ -1217,7 +1217,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if at:
                 want_head = node == "work" or (role == "implement" and not fresh)
                 hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if want_head else None
-                cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}exit "$rc"' if hooks else 'exec "$@"'
+                none = '[ "$rc" = 0 ] && [ "$ccu_h" = "$ccu_b" ] && rc=1; ' * (role == "implement")
+                cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
                 argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
             elif load:
                 argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
