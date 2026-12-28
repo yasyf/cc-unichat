@@ -1332,12 +1332,12 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         blocks_wrap.wait_for(state="visible", timeout=5000)
         _assert_layout_and_banner(page)
 
-        # Ordered blocks rendered in exact sequence
+        # Ordered supporting blocks rendered in exact sequence (custom applet leads as trial)
         kinds = blocks_wrap.locator(":scope > .pb-block").evaluate_all(
             "els => els.map((e) => e.dataset.blockKind)"
         )
         assert kinds == [
-            "text", "links", "table", "visual", "visual", "visual", "visual", "visual", "text", "group", "custom"
+            "text", "links", "table", "visual", "visual", "visual", "visual", "visual", "text", "group"
         ], f"Unexpected block order on {label}: {kinds}"
 
         # Safe text & inline links + XSS and unsafe scheme rejection
@@ -1379,6 +1379,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         # Fold and group tabs
         fold = blocks_wrap.locator("details.pb-fold")
         assert fold.evaluate("el => !el.open")
+        assert fold.locator(".pb-fold-cue").is_visible()
         fold.locator("summary").click()
         assert fold.evaluate("el => el.open")
         assert "Collapsed synthetic detail." in fold.inner_text()
@@ -1389,7 +1390,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert "Second tab content." in blocks_wrap.locator(".pb-tabpanel").inner_text()
 
         # Sandboxed custom {html, css, code} contract & zero-privilege enforcement
-        iframe_loc = blocks_wrap.locator("iframe.pb-custom-frame")
+        iframe_loc = page.locator(".decision-trial iframe.pb-custom-frame")
         iframe_loc.wait_for(state="visible", timeout=5000)
         assert iframe_loc.get_attribute("sandbox") == "allow-scripts"
         assert iframe_loc.get_attribute("referrerpolicy") == "no-referrer"
@@ -1482,9 +1483,16 @@ def _native_drive() -> dict:
         "happened": "Two invented hosts were replaced and took their run logs with them.",
         "matters": "Every later run on a replaced host loses its log too.",
     }
+    page_summary = "The synthetic collector stays as it is; only where run logs land changes."
     page_decision = {
         "id": "n-logs",
         "title": "Where should synthetic run logs live?",
+        "story": page_summary,
+        "glance": {
+            "tone": "warn",
+            "status": "Waiting on your storage pick.",
+            "next": "Try Bucket and Host disk below before choosing.",
+        },
         "explanation": "Legacy explanation that the blocks already carry.",
         "reason": "",
         "tables": [{"columns": ["Legacy"], "rows": [["legacy table row"]]}],
@@ -1509,6 +1517,7 @@ def _native_drive() -> dict:
         ],
         "page_blocks": [
             dict(story),
+            {"kind": "text", "text": page_summary},
             custom,
             {
                 "kind": "text",
@@ -1638,25 +1647,49 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert "Copy synthetic logs" in summary
         assert "%" not in summary and " of " not in summary, summary
 
-        # Page blocks render alone, in order, with the options block dropped
+        # Supporting page blocks render in order, with custom hoisted to trial and options/duplicates dropped
         wraps = page.locator(".decision-blocks")
         assert wraps.count() == 1
         assert wraps.get_attribute("data-source") == "page_blocks"
         kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
-        assert kinds == ["custom", "text", "compare", "risk", "table"], f"{label}: {kinds}"
+        assert kinds == ["text", "compare", "risk", "table"], f"{label}: {kinds}"
 
-        # The card's story leads once, above the choices, with the interactive page below them
+        # Distinct story (What happened / Why it matters) leads first, followed by distinct summary once
         lead = page.locator(".decision-lead")
-        assert lead.locator(".pb-story-doc").inner_text().count("took their run logs") == 1
-        assert "loses its log too" in lead.inner_text()
+        story_doc = lead.locator(".pb-story-doc")
+        assert story_doc.inner_text().count("took their run logs") == 1
+        assert "loses its log too" in story_doc.inner_text()
         assert page.locator(".pb-story-doc").count() == 1
-        tops = [page.locator(sel).bounding_box()["y"] for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")]
-        assert tops == sorted(tops), f"{label}: title, story, choices, page out of order {tops}"
-        first = page.locator(".option-btn").first.bounding_box()
-        assert first["y"] + first["height"] <= viewport["height"], f"{label}: first choice below the fold {first}"
+        summary_block = lead.locator(".pb-block[data-block-kind='text']")
+        assert summary_block.count() == 1
+        assert "The synthetic collector stays as it is" in summary_block.inner_text()
+        assert story_doc.bounding_box()["y"] < summary_block.bounding_box()["y"]
 
-        # No repeated card detail, legacy explanation/tables, or second set of choices
+        # Meaningful status and next appear ahead of the obvious applet trial, then recommendation beside choices
+        glance = page.locator(".decision-glance")
+        assert glance.is_visible()
+        assert "Waiting on your storage pick." in glance.inner_text()
+        assert "Try Bucket and Host disk below before choosing." in glance.inner_text()
+        trial = page.locator(".decision-trial")
+        assert "try the options" in trial.inner_text().lower()
+        assert "Interactive trial" in trial.inner_text()
+        tops = [
+            page.locator(sel).bounding_box()["y"]
+            for sel in (
+                ".decision-title",
+                ".decision-lead",
+                ".decision-glance",
+                ".decision-trial",
+                ".decision-recommendation",
+                ".options-section",
+                ".decision-blocks",
+            )
+        ]
+        assert tops == sorted(tops), f"{label}: shared reading order broken {tops}"
+
+        # No repeated summary, card detail, legacy explanation/tables, or second set of choices
         content = page.locator("#decision-content").inner_text()
+        assert content.count("The synthetic collector stays as it is") == 1
         assert "Card summary line" not in content
         assert "Legacy explanation" not in content
         assert "legacy table row" not in content
@@ -1665,11 +1698,22 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert page.locator(".pb-static-options").count() == 0
         assert page.locator(".option-btn").count() == 2
 
-        # Recommendation and its reason come from the card's options block, shown once
+        # Recommendation reason sits directly beside the native one-step choices
         assert page.locator(".option-btn[data-choice='Bucket'][data-recommended='true']").count() == 1
         rec = page.locator(".decision-recommendation")
         assert rec.count() == 1
         assert "Bucket" in rec.inner_text() and "Every synthetic log outlives its host." in rec.inner_text()
+        rec_box = rec.bounding_box()
+        opt_box = page.locator(".options-section").bounding_box()
+        assert 0 <= opt_box["y"] - (rec_box["y"] + rec_box["height"]) <= 40, (rec_box, opt_box)
+
+        # Repetitive compare block tucks into an obvious fold alongside explicit folded detail
+        cmp_fold = wraps.locator("details.pb-fold[data-block-kind='compare']")
+        assert cmp_fold.count() == 1 and cmp_fold.evaluate("el => !el.open")
+        assert cmp_fold.locator(".pb-fold-cue").is_visible()
+        tbl_fold = wraps.locator("details.pb-fold[data-block-kind='table']")
+        assert tbl_fold.count() == 1 and tbl_fold.evaluate("el => !el.open")
+        assert tbl_fold.locator(".pb-fold-cue").is_visible()
 
         # {url|label} links and a relative page_url
         why = wraps.locator(".pb-block[data-block-kind='text']")
@@ -1677,14 +1721,15 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert why.locator("a[href='/pages/dec-8']").inner_text() == "the earlier pick"
         assert page.locator(".decision-page-link").get_attribute("href") == "/pages/dec-7"
 
-        # Interactive page: sandboxed srcdoc, opaque origin, no parent reach, no external loads
-        frame_el = wraps.locator("iframe.pb-custom-frame")
+        # Interactive page trial: sandboxed srcdoc, opaque origin, no parent reach, no external loads
+        frame_el = trial.locator("iframe.pb-custom-frame")
         assert frame_el.get_attribute("sandbox") == "allow-scripts"
         assert "default-src 'none'" in (frame_el.get_attribute("srcdoc") or "")
         page.wait_for_function(
             "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
             timeout=5000,
         )
+        frame_el.scroll_into_view_if_needed()
         frame = page.frame_locator("iframe.pb-custom-frame")
         assert frame.locator("#probe").inner_text() == "parentBlocked:true storageBlocked:true origin:null"
         assert page.evaluate("document.body.dataset.pwned") is None
@@ -1696,6 +1741,10 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         time.sleep(0.1)
         assert len(store.calls) == calls_before, "The page applet must never answer"
         assert page.locator("#status-banner").is_hidden()
+
+        # Expandable supporting detail opens cleanly on click
+        tbl_fold.locator("summary").click()
+        assert tbl_fold.evaluate("el => el.open") and "1.9 s" in tbl_fold.inner_text()
 
         assert page.evaluate(
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
@@ -1719,12 +1768,12 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-06-native-card.png"), full_page=True)
 
-        # Next decision uses decision.story once above choices and resolves decision.links without touching custom code
+        # Next decision uses decision.story once above trial and choices, and resolves decision.links without touching custom code
         page.locator(".option-btn[data-choice='Rename']:not(:disabled)").click()
         page.locator(".decision-title", has_text="Publish the synthetic rollout note?").wait_for(timeout=5000)
         story_tops = [
             page.locator(sel).bounding_box()["y"]
-            for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")
+            for sel in (".decision-title", ".decision-lead", ".decision-trial", ".options-section", ".decision-blocks")
         ]
         assert story_tops == sorted(story_tops), f"{label}: story layout out of order {story_tops}"
         story_content = page.locator("#decision-content").inner_text()
@@ -1740,7 +1789,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         story_kinds = page.locator(".decision-blocks > .pb-block").evaluate_all(
             "els => els.map((e) => e.dataset.blockKind)"
         )
-        assert story_kinds == ["text", "custom"], f"{label}: {story_kinds}"
+        assert story_kinds == ["text"], f"{label}: {story_kinds}"
         assert page.locator(".decision-blocks a[href='/api/pages/page-dec-42']").inner_text() == "brief copy"
         assert page.locator(".decision-blocks a[href='https://docs.example/runbook']").inner_text() == "ops guide"
         assert page.locator(".decision-blocks a").count() == 2
