@@ -65,19 +65,22 @@ def test_a_post_with_a_raw_url_goes_out_like_any_other() -> None:
     assert story("say", "ask-1", doc=doc) == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
+        Effect("rewrite", {"post": "post-3", "doc": doc}),
     ]
 
 
-def test_a_post_publishes_at_once_and_queues_advice_without_rewrite() -> None:
+def test_a_post_publishes_at_once_then_its_rewrite_edits_it_in_place() -> None:
     story = routed()
-    doc = said("The fix is live.")
+    doc, short = said("The fix is now live for every single customer."), said("The fix is live for every customer.")
     assert story("say", "ask-1", doc=doc) == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
+        Effect("rewrite", {"post": "post-3", "doc": doc}),
     ]
     assert not story.state["post-3"].draft
     assert story("post.published", "post-3", ref="C1/3.0") == []
-    assert story("post.rewritten", "post-3", doc=doc, was=doc) == []
+    assert story("post.rewritten", "post-3", doc=short, was=doc) == [Effect("publish", {"post": "post-3"})]
+    assert story.state["post-3"].doc == short
 
 
 def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_without_waking() -> None:
@@ -88,6 +91,7 @@ def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_withou
     assert effects == [
         Effect("publish", {"post": "post-4"}),
         Effect("judge", {"question": "advice", "about": "post-4"}),
+        Effect("rewrite", {"post": "post-4", "doc": doc}),
     ]
     assert not story.state["post-4"].draft and story.state["post-4"].returned == ()
     pending = story.state["lane-a"].pending

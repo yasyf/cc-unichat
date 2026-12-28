@@ -200,6 +200,10 @@ async def publish(id: str, effect: Effect, state: State) -> Outcome:
     return "post.published", effect.data["post"], {"ref": "C1/2.0"}
 
 
+async def rewrite(id: str, effect: Effect, state: State) -> Outcome:
+    return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
+
+
 async def title(id: str, effect: Effect, state: State) -> Outcome:
     return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
 
@@ -210,6 +214,7 @@ def daemon(home: Path) -> Daemon:
         "judge": judge,
         "react": react,
         "publish": publish,
+        "rewrite": rewrite,
         "title": title,
     }
     return Daemon(Log(home / "log.db"), executors)
@@ -2802,6 +2807,7 @@ async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and
         "judge": judge,
         "react": react,
         "publish": publish,
+        "rewrite": rewrite,
         "title": title,
     }
     server = Daemon(Log(run.HOME / "log.db"), executors, now=lambda: clock[0])
@@ -6073,6 +6079,7 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
         "judge": judge,
         "react": react,
         "publish": publish,
+        "rewrite": rewrite,
         "title": title,
     }
     server = Daemon(Log(run.HOME / "log.db"), executors)
@@ -6494,6 +6501,7 @@ async def test_last_retry_workspace_release_handles_unstarted_foreign_owner_and_
         "judge": judge,
         "react": react,
         "publish": publish,
+        "rewrite": rewrite,
         "title": title,
         "run.start": noop,
         "run.follow": noop,

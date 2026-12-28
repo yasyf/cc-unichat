@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -15,10 +16,10 @@ from weakref import WeakKeyDictionary
 
 import httpx
 import spawnllm
-from spawnllm import ClaudeCliBackend, ClaudeConfig, RunSpec
+from spawnllm import ClaudeCliBackend, ClaudeConfig, GeminiCliBackend, RunSpec
 from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
-from . import config, context, spend
+from . import config, context, hosts, spend
 from .changes import Approval, Change
 from .doc import MANUAL, Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor, wait
@@ -195,7 +196,7 @@ def owner_lines(words: Mapping[str, str]) -> list[str]:
 
 
 ADVICE = Note(
-    "`post` has already gone to the owner and will not be rewritten, with any"
+    "`post` has already gone to the owner (an async rewrite may still tighten it; this note will not), with any"
     " `visuals` or decision `card`. Weigh it against the owner's burden, given `wrote`, `owner` (standing words),"
     " `open` (other waiting decisions) and `reports`: what they must read to act, what waits on them, and where a"
     " picture, `compare` or applet beats words. Skip defining terms they used or shown in a picture. Give one short"
@@ -515,3 +516,26 @@ def titled(state: State, event: Event) -> Result:
 def manual_title(state: State, event: Event) -> Result:
     text = " ".join(clean_title(event.data.get("title")).split())
     return state.put(replace(state[event.subject], title=text, title_digest=MANUAL)), []
+
+
+@executor("rewrite")
+async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
+    pid, doc, c, r = effect.data["post"], effect.data["doc"], (s := config.settings())["rewrite"], s["prices"]["gemini"]
+    p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
+    if spend.stopped(state.put(p), p, time.time()):
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        (g := Path(d) / ".gemini").mkdir()
+        mc = {"model": c["model"], "generateContentConfig": {"thinkingConfig": {"thinkingLevel": c["thinking_level"]}}}
+        cfg = {"modelConfigs": {"customAliases": {c["alias"]: {"extends": "chat-base-3", "modelConfig": mc}}}}
+        (g / "settings.json").write_text(json.dumps(cfg | {"tools": {"core": []}}))
+        (Path(d) / "system.md").write_text(config.text("voice/rewrite.md"))
+        env = {"GEMINI_SYSTEM_MD": f"{d}/system.md", "GEMINI_CLI_TRUST_WORKSPACE": "true"}
+        spec = RunSpec(json.dumps(doc, ensure_ascii=False), c["alias"], cwd=d, env=env, timeout=180, max_attempts=1)
+        res = await spawnllm.run(spec, backend=GeminiCliBackend())
+    if res.error is not None:
+        raise res.error.ex
+    t, raw = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"], res.result.raw.strip().strip("`")
+    k = {"input": t["prompt"] - t["cached"], "cache_read_input": t["cached"], "output": t["candidates"] + t["thoughts"]}
+    call = {"model": c["model"], "tokens": k, "dollars": sum(n * r[f"{m}_tokens"] for m, n in k.items()) / 1e6}
+    return "post.rewritten", pid, {"doc": hosts.parse_json(raw.removeprefix("json")), "was": doc, "spent": [call]}

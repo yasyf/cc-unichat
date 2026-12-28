@@ -114,7 +114,11 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
         await follow(lines(), ack, daemon.submit, scenario.owner)
         return "transport.lost", TRANSPORT, {**attempt, "error": "the scenario has no more Slack frames"}
 
+    async def unchanged(id: str, effect: Effect, state: State) -> None:
+        return None
+
     table = dict.fromkeys((*replies, "status"), reply) | {"judge": judge, "run.start": run, "subscribe": subscribe}
+    table |= {"rewrite": unchanged}
     return table | dict.fromkeys(stubbed, stub)
 
 

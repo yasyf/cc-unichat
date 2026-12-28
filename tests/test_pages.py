@@ -17,9 +17,8 @@ from jsonschema import Draft202012Validator
 from cc_unichat import cli, pages, picture, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
-from cc_unichat.daemon import TOOLS, Daemon
+from cc_unichat.daemon import TOOLS
 from cc_unichat.doc import DocError, usable_title
-from cc_unichat.effects import EXECUTORS
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -2125,77 +2124,6 @@ def test_shared_base_fields_in_kinds_schema_preserve_external_validation_and_exa
         "page['blocks'][0]: unexpected field 'scope'; "
         "takes ['caption', 'fold', 'group', 'id', 'kind', 'source', 'text', 'title', 'visual']"
     )
-
-
-async def test_published_pages_and_posts_never_rewrite_pending_rewrites_drop_across_install_and_history_replays(
-    tmp_path: Path,
-) -> None:
-    db_path = tmp_path / "no-rewrite.db"
-    events, state = Log(db_path), State()
-    state, _ = events.append(state, 1.0, "budget.configured", BUDGET, DEFAULT)
-    state, _ = events.append(state, 2.0, "owner.said", "C1/1.0", {"text": "publish reviewed archive", "channel": "C1"})
-    state, _ = events.append(
-        state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
-    )
-    page_doc = {"title": "Reviewed archive", "blocks": [{"kind": "text", "text": "Exact reviewed bytes."}]}
-    state, page_box = events.append(state, 4.0, "page", "ask-2", page_doc)
-    page_id = f"page-{state.seq}"
-    assert "rewrite" not in [e.kind for _, e in page_box]
-    assert any(e == Effect("judge", {"question": "advice", "about": page_id}) for _, e in page_box)
-    post_doc = {"title": "Archive summary", "blocks": [{"kind": "text", "text": "Reviewed and posted."}]}
-    state, post_box = events.append(state, 5.0, "say", "ask-2", {"doc": post_doc})
-    post_id = f"post-{state.seq}"
-    assert "rewrite" not in [e.kind for _, e in post_box]
-    assert any(e == Effect("judge", {"question": "advice", "about": post_id}) for _, e in post_box)
-    state, _ = events.append(state, 6.0, "post.published", post_id, {"ref": "C1/6.0"})
-
-    assert "rewrite" not in EXECUTORS
-    events.db.executemany(
-        "insert into outbox values(?,?,?)",
-        [
-            ("4.9", "rewrite", json.dumps({"post": page_id, "doc": page_doc, "edit": 4})),
-            ("5.9", "rewrite", json.dumps({"post": post_id, "doc": post_doc})),
-        ],
-    )
-    events.db.close()
-
-    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
-        return ("post.published", effect.data["post"], {"ref": f"C1/{id}"}) if effect.kind == "publish" else None
-
-    table = {k: noop for k in ("publish", "react", "judge", "title", "run.start")}
-    daemon = Daemon(Log(db_path), table, lambda: 10.0)
-    daemon.started()
-    assert not daemon.log.pending("rewrite")
-    daemon.log.db.execute(
-        "insert into outbox values(?,?,?)",
-        ("4.10", "rewrite", json.dumps({"post": page_id, "doc": page_doc, "edit": 4})),
-    )
-    daemon.resume()
-    while pending := [t for t in daemon.running if not t.done()]:
-        await asyncio.gather(*pending)
-    if daemon.timer:
-        daemon.timer.cancel()
-    assert daemon.log.pending() == []
-    assert daemon.state[page_id].doc == page_doc and daemon.state[post_id].doc == post_doc
-    assert daemon.state.defects == {}
-    assert not any(e.kind == "post.rewritten" for e in daemon.log.events())
-
-    past_page = {"title": "Past rewrite", "blocks": [{"kind": "text", "text": "Historical edit."}]}
-    stale_page = {"title": "Stale rewrite", "blocks": [{"kind": "text", "text": "Must not apply."}]}
-    past_post = {"title": "Archive summary", "blocks": [{"kind": "text", "text": "Historical post edit."}]}
-    daemon.submit("post.rewritten", page_id, {"doc": stale_page, "was": page_doc, "edit": True})
-    daemon.submit("post.rewritten", page_id, {"doc": stale_page, "was": page_doc, "edit": 1})
-    daemon.submit("post.rewritten", page_id, {"doc": past_page, "was": page_doc, "edit": 4})
-    daemon.submit("post.rewritten", post_id, {"doc": past_post, "was": post_doc})
-    while pending := [t for t in daemon.running if not t.done()]:
-        await asyncio.gather(*pending)
-    if daemon.timer:
-        daemon.timer.cancel()
-    daemon.log.db.close()
-
-    rebuilt = Log(db_path).replay(rebuild=True)
-    assert rebuilt[page_id].doc == past_page and rebuilt[post_id].doc == past_post
-    assert rebuilt.defects == {}
 
 
 def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_identity() -> None:
