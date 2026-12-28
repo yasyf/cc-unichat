@@ -200,7 +200,7 @@ class Daemon:
 
     def finish(self, state: State) -> None:
         before, self.state, self.ready = self.state, state, True
-        if state.subjects and (before.subjects or state.seq != self.log.saved_seq()):
+        if state.subjects and (before.subjects or state.seq != self.log.saved_seq() or not self.log.saved_seq()):
             self.log.db.execute("begin immediate")
             with self.log.db:
                 self.log.persist(before, state, {}, full=not before.subjects)

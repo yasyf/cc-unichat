@@ -184,13 +184,18 @@ async def shot(decided: Mapping[str, Any], scratch: Path, page: str) -> Path:
     for seq, (kind, subject, data) in enumerate(said, 1):
         state, _ = reduce(state, Event(seq, at, kind, subject, data))
     daemon = Daemon(Log(scratch / "log.db"), {})
-    daemon.state = state
-    url, out = f"{(await Web(daemon).listen(0))[0]}#/page/{page}", scratch / "shot.png"
+    daemon.finish(state)
+    channel = Web(daemon)
+    url, out = f"{(await channel.listen(0))[0]}#/page/{page}", scratch / "shot.png"
 
     def full_box(dom: str) -> tuple[int, int]:
         m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
         return (int(m[1]), int(m[2])) if m else (1280, 720)
 
-    _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box)
+    try:
+        _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box)
+    finally:
+        await channel.close()
+        daemon.log.db.close()
     out.write_bytes(png)
     return out

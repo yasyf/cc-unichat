@@ -292,6 +292,15 @@ class Log:
         q = "select id, kind, data from subjects where kind = 'Record' and id >= ? and id < ? order by id"
         return self.decode_rows(self.db.execute(q, (prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1))))
 
+    def lane_name_asks(self, lane_ids: Iterable[str]) -> dict[str, Subject]:
+        rows: list[tuple[str, str, str]] = []
+        q1 = "select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.lane') = ? and kind = 'Ask' order by rowid limit 5"
+        q2 = "select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.lane') = ? and kind = 'Ask' and json_extract(data, '$.project') is not null limit 1"
+        for lid in dict.fromkeys(lane_ids):
+            rows.extend(self.db.execute(q1, (lid,)))
+            rows.extend(self.db.execute(q2, (lid,)))
+        return self.decode_rows(rows)
+
     def events(self, seqs: Sequence[int] | None = None, *, after: int = 0) -> list[Event]:
         where = f"where seq in ({', '.join('?' * len(seqs))})" if seqs is not None else "where seq > ?" if after else ""
         params: Sequence[int] = seqs if seqs is not None else (after,) if after else ()

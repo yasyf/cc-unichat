@@ -9,7 +9,7 @@ import ssl
 import threading
 import zlib
 from collections import defaultdict
-from collections.abc import Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
@@ -253,9 +253,7 @@ def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dic
     return homes, rows
 
 
-def project(
-    state: State, at: float, drive: str | None = None, about: str | None = None, *, repos: list[str] | None = None
-) -> dict[str, Any]:
+def project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
     """Everything the dashboard draws for one drive at time `at`, as one JSON value: a pure function of state."""
     all_posts, live_asks = pages.posts_by(state), list(state.live(Ask))
     all_tasks, works = list(state.of(Task)), live_drives(state)
@@ -405,7 +403,7 @@ def project(
     }
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at, full=False) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
-    out["repos"] = sorted({c.repo for c in state.of(Change)}) if repos is None else repos
+    out["repos"] = sorted({c.repo for c in state.of(Change)})
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
     drive_lanes = {a.lane for a in live_asks if homes[a.id] and a.lane} - lane_ids
 
@@ -651,6 +649,14 @@ def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8) -> None:
             subs.update(ro.has_non_meta_ref(s.id))
 
 
+def _load_lane_names(ro: Log, subs: dict[str, Subject], lane_ids: Iterable[str]) -> None:
+    need = [lid for lid in dict.fromkeys(lane_ids) if lid not in (MAIN, META) and not (isinstance(ln := subs.get(lid), Lane) and ln.context)]
+    if need:
+        subs.update(ro.by_ids(lid.removeprefix("lane-") for lid in need))
+        subs.update(ro.lane_name_asks(need))
+        subs.update(ro.prioritized_asks())
+
+
 def _load_post_replies(ro: Log, subs: dict[str, Subject]) -> None:
     refs = [s.ref for s in subs.values() if isinstance(s, Post) and s.ref]
     if refs:
@@ -691,6 +697,7 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float) -> dict[str, Any] | 
     if sid == pages.COST:
         _load_spend(ro, subs, at)
         subs.update(ro.open_subjects(("Ask",)))
+        _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
         return item_row(State(MappingProxyType(subs), seq_n), req_id, at, ro)
     subs.update(ro.by_ids((sid,)))
     if (s := subs.get(sid)) is None:
@@ -788,6 +795,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None, d
     subs.update(ro.by_kind("Lane"))
     subs.update(ro.open_subjects(("Ask", "Run")))
     subs.update(ro.drive_work_rows())
+    _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
@@ -912,8 +920,11 @@ def _load_project(
         extra_refs += [f"ruling-{t}" for t in targets if isinstance(subs.get(t), Record)]
         if extra_refs:
             subs.update(ro.by_ids(extra_refs))
+    _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
-    return project(State(MappingProxyType(subs), seq_n), at, drive, about, repos=ro.change_repos())
+    view = project(State(MappingProxyType(subs), seq_n), at, drive, about)
+    view["repos"] = ro.change_repos()
+    return view
 
 
 class _BridgeWriter:

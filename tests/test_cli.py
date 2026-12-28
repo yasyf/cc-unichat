@@ -1918,7 +1918,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
             assert resp.status == 200
             gz, buf = zlib.decompressobj(31), bytearray()
             while b"\n\n" not in buf:
-                chunk = resp.read(4096)
+                chunk = resp.read1(4096)
                 assert chunk
                 buf.extend(gz.decompress(chunk))
             block = bytes(buf).partition(b"\n\n")[0]
