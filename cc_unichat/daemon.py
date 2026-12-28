@@ -397,9 +397,15 @@ class Daemon:
         on_slot_free: Callable[[], None] | None = None,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready, self.drive, self.slots, self.notify = not defer, drive, slots, notify
-        self._on_slot_free = on_slot_free
-        self.state = State() if defer else replay(log)
+        self.drive = drive or (log.drive if isinstance(log, DriveSlice) else "")
+        self.ready, self.slots, self.notify, self._on_slot_free = not defer, slots, notify, on_slot_free
+        self.sent: dict[str, tuple[str, dict[str, Any]]] | None = {} if self.drive else None
+        tok = runner.SENT_SCOPE.set(self.sent) if self.sent is not None and not defer else None
+        try:
+            self.state = State() if defer else replay(log)
+        finally:
+            if tok is not None:
+                runner.SENT_SCOPE.reset(tok)
         self.timer: asyncio.TimerHandle | None = None
         self.running, self.follows = set[asyncio.Task[None]](), dict[str, asyncio.Task[None]]()
         self.followers, self.awake = dict[asyncio.Event, str](), asyncio.Event()
@@ -521,6 +527,8 @@ class Daemon:
         pairs: list[tuple[Any, Any]] = [(runner.PROGRESS, self.progress)] if effect.kind == "run.follow" else []
         if effect.kind == "run.start":
             pairs = [(runner.CURRENT, lambda: self.state), (runner.EMIT, self.submit)]
+            if self.sent is not None:
+                pairs.append((runner.SENT_SCOPE, self.sent))
             if self.slots:
                 pairs.append((hosts.SLOT_COUNTS, self.slots.view(self.drive)))
         tokens = [(var, var.set(val)) for var, val in pairs]
@@ -837,11 +845,13 @@ class Drives:
         store: DriveLog,
         executors: Mapping[str, Executor],
         now: Callable[[], float] = time.time,
+        replay: Callable[[Log], State] = runner.replay_remembering_sent,
         *,
         slots: PhysicalSlots | None = None,
         fault_mailbox: str | None = None,
     ) -> None:
-        self.store, self.executors, self.now, self.slots = store, executors, now, slots or PhysicalSlots()
+        self.store, self.executors, self.now, self._replay = store, executors, now, replay
+        self.slots = slots or PhysicalSlots()
         if fault_mailbox is not None:
             store.fault_mailbox = fault_mailbox
         self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
@@ -855,7 +865,7 @@ class Drives:
                 self.store.of(drive),
                 self.executors,
                 self.now,
-                lambda lg: lg.replay(),
+                self._replay,
                 drive=drive,
                 slots=self.slots,
                 prep=self.prep,

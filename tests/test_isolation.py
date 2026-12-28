@@ -2178,3 +2178,122 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
             print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
         assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0
         assert first["durable_write_ms"] < 2000.0 and reopen["durable_write_ms"] < 2000.0
+
+
+@pytest.mark.anyio
+async def test_scoped_serve_reloads_coordinator_sent_state_per_drive_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import time as _time
+    from cc_unichat import run as _runner
+
+    now_ts, db_path = _time.time(), tmp_path / "log.db"
+    store = log.DriveLog(db_path)
+    sa, _ = store.append("drive-a", State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+    sa, _ = store.append("drive-a", sa, now_ts - 19, "lane.configured", "lane-a", {"channel": "C1"})
+    sb, _ = store.append("drive-b", State(), now_ts - 20, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+    sb, _ = store.append("drive-b", sb, now_ts - 19, "lane.configured", "lane-b", {"channel": "C2"})
+    store.db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+
+    launches: list[tuple[list[str], dict[str, Any]]] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(_runner, "HOME", tmp_path)
+    monkeypatch.setattr(_runner, "SENT", {})
+    monkeypatch.setattr(_runner, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setattr(
+        _runner,
+        "detach",
+        lambda argv, stream, body, *a, **kw: (launches.append((list(argv), json.loads(body))), 7)[1],
+    )
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop) | {"run.start": _runner.start})
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def start_serve() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    async def drain(dr: Drives) -> None:
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+
+    t1, dr1 = await start_serve()
+    try:
+        da1, db1 = dr1.daemons["drive-a"], dr1.daemons["drive-b"]
+        da1.submit("lane.asked", "lane-a", {"text": "Alpha drive"})
+        run_a1 = f"run-{da1.state.seq}"
+        db1.submit("lane.asked", "lane-b", {"text": "Beta drive"})
+        run_b1 = f"run-{db1.state.seq}"
+        await drain(dr1)
+        assert len(launches) == 2 and all("resume" not in argv and "projection" in body for argv, body in launches)
+        da1.submit("run.ended", run_a1, {"outcome": "ok", "session": "sess-a1"})
+        da1.submit("ruling", "lane-a", {"words": "alpha post-restart rule"})
+        rule_a = f"ruling-{da1.state.seq}"
+        db1.submit("run.ended", run_b1, {"outcome": "ok", "session": "sess-b1"})
+        db1.submit("ruling", "lane-b", {"words": "beta post-restart rule"})
+        await drain(dr1)
+        assert _runner.SENT == {}
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # Colliding foreign sent rows + global SENT poison must not cross drives across restart.
+    raw_store = log.DriveLog(db_path)
+    try:
+        sent_b = raw_store.sent("drive-b")["lane-b"]
+        raw_store.db.execute(
+            "insert or replace into state values (?, ?, ?)",
+            ("drive-b", "sent:lane-a", json.dumps(log.enc(("run-wrong", {"brief": "foreign-b"})))),
+        )
+        raw_store.db.execute("delete from state where drive = ? and key = ?", ("drive-b", "sent:lane-b"))
+        raw_store.db.execute(
+            "insert or replace into state values (?, ?, ?)",
+            ("drive-a", "sent:lane-b", json.dumps(log.enc(sent_b))),
+        )
+    finally:
+        raw_store.db.close()
+    _runner.SENT["lane-a"] = ("run-global-wrong", {})
+    _runner.SENT["lane-b"] = sent_b
+    launches.clear()
+
+    t2, dr2 = await start_serve()
+    try:
+        da2, db2 = dr2.daemons["drive-a"], dr2.daemons["drive-b"]
+        da2.submit("lane.asked", "lane-a", {"text": "Alpha follow-up"})
+        await drain(dr2)
+        assert len(launches) == 1
+        argv_a, body_a = launches[0]
+        assert argv_a[-3:] == ["resume", "sess-a1", "-"]
+        assert "projection" not in body_a and "session" in body_a
+        assert body_a["changed"]["rulings"] == [{"id": rule_a, "words": "alpha post-restart rule"}]
+        assert "brief" not in body_a["changed"] and "beta post-restart rule" not in json.dumps(body_a)
+
+        db2.submit("lane.asked", "lane-b", {"text": "Beta follow-up"})
+        await drain(dr2)
+        assert len(launches) == 2
+        argv_b, body_b = launches[1]
+        assert "resume" not in argv_b and argv_b[-1] == "-"
+        assert body_b["projection"]["subject"]["id"] == "lane-b" and "changed" not in body_b
+        assert _runner.SENT["lane-a"] == ("run-global-wrong", {}) and _runner.SENT["lane-b"] == sent_b
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2

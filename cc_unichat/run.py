@@ -45,6 +45,7 @@ STEERING: dict[str, asyncio.Lock] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
 EMIT: ContextVar[Callable[[str, str, Mapping[str, Any]], Any] | None] = ContextVar("emit", default=None)
+SENT_SCOPE: ContextVar[dict[str, tuple[str, dict[str, Any]]] | None] = ContextVar("sent_scope", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
@@ -273,9 +274,13 @@ def id_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, Mapping) and "id" in item for item in value)
 
 
+def _sent() -> dict[str, tuple[str, dict[str, Any]]]:
+    return SENT if (scoped := SENT_SCOPE.get()) is None else scoped
+
+
 def replay_remembering_sent(log: Log) -> State:
     state = log.replay()
-    SENT.update(log.sent())
+    _sent().update(log.sent())
     return state
 
 
@@ -1078,7 +1083,7 @@ async def start_pi_resident(
         await pi.terminate_resident(alive, meta)
         alive = None
     resume_sid = None if curated_fresh else (str(sid) if sid else None)
-    sent_run, prior_sent = SENT.get(data["about"], (None, {}))
+    sent_run, prior_sent = _sent().get(data["about"], (None, {}))
     can_reuse = alive is not None or bool(resume_sid)
     events_only = last is not None and not curated_fresh and sent_run == last.id and can_reuse
     current, body = await prepare_prompt(
@@ -1147,7 +1152,7 @@ async def start_pi_resident(
             p.unlink(missing_ok=True)
         raise
     if current is not None:
-        SENT[data["about"]] = (run_id, current)
+        _sent()[data["about"]] = (run_id, current)
     return started_out(pi_pid, model_id, sid)
 
 
@@ -1190,7 +1195,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
         resume, events_only, sent = prior.session if prior else None, False, None
         if owner and prior is not None:
-            sent_run, prior_sent = SENT.get(data["about"], (None, {}))
+            sent_run, prior_sent = _sent().get(data["about"], (None, {}))
             events_only, sent, resume = (True, prior_sent, resume) if sent_run == prior.id else (False, None, None)
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
@@ -1278,7 +1283,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
                     guard_stopped(state, cur)
                     if owner and current is not None:
-                        SENT[data["about"]] = (data["run"], current)
+                        _sent()[data["about"]] = (data["run"], current)
                     await detach_step(stream, head, [*env, *argv], lead + body)
             pid: int | None = read_pid(gate)
         else:
@@ -1289,7 +1294,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if not gate.exists():
                 guard_stopped(state, cur)
                 if owner and current is not None:
-                    SENT[data["about"]] = (data["run"], current)
+                    _sent()[data["about"]] = (data["run"], current)
             pid = detach(argv, stream, lead + body, gate, local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
