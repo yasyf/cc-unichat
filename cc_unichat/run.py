@@ -319,7 +319,7 @@ def command(
     rules = role_rules(role, project_rules, repo=repo)
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model, task_model=task_model):
-        pi.resolve_packages(profile)
+        pi.resolve_packages(profile, local=local)
         prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
         return pi.argv(prov, mod, effort, rules, profile, resume=resume, local=local)
     if codex.is_codex(picked := task_model or profile["model"]):

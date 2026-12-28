@@ -28,9 +28,10 @@ QUIET = frozenset(
     "thinking_level_changed session_info_changed compaction_start auto_retry_start ccu.pid".split()
 )
 STEER_ID = re.compile(r"^ccu-s(\d+)-")
-NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+NPM_PIN = re.compile(r"^(npm:(?:@[^/@\s]+/)?[^/@\s]+)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 GIT_PIN = re.compile(
-    r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
+    r"^(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/|git:(?:git@([^/:\s]+):|([^/:\s]+)/))"
+    r"([^/@\s#]+(?:/[^/@\s#]+)+)[@#]\S+$"
 )
 PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
 PRELUDE = (
@@ -109,38 +110,38 @@ def local_source(spec: str) -> bool:
     return not (spec.lower().startswith(("npm:", "git:", "builtin:", "github:")) or "://" in spec)
 
 
-def home_rel(path: Path) -> str:
-    h = Path.home()
-    return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
-
-
-def validate_package(entry: object) -> str | dict[str, Any]:
+def validate_package(entry: object) -> tuple[str | dict[str, Any], str]:
     src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
     if not isinstance(src, str) or not (spec := src.strip()):
         raise ValueError("pi package source must be a non-empty string")
-    if not (
-        NPM_PIN.fullmatch(spec)
-        or GIT_PIN.fullmatch(spec)
-        or (local_source(spec) and ((spec.startswith("~/") and len(spec) > 2) or Path(spec).is_absolute()))
-    ):
+    if m := NPM_PIN.fullmatch(spec) or GIT_PIN.fullmatch(spec):
+        key = m[1] if m.re is NPM_PIN else f"git:{m[1] or m[2] or m[3]}/{m[4]}".lower().removesuffix(".git")
+    elif local_source(spec) and ((spec.startswith("~/") and len(spec) > 2) or Path(spec).is_absolute()):
+        key = spec
+    else:
         raise ValueError(f"invalid or unpinned pi package source: {spec}")
     if isinstance(entry, str):
-        return spec
+        return spec, key
     if set(entry) - PKG_KEYS or not all(
         isinstance(v, bool) if k == "autoload" else isinstance(v, list) and all(isinstance(x, str) for x in v)
         for k, v in entry.items()
         if k != "source"
     ):
         raise ValueError("invalid pi package entry")
-    return {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()} | {"source": spec}
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()} | {"source": spec}, key
 
 
-def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
-    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
+def resolve_packages(profile: Mapping[str, Any], *, local: bool = True) -> tuple[str | dict[str, Any], ...]:
+    cfg, raw = PROFILES.get("pi") or {}, profile.get("pi_packages")
+    keys = ("local_packages", "local_plugin_packages")[: 1 + bool(profile.get("plugin"))]
+    extras = [cfg.get(k, ()) for k in keys] if raw is None and local and profile.get("host") == "local" else []
+    base = cfg.get("packages", ()) if raw is None else raw
+    if any(isinstance(seq, str | bytes) or not isinstance(seq, Sequence) for seq in (base, *extras)):
         raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
-    return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
+    items = [validate_package(entry) for entry in base]
+    seen = {key for _, key in items}
+    items += [pair for seq in extras for e in seq if (pair := validate_package(e))[1] not in seen]
+    return tuple({json.dumps(item, sort_keys=True): item for item, _ in items}.values())
 
 
 def resolve_args(profile: Mapping[str, Any]) -> tuple[str, ...]:
@@ -189,7 +190,7 @@ def mcp_flags(profile: Mapping[str, Any], *, local: bool = True) -> tuple[bool, 
 def home_files(
     profile: Mapping[str, Any], verbs: Sequence[str] = (), *, local: bool = True, python: str = sys.executable
 ) -> dict[str, str | None]:
-    pkgs, exp, servers = resolve_packages(profile), (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
+    pkgs, exp, servers = resolve_packages(profile, local=local), PROFILES.get("pi", {}).get("exposure", "direct"), {}
     if mcp_flags(profile, local=local)[1]:
         servers["ccu"] = {
             "command": python,
@@ -224,13 +225,12 @@ def remote_prepare(
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
-    agent_dir, sess_dir, pkgs = home / "agents" / role, home / "sessions", resolve_packages(profile)
-    missing = [
-        home_rel(p)
+    agent_dir, sess_dir, pkgs, h = home / "agents" / role, home / "sessions", resolve_packages(profile), Path.home()
+    if missing := [
+        f"~/{p.relative_to(h)}" if p.is_relative_to(h) else str(p)
         for e in pkgs
         if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists()
-    ]
-    if missing:
+    ]:
         raise FileNotFoundError(f"missing pi package {', '.join(missing)}")
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     sf, gd = agent_dir / "settings.json", agent_dir / "git"
