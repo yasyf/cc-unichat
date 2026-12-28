@@ -30,15 +30,19 @@ QUIET = frozenset(
     "tool_execution_start tool_execution_update tool_execution_end queue_update "
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
-DEFAULT_FLAGS = ("--offline", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes")
-SAFE_ID, SHA40 = re.compile(r"[^A-Za-z0-9._-]+"), re.compile(r"[0-9a-f]{40}")
-BRIDGE_ENTRY, TOOL_DAEMONS = "packages/pi-cc/extensions/capt-hook.ts", "packages/pi-cc/config/tool-daemons.json"
+DEFAULT_FLAGS = ("--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes")
+SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+GIT_PIN = re.compile(
+    r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
+)
+PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
     'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
 )
 REMOTE_PREP = (
-    "import json, os, sys, tempfile\n"
+    "import json, os, shutil, sys, tempfile\n"
     "from pathlib import Path\n"
     "os.umask(0o077)\n"
     "d = json.load(sys.stdin)\n"
@@ -51,11 +55,15 @@ REMOTE_PREP = (
     "h = Path(d['home']).expanduser()\n"
     "ad, sd = h / 'agents' / d['role'], h / 'sessions'\n"
     "sd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
+    "sf, gd = ad / 'settings.json', ad / 'git'\n"
+    "try: old = json.loads(sf.read_text()).get('packages') if sf.is_file() and not sf.is_symlink() else None\n"
+    "except Exception: old = None\n"
+    "if old != json.loads(d['files']['settings.json']).get('packages') and gd.is_dir() and not gd.is_symlink():\n"
+    "    shutil.rmtree(gd)\n"
     "for k, v in d['files'].items():\n"
     "    (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
     "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
-    "exts = list(dict.fromkeys(os.path.expanduser(e) for e in d['extensions']))\n"
-    "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd), 'extensions': exts}))\n"
+    "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd)}))\n"
 )
 
 
@@ -97,8 +105,8 @@ def resolve_binary(*, local: bool = True) -> str:
     return found or "pi"
 
 
-def local_ext(spec: str) -> bool:
-    return not (spec.lower().startswith(("builtin:", "npm:", "git:", "github:")) or "://" in spec)
+def local_source(spec: str) -> bool:
+    return not (spec.lower().startswith(("npm:", "git:", "builtin:", "github:")) or "://" in spec)
 
 
 def home_rel(path: Path) -> str:
@@ -106,33 +114,37 @@ def home_rel(path: Path) -> str:
     return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
 
 
-def resolve_extensions(profile: Mapping[str, Any], *, local: bool = True) -> tuple[str, ...]:
-    pi_cfg = PROFILES.get("pi") or {}
-    if not (raw := str(pi_cfg.get("bridge") or "").strip()):
-        raise FileNotFoundError("missing [pi].bridge setting")
-    if not (bridge := Path(raw).expanduser()).is_absolute():
-        raise FileNotFoundError("[pi].bridge must be an absolute path")
-    if local and not (bridge / BRIDGE_ENTRY).is_file():
-        raise FileNotFoundError(f"invalid [pi].bridge {home_rel(bridge)} (missing {BRIDGE_ENTRY})")
-    if not SHA40.fullmatch(rev := str(pi_cfg.get("bridge_rev") or "").strip()):
-        raise FileNotFoundError("[pi].bridge_rev is required and must be a 40-character commit sha")
-    cfg = (pi_cfg.get("extensions") or ()) if (r := profile.get("pi_extensions")) is None else r
-    if not local:
-        return tuple(dict.fromkeys((raw, *(s for e in cfg if (s := str(e).strip())))))
-    try:
-        got = head.read_text().strip() if (head := bridge / ".git" / "HEAD").is_file() else None
-    except OSError:
-        raise FileNotFoundError("[pi].bridge HEAD is unreadable") from None
-    if got is None:
-        raise FileNotFoundError("[pi].bridge is not a git checkout")
-    if got != rev:
-        raise FileNotFoundError("[pi].bridge HEAD does not match [pi].bridge_rev")
-    items = [s for e in (*cfg, os.environ.get("PI_CC_EXTENSION", "")) if (s := str(e).strip())]
-    return tuple(dict.fromkeys((str(bridge), *(str(Path(s).expanduser()) if local_ext(s) else s for s in items))))
+def validate_package(entry: Any) -> str | dict[str, Any]:
+    src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
+    if not isinstance(src, str) or not (spec := src.strip()):
+        raise ValueError("pi package source must be a non-empty string")
+    if not (
+        NPM_PIN.fullmatch(spec)
+        or GIT_PIN.fullmatch(spec)
+        or (local_source(spec) and ((spec.startswith("~/") and len(spec) > 2) or Path(spec).is_absolute()))
+    ):
+        raise ValueError(f"invalid or unpinned pi package source: {spec}")
+    if isinstance(entry, str):
+        return spec
+    if set(entry) - PKG_KEYS or not all(
+        isinstance(v, bool) if k == "autoload" else isinstance(v, list) and all(isinstance(x, str) for x in v)
+        for k, v in entry.items()
+        if k != "source"
+    ):
+        raise ValueError("invalid pi package entry")
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()} | {"source": spec}
+
+
+def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
+    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
+    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
+        raise ValueError("pi packages must be a list")
+    items = [validate_package(entry) for entry in raw]
+    return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
 
 
 def config_fingerprint(*parts: Any) -> str:
-    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
@@ -149,14 +161,7 @@ def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
         raise
 
 
-def ccu_daemon_registered(bridge: str | Path) -> bool:
-    cfg = parse_json(f.read_bytes()) if (f := Path(bridge) / TOOL_DAEMONS).is_file() else {}
-    entry = daemons.get("ccu") if isinstance(daemons := cfg.get("daemons"), Mapping) else {}
-    if isinstance(entry, Mapping):
-        if entry.get("enabled") is False:
-            return False
-        if isinstance(entry.get("socket"), str) and entry["socket"]:
-            return True
+def ccu_daemon_registered() -> bool:
     tdir = Path(e) if (e := os.environ.get("AGENT_CORE_TOOLS_DIR")) else Path.home() / ".local/state/agent-core/tools"
     if (tdir / "ccu.sock").exists():
         return True
@@ -171,22 +176,17 @@ def ccu_daemon_registered(bridge: str | Path) -> bool:
     )
 
 
-def mcp_flags(profile: Mapping[str, Any], bridge: str | Path, *, local: bool = True) -> tuple[bool, bool]:
+def mcp_flags(profile: Mapping[str, Any], *, local: bool = True) -> tuple[bool, bool]:
     want = bool(profile.get("pi_mcp", (PROFILES.get("pi") or {}).get("mcp", True)))
-    ccu = want and local and not ccu_daemon_registered(bridge)
+    ccu = want and local and not ccu_daemon_registered()
     return want and (ccu or bool(profile.get("mcp"))), ccu
 
 
 def home_files(
-    profile: Mapping[str, Any],
-    bridge: str | Path,
-    verbs: Sequence[str] = (),
-    *,
-    local: bool = True,
-    python: str = sys.executable,
+    profile: Mapping[str, Any], verbs: Sequence[str] = (), *, local: bool = True, python: str = sys.executable
 ) -> dict[str, str | None]:
-    exp, servers = (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
-    if mcp_flags(profile, bridge, local=local)[1]:
+    pkgs, exp, servers = resolve_packages(profile), (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
+    if mcp_flags(profile, local=local)[1]:
         servers["ccu"] = {
             "command": python,
             "args": ["-P", "-m", "cc_unichat", "mcp", *verbs],
@@ -195,10 +195,11 @@ def home_files(
         }
     for name, spec in (profile.get("mcp") or {}).items():
         servers[name] = {k: v for k, v in spec.items() if k != "type"} | {"exposure": spec.get("exposure", exp)}
-    cfg = json.dumps({"cacheWarming": "off", "quietStartup": True}, indent=2) + "\n"
-    mcp = json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None
-    daemons = f.read_text() if (f := Path(bridge).expanduser() / TOOL_DAEMONS).is_file() else None
-    return {"settings.json": cfg, "mcp.json": mcp, "tool-daemons.json": daemons}
+    doc = {"cacheWarming": "off", "quietStartup": True, "defaultProjectTrust": "never", "packages": list(pkgs)}
+    return {
+        "settings.json": json.dumps(doc, indent=2) + "\n",
+        "mcp.json": json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None,
+    }
 
 
 def remote_prepare(
@@ -209,29 +210,30 @@ def remote_prepare(
     env_file: str = "",
     home: str = "~/.local/state/cc-unichat/pi",
 ) -> dict[str, Any]:
-    exts, sec = resolve_extensions(profile, local=False), dict(secrets or ())
+    files, sec = home_files(profile, local=False), dict(secrets or ())
     if bad := [k for k in sec if not (k.isidentifier() and k.isascii())]:
         raise ValueError(f"invalid secret {bad[0]!r}")
     env_body = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sec.items())
-    return {
-        "home": home,
-        "role": role,
-        "extensions": list(exts),
-        "files": home_files(profile, exts[0], local=False),
-        "env_file": env_file if sec else "",
-        "env_body": env_body,
-    }
+    return {"home": home, "role": role, "files": files, "env_file": env_file if sec else "", "env_body": env_body}
 
 
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
-    agent_dir, sess_dir = home / "agents" / role, home / "sessions"
-    bridge, *rest = resolve_extensions(profile)
-    if missing := [home_rel(p) for e in rest if local_ext(e) and not (p := Path(e)).exists()]:
-        raise FileNotFoundError(f"missing pi extension {', '.join(missing)}")
+    agent_dir, sess_dir, pkgs = home / "agents" / role, home / "sessions", resolve_packages(profile)
+    missing = [
+        home_rel(p)
+        for e in pkgs
+        if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists()
+    ]
+    if missing:
+        raise FileNotFoundError(f"missing pi package {', '.join(missing)}")
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name, want in home_files(profile, bridge, verbs, python=python).items():
+    sf, gd = agent_dir / "settings.json", agent_dir / "git"
+    old = parse_json(sf.read_bytes()).get("packages") if sf.is_file() and not sf.is_symlink() else None
+    if old != list(pkgs) and gd.is_dir() and not gd.is_symlink():
+        shutil.rmtree(gd)
+    for name, want in home_files(profile, verbs, python=python).items():
         (agent_dir / name).unlink(missing_ok=True) if want is None else write_atomic(agent_dir / name, want)
     return agent_dir, sess_dir
 
@@ -247,15 +249,12 @@ def pi_argv(
     resume: str | None = None,
     sys_file: Path | None = None,
     mcp: bool = True,
-    extensions: Sequence[str] = (),
     extra: Sequence[str] = (),
     local: bool = True,
 ) -> list[str]:
     base_flags = tuple((PROFILES.get("pi") or {}).get("args", DEFAULT_FLAGS))
-    mcp_flag = ("-e", "builtin:mcp") if mcp else ("--no-mcp",)
     cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
-    cmd += ["--model", model, "--thinking", effort, "--no-extensions", *mcp_flag]
-    cmd += [a for ext in extensions for a in ("-e", ext)]
+    cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
     return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
 
@@ -268,13 +267,10 @@ def argv(
     *,
     resume: str | None = None,
     mcp: bool = True,
-    extensions: Sequence[str] = (),
     extra: Sequence[str] = (),
     local: bool = True,
 ) -> tuple[list[str], bytes]:
-    cmd = pi_argv(
-        provider, model, effort, mode="json", resume=resume, mcp=mcp, extensions=extensions, extra=extra, local=local
-    )
+    cmd = pi_argv(provider, model, effort, mode="json", resume=resume, mcp=mcp, extra=extra, local=local)
     return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
 
 

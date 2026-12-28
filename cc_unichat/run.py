@@ -317,7 +317,6 @@ def command(
     root: bool = True,
     fork: str | None = None,
     effort: str | None = None,
-    extensions: Sequence[str] | None = None,
 ) -> tuple[list[str], bytes]:
     if fork is not None:
         base = command("owner", None, local, model, project_rules, root=root, effort=effort)[0][:-1]
@@ -326,10 +325,10 @@ def command(
     rules = role_rules(role, project_rules)
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model):
+        pi.resolve_packages(profile)
         (prov, mod), extra = pi.resolve_model(role, profile, model), profile.get("args", ())
-        exts = tuple(extensions) if extensions is not None else pi.resolve_extensions(profile, local=local)
-        mcp = pi.mcp_flags(profile, exts[0], local=local)[0]
-        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extensions=exts, extra=extra, local=local)
+        mcp = pi.mcp_flags(profile, local=local)[0]
+        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extra=extra, local=local)
     if codex.is_codex(picked := profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
@@ -963,10 +962,10 @@ async def start_pi_resident(
     watermark, pi_dir, mpath = int(head["read"]) if "read" in head else read, HOME / "pi", pi.meta_path(HOME, lane_id)
     tag, run_file = mpath.stem, mpath.with_suffix(".run")
     provider, model_id = pi.resolve_model(data["role"], profile, bound.model)
-    exts, sys_rules = pi.resolve_extensions(profile), role_rules(data["role"], rules)
-    flags, extra_args = pi.mcp_flags(profile, exts[0]), profile.get("args", ())
-    pi_env, rev = PROFILES["pi"].get("env", {}), PROFILES["pi"].get("bridge_rev")
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, list(exts), list(extra_args), pi_env, rev)
+    pkgs, sys_rules = pi.resolve_packages(profile), role_rules(data["role"], rules)
+    flags, extra_args = pi.mcp_flags(profile), profile.get("args", ())
+    pi_env = PROFILES["pi"].get("env", {})
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, list(pkgs), list(extra_args), pi_env)
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
@@ -1061,7 +1060,6 @@ async def start_pi_resident(
                 session_id=new_sid,
                 sys_file=sys_file if sys_rules else None,
                 mcp=flags[0],
-                extensions=exts,
                 extra=extra_args,
             )
             guard_stopped(state, cur)
@@ -1242,9 +1240,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=f"/dev/shm/{head['step']}.env")
                 prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                 got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                argv, lead = command(
-                    role, resume, False, picked, rules, root=root, fork=fork, effort=effort, extensions=got["extensions"]
-                )
                 pi_env = PROFILES["pi"].get("env", {})
                 extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"], "PI_CODING_AGENT_SESSION_DIR": got["sess_dir"]}
                 env_file = payload["env_file"]
