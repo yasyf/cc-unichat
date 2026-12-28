@@ -2020,7 +2020,7 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
 
 def test_implement_role_host_predicates_and_model_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     prof = hosts.PROFILES["role"]["implement"]
-    assert (prof["model"], prof["effort"], prof["host"]) == ("pi:opus", "high", "remote")
+    assert (prof["model"], prof["effort"], prof["host"]) == ("pi:neon", "high", "remote")
     assert "cursor" not in prof["help"].lower()
     assert "model" in drive.SCHEMA["$defs"]["kind_fields"]["properties"]
 
