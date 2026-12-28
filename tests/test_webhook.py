@@ -8,9 +8,11 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from cc_unichat import config, context, webhook
@@ -21,7 +23,19 @@ from cc_unichat.log import Log
 from cc_unichat.model import Effect, Event, State
 from cc_unichat.reduce import reduce
 from cc_unichat.run import projection
-from cc_unichat.webhook import facts, listen, secret, take
+from cc_unichat.webhook import (
+    HOOK_EVENTS,
+    Delivery,
+    GitHubHooks,
+    Hook,
+    HookError,
+    Reconciler,
+    configure,
+    facts,
+    listen,
+    secret,
+    take,
+)
 from tests.test_changes import H1, H2, built
 from tests.test_config import fresh, git, layers, published
 
@@ -607,3 +621,206 @@ async def test_a_jump_of_the_wall_clock_past_the_monotonic_one_is_a_wake(tmp_pat
     clock["now"] = SLEPT * 10
     daemon.submit("ruling", "merging", {"words": "w"})
     assert [event.kind for event in daemon.log.events()] == ["ruling", "host.woke", "ruling"]
+
+
+TARGET_URL = "https://hooks.example.test/github"
+
+
+class FakeHooks:
+    def __init__(
+        self, hooks: dict[str, list[Hook]], deliveries: dict[tuple[str, int], list[Delivery]] | None = None
+    ) -> None:
+        self.hooks, self.deliveries, self.calls, self.next_id = hooks, deliveries or {}, [], 50
+
+    async def list_hooks(self, repo: str) -> list[Hook]:
+        self.calls.append(("list_hooks", repo))
+        return list(self.hooks.get(repo, ()))
+
+    async def create_hook(self, repo: str, *, url: str, events: Sequence[str], secret: str) -> Hook:
+        self.next_id += 1
+        hook = Hook(self.next_id, "web", url)
+        self.hooks.setdefault(repo, []).append(hook)
+        self.calls.append(("create_hook", repo, url, tuple(events), secret))
+        return hook
+
+    async def update_hook(self, repo: str, hook_id: int, *, url: str, events: Sequence[str], secret: str) -> Hook:
+        self.calls.append(("update_hook", repo, hook_id, url, tuple(events), secret))
+        return Hook(hook_id, "web", url)
+
+    async def list_deliveries(self, repo: str, hook_id: int, *, since: float | None = None) -> list[Delivery]:
+        self.calls.append(("list_deliveries", repo, hook_id, since))
+        return list(self.deliveries.get((repo, hook_id), ()))
+
+    async def redeliver(self, repo: str, hook_id: int, delivery_id: int) -> None:
+        self.calls.append(("redeliver", repo, hook_id, delivery_id))
+
+
+@pytest.mark.anyio
+async def test_scoped_reconciliation_on_startup_and_first_follow_preserves_unrelated_and_redelivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unrelated = Hook(1, "web", "https://ci.other.example/hook")
+    sibling = Hook(2, "web", "https://hooks.example.test/other")
+    deliveries = {
+        ("acme/drift", 10): [
+            Delivery(106, "g-pr", "pull_request", 401, 1200.0),
+            Delivery(105, "g-dup", "check_run", 401, 1150.0),
+            Delivery(104, "g-dup", "check_run", 502, 1100.0),
+            Delivery(103, "g-ok", "status", 200, 1080.0),
+            Delivery(102, "g-ok", "status", 502, 1050.0),
+            Delivery(101, "g-ping", "ping", 502, 1020.0),
+            Delivery(100, "g-old", "pull_request", 502, 900.0),
+        ]
+    }
+    fake = FakeHooks(
+        {
+            "acme/drift": [unrelated, sibling, Hook(10, "web", TARGET_URL)],
+            "acme/missing": [unrelated],
+            "acme/ambiguous": [Hook(20, "web", TARGET_URL), Hook(21, "web", TARGET_URL)],
+            "acme/first": [sibling],
+        },
+        deliveries,
+    )
+    monkeypatch.setattr(webhook, "REPOS", {n: Repo(n, {}) for n in ("acme/drift", "acme/missing", "acme/ambiguous")})
+    monkeypatch.setattr(webhook, "found", lambda: None)
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"context.read": noop})
+    reconciler = Reconciler(fake, TARGET_URL, b"established-secret")
+    await reconciler.attach(daemon, since=1000.0)
+    assert daemon.timer is None
+    assert fake.calls == [
+        ("list_hooks", "acme/drift"),
+        ("update_hook", "acme/drift", 10, TARGET_URL, HOOK_EVENTS, "established-secret"),
+        ("list_deliveries", "acme/drift", 10, 1000.0),
+        ("redeliver", "acme/drift", 10, 105),
+        ("redeliver", "acme/drift", 10, 106),
+        ("list_hooks", "acme/missing"),
+        ("create_hook", "acme/missing", TARGET_URL, HOOK_EVENTS, "established-secret"),
+        ("list_hooks", "acme/ambiguous"),
+    ]
+    assert daemon.state.defects == {"effect.failed:webhook.reconcile": 1}
+    assert all(c[1] != "acme/ambiguous" or c[0] == "list_hooks" for c in fake.calls)
+    assert all(c[2] not in (1, 2) for c in fake.calls if c[0] == "update_hook")
+    fake.calls.clear()
+    daemon.submit("lane.configured", "lane-new", {"channel": "C1", "context": "acme/first:docs"})
+    daemon.submit("lane.configured", "lane-dup", {"channel": "C4", "context": "acme/first:docs"})
+    await asyncio.gather(*list(daemon.running))
+    assert fake.calls == [
+        ("list_hooks", "acme/first"),
+        ("create_hook", "acme/first", TARGET_URL, HOOK_EVENTS, "established-secret"),
+    ]
+    fake.calls.clear()
+    daemon.submit("lane.configured", "lane-again", {"channel": "C2", "context": "acme/first:docs"})
+    daemon.submit("lane.configured", "lane-drift", {"channel": "C3", "context": "acme/drift:docs"})
+    await asyncio.gather(*list(daemon.running))
+    assert fake.calls == [] and daemon.timer is None
+    assert daemon.state.defects == {"effect.failed:webhook.reconcile": 1}
+    with pytest.raises(ValueError, match="must not be empty"):
+        await listen(daemon, b"", port=0)
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_established_private_secret_carries_forward_without_silent_regeneration(
+    tmp_path: Path, layers: tuple[Path, Path]
+) -> None:
+    state_a, state_b, state_c = tmp_path / "state-a", tmp_path / "state-b", tmp_path / "state-c"
+    priv, priv_empty = tmp_path / "priv", tmp_path / "priv-empty"
+    state_a.mkdir()
+    (state_a / "webhook-secret").write_bytes(b"established-secret-hex\n")
+    fake = FakeHooks({})
+    key_a, rec_a = await configure(state_a, cfg={"url": TARGET_URL}, user_dir=priv, service=fake)
+    assert key_a == b"established-secret-hex" and rec_a is not None
+    assert (priv / "webhook-secret").stat().st_mode & 0o777 == 0o600
+    state_b.mkdir()
+    key_b, _ = await configure(state_b, cfg={"url": TARGET_URL}, user_dir=priv, service=fake)
+    assert key_b == b"established-secret-hex" and not (state_b / "webhook-secret").exists()
+    state_c.mkdir()
+    with pytest.raises(FileNotFoundError, match="refusing to regenerate"):
+        await configure(state_c, cfg={"url": TARGET_URL}, user_dir=priv_empty, service=fake)
+    with pytest.raises(FileNotFoundError, match="refusing to regenerate"):
+        await configure(state_a, cfg={"url": TARGET_URL, "secret_file": str(tmp_path / "missing")}, service=fake)
+    with pytest.raises(HookError, match="unavailable"):
+        await configure(state_a, cfg={"url": TARGET_URL, "secret_name": "MISSING_HOOK_SECRET"}, service=fake)
+    assert take(Recorder(built().state), b"", headers(b"{}", key=b""), b"{}") == 401
+    clone = published(tmp_path, "app", {"config.toml": '[webhook]\nurl = "https://evil.invalid/hook"\n'})
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    fresh()
+    assert "webhook" not in config.settings()
+    assert {"GITHUB_WEBHOOK_TOKEN", "GITHUB_WEBHOOK_SECRET"} <= config.kept()
+
+
+@pytest.mark.anyio
+async def test_github_hooks_client_uses_official_api_blocks_redirects_and_confines_secrets() -> None:
+    seen: list[tuple[str, str, str, str, Any]] = []
+    secret_val, tok_val = "synth-hook-secret-123", "synth-api-token-456"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((
+            request.method,
+            request.url.host,
+            request.url.path,
+            request.url.query.decode(),
+            request.headers.get("authorization"),
+        ))
+        match request.method, request.url.path, request.url.query.decode():
+            case "GET", "/repos/acme/app/hooks", _:
+                return httpx.Response(
+                    200, json=[{"id": 10, "name": "web", "config": {"url": TARGET_URL, "secret": "********"}}]
+                )
+            case "PATCH", "/repos/acme/app/hooks/10", _:
+                assert json.loads(request.content)["config"]["secret"] == secret_val
+                return httpx.Response(200, json={"id": 10, "name": "web", "config": {"url": TARGET_URL}})
+            case "GET", "/repos/acme/app/hooks/10/deliveries", "per_page=100":
+                assert request.headers.get("accept") == "application/vnd.github+json"
+                assert request.headers.get("x-github-api-version") == "2022-11-28"
+                link = '<https://evil.invalid/steal?cursor=c2&per_page=100>; rel="next"'
+                row = {
+                    "id": 502,
+                    "guid": "g2",
+                    "event": "pull_request",
+                    "status_code": 401,
+                    "delivered_at": "2025-12-28T10:05:00Z",
+                }
+                return httpx.Response(200, headers={"Link": link}, json=[row])
+            case "GET", "/repos/acme/app/hooks/10/deliveries", "per_page=100&cursor=c2":
+                row = {
+                    "id": 501,
+                    "guid": "g1",
+                    "event": "status",
+                    "status_code": 502,
+                    "delivered_at": "2025-12-28T09:00:00Z",
+                }
+                return httpx.Response(200, json=[row])
+            case "POST", "/repos/acme/app/hooks/10/deliveries/502/attempts", _:
+                return httpx.Response(202)
+            case "GET", "/repos/acme/redirect/hooks", _:
+                return httpx.Response(302, headers={"Location": "https://evil.invalid/leak"})
+            case "POST", "/repos/acme/err/hooks", _:
+                return httpx.Response(500, text=f"raw leak {tok_val} {secret_val}")
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    async def token() -> str:
+        return tok_val
+
+    client = GitHubHooks(token, transport=httpx.MockTransport(handler))
+    assert await client.list_hooks("acme/app") == [Hook(10, "web", TARGET_URL)]
+    assert await client.update_hook("acme/app", 10, url=TARGET_URL, events=HOOK_EVENTS, secret=secret_val) == Hook(
+        10, "web", TARGET_URL
+    )
+    deliveries = await client.list_deliveries("acme/app", 10, since=1766916000.0)
+    assert [d.id for d in deliveries] == [502, 501]
+    await client.redeliver("acme/app", 10, 502)
+    assert all(host == "api.github.com" and auth == f"Bearer {tok_val}" for _, host, _, _, auth in seen)
+    with pytest.raises(HookError, match="HTTP 302"):
+        await client.list_hooks("acme/redirect")
+    with pytest.raises(HookError, match="HTTP 500") as err:
+        await client.create_hook("acme/err", url=TARGET_URL, events=HOOK_EVENTS, secret=secret_val)
+    assert tok_val not in str(err.value) and secret_val not in str(err.value) and "raw leak" not in str(err.value)
+    with pytest.raises(ValueError):
+        await client.list_hooks("acme/..")
+    with pytest.raises(ValueError):
+        await client.create_hook("acme/app", url="http://hooks.example.test/github", events=HOOK_EVENTS, secret="s")

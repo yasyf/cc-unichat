@@ -228,6 +228,7 @@ async def install_ui(daemon: Daemon) -> None:
 
 async def serve() -> None:
     await changes.load(HOME / "config.toml")
+    key, reconciler = await webhook.configure(HOME)
     config = tomllib.loads((HOME / "config.toml").read_text())
     table = dict(EXECUTORS)
     running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
@@ -241,6 +242,7 @@ async def serve() -> None:
             pre.cancel()
             await asyncio.gather(pre, return_exceptions=True)
             running.finish(state)
+            row = running.log.db.execute("select at from events order by seq desc limit 1").fetchone()
             rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
             cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
             running.started()
@@ -249,7 +251,7 @@ async def serve() -> None:
             running.submit("transport.start", intake.TRANSPORT, {})
             for drive in cci.drives():
                 running.submit("cci.start", f"cci:{drive}", {})
-            async with await webhook.listen(running, webhook.secret(HOME)):
+            async with await webhook.listen(running, key, reconciler=reconciler, since=row[0] if row else None):
                 running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
                 task.add_done_callback(running.running.discard)
                 await server.serve_forever()
