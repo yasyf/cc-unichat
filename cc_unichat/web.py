@@ -633,7 +633,7 @@ def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8) -> None:
             if sid in seen:
                 continue
             seen.add(sid)
-            for attr in ("about", "ask", "parent", "lane", "change", "approval", "bypass", "decision"):
+            for attr in ("about", "ask", "parent", "lane", "change", "approval", "bypass", "decision", "source"):
                 if isinstance(v := getattr(s, attr, None), str) and v and v not in subs:
                     need.append(v)
             if isinstance(s, Run):
