@@ -7422,7 +7422,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
     noop_py = "import json; print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok'}))"
     _, _, _, _, nc_data = await run_box_work("bx-nocommit", noop_py)
-    assert nc_data["outcome"] == "ok" and nc_data["head"] == main2
+    assert nc_data["outcome"] == "failed" and nc_data["head"] == main2
     assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-nocommit"]).returncode != 0
 
     bh_pushed = set_box_home("pushed", clone_rel="baked")
