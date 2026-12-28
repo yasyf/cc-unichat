@@ -182,7 +182,7 @@ class Post(Subject):
         if self.ref and not (self.gone or self.draft):
             out.add(("post_about", self.about))
         if refs and live_post(self):
-            out.update(("post_ref", t) for t in doc.doc_refs(self.doc))
+            out.update(("post_ref", t) for t in doc.doc_refs(self.doc) if not t.startswith("https://"))
         return out
 
 
@@ -383,7 +383,7 @@ def ref_targets(s: Subject | None) -> set[tuple[str, str]]:
     if s is None:
         return set()
     skip = s.about if isinstance(s, Post) else None
-    return {(k, t) for e, t in edges_of(s) if (k := REF_KINDS.get(e)) and t != skip}
+    return {(k, t) for e, t in edges_of(s) if (k := REF_KINDS.get(e)) and t != skip and not t.startswith("https://")}
 
 
 def ref_changes(before: State, after: State) -> tuple[set[str], set[str]]:
@@ -448,7 +448,7 @@ class Subjects(Ordered[str, Subject]):
         if (old := self.get(id)) is s:
             return self
         new = super().set(id, s)
-        same_doc = live_post(old) and live_post(new) and old.doc is new.doc
+        same_doc = live_post(old) and live_post(s) and old.doc is s.doc
         new.links = patch(self.links, id, edges_of(old, refs=not same_doc), edges_of(s, refs=not same_doc))
         return new
 
