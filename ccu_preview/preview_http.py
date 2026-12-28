@@ -1,10 +1,12 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from hmac import compare_digest
 import json
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 from .preview_page import PAGE_ID_RE
 
 ANSWER_KEYS = frozenset(("drive", "id", "revision", "choice", "request_id"))
+APPROVE_KEYS = frozenset(("request_id", "head", "action"))
 MAX_BODY = 65536
 _JS, _CSS, _HTML = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "text/html; charset=utf-8"
 # The only files the dashboard may load, each with the type a browser needs (module scripts refuse anything not JavaScript).
@@ -109,10 +111,8 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/drives":
             return self._send_json(200, {"drives": list(self.server.store.drives())})
         if path.startswith("/api/drives/"):
-            parts = [unquote(p) for p in path[12:].split("/")]
-            if len(parts) == 4 and parts[1] == "lanes" and parts[3] == "approval":
-                ids = parse_qs(urlsplit(self.path).query).get("id", [])
-                found = self.server.store.lane_approval(parts[0], parts[2], ids[0]) if len(ids) == 1 else None
+            if (scope := self._approval_scope(path)) is not None:
+                found = self.server.store.lane_approval(*scope)
                 return self._send_json(200, found) if found is not None else self._send_json(404, {"error": "not_found"})
             tail = path[12:]
             drive_id = unquote(tail) if tail and "/" not in tail else ""
@@ -132,12 +132,12 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(404, {"error": "not_found"})
         self._serve_asset(path)
 
-    def do_POST(self):
-        path = self._check_origin()
-        if path is None:
-            return
-        if path != "/api/answers":
-            return self._send_json(404, {"error": "not_found"})
+    def _approval_scope(self, path):
+        parts = [unquote(p) for p in path[12:].split("/")] if path.startswith("/api/drives/") else []
+        ids = parse_qs(urlsplit(self.path).query).get("id", [])
+        return (parts[0], parts[2], ids[0]) if len(parts) == 4 and parts[1] == "lanes" and parts[3] == "approval" and len(ids) == 1 else None
+
+    def _read_json(self):
         ctypes = self.headers.get_all("Content-Type") or []
         if len(ctypes) != 1 or ctypes[0].split(";", 1)[0].strip().lower() != "application/json":
             return self._send_json(415, {"error": "unsupported_media_type"})
@@ -152,10 +152,32 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return self._send_json(400, {"error": "invalid_json"})
-        if not isinstance(body, dict) or body.keys() != ANSWER_KEYS or not all(isinstance(v, str) and v for v in body.values()):
+        return body if isinstance(body, dict) else self._send_json(400, {"error": "invalid_body"})
+
+    def do_POST(self):
+        path = self._check_origin()
+        if path is None:
+            return
+        if path == "/api/answers":
+            if (body := self._read_json()) is None:
+                return
+            if body.keys() != ANSWER_KEYS or not all(isinstance(v, str) and v for v in body.values()):
+                return self._send_json(400, {"error": "invalid_body"})
+            status, payload = self.server.store.answer(body)
+            return self._send_json(int(status), payload)
+        if (scope := self._approval_scope(path)) is None:
+            return self._send_json(404, {"error": "not_found"})
+        if (body := self._read_json()) is None:
+            return
+        if (writer := getattr(self.server.store, "approvals", None)) is None:
+            return self._send_json(405, {"error": "read_only"}, {"Allow": "GET"})
+        token = self.headers.get_all("X-CCU-Token") or []
+        if len(self.headers.get_all("Origin") or []) != 1 or len(token) != 1 or not writer.token or not compare_digest(token[0].encode(), writer.token.encode()):
+            return self._send_json(403, {"error": "forbidden"})
+        if body.keys() != APPROVE_KEYS or not all(isinstance(v, str) and v for v in body.values()) or body["action"] != "approve":
             return self._send_json(400, {"error": "invalid_body"})
-        status, payload = self.server.store.answer(body)
-        self._send_json(int(status), payload)
+        status, payload = self.server.store.approve(*scope, body)
+        self._send_json(status, payload)
 
 
 def serve(store, assets, port=0, origin=None):

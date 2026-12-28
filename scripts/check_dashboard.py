@@ -10,6 +10,7 @@ import json
 import mimetypes
 from pathlib import Path
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -32,6 +33,13 @@ APPROVAL = {
     "actions": [],
 }
 APPROVAL_PATH = "/#/drives/ask-1001/lanes/{lane}/approval?id=" + quote(APPROVAL["approval"], safe="")
+APPROVE_KEYS = frozenset(("action", "head", "request_id"))
+NEW_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def _approval_key(raw_path: str) -> tuple:
+    parts = urlsplit(raw_path)
+    return (*map(unquote, parts.path.split("/")[3:6:2]), parse_qs(parts.query).get("id"))
 
 
 def _initial_drives() -> dict[str, dict]:
@@ -242,6 +250,10 @@ class SyntheticStore:
             self.stale_next_decision_id: str | None = None
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
+            self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
+            self.approvals: list[dict[str, str]] = []
+            self.approve_replies: list[str] = []
+            self.approval_token: str | None = None
 
     def drives(self) -> list[dict]:
         with self.lock:
@@ -301,6 +313,40 @@ class SyntheticStore:
             self.receipts[body["request_id"]] = (dict(body), res)
             return 200, res
 
+    def approval(self, key: tuple) -> dict | None:
+        with self.lock:
+            return next((dict(a) for a in (APPROVAL, self.approvable) if key == (a["drive_id"], a["lane_id"], [a["approval"]])), None)
+
+    def set_approval_token(self, token: str | None) -> None:
+        with self.lock:
+            self.approval_token = token
+
+    def check_approval_token(self, token: str | None) -> bool:
+        with self.lock:
+            expected = self.approval_token
+        return bool(expected and token and secrets.compare_digest(token, expected))
+
+    def approve(self, key: tuple, body: dict[str, str]) -> tuple[int, dict]:
+        with self.lock:
+            delay = self.post_delay_s
+        time.sleep(delay)
+        with self.lock:
+            self.approvals.append(dict(body))
+            a = self.approvable
+            if key != (a["drive_id"], a["lane_id"], [a["approval"]]):
+                return 404, {"error": "not_found"}
+            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True}
+            match self.approve_replies.pop(0) if self.approve_replies else "ok":
+                case "gone":
+                    return 404, {"error": "not_found"}
+                case "other_receipt":
+                    return 200, receipt | {"request_id": "req-someone-else"}
+                case "unavailable":
+                    return 503, {"error": "unavailable"}
+                case "moved":
+                    a["head"] = NEW_HEAD
+            return (200, receipt) if body["head"] == a["head"] else (409, {"error": "stale"})
+
 
 def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
     assets_root = DASHBOARD_DIR.resolve()
@@ -340,13 +386,15 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             path = self._check_origin()
             if path is None:
                 return
+            if self.headers.get_all("X-CCU-Token"):
+                self._send_json(400, {"error": "unexpected_token_header"})
+                return
             if path == "/api/drives":
                 self._send_json(200, {"drives": store.drives()})
                 return
             if path.startswith("/api/drives/") and path.endswith("/approval"):
-                key = (*map(unquote, path.split("/")[3:6:2]), parse_qs(urlsplit(self.path).query).get("id"))
-                ok = key == (APPROVAL["drive_id"], APPROVAL["lane_id"], [APPROVAL["approval"]])
-                self._send_json(200, APPROVAL) if ok else self._send_json(404, {"error": "not_found"})
+                item = store.approval(_approval_key(self.path))
+                self._send_json(200, item) if item else self._send_json(404, {"error": "not_found"})
                 return
             if path.startswith("/api/drives/"):
                 drive_id = unquote(path[12:])
@@ -380,7 +428,8 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             path = self._check_origin()
             if path is None:
                 return
-            if path != "/api/answers":
+            approving = path.startswith("/api/drives/") and path.endswith("/approval")
+            if path != "/api/answers" and not approving:
                 self._send_json(404, {"error": "not_found"})
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -389,6 +438,20 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 return
             length = int(self.headers.get("Content-Length") or "-1")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if approving:
+                tokens = self.headers.get_all("X-CCU-Token") or []
+                if len(tokens) != 1 or not store.check_approval_token(tokens[0]):
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                ok = isinstance(body, dict) and body.keys() == APPROVE_KEYS and body["action"] == "approve"
+                if not ok or not all(isinstance(v, str) and v for v in body.values()):
+                    self._send_json(400, {"error": "invalid_body"})
+                    return
+                self._send_json(*store.approve(_approval_key(self.path), body))
+                return
+            if self.headers.get_all("X-CCU-Token"):
+                self._send_json(400, {"error": "unexpected_token_header"})
+                return
             if (
                 not isinstance(body, dict)
                 or body.keys() != ANSWER_KEYS
@@ -1767,8 +1830,9 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
 
 
 def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
-    store.reset()
+    approve_api = "/api/drives/ask-1001/lanes/approve-lane/approval"
     for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        store.reset()
         ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
         page = ctx.new_page()
         bad_requests, page_errors = _attach_guards(page, origin)
@@ -1796,9 +1860,81 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-08-approval-404.png"), full_page=True)
 
-        assert not store.calls, f"The approval view must never answer: {store.calls}"
+        page.goto("about:blank")
+        page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+        page.locator(".approval-title").wait_for(state="visible", timeout=5000)
+        assert page.locator(".approval-approve").count() == 0
+        assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
+        token = f"synthetic-{secrets.token_hex(16)}"
+        store.set_approval_token(token)
+        unauth_status = page.evaluate(
+            """async ([url, head]) => (await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "approve", head, request_id: "req-unauth" }),
+            })).status""",
+            [f"{approve_api}?id={quote(APPROVAL['approval'], safe='')}", APPROVAL["head"]],
+        )
+        assert unauth_status == 403 and not store.approvals, (unauth_status, store.approvals)
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
+
+        auth_ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        auth_ctx.add_init_script(
+            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
+            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
+        )
+        page = auth_ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        token_requests: list[tuple[str, str]] = []
+        page.on(
+            "request",
+            lambda r: "x-ccu-token" in r.headers and token_requests.append((r.method, urlsplit(r.url).path)),
+        )
+
+        page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+        assert page.evaluate("'__ccuTestApprovalToken' in window") is False
+        assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ''")
+        assert token not in page.url
+        approve = page.locator(".approval-approve")
+        status = page.locator(".approval-title ~ [role=status]")
+        store.approve_replies = ["other_receipt", "moved", "ok"]
+        store.post_delay_s = 0.3
+        approve.click()
+        assert approve.is_disabled() and status.inner_text() == "Approving head 0123456789ab…"
+        page.get_by_role("button", name="Retry approval").wait_for(timeout=5000)
+        assert status.inner_text().startswith("Approval not confirmed.")
+        store.post_delay_s = 0.0
+        approve.click()
+        status.filter(has_text="changed before your approval").wait_for(timeout=5000)
+        assert page.locator(".approval-facts td").nth(3).inner_text() == "fedcba987654"
+        assert approve.inner_text() == "Approve"
+        approve.click()
+        status.filter(has_text="Approved head fedcba987654.").wait_for(timeout=5000)
+        assert approve.count() == 0
+        first, retry, fresh = store.approvals
+        assert first == retry and first["head"] == APPROVAL["head"], store.approvals
+        assert fresh["head"] == NEW_HEAD and fresh["request_id"] != first["request_id"], store.approvals
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09-approved.png"), full_page=True)
+
+        store.approve_replies = ["gone"]
+        page.reload(wait_until="networkidle")
+        approve.click()
+        status.filter(has_text="No longer open in this lane; nothing was approved.").wait_for(timeout=5000)
+        assert approve.count() == 0
+        assert not store.calls, f"The approval view must never answer: {store.calls}"
+        assert token_requests == [("POST", approve_api)] * 4, token_requests
+
+        page.goto("about:blank")
+        page.goto(f"{origin}/", wait_until="networkidle")
+        assert page.evaluate("'__ccuTestApprovalToken' in window") is False
+        page.locator(".option-btn[data-choice='US-West']").click()
+        page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+        assert len(store.calls) == 1
+        assert token_requests == [("POST", approve_api)] * 4, token_requests
+        assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        auth_ctx.close()
 
 
 MILESTONES = {

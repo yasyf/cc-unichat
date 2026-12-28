@@ -1,7 +1,7 @@
 import argparse, os, signal, sqlite3, threading
 from pathlib import Path
 from urllib.parse import quote
-from .preview_approval import read_lane_approval
+from .preview_approval import approve, read_lane_approval
 from .preview_http import _parse_origin, serve
 from .preview_page import read_page_html
 
@@ -32,8 +32,9 @@ def prepare_state(state_dir, assets_dir, log_path):
     return state, assets, log
 
 class PreviewStore:
-    def __init__(self, log_path, store_factory, snapshot_fn):
+    def __init__(self, log_path, store_factory, snapshot_fn, approvals=None):
         self._log_path, self._applied_seq, self._lock = Path(log_path).resolve(), None, threading.Lock()
+        self.approvals = approvals
         def _snap():
             seq, drives = snapshot_fn(self._log_path)
             if isinstance(seq, bool) or not isinstance(seq, int):
@@ -48,7 +49,8 @@ class PreviewStore:
     def drive(self, drive_id): return self._store.drive(drive_id)
     def answer(self, body): return self._store.answer(body)
     def page(self, page_id): return read_page_html(self._log_path, page_id)
-    def lane_approval(self, drive_id, lane_id, approval_id): return read_lane_approval(self._log_path, drive_id, lane_id, approval_id)
+    def lane_approval(self, drive_id, lane_id, approval_id): return read_lane_approval(self._log_path, drive_id, lane_id, approval_id, self.approvals)
+    def approve(self, drive_id, lane_id, approval_id, body): return approve(self._log_path, self.approvals, drive_id, lane_id, approval_id, body)
     def status(self):
         with self._lock:
             applied = self._applied_seq
