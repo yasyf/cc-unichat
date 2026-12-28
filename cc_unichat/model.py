@@ -190,6 +190,7 @@ class Run(Subject):
 class Release(Subject):
     stream: str
     tries: int = 0
+    release_after: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -14,7 +14,7 @@ from .hosts import JOB, META, blockers, capped, deps, holds, host, queued, reach
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_MAX = 20.0, 600.0, 60.0, 3, 86400.0
-PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 3, 120.0, 3, 600.0
+PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW, WARM_BOX = 30.0, 3, 120.0, 3, 600.0, 900.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
@@ -62,7 +62,7 @@ def reduce(state: State, event: Event) -> Result:
         new, effects = (state if missed else state.defect(f"{event.kind}:{type(error).__name__}")), []
     for after in AFTER:
         new, effects = after(state, new, event, effects)
-    new = sync_lanes(state, new)
+    new = sync_lanes(state, handoff_box(new, effects))
     return replace(new, seq=event.seq), effects
 
 
@@ -72,9 +72,10 @@ def start(ev: Event, role: str, about: str, lane: str | None, name: str | None =
     return run, Effect("run.start", {"run": run.id, "role": role, "about": about, "lane": lane, **kw})
 
 
-def release(state: State, event: Event, id: str, stream: str, tries: int = 0) -> Result:
-    held = model.Release(id=f"release-{id}", wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries)
-    return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
+def release(state: State, event: Event, id: str, stream: str, tries: int = 0, after: float | None = None) -> Result:
+    due = Wait(deadline=event.at + RELEASE_LEASE if after is None else after)
+    held = model.Release(id=f"release-{id}", wait=due, stream=stream, tries=tries, release_after=after)
+    return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})] if after is None else []
 
 
 def workspace_held(state: State, ws: str | None) -> bool:
@@ -97,15 +98,15 @@ def keep_box(state: State, r: Subject | None) -> bool:
     return not lane_stopped(state, lane_of_run(state, r)) and prof.get("resume", True) and not review
 
 
-def releasing_workspaces(state: State) -> set[str]:
-    rels = (state.subjects.get(x.id.removeprefix("release-")) for x in state.live(model.Release))
-    return {r.workspace for r in rels if isinstance(r, Run) and r.workspace}
+def releasing_workspaces(state: State, *, active: bool = False) -> set[str]:
+    live = (x.id.removeprefix("release-") for x in state.live(model.Release) if not active or x.release_after is None)
+    return {r.workspace for id in live if isinstance(r := state.subjects.get(id), Run) and r.workspace}
 
 
-def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
+def prior_pi(state: State, about: str, *, kept_only: bool = True, warm: bool = False) -> Run | None:
     if not isinstance(task := state.subjects.get(about), Task):
         return None
-    busy = releasing_workspaces(state) if kept_only else set()
+    busy = releasing_workspaces(state, active=warm) if kept_only else set()
 
     def ok(r: Run) -> bool:
         if r.driver != pi.DRIVER or r.finished is None or r.outcome not in ("ok", "failed"):
@@ -134,19 +135,19 @@ def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
     return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
 
 
-def handoff_box(state: State, run: Run, effects: list[Effect]) -> State:
-    if not (run.host and run.workspace and run.released is not True and keep_box(state, run)):
-        return state
-    prof = hosts.PROFILES["role"].get(run.role, {})
-    if prof.get("host") != "remote":
-        return state
-    for eff in effects:
-        if eff.kind == "run.start" and prior_pi(state, eff.data["about"]) == run:
-            task = state[eff.data["about"]]
-            if pi.is_pi(task.role, prof, task_model=task.model):
-                nxt = state[eff.data["run"]]
-                nxt = replace(nxt, host=run.host, workspace=run.workspace, session=run.session, driver=pi.DRIVER)
-                return state.put(nxt)
+def handoff_box(state: State, effects: list[Effect]) -> State:
+    for eff in (e for e in effects if e.kind == "run.start"):
+        prof = hosts.PROFILES["role"].get(eff.data["role"], {})
+        task, nxt = state.subjects.get(eff.data["about"]), state.subjects.get(eff.data["run"])
+        if prof.get("host") != "remote" or not isinstance(task, Task) or not isinstance(nxt, Run) or nxt.workspace:
+            continue
+        if not (nxt.open and nxt.held is None and pi.is_pi(task.role, prof, task_model=task.model)):
+            continue
+        prior = prior_pi(state, task.id, warm=True)
+        rel = state.subjects.get(f"release-{prior.id}") if prior and keep_box(state, prior) else None
+        if isinstance(rel, model.Release) and rel.open and rel.release_after is not None:
+            nxt = replace(nxt, host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER)
+            state = state.drop(rel.id).put(nxt)
     return state
 
 
@@ -166,7 +167,10 @@ def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) 
             if t.workspace and (seen.add(t.workspace) or workspace_held(state, t.workspace)):
                 state = state.put(replace(state[t.id], released=False))
             else:
-                state, one = release(state, event, t.id, t.stream)
+                due = (event.at if t.finished is None else t.finished) + WARM_BOX
+                warm = t.workspace and run.outcome != "lost" and keep_box(state, t) and due > event.at
+                state = state.put(replace(state[t.id], released=False)) if warm else state
+                state, one = release(state, event, t.id, t.stream, after=due if warm else None)
                 effects += one
     return state, effects
 
@@ -903,7 +907,6 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     else:
                         state, effects = finish_task_run(state, event, task, run, outcome, text)
             state, more = schedule(state, event)
-            state = handoff_box(state, run, [*effects, *more])
             lid = lane_of_run(state, run)
             ls = lane_stopped(state, lid)
             if ls and outcome == "lost" and host(run) == "local" and "stop did not finish" in (text or ""):
@@ -965,6 +968,11 @@ def fired(state: State, event: Event) -> Result:
         case Post():
             why = [f"it could not be delivered after {subject.tries} tries"]
             return returned(state.defect("post.lost"), event, subject, why)
+        case model.Release() if subject.release_after is not None:
+            r = state.subjects.get(rid := subject.id.removeprefix("release-"))
+            if isinstance(r, Run) and (r.released is True or workspace_held(state, r.workspace)):
+                return state.drop(subject.id), []
+            return release(state, event, rid, subject.stream)
         case model.Release():
             over, rid = subject.tries + 1 >= RELEASE_TRIES, subject.id.removeprefix("release-")
             state = state.defect("host.unreleased") if over else state
