@@ -776,11 +776,12 @@ def _resolve_replaced(ro: Log, sid: str) -> str:
 def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = False) -> dict[str, Any] | None:
     sid = _resolve_replaced(ro, req_id)
     subs: dict[str, Subject] = {}
+    kw = {"isolated": True} if isolated else {}
     if sid == pages.COST:
         _load_spend(ro, subs, at)
         subs.update(ro.open_subjects(("Ask",)))
         _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
-        return item_row(ro.state(subs, seq_n), req_id, at, ro, isolated=isolated)
+        return item_row(ro.state(subs, seq_n), req_id, at, ro, **kw)
     subs.update(ro.by_ids((sid,)))
     if (s := subs.get(sid)) is None:
         return None
@@ -867,7 +868,7 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = 
         subs.update(ro.by_field("about", (sid,), ("Post",)))
         _load_post_replies(ro, subs)
         _walk_refs(ro, subs)
-    return item_row(ro.state(subs, seq_n), req_id, at, ro, isolated=isolated)
+    return item_row(ro.state(subs, seq_n), req_id, at, ro, **kw)
 
 
 def _short_authored(val: Any) -> str | None:

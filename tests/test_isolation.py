@@ -703,7 +703,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
 ) -> None:
     store = log.DriveLog(tmp_path / "drives.db")
     clock = [1_700_010_000.0]
-    drives = Drives(store, {}, now=lambda: clock[0], slots=PhysicalSlots(4))
+    drives = Drives(store, {}, now=lambda: clock[0], slots=PhysicalSlots())
     da = drives.open("drive:a")
     db = drives.open("drive-b")
     dp = drives.open("drive-p")
@@ -817,15 +817,15 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         [url] = await channel.listen(0)
         port = int(url.rsplit(":", 1)[1].rstrip("/"))
 
-        # Attach SQLite SQL trace on independent ccu-web-reader connection to prove zero scans & drive isolation.
+        # Trace independent ccu-web-reader SQL and DriveSlice.of calls to prove zero scans & drive isolation.
         sql_log: list[str] = []
+        opened_drives: list[str] = []
         assert channel._ro_store is not None and channel._loop is not None
-        fut = asyncio.run_coroutine_threadsafe(
-            asyncio.to_thread(lambda: None), channel._loop
-        )
-        fut.result(timeout=5.0)
-        channel._loop.call_soon_threadsafe(channel._ro_store.db.set_trace_callback, sql_log.append)
-        await asyncio.sleep(0.05)
+        orig_of = channel._ro_store.of
+        monkeypatch.setattr(channel._ro_store, "of", lambda did: (opened_drives.append(did), orig_of(did))[1])
+        done_trace = threading.Event()
+        channel._loop.call_soon_threadsafe(lambda: (channel._ro_store.db.set_trace_callback(sql_log.append), done_trace.set()))
+        assert await asyncio.to_thread(done_trace.wait, 5.0)
 
         # 1. Board HTML shell token substitution & 6 allowlisted assets (no-store; no token in assets).
         code_h, hdrs_h, body_h = await http_get_full(port, "/")
@@ -854,11 +854,12 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
 
         # 3. GET /api/drives/drive%3Aa: touches ONLY drive:a, split page, card table+intro, equal-label IDs, compact progress, no trial bytes.
         sql_log.clear()
+        opened_drives.clear()
         code_a, hdrs_a, raw_a = await http_get_full(port, "/api/drives/drive%3Aa")
         assert code_a == 200 and hdrs_a["cache-control"] == "no-store"
         assert trial_sentinel.encode() not in raw_a
         assert b"INTERNAL_REVIEW_TEXT_DO_NOT_SHIP" not in raw_a
-        assert not any("drive-b" in q or "archive-c" in q for q in sql_log), sql_log
+        assert set(opened_drives) == {"drive:a"}, opened_drives
         det_a = json.loads(raw_a)
         assert [d["id"] for d in det_a["decisions"]] == [d1, d2]
         dec1, dec2 = det_a["decisions"]
@@ -972,7 +973,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = log.DriveLog(tmp_path / "drives.db")
-    drives = Drives(store, {}, now=lambda: 1_700_010_000.0, slots=PhysicalSlots(2))
+    drives = Drives(store, {}, now=lambda: 1_700_010_000.0, slots=PhysicalSlots())
     da = drives.open("drive-a")
     da.ready = True
     ch = web.Web(drives, owner="owner@example.invalid")
