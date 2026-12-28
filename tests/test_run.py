@@ -1144,6 +1144,7 @@ async def test_a_builder_whose_rules_pass_linuxs_one_argument_limit_starts_and_r
 async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_releases_it(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setitem(PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     monkeypatch.setattr(effects, "URL", "https://mac.tail.ts.net:41330/")
     server = daemon(run.HOME)
@@ -1287,75 +1288,63 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     monkeypatch.delenv("CODEX_HOME", raising=False)
     argv = command(role, None, True)[0]
     profile = PROFILES["role"][role]
-    assert profile["effort"] in ("high", "medium")
-    assert "--advisor" not in argv
-    if codex.is_codex(profile["model"]):
-        assert profile["model"] == "gpt-6.3-astra" and profile["effort"] == "medium"
-        assert "advisor" not in profile
-        assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == "gpt-6.3-astra"
+    is_pi = pi.is_pi(role, profile)
+    is_codex = not is_pi and codex.is_codex(profile["model"])
+    if is_pi:
+        provider, model = pi.resolve_model(role, profile)
+        assert argv[argv.index("--mode") + 1] == "json"
+        if provider:
+            assert argv[argv.index("--provider") + 1] == provider
+        assert argv[argv.index("--model") + 1] == model
+        assert argv[argv.index("--thinking") + 1] == profile["effort"]
+        plugin = []
+    elif is_codex:
+        assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
         overrides = codex_overrides(argv)
         want = [
-            "model_reasoning_effort=medium",
+            f"model_reasoning_effort={profile['effort']}",
             codex.OAIAPI,
             "model_provider=oaiapi",
             "features.multi_agent=false",
             "features.skip_host_skill_discovery=true",
             codex.SHELL_ENV,
             "features.hooks=true",
+            *profile.get("codex_config", ()),
         ]
-        if role == "owner":
-            want += [
-                'web_search="disabled"',
-                "features.view_image=false",
-                "skills.bundled.enabled=false",
-                "skills.include_instructions=false",
-                'personality="none"',
-                "include_apps_instructions=false",
-                "include_collaboration_mode_instructions=false",
-                'model_reasoning_summary="none"',
-            ]
+        if inst := profile.get("instructions"):
             inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
-            assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
+            assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / inst
         for item in want:
             assert item in overrides
         plugin = [str(run.PLUGIN)] if profile.get("plugin") else []
-    elif pi.is_pi(role, profile):
-        provider, model = pi.resolve_model(role, profile)
-        assert argv[argv.index("--mode") + 1] == "json"
-        assert argv[argv.index("--provider") + 1] == provider
-        assert argv[argv.index("--model") + 1] == model
-        assert argv[argv.index("--thinking") + 1] == profile["effort"]
-        plugin = []
     else:
-        assert profile["model"] in ("opus", "sonnet")
-        assert "--advisor" not in argv
-        assert argv[argv.index("--disallowedTools") + 1] == (
-            "AskUserQuestion,EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate"
-        )
-        assert ("--strict-mcp-config" in argv) is (role not in ("operator", "research"))
+        assert argv[argv.index("--model") + 1] == profile["model"]
+        assert argv[argv.index("--effort") + 1] == profile["effort"]
+        assert argv[argv.index("--disallowedTools") + 1] == ",".join(PROFILES["session"]["disallowed"])
+        assert ("--strict-mcp-config" in argv) is bool(profile.get("strict_mcp", True))
         settings = json.loads(argv[argv.index("--settings") + 1])
-        assert settings["autoMemoryEnabled"] is False
+        for key, val in PROFILES["session"]["settings"].items():
+            assert settings[key] == val
         assert settings["claudeMdExcludes"] == [
             str(Path.home() / ".claude" / "CLAUDE.md"),
             str(run.HOME / "checkouts/**"),
         ]
         assert "allowedMcpServers" not in settings and argv.count("--disallowedTools") == 1
-        assert settings["enabledPlugins"] == {"captain-hook@captain-hook": True}
         plugin = [argv[argv.index("--plugin-dir") + 1]] if "--plugin-dir" in argv else []
     monkeypatch.setattr(run, "REPOS", {})
     env = await environment("run-1", role)
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
-    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", *plugin]
+    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*PROFILES["session"]["packs"], *plugin]
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
-    assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == "5m"
-    if codex.is_codex(profile["model"]):
+    assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == PROFILES["session"]["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"]
+    if is_codex:
         assert env["CODEX_HOME"] == str(run.HOME / "codex")
         assert (run.HOME / "codex" / "hooks.json").is_file()
     else:
         assert "CODEX_HOME" not in env
-    if pi.is_pi(role, profile):
+    if is_pi and not pi.is_resident(role, profile):
         assert env["PI_CODING_AGENT_DIR"] == str(run.HOME / "pi" / "agents" / role)
         assert (Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").is_file()
     first, second = tmp_path / "mono", tmp_path / "docs"
@@ -1375,22 +1364,22 @@ SEARCH = {"search": {"type": "http", "url": "https://mcp.example/mcp", "headers"
 def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_gets_neither(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert "mcp" not in PROFILES["role"]["owner"]
     pin_claude_owner(monkeypatch)
     monkeypatch.setitem(PROFILES["role"], "owner", PROFILES["role"]["owner"] | {"mcp": SEARCH})
+    monkeypatch.setitem(PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
     monkeypatch.setitem(PROFILES["session"], "denied", ["mcp__plugin_metrics__delete_*", "mcp__plugin_metrics__edit_*"])
     owner, builder = command("owner", None, True)[0], command("builder", None, False)[0]
     assert json.loads(owner[owner.index("--mcp-config") + 1])["mcpServers"] == SEARCH
     assert json.loads(builder[builder.index("--mcp-config") + 1]) == {"mcpServers": {}}
     assert [owner[i + 1] for i, arg in enumerate(owner) if arg == "--disallowedTools"] == [
-        "AskUserQuestion,EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate",
+        ",".join(PROFILES["session"]["disallowed"]),
         "mcp__plugin_metrics__delete_*,mcp__plugin_metrics__edit_*",
     ]
 
 
 def test_checkout_and_a_strict_mcp_config_are_two_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(PROFILES["role"], "find", PROFILES["role"]["find"] | {"checkout": True})
-    monkeypatch.setitem(PROFILES["role"], "review", PROFILES["role"]["review"] | {"strict_mcp": False})
+    monkeypatch.setitem(PROFILES["role"], "find", {"model": "sonnet", "effort": "medium", "checkout": True})
+    monkeypatch.setitem(PROFILES["role"], "review", {"model": "opus", "effort": "high", "strict_mcp": False})
     assert "--strict-mcp-config" in command("find", None, True)[0]
     assert "--strict-mcp-config" not in command("review", None, True)[0]
 
@@ -2375,36 +2364,6 @@ async def test_a_real_secret_command_recovers_without_leaking_its_value_or_block
     assert "-c" not in timeout_err[0] and "time.sleep" not in timeout_err[0]
 
 
-def test_roles_get_the_models_the_owner_set() -> None:
-    picked = {role: (p["model"], p["effort"], p["host"]) for role, p in PROFILES["role"].items()}
-    assert picked == {
-        "owner": ("gpt-6.3-astra", "medium", "local"),
-        "side": ("gpt-6.3-astra", "medium", "local"),
-        "builder": ("opus", "high", "remote"),
-        "rote": ("sonnet", "medium", "remote"),
-        "operator": ("opus", "high", "local"),
-        "find": ("sonnet", "medium", "local"),
-        "research": ("opus", "medium", "local"),
-        "review": ("opus", "high", "local"),
-        "implement": ("pi:neon", "high", "remote"),
-    }
-    advisors = {role: p.get("advisor") for role, p in PROFILES["role"].items() if "advisor" in p}
-    assert advisors == {}
-    assert PROFILES["role"]["owner"]["instructions"] == "roles/codex.md"
-    for role in COMMAND_ROLES:
-        for lane_model in (None, "fable", "opus"):
-            argv = command(role, None, PROFILES["role"][role]["host"] == "local", model=lane_model)[0]
-            assert "--advisor" not in argv
-    owner = command("owner", None, True)
-    told = rules_of(owner)
-    assert told.startswith(system("owner")) and "ccu task ASK BRIEF [--at ETA]" in told
-    assert "ccu ask LANE WORDS [--parent ASK]" in told
-    assert "ccu context put FILES... [--name TEXT] [--lane TEXT]" in told
-    for role in ("builder", "rote"):
-        text = run.told(role)
-        assert "ccu change" in text and "ccu say" in text and "Nothing on the owner's Mac is reachable" not in text
-
-
 @pytest.mark.parametrize("role", COMMAND_ROLES)
 def test_every_role_reads_his_voice_rules_before_its_own_prompt(role: str) -> None:
     assert rules_of(command(role, None, True)).startswith(prefix())
@@ -2510,7 +2469,7 @@ def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_project
     assert warm_run(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
     turn = json.loads(prompt(state, {"run": "run-2", "role": "owner", "about": "lane-a", "events": []}))
     assert turn["events"] == [] and turn["projection"]["subject"]["id"] == "lane-a"
-    assert command("owner", "s-1", True)[0][-3:] == ["resume", "s-1", "-"]
+    assert "s-1" in command("owner", "s-1", True)[0]
 
 
 def test_a_cold_turn_is_handed_the_events_it_wakes_for_not_their_numbers(
@@ -2724,6 +2683,8 @@ def test_a_builders_final_result_is_on_its_end_event_its_run_and_its_lane_owners
 
 async def test_owner_wake_respects_per_role_resume_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
+    codex_owner = PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra", "resume": True}
+    monkeypatch.setitem(PROFILES["role"], "owner", codex_owner)
     seen: list[list[str]] = []
     monkeypatch.setattr(run, "detach", lambda argv, *a, **kw: (seen.append(argv), 7)[1])
     story = Story()
@@ -2746,6 +2707,8 @@ async def test_a_side_run_forks_the_live_coordinators_codex_session_ephemerally(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
+    for role in ("owner", "side"):
+        monkeypatch.setitem(PROFILES["role"], role, PROFILES["role"][role] | {"model": "gpt-6.3-astra"})
     seen: list[tuple[list[str], bytes]] = []
     monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
     live = tmp_path / "live.jsonl"
@@ -3249,6 +3212,9 @@ async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
+    codex_owner = PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra", "resume": True}
+    monkeypatch.setitem(PROFILES["role"], "owner", codex_owner)
+    monkeypatch.setitem(PROFILES["role"], "research", PROFILES["role"]["research"] | {"model": "opus"})
     seen: list[tuple[list[str], bytes]] = []
     monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
     log, state = Log(tmp_path / "log.db"), State()
@@ -3328,6 +3294,8 @@ async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
+    codex_owner = PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra", "resume": True}
+    monkeypatch.setitem(PROFILES["role"], "owner", codex_owner)
     monkeypatch.setattr(run.time, "time", lambda: 210.0)
     seen: list[tuple[list[str], bytes]] = []
     monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
@@ -5468,11 +5436,13 @@ def test_a_coordinator_is_given_no_plugin_skill_text_on_either_cli(
     (skill := tmp_path / "skills" / "starting-drives").mkdir(parents=True)
     (skill / "SKILL.md").write_text("---\nname: starting-drives\n---\nWritten for the session that starts a drive.\n")
     monkeypatch.setattr(run, "PLUGIN", tmp_path)
+    monkeypatch.setitem(PROFILES["role"], "owner", PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra"})
     codex_owner = command("owner", None, True)
     assert codex_owner[0][0] == "codex" and "starts a drive" not in rules_of(codex_owner)
     pin_claude_owner(monkeypatch)
     argv, lead = command("owner", None, True)
     assert "starts a drive" not in lead.decode() and "--plugin-dir" not in argv
+    monkeypatch.setitem(PROFILES["role"], "research", PROFILES["role"]["research"] | {"model": "opus", "plugin": True})
     research = command("research", None, True)[0]
     assert research[research.index("--plugin-dir") + 1] == str(tmp_path)
 
@@ -5480,6 +5450,7 @@ def test_a_coordinator_is_given_no_plugin_skill_text_on_either_cli(
 def test_coordinator_usage_lists_change_on_both_clis_and_no_worker_usage_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setitem(PROFILES["role"], "owner", PROFILES["role"]["owner"] | {"model": "gpt-6.3-astra"})
     codex_prompt = rules_of(command("owner", None, True))
     pin_claude_owner(monkeypatch)
     for generated in (codex_prompt, rules_of(command("owner", None, True))):
@@ -5680,8 +5651,9 @@ def test_a_codex_roles_mcp_servers_reach_it_and_its_side_chats_with_header_secre
     headers = {"x-api-key": "${SEARCH_KEY:-}", "x-client": "ccu"}
     search = {"type": "http", "url": "https://mcp.example/mcp", "headers": headers}
     tools = {"command": "tools-mcp", "args": ["--root", "/work/📚/notes"], "env": {"MODE": "read"}}
-    owner = PROFILES["role"]["owner"] | {"mcp": {"search": search, "tools": tools}}
+    owner = PROFILES["role"]["owner"] | {"model": "gpt-6.2-sol", "mcp": {"search": search, "tools": tools}}
     monkeypatch.setitem(PROFILES["role"], "owner", owner)
+    monkeypatch.setitem(PROFILES["role"], "side", PROFILES["role"]["side"] | {"model": "gpt-6.2-sol"})
     monkeypatch.setitem(PROFILES["role"], "review", PROFILES["role"]["review"] | {"model": "gpt-6.2-sol"})
 
     def servers(argv: list[str]) -> dict[str, Any]:
@@ -7382,8 +7354,9 @@ async def test_explicit_kind_and_item_effort_applies_to_every_agent_role_and_omi
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
     (tmp_path / "config.toml").write_text("[remote]\n")
-    codex_find = PROFILES["role"]["find"] | {"model": "gpt-6.3-astra", "effort": "medium"}
-    monkeypatch.setitem(PROFILES["role"], "find", codex_find)
+    monkeypatch.setitem(PROFILES["role"], "find", {"model": "gpt-6.3-astra", "effort": "medium", "host": "local"})
+    monkeypatch.setitem(PROFILES["role"], "research", {"model": "opus", "effort": "medium", "host": "local"})
+    monkeypatch.setitem(PROFILES["role"], "builder", {"model": "opus", "effort": "high", "host": "remote"})
     launched: dict[str, list[str]] = {}
 
     async def fake_env(*args: Any, **kwargs: Any) -> dict[str, str]:

@@ -569,9 +569,10 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     )
     assert await judge.title("1.0", effect, State()) == want
     assert await judge.title("2.0", effect, State()) == want
-    url = "https://api.cerebras.ai/v1/chat/completions"
+    title_cfg = config.settings()["title"]
+    url = f"{title_cfg['url'].rstrip('/')}/chat/completions"
     assert [(at, key) for at, key, _ in seen] == [(url, "Bearer csk-first")] * 2
-    assert seen[0][2]["model"] == "gpt-oss-120b" and seen[0][2]["reasoning_effort"] == "low"
+    assert seen[0][2]["model"] == title_cfg["model"] and seen[0][2]["reasoning_effort"] == "low"
     assert asked == [["keychain", "read", "cerebras"]]
     assert "CEREBRAS_API_KEY" not in os.environ and "CEREBRAS_API_KEY" not in await run.environment("run-1", "owner")
 
