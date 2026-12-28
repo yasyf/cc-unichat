@@ -5,7 +5,7 @@ description: Builds a decision for the owner as a card plus a page whose applet 
 
 # Authoring a decision
 
-The owner answers on the card's buttons, which the dashboard draws at the top of the decision's page; a tap there saves at once and shows that it saved. Everything under them helps him see what each option leads to before he taps. Build the card and the page from one record so their words never drift apart.
+The page lets the owner try each option and see what it leads to before he answers on the card's native buttons, where a tap saves at once and shows that it saved; never assume or point to a fixed position for those buttons. Build the card and the page from one record so their words never drift apart.
 
 ## The card
 
