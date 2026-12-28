@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import clock
+from . import clock, meta
 from .model import (
     Ask,
     Decision,
@@ -582,6 +582,23 @@ class Log:
         self.db.executemany("insert or ignore into inbox (drive, kind, subject, data, frame) values (?, ?, ?, ?, ?)", rows)
         return tuple(dict.fromkeys(dr for dr, _ in sorted(wanted)))
 
+    def _route_defects(self, drive: str, seq: int, earned: Sequence[Effect]) -> tuple[str, ...]:
+        if not earned:
+            return ()
+        sql = (
+            "select s.drive from subjects s where s.id = ? and s.kind = 'Lane'"
+            " and not exists (select 1 from state st where st.drive = s.drive and st.key = 'inert')"
+        )
+        if (hit := self.db.execute(sql, (meta.META,)).fetchone()) is None or (target := hit[0]) == drive:
+            return ()
+        rows = [
+            (target, meta.EARNED, d := e.data["defect"], json.dumps(e.data | {"drive": drive}), f"defect:{seq}:{d}")
+            for e in earned
+        ]
+        sql = "insert or ignore into inbox (drive, kind, subject, data, frame) values (?, ?, ?, ?, ?)"
+        self.db.executemany(sql, rows)
+        return (target,)
+
     def persist(
         self,
         before: State,
@@ -670,21 +687,30 @@ class Log:
         on, d = self._on
         qs, encoded, routed = ("?, " if d else ""), json.dumps(data), ()
         self.routed: tuple[str, ...] = ()
-        self.db.execute("begin immediate")
-        with self.db:
-            ev_sql = f"insert into events values(null,{qs}?,?,?,?)"
-            seq = self.db.execute(ev_sql, (*d, at, kind, subject, encoded)).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            if idx_drive := (f"\x1f{d[0]}\x1f" if d else scope(after, subject, data)):
-                self.db.execute(INDEX, (seq, idx_drive, encoded))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
-            self.db.executemany(f"insert into outbox values({qs}?,?,?)", out_rows)
-            self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
-            self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
-            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
-            if d:
-                routed = self._route_refs(d[0], seq, state, after)
+        tok = meta.ISOLATED.set(bool(d))
+        try:
+            self.db.execute("begin immediate")
+            with self.db:
+                ev_sql = f"insert into events values(null,{qs}?,?,?,?)"
+                seq = self.db.execute(ev_sql, (*d, at, kind, subject, encoded)).lastrowid
+                after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+                earned = [e for e in effects if e.kind == meta.EARNED]
+                if earned:
+                    effects = [e for e in effects if e.kind != meta.EARNED]
+                if idx_drive := (f"\x1f{d[0]}\x1f" if d else scope(after, subject, data)):
+                    self.db.execute(INDEX, (seq, idx_drive, encoded))
+                box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+                out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
+                self.db.executemany(f"insert into outbox values({qs}?,?,?)", out_rows)
+                self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
+                self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
+                self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+                if d:
+                    refs = self._route_refs(d[0], seq, state, after)
+                    defs = self._route_defects(d[0], seq, earned)
+                    routed = tuple(dict.fromkeys((*refs, *defs))) if defs else refs
+        finally:
+            meta.ISOLATED.reset(tok)
         self.routed = routed
         return after, box
 

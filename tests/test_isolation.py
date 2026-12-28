@@ -633,3 +633,111 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
             for t in list(d.running):
                 t.cancel()
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_repeated_handler_error_outside_meta_routes_earned_defect_across_reopen_and_disposition(
+    tmp_path: Path,
+) -> None:
+    db_path, fault, started = tmp_path / "drives.db", "no.such.kind:KeyError", list[str]()
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        started.append(rid := effect.data["run"])
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def publish(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        post = state[effect.data["post"]]
+        return "post.published", post.id, {"ref": f"web/{post.id}", "drawn": "d"}
+
+    async def release(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "host.released", effect.data["release"], {}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    noops = ("run.follow", "run.steer", "judge", "title", "react", "hear", "cci.follow", "cci.reads", "operator.tell")
+    execs = dict.fromkeys(noops, noop) | {"run.start": start_run, "publish": publish, "host.release": release}
+
+    async def close_drives(dr: Drives, st: log.DriveLog) -> None:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        if tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            [t.cancel() for t in tasks]
+            await asyncio.gather(*tasks, return_exceptions=True)
+        st.db.close()
+
+    async def drain(dr: Drives) -> None:
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+
+    store1 = log.DriveLog(db_path)
+    drives1 = Drives(store1, execs, now=lambda: 100.0)
+    try:
+        dm1, da1 = drives1.open("drive-meta"), drives1.open("drive-a")
+        dm1.submit("lane.configured", meta.META, {"channel": "C0"})
+        da1.submit("lane.configured", "lane-a", {"channel": "C1"})
+        dm1.ready = False
+
+        da1.submit("no.such.kind", "x", {})
+        assert da1.state.defects == {fault: 1} and store1.queued("drive-meta") == []
+
+        da1.submit("no.such.kind", "x", {})
+        assert da1.state.defects == {fault: 2} and meta.META not in da1.state.subjects
+        assert not any(t.lane == meta.META for t in da1.state.of(Task)) and store1.pending("drive-a") == []
+        assert len([e for e in store1.events("drive-a") if e.kind == "no.such.kind"]) == 2
+        [queued] = store1.queued("drive-meta")
+        assert queued[1] == meta.EARNED and queued[3]["signatures"] == [fault] and queued[3]["seen"] == 2
+    finally:
+        await close_drives(drives1, store1)
+
+    store2 = log.DriveLog(db_path)
+    drives2 = Drives(store2, execs, now=lambda: 110.0)
+    try:
+        drives2.resume()
+        await drain(drives2)
+        da2, dm2 = drives2.daemons["drive-a"], drives2.daemons["drive-meta"]
+        assert da2.state.defects == {fault: 2} and meta.META not in da2.state.subjects
+        assert store2.queued("drive-meta") == []
+        [task1] = [t for t in dm2.state.live(Task) if t.lane == meta.META]
+        ask1 = dm2.state[task1.ask]
+        [defect_m] = [d for d in dm2.state.of(meta.Defect) if fault in d.signatures]
+        assert ask1.lane == meta.META and defect_m.ask == ask1.id and defect_m.tasked == 2
+        assert store2.owner(meta.META) == "drive-meta" and store2.owner(task1.id) == "drive-meta"
+        run1 = next(r for r in dm2.state.live(Run) if r.about == task1.id)
+        assert started == [run1.id]
+
+        da2.submit("no.such.kind", "x", {})
+        da2.submit("no.such.kind", "x", {})
+        await drain(drives2)
+        assert da2.state.defects == {fault: 4} and dm2.state.defects == {fault: 4}
+        assert [t.id for t in dm2.state.of(Task) if t.lane == meta.META] == [task1.id]
+
+        dm2.submit("run.ended", run1.id, {"outcome": "ok", "result": "fixed"})
+        dm2.submit("say", ask1.id, {"doc": {"blocks": [{"kind": "text", "text": "Fixed."}]}, "done": True})
+        await drain(drives2)
+        if dm2.state[meta.META].run:
+            dm2.submit("run.ended", dm2.state[meta.META].run, {"outcome": "ok"})
+            await drain(drives2)
+        assert not dm2.state[task1.id].open and not dm2.state[ask1.id].open
+        assert (dm2.state[defect_m.id].ask, dm2.state[defect_m.id].tasked) == (None, 4)
+    finally:
+        await close_drives(drives2, store2)
+
+    store3 = log.DriveLog(db_path)
+    drives3 = Drives(store3, execs, now=lambda: 120.0)
+    try:
+        drives3.resume()
+        await drain(drives3)
+        da3, dm3 = drives3.daemons["drive-a"], drives3.daemons["drive-meta"]
+        assert store3.queued("drive-meta") == [] and [t.id for t in dm3.state.of(Task)] == [task1.id]
+        assert not dm3.state[ask1.id].open and dm3.state[defect_m.id].ask is None
+
+        da3.submit("no.such.kind", "x", {})
+        da3.submit("no.such.kind", "x", {})
+        await drain(drives3)
+        tasks_m = [t for t in dm3.state.of(Task) if t.lane == meta.META]
+        assert len(tasks_m) == 2 and tasks_m[-1].open and dm3.state[defect_m.id].ask == tasks_m[-1].ask
+        assert meta.META not in da3.state.subjects
+    finally:
+        await close_drives(drives3, store3)

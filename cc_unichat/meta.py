@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 from .changes import spawned
 from .effects import Outcome, executor, wait
@@ -8,7 +10,8 @@ from .hosts import META, reachable, seq
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, mail, on, schedule, settle
 
-BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
+BLOCKING, REPORTED, EARNED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", "defect.earned", 75, 30.0, wait
+ISOLATED: ContextVar[bool] = ContextVar("ccu_isolated", default=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -61,11 +64,16 @@ def earns(state: State, defect: Defect) -> bool:
 
 def earn(state: State, event: Event, defect: Defect) -> Result:
     seen = (total := count(state, defect)) - defect.tasked
+    if (lane := state.subjects.get(META)) is None and (
+        ISOLATED.get() or getattr(state.subjects.get("budget"), "scoped", False)
+    ):
+        data = {"defect": defect.id, "signatures": list(defect.signatures), "seen": seen}
+        return state.put(replace(defect, tasked=total)), [Effect(EARNED, data)]
     words = (
         f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log, which `ccu log`"
         " reads from any host, and make the whole class impossible, removing the patches it made necessary."
     )
-    lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
+    lane = lane or Lane(id=META, wait=OWNER, channel=dashboard(META))
     rank = 1 if any(s.startswith(BLOCKING) for s in defect.signatures) else lane.rank
     ask = Ask(id=f"ask-{event.seq}.{defect.id}", wait=OWNER, words=words, source=defect.id, lane=META)
     task = Task(id=f"task-{event.seq}.{defect.id}", wait=OWNER, ask=ask.id, lane=META, brief=words, rank=rank)
@@ -165,6 +173,27 @@ def joined(state: State, event: Event, defect: Defect, cluster: str) -> Result:
         return state.put(defect), []
     merged = replace(into, signatures=(*into.signatures, *defect.signatures))
     return detach(state.put(merged, replace(defect, signatures=())), event, merged, count(state, into), seq(defect.id))
+
+
+@on(EARNED)
+def earned(state: State, event: Event) -> Result:
+    sigs, seen = tuple(event.data["signatures"]), int(event.data["seen"])
+    if not sigs or seen <= 0:
+        return state, []
+    found = [
+        state[did]
+        for s in sigs
+        for did in sorted(state.linked("defect_sig", s), key=state.subjects.ordinal)
+        if not state[did].open
+    ]
+    if found:
+        into = found[0]
+        extra = tuple(s for s in sigs if s not in into.signatures and s.startswith(REPORTED))
+        state = state.put(replace(into, signatures=(*into.signatures, *extra))) if extra else state
+        key = into.signatures[0]
+    else:
+        state, key = state.put(Defect(id=f"defect-{event.seq}.0", wait=None, signatures=sigs)), sigs[0]
+    return replace(state, defects=MappingProxyType({**state.defects, key: state.defects.get(key, 0) + seen})), []
 
 
 @on("judge:defect")
