@@ -195,13 +195,13 @@ def paged(sub: Subject | None) -> str | None:
 
 
 def answered_in_thread(state: State, ask: Ask) -> bool:
-    get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
-    seen = {p.id for p in told(state, ask)}
-    for p in state.of(Post):
-        if p.returned or p.gone or not (p.ref or p.open):
-            continue
-        mine = p.id in seen or owning(state, paged(get(p.about)) or "") == ask
-        if mine and (src is None or permalink(p.ref or p.to, True) == src):
+    src = permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
+    targets = {ask.id, *state.linked("ask_item", ask.id)}
+    pages = {gid for t in targets for gid in state.linked("page_about", t)}
+    about = targets | set(state.linked("ask_parent", ask.id)) | pages
+    for pid in {i for t in about for i in state.linked("post_ok", t)}:
+        p = state[pid]
+        if not p.gone and (p.ref or p.open) and (src is None or permalink(p.ref or p.to, True) == src):
             return True
     return False
 
@@ -261,9 +261,11 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
         return to or (None if apart else s)
     if not web and not isinstance(sub, Decision) and not isinstance(get(under or ""), Decision):
         return None
-    ok_p = (p for p in state.of(Post) if p.channel == ch and not (p.to or p.gone or p.folded))
-    roots = sorted((p for p in ok_p if (p.ref or "").startswith((WEB, "https://")) and is_root(p)), key=post_key)[::-1]
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
+    targets = own | ({ask.id} if ask else set())
+    posts = (state[i] for t in targets for k in ("post_ok", "post_ret") for i in state.linked(k, t))
+    ok_p = (p for p in posts if p.channel == ch and not (p.to or p.gone or p.folded))
+    roots = sorted((p for p in ok_p if (p.ref or "").startswith((WEB, "https://")) and is_root(p)), key=post_key)[::-1]
     if found := next((p.ref for p in roots if p.about in own), None):
         return found
     if ok and permalink(s) in (None, permalink(s, True)):
@@ -288,7 +290,8 @@ def digest(value: Any) -> str:
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects, sub = [], state.subjects.get(about)
-    posts = [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]
+    pids = sorted((*state.linked("post_ok", about), *state.linked("post_ret", about)), key=state.subjects.ordinal)
+    posts = [p for pid in pids if not ((p := state[pid]).draft or p.gone) and (p.ref or not p.folded)]
     for p in posts:
         drawn = p
         if doc is not None:
@@ -502,8 +505,9 @@ def updates_for(state: State, ask: Ask) -> list[Post]:
 
 
 def told(state: State, ask: Ask) -> list[Post]:
-    tied = {s.id for s in state.subjects.values() if ask.id in (getattr(s, "ask", 0), getattr(s, "parent", 0))}
-    return [p for p in state.of(Post) if p.about in tied | {ask.id}]
+    tied = {ask.id, *state.linked("ask_item", ask.id), *state.linked("ask_parent", ask.id)}
+    pids = {pid for t in tied for k in ("post_ok", "post_ret") for pid in state.linked(k, t)}
+    return [state[pid] for pid in sorted(pids, key=state.subjects.ordinal)]
 
 
 def unanswered(state: State, post: Post) -> list[Ask]:

@@ -93,7 +93,9 @@ class Subject:
         return self.open
 
     def edges(self) -> set[tuple[str, str]]:
-        return {("child", p)} if self.open and (p := getattr(self, "ask", None)) is not None else set()
+        if (p := getattr(self, "ask", None)) is None:
+            return set()
+        return {("ask_item", p), *(("child", p),) * self.open}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -148,6 +150,8 @@ class Ask(Subject):
         out = title_edges(self, None if self.title_digest == doc.MANUAL else self.words or None)
         if self.parent:
             out.add(("ask_parent", self.parent))
+        if self.lane is not None:
+            out.add(("ask_lane", self.lane))
         if self.open:
             out |= {("source", self.source), *(("wait", i) for i in self.wait.until)}
             if self.parent is not None:
@@ -183,7 +187,11 @@ class Task(Subject):
         return self.open or "pending" in self.needs
 
     def edges(self) -> set[tuple[str, str]]:
-        out = title_edges(self, self.brief or None)
+        out = title_edges(self, self.brief or None) | {("ask_item", self.ask)}
+        if self.needs.get("node") == "work":
+            out.add(("work_ask", self.ask))
+            if self.needs.get("teardown") and not self.needs.get("dropped"):
+                out.add(("teardown_work", self.lane))
         if self.open:
             out |= {("ask", self.ask), ("child", self.ask), *(("wait", i) for i in self.wait.until)}
             out.update(("dep", d) for d in self.after if isinstance(d, str) and d)
@@ -293,6 +301,10 @@ class Run(Subject):
                 out.add(("run_about", self.about))
             for aid in self.asks if self.role == "owner" else (self.about,) if self.role == "side" else ():
                 out.add(("run_ask", aid))
+        if self.finished is not None:
+            out.add(("run_day", str(int(self.finished // 86400))))
+        if self.role != "judge" and (self.started is not None or self.stream):
+            out.add(("ran_about", self.about))
         return out
 
 

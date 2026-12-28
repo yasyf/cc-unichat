@@ -157,9 +157,11 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
 
 
 def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
-    works = [t for t in state.of(Task) if t.lane == lane_id and t.needs.get("node") == "work"]
-    ran = {r.about for r in state.of(Run) if r.role != "judge" and (r.started is not None or r.stream)}
-    return {(t.ask, d) for t in works if t.id in ran and not t.needs.get("dropped") and (d := t.needs.get("teardown"))}
+    return {
+        (state[tid].ask, state[tid].needs["teardown"])
+        for tid in state.linked("teardown_work", lane_id)
+        if state.linked("ran_about", tid)
+    }
 
 
 def queued(state: State) -> list[Task]:
