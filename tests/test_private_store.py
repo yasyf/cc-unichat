@@ -17,7 +17,7 @@ def _dec(dec_id: str, title: str, options: list[str], rev: str) -> dict:
 
 
 def _drive(drive_id: str, name: str, state: str, pos: int, decisions: list[dict]) -> dict:
-    return {"id": drive_id, "name": name, "state": state, "waiting": len(decisions), "position": pos, "decisions": decisions, "counts": {"open": len(decisions)}, "running": [], "spend": None}
+    return {"id": drive_id, "name": name, "state": state, "waiting": len(decisions), "position": pos, "decisions": decisions, "counts": {"open": len(decisions)}, "running": [], "spend": None, "active": False}
 
 
 def test_private_store_overlay_retry_reopen_and_stale_replacement(tmp_path: Path) -> None:

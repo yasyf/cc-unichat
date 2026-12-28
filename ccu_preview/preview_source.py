@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -145,10 +146,12 @@ def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str]) -> dict[s
 
 def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
     from .preview_running import attach_running, drive_sort_key, query_running
+    from .preview_status import attach_status, bounds, query_status
 
     db_path = Path(path).resolve(strict=True)
     if not db_path.is_file():
         raise FileNotFoundError(db_path)
+    day = bounds(time.time())
     conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, isolation_level=None)
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -157,6 +160,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         rows = conn.execute(_SUB_SQL).fetchall()
         page_rows = conn.execute(_PAGE_SQL).fetchall()
         run_rows = query_running(conn)
+        status_rows = query_status(conn, day)
         conn.execute("COMMIT")
     finally:
         if conn.in_transaction:
@@ -179,14 +183,13 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
             kinds = data.get("kinds")
             if not (isinstance(kinds, dict) and kinds) or data.get("deleted") or data.get("stopped"):
                 continue
-            raw_title, raw_doing = data.get("title"), data.get("doing")
+            raw_title = data.get("title")
             drive = {
                 "id": sid,
                 "name": raw_title if isinstance(raw_title, str) and raw_title else sid,
                 "waiting": 0,
-                "state": raw_doing if isinstance(raw_doing, str) else "",
                 "position": source_seq,
-                "decisions": [], "counts": {}, "running": [], "spend": None,
+                "decisions": [], "running": [],
             }
             drives.append(drive)
             by_id[sid] = drive
@@ -198,6 +201,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         if isinstance(ask_id, str) and ask_id in by_id:
             by_id[ask_id]["decisions"].append(_decision_view(sid, data, page_ids))
     attach_running(by_id, run_rows)
+    attach_status(by_id, status_rows, day)
     for drive in drives:
         drive["waiting"] = len(drive["decisions"])
     drives.sort(key=lambda d: drive_sort_key(d["waiting"], len(d["running"])))

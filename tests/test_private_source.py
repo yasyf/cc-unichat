@@ -3,12 +3,19 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ccu_preview import Ledger, preview_source
 from ccu_preview.preview_source import snapshot
+from ccu_preview.preview_store import Store
 
-_DRIVE_KEYS = {"id", "name", "waiting", "state", "position", "decisions", "counts", "running", "spend"}
+_DRIVE_KEYS = {"id", "name", "waiting", "state", "active", "position", "decisions", "counts", "running", "spend"}
+_OPEN = {"~w": [[], None, False]}
 _DEC_KEYS = {
     "id", "title", "since", "options", "recommended", "blocking", "bundle", "revision",
     "explanation", "reason", "consequences", "tables", "page_url",
@@ -41,8 +48,8 @@ def _doc(title: str, labels: list[str], rec: str | None = None) -> dict:
 
 def test_snapshot_isolates_drives_allowlists_and_leaves_input_unchanged(tmp_path: Path) -> None:
     db = _seed(tmp_path / "copy.db", 42, [
-        ("ask-1", "Ask", {"title": "Alpha", "doing": "running", "kinds": {"work": {}}, "words": "SECRET-WORDS"}),
-        ("ask-2", "Ask", {"title": None, "doing": "", "kinds": {"work": {}}, "deleted": False, "stopped": None}),
+        ("ask-1", "Ask", {"title": "Alpha", "wait": _OPEN, "kinds": {"work": {}}, "words": "SECRET-WORDS"}),
+        ("ask-2", "Ask", {"title": None, "wait": _OPEN, "kinds": {"work": {}}, "deleted": False, "stopped": None}),
         ("ask-empty", "Ask", {"title": "NotDrive", "kinds": {}}),
         ("ask-del", "Ask", {"title": "Deleted", "kinds": {"work": {}}, "deleted": True}),
         ("ask-stop", "Ask", {"title": "Stopped", "kinds": {"work": {}}, "stopped": "done"}),
@@ -65,7 +72,7 @@ def test_snapshot_isolates_drives_allowlists_and_leaves_input_unchanged(tmp_path
     assert db.read_bytes() == before_bytes and db.stat().st_mtime_ns == before_mtime
     assert [p.name for p in tmp_path.iterdir()] == ["copy.db"] and [d["id"] for d in drives] == ["ask-1", "ask-2"]
     assert all(set(d) == _DRIVE_KEYS and d["position"] == 42 and d["waiting"] == 1 for d in drives)
-    assert (drives[0]["name"], drives[0]["state"], drives[1]["name"], drives[1]["state"]) == ("Alpha", "running", "ask-2", "")
+    assert (drives[0]["name"], drives[0]["state"], drives[1]["name"], drives[1]["state"]) == ("Alpha", "waiting on you", "ask-2", "waiting on you")
     assert all(d["counts"] == {} and d["spend"] is None for d in drives)
     assert drives[0]["running"] == [{"id": "run-1", "title": "run-1"}] and drives[1]["running"] == []
     d1, d2 = drives[0]["decisions"][0], drives[1]["decisions"][0]
@@ -122,3 +129,45 @@ def test_card_context_tuples_tables_changed_labels_and_page_link(tmp_path: Path)
     assert same_rev[0]["decisions"][0]["revision"] == dm["revision"] and same_rev[0]["decisions"][0]["page_url"] is None
     assert dc["revision"] != dm["revision"] and dc["consequences"] == {"Ship now": "Reuses cache", "Hold": None}
     assert dc["tables"] == dm["tables"] and dc["page_url"] is None
+
+
+def test_status_counts_and_spend_come_from_saved_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    at = lambda *t: datetime(*t, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(preview_source, "time", SimpleNamespace(time=lambda: at(2026, 12, 28, 7, 30)))
+    drive = lambda title, wait=_OPEN: {"title": title, "wait": wait, "kinds": {"w": {}}}
+    task = lambda ask, outcome=None: {"ask": ask, "wait": None if outcome else _OPEN, "outcome": outcome, "brief": "SECRET-BRIEF"}
+    run = lambda about, **kw: {"about": about, "wait": None, "role": "builder", "outcome": "ok", "result": "SECRET-RUN"} | kw
+    db = _seed(tmp_path / "s.db", 50, [
+        ("ask-1", "Ask", drive("Working")),
+        ("ask-1a", "Ask", {"title": "Follow-up", "wait": _OPEN, "parent": "ask-1"}),
+        ("ask-2", "Ask", drive("Idle")),
+        ("ask-3", "Ask", drive("Waiting")),
+        ("ask-4", "Ask", drive("Held")),
+        ("ask-5", "Ask", drive("Finished", None)),
+        *((f"o/r#{n}", "Change", {"ask": "ask-1", "wait": _OPEN, "body": "SECRET-PR"}) for n in range(1, 5)),
+        ("t-open", "Task", task("ask-1")), ("t-sub", "Task", task("ask-1a")), ("t-ok", "Task", task("ask-1", "ok")),
+        ("t-err", "Task", task("ask-1", "error")), ("t-stop", "Task", task("ask-1", "stopped")),
+        ("t-due", "Task", task("ask-1", "due")), ("t-2", "Task", task("ask-2", "ok")),
+        ("run-pt", "Run", run("t-ok", finished=at(2026, 12, 27, 10), dollars=2.0)),
+        ("run-utc", "Run", run("t-err", finished=at(2026, 12, 28, 7), dollars=1.5)),
+        ("run-old", "Run", run("t-stop", finished=at(2026, 12, 27, 7, 59), dollars=9.0)),
+        ("run-jev", "Run", run("ask-1a", role="judge", finished=at(2026, 12, 28, 1), dollars=0.25)),
+        ("run-2", "Run", run("t-2", finished=at(2026, 12, 26), dollars=4.0)),
+        ("o/r#9", "Change", {"ask": "ask-3", "wait": _OPEN, "approval": "apr-9"}),
+        ("apr-9", "Approval", {"ask": "ask-3", "wait": _OPEN, "change": "o/r#9"}),
+        ("t-4", "Task", task("ask-4")),
+        ("run-4", "Run", run("t-4", wait=_OPEN, outcome=None, held={"until": 1}, dollars=0.5)),
+    ])
+    _, drives = snapshot(db)
+    got = {d["id"]: (d["state"], d["active"], d["counts"], d["spend"]) for d in drives}
+    assert got == {
+        "ask-1": ("working", True, {"working": 2, "done": 1, "failed": 1, "stopped": 1}, {"usd": 3.75, "window": "today Pacific"}),
+        "ask-2": ("idle", False, {"done": 1}, None),
+        "ask-3": ("waiting on you", True, {}, None),
+        "ask-4": ("held", True, {"working": 1}, None),
+        "ask-5": ("done", False, {}, None),
+    }
+    assert "SECRET" not in json.dumps(drives) and all(d["running"] == [] for d in drives)
+    with Ledger(tmp_path / "ledger.db") as ledger:
+        listed = {d["id"]: (d["state"], d["active"]) for d in Store(ledger, lambda: snapshot(db)).drives()}
+    assert listed["ask-1"] == ("working", True) and listed["ask-2"] == ("idle", False)

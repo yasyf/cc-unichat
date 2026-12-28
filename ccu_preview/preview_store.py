@@ -40,7 +40,7 @@ class Store:
                 "state": d["state"],
                 "waiting": waiting,
                 "running_count": running_count,
-                "active": waiting > 0 or running_count > 0,
+                "active": waiting > 0 or running_count > 0 or d["active"],
             })
         items.sort(key=lambda item: drive_sort_key(item["waiting"], item["running_count"]))
         return items
@@ -52,6 +52,7 @@ class Store:
                 projected = copy.deepcopy(raw_drive)
                 projected["decisions"] = self._open_decisions(drive_id, projected.get("decisions"))
                 projected["waiting"] = len(projected["decisions"])
+                projected["active"] = projected["waiting"] > 0 or bool(projected["running"]) or projected["active"]
                 return projected
         return None
 
