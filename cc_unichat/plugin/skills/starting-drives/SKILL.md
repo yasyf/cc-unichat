@@ -55,7 +55,7 @@ One JSON file. [item.md](item.md) has every field.
 
 **The brief is a goal.** Give the human's words verbatim, the deliverable and where the sources are. Order lives in the graph. The coordinator applies a sentence such as "finish this one first" to every item for the life of the drive.
 
-**A correction amends the kind.** When the human faults one item, pass the coordinator their words. Put the shared correction in the kind's `work` or add the missing criterion as a check or for the verifier, and code then holds every item of that kind to it, started and finished ones included.
+**A correction starts on one item.** When the human faults an item, pass the coordinator their words. Reopen only the named item; for a broad correction, fix one item and get it accepted before amending the kind's `work` or criteria for the rest.
 
 <examples>
 <example label="thin kind">
