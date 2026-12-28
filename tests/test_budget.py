@@ -17,5 +17,5 @@ def test_nothing_sleeps_or_polls() -> None:
 
 def test_the_skill_entry_and_its_description_stay_within_their_byte_budgets() -> None:
     entry = (PACKAGE / "plugin/skills/starting-drives/SKILL.md").read_bytes()
-    assert len(entry) <= 16771
-    assert len(entry.split(b"\n")[2].removeprefix(b"description: ")) <= 16771
+    assert len(entry) <= 4041
+    assert len(entry.split(b"\n")[2].removeprefix(b"description: ")) <= 300
