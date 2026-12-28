@@ -591,9 +591,10 @@ class ChromeDashboard:
 
     async def _render(self, url: str, marker: str, phase: str, timeout: float) -> IntervalSample:
         assert self._cdp is not None
-        ctx_id, t0 = "", time.perf_counter()
+        ctx_id, stage, t0 = "", "init", time.perf_counter()
         try:
             async with asyncio.timeout(timeout):
+                stage = "create_ctx"
                 ctx_id = (await self._cdp.call("Target.createBrowserContext", {"disposeOnDetach": True}))["browserContextId"]
                 tid = (await self._cdp.call("Target.createTarget", {"url": "about:blank", "browserContextId": ctx_id}))["targetId"]
                 sess = (await self._cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
@@ -601,13 +602,16 @@ class ChromeDashboard:
                 await self._cdp.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=sess)
                 await self._cdp.call("Network.enable", session=sess)
                 await self._cdp.call("Network.setCacheDisabled", {"cacheDisabled": True}, session=sess)
-                t0 = time.perf_counter()
+                stage, t0 = "navigate", time.perf_counter()
                 nav = await self._cdp.call("Page.navigate", {"url": url}, session=sess)
                 if nav_err := nav.get("errorText"):
                     raise RuntimeError(f"navigate failed: {nav_err}")
+                stage = "wait_dom"
                 await self._cdp.wait_dom(nav["loaderId"])
+                stage = "eval_render"
+                js_ms = max(2000, int((timeout - 4.0) * 1000))
                 js = f"""new Promise((resolve) => {{
-                  const dl = performance.now() + {int(timeout * 1000)}, marker = {json.dumps(marker)};
+                  const dl = performance.now() + {js_ms}, marker = {json.dumps(marker)};
                   const tick = () => {{
                     const sc = document.getElementById('screen'), nav = document.getElementById('navigation');
                     const conn = document.getElementById('connection'), head = document.getElementById('page-heading');
@@ -617,7 +621,7 @@ class ChromeDashboard:
                       return requestAnimationFrame(() => resolve({{ok: true, len: txt.length}}));
                     }}
                     if (performance.now() > dl) {{
-                      return resolve({{ok: false, conn: conn?.textContent?.trim() || '', preview: txt.slice(0, 120)}});
+                      return resolve({{ok: false, conn: conn?.textContent?.trim() || '', head: head?.textContent?.trim() || '', navN: nav?.children.length || 0, preview: txt.slice(0, 120)}});
                     }}
                     requestAnimationFrame(tick);
                   }};
@@ -630,7 +634,7 @@ class ChromeDashboard:
                 return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, True)
         except Exception as exc:
             t1 = time.perf_counter()
-            return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, f"{type(exc).__name__}: {exc}"[:160])
+            return IntervalSample(phase, t0, t1, (t1 - t0) * 1000, False, f"{stage}:{type(exc).__name__}: {exc}"[:160])
         finally:
             if ctx_id and self._cdp is not None:
                 with suppress(Exception):
@@ -740,13 +744,39 @@ def run_paused_writer_probe(
     if pre_ce or pre_he or pre_c != BEFORE_TITLE or pre_h != BEFORE_TITLE:
         return {"status": "error", "verdict": "error", "error": f"baseline mismatch: cli={pre_c!r}({pre_ce}) http={pre_h!r}({pre_he})"}
 
-    blocker = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
+    locked_ev, release_ev, released_ev = threading.Event(), threading.Event(), threading.Event()
+    blocker_err: list[str] = []
     writer_out: dict[str, Any] = {}
     cli_during: dict[str, Any] = {}
     http_during: dict[str, Any] = {}
-    released_at = 0.0
+    released_at = writer_start = 0.0
+    writer_paused = False
+
+    def hold_lock() -> None:
+        nonlocal released_at
+        conn = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
+        try:
+            conn.execute("begin immediate")
+            locked_ev.set()
+            release_ev.wait(timeout=30.0)
+            released_at = time.perf_counter()
+            conn.execute("rollback")
+        except Exception as exc:
+            blocker_err.append(f"{type(exc).__name__}: {exc}")
+            locked_ev.set()
+        finally:
+            with suppress(sqlite3.Error):
+                if conn.in_transaction:
+                    conn.execute("rollback")
+            with suppress(sqlite3.Error):
+                conn.close()
+            released_ev.set()
+
+    holder = threading.Thread(target=hold_lock, daemon=True)
+    holder.start()
     try:
-        blocker.execute("begin immediate")
+        if not locked_ev.wait(timeout=10.0) or blocker_err:
+            return {"status": "error", "verdict": "error", "error": f"lock hold failed: {blocker_err or ['timeout']}"}
         writer_start = time.perf_counter()
 
         def do_write() -> None:
@@ -758,16 +788,12 @@ def run_paused_writer_probe(
         time.sleep(0.06)
         writer_paused = w_thread.is_alive()
 
-        def release() -> None:
-            nonlocal released_at
+        def schedule_release() -> None:
             if (rem := (writer_start + pause_ms / 1000.0) - time.perf_counter()) > 0:
                 time.sleep(rem)
-            released_at = time.perf_counter()
-            for fn in (lambda: blocker.execute("rollback"), blocker.close):
-                with suppress(sqlite3.Error):
-                    fn()
+            release_ev.set()
 
-        rel = threading.Thread(target=release, daemon=True)
+        rel = threading.Thread(target=schedule_release, daemon=True)
         t_cli = threading.Thread(target=lambda: cli_during.__setitem__("got", read_cli()), daemon=True)
         t_http = threading.Thread(target=lambda: http_during.__setitem__("got", read_http()), daemon=True)
         for th in (rel, t_cli, t_http):
@@ -775,11 +801,9 @@ def run_paused_writer_probe(
         for th in (t_cli, t_http, rel, w_thread):
             th.join(timeout=35.0)
     finally:
-        with suppress(sqlite3.Error):
-            if blocker.in_transaction:
-                blocker.execute("rollback")
-        with suppress(sqlite3.Error):
-            blocker.close()
+        release_ev.set()
+        released_ev.wait(timeout=10.0)
+        holder.join(timeout=10.0)
 
     writer_reply, writer_done = writer_out.get("reply"), float(writer_out.get("done") or 0.0)
     writer_ok = isinstance(writer_reply, dict) and "seq" in writer_reply
@@ -833,9 +857,9 @@ def surface_block(
 
 
 def measure_concurrent(
-    ccu: Path, fix: Path, *, apply_save: Mapping[str, Any] | None = None, scale: float = 1.0,
-    arrival_hz: float = DEFAULT_ARRIVAL_HZ, duration_s: float = DEFAULT_DURATION_S, pause_ms: float = DEFAULT_PAUSE_MS,
-    target_ref: str = "", target_sha: str = "", workflow_sha: str = "",
+    ccu: Path, fix: Path, *, apply_save: Mapping[str, Any] | None = None, ui_modules: Path | None = None,
+    scale: float = 1.0, arrival_hz: float = DEFAULT_ARRIVAL_HZ, duration_s: float = DEFAULT_DURATION_S,
+    pause_ms: float = DEFAULT_PAUSE_MS, target_ref: str = "", target_sha: str = "", workflow_sha: str = "",
 ) -> dict[str, Any]:
     perf = load_perf()
     meta = json.loads(meta_path(fix).read_text())
@@ -870,13 +894,19 @@ def measure_concurrent(
         (home / "config.toml").write_text(perf.CONFIG)
         (sec := home / "webhook-secret").write_bytes(SYNTH_SECRET)
         sec.chmod(0o600)
+        has_ui = ui_modules is not None and (ui_modules / "cc-ui/package.json").is_file()
+        if has_ui:
+            (home / "ui").mkdir(parents=True, exist_ok=True)
+            (home / "ui" / "node_modules").symlink_to(ui_modules.resolve())
         sock, closed = home / "ccu.sock", "http://127.0.0.1:9"
         env = {"PATH": f"{stubs}:{ccu.parent}:/usr/bin:/bin", "HOME": str(root), "LANG": "C.UTF-8"}
         env |= {"XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"), "CONCURRENT_STUB_LOG": str(stub_log)}
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
         build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True).stdout.strip()
 
-        if chrome_bin:
+        if not has_ui:
+            unavailable["dashboard_render"] = "cc-ui node_modules not installed"
+        elif chrome_bin:
             try:
                 chrome = ChromeDashboard(chrome_bin, root / "chrome-profile")
             except Exception as exc:
@@ -1133,6 +1163,7 @@ def main() -> None:
     for flag in ("--ccu", "--fixture", "--out"):
         ms.add_argument(flag, type=Path, required=True)
     ms.add_argument("--apply-save", type=Path, default=None)
+    ms.add_argument("--ui-modules", type=Path, default=None)
     ms.add_argument("--scale", type=float, default=1.0)
     ms.add_argument("--arrival-hz", type=float, default=DEFAULT_ARRIVAL_HZ)
     ms.add_argument("--duration-s", type=float, default=DEFAULT_DURATION_S)
@@ -1159,7 +1190,8 @@ def main() -> None:
                 ensure_isolated(sys.argv)
             ap_data = json.loads(a.apply_save.read_text()) if a.apply_save and a.apply_save.is_file() else None
             report = measure_concurrent(
-                a.ccu.absolute(), a.fixture.absolute(), apply_save=ap_data, scale=a.scale,
+                a.ccu.absolute(), a.fixture.absolute(), apply_save=ap_data,
+                ui_modules=a.ui_modules.absolute() if a.ui_modules else None, scale=a.scale,
                 arrival_hz=a.arrival_hz, duration_s=a.duration_s, pause_ms=a.pause_ms,
                 target_ref=a.target_ref, target_sha=a.target_sha, workflow_sha=a.workflow_sha,
             )

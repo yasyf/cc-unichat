@@ -49,7 +49,12 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Install target build in an isolated venv
+      - name: Install bun (for target cc-ui bundle before entering isolated netns)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install target build and UI modules in isolated staging dirs
         id: target
         env:
           CANDIDATE_REF: ${{ inputs.candidate_ref }}
@@ -68,6 +73,9 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/target" "$TARGET_SHA"
           uv venv "$RUNNER_TEMP/target-env"
           uv pip install --python "$RUNNER_TEMP/target-env/bin/python" "$RUNNER_TEMP/target"
+          mkdir -p "$RUNNER_TEMP/ui-stage"
+          cp "$RUNNER_TEMP/target/cc_unichat/site/package.json" "$RUNNER_TEMP/target/cc_unichat/site/bun.lock" "$RUNNER_TEMP/ui-stage/"
+          (cd "$RUNNER_TEMP/ui-stage" && bun install --frozen-lockfile)
           echo "workflow_sha=$WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
           echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
           echo "target_sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
@@ -111,6 +119,7 @@ jobs:
                 --ccu "$RUNNER_TEMP/target-env/bin/ccu" \
                 --fixture "$fix" \
                 --apply-save "$ap" \
+                --ui-modules "$RUNNER_TEMP/ui-stage/node_modules" \
                 --scale "$scale" \
                 --arrival-hz "$ARRIVAL_HZ" \
                 --duration-s "$DURATION_S" \
