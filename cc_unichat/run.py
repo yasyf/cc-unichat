@@ -1145,7 +1145,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         sprite, step, owner = profile["host"] == "remote", "ccu-" + id.replace(".", "-"), role == "owner"
         picked = bound.model if bound and owner else None
         is_pi = pi.is_pi(role, profile, picked, task_model=task_model)
-        env_kw = dict(verify=not gate.exists(), lane_model=picked, task_model=task_model)
+        env_kw: dict[str, Any] = {"verify": not gate.exists(), "lane_model": picked, "task_model": task_model}
         local = {} if sprite else await environment(data["run"], role, **env_kw)
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
