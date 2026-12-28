@@ -1765,6 +1765,19 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
 
 def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
     store.reset()
+    with store.lock:
+        store.items[APPROVAL["drive_id"]] = {
+            "id": APPROVAL["drive_id"],
+            "name": "Synthetic widgets",
+            "waiting": 0,
+            "active": True,
+            "state": "reviewing widget flag",
+            "position": 99,
+            "decisions": [],
+            "counts": {"review": 1},
+            "running": [],
+            "spend": None,
+        }
     for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
         ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
         page = ctx.new_page()
@@ -1782,16 +1795,31 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         ]
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
         assert page.locator("#rail").is_hidden()
+        back = page.locator("a.approval-back-link")
+        assert back.is_visible() and back.get_attribute("href") == "#/drives/ask-1001"
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-07-approval.png"), full_page=True)
+
+        back.click()
+        page.locator("#drive-name", has_text="Synthetic widgets").wait_for(timeout=5000)
+        assert page.locator(".drive-controls").is_visible()
+        assert page.locator("#rail").is_visible()
+        assert page.evaluate("location.hash") == "#/drives/ask-1001"
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
         page.goto("about:blank")
         page.goto(origin + APPROVAL_PATH.format(lane="other-lane"), wait_until="networkidle")
         page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=5000)
         assert page.locator(".approval-title").count() == 0
+        back404 = page.locator("a.approval-back-link")
+        assert back404.is_visible() and back404.get_attribute("href") == "#/drives/ask-1001"
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-08-approval-404.png"), full_page=True)
+
+        back404.click()
+        page.locator("#drive-name", has_text="Synthetic widgets").wait_for(timeout=5000)
+        assert page.locator(".drive-controls").is_visible() and page.locator("#rail").is_visible()
 
         assert not store.calls, f"The approval view must never answer: {store.calls}"
         assert not bad_requests and not page_errors, (bad_requests, page_errors)

@@ -377,7 +377,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return { status: res.status, ok: res.ok, data };
   }
 
-  async function loadDrivesList({ selectIfEmpty = false } = {}) {
+  async function loadDrivesList({ selectIfEmpty = false, preferredDriveId = null } = {}) {
     const seq = ++state.drivesListSeq;
     if (selectIfEmpty && state.drives.length === 0) {
       state.drivesLoading = true;
@@ -424,7 +424,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     if (selectIfEmpty && !state.selectedDriveId) {
-      const nextId = pickDefaultDriveId(state.drives);
+      const hasPreferred =
+        preferredDriveId && state.drives.some((d) => d.id === preferredDriveId);
+      const nextId = hasPreferred ? preferredDriveId : pickDefaultDriveId(state.drives);
       await selectDrive(nextId);
       return;
     }
@@ -447,6 +449,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     state.selectedDriveId = driveId;
+    if (parseDriveHash(location.hash)) {
+      history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
+    }
     state.switcherOpen = false;
     state.showOlderDrives = false;
     state.driveData = null;
@@ -1492,17 +1497,60 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
   });
 
+  function safeDecode(raw) {
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  function parseApprovalRoute(hash) {
+    const m = String(hash || "").match(
+      /^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/
+    );
+    return m ? m.slice(1) : null;
+  }
+
+  function parseDriveHash(hash) {
+    const m = String(hash || "").match(/^#\/drives\/([^/?#]+)\/?$/);
+    return m ? safeDecode(m[1]) : null;
+  }
+
+  function createApprovalBackLink(driveId, driveTitle = "") {
+    const link = document.createElement("a");
+    link.className = "approval-back-link";
+    link.href = `#/drives/${encodeURIComponent(driveId)}`;
+    link.textContent = driveTitle ? `← Back to ${driveTitle}` : "← Back to drive";
+    return link;
+  }
+
+  let approvalSeq = 0;
+
   async function loadApproval(drive, lane, id) {
+    const seq = ++approvalSeq;
+    if (state.driveAbort) {
+      state.driveAbort.abort();
+      state.driveAbort = null;
+    }
+    state.drivesListSeq += 1;
+    state.driveFetchSeq += 1;
     document.querySelector(".drive-controls").hidden = true;
     document.getElementById("rail").hidden = true;
-    const path = [drive, lane].map((s) => encodeURIComponent(decodeURIComponent(s)));
-    const url = `/api/drives/${path[0]}/lanes/${path[1]}/approval?id=${encodeURIComponent(decodeURIComponent(id))}`;
+    el.driveState.hidden = true;
+    el.driveWaiting.hidden = true;
+    el.statusBanner.hidden = true;
+    const driveId = safeDecode(drive);
+    const laneId = safeDecode(lane);
+    const prId = safeDecode(id);
+    const url = `/api/drives/${encodeURIComponent(driveId)}/lanes/${encodeURIComponent(laneId)}/approval?id=${encodeURIComponent(prId)}`;
     let result;
     try {
       result = await fetchJson(url);
     } catch (_) {
       result = { ok: false, status: 0, data: null };
     }
+    if (seq !== approvalSeq) return;
     const box = document.createElement("div");
     const h2 = document.createElement("h2");
     const p = document.createElement("p");
@@ -1513,7 +1561,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       el.driveName.textContent = "Approval";
       h2.textContent = result.status === 404 ? "Not open in this lane" : "Could not load this approval";
       p.textContent = result.status === 404 ? "It may be closed, or belong to another lane." : `HTTP ${result.status || "unreachable"}`;
-      box.append(h2, p);
+      box.append(createApprovalBackLink(driveId), h2, p);
       el.decisionContent.replaceChildren(box);
       return;
     }
@@ -1533,14 +1581,33 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
     wrap.appendChild(table);
     p.textContent = "Read only: approving from here is not wired yet.";
-    box.append(h2, wrap, p);
+    const backDrive = nonEmptyText(a.drive_id) || driveId;
+    const backTitle = nonEmptyText(a.drive_title) || nonEmptyText(a.drive_name);
+    box.append(createApprovalBackLink(backDrive, backTitle), h2, wrap, p);
     el.decisionContent.replaceChildren(box);
   }
 
-  const approvalRoute = location.hash.match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
-  if (approvalRoute) {
-    loadApproval(...approvalRoute.slice(1));
-  } else {
-    loadDrivesList({ selectIfEmpty: true });
+  function applyRoute() {
+    const approvalRoute = parseApprovalRoute(location.hash);
+    if (approvalRoute) {
+      loadApproval(...approvalRoute);
+      return;
+    }
+    approvalSeq += 1;
+    document.querySelector(".drive-controls").hidden = false;
+    document.getElementById("rail").hidden = false;
+    const requestedDrive = parseDriveHash(location.hash);
+    if (state.drives.length > 0) {
+      const target =
+        requestedDrive && state.drives.some((d) => d.id === requestedDrive)
+          ? requestedDrive
+          : state.selectedDriveId || pickDefaultDriveId(state.drives);
+      if (target) selectDrive(target);
+      return;
+    }
+    loadDrivesList({ selectIfEmpty: true, preferredDriveId: requestedDrive });
   }
+
+  window.addEventListener("hashchange", applyRoute);
+  applyRoute();
 })();

@@ -772,7 +772,8 @@ body {
   border-top: 1px solid var(--border);
 }
 
-.decision-page-link {
+.decision-page-link,
+.approval-back-link {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -785,7 +786,8 @@ body {
   overflow-wrap: anywhere;
 }
 
-.decision-page-link:hover {
+.decision-page-link:hover,
+.approval-back-link:hover {
   opacity: 0.85;
 }
 
