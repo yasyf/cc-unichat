@@ -2199,6 +2199,27 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == default_model
 
 
+def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest.MonkeyPatch) -> None:
+    allow_skills = [a for a in hosts.PROFILES["pi"]["args"] if a != "--no-skills"]
+    find_pi = {
+        **hosts.PROFILES["role"]["find"],
+        "model": "pi:claude-haiku-5-5",
+        "pi_args": allow_skills,
+        "args": ["--skill", "/skills/demo"],
+    }
+    builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+    monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
+
+    for is_local in (True, False):
+        over, _ = run.command("find", None, is_local)
+        sibling, _ = run.command("builder", None, is_local)
+        assert "--no-skills" not in over and "--no-approve" in over
+        assert over[-2:] == ["--skill", "/skills/demo"]
+        assert "--no-skills" in sibling
+    assert pi.resolve_args({"pi_args": []}) == ()
+
+
 @pytest.mark.skipif(
     os.environ.get("LIVE_PI_TEST") != "1",
     reason="opt-in live pi + capt-hook test; set LIVE_PI_TEST=1",

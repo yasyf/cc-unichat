@@ -357,14 +357,14 @@ def test_unknown_fields_are_dropped_and_missing_fields_take_dataclass_defaults(t
     state, _ = events.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
     row_data = json.loads(events.db.execute("select data from subjects where id = 'ask-1'").fetchone()[0])
     row_data["removed_legacy_field"] = {"nested": [1, 2, 3]}
-    for omitted in ("doing", "deleted", "priorities", "title"):
+    for omitted in ("deliverable", "deleted", "priorities", "title"):
         row_data.pop(omitted, None)
     events.db.execute("update subjects set data = ? where id = 'ask-1'", (json.dumps(row_data),))
 
     loaded = Log(db_path).replay()
     assert loaded == state
     ask = loaded["ask-1"]
-    assert (ask.doing, ask.deleted, ask.priorities, ask.title) == ("", False, (), None)
+    assert (ask.deliverable, ask.deleted, ask.priorities, ask.title) == ("", False, (), None)
 
 
 def test_dropped_subjects_are_deleted_from_subjects_table(tmp_path: Path) -> None:

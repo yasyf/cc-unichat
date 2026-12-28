@@ -336,9 +336,8 @@ def command(
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
-        (prov, mod), extra = pi.resolve_model(role, profile, model, task_model=task_model), profile.get("args", ())
-        mcp = pi.mcp_flags(profile, local=local)[0]
-        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extra=extra, local=local)
+        prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
+        return pi.argv(prov, mod, effort, rules, profile, resume=resume, local=local)
     if codex.is_codex(picked := task_model or profile["model"]):
         raw = profile.get("instructions")
         inst = (p if (p := Path(raw)).is_absolute() else codex.PACKAGE / p) if raw else None
@@ -843,17 +842,18 @@ def shell_path(path: str) -> str:
 
 
 def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
-    t = shell_path(tree)
+    t, hook = shell_path(tree), "'hook.ccu-head.event'='pre-push' 'hook.ccu-head.command'='cat >> $ccu_r; :'"
     pre, nb = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if ref and base else ("", "")
     push = (
         f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {nb}--remotes=origin 2>/dev/null); '
         f'[ "${{ccu_n:-0}}" -gt 0 ] && {{ git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2 || ccu_f=1; }}; '
+        f"ccu_p=$(git -C {t} log -g --remotes --grep-reflog='update by push' --format=%H 2>/dev/null | "
+        """awk 'NR == FNR {s[$1]; next} $2 in s {h = $2} END {print h}' - "$ccu_r"); rm -f "$ccu_r"; """
     )
-    post = (
-        f'ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then {push if ref else ""}'
-        """printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_h"; fi; """
+    return (f'ccu_r=$(mktemp); export GIT_CONFIG_PARAMETERS="{hook} $GIT_CONFIG_PARAMETERS"; ' if ref else "") + pre, (
+        f"ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); {push if ref else 'ccu_p=$ccu_h; '}"
+        """[ -n "$ccu_p" ] && printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_p"; """
     )
-    return pre, post
 
 
 def detach(
@@ -1029,10 +1029,9 @@ async def start_pi_resident(
     watermark, pi_dir, mpath = int(head["read"]) if "read" in head else read, HOME / "pi", pi.meta_path(HOME, lane_id)
     tag, run_file = mpath.stem, mpath.with_suffix(".run")
     provider, model_id = pi.resolve_model(data["role"], profile, bound.model)
-    pkgs, sys_rules = pi.resolve_packages(profile), role_rules(data["role"], rules)
-    flags, extra_args = pi.mcp_flags(profile), profile.get("args", ())
-    pi_env = PROFILES["pi"].get("env", {})
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, list(pkgs), list(extra_args), pi_env)
+    sys_rules = role_rules(data["role"], rules)
+    pi_cfg = (pi.mcp_flags(profile), pi.resolve_packages(profile), pi.resolve_args(profile), profile.get("args", ()))
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, *pi_cfg, PROFILES["pi"].get("env", {}))
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
@@ -1106,11 +1105,10 @@ async def start_pi_resident(
                 provider,
                 model_id,
                 effort,
+                profile,
                 session_dir=sess_dir,
                 session_id=new_sid,
                 sys_file=sys_file if sys_rules else None,
-                mcp=flags[0],
-                extra=extra_args,
             )
             guard_stopped(state, cur)
             gate_out = res_out.with_suffix(".pid")
@@ -1270,10 +1268,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
                     load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
                     if at:
-                        want_head = node == "work" or (role == "implement" and not fresh)
-                        ref_head = f"refs/heads/ccu/{id}"
-                        hooks = head_hooks(tree, ref_head, base=not head.get("kept")) if want_head else None
-                        no_push = '[ "$rc" = 0 ] && { [ "$ccu_h" = "$ccu_b" ] || [ "$ccu_f" ]; } && rc=1; '
+                        want = node == "work" or (role == "implement" and not fresh)
+                        hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if want else None
+                        no_push = '[ "$rc" = 0 ] && { [ "$ccu_b" ] && [ -z "$ccu_p" ] || [ "$ccu_f" ]; } && rc=1; '
                         none = no_push * profile.get("pushes", False)
                         cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
                         argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
