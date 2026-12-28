@@ -446,7 +446,8 @@ def event_fixture(path: Path, scale: float) -> tuple[Any, Any, list[tuple[str, s
         raise DiskLimitError(f"{scale:g}x not measured: needs ~{need / 1e9:.1f} GB, {free / 1e9:.1f} GB free")
     history, units, now = max(1, int(EVENTS_1X * scale)), max(1, int(SUBJECT_UNITS_1X * scale)), time.time()
     hist_start = now - 2 * 86400.0 - history * STEP
-    dec_doc = {"title": "Choice?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}], "recommended": "Yes"}]}
+    opts = {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}], "recommended": "Yes"}
+    dec_doc = {"title": "Choice?", "blocks": [opts]}
     post_doc, hist_ref = {"blocks": [{"kind": "text", "text": "history"}]}, "https://slack.example/archives/C0000/p1"
     def tpl(subject: Any) -> dict[str, Any]:
         return json.loads(row(subject)[2])
