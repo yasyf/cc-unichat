@@ -6,11 +6,12 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
 from cc_unichat import log, meta, web
-from cc_unichat.changes import Approval, Change
+from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
@@ -552,7 +553,7 @@ async def test_api_answers_reorder_saves_stored_label_and_returns_committed_rece
         gate.set()
         while da.running:
             await asyncio.gather(*list(da.running))
-        assert delivered == [{"drive": da_ask, "run": run_a, "request_id": "q-orig-reorder", "decision": dec_id, "answer": "Keep fast", "answer_seq": ans_seq}]
+        assert delivered == [{"drive": da_ask, "run": run_a, "request_id": "q-orig-reorder", "decision": dec_id, "answer": "Keep fast", "answer_seq": ans_seq, "option_id": chosen["id"]}]
     finally:
         gate.set()
         await shutdown(st, dr, ch, srv)
@@ -646,7 +647,57 @@ async def test_api_answers_exact_retry_after_restart_and_conflicting_reuse_refus
             await asyncio.gather(*list(da.running))
         assert da.state[d2].open and da.state[d2].answer is None
         assert [e.seq for e in da.log.events() if e.kind == "decision.answered"] == [first["receipt"]]
-        assert delivered == [{"drive": da_ask, "run": run_a, "request_id": "q-retry-1", "decision": d1, "answer": "Alpha", "answer_seq": first["receipt"]}]
+        assert delivered == [{"drive": da_ask, "run": run_a, "request_id": "q-retry-1", "decision": d1, "answer": "Alpha", "answer_seq": first["receipt"], "option_id": o1["Alpha"]}]
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+
+@pytest.mark.anyio
+async def test_api_answers_distinguishes_same_label_options_through_commit_retry_and_delivery(tmp_path: Path) -> None:
+    boot, shutdown, delivered = await _option_env(tmp_path)
+    st, dr, ch, srv, port = await boot()
+    try:
+        da, _, da_ask, run_a = _seed_two_drives(dr)
+        dec_id, before = "dec-90", da.state
+        da.state = before.put(Decision(id=dec_id, wait=OWNER, ask=da_ask, lane="lane-a", doc=_choice_doc("Pick retry?", ["Retry", "Retry"]), run=run_a, request_id="q-orig-dup"))
+        da.log.persist(before, da.state, {})
+        view = await _read_stream(port, "drive-a")
+        row, q_row = view["decisions"][dec_id], next(q for q in view["queue"] if q["id"] == dec_id)
+        code, item_raw = await http_get(port, f"/api/item/{dec_id}?drive=drive-a", {"X-CCU-Token": ch.token})
+        assert code == 200 and row["options"] == q_row["options"] == json.loads(item_raw)["options"]
+        first_opt, second_opt = row["options"]
+        assert first_opt["label"] == second_opt["label"] == "Retry" and first_opt["id"] != second_opt["id"]
+        assert all(o["id"] not in ("Retry", "0", "1") for o in (first_opt, second_opt))
+
+        # Browser reorders displayed options; pick the original second same-label option.
+        chosen = list(reversed(row["options"]))[0]
+        assert chosen["id"] == second_opt["id"]
+        req = {"drive": "drive-a", "id": dec_id, "option_id": chosen["id"], "revision": row["revision"], "request_id": "ans-dup-1"}
+        code, raw = await http_post(port, "/api/answers", req, ch.token)
+        assert code == 200
+        ans_seq = da.state[dec_id].answer_seq
+        expected_receipt = {"saved": True, "private": True, "receipt": ans_seq, "option_id": second_opt["id"], "label": "Retry"}
+        assert json.loads(raw) == expected_receipt
+        ev = next(e for e in da.log.events() if e.kind == "decision.answered" and e.subject == dec_id)
+        assert ev.data["option_id"] == second_opt["id"] and ev.data["answer"] == "Retry"
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        expected_delivery = {"drive": da_ask, "run": run_a, "request_id": "q-orig-dup", "decision": dec_id, "answer": "Retry", "answer_seq": ans_seq, "option_id": second_opt["id"]}
+        assert delivered == [expected_delivery]
+    finally:
+        await shutdown(st, dr, ch, srv)
+
+    st, dr, ch, srv, port = await boot()
+    try:
+        dr.started()
+        [d.resume() for d in dr.daemons.values()]
+        da = dr.daemons["drive-a"]
+        code_retry, raw_retry = await http_post(port, "/api/answers", req, ch.token)
+        assert code_retry == 200 and json.loads(raw_retry) == expected_receipt
+        assert (await http_post(port, "/api/answers", req | {"option_id": first_opt["id"]}, ch.token))[0] == 409
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert delivered == [expected_delivery]
     finally:
         await shutdown(st, dr, ch, srv)
 
@@ -658,17 +709,23 @@ async def test_approval_stays_head_bound_and_refused_on_api_answers(tmp_path: Pa
     try:
         da, _, da_ask, _ = _seed_two_drives(dr)
         head = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-        app_id = f"o/r#1@{head[:7]}"
+        app_id, pq_id = f"o/r#1@{head[:7]}", f"o/r#1@{head[:7]}.past"
         change = Change(id="o/r#1", wait=OWNER, repo="o/r", number=1, ask=da_ask, lane="lane-a", head=head, active=100.0, read=head, title="Fix bug", approval=app_id)
         app_doc = {"title": "", "blocks": [{"kind": "change", "change": "o/r#1"}, {"kind": "options", "options": [{"label": "Merge"}, {"label": "Hold"}]}]}
+        pq_doc = {"title": "Merge past the queue?", "blocks": [{"kind": "change", "change": "o/r#1"}, {"kind": "options", "options": [{"label": "Merge past the queue"}, {"label": "Keep it in the queue"}]}]}
         approval = Approval(id=app_id, wait=OWNER, ask=da_ask, lane="lane-a", doc=app_doc, change="o/r#1")
-        da.state = da.state.put(change, approval)
+        pq = PastQueue(id=pq_id, wait=OWNER, ask=da_ask, lane="lane-a", doc=pq_doc, change="o/r#1", head=head)
+        da.state = da.state.put(change, approval, pq)
         view = await _read_stream(port, "drive-a")
-        row = view["decisions"][app_id]
-        merge_id = next(o["id"] for o in row["options"] if o["label"] == "Merge")
-
-        assert (await http_post(port, "/api/answers", {"drive": "drive-a", "id": app_id, "option_id": merge_id, "revision": row["revision"], "request_id": "app-1"}, ch.token))[0] == 400
-        assert da.state[app_id].open and [e for e in da.log.events() if e.kind == "decision.answered"] == []
+        for sid, labels in ((app_id, ["Merge", "Hold"]), (pq_id, ["Merge past the queue", "Keep it in the queue"])):
+            row, q_row = view["decisions"][sid], next(q for q in view["queue"] if q["id"] == sid)
+            code, item_raw = await http_get(port, f"/api/item/{quote(sid, safe='')}?drive=drive-a", {"X-CCU-Token": ch.token})
+            assert code == 200
+            item_row = json.loads(item_raw)
+            for proj in (row, q_row, item_row):
+                assert proj["options"] == labels and "revision" not in proj
+            assert (await http_post(port, "/api/answers", {"drive": "drive-a", "id": sid, "option_id": "opt-any", "revision": "rev-any", "request_id": f"req-{sid}"}, ch.token))[0] == 400
+        assert da.state[app_id].open and da.state[pq_id].open and [e for e in da.log.events() if e.kind == "decision.answered"] == []
         assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{app_id}", "value": "Merge", "head": "0" * 40}, ch.token))[0] == 409
         assert da.state[app_id].open
         assert (await http_post(port, "/act", {"drive": "drive-a", "action": f"answer:{app_id}", "value": "Merge", "head": head}, ch.token))[0] == 200

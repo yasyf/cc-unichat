@@ -6,7 +6,7 @@ import re
 import secrets
 import ssl
 import zlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -142,12 +142,16 @@ def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[st
     return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
 
 
-def option_id(decision_id: str, label: str) -> str:
-    return f"opt-{digest([decision_id, label])[:16]}"
+def option_id(decision_id: str, option: str | Mapping[str, Any], occurrence: int = 0) -> str:
+    return f"opt-{digest([decision_id, option, occurrence])[:16]}"
 
 
 def decision_options(d: Decision) -> list[dict[str, str]]:
-    return [{"id": option_id(d.id, label), "label": label} for label in pages.option_labels(d)]
+    seen, out = Counter[str](), []
+    for o in (o for b in d.doc.get("blocks", ()) for o in b.get("options", ())):
+        out.append({"id": option_id(d.id, o, seen[k := digest(o)]), "label": o["label"]})
+        seen[k] += 1
+    return out
 
 
 def decision_revision(d: Decision) -> str:
@@ -162,8 +166,7 @@ def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Seque
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
-    opts = {"options": decision_options(d), "revision": decision_revision(d)} if isolated else {"options": pages.option_labels(d)}
-    return row | closed | opts
+    return row | closed | ({"options": decision_options(d), "revision": decision_revision(d)} if isolated and not isinstance(d, Approval | PastQueue) else {"options": pages.option_labels(d)})
 
 
 def replaced(state: State, id: str, log: Log | None) -> str:
@@ -428,7 +431,7 @@ def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: b
     project = project_name(state, ask, names) if ask else names.get(decision.lane)
     out |= {"project": project, "change": change.id if change else None}
     out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
-    out |= {"options": decision_options(decision), "revision": decision_revision(decision)} if isolated else {"options": pages.option_labels(decision)}
+    out |= {"options": decision_options(decision), "revision": decision_revision(decision)} if isolated and not isinstance(decision, Approval | PastQueue) else {"options": pages.option_labels(decision)}
     if busy:
         return out | {"why": "Being answered: it ranks lower until the reply comes back"}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []
@@ -787,20 +790,18 @@ class Web:
         dm.flush()
         dm.drain()
         dec_id, opt_id, rev, req_id = body["id"], body["option_id"], body["revision"], body["request_id"]
+        dec = dm.state.subjects.get(dec_id)
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
-            dec = dm.state.subjects.get(dec_id)
             ok = (sub_p, dp.get("option_id"), dp.get("revision")) == (dec_id, opt_id, rev) and isinstance(dec, Decision) and dec.answer_seq == seq_p and dec.answer is not None
             return out(200, {"saved": True, "private": True, "receipt": seq_p, "option_id": opt_id, "label": dec.answer}) if ok else out(409, {"error": "request_id already used for a different answer"})
-        dec = dm.state.subjects.get(dec_id)
         if isinstance(dec, Approval | PastQueue):
             return out(400, {"error": "approvals require the head-bound approval path"})
         if not isinstance(dec, Decision) or not dec.open or pages.rejected(dm.state, dec) or decision_revision(dec) != rev:
             return out(409, {"error": STALE})
         if (label := {o["id"]: o["label"] for o in decision_options(dec)}.get(opt_id)) is None:
             return out(409, {"error": f"unknown option_id {opt_id}"})
-        data = {"answer": label, "source": "web", "option_id": opt_id, "revision": rev, "request_id": req_id}
-        committed = dm.submit("decision.answered", dec_id, data)[dec_id]
+        committed = dm.submit("decision.answered", dec_id, {"answer": label, "source": "web", "option_id": opt_id, "revision": rev, "request_id": req_id})[dec_id]
         if committed.answer is None or committed.answer_seq is None:
             return out(409, {"error": STALE})
         return out(200, {"saved": True, "private": True, "receipt": committed.answer_seq, "option_id": opt_id, "label": committed.answer})

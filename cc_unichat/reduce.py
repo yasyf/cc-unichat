@@ -1128,10 +1128,10 @@ def decided(state: State, event: Event) -> Result:
         state = state.put(replace(ask, wait=None)) if ask.open else state
     state, effects = settle(state, decision.lane, event)
     if not undo and decision.run and decision.request_id and decision.ask:
-        drv = drive_of(state.subjects, decision.id)
+        drv, opt = drive_of(state.subjects, decision.id), event.data.get("option_id")
         effects.append(Effect("deliver_answer", {
             "drive": drv.id if drv else decision.ask, "run": decision.run, "request_id": decision.request_id,
-            "decision": decision.id, "answer": answer, "answer_seq": seq,
+            "decision": decision.id, "answer": answer, "answer_seq": seq, **({"option_id": opt} if isinstance(opt, str) and opt else {}),
         }))
     return state, [*drawn, *woken, *effects, *asks]
 
