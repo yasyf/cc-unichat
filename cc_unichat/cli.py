@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import fcntl
 import functools
 import itertools
 import json
@@ -17,7 +18,6 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
 from pathlib import Path
 from typing import IO, Any
 
@@ -30,7 +30,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import Log, StateError, WriterLock
+from .log import Log, StateError
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
@@ -46,6 +46,7 @@ DEFAULT_VERBS = (
 )
 MCP_VERBS = (*DEFAULT_VERBS, "steer")
 CALL_CTX: contextvars.ContextVar[Any] = contextvars.ContextVar("ccu_call_ctx", default=None)
+LOCK: Path | None = None
 
 
 def call_env() -> Mapping[str, str]:
@@ -211,12 +212,11 @@ def daemon(check: bool) -> None:
         asyncio.run(check_startup())
         caps = [int(n) for r in changes.REPOS.values() for n in dict(r.config.get("caps") or {}).values()]
         return click.echo(f"ccu would follow {sorted(cci.drives())} with repo caps {caps}")
+    click.echo(config.described(), err=True)
+    asyncio.run(remember_secrets())
+    click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)
     try:
-        with WriterLock("daemon") as lock:
-            click.echo(config.described(), err=True)
-            asyncio.run(remember_secrets())
-            click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)
-            asyncio.run(serve(lock=lock))
+        asyncio.run(serve())
     except StateError as error:
         raise click.ClickException(str(error)) from None
 
@@ -228,8 +228,16 @@ async def install_ui(daemon: Daemon) -> None:
         daemon.submit("effect.failed", "ui.install", {"kind": "ui.install", "error": repr(error)})
 
 
-async def serve(*, lock: WriterLock | None = None) -> None:
-    with WriterLock("daemon") if lock is None else nullcontext(lock):
+async def serve() -> None:
+    lock = Path(os.environ.get("CCU_LOG_LOCK") or LOCK or Path.home() / ".local/state/cc-unichat/log.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StateError(f"log writer lock {lock} is held; stop the active writer first") from None
+        os.ftruncate(fd, 0)
         await changes.load(HOME / "config.toml")
         config = tomllib.loads((HOME / "config.toml").read_text())
         table = dict(EXECUTORS)
@@ -261,6 +269,8 @@ async def serve(*, lock: WriterLock | None = None) -> None:
             await asyncio.gather(pre, return_exceptions=True)
             await WATCHER.close()
             running.log.db.close()
+    finally:
+        os.close(fd)
 
 
 @main.command()
