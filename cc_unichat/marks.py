@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
-
 from . import slack
 from .effects import Outcome, executor
 from .hosts import seq
 from .model import Ask, Decision, Effect, Event, Post, Run, State, Task
 from .pages import short
 from .reduce import AFTER, HANDLERS, Result
-
-WORKING = "Working on: "
-STATUS_CHARS = 50
 
 
 def mark(state: State, ask: Ask | None) -> str | None:
@@ -30,14 +25,13 @@ def note(state: State, ask: Ask | None) -> str:
     if ask is None or ask.deleted or not ask.open:
         return ""
     if work := [t for t in state.of(Task) if t.ask == ask.id and t.open and live(state, t.wait.until)]:
-        if not (title := max(work, key=lambda t: seq(t.id)).title):
-            return "Working on it"
-        return f"{WORKING}{short(title, STATUS_CHARS - len(WORKING))}"
+        title = max(work, key=lambda t: seq(t.id)).title
+        return f"Working on: {short(title, 50 - len('Working on: '))}" if title else "Working on it"
     own = [r for r in live(state, ask.wait.until) if ask.id in (r.asks if r.role == "owner" else (r.about,))]
     return "Reading your message" if own else ""
 
 
-def live(state: State, ids: Iterable[str]) -> list[Run]:
+def live(state: State, ids: frozenset[str]) -> list[Run]:
     return [r for i in ids if isinstance(r := state.subjects.get(i), Run) and r.open]
 
 
