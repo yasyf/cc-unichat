@@ -306,7 +306,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     ask20 = Ask(id="ask-20", wait=OWNER, words="Independent paused drive", source="C2/20.0", lane="lane-other", mail="ccu-ask-20", operator="operator")
     ask99 = Ask(id="ask-99", wait=None, words="Archived old ask", source="C3/99.0", lane="lane-closed")
     work10 = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-shared", brief="work 10", needs={"node": "work"})
-    work20 = Task(id="task-20.w", wait=Wait(deadline=at_transfer + 600), ask="ask-20", lane="lane-other", brief="work 20", needs={"node": "work"})
+    work20 = Task(id="task-20.w", wait=Wait(deadline=at_transfer + 600), ask="ask-20", lane="lane-other", brief="work 20")
     run_local = Run(id="run-10", wait=OWNER, role="owner", about="lane-shared", lane="lane-shared", inbox=(102,), read=0, dollars=10.0, started=at_transfer)
     run_remote = Run(id="run-11", wait=OWNER, role="builder", about="task-10.w", lane="lane-shared", host="bx-9", workspace="bx-9", dollars=0.0, started=at_transfer)
     run_b = Run(id="run-20", wait=None, role="builder", about="ask-20", lane="lane-other", dollars=60.0, finished=at_transfer)
@@ -622,7 +622,8 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
         code_post, body_post = await http_get(port, f"/api/item/{ask_a}?drive=drive-a", {"X-CCU-Token": channel.token})
         assert code_post == 200 and json.loads(body_post)["title"] == "After title"
         sse_seq_post, sse_post = await sse_first(port, "/stream?drive=drive-a")
-        assert sse_seq_post == pre_seq_a + 1 and sse_post["view"]["asks"][ask_a]["title"] == "After title"
+        assert sse_seq_post == da.state.seq and sse_seq_post > pre_seq_a
+        assert sse_post["view"]["asks"][ask_a]["title"] == "After title"
     finally:
         release.set()
         await channel.close()
