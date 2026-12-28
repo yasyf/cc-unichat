@@ -41,7 +41,7 @@ SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
+RENEW, RENEW_TIMEOUT, KEEP_TTL = PROFILES["hosts"]["renew_before"], 120.0, "15m"
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 STEERING: dict[str, asyncio.Lock] = {}
@@ -1126,7 +1126,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     role, profile = data["role"], PROFILES["role"][data["role"]]
     read = len(cur.inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
-    found: tuple[str, dict[str, Any]] | None = None
+    found: dict[str, Any] | None = None
     try:
         sub = state.subjects.get(data["about"])
         effort = (sub.effort if isinstance(sub, Task) else None) or profile["effort"]
@@ -1159,8 +1159,12 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
         )
         root = not (bound and bound.parent)
-        found = await kept(state, data["about"]) if sprite and not head and not fresh else None
-        resume = found["session"] if found and not found["step"] else resume
+        if sprite and not head and not fresh:
+            found = await kept(state, data["about"], resume_pi=is_pi and resuming)
+        if found and not found["step"]:
+            resume = found["session"]
+        elif is_pi and head.get("kept") and head.get("session"):
+            resume = head["session"]
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(
             role, resume, not sprite, picked, rules, root=root, fork=fork, effort=effort, task_model=task_model
@@ -1174,6 +1178,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head |= {"step": found["step"] or step} | ({"driver": pi.DRIVER} if is_pi else {})
+            head |= {"session": resume} if is_pi and resume else {}
         elif not head:
             head = await claim_box(step, **({"driver": pi.DRIVER} if is_pi else {}))
         if not gate.exists():
@@ -1228,14 +1233,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
-        if "workspace" in head and head["workspace"] not in ws:
+        if "workspace" in head and not head.get("kept") and head["workspace"] not in ws:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
-        outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
+        outcome = "lost" if found or head.get("kept") or head.get("workspace") in ws else "unstarted"
         held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    extra |= {"driver": pi.DRIVER} if is_pi else {}
+    extra |= ({"driver": pi.DRIVER} if is_pi else {}) | ({"session": resume} if is_pi and resume else {})
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
@@ -1489,23 +1494,76 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
     return (kind, detail) if kind in ("running", "ended") else ("unknown", detail or "unknown")
 
 
-async def kept(state: State, about: str) -> dict[str, Any] | None:
+def keep_box(state: State, r: Subject | None) -> bool:
+    if not (isinstance(r, Run) and r.driver == pi.DRIVER and r.outcome in ("ok", "failed") and r.session):
+        return False
+    if reduce.lane_stopped(state, reduce.lane_of_run(state, r)):
+        return False
+    if not PROFILES["role"].get(r.role, {}).get("resume", True):
+        return False
+    return not (isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review")
+
+
+def prior_pi(state: State, about: str) -> Run | None:
+    if not isinstance(task := state.subjects.get(about), Task):
+        return None
+    pool = [
+        r
+        for r in state.of(Run)
+        if r.driver == pi.DRIVER
+        and r.finished is not None
+        and r.host
+        and r.workspace
+        and r.session
+        and r.released is not True
+        and r.outcome in ("ok", "failed")
+        and not reduce.workspace_held(state, r.workspace)
+    ]
+
+    def pick(runs: Sequence[Run]) -> Run | None:
+        return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+
+    if same := pick([r for r in pool if r.about == task.id]):
+        return same
+    if not pool or task.needs.get("node") is not None:
+        return None
+    after = {
+        *task.after,
+        *(w for d in task.after if isinstance(dt := state.subjects.get(d), Task) and (w := dt.needs.get("work"))),
+    }
+    matched = [
+        (r, pt)
+        for r in pool
+        if isinstance(pt := state.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
+    ]
+    if dep := pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"]):
+        return dep
+    return pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+
+
+async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str, Any] | None:
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream and last.released is not True):
-        return None
-    with suppress(Exception):
-        if not any(w.get("name") == last.workspace for w in await box_workspaces()):
+    if last and last.outcome == "lost" and last.host and last.stream and last.released is not True:
+        with suppress(Exception):
+            if not any(w.get("name") == last.workspace for w in await box_workspaces()):
+                return None
+        if not (step := header(stream := Path(last.stream))[0].get("step")):
             return None
-    if not (step := header(stream := Path(last.stream))[0].get("step")):
+        at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
+        if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
+            return at
+        evs = (parse_json(line) for line in stream.read_bytes().splitlines())
+        sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
+        session = next((s for s in sids if isinstance(s, str) and s), None) or last.session
+        return at | {"step": None, "session": session}
+    if not resume_pi or (prior := prior_pi(state, about)) is None:
         return None
-    at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
-    if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
-        return at
-    evs = (parse_json(line) for line in stream.read_bytes().splitlines())
-    sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
-    session = next((s for s in sids if isinstance(s, str) and s), None)
-    return at | {"step": None, "session": session}
+    try:
+        await output(*remote("resume", prior.host))
+    except RuntimeError:
+        return None
+    return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session}
 
 
 class Host:
@@ -1529,7 +1587,9 @@ class Host:
             with suppress(ProcessLookupError):
                 os.killpg(run.pid, signal.SIGTERM)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
+    async def release(
+        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
+    ) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
 
 
@@ -1598,16 +1658,21 @@ class BoxHost(Host):
         task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
         return await asyncio.shield(task)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
+    async def release(
+        self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
+    ) -> dict[str, Any]:
         workspace = head.get("workspace")
-        shared = reduce.workspace_held(state, workspace)
+        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and keep_box(state, run)
         if workspace and not shared:
+            verb = ("extend", workspace, "--by", KEEP_TTL) if keep else ("destroy", workspace)
             try:
-                await output(*remote("destroy", workspace))
+                await output(*remote(*verb))
             except RuntimeError:
                 if any(w["name"] == workspace for w in await box_workspaces()):
                     raise
-        return {"host": head.get("host"), "workspace": workspace} | ({"shared": True} if shared else {})
+                keep = False
+        flag = {"shared": True} if shared else {"kept": True} if keep else {}
+        return {"host": head.get("host"), "workspace": workspace} | flag
 
 
 class PiHost(Host):
@@ -1768,7 +1833,9 @@ async def appended(
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
     stream, head = (p := Path(effect.data["stream"])), header(p)[0]
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
+    rid = effect.data["release"].removeprefix("release-")
+    ended = sub if isinstance(sub := state.subjects.get(rid), Run) else None
+    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state, run=ended)
 
 
 def read_pid(path: Path) -> int | None:
