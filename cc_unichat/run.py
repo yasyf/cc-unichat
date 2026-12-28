@@ -182,18 +182,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     fresh, after, told, slim = [], 0.0, [], []
     if not is_task:
         asks = state.linked("lane_ask", lane) if lane else [a.id for a in state.live(Ask) if a.lane is None]
-        tids = {tid for aid in asks for tid in state.linked("of_ask", aid) if tid not in seen}
-        all_tasks = [t for tid in sorted(tids, key=order) if isinstance(t := state[tid], Task)]
-        r_lane = (state[i] for i in sorted(state.linked("run_of", lane), key=order)) if lane else ()
-        owners = [r for r in r_lane if r.role == "owner" and r.outcome == "ok"]
-        last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
+        last = state[next(iter(ol))] if lane and (ol := state.linked("owner_last", lane)) else None
         after = (last.started or 0.0) if last else 0.0
-        live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
-        fids = {rid for tid in live_tasks for rid in state.linked("run_of", tid)}
-        fresh = [r for rid in sorted(fids, key=order) if (r := state[rid]).role != "judge" and r.finished is not None]
-        unseen = {r.about for r in fresh if last is None or r.finished > after}
-        tasks = [t for t in all_tasks if t.open or t.id in unseen]
-        rids = {rid for t in tasks if t.open for rid in state.linked("run_of", t.id)}
+        fids = {rid for aid in asks for rid in state.linked("unseen_run", aid) if state[rid].about not in seen}
+        fresh = [state[rid] for rid in sorted(fids, key=order)]
+        open_tids = {tid for aid in asks for tid in state.linked("ask", aid) if tid not in seen}
+        tasks = [state[tid] for tid in sorted(open_tids | {r.about for r in fresh}, key=order)]
+        rids = {rid for tid in open_tids for rid in state.linked("run_of", tid)}
         runs = [r for rid in sorted(rids, key=order) if (r := state[rid]).role != "judge"]
         gens = hosts.generations(state, tasks)
         told = [

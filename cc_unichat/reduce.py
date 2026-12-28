@@ -515,9 +515,7 @@ def updates_for(state: State, ask: Ask) -> list[Post]:
 
 
 def told(state: State, ask: Ask) -> list[Post]:
-    tied = {ask.id, *(i for k in ("of_ask", "ask_parent", "lane_parent") for i in state.linked(k, ask.id))}
-    ids = {pid for t in tied for k in ("post_ok", "post_ret") for pid in state.linked(k, t)}
-    return [state[pid] for pid in sorted(ids, key=state.subjects.ordinal)]
+    return [state[pid] for pid in sorted(state.linked("post_told", ask.id), key=state.subjects.ordinal)]
 
 
 def unanswered(state: State, post: Post) -> list[Ask]:
