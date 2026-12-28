@@ -205,11 +205,10 @@ def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[st
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
-    prefix, rows = f"{project_of(ctx)}/", []
-    for r in sorted((r for r in state.of(Record) if r.commit and r.id.startswith(prefix)), key=lambda r: r.id):
-        line = f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
-        rows.append(line if len(line) <= 120 else f"{line[:119]}…")
-    return rows
+    prefix = f"{project_of(ctx)}/"
+    kept = (r for r in state.of(Record) if r.commit and r.id.startswith(prefix) and r.kind != "ruling")
+    out = (f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "") for r in kept)
+    return sorted(row if len(row) <= 120 else f"{row[:119]}…" for row in out)
 
 
 async def owner_words(ctx: str) -> dict[str, str]:

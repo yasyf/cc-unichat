@@ -2577,7 +2577,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         p_owner = json.loads(prompt(daemon.state, owner_eff.data, resumed=False).decode())
         rev_ev = next(e for e in p_owner["events"] if e["subject"] == r_draft_rev)
         assert rev_ev["work"] == {"task": draft, "run": r_draft1}
-        assert "result" not in rev_ev["data"]
+        assert rev_ev["data"]["result"] == _verdict(True, "c2", "concise card verified")
         chk_evs = [e for e in p_owner["events"] if e.get("task") == f"{draft}.check.valid"]
         assert chk_evs and all("work" not in e for e in chk_evs)
         assert {"task": draft, "run": r_draft1, "outcome": "ok"} in p_owner["projection"].get("returns", [])

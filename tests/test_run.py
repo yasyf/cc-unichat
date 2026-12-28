@@ -2365,8 +2365,61 @@ async def test_a_real_secret_command_recovers_without_leaking_its_value_or_block
 
 
 @pytest.mark.parametrize("role", COMMAND_ROLES)
-def test_every_role_reads_his_voice_rules_before_its_own_prompt(role: str) -> None:
-    assert rules_of(command(role, None, True)).startswith(prefix())
+def test_only_roles_that_write_to_the_owner_read_his_voice_guide(role: str) -> None:
+    rules = rules_of(command(role, None, True))
+    assert rules.startswith(prefix()) == (role in run.ROLES)
+    assert (run.config.text("voice/rules.md") in rules) == (role in (*run.ROLES, "operator", "research"))
+
+
+FIRST_PROMPT_BYTES = {"owner": 58200, "side": 32200, "operator": 16100, "research": 16600, "review": 10100}
+FIRST_PROMPT_BYTES |= {"builder": 10300, "implement": 10400, "rote": 8900, "find": 8900}
+
+
+def first_prompt_bytes(role: str) -> int:
+    at = {"ask": "ask-1", "lane": "lane-a"}
+    rulings = [Ruling(id=f"ruling-{i}", wait=None, words=f"Word {i}. " * 8, scope="lane-a", at=i) for i in range(30)]
+    prs = [
+        Change(id=f"o/{r}#{i}", wait=OWNER, repo=f"o/{r}", number=i, head="h", active=1.0, **at)
+        for i, r in enumerate("abababab")
+    ]
+    tasks = [
+        Task(id=f"task-{r}", wait=until(f"run-{r}"), role=r, brief="Do it. " * 20, repo="o/a", **at)
+        for r in COMMAND_ROLES
+    ]
+    runs = [Run(id=f"run-{t.role}", wait=Wait(deadline=9.0), role=t.role, about=t.id, lane="lane-a") for t in tasks]
+    budget = Budget(id=BUDGET, wait=None, ceilings={"0": 1.0, "1": 1.0, "2": 1.0}, meta=0.15, zone="UTC")
+    lane = Lane(id="lane-a", wait=until("run-owner"), channel="C1", brief="Ship v2. " * 40)
+    ask = Ask(id="ask-1", wait=until("run-owner"), title="Ship v2", words="ship v2", source="C1/1", lane="lane-a")
+    state = State().put(budget, lane, ask, *rulings, *prs, *tasks, *runs)
+    about = {"owner": "lane-a", "side": "ask-1"}.get(role, f"task-{role}")
+    state = state.put(replace(state[f"run-{role}"], about=about))
+    repo = None if role in run.ROLES else "o/a"
+    rules = rules_of(command(role, None, True, repo=repo)).encode()
+    return len(rules) + len(prompt(state, {"run": f"run-{role}", "role": role, "about": about}))
+
+
+@pytest.mark.parametrize("role", COMMAND_ROLES)
+def test_each_roles_first_prompt_on_a_fixed_drive_stays_within_its_measured_size(
+    role: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(REPOS, "o/a", Repo("o/a", {"rules": "Merge on green. " * 60}))
+    monkeypatch.setitem(REPOS, "o/b", Repo("o/b", {"rules": "Tap to merge. " * 60}))
+    assert first_prompt_bytes(role) <= FIRST_PROMPT_BYTES[role]
+
+
+def test_the_prelude_hands_claude_only_the_body_even_when_it_reads_stdin_from_its_start(tmp_path: Path) -> None:
+    agent = tmp_path / "agent"
+    agent.write_text(
+        '#!/bin/sh\nfor a; do [ "${p:-}" != --append-system-prompt-file ] || cp "$a" "$0.system"; p=$a; done\n'
+        'cat /dev/stdin > "$0.stdin"\n'
+    )
+    agent.chmod(0o755)
+    lead, body = "Voice rules ✓\n".encode(), b'{"now": "Mon"}'
+    (feed := tmp_path / "feed").write_bytes(lead + body)
+    with feed.open("rb") as stdin:
+        subprocess.run([*PROFILES["session"]["prelude"], str(len(lead)), str(agent)], stdin=stdin, check=True)
+    assert (tmp_path / "agent.system").read_bytes() == lead
+    assert (tmp_path / "agent.stdin").read_bytes() == body
 
 
 def test_every_worker_role_gets_shared_secret_hygiene_guidance_without_altering_speaking_roles(
@@ -2444,14 +2497,15 @@ def test_a_side_chat_is_told_the_ask_its_say_answers(tmp_path: Path, monkeypatch
     assert (ask, state[ask].front, side["role"]) == ("ask-3", side["run"], "side")
 
 
-def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_task_reads_only_its_repos_rules_and_a_run_with_no_repo_reads_every_loaded_repos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"rules": "Land through the queue."}))
-    monkeypatch.setitem(REPOS, "o/s", Repo("o/s", {}))
+    monkeypatch.setitem(REPOS, "o/s", Repo("o/s", {"rules": "Tap to merge."}))
     for role in COMMAND_ROLES:
-        argv, lead = command(role, None, role != "builder")
-        prompt = rules_of((argv, lead))
-        assert prompt.count("Land through") == 1
-        assert prompt.endswith("\n\nLand through the queue.")
+        assert rules_of(command(role, None, role != "builder")).endswith("\n\nLand through the queue.\n\nTap to merge.")
+        own = rules_of(command(role, None, role != "builder", repo="o/s"))
+        assert own.endswith("\n\nTap to merge.") and "Land through" not in own
 
 
 def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_projection(
@@ -3252,7 +3306,7 @@ async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
     assert seen[0][0][-3:] == ["resume", "s-warm", "-"] and "projection" not in resumed
     assert resumed["changed"] == {"tasks": [{"id": "task-5", "role": "builder", "title": "work", "outcome": "ok"}]}
     [ended] = resumed["events"]
-    assert ended["data"] == {"outcome": "ok"}
+    assert ended["data"] == {"outcome": "ok", "result": "done"}
 
     now = time.time()
     warm_task = Task(
@@ -3639,6 +3693,9 @@ def test_cold_projection_with_pr_change_and_finished_tasks_stays_small() -> None
     task_proj = run.projection(state, "task-62")
     assert task_proj["subject"]["brief"] == "keep going" and task_proj["brief"] == brief
     assert all("brief" not in item for item in task_proj["lineage"] if item["id"] == "lane-a")
+    assert task_proj["open"] == [] and not {"tasks", "runs"} & task_proj.keys()
+    coding = run.projection(state.put(replace(open_task, repo="o/r")), "task-62")
+    assert coding["open"] == [pr_row] and not {"tasks", "runs"} & coding.keys()
 
 
 def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> None:
@@ -5169,7 +5226,7 @@ async def test_superseding_stale_brief_forces_fresh_wake_and_shows_correction_on
         log.db.close()
 
 
-def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_ccu_show(
+def test_task_return_prompt_names_run_and_task_ids_and_carries_the_finished_runs_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
@@ -5206,15 +5263,13 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
     resumed = json.loads(prompt(state, turn.data, resumed=True))
     [ended] = resumed["events"]
     assert ended["subject"] == "run-5" and ended["task"] == "task-5"
-    assert ended["data"] == {"outcome": "ok"}
+    assert ended["data"] == {"outcome": "ok", "result": long_result}
 
     cold = json.loads(prompt(state, turn.data, resumed=False))
     [cold_ended] = cold["events"]
     assert cold_ended["subject"] == "run-5" and cold_ended["task"] == "task-5"
-    assert cold_ended["data"] == {"outcome": "ok"}
+    assert cold_ended["data"] == {"outcome": "ok", "result": long_result}
     assert cold["projection"]["returns"] == [{"task": "task-5", "run": "run-5", "outcome": "ok"}]
-    assert long_result not in json.dumps(resumed) and long_result not in json.dumps(cold)
-    assert state["run-5"].result == long_result
 
     assert run.returned(state, Event(6, 0.0, "run.ended", "run-3", {"outcome": "ok"})) == {}
 

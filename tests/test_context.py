@@ -139,7 +139,7 @@ def test_context_put_assigns_monotonic_ids_without_collisions_and_preserves_name
     assert log.replay()["store-v2/RL002"] == state["store-v2/RL002"]
 
 
-def test_indexed_ruling_puts_a_ruling_and_projection_carries_rulings_and_index_rows(tmp_path: Path) -> None:
+def test_indexed_ruling_puts_a_ruling_the_projection_carries_once_beside_other_index_rows(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     state, _ = replay(
         log,
@@ -192,11 +192,10 @@ def test_indexed_ruling_puts_a_ruling_and_projection_carries_rulings_and_index_r
         "the owner's chat, Jan 2 09:00 UTC",
     )
     proj = run.projection(state, "lane-store")
-    assert [r["words"] for r in proj["rulings"]] == ["Keep the parser pure with zero side effects."]
-    assert proj["context"] == [
-        "store-v2/CH01 [chunk open] Lexer core cites:RQ001,RL001",
-        "store-v2/RL001 [ruling ruled] Keep the parser pure cites:RQ001",
+    assert proj["rulings"] == [
+        {"id": "ruling-store-v2/RL001", "words": "Keep the parser pure with zero side effects.", "scope": "lane-store"}
     ]
+    assert proj["context"] == ["store-v2/CH01 [chunk open] Lexer core cites:RQ001,RL001"]
     assert all(len(line) <= 120 for line in proj["context"])
 
 
