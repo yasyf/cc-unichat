@@ -1235,7 +1235,7 @@ def test_titled_handoff_selects_in_title_order_and_stops_at_first_stale(monkeypa
         stale=True,
     )
     assert [e.data["about"] for e in ev if e.kind == "title"] == ["task-2"]
-    assert checked == ["task-3", "task-2"]
+    assert checked == ["task-2"]
 
 
 async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in_outbox(tmp_path: Path) -> None:
@@ -1874,3 +1874,182 @@ def test_titling_bound_across_drives_and_old_snapshots_without_history_walk(
     assert detached.changed(after4) == ["task-105"]
     _, effs5 = judge.titling(after4, detached, Event(105, 6.0, "task", extra.id, {}), [])
     assert [e.data["about"] for e in effs5] == ["task-105"]
+
+
+def test_titling_skips_old_digest_usable_titles_and_preserves_order_seen_and_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items: list[Any] = [Lane(id="lane-a", wait=OWNER, channel="web/lane-a")]
+    for i in range(1, 301):
+        d = "old" if i % 2 else ("older" if i % 3 == 0 else None)
+        if i % 3 == 0:
+            res = f"Finished implementing and verifying work item {i} cleanly."
+            items.append(
+                Run(
+                    id=f"run-{i}",
+                    wait=None,
+                    role="builder",
+                    about="task-1",
+                    lane="lane-a",
+                    outcome="ok",
+                    result=res,
+                    title=f"Verified work item {i}",
+                    title_digest=d,
+                )
+            )
+        elif i % 3 == 1:
+            items.append(
+                Task(
+                    id=f"task-{i}",
+                    wait=None,
+                    ask="ask-1",
+                    lane="lane-a",
+                    brief=f"Work item {i}",
+                    outcome="ok",
+                    title=f"Done work item {i}",
+                    title_digest=d,
+                )
+            )
+        else:
+            items.append(
+                Ask(
+                    id=f"ask-{i}",
+                    wait=None,
+                    words=f"Please check request item {i}",
+                    source=f"web/{i}",
+                    lane="lane-a",
+                    title=f"Check request item {i}",
+                    title_digest=d,
+                )
+            )
+    items += [
+        Ask(
+            id="ask-901",
+            wait=OWNER,
+            words="Please inspect upload retries",
+            source="web/901",
+            lane="lane-a",
+            title="Inspect upload retries",
+            title_digest="old",
+        ),
+        Ask(
+            id="ask-902",
+            wait=None,
+            words="Fix upload retry",
+            source="web/902",
+            lane="lane-a",
+            title="Fix upload retry",
+            title_digest="old",
+        ),
+        Task(
+            id="task-903",
+            wait=None,
+            ask="ask-1",
+            lane="lane-a",
+            brief="Check missing title",
+            outcome="ok",
+            title_digest="old",
+        ),
+        Task(
+            id="task-904",
+            wait=None,
+            ask="ask-1",
+            lane="lane-a",
+            brief="Check bad task title",
+            outcome="ok",
+            title="Title Case Bad Heading",
+            title_digest="old",
+        ),
+        Run(
+            id="run-905",
+            wait=None,
+            role="builder",
+            about="task-1",
+            lane="lane-a",
+            outcome="ok",
+            result="Finished implementing and verifying the stale run cleanly.",
+            title="Title Case Run Heading",
+            title_digest="older",
+        ),
+        Task(
+            id="task-906",
+            wait=None,
+            ask="ask-1",
+            lane="lane-a",
+            brief="Retry bad title",
+            outcome="ok",
+            title="Title Case Retry Heading",
+            title_digest=judge.TITLE_DIGEST,
+        ),
+        Task(
+            id="task-907",
+            wait=None,
+            ask="ask-1",
+            lane="lane-a",
+            brief="Seen bad title",
+            outcome="ok",
+            title="Title Case Seen Heading",
+            title_digest="old",
+        ),
+    ]
+    state = replace(State().put(*items), seq=1000)
+
+    checked: list[str] = []
+    real_stale = judge.stale_title
+    monkeypatch.setattr(State, "of", lambda *_: pytest.fail("unrelated history traversed"))
+    monkeypatch.setattr(judge, "stale_title", lambda s, st: checked.append(s.id) or real_stale(s, st))
+
+    s1, eff1 = judge.titling(
+        state, state, Event(1001, 1.0, "daemon.started", "daemon", {"titling": ["task-907"], "retitling": 6}), []
+    )
+    assert [e.data["about"] for e in eff1] == ["run-905", "task-904"] and all(e.data.get("stale") for e in eff1)
+    assert set(checked) == {"ask-901", "ask-902", "task-903", "task-904", "run-905", "task-907"}
+    assert [s1[i].title_digest for i in ("task-907", "run-905", "task-904")] == [judge.TITLE_DIGEST] * 3
+    assert [s1[i].title_digest for i in ("task-903", "ask-902", "ask-901")] == ["old"] * 3
+
+    checked.clear()
+    ev2 = Event(
+        1002,
+        2.0,
+        "titled",
+        "run-905",
+        {
+            "title": "Verified the stale run",
+            "text": s1["run-905"].result,
+            "digest": judge.TITLE_DIGEST,
+            "stale": True,
+            "titling": ["task-903"],
+        },
+    )
+    s2, eff2 = judge.titling(s1, judge.titled(s1, ev2)[0], ev2, [])
+    assert [e.data["about"] for e in eff2] == ["ask-902"] and checked == ["ask-902"]
+    assert s2["ask-902"].title_digest == judge.TITLE_DIGEST
+
+    checked.clear()
+    s3, eff3 = judge.titling(
+        s2, s2, Event(1003, 3.0, "daemon.started", "daemon", {"titling": ["task-904", "ask-902"]}), []
+    )
+    assert [e.data["about"] for e in eff3] == ["task-903", "ask-901", "task-907", "task-906"]
+    assert set(checked) == {"task-903", "ask-901"}
+
+    checked.clear()
+    ev4 = Event(
+        1004,
+        4.0,
+        "titled",
+        "task-903",
+        {"title": "Fixed missing title", "text": "Check missing title", "digest": judge.TITLE_DIGEST, "stale": True},
+    )
+    s4, eff4 = judge.titling(s3, judge.titled(s3, ev4)[0], ev4, [])
+    assert eff4 == [] and checked == []
+
+    s5 = s4.put(replace(s4["ask-901"], wait=None), replace(s4["task-1"], title="Title Case Broken Later"))
+    checked.clear()
+    _, eff5 = judge.titling(s5, s5, Event(1005, 5.0, "titled", "task-903", {"stale": True}), [])
+    assert [e.data["about"] for e in eff5] == ["task-1"] and checked == ["task-1"]
+
+    monkeypatch.setattr(judge, "TITLE_DIGEST", "rotated-digest")
+    checked.clear()
+    _, eff6 = judge.titling(s5, s5, Event(1006, 6.0, "daemon.started", "daemon", {}), [])
+    assert [e.data["about"] for e in eff6] == ["task-907", "task-906", "task-904", "ask-902", "task-1"]
+    assert set(checked) == {"task-1", "ask-902", "task-904", "task-906", "task-907"}

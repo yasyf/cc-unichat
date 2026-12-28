@@ -41,11 +41,14 @@ def live_post(s: Subject | None) -> bool:
 def title_edges(s: Subject, text: str | None) -> set[tuple[str, str]]:
     if not text:
         return set()
-    d = s.title_digest or ""
-    out = {("title_digest", d)}
-    if s.title and not doc.usable_title(s.title, text):
-        out.add(("title_bad", d))
-    return out
+    d, bad = s.title_digest or "", not s.title or not doc.usable_title(s.title, text)
+    stale = (
+        bad
+        or (s.open and isinstance(s, Ask | Task))
+        or (isinstance(s, Ask) and s.title is not None and s.title.strip().lower() == text.strip().lower())
+    )
+    out = {("title_stale", d)} if stale else set()
+    return out | {("title_bad", d)} if s.title and bad else out
 
 
 class Stall(Exception):
@@ -569,12 +572,12 @@ def patch(
     for e in was - now:
         bucket = drop_id(links[e], id)
         links = links.set(e, bucket)
-        if bucket is None and e[0] == "title_digest":
+        if bucket is None and e[0] == "title_stale":
             digests = digests - {e[1]}
     for e in now - was:
         prev = links.get(e)
         links = links.set(e, add_id(prev, id))
-        if prev is None and e[0] == "title_digest":
+        if prev is None and e[0] == "title_stale":
             digests = digests | {e[1]}
     return links, digests
 
@@ -610,7 +613,7 @@ class Subjects(Ordered[str, Subject]):
                     ties[e].add(id)
         self.active = Ordered((id, s) for id, s in pairs if s.working)
         self.links = Ordered((e, packed(ids)) for e, ids in ties.items())
-        self.digests = frozenset(k[1] for k in ties if k[0] == "title_digest")
+        self.digests = frozenset(k[1] for k in ties if k[0] == "title_stale")
 
     def set(self, id: str, s: Subject | None) -> Subjects:
         if (old := self.get(id)) is s:
