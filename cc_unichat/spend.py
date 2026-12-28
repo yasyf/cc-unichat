@@ -227,14 +227,14 @@ def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tupl
         if len(locals) >= l_cap:
             return "local", until(*locals)
         if slots and slots.blocked("local", len(locals), l_cap, owner_only=owner_only):
-            return "local", until(*locals) if locals else Wait()
+            return "local", until(*locals) if locals else until("slots")
     if capped(run.role) and isinstance(task, Task):
         occ = host.occupancy(state, active, exclude=run.id)
         held, cap = host.running(state, task, occ=occ)
         if len(held) >= cap:
             return "host", until(*held)
         if run.role == JOB and slots and slots.blocked("job", len(occ.get(None, ())), slots.cap("job", cap)):
-            return "host", until(*held) if held else Wait()
+            return "host", until(*held) if held else until("slots")
     if host.boxed(run) and isinstance(h := state.subjects.get(host.HOLD_BOX), model.Hold) and h.open:
         return host.HOLD_BOX, until(host.HOLD_BOX)
     return None

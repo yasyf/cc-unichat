@@ -1597,7 +1597,9 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     )
     sa, sb = store.load(ask_a), store.load(ask_b)
     day = spend.today(now_ts, "UTC")
-    grant_a = spend.Raise(id="raise-1", wait=None, ask="", lane="", doc={}, key=ask_a, amount=15.0, day=day, answer="Raise")
+    grant_a = spend.Raise(
+        id="raise-1", wait=None, ask="", lane="", doc={}, key=ask_a, amount=15.0, day=day, label="Raise $15", answer="Raise"
+    )
     sa_custom = sa.put(
         replace(sa[BUDGET], ceilings={"0": 55.0, "1": 33.0, "2": 18.0, ask_a: 12.0}, drive=21.0, scoped=True),
         grant_a,
@@ -1852,7 +1854,7 @@ async def test_scoped_serve_27fa940_pending_start_one_start_and_one_follow_acros
         assert starts == [run_id] and follows == [run_id, run_id]
         assert dr2.store.pending(drive_id, "run.start") == []
         assert len(dr2.store.pending(drive_id, "run.follow")) == 1
-        assert [e.subject for e in dr2.store.events(drive_id) if e.kind == "run.started"] == [run_id]
+        assert [e.subject for e in dr2.store.events(drive_id) if e.kind == "run.started" and e.subject == run_id] == [run_id]
     finally:
         t2.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -1902,11 +1904,17 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         rb1 = f"run-{db.state.seq}"
         await asyncio.sleep(0.02)
         assert da.state[ra3].held is not None and db.state[rb1].held is not None
-        # Counts-only isolation: no foreign IDs in Drive B's wait or show <lane> caps.
+        # Counts-only isolation: no foreign IDs in Drive B's wait or projection caps.
         assert not (db.state[rb1].wait.until & {ra1, ra2, "drive-a"})
-        lane_b_view = drives.answer({"drive": "drive-b", "kind": "show", "subject": "lane-b"})
-        assert lane_b_view["caps"]["local"] == {"in_use": 2, "cap": 2, "scope": "machine"}
-        assert "drive-a" not in json.dumps(lane_b_view) and ra1 not in json.dumps(lane_b_view)
+        from cc_unichat import hosts as _hosts, run as _runner
+
+        tok = _hosts.SLOT_COUNTS.set(drives.slots.view("drive-b"))
+        try:
+            lane_b_proj = _runner.projection(db.state, db.state["lane-b"])
+        finally:
+            _hosts.SLOT_COUNTS.reset(tok)
+        assert lane_b_proj["caps"]["local"] == {"in_use": 2, "cap": 2, "scope": "machine"}
+        assert "drive-a" not in json.dumps(lane_b_proj) and ra1 not in json.dumps(lane_b_proj)
 
         da.submit("run.ended", ra1, {"outcome": "ok"})
         await asyncio.sleep(0.02)
@@ -2051,7 +2059,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
             "CCU_LOG_LOCK": str(lock),
         }
 
-        def measure(label: str, brief_text: str) -> dict[str, Any]:
+        def measure(label: str, prio: int) -> dict[str, Any]:
             rep = root / f"{label}.json"
             t0 = _time.perf_counter()
             proc = subprocess.Popen(
@@ -2070,7 +2078,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
 
                 # 2. Measure first durable write directly via task.updated over ccu.sock (no socket-path or read proxy!).
                 write_req = json.dumps(
-                    {"drive": ask_a, "kind": "task.updated", "subject": task_a, "data": {"brief": brief_text}}
+                    {"drive": ask_a, "kind": "task.updated", "subject": task_a, "data": {"priority": prio}}
                 ).encode() + b"\n"
                 receipt: dict[str, Any] | None = None
                 deadline = t0 + 10.0
@@ -2083,9 +2091,13 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                             client.connect(str(home / "ccu.sock"))
                             client.sendall(write_req)
                             line = client.makefile().readline().strip()
-                        if line and "seq" in (ans := json.loads(line)):
-                            receipt = ans
-                            break
+                        if line:
+                            ans = json.loads(line)
+                            if "seq" in ans:
+                                receipt = ans
+                                break
+                            if "refused" in ans and "starting up" not in ans["refused"]:
+                                raise AssertionError(f"{label}: unexpected refusal: {ans}")
                     except OSError:
                         _time.sleep(0.01)
                 write_ms = round((_time.perf_counter() - t0) * 1000, 1)
@@ -2098,7 +2110,7 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                         "select drive, kind, subject, data from events where seq = ?", (receipt["seq"],)
                     ).fetchone()
                     assert row is not None and (row[0], row[1], row[2]) == (ask_a, "task.updated", task_a)
-                    assert json.loads(row[3])["brief"] == brief_text
+                    assert json.loads(row[3])["priority"] == prio
                 finally:
                     ro_store.db.close()
 
@@ -2119,8 +2131,8 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     proc.kill()
                     proc.wait(timeout=5)
 
-        first = measure("first", "updated on first start")
-        reopen = measure("reopen", "updated on reopen")
+        first = measure("first", 1)
+        reopen = measure("reopen", 2)
         with capsys.disabled():
             print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
         assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0

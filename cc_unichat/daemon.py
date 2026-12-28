@@ -651,13 +651,7 @@ class Daemon:
                     return short_change(asdict(found))
                 drv = reduce.drive_of(self.state.subjects, found.id) if isinstance(found, Lane) else None
                 box = {"mail": drv.mail, "operator": drv.operator or "operator"} if drv and drv.mail else {}
-                slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
-                try:
-                    facts = runner.ask_facts(self.state, found)
-                finally:
-                    if slot_tok is not None:
-                        hosts.SLOT_COUNTS.reset(slot_tok)
-                return asdict(found) | facts | box
+                return asdict(found) | runner.ask_facts(self.state, found) | box
             if subject:
                 return {"unknown": subject}
             if data.get("json"):
