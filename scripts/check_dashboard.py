@@ -3464,6 +3464,94 @@ def _run_trial_contrast_flow(browser, origin: str, store: SyntheticStore) -> Non
         ctx.close()
 
 
+def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """With dark system preference over light board, unselected outline option, range label and summary stay readable on opaque dark body."""
+    store.reset()
+    custom = {
+        "kind": "custom",
+        "title": "Adjust synthetic batch window",
+        "height": 180,
+        "code": (
+            "const { h, buttonVariants, mount } = window.kit.ui;"
+            "mount('#app', () => h('div', { style: { display: 'grid', gap: '8px' } },"
+            " h('div', { style: { display: 'flex', gap: '8px' } },"
+            "  h('button', { id: 'opt-selected', type: 'button', className: buttonVariants({ variant: 'default' }) }, 'Compact'),"
+            "  h('button', { id: 'opt-outline', type: 'button', className: buttonVariants({ variant: 'outline' }) }, 'Wide')),"
+            " h('label', { id: 'range-label', htmlFor: 'batch-range' }, 'Batch window: 40 ms ',"
+            "  h('span', { id: 'range-muted', className: 'text-muted-foreground' }, '(10-80 ms)')),"
+            " h('input', { id: 'batch-range', type: 'range', min: 10, max: 80, defaultValue: 40 }),"
+            " h('details', null, h('summary', { id: 'details-summary' }, 'Show timing assumptions'),"
+            "  h('p', null, 'Synthetic batch probe only.'))));"
+        ),
+    }
+    with store.lock:
+        store.items = {
+            "trial-dark-controls": {
+                "id": "trial-dark-controls", "name": "Trial dark controls", "waiting": 1, "active": True,
+                "state": "active", "position": 1, "counts": {}, "running": [], "spend": None,
+                "decisions": [{
+                    "id": "d-trial-dark-controls", "title": "Adjust synthetic batch window",
+                    "explanation": "", "reason": "", "tables": [], "consequences": {},
+                    "page_url": None, "since": 1700003100,
+                    "options": [_opt("opt-compact", "Compact"), _opt("opt-wide", "Wide")],
+                    "recommended": "Compact", "blocking": 1, "bundle": None,
+                    "revision": "rev-tdc-1", "blocks": [custom],
+                }],
+            }
+        }
+
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="dark", reduced_motion="reduce")
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+    page.goto(f"{origin}/", wait_until="load")
+    page.wait_for_function("() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'", timeout=5000)
+    parent_bg = page.locator(".decision-trial").evaluate("el => getComputedStyle(el).backgroundColor")
+    frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+    frame.locator("#opt-outline").wait_for(state="visible", timeout=5000)
+    metrics = frame.locator("body").evaluate(
+        """(body, parentBg) => {
+            const composite = (...layers) => {
+                const c = document.createElement("canvas"); c.width = c.height = 1;
+                const x = c.getContext("2d");
+                for (const col of layers) { x.fillStyle = col; x.fillRect(0, 0, 1, 1); }
+                return Array.from(x.getImageData(0, 0, 1, 1).data);
+            };
+            const lum = ([r, g, b]) => [r, g, b].reduce((acc, v, i) => {
+                const s = v / 255;
+                return acc + [0.2126, 0.7152, 0.0722][i] * (s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4);
+            }, 0);
+            const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+            const htmlBg = getComputedStyle(document.documentElement).backgroundColor;
+            const bodyBg = getComputedStyle(body).backgroundColor;
+            const parentRgb = composite("#ffffff", parentBg);
+            const canvasRgb = composite("#ffffff", parentBg, htmlBg, bodyBg);
+            const outline = getComputedStyle(document.getElementById("opt-outline"));
+            const outlineBgRgb = composite("#ffffff", parentBg, htmlBg, bodyBg, outline.backgroundColor);
+            const outlineFgRgb = composite("#ffffff", parentBg, htmlBg, bodyBg, outline.backgroundColor, outline.color);
+            const labelFgRgb = composite("#ffffff", parentBg, htmlBg, bodyBg, getComputedStyle(document.getElementById("range-label")).color);
+            const mutedFgRgb = composite("#ffffff", parentBg, htmlBg, bodyBg, getComputedStyle(document.getElementById("range-muted")).color);
+            const summaryFgRgb = composite("#ffffff", parentBg, htmlBg, bodyBg, getComputedStyle(document.getElementById("details-summary")).color);
+            return {
+                parentLum: lum(parentRgb),
+                canvasLum: lum(canvasRgb),
+                bodyAlpha: composite(bodyBg)[3],
+                colorScheme: getComputedStyle(document.documentElement).colorScheme,
+                outlineContrast: ratio(outlineFgRgb, outlineBgRgb),
+                rangeLabelContrast: ratio(labelFgRgb, canvasRgb),
+                rangeMutedContrast: ratio(mutedFgRgb, canvasRgb),
+                summaryContrast: ratio(summaryFgRgb, canvasRgb),
+            };
+        }""",
+        parent_bg,
+    )
+    assert metrics["parentLum"] > 0.85, metrics
+    assert metrics["bodyAlpha"] == 255 and metrics["canvasLum"] < 0.05 and "dark" in metrics["colorScheme"], metrics
+    assert metrics["outlineContrast"] >= 4.5 and metrics["rangeLabelContrast"] >= 4.5, metrics
+    assert metrics["rangeMutedContrast"] >= 4.5 and metrics["summaryContrast"] >= 4.5, metrics
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
+
+
 MILESTONES = {
     "drive": "() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }",
     "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
@@ -3537,6 +3625,7 @@ def main() -> int:
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
+                _run_trial_dark_controls_flow(browser, origin, store)
                 if args.timing:
                     store.reset()
                     with store.lock:
