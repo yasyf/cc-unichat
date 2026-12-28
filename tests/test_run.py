@@ -121,12 +121,15 @@ def make_cc_remote(extra: str = "") -> str:
         "        sys.stderr.write('no workspace is recorded\\n')\n"
         "        sys.exit(1)\n"
         "elif args[:1] == ['suspend']:\n"
-        "    print(json.dumps({'machine': args[1], 'state': 'suspended'}))\n"
+        "    if os.environ.get('FAKE_SUSPEND_FAIL'):\n"
+        "        sys.stderr.write('suspend failed\\n')\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps({'workspace': args[1], 'state': 'suspended'}))\n"
         "elif args[:1] == ['resume']:\n"
         "    if os.environ.get('FAKE_RESUME_FAIL'):\n"
         "        sys.stderr.write('snapshot expired\\n')\n"
         "        sys.exit(1)\n"
-        "    print(json.dumps({'machine': args[1], 'state': 'running'}))\n"
+        "    print(json.dumps({'workspace': args[1], 'state': 'running'}))\n"
         "elif args[:1] == ['status']:\n"
         "    if os.environ.get('FAKE_STATUS_FAIL'):\n"
         "        sys.stderr.write('status unavailable\\n')\n"
@@ -3212,6 +3215,40 @@ async def test_a_release_whose_destroy_fails_counts_only_once_the_workspace_is_g
     monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
     with pytest.raises(RuntimeError, match="no workspace is recorded"):
         await run.release("9.1", effect, State())
+
+
+async def test_a_release_whose_suspend_fails_releases_when_gone_and_raises_while_recorded(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = spool(
+        tmp_path,
+        {"type": "ccu.start", "driver": pi.DRIVER, "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"},
+        b"",
+    )
+    task = Task(id="task-6", wait=None, ask="ask-1", lane="lane-a", brief="impl", role="implement", repo="o/r")
+    ended = Run(
+        id="run-6",
+        wait=None,
+        role="implement",
+        about="task-6",
+        lane="lane-a",
+        host="m-1",
+        workspace="w-1",
+        driver=pi.DRIVER,
+        outcome="ok",
+        session="pi-sess-6",
+        stream=str(path),
+        finished=10.0,
+    )
+    state = State().put(Lane(id="lane-a", wait=OWNER, channel="C1"), task, ended)
+    effect = Effect("host.release", {"release": "release-run-6", "stream": str(path)})
+    monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
+    released = ("host.released", "release-run-6", {"host": "m-1", "workspace": "w-1"})
+    assert await run.release("9.0", effect, state) == released
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    with pytest.raises(RuntimeError, match="suspend failed"):
+        await run.release("9.1", effect, state)
+    assert (fakes / "cc-remote").read_text().splitlines().count("suspend w-1 --config c.yaml") == 2
 
 
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
@@ -7920,7 +7957,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert r1.head == git("-C", str(fakes / "bx_1" / "box" / "r"), "rev-parse", "HEAD")
         assert f"release-{r1.id}" not in server.state.subjects
         calls1 = (fakes / "cc-remote").read_text().splitlines()
-        assert "suspend bx_1 --config c.yaml" in calls1
+        assert "suspend w-1 --config c.yaml" in calls1
         assert not any(c.startswith(("destroy ", "extend ")) for c in calls1)
 
         t2 = f"task-{server.submit('task', 'ask-1', {'brief': 'follow up', 'role': 'implement', 'repo': 'o/r'}).seq}"
@@ -7931,10 +7968,10 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert r2.head != r1.head
         assert kinds(server, "run.started", r2.id)[0].data["session"] == "pi-sess-1"
         calls2 = (fakes / "cc-remote").read_text().splitlines()
-        assert "resume bx_1 --config c.yaml" in calls2
+        assert "resume w-1 --config c.yaml" in calls2
         assert len([c for c in calls2 if c.startswith("pool claim ")]) == 1
         assert len((fakes / "uv").read_text().splitlines()) == 1
-        assert calls2.count("suspend bx_1 --config c.yaml") == 2
+        assert calls2.count("suspend w-1 --config c.yaml") == 2
         assert not any(c.startswith(("destroy ", "extend ")) for c in calls2)
         pi_log = (fakes / "pi").read_text().splitlines()
         assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session" not in pi_log[0]
@@ -7948,10 +7985,10 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert r3.head == git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD")
         assert git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD^") == r2.head
         calls3 = (fakes / "cc-remote").read_text().splitlines()
-        assert calls3.count("resume bx_1 --config c.yaml") == 2
+        assert calls3.count("resume w-1 --config c.yaml") == 2
         assert len([c for c in calls3 if c.startswith("pool claim ")]) == 2
-        assert "suspend bx_2 --config c.yaml" in calls3
-        assert not any(c.startswith("extend ") for c in calls3)
+        assert "suspend w-2 --config c.yaml" in calls3
+        assert not any(c.startswith("extend ") or "--depth" in c for c in calls3)
         pi_log3 = (fakes / "pi").read_text().splitlines()
         assert pi_log3[2].startswith(f"{fakes / 'bx_2'}|step-2|") and "--session" not in pi_log3[2]
 
@@ -7985,8 +8022,8 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         ]
         assert server.state[f"{wid}.check.c"].outcome == "ok"
         calls4 = (fakes / "cc-remote").read_text().splitlines()
-        assert "resume bx_3 --config c.yaml" in calls4
-        assert calls4.count("suspend bx_3 --config c.yaml") == 2
+        assert "resume w-3 --config c.yaml" in calls4
+        assert calls4.count("suspend w-3 --config c.yaml") == 2
         assert len([c for c in calls4 if c.startswith("pool claim ")]) == 3
         assert len((fakes / "uv").read_text().splitlines()) == 3
         assert not any(c.startswith(("destroy ", "extend ")) for c in calls4)

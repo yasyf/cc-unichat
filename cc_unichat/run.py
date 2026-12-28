@@ -1214,7 +1214,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     if not baked or (ref and at):
                         prep = box_script(None, ref, repo_name)
                         if not baked and ref:
-                            fetch = f"git fetch -q --depth 1 origin {shlex.quote(ref)} && git checkout -q FETCH_HEAD"
+                            fetch = (
+                                f"git fetch -q --filter=blob:none origin {shlex.quote(ref)}"
+                                " && git checkout -q FETCH_HEAD"
+                            )
                             prep = f"if [ -d {at}/.git ]; then cd {at} && {fetch}; else {prep}; fi"
                         elif not baked:
                             prep = f"[ -d {at}/.git ] || ({prep})"
@@ -1786,7 +1789,7 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
     if not resume_pi or (prior := prior_pi(state, about)) is None:
         return None
     try:
-        await output(*remote("resume", prior.host))
+        await output(*remote("resume", prior.workspace))
     except RuntimeError:
         return None
     return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session}
@@ -1916,9 +1919,9 @@ class BoxHost(Host):
         self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
     ) -> dict[str, Any]:
         host, workspace = head.get("host"), head.get("workspace")
-        shared, keep = reduce.workspace_held(state, workspace), bool(workspace and host) and keep_box(state, run)
+        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and keep_box(state, run)
         if workspace and not shared:
-            verb = ("suspend", host) if keep else ("destroy", workspace)
+            verb = ("suspend", workspace) if keep else ("destroy", workspace)
             try:
                 await output(*remote(*verb))
             except RuntimeError:
