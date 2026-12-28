@@ -139,6 +139,17 @@ function resolveSafeHref(raw) {
   return null;
 }
 
+function hasLinkMap(links) {
+  return Boolean(links) && typeof links === "object" && !Array.isArray(links);
+}
+
+export function resolveLinkTarget(target, links = null) {
+  if (!hasLinkMap(links)) return resolveSafeHref(target);
+  if (!Object.prototype.hasOwnProperty.call(links, target)) return null;
+  const dest = links[target];
+  return typeof dest === "string" ? resolveSafeHref(dest) : null;
+}
+
 function resolveSafeImageSrc(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -193,8 +204,9 @@ function appendEmphasisText(container, text) {
   }
 }
 
-function appendInline(container, text) {
+function appendInline(container, text, links = null) {
   if (typeof text !== "string" || text.length === 0) return;
+  const mapped = hasLinkMap(links);
   let last = 0;
   INLINE_TOKEN_RE.lastIndex = 0;
   let m;
@@ -208,9 +220,12 @@ function appendInline(container, text) {
       codeEl.textContent = m[1];
       replacement = codeEl;
     } else if (m[2] !== undefined && m[3] !== undefined) {
-      const href = resolveSafeHref(m[2]);
       const label = m[3].trim();
-      if (href && label) replacement = createSafeLink(href, label);
+      if (label) {
+        const href = resolveLinkTarget(m[2], links);
+        if (href) replacement = createSafeLink(href, label);
+        else if (mapped) replacement = document.createTextNode(label);
+      }
     } else if (m[4] !== undefined && m[5] !== undefined) {
       const href = resolveSafeHref(m[4]);
       const label = m[5].trim();
@@ -239,11 +254,11 @@ function appendInline(container, text) {
   }
 }
 
-function appendInlineMultiline(container, text) {
+function appendInlineMultiline(container, text, links = null) {
   const lines = String(text ?? "").replace(/\r/g, "").split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     if (i > 0) container.appendChild(document.createElement("br"));
-    appendInline(container, lines[i]);
+    appendInline(container, lines[i], links);
   }
 }
 
@@ -319,7 +334,7 @@ function renderCodeElement(source, language = "") {
   return wrap;
 }
 
-function buildTableElement(columns, rows, label = "Decision detail table") {
+function buildTableElement(columns, rows, label = "Decision detail table", links = null) {
   const cols = Array.isArray(columns)
     ? columns.map((c) => (typeof c === "string" ? c : String(c ?? "")))
     : [];
@@ -370,7 +385,7 @@ function buildTableElement(columns, rows, label = "Decision detail table") {
     for (let i = 0; i < colCount; i += 1) {
       const th = document.createElement("th");
       th.scope = "col";
-      appendInline(th, cols[i] || "");
+      appendInline(th, cols[i] || "", links);
       tr.appendChild(th);
     }
     thead.appendChild(tr);
@@ -394,7 +409,7 @@ function buildTableElement(columns, rows, label = "Decision detail table") {
       }
       const val = document.createElement("span");
       val.className = "evidence-cell-value";
-      appendInline(val, cell.text);
+      appendInline(val, cell.text, links);
       td.appendChild(val);
       tr.appendChild(td);
     }
@@ -405,7 +420,7 @@ function buildTableElement(columns, rows, label = "Decision detail table") {
   return scroller;
 }
 
-function renderProse(text) {
+function renderProse(text, links = null) {
   const wrap = document.createElement("div");
   wrap.className = "pb-prose";
   const lines = String(text ?? "").replace(/\r/g, "").split("\n");
@@ -435,7 +450,7 @@ function renderProse(text) {
       const level = Math.min(6, heading[1].length + 2);
       const h = document.createElement(`h${level}`);
       h.className = "pb-md-heading";
-      appendInline(h, heading[2]);
+      appendInline(h, heading[2], links);
       wrap.appendChild(h);
       i += 1;
       continue;
@@ -457,7 +472,7 @@ function renderProse(text) {
         rows.push(parsePipeCells(lines[i]));
         i += 1;
       }
-      const tbl = buildTableElement(cols, rows);
+      const tbl = buildTableElement(cols, rows, undefined, links);
       if (tbl) wrap.appendChild(tbl);
       continue;
     }
@@ -476,7 +491,7 @@ function renderProse(text) {
             mark.toLowerCase() === "x" ? "✓ " : "○ "
           );
         const li = document.createElement("li");
-        appendInline(li, cleaned);
+        appendInline(li, cleaned, links);
         list.appendChild(li);
         i += 1;
       }
@@ -492,7 +507,7 @@ function renderProse(text) {
       }
       const bq = document.createElement("blockquote");
       bq.className = "pb-quote";
-      appendInlineMultiline(bq, quoteLines.join("\n"));
+      appendInlineMultiline(bq, quoteLines.join("\n"), links);
       wrap.appendChild(bq);
       continue;
     }
@@ -509,7 +524,7 @@ function renderProse(text) {
       i += 1;
     }
     const p = document.createElement("p");
-    appendInlineMultiline(p, para.join("\n"));
+    appendInlineMultiline(p, para.join("\n"), links);
     wrap.appendChild(p);
   }
 
@@ -1095,7 +1110,7 @@ function renderDirectedGraphSvg(nodes, edges, ariaLabel) {
   return { svg, nodeEls, edgeEls };
 }
 
-function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram") {
+function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram", links = null) {
   const wrap = document.createElement("div");
   wrap.className = "pb-arch";
 
@@ -1163,7 +1178,7 @@ function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram") {
         const li = document.createElement("li");
         li.className = "pb-arch-step";
         if (step && step.mark === "risk") li.dataset.tone = "bad";
-        appendInline(li, (step && step.say) || "");
+        appendInline(li, (step && step.say) || "", links);
         stepsList.appendChild(li);
       }
       for (const [id, g] of graph.nodeEls) {
@@ -1207,7 +1222,7 @@ function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram") {
     ul.className = "pb-list pb-arch-notes";
     for (const note of notes) {
       const li = document.createElement("li");
-      appendInline(li, note.text);
+      appendInline(li, note.text, links);
       ul.appendChild(li);
     }
     wrap.appendChild(ul);
@@ -1216,7 +1231,7 @@ function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram") {
   return wrap;
 }
 
-function renderCompareElement(options) {
+function renderCompareElement(options, links = null) {
   if (!Array.isArray(options) || options.length === 0) return null;
   const grid = document.createElement("div");
   grid.className = "pb-compare-grid";
@@ -1244,7 +1259,7 @@ function renderCompareElement(options) {
     if (consequence) {
       const p = document.createElement("p");
       p.className = "pb-compare-text";
-      appendInline(p, consequence);
+      appendInline(p, consequence, links);
       card.appendChild(p);
     }
 
@@ -1261,9 +1276,9 @@ function renderCompareElement(options) {
         const m = pt.match(/^([+-])\s+/);
         if (m) {
           li.className = m[1] === "+" ? "pb-pt-plus" : "pb-pt-minus";
-          appendInline(li, pt.slice(m[0].length));
+          appendInline(li, pt.slice(m[0].length), links);
         } else {
-          appendInline(li, pt);
+          appendInline(li, pt, links);
         }
         ul.appendChild(li);
       }
@@ -1276,7 +1291,7 @@ function renderCompareElement(options) {
   return grid.childNodes.length > 0 ? grid : null;
 }
 
-function renderImageFigure(image) {
+function renderImageFigure(image, links = null) {
   const src = resolveSafeImageSrc(image && image.src);
   if (!src) {
     const p = document.createElement("p");
@@ -1296,13 +1311,13 @@ function renderImageFigure(image) {
   if (nonEmptyText(image.caption)) {
     const cap = document.createElement("figcaption");
     cap.className = "pb-caption";
-    appendInline(cap, image.caption);
+    appendInline(cap, image.caption, links);
     fig.appendChild(cap);
   }
   return fig;
 }
 
-function wrapVisualFigure(child, caption, visualKind) {
+function wrapVisualFigure(child, caption, visualKind, links = null) {
   const fig = document.createElement("figure");
   fig.className = "pb-visual";
   if (visualKind) fig.dataset.visual = visualKind;
@@ -1310,7 +1325,7 @@ function wrapVisualFigure(child, caption, visualKind) {
   if (nonEmptyText(caption)) {
     const cap = document.createElement("figcaption");
     cap.className = "pb-caption";
-    appendInline(cap, caption);
+    appendInline(cap, caption, links);
     fig.appendChild(cap);
   }
   return fig;
@@ -1608,7 +1623,7 @@ function renderCustomBlock(block) {
   return host;
 }
 
-function renderStoryBlock(block) {
+function renderStoryBlock(block, links = null) {
   if (Array.isArray(block.beats) && block.beats.length > 0) {
     const beats = block.beats.filter(
       (b) => b && typeof b.label === "string" && typeof b.text === "string"
@@ -1647,7 +1662,7 @@ function renderStoryBlock(block) {
         nav.appendChild(btn);
       });
 
-      body.replaceChildren(renderProse(beats[activeIdx].text));
+      body.replaceChildren(renderProse(beats[activeIdx].text, links));
       foot.replaceChildren();
 
       const back = document.createElement("button");
@@ -1687,7 +1702,7 @@ function renderStoryBlock(block) {
     eye.className = "pb-eyebrow";
     eye.textContent = "What happened";
     const p = document.createElement("p");
-    appendInlineMultiline(p, happened);
+    appendInlineMultiline(p, happened, links);
     beat.append(eye, p);
     doc.appendChild(beat);
   }
@@ -1698,7 +1713,7 @@ function renderStoryBlock(block) {
     eye.className = "pb-eyebrow";
     eye.textContent = "Why it matters";
     const p = document.createElement("p");
-    appendInlineMultiline(p, matters);
+    appendInlineMultiline(p, matters, links);
     beat.append(eye, p);
     doc.appendChild(beat);
   }
@@ -1715,7 +1730,7 @@ function renderStoryBlock(block) {
       for (const r of rulings) {
         const bq = document.createElement("blockquote");
         bq.className = "pb-quote";
-        appendInlineMultiline(bq, r);
+        appendInlineMultiline(bq, r, links);
         inner.appendChild(bq);
       }
       det.appendChild(inner);
@@ -1725,7 +1740,7 @@ function renderStoryBlock(block) {
   return doc;
 }
 
-function renderBeforeAfterBlock(block) {
+function renderBeforeAfterBlock(block, links = null) {
   const buildSide = (side, defaultLabel, isAfter) => {
     const box = document.createElement("div");
     box.className = isAfter ? "pb-ba-side pb-ba-after" : "pb-ba-side";
@@ -1733,10 +1748,10 @@ function renderBeforeAfterBlock(block) {
     eye.className = "pb-eyebrow";
     if (typeof side === "string") {
       eye.textContent = defaultLabel;
-      box.append(eye, renderProse(side));
+      box.append(eye, renderProse(side, links));
     } else if (side && typeof side === "object") {
       eye.textContent = nonEmptyText(side.label) || defaultLabel;
-      box.append(eye, renderImageFigure(side));
+      box.append(eye, renderImageFigure(side, links));
     }
     return box;
   };
@@ -1749,11 +1764,11 @@ function renderBeforeAfterBlock(block) {
     buildSide(block.after, "After", true)
   );
   return nonEmptyText(block.caption)
-    ? wrapVisualFigure(pair, block.caption, "before_after")
+    ? wrapVisualFigure(pair, block.caption, "before_after", links)
     : pair;
 }
 
-function renderLinksBlock(block) {
+function renderLinksBlock(block, links = null) {
   const raw = Array.isArray(block.items)
     ? block.items
     : Array.isArray(block.links)
@@ -1765,7 +1780,10 @@ function renderLinksBlock(block) {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rawHref = item.href || item.url || item.target || "";
-    const href = resolveSafeHref(rawHref);
+    const href =
+      !item.href && !item.url && item.target
+        ? resolveLinkTarget(item.target, links)
+        : resolveSafeHref(rawHref);
     const label = nonEmptyText(item.label) || nonEmptyText(item.title) || (href ? urlLabel(href) : "");
     if (!label) continue;
     const li = document.createElement("li");
@@ -1781,7 +1799,7 @@ function renderLinksBlock(block) {
     if (note) {
       const meta = document.createElement("span");
       meta.className = "pb-links-note";
-      appendInline(meta, note);
+      appendInline(meta, note, links);
       li.appendChild(meta);
     }
     ul.appendChild(li);
@@ -1789,7 +1807,7 @@ function renderLinksBlock(block) {
   return ul.childNodes.length > 0 ? ul : null;
 }
 
-function renderStatusBlock(block) {
+function renderStatusBlock(block, links = null) {
   if (Array.isArray(block.items) && block.items.length > 0) {
     const ul = document.createElement("ul");
     ul.className = "pb-status-list";
@@ -1807,12 +1825,12 @@ function renderStatusBlock(block) {
       body.className = "pb-status-body";
       if (nonEmptyText(item.label)) {
         const strong = document.createElement("strong");
-        appendInline(strong, item.label);
+        appendInline(strong, item.label, links);
         body.appendChild(strong);
       }
       if (nonEmptyText(item.text)) {
         const span = document.createElement("span");
-        appendInline(span, item.text);
+        appendInline(span, item.text, links);
         body.appendChild(span);
       }
       li.append(pill, body);
@@ -1833,13 +1851,13 @@ function renderStatusBlock(block) {
   p.appendChild(pill);
   if (nonEmptyText(block.text)) {
     const span = document.createElement("span");
-    appendInline(span, block.text);
+    appendInline(span, block.text, links);
     p.appendChild(span);
   }
   return p;
 }
 
-function renderStaticOptionsBlock(block) {
+function renderStaticOptionsBlock(block, links = null) {
   if (!Array.isArray(block.options) || block.options.length === 0) return null;
   const wrap = document.createElement("div");
   wrap.className = "pb-static-options";
@@ -1864,13 +1882,13 @@ function renderStaticOptionsBlock(block) {
     if (nonEmptyText(opt.detail)) {
       const p = document.createElement("p");
       p.className = "pb-compare-text";
-      appendInline(p, opt.detail);
+      appendInline(p, opt.detail, links);
       item.appendChild(p);
     }
     if (nonEmptyText(opt.cost)) {
       const c = document.createElement("p");
       c.className = "pb-static-cost";
-      appendInline(c, opt.cost);
+      appendInline(c, opt.cost, links);
       item.appendChild(c);
     }
     wrap.appendChild(item);
@@ -1878,7 +1896,7 @@ function renderStaticOptionsBlock(block) {
   return wrap.childNodes.length > 0 ? wrap : null;
 }
 
-function renderInner(rawBlock) {
+function renderInner(rawBlock, links = null) {
   const block =
     rawBlock.kind === "visual"
       ? { ...rawBlock, ...normalizeVisualBlock(rawBlock) }
@@ -1886,17 +1904,18 @@ function renderInner(rawBlock) {
 
   switch (block.kind) {
     case "text":
-      return nonEmptyText(block.text) ? renderProse(block.text) : null;
+      return nonEmptyText(block.text) ? renderProse(block.text, links) : null;
     case "links":
-      return renderLinksBlock(block);
+      return renderLinksBlock(block, links);
     case "table":
       return buildTableElement(
         block.columns,
         block.rows,
-        nonEmptyText(block.title) || "Decision detail table"
+        nonEmptyText(block.title) || "Decision detail table",
+        links
       );
     case "story":
-      return renderStoryBlock(block);
+      return renderStoryBlock(block, links);
     case "callout": {
       if (!nonEmptyText(block.text)) return null;
       const box = document.createElement("div");
@@ -1908,7 +1927,7 @@ function renderInner(rawBlock) {
         strong.textContent = block.title;
         box.appendChild(strong);
       }
-      box.appendChild(renderProse(block.text));
+      box.appendChild(renderProse(block.text, links));
       return box;
     }
     case "risk": {
@@ -1924,31 +1943,32 @@ function renderInner(rawBlock) {
       body.className = "pb-risk-body";
       const strong = document.createElement("strong");
       strong.textContent = nonEmptyText(block.title) || "Risk to weigh";
-      body.append(strong, renderProse(block.text));
+      body.append(strong, renderProse(block.text, links));
       box.append(mark, body);
       return box;
     }
     case "compare": {
-      const grid = renderCompareElement(block.options);
+      const grid = renderCompareElement(block.options, links);
       if (!grid) return null;
       return nonEmptyText(block.caption)
-        ? wrapVisualFigure(grid, block.caption, "compare")
+        ? wrapVisualFigure(grid, block.caption, "compare", links)
         : grid;
     }
     case "before_after":
-      return renderBeforeAfterBlock(block);
+      return renderBeforeAfterBlock(block, links);
     case "status":
-      return renderStatusBlock(block);
+      return renderStatusBlock(block, links);
     case "options":
-      return renderStaticOptionsBlock(block);
+      return renderStaticOptionsBlock(block, links);
     case "chart":
-      return wrapVisualFigure(renderChartSvgElement(block), block.caption, "chart");
+      return wrapVisualFigure(renderChartSvgElement(block), block.caption, "chart", links);
     case "diagram": {
       if (block.arch && typeof block.arch === "object") {
         return wrapVisualFigure(
-          renderArchBlock(block.arch, nonEmptyText(block.title) || "Architecture diagram"),
+          renderArchBlock(block.arch, nonEmptyText(block.title) || "Architecture diagram", links),
           block.caption,
-          "arch"
+          "arch",
+          links
         );
       }
       const format = block.format === "dot" ? "dot" : "mermaid";
@@ -1963,18 +1983,19 @@ function renderInner(rawBlock) {
           nonEmptyText(block.title) || nonEmptyText(block.caption) || `${format} diagram`
         );
         stage.appendChild(svg);
-        return wrapVisualFigure(stage, block.caption, format);
+        return wrapVisualFigure(stage, block.caption, format, links);
       }
-      return wrapVisualFigure(renderCodeElement(source, format), block.caption, format);
+      return wrapVisualFigure(renderCodeElement(source, format), block.caption, format, links);
     }
     case "code":
       return wrapVisualFigure(
         renderCodeElement(block.source || "", block.language || ""),
         block.caption,
-        "code"
+        "code",
+        links
       );
     case "image":
-      return renderImageFigure(block);
+      return renderImageFigure(block, links);
     case "custom":
       return renderCustomBlock(block);
     default:
@@ -1982,8 +2003,8 @@ function renderInner(rawBlock) {
   }
 }
 
-function renderBlockCard(block, bare = false) {
-  const inner = renderInner(block);
+function renderBlockCard(block, bare = false, links = null) {
+  const inner = renderInner(block, links);
   if (!inner) return null;
 
   const section = document.createElement(bare ? "div" : "section");
@@ -2014,7 +2035,7 @@ function renderBlockCard(block, bare = false) {
   if (hasIntro) {
     const intro = document.createElement("p");
     intro.className = "pb-block-intro";
-    appendInlineMultiline(intro, block.text);
+    appendInlineMultiline(intro, block.text, links);
     section.appendChild(intro);
   }
 
@@ -2022,7 +2043,7 @@ function renderBlockCard(block, bare = false) {
   return section;
 }
 
-function renderGroup(groupName, members) {
+function renderGroup(groupName, members, links = null) {
   const section = document.createElement("section");
   section.className = "pb-block pb-tabs";
   section.dataset.blockKind = "group";
@@ -2044,7 +2065,7 @@ function renderGroup(groupName, members) {
   const renderedMembers = members
     .map((m) => ({
       label: nonEmptyText(m.tab) || nonEmptyText(m.title) || m.kind.replace(/_/g, " "),
-      el: renderBlockCard(m, true),
+      el: renderBlockCard(m, true, links),
     }))
     .filter((entry) => entry.el !== null);
 
@@ -2078,11 +2099,13 @@ function renderGroup(groupName, members) {
  * Render an ordered array of ccu page blocks into a DOM DocumentFragment.
  *
  * @param {Array<Record<string, unknown>>} blocks
+ * @param {{ links?: Record<string, string | null> | null }} [options]
  * @returns {DocumentFragment}
  */
-export function renderBlocks(blocks) {
+export function renderBlocks(blocks, options = {}) {
   const frag = document.createDocumentFragment();
   if (!Array.isArray(blocks) || blocks.length === 0) return frag;
+  const links = options && hasLinkMap(options.links) ? options.links : null;
 
   const seenGroups = new Set();
 
@@ -2099,13 +2122,13 @@ export function renderBlocks(blocks) {
       const members = blocks.filter(
         (b) => b && typeof b === "object" && nonEmptyText(b.group) === groupName
       );
-      const groupEl = renderGroup(groupName, members);
+      const groupEl = renderGroup(groupName, members, links);
       if (groupEl) frag.appendChild(groupEl);
       continue;
     }
 
     if (block.fold === true) {
-      const inner = renderBlockCard(block, true);
+      const inner = renderBlockCard(block, true, links);
       if (!inner) continue;
       const details = document.createElement("details");
       details.className = "pb-block pb-fold";
@@ -2135,7 +2158,7 @@ export function renderBlocks(blocks) {
       continue;
     }
 
-    const card = renderBlockCard(block, false);
+    const card = renderBlockCard(block, false, links);
     if (card) frag.appendChild(card);
   }
 
