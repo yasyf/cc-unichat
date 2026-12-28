@@ -1276,7 +1276,9 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
 
     async def slack_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            assert json.loads(await reader.readline()) == {"op": "subscribe"}
+            if not (hello := await reader.readline()):
+                return
+            assert json.loads(hello) == {"op": "subscribe"}
             writer.write(b'{"ok":true}\n')
             await writer.drain()
             for sent in [f for f in frames if f["id"] not in acks]:

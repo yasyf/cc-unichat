@@ -721,7 +721,7 @@ async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_app
 
     async def grade_exec(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         graded.append(id)
-        return "change.graded", effect.data["change"], {"head": H1, "read": H1, "kind": None, "verdict": "green"}
+        return "change.graded", effect.data["change"], {"head": H1, "read": H1, "kind": None, "verdict": "pending"}
 
     restarted = Daemon(Log(db), {"change.read": noop, "change.grade": grade_exec})
     try:
