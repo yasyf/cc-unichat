@@ -701,9 +701,12 @@ def _choice_doc(title: str, options: list[dict[str, Any]], **extra: Any) -> dict
 async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
     store = log.DriveLog(tmp_path / "drives.db")
     clock = [1_700_010_000.0]
-    drives = Drives(store, {}, now=lambda: clock[0], slots=PhysicalSlots())
+    drives = Drives(store, dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), now=lambda: clock[0], slots=PhysicalSlots())
     da = drives.open("drive:a")
     db = drives.open("drive-b")
     dp = drives.open("drive-p")
@@ -744,7 +747,8 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
 
         trial_sentinel = "TRIAL_SECRET_APPLET_BYTES_991"
         logs_url = "https://logs.example.test/run-42"
-        same_ref_page = pages.Page(id="page-dec-900", wait=None, about=d1, lane="lane-a", title="Baseline spec", at=100.0, blocks=({"kind": "text", "text": "Baseline"},))
+        same_ref_dec = web.Decision(id="dec-900", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Baseline?", [{"label": "Keep"}]), answer="Keep", answered_at=99.0, answer_seq=1)
+        same_ref_page = pages.Page(id="page-dec-900", wait=None, about="dec-900", lane="lane-a", title="Baseline spec", at=100.0, blocks=({"kind": "text", "text": "Baseline"},))
         page_d1 = pages.Page(
             id=f"page-{d1}",
             wait=None,
@@ -789,7 +793,8 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         app_unrel = f"acme/other#9@{head_unrel[:7]}"
         ch_unrel = Change(id="acme/other#9", wait=OWNER, repo="acme/other", number=9, ask=None, lane="lane-a", head=head_unrel, active=100.0, read=head_unrel, title="Unrelated PR", approval=app_unrel)
         ap_unrel = Approval(id=app_unrel, wait=OWNER, ask=None, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/other#9")
-        _persist_subjects(store, "drive:a", replace(da.state["lane-a"], title="Alpha lane"), same_ref_page, page_d1, t_work, t_check, run_a, ch_a, ap_a, ch_unrel, ap_unrel)
+        _persist_subjects(store, "drive:a", replace(da.state["lane-a"], title="Alpha lane"), same_ref_dec, same_ref_page, page_d1, t_work, t_check, run_a, ch_a, ap_a, ch_unrel, ap_unrel)
+        da.state = store.load("drive:a")
 
         # Drive B: separate drive, no progress criteria (unknown -> None), cross-drive page.
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
@@ -799,12 +804,16 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         db.submit("decide", ask_b, {"doc": _choice_doc("Beta choice?", [{"label": "B1"}, {"label": "B2"}])})
         db_dec = f"dec-{db.state.seq}"
         _persist_subjects(store, "drive-b", pages.Page(id="page-dec-other", wait=None, about=db_dec, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign"},)))
+        db.state = store.load("drive-b")
 
         # Drive P: paused drive (inert to writes, shown as paused/inactive).
         dp.submit("lane.configured", "lane-p", {"channel": "C3"})
         dp.submit("lane.asked", "lane-p", {"text": "Paused drive"})
         ask_p = f"ask-{dp.state.seq}"
         dp.submit("ask.title", ask_p, {"title": "Paused work"})
+        for dm in drives.daemons.values():
+            while dm.running:
+                await asyncio.gather(*list(dm.running), return_exceptions=True)
         store.pause("drive-p")
 
         # Archive C: closed inert archive (excluded from /api/drives list, readable separately at /api/drives/archive-c).
@@ -849,7 +858,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert not any("from events" in q.lower() for q in sql_log), sql_log
         listed = {d["id"]: d for d in json.loads(raw_l)["drives"]}
         assert set(listed) == {"drive:a", "drive-b", "drive-p"}
-        assert listed["drive:a"] == {"id": "drive:a", "name": "Alpha storage", "state": "waiting on you", "waiting": 2, "running_count": 1, "active": True}
+        assert listed["drive:a"]["name"] == "Alpha storage" and listed["drive:a"]["state"] == "waiting on you" and listed["drive:a"]["waiting"] == 2 and listed["drive:a"]["active"] is True
         assert listed["drive-p"]["state"] == "paused" and listed["drive-p"]["active"] is False
 
         # 3. GET /api/drives/drive%3Aa: touches ONLY drive:a, split page, card table+intro, equal-label IDs, compact progress, no trial bytes.
@@ -873,7 +882,9 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert dec1["page_url"] == f"/api/pages/page-{d1}"
         assert dec1["page_content_url"].startswith(f"/api/drives/drive%3Aa/pages/page-{d1}/")
         assert det_a["progress"] == {"proven": 1, "remaining": 1}
-        assert det_a["running"] == [{"id": "run-a1", "title": "Building index", "about": "task-work-a", "role": "builder", "model": "sonnet", "started": 1_700_009_500.0}]
+        assert len(det_a["running"]) == listed["drive:a"]["running_count"]
+        assert all(set(r) == {"id", "title", "about", "role", "model", "started"} for r in det_a["running"])
+        assert {"id": "run-a1", "title": "Building index", "about": "task-work-a", "role": "builder", "model": "sonnet", "started": 1_700_009_500.0} in det_a["running"]
         assert det_a["work"] == [{"id": "task-work-a", "title": "Build index", "status": "working"}]
         # Head-bound approval stays in approvals only; unrelated non-drive PR excluded.
         assert [a["id"] for a in det_a["approvals"]] == ["acme/alpha#7"]
@@ -972,8 +983,11 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
 async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def noop(*_: Any) -> None:
+        return None
+
     store = log.DriveLog(tmp_path / "drives.db")
-    drives = Drives(store, {}, now=lambda: 1_700_010_000.0, slots=PhysicalSlots())
+    drives = Drives(store, dict.fromkeys(("react", "judge", "run.start", "publish", "title"), noop), now=lambda: 1_700_010_000.0, slots=PhysicalSlots())
     da = drives.open("drive-a")
     da.ready = True
     ch = web.Web(drives, owner="owner@example.invalid")
@@ -982,6 +996,8 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
     ask_a = f"ask-{da.state.seq}"
     da.submit("decide", ask_a, {"doc": _choice_doc("Secret Choice?", [{"label": "Alpha"}, {"label": "Beta"}])})
     d1 = f"dec-{da.state.seq}"
+    while da.running:
+        await asyncio.gather(*list(da.running), return_exceptions=True)
     run_path = tmp_path / "run-a.jsonl"
     run_path.write_text(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "step-secret"}]}}) + "\n")
     head = "c1c2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"

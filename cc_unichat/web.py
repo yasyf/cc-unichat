@@ -1007,7 +1007,10 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
         return
     loaded = ro.by_ids(pids)
     subs.update(loaded)
-    abouts = [x for p in loaded.values() if isinstance(p, pages.Page) for x in (p.id, p.about) if x]
+    targets = [x for p in loaded.values() if isinstance(p, pages.Page) for x in (p.id.removeprefix("page-"), p.about) if x and x not in subs]
+    if targets:
+        subs.update(ro.by_ids(targets))
+    abouts = [x for p in loaded.values() if isinstance(p, pages.Page) for x in (p.id, p.id.removeprefix("page-"), p.about) if x]
     if abouts:
         subs.update(ro.by_field("about", abouts, ("Post",)))
         _load_post_replies(ro, subs)
@@ -1208,7 +1211,10 @@ def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
         pg = subs.get(page_id)
         if not isinstance(pg, pages.Page):
             return None
-        subs.update(ro.by_field("about", [p for p in (pg.id, pg.about) if p], ("Post",)))
+        targets = [p for p in (pg.id.removeprefix("page-"), pg.about) if p and p not in subs]
+        if targets:
+            subs.update(ro.by_ids(targets))
+        subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
         _load_post_replies(ro, subs)
         _load_ref_pages(ro, subs, [pg.blocks, pg.head])
         st = ro.state(subs, seq_n)
@@ -1775,7 +1781,10 @@ class Web:
                 pg = subs.get(page_id)
                 if not isinstance(pg, pages.Page):
                     return no_store(404, {"error": "not_found"})
-                subs.update(ro.by_field("about", [p for p in (pg.id, pg.about) if p], ("Post",)))
+                targets = [p for p in (pg.id.removeprefix("page-"), pg.about) if p and p not in subs]
+                if targets:
+                    subs.update(ro.by_ids(targets))
+                subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
                 _load_post_replies(ro, subs)
                 st = ro.state(subs, seq_n)
                 if pages.withdrawn(st, pg, pages.posts_by(st)):
