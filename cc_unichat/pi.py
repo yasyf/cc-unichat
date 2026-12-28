@@ -142,8 +142,14 @@ def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], 
     raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
     if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
         raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
-    return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
+    return tuple({json.dumps(v := validate_package(e), sort_keys=True): v for e in raw}.values())
+
+
+def resolve_args(profile: Mapping[str, Any]) -> tuple[str, ...]:
+    raw = (PROFILES.get("pi") or {}).get("args", ()) if (r := profile.get("pi_args")) is None else r
+    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence) or not all(isinstance(a, str) for a in raw):
+        raise ValueError("pi args must be a list of strings")
+    return tuple(raw)
 
 
 def config_fingerprint(*parts: Any) -> str:
@@ -245,21 +251,20 @@ def pi_argv(
     provider: str | None,
     model: str,
     effort: str,
+    profile: Mapping[str, Any],
     *,
     mode: str = "rpc",
     session_dir: Path | None = None,
     session_id: str | None = None,
     resume: str | None = None,
     sys_file: Path | None = None,
-    mcp: bool = True,
-    extra: Sequence[str] = (),
     local: bool = True,
 ) -> list[str]:
-    base_flags = PROFILES["pi"]["args"]
-    cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
+    flags, mcp = resolve_args(profile), mcp_flags(profile, local=local)[0]
+    cmd = [resolve_binary(local=local), "--mode", mode, *flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
-    return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
+    return [*cmd, *(a for f, v in (*pairs, ("--session", resume)) if v for a in (f, str(v))), *profile.get("args", ())]
 
 
 def argv(
@@ -267,13 +272,12 @@ def argv(
     model: str,
     effort: str,
     rules: str,
+    profile: Mapping[str, Any],
     *,
     resume: str | None = None,
-    mcp: bool = True,
-    extra: Sequence[str] = (),
     local: bool = True,
 ) -> tuple[list[str], bytes]:
-    cmd = pi_argv(provider, model, effort, mode="json", resume=resume, mcp=mcp, extra=extra, local=local)
+    cmd = pi_argv(provider, model, effort, profile, mode="json", resume=resume, local=local)
     return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
 
 

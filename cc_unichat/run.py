@@ -320,9 +320,8 @@ def command(
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
-        (prov, mod), extra = pi.resolve_model(role, profile, model, task_model=task_model), profile.get("args", ())
-        mcp = pi.mcp_flags(profile, local=local)[0]
-        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extra=extra, local=local)
+        prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
+        return pi.argv(prov, mod, effort, rules, profile, resume=resume, local=local)
     if codex.is_codex(picked := task_model or profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
@@ -977,10 +976,9 @@ async def start_pi_resident(
     watermark, pi_dir, mpath = int(head["read"]) if "read" in head else read, HOME / "pi", pi.meta_path(HOME, lane_id)
     tag, run_file = mpath.stem, mpath.with_suffix(".run")
     provider, model_id = pi.resolve_model(data["role"], profile, bound.model)
-    pkgs, sys_rules = pi.resolve_packages(profile), role_rules(data["role"], rules)
-    flags, extra_args = pi.mcp_flags(profile), profile.get("args", ())
-    pi_env = PROFILES["pi"].get("env", {})
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, list(pkgs), list(extra_args), pi_env)
+    pkgs, pi_args, sys_rules = pi.resolve_packages(profile), pi.resolve_args(profile), role_rules(data["role"], rules)
+    parts = (provider, model_id, effort, sys_rules, pi.mcp_flags(profile), pkgs, pi_args)
+    cfg = pi.config_fingerprint(*parts, list(profile.get("args", ())), PROFILES["pi"].get("env", {}))
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
@@ -1071,15 +1069,13 @@ async def start_pi_resident(
                 provider,
                 model_id,
                 effort,
+                profile,
                 session_dir=sess_dir,
                 session_id=new_sid,
                 sys_file=sys_file if sys_rules else None,
-                mcp=flags[0],
-                extra=extra_args,
             )
             guard_stopped(state, cur)
-            gate_out = res_out.with_suffix(".pid")
-            pgid = detach(cmd, res_out, b"", gate_out, local_env, fifo=fifo, cleanup=(fifo, sys_file))
+            pgid = detach(cmd, res_out, b"", stem.with_suffix(".pid"), local_env, fifo=fifo, cleanup=(fifo, sys_file))
             meta = {"session": new_sid, "pgid": pgid, "out": str(res_out), "fifo": str(fifo), "config": cfg}
             pi.write_meta(HOME, lane_id, meta)
             spawned = (meta, fifo, sys_file)
