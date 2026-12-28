@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
-from .reduce import drive_of, reduce
+from .reduce import drive_lane, reduce
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -47,7 +47,7 @@ def mark(drive: str) -> str:
 
 
 def scope(state: State, subject: str, data: Mapping[str, Any]) -> str | None:
-    return mark(drive) if (drive := drive_of(state, subject) or drive_of(state, data.get("run") or "")) else None
+    return mark(drive) if (drive := drive_lane(state, subject) or drive_lane(state, data.get("run") or "")) else None
 
 
 def kinds(cls: type[Subject] = Subject) -> dict[str, type[Subject]]:

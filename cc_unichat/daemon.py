@@ -194,7 +194,7 @@ def logged(log: Log, state: State, subject: str, data: Mapping[str, Any]) -> dic
     after, limit = data.get("after", 0), data.get("limit", 50)
     if not text:
         return {"events": [asdict(e) for e in log.page(where, after, before, limit, terms)]}
-    if not (drive := data.get("drive") or reduce.drive_of(state, data.get("run") or "")):
+    if not (drive := data.get("drive") or reduce.drive_lane(state, data.get("run") or "")):
         return {"refused": "a text search reads one drive's events: name it with --drive, or search from its run"}
     if len(text) < 3:
         return {"refused": "a text search needs at least 3 characters"}
