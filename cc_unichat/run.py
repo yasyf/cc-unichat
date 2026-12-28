@@ -41,7 +41,7 @@ SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-RENEW, RENEW_TIMEOUT, KEEP_TTL = PROFILES["hosts"]["renew_before"], 120.0, "15m"
+RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 STEERING: dict[str, asyncio.Lock] = {}
@@ -1186,7 +1186,15 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not active_gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
-        wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
+        repo_name = sub.repo if isinstance(sub, Task) else None
+        wrun: Run | None = None
+        if isinstance(sub, Task):
+            if fresh and (w := sub.needs.get("work")):
+                wrun = hosts.latest_run(state, w)
+            elif sprite and is_pi and resuming and not head.get("kept"):
+                fallback = prior_pi(state, data["about"], kept_only=False)
+                if fallback and (fallback.about == sub.id or not sub.needs.get("ref")):
+                    wrun = fallback
         ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
         want_trees = head.get("host") == "local" and profile.get("checkout") and not gate.exists()
         trees = await checkouts(id, repo_name, ref) if want_trees else []
@@ -1201,7 +1209,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
                     if not baked or (ref and at):
                         prep = box_script(None, ref, repo_name)
-                        prep = prep if baked else f"[ -d {at}/.git ] || ({prep})"
+                        if not baked and ref:
+                            fetch = f"git fetch -q --depth 1 origin {shlex.quote(ref)} && git checkout -q FETCH_HEAD"
+                            prep = f"if [ -d {at}/.git ]; then cd {at} && {fetch}; else {prep}; fi"
+                        elif not baked:
+                            prep = f"[ -d {at}/.git ] || ({prep})"
                         await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
                 if found and found["step"]:
                     guard_stopped(state, cur)
@@ -1701,7 +1713,7 @@ def keep_box(state: State, r: Subject | None) -> bool:
     return not (isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review")
 
 
-def prior_pi(state: State, about: str) -> Run | None:
+def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
     if not isinstance(task := state.subjects.get(about), Task):
         return None
     pool = [
@@ -1709,12 +1721,13 @@ def prior_pi(state: State, about: str) -> Run | None:
         for r in state.of(Run)
         if r.driver == pi.DRIVER
         and r.finished is not None
-        and r.host
-        and r.workspace
-        and r.session
-        and r.released is not True
         and r.outcome in ("ok", "failed")
-        and not reduce.workspace_held(state, r.workspace)
+        and (
+            bool(r.host and r.workspace and r.session and r.released is not True)
+            and not reduce.workspace_held(state, r.workspace)
+            if kept_only
+            else bool(r.head)
+        )
     ]
 
     def pick(runs: Sequence[Run]) -> Run | None:
@@ -1931,10 +1944,10 @@ class BoxHost(Host):
     async def release(
         self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
     ) -> dict[str, Any]:
-        workspace = head.get("workspace")
-        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and keep_box(state, run)
+        host, workspace = head.get("host"), head.get("workspace")
+        shared, keep = reduce.workspace_held(state, workspace), bool(workspace and host) and keep_box(state, run)
         if workspace and not shared:
-            verb = ("extend", workspace, "--by", KEEP_TTL) if keep else ("destroy", workspace)
+            verb = ("suspend", host) if keep else ("destroy", workspace)
             try:
                 await output(*remote(*verb))
             except RuntimeError:
@@ -1942,7 +1955,7 @@ class BoxHost(Host):
                     raise
                 keep = False
         flag = {"shared": True} if shared else {"kept": True} if keep else {}
-        return {"host": head.get("host"), "workspace": workspace} | flag
+        return {"host": host, "workspace": workspace} | flag
 
 
 class PiHost(Host):
