@@ -7783,6 +7783,7 @@ else
   : > "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl"
 fi
 printf '%s|%s\\n' "$HOME" "$*" >> "$FAKE_LOG/pi"
+git -c user.name=t -c user.email=t@t commit -q --allow-empty -m work >&2
 printf '{{"type":"session","id":"%s"}}\\n' "$sess"
 printf '%s\\n' {shlex.quote(msg)}
 printf '{{"type":"agent_settled","aborted":false}}\\n'
