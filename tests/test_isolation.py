@@ -651,7 +651,9 @@ async def test_carry_cross_drive_ruling_citations_link_to_inert_archive_across_r
         ],
     }
     dec10 = Decision(id="dec-10", wait=OWNER, ask="ask-10", lane="lane-a", doc=cite_doc)
-    task10 = Task(id="task-10", wait=OWNER, ask="ask-10", lane="lane-a", brief="Verify ruling-2 alignment")
+    task10 = Task(
+        id="task-10", wait=OWNER, ask="ask-10", lane="lane-a", brief="Verify ruling-2 alignment", needs={"node": "work"}
+    )
     legacy = Log(tmp_path / "legacy.db")
     base = State().put(lane_a, lane_b, lane_c, ask10, ask20, ask30, dec10, task10)
     legacy.persist(State(), base, {}, full=True)
