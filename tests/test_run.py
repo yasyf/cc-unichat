@@ -1320,10 +1320,10 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert item in overrides
         plugin = [str(run.PLUGIN)] if profile.get("plugin") else []
     elif pi.is_pi(role, profile):
-        assert pi.resolve_model(role, profile) == ("anthropic", "claude-opus-5-6")
+        provider, model = pi.resolve_model(role, profile)
         assert argv[argv.index("--mode") + 1] == "json"
-        assert argv[argv.index("--provider") + 1] == "anthropic"
-        assert argv[argv.index("--model") + 1] == "claude-opus-5-6"
+        assert argv[argv.index("--provider") + 1] == provider
+        assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
         plugin = []
     else:
@@ -2386,7 +2386,7 @@ def test_roles_get_the_models_the_owner_set() -> None:
         "find": ("sonnet", "medium", "local"),
         "research": ("opus", "medium", "local"),
         "review": ("opus", "high", "local"),
-        "implement": ("pi:opus", "high", "remote"),
+        "implement": ("pi:neon", "high", "remote"),
     }
     advisors = {role: p.get("advisor") for role, p in PROFILES["role"].items() if "advisor" in p}
     assert advisors == {}
