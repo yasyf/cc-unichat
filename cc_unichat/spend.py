@@ -386,8 +386,9 @@ def configured(state: State, event: Event) -> Result:
     optional = {k: get(k) for k in ("caps", "long_run_hours", "job_caps")} | {"repo_caps": get("repo_caps") or {}}
     optional |= {"scoped": bool(get("scoped", was.scoped if was is not None else False))}
     plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional, **floats)
-    lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
-    state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
+    lane = state.subjects.get(META) or (None if plan.scoped else Lane(id=META, wait=OWNER, channel=dashboard(META)))
+    meta_put = (replace(lane, channel=data.get("channel", lane.channel)),) if lane is not None else ()
+    state = state.put(plan, *meta_put)
     regrade = [read(c) for c in state.live(Change) if c.kind is None and not setting(c.repo, "approval", True)]
     widened = was is not None and (plan.job_caps, plan.repo_caps) != (was.job_caps, was.repo_caps)
     state, more = reduce.schedule(state, event) if widened else (state, [])
