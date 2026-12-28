@@ -352,7 +352,9 @@ async def test_box_and_local_jobs_run_through_stage1_machinery_and_survive_resta
     await settle(restarted)
     assert restarted.state[jrun.id].outcome == "ok" and restarted.state[jrun.id].result == "step 1\ndone"
     assert restarted.state[jrun.about].outcome == "ok" and "lane-a" in woke
-    assert "step attach bx_job ccu-4-0 --offset 0" in (fakes / "cc-remote").read_text()
+    remote_calls = (fakes / "cc-remote").read_text().splitlines()
+    assert any(c.startswith("step status bx_job ccu-4-0") for c in remote_calls)
+    assert any(c.startswith("step watch") for c in remote_calls)
     restarted.log.db.close()
 
 

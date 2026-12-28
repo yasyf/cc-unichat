@@ -158,7 +158,7 @@ async def test_box_run_reattaches_from_status_and_reaps_with_reason_only_when_bo
     )
     st = State().put(live_budget(), live)
     kind, _, data = await run.check("9.0", Effect("run.check", {"run": "run-6"}), st)
-    assert kind == "run.alive" and data["pid"] > 0
+    assert kind == "run.alive"
     offset, ended = 0, ("", "", {})
     for _ in range(50):
         follow_eff = Effect("run.follow", {"run": "run-6", "stream": str(path), "offset": offset})
@@ -168,10 +168,14 @@ async def test_box_run_reattaches_from_status_and_reaps_with_reason_only_when_bo
         assert ended[0] == "run.alive"
         offset = ended[2]["offset"]
     assert ended[0] == "run.ended" and ended[2]["outcome"] == "ok"
-    assert f"step attach bx_live ccu-6-0 --offset {len(held)} --config c.yaml" in (fakes / "cc-remote").read_text()
+    remote_calls = (fakes / "cc-remote").read_text().splitlines()
+    assert "step status bx_live ccu-6-0 --config c.yaml" in remote_calls
+    assert "step watch --config c.yaml" in remote_calls
+    body = path.read_bytes().splitlines()[1:-1]
+    assert b"\n".join(body) + b"\n" == SPRITE.read_bytes()
 
-    # Confirmed gone: same machine now holds a different workspace -> lost with explicit reason.
     monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-other", "machine": "bx_live"}]')
+    monkeypatch.setenv("FAKE_LOST", "1")
     gone_path = tmp_path / "gone.jsonl"
     gone_head = {"type": "ccu.start", "host": "bx_live", "workspace": "w-gone", "step": "ccu-8-0"}
     gone_path.write_text(json.dumps(gone_head) + "\n")
@@ -837,10 +841,11 @@ async def test_startup_dedupes_concurrent_box_attach_and_drops_stale_outbox_run_
         run.check("10.0", Effect("run.check", {"run": "run-dup"}), st),
         run.check("11.0", Effect("run.check", {"run": "run-dup"}), st),
     )
-    assert r1 == r2 and r1[0] == "run.alive" and r1[2]["pid"] > 0
+    assert r1 == r2 and r1[0] == "run.alive"
     await until_true(lambda: '"ccu.exit"' in path.read_text())
-    attaches = [c for c in (fakes / "cc-remote").read_text().splitlines() if c.startswith("step attach ")]
-    assert len(attaches) == 1
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert len([c for c in calls if c.startswith("step status bx_dup ccu-dup")]) == 1
+    assert len([c for c in calls if c.startswith("step watch")]) == 1
 
     # Part 2: Stale outbox run.stop whose strikes were reset at daemon.started is dropped;
     # a run.stop for a lane-stopped task is preserved and still executes.

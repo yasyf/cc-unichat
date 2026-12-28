@@ -465,9 +465,14 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
         await asyncio.sleep(0.05)
         return {"name": "box.ts.net", "addresses": [], "login": "me", "https": False}
 
-    async def fake_output(*argv: str) -> bytes:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if argv[1:3] == ("pool", "claim"):
             return json.dumps({"workspace": "w-1", "machine": "m-1"}).encode()
+        if argv[1:3] == ("step", "--detach"):
+            if "CCU_RUN=run-5" in argv:
+                seen.append(list(argv))
+                launched.set()
+            return json.dumps({"pid": "12345"}).encode()
         return b""
 
     def fake_detach(

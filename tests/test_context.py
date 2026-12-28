@@ -798,24 +798,22 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
         return None
 
-    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        if argv[1:3] == ("step", "--detach"):
+            sent["stdin"] = stdin
+            return json.dumps({"pid": "42"}).encode()
         return b""
 
     async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
         return {}
-
-    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kw: Any) -> int:
-        sent["stdin"] = stdin
-        return 42
 
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
-    monkeypatch.setattr(run, "detach", fake_detach)
     log = Log(tmp_path / "log.db")
     state, _ = replay(
         log,

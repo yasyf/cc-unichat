@@ -767,11 +767,13 @@ async def test_drive_proof_4_review_launch_guard_on_lane_stop(
         await release_claim.wait()
         return await real_claim(step, **extra)
 
-    async def gated_output(*argv: str) -> bytes:
+    async def gated_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "sh" in argv and "-c" in argv:
             setup_entered.set()
             await release_setup.wait()
-        return await real_output(*argv)
+        if "--detach" in argv:
+            detached.append(list(argv))
+        return await real_output(*argv, stdin=stdin)
 
     def spy_detach(*args: Any, **kwargs: Any) -> int:
         detached.append(list(args[0]))
@@ -828,8 +830,8 @@ async def test_drive_proof_4_review_launch_guard_on_lane_stop(
         assert any("uv tool install" in c for c in calls) == (claim_at < 0)
         assert detached == [], f"{item} started actual process after lane Stop: {detached}"
         assert not (fakes / "claude").exists()
-        assert not any(c.startswith("step --id ") for c in calls)
-        assert not (run.HOME / "runs" / f"{start_id}.pid").exists()
+        assert not any(c.startswith("step --detach ") for c in calls)
+        assert not (run.HOME / "runs" / f"{start_id}.step").exists()
         assert not any(e.kind == "run.started" and e.subject == rid for e in d.log.events())
         [ended] = [e for e in d.log.events() if e.kind == "run.ended" and e.subject == rid]
         assert ended.data["outcome"] == "unstarted" and d.state[rid].outcome == "unstarted"
