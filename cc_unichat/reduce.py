@@ -509,11 +509,14 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
 
 
 def resident_lane(lane: Lane, live: Run | None = None) -> bool:
+    owner = hosts.PROFILES["role"]["owner"]
+    if owner.get("host") != "local":
+        return False
     if live is not None and live.driver is not None:
         return live.driver == pi.DRIVER
     if lane.driver is not None:
         return lane.driver == pi.DRIVER
-    return pi.is_pi_model(lane.model)
+    return pi.is_resident("owner", owner, lane.model)
 
 
 def advance_read(run: Run, consumed: Collection[int]) -> int:
@@ -1510,7 +1513,8 @@ def stop_lane(state: State, event: Event) -> Result:
                 effects.append(changes.read(s)) if s.queued else updates.append(replace(s, wait=None))
             case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ in ("Curation", "Idle"):
                 updates.append(replace(s, wait=None))
-    if (prev_driver == pi.DRIVER or resident_lane(lane, owner_run)) and not stopping_owner:
+    local_owner = hosts.PROFILES["role"]["owner"].get("host") == "local"
+    if local_owner and (prev_driver == pi.DRIVER or resident_lane(lane, owner_run)) and not stopping_owner:
         effects.append(Effect("lane.stop", {"lane": lane_id, "session": prev_session}))
     state = state.put(*updates)
     for did in undo_decs:
