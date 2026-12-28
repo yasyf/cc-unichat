@@ -1306,7 +1306,7 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     assert calls[2] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
     assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu")
     assert calls[4].startswith(f"step --detach --ttl 24h --id ccu-{seq}-0 --stdin m-1 --config c.yaml -- env ")
-    assert f"CCU_RUN=run-{seq}" in calls[4]
+    assert f" CCU_RUN=run-{seq} " in calls[4] and f" HOOKS_CCU_RUN=run-{seq} " in calls[4]
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in calls[4]
     assert "CLAUDE_CODE_PROMPT_CACHE_TTL=5m" in calls[4]
     assert "claude -p --output-format stream-json" in calls[4] and "--model opus --effort high" in calls[4]
