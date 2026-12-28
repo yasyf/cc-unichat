@@ -219,14 +219,22 @@ def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tupl
         for key in keys_of(state, run, works):
             if by_key.get(key, 0.0) >= ceiling(state, key, at, adds):
                 return key, until(BUDGET)
+    slots, owner_only = host.SLOT_COUNTS.get(), run.role in ("owner", "side")
     live = (r for r in active if r.id != run.id and local(r))
-    locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
-    if local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
-        return "local", until(*locals)
+    locals = [r.id for r in live if not owner_only or r.role in ("owner", "side")]
+    l_cap = slots.cap("local") if slots else PROFILES["hosts"]["local"]
+    if local(run) and not answers_owner(state, run):
+        if len(locals) >= l_cap:
+            return "local", until(*locals)
+        if slots and slots.blocked("local", len(locals), l_cap, owner_only=owner_only):
+            return "local", until(*locals) if locals else Wait()
     if capped(run.role) and isinstance(task, Task):
-        held, cap = host.running(state, task, occ=host.occupancy(state, active, exclude=run.id))
+        occ = host.occupancy(state, active, exclude=run.id)
+        held, cap = host.running(state, task, occ=occ)
         if len(held) >= cap:
             return "host", until(*held)
+        if run.role == JOB and slots and slots.blocked("job", len(occ.get(None, ())), slots.cap("job", cap)):
+            return "host", until(*held) if held else Wait()
     if host.boxed(run) and isinstance(h := state.subjects.get(host.HOLD_BOX), model.Hold) and h.open:
         return host.HOLD_BOX, until(host.HOLD_BOX)
     return None

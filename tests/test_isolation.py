@@ -101,9 +101,9 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
     async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         rid, lid = effect.data["run"], effect.data.get("lane", "")
         started.append((lid, rid))
-        if lid == "lane-a" and effect.data["role"] == "builder":
+        if lid == "lane-a" and effect.data["role"] == "job":
             a_started.set()
-        if lid == "lane-b" and effect.data["role"] == "builder":
+        if lid == "lane-b" and effect.data["role"] == "job":
             b_started.set()
         return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
 
@@ -128,7 +128,7 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
         "operator.tell": noop,
     }
     store = log.DriveLog(tmp_path / "drives.db")
-    drives = Drives(store, executors, now=lambda: clock[0], slots=PhysicalSlots(local=4, boxes=1))
+    drives = Drives(store, executors, now=lambda: clock[0], slots=PhysicalSlots(local=4, jobs=1))
     channel = web.Web(drives)
     [url] = await channel.listen(0)
     port = int(url.rsplit(":", 1)[1].rstrip("/"))
@@ -138,32 +138,27 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
         cfg = DEFAULT | {"ceilings": {"0": 10.0, "1": 10.0, "2": 1.0}, "drive": 1.0, "zone": "America/New_York", "scoped": True}
         da.submit("budget.configured", BUDGET, cfg)
         da.submit("lane.configured", "lane-a", {"channel": "C1"})
-        da.submit(
-            "drive.started",
-            "lane-a",
-            {"drive": {"deliverable": "Alpha storage", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}},
-        )
-        da_ask = next(a.id for a in da.state.live(Ask) if a.mail)
+        da.submit("lane.asked", "lane-a", {"text": "Alpha storage"})
+        da_ask = next(a.id for a in da.state.live(Ask) if a.words == "Alpha storage")
+        da.submit("task", da_ask, {"brief": "job a1", "role": "job", "needs": {"command": "echo a1", "host": "box"}})
         da_task = next(t.id for t in da.state.live(Task) if t.ask == da_ask)
         run_a = next(r.id for r in da.state.live(Run) if r.about == da_task)
         await asyncio.wait_for(a_started.wait(), 1.0)
 
-        # Drive B shares the single physical box slot: its builder waits until Drive A releases, with zero visibility.
+        # Drive B shares the single physical job slot: its job waits until Drive A releases, with zero visibility.
         db.submit("budget.configured", BUDGET, cfg)
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
-        db.submit(
-            "drive.started",
-            "lane-b",
-            {"drive": {"deliverable": "Beta ranking", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}},
-        )
-        db_ask = next(a.id for a in db.state.live(Ask) if a.mail)
+        db.submit("lane.asked", "lane-b", {"text": "Beta ranking"})
+        db_ask = next(a.id for a in db.state.live(Ask) if a.words == "Beta ranking")
+        db.submit("task", db_ask, {"brief": "job b1", "role": "job", "needs": {"command": "echo b1", "host": "box"}})
         db_task = next(t.id for t in db.state.live(Task) if t.ask == db_ask)
         run_b = next(r.id for r in db.state.live(Run) if r.about == db_task)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert not b_started.is_set() and run_a not in db.state.subjects and da_ask not in db.state.subjects
+        assert db.state[run_b].held is not None and not (db.state[run_b].wait.until & {run_a, "drive-a"})
 
-        # Finish Drive A's run at $1.00 (its full ceiling): frees physical box slot for Drive B immediately.
+        # Finish Drive A's run at $1.00 (its full ceiling): frees physical job slot for Drive B immediately.
         da.submit("run.ended", run_a, {"outcome": "ok", "dollars": 1.0})
         await asyncio.wait_for(b_started.wait(), 1.0)
         assert ("lane-b", run_b) in started
@@ -1507,3 +1502,626 @@ async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_rest
             await close_drives(drives4, store4)
     finally:
         reload_cfg(before_xdg)
+
+
+async def _unix_rpc(sock: Path, req: Mapping[str, Any]) -> dict[str, Any]:
+    r, w = await asyncio.open_unix_connection(str(sock))
+    try:
+        w.write(json.dumps(req).encode() + b"\n")
+        await w.drain()
+        return json.loads(await r.readline())
+    finally:
+        w.close()
+
+
+async def _unix_box(sock: Path, payload: Mapping[str, Any]) -> tuple[int, str]:
+    r, w = await asyncio.open_unix_connection(str(sock))
+    try:
+        raw = json.dumps(payload).encode()
+        w.write(
+            f"POST /box HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n\r\n".encode()
+            + raw
+        )
+        await w.drain()
+        head = (await r.readuntil(b"\r\n\r\n")).decode("latin-1")
+        code = int(head.splitlines()[0].split()[1])
+        body = (await r.read()).decode()
+        return code, body
+    finally:
+        w.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import time as _time
+
+    now_ts = _time.time()
+    legacy_path, db_path = tmp_path / "legacy.db", tmp_path / "log.db"
+    # Build synthetic legacy DB with two active drives (distinct limits, daily spend, grant) + one paused drive.
+    legacy = Log(legacy_path)
+    st = State()
+    st, _ = legacy.append(st, now_ts - 60, "budget.configured", BUDGET, DEFAULT | {"ceilings": {"0": 80.0, "1": 40.0, "2": 20.0}, "drive": 25.0, "zone": "UTC"})
+    st, _ = legacy.append(st, now_ts - 50, "lane.configured", "lane-a", {"channel": "C1"})
+    st, _ = legacy.append(st, now_ts - 49, "lane.asked", "lane-a", {"text": "Alpha drive"})
+    ask_a = f"ask-{st.seq}"
+    st, out = legacy.append(st, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
+    task_a, run_a = f"task-{st.seq}", f"run-{st.seq}"
+    st, _ = legacy.append(
+        st,
+        now_ts - 47,
+        "run.started",
+        run_a,
+        {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
+        done=next(i for i, e in out if e.kind == "run.start"),
+    )
+    st, out = legacy.append(st, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder"})
+    paid_a = f"run-{st.seq}"
+    st, _ = legacy.append(
+        st, now_ts - 45, "run.ended", paid_a, {"outcome": "ok", "dollars": 3.5}, done=next(i for i, e in out if e.kind == "run.start")
+    )
+
+    st, _ = legacy.append(st, now_ts - 40, "lane.configured", "lane-b", {"channel": "C2"})
+    st, _ = legacy.append(st, now_ts - 39, "lane.asked", "lane-b", {"text": "Beta drive"})
+    ask_b = f"ask-{st.seq}"
+    st, out = legacy.append(st, now_ts - 38, "task", ask_b, {"brief": "beta paid", "role": "builder"})
+    paid_b = f"run-{st.seq}"
+    st, _ = legacy.append(
+        st, now_ts - 37, "run.ended", paid_b, {"outcome": "ok", "dollars": 7.25}, done=next(i for i, e in out if e.kind == "run.start")
+    )
+
+    st, _ = legacy.append(st, now_ts - 30, "lane.configured", "lane-p", {"channel": "C3"})
+    st, _ = legacy.append(st, now_ts - 29, "lane.asked", "lane-p", {"text": "Paused drive"})
+    ask_p = f"ask-{st.seq}"
+    st, _ = legacy.append(st, now_ts - 28, "task", ask_p, {"brief": "paused pending start", "role": "builder"})
+    run_p = f"run-{st.seq}"
+    st, _ = legacy.append(st, now_ts - 27, "task", ask_p, {"brief": "paused deadline", "role": "builder", "at": 1.0})
+    st, _ = legacy.append(st, now_ts - 26, "say", ask_p, {"doc": {"title": "Hold post", "blocks": [{"kind": "text", "text": "hold"}]}})
+    legacy.enqueue("lane.asked", "lane-p", {"text": "queued while paused", "frame": "fp-1"})
+    legacy.db.close()
+
+    # Guard: DriveLog never silently opens or imports a legacy single-log DB.
+    with pytest.raises(StateError, match="legacy"):
+        log.DriveLog(legacy_path)
+
+    # Carry explicitly into HOME / log.db; customize per-drive persisted limits + grant on drive-a.
+    store = log.DriveLog(db_path)
+    log.carry(
+        Log(legacy_path, readonly=True),
+        store,
+        {"lane-a": ask_a, "lane-b": ask_b, "lane-p": ask_p},
+        paused=[ask_p],
+        at=now_ts,
+    )
+    sa, sb = store.load(ask_a), store.load(ask_b)
+    day = spend.today(now_ts, "UTC")
+    grant_a = spend.Raise(id="raise-1", wait=None, ask="", lane="", doc={}, key=ask_a, amount=15.0, day=day, answer="Raise")
+    sa_custom = sa.put(
+        replace(sa[BUDGET], ceilings={"0": 55.0, "1": 33.0, "2": 18.0, ask_a: 12.0}, drive=21.0, scoped=True),
+        grant_a,
+    )
+    sb_custom = sb.put(
+        replace(sb[BUDGET], ceilings={"0": 95.0, "1": 65.0, "2": 42.0, ask_b: 30.0}, drive=44.0, scoped=True)
+    )
+    store.persist(ask_a, sa, sa_custom, {})
+    store.persist(ask_b, sb, sb_custom, {})
+    store.db.close()
+
+    # Guard: legacy handover/give_back fail cleanly on multi-drive DriveLog.
+    with pytest.raises(StateError, match="DriveLog"):
+        log.hand_over(db_path, tmp_path / "ho.db")
+    with pytest.raises(StateError, match="DriveLog"):
+        log.give_back(db_path, legacy_path)
+
+    # Conflicting global [budget] in HOME / config.toml must NEVER overwrite per-drive budgets in scoped entry!
+    (tmp_path / "config.toml").write_text(
+        'owner = "U1"\n\n[budget]\ndrive = 999.0\nceilings = { 0 = 999.0, 1 = 999.0, 2 = 999.0 }\n'
+    )
+    cfg_root = tmp_path / "xdg-cfg"
+    (cfg_root / "unichat").mkdir(parents=True)
+    (cfg_root / "unichat/config.toml").write_text('[faults]\nmailbox = "triage@ops"\n')
+
+    events_seen: dict[str, list[tuple[str, dict[str, Any]]]] = {"run.start": [], "publish": [], "operator.tell": []}
+    box_stream = tmp_path / "box-job.jsonl"
+
+    async def inert_start(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        events_seen["run.start"].append((effect.data["run"], dict(effect.data)))
+        rid = effect.data["run"]
+        if effect.data.get("role") == "job":
+            box_stream.write_text(json.dumps({"type": "ccu.box", "text": "hello from scoped box\n"}) + "\n")
+            return "run.started", rid, {"host": "bx-1", "stream": str(box_stream), "pid": 22}
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 23}
+
+    async def inert_follow(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        r = state[effect.data["run"]]
+        if r.role == "job":
+            return "run.ended", r.id, {"outcome": "ok", "exit": 0}
+        await asyncio.sleep(60)
+        return None
+
+    async def inert_publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        events_seen["publish"].append((effect.data["post"], dict(effect.data)))
+        return "post.published", effect.data["post"], {"ref": f"web/{effect.data['post']}", "drawn": "d"}
+
+    async def inert_tell(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        events_seen["operator.tell"].append((effect.data["about"], dict(effect.data)))
+        return "operator.told", effect.data["about"], {}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    inert_execs = dict.fromkeys(cli.EXECUTORS, noop) | {
+        "run.start": inert_start,
+        "run.follow": inert_follow,
+        "publish": inert_publish,
+        "operator.tell": inert_tell,
+    }
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", inert_execs)
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_root))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def run_entry() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    # First actual startup via cli.serve().
+    t1, dr1 = await run_entry()
+    try:
+        assert isinstance(dr1, Drives)
+        # Competing second writer is refused on the common writer lock before opening DriveLog or starting intake.
+        opened_second: list[bool] = []
+        real_dl = cli.DriveLog
+        monkeypatch.setattr(cli, "DriveLog", lambda *a, **k: (opened_second.append(True), real_dl(*a, **k))[1])
+        with pytest.raises(StateError, match="log writer lock"):
+            await cli.serve()
+        monkeypatch.setattr(cli, "DriveLog", real_dl)
+        assert not opened_second
+
+        sock = tmp_path / "ccu.sock"
+        # Scoped socket reads.
+        assert (await _unix_rpc(sock, {"kind": "show", "subject": task_a})) == {"refused": "drive id is required"}
+        assert (await _unix_rpc(sock, {"drive": ask_a, "kind": "show", "subject": task_a}))["id"] == task_a
+        assert (await _unix_rpc(sock, {"drive": ask_b, "kind": "show", "subject": task_a})) == {"unknown": task_a}
+        sp_a = await _unix_rpc(sock, {"drive": ask_a, "kind": "spend", "subject": ""})
+        sp_b = await _unix_rpc(sock, {"drive": ask_b, "kind": "spend", "subject": ""})
+        sc_a = await _unix_rpc(sock, {"drive": ask_a, "kind": "spend", "subject": ask_a})
+        sc_b = await _unix_rpc(sock, {"drive": ask_b, "kind": "spend", "subject": ask_b})
+        assert sp_a["dollars"] == 3.5 and sp_a["ceilings"]["ordinary"] == [0.0, 18.0]
+        assert sc_a["dollars"] == 3.5 and sc_a["ceiling"] == 27.0  # 12.0 plan limit + 15.0 single grant
+        assert sp_b["dollars"] == 7.25 and sp_b["ceilings"]["ordinary"] == [0.0, 42.0]
+        assert sc_b["dollars"] == 7.25 and sc_b["ceiling"] == 30.0
+
+        # Local /box over ccu.sock: succeeds for drive-a's open local run, refused cross-drive and on paused drive.
+        code_ok, box_out = await _unix_box(sock, {"drive": ask_a, "run": run_a, "command": "echo hi"})
+        assert code_ok == 200 and "hello from scoped box" in box_out and "exit 0" in box_out
+        code_x, _ = await _unix_box(sock, {"drive": ask_b, "run": run_a, "command": "echo nope"})
+        assert code_x == 403
+        code_p, _ = await _unix_box(sock, {"drive": ask_p, "run": run_a, "command": "echo nope"})
+        assert code_p == 403
+
+        # Private [faults] mailbox wired on actual startup.
+        dr1.daemons[ask_a].submit("no.such.kind", "x", {})
+        dr1.daemons[ask_a].submit("no.such.kind", "x", {})
+        await asyncio.sleep(0.05)
+        assert len(events_seen["operator.tell"]) == 1 and events_seen["operator.tell"][0][1]["operator"] == "triage@ops"
+
+        # Paused drive had ZERO worker starts, posts, deliveries, wakes, or daemon.started.
+        assert all(ev[0] != run_p for ev in events_seen["run.start"])
+        assert events_seen["publish"] == []
+        assert len(dr1.store.db.execute("select 1 from inbox where drive = ?", (ask_p,)).fetchall()) == 1
+        assert [e.kind for e in dr1.store.events(ask_p) if e.kind in ("daemon.started", "deadline.fired")] == []
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # Reopen with [faults] mailbox cleared -> falls back to owning drive operator; budgets/grants/paused still intact.
+    (cfg_root / "unichat/config.toml").write_text('[faults]\nmailbox = ""\n')
+    t2, dr2 = await run_entry()
+    try:
+        sock = tmp_path / "ccu.sock"
+        # No budget.configured appended on either start or reopen; grants not duplicated.
+        for dr in (ask_a, ask_b):
+            assert [e for e in dr2.store.events(dr) if e.kind == "budget.configured"] == []
+        assert len(list(dr2.daemons[ask_a].state.of(spend.Raise))) == 1
+        sc_a2 = await _unix_rpc(sock, {"drive": ask_a, "kind": "spend", "subject": ask_a})
+        sc_b2 = await _unix_rpc(sock, {"drive": ask_b, "kind": "spend", "subject": ask_b})
+        assert (sc_a2["dollars"], sc_a2["ceiling"]) == (3.5, 27.0) and (sc_b2["dollars"], sc_b2["ceiling"]) == (7.25, 30.0)
+
+        # Explicit problem on drive-b falls back to drive-b's owning drive operator.
+        res_prob = await _unix_rpc(sock, {"drive": ask_b, "kind": "problem", "subject": "problem", "data": {"words": "fallback check"}})
+        assert "seq" in res_prob
+        await asyncio.sleep(0.05)
+        assert len(events_seen["operator.tell"]) == 2
+        assert events_seen["operator.tell"][1][1]["operator"].startswith("operator@ccu-")
+
+        # Paused drive STILL has zero activity across restart until explicit drive.resumed.
+        assert all(ev[0] != run_p for ev in events_seen["run.start"])
+        assert events_seen["publish"] == []
+        assert [e.kind for e in dr2.store.events(ask_p) if e.kind in ("daemon.started", "deadline.fired")] == []
+
+        res_unpause = await _unix_rpc(sock, {"drive": ask_p, "kind": "drive.resumed", "subject": ask_p, "data": {}})
+        assert "seq" in res_unpause
+        await asyncio.sleep(0.05)
+        assert any(ev[0] == run_p for ev in events_seen["run.start"])
+        assert len(events_seen["publish"]) == 1
+        assert dr2.store.db.execute("select 1 from inbox where drive = ?", (ask_p,)).fetchall() == []
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+
+
+@pytest.mark.anyio
+async def test_scoped_serve_27fa940_pending_start_one_start_and_one_follow_across_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    spent = [{"model": "claude-sonnet-4-6", "tokens": {"input": 10, "output": 5}, "dollars": 0.01}]
+    legacy_path, db_path = tmp_path / "legacy.db", tmp_path / "log.db"
+    legacy = Log(legacy_path)
+    st, out = legacy.append(State(), 1.0, "lane.asked", "lane-meta", {"text": "prior upkeep"})
+    st, _ = legacy.append(st, 2.0, "run.started", "run-1", {"stream": "/s/1.jsonl", "pid": 1}, done=next(i for i, e in out if e.kind == "run.start"))
+    st, _ = legacy.append(st, 3.0, "run.ended", "run-1", {"outcome": "ok"})
+    st, out = legacy.append(st, 4.0, "problem", "daemon", {"words": "one-off noise"})
+    st, _ = legacy.append(st, 5.0, "judge.answered", "defect-4.0", {"question": "defect", "cluster": "new", "spent": spent}, done=next(i for i, e in out if e.kind == "judge"))
+    st, out = legacy.append(st, 6.0, "problem", "daemon", {"words": "first fault"})
+    st, _ = legacy.append(st, 7.0, "judge.answered", "defect-6.0", {"question": "defect", "cluster": "new", "spent": spent}, done=next(i for i, e in out if e.kind == "judge"))
+    st, out = legacy.append(st, 8.0, "problem", "daemon", {"words": "repeat fault"})
+    st, _ = legacy.append(st, 9.0, "judge.answered", "defect-8.0", {"question": "defect", "cluster": "defect-6.0", "spent": spent}, done=next(i for i, e in out if e.kind == "judge"))
+    legacy.db.close()
+
+    drive_id, run_id = "ask-9.defect-6.0", "run-9-task-9.defect-6.0"
+    store = log.DriveLog(db_path)
+    log.carry(Log(legacy_path, readonly=True), store, {"lane-meta": drive_id})
+    store.db.close()
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    starts, follows, checks = list[str](), list[str](), list[str]()
+    follow_hit = asyncio.Event()
+
+    async def inert_start(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        starts.append(rid := effect.data["run"])
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 42}
+
+    async def inert_follow(_id: str, effect: Effect, _state: State) -> None:
+        follows.append(effect.data["run"])
+        follow_hit.set()
+        await asyncio.sleep(60)
+
+    async def inert_check(_id: str, effect: Effect, _state: State) -> None:
+        checks.append(effect.data["run"])
+        return None
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop) | {"run.start": inert_start, "run.follow": inert_follow, "run.check": inert_check})
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def start_serve() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    # First actual start: runs pending run.start ONCE and run.follow ONCE.
+    t1, dr1 = await start_serve()
+    try:
+        await asyncio.wait_for(follow_hit.wait(), 5.0)
+        assert starts == [run_id] and follows == [run_id]
+        assert dr1.store.pending(drive_id, "run.start") == []
+        assert len(dr1.store.pending(drive_id, "run.follow")) == 1
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    # Reopen through actual entry: ZERO second start (adopted!), ONE follow, ONE run.started event total.
+    follow_hit.clear()
+    t2, dr2 = await start_serve()
+    try:
+        await asyncio.wait_for(follow_hit.wait(), 5.0)
+        assert starts == [run_id] and follows == [run_id, run_id]
+        assert dr2.store.pending(drive_id, "run.start") == []
+        assert len(dr2.store.pending(drive_id, "run.follow")) == 1
+        assert [e.subject for e in dr2.store.events(drive_id) if e.kind == "run.started"] == [run_id]
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+
+
+@pytest.mark.anyio
+async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_fairness(tmp_path: Path) -> None:
+    db_path = tmp_path / "drives.db"
+    started: list[tuple[str, str, str]] = []
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid, role = effect.data["run"], effect.data["role"]
+        started.append((effect.data.get("lane", ""), rid, role))
+        h = "local" if role == "find" or (role == "job" and effect.data.get("host") == "local") else "bx-1"
+        return "run.started", rid, {"host": h, "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(("run.follow", "publish", "react", "judge", "title", "run.check"), noop) | {"run.start": start_run}
+    store = log.DriveLog(db_path)
+    drives = Drives(store, execs, now=lambda: 100.0, slots=PhysicalSlots(local=2, jobs=2))
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "A"})
+        ask_a = f"ask-{da.state.seq}"
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "B"})
+        ask_b = f"ask-{db.state.seq}"
+
+        # 1. Agent caps remain lane-specific: remote builders on both drives run without hitting local/job limits.
+        da.submit("task", ask_a, {"brief": "rem a", "role": "builder"})
+        db.submit("task", ask_b, {"brief": "rem b", "role": "builder"})
+        await asyncio.sleep(0.02)
+        assert sum(1 for _, _, role in started if role == "builder") == 2
+
+        # 2. Local pool fairness: Drive A takes 2 local slots + queues 1; Drive B queues 1 -> Drive A frees 1 -> Drive B wins!
+        da.submit("task", ask_a, {"brief": "loc a1", "role": "find"})
+        ra1 = f"run-{da.state.seq}"
+        da.submit("task", ask_a, {"brief": "loc a2", "role": "find"})
+        ra2 = f"run-{da.state.seq}"
+        da.submit("task", ask_a, {"brief": "loc a3", "role": "find"})
+        ra3 = f"run-{da.state.seq}"
+        db.submit("task", ask_b, {"brief": "loc b1", "role": "find"})
+        rb1 = f"run-{db.state.seq}"
+        await asyncio.sleep(0.02)
+        assert da.state[ra3].held is not None and db.state[rb1].held is not None
+        # Counts-only isolation: no foreign IDs in Drive B's wait or show <lane> caps.
+        assert not (db.state[rb1].wait.until & {ra1, ra2, "drive-a"})
+        lane_b_view = drives.answer({"drive": "drive-b", "kind": "show", "subject": "lane-b"})
+        assert lane_b_view["caps"]["local"] == {"in_use": 2, "cap": 2, "scope": "machine"}
+        assert "drive-a" not in json.dumps(lane_b_view) and ra1 not in json.dumps(lane_b_view)
+
+        da.submit("run.ended", ra1, {"outcome": "ok"})
+        await asyncio.sleep(0.02)
+        assert db.state[rb1].held is None and da.state[ra3].held is not None
+
+        # 3. Job pool fairness (separate from local!): Drive A takes 2 box jobs + queues 1; Drive B queues 1 -> Drive B wins!
+        da.submit("task", ask_a, {"brief": "job a1", "role": "job", "needs": {"command": "echo 1", "host": "box"}})
+        ja1 = f"run-{da.state.seq}"
+        da.submit("task", ask_a, {"brief": "job a2", "role": "job", "needs": {"command": "echo 2", "host": "box"}})
+        ja2 = f"run-{da.state.seq}"
+        da.submit("task", ask_a, {"brief": "job a3", "role": "job", "needs": {"command": "echo 3", "host": "box"}})
+        db.submit("task", ask_b, {"brief": "job b1", "role": "job", "needs": {"command": "echo b", "host": "box"}})
+        jb1 = f"run-{db.state.seq}"
+        await asyncio.sleep(0.02)
+        assert db.state[jb1].held is not None and not (db.state[jb1].wait.until & {ja1, ja2, "drive-a"})
+        da.submit("run.ended", ja1, {"outcome": "ok"})
+        while tasks := [t for d in drives.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+        assert db.state[jb1].held is None
+    finally:
+        for dm in drives.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+            for t in list(dm.running):
+                t.cancel()
+        store.db.close()
+
+    # 4. Reopen with adopted runs (ra2 + rb1 = 2 local; ja2 + jb1 = 2 job): new local or job on Drive B is held at admission!
+    store2 = log.DriveLog(db_path)
+    drives2 = Drives(store2, execs, now=lambda: 120.0, slots=PhysicalSlots(local=2, jobs=2))
+    try:
+        assert drives2.slots.count("local") == 2 and drives2.slots.count("job") == 2
+        db2 = drives2.daemons["drive-b"]
+        db2.submit("task", ask_b, {"brief": "after reopen local", "role": "find"})
+        rb_after = f"run-{db2.state.seq}"
+        db2.submit("task", ask_b, {"brief": "after reopen job", "role": "job", "needs": {"command": "echo r", "host": "box"}})
+        jb_after = f"run-{db2.state.seq}"
+        assert db2.state[rb_after].held is not None and db2.state[jb_after].held is not None
+        drives2.daemons["drive-a"].submit("run.ended", ra2, {"outcome": "ok"})
+        await asyncio.sleep(0.02)
+        assert drives2.daemons["drive-a"].state[ra3].held is None or db2.state[rb_after].held is None
+    finally:
+        for dm in drives2.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+            for t in list(dm.running):
+                t.cancel()
+        store2.db.close()
+
+
+def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_history_walk(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import socket
+    import tempfile
+    import textwrap
+    import time as _time
+    import ccu
+
+    with tempfile.TemporaryDirectory(prefix="ccu-start-", dir="/tmp") as raw_root:
+        root = Path(raw_root)
+        home, cfg, lock = root / "state/cc-unichat", root / "cfg", root / "log.lock"
+        home.mkdir(parents=True)
+        cfg.mkdir(parents=True)
+        (home / "config.toml").write_text('owner = "U1"\n')
+
+        legacy = Log(root / "legacy.db")
+        st = State()
+        st, _ = legacy.append(st, 10.0, "lane.configured", "lane-a", {"channel": "C1"})
+        st, _ = legacy.append(st, 11.0, "lane.asked", "lane-a", {"text": "Alpha"})
+        ask_a = f"ask-{st.seq}"
+        st, _ = legacy.append(st, 12.0, "task", ask_a, {"brief": "alpha work", "role": "builder"})
+        task_a = f"task-{st.seq}"
+        st, _ = legacy.append(st, 13.0, "lane.configured", "lane-b", {"channel": "C2"})
+        st, _ = legacy.append(st, 14.0, "lane.asked", "lane-b", {"text": "Beta"})
+        ask_b = f"ask-{st.seq}"
+        legacy.db.close()
+
+        store = log.DriveLog(home / "log.db")
+        log.carry(Log(root / "legacy.db", readonly=True), store, {"lane-a": ask_a, "lane-b": ask_b})
+        store.db.close()
+
+        launcher = root / "scoped_entry.py"
+        launcher.write_text(
+            textwrap.dedent(
+                """
+                import asyncio, contextlib, json, sys, time
+                from pathlib import Path
+                from cc_unichat import cli, log, web
+
+                report_path = Path(sys.argv[1])
+                phases, ev_queries = {}, []
+                t_start = time.perf_counter()
+                real_dl = cli.DriveLog
+
+                def traced_dl(path, *a, **kw):
+                    t0 = time.perf_counter()
+                    dl = real_dl(path, *a, **kw)
+                    phases["open_store_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                    dl.db.set_trace_callback(lambda sql: ev_queries.append(sql) if "from events" in sql.lower() else None)
+                    return dl
+
+                cli.DriveLog = traced_dl
+                cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
+                cli.changes.REPOS = {}
+                cli.cci.drives = set
+                cli.intake.subscriber = lambda *_: lambda *_: asyncio.sleep(0)
+                cli.cci.follower = lambda *_: lambda *_: asyncio.sleep(0)
+                web.Web.listen = lambda *_, **__: asyncio.sleep(0, result=[])
+
+                async def run_entry():
+                    task = asyncio.create_task(cli.serve())
+                    stopper = None
+
+                    async def on_webhook(*_):
+                        nonlocal stopper
+                        phases["total_ready_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+                        phases["startup_event_queries"] = len(ev_queries)
+                        report_path.write_text(json.dumps(phases))
+                        stopper = asyncio.create_task(asyncio.to_thread(sys.stdin.readline))
+                        stopper.add_done_callback(lambda _: task.cancel())
+                        return contextlib.nullcontext()
+
+                    cli.webhook.listen = on_webhook
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        if stopper is None or not stopper.done():
+                            raise
+                    finally:
+                        if stopper is not None:
+                            stopper.cancel()
+
+                asyncio.run(run_entry())
+                """
+            )
+        )
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+            "XDG_STATE_HOME": str(root / "state"),
+            "XDG_CONFIG_HOME": str(cfg),
+            "CCU_LOG_LOCK": str(lock),
+        }
+
+        def measure(label: str, brief_text: str) -> dict[str, Any]:
+            rep = root / f"{label}.json"
+            t0 = _time.perf_counter()
+            proc = subprocess.Popen(
+                [sys.executable, str(launcher), str(rep)],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                # 1. Measure first CLI local read independently from spawn.
+                got_read, why = ccu.local_read({"kind": "show", "subject": task_a, "data": {"drive": ask_a}}, home)
+                read_ms = round((_time.perf_counter() - t0) * 1000, 1)
+                assert why is None and got_read is not None and got_read["id"] == task_a
+
+                # 2. Measure first durable write directly via task.updated over ccu.sock (no socket-path or read proxy!).
+                write_req = json.dumps(
+                    {"drive": ask_a, "kind": "task.updated", "subject": task_a, "data": {"brief": brief_text}}
+                ).encode() + b"\n"
+                receipt: dict[str, Any] | None = None
+                deadline = t0 + 10.0
+                while _time.perf_counter() < deadline:
+                    if proc.poll() is not None:
+                        raise AssertionError(f"daemon exited ({proc.returncode}): {proc.stderr.read()}")
+                    try:
+                        with socket.socket(socket.AF_UNIX) as client:
+                            client.settimeout(1.0)
+                            client.connect(str(home / "ccu.sock"))
+                            client.sendall(write_req)
+                            line = client.makefile().readline().strip()
+                        if line and "seq" in (ans := json.loads(line)):
+                            receipt = ans
+                            break
+                    except OSError:
+                        _time.sleep(0.01)
+                write_ms = round((_time.perf_counter() - t0) * 1000, 1)
+                assert receipt is not None, f"{label}: no task.updated receipt within 10s"
+
+                # 3. Verify receipt against owning drive's committed event in SQLite.
+                ro_store = log.DriveLog(home / "log.db", readonly=True)
+                try:
+                    row = ro_store.db.execute(
+                        "select drive, kind, subject, data from events where seq = ?", (receipt["seq"],)
+                    ).fetchone()
+                    assert row is not None and (row[0], row[1], row[2]) == (ask_a, "task.updated", task_a)
+                    assert json.loads(row[3])["brief"] == brief_text
+                finally:
+                    ro_store.db.close()
+
+                # Wait briefly for phase report then cleanly stop daemon.
+                for _ in range(200):
+                    if rep.is_file():
+                        break
+                    _time.sleep(0.01)
+                phases = json.loads(rep.read_text()) if rep.is_file() else {}
+                assert proc.stdin is not None
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                assert proc.wait(timeout=15) == 0, proc.stderr.read()
+                return {"label": label, "cli_read_ms": read_ms, "durable_write_ms": write_ms, **phases}
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+        first = measure("first", "updated on first start")
+        reopen = measure("reopen", "updated on reopen")
+        with capsys.disabled():
+            print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
+        assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0
+        assert first["durable_write_ms"] < 2000.0 and reopen["durable_write_ms"] < 2000.0

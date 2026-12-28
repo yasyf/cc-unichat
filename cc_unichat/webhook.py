@@ -14,7 +14,7 @@ from typing import Any
 from .changes import REPOS, named
 from .config import found
 from .context import check_failed
-from .daemon import Daemon
+from .daemon import Daemon, Drives
 
 PORT = 40990
 
@@ -46,7 +46,12 @@ def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | None = None) -> None:
+def deliver(daemon: Daemon | Drives, repo: str, data: Mapping[str, Any], commit: str | None = None) -> None:
+    if isinstance(daemon, Drives):
+        for dr, d in daemon.daemons.items():
+            if not daemon.store.paused(dr):
+                deliver(d, repo, data, commit)
+        return
     if named(daemon.state, repo, data):
         daemon.submit("github", repo, data)
     for rec_id, err in check_failed(daemon.state, repo, data):
@@ -60,7 +65,7 @@ def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | No
         daemon.submit("config.merged", repo, {"base": data["base"]})
 
 
-def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) -> int:
+def take(daemon: Daemon | Drives, key: bytes, headers: Mapping[str, str], body: bytes) -> int:
     digest = f"sha256={hmac.new(key, body, hashlib.sha256).hexdigest()}"
     if not hmac.compare_digest(digest, headers.get("x-hub-signature-256", "")):
         return 401
@@ -72,7 +77,9 @@ def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) ->
     return 200
 
 
-async def handle(daemon: Daemon, key: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def handle(
+    daemon: Daemon | Drives, key: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
     try:
         head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")[1:]
         headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head if line)}
@@ -86,9 +93,15 @@ async def handle(daemon: Daemon, key: bytes, reader: asyncio.StreamReader, write
         writer.close()
 
 
-async def listen(daemon: Daemon, key: bytes, port: int = PORT) -> asyncio.Server:
+async def listen(daemon: Daemon | Drives, key: bytes, port: int = PORT) -> asyncio.Server:
     """Serve GitHub's signed deliveries on loopback from the daemon's loop, then catch up unless cci follows github."""
     server = await asyncio.start_server(partial(handle, daemon, key), "127.0.0.1", port, limit=25 * 1024 * 1024)
     if not any("github" in repo.config.get("follow", ()) for repo in REPOS.values()):
-        daemon.submit("github.missed", "github", {})
+        targets = (
+            [d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr)]
+            if isinstance(daemon, Drives)
+            else [daemon]
+        )
+        for d in targets:
+            d.submit("github.missed", "github", {})
     return server

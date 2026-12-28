@@ -14,6 +14,7 @@ from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_o
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 DRIVE: ContextVar[str] = ContextVar("ccu_drive", default="")
+MAILBOX: ContextVar[str | None] = ContextVar("ccu_fault_mailbox", default=None)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,7 +86,9 @@ def fault_mail(
     )
     dr = DRIVE.get() or (d if isinstance(d := event.data.get("drive"), str) and d else "") or (found.id if found else "")
     box = found.mail if found and found.mail else (f"ccu-{dr}" if dr else "ccu")
-    raw = (config.settings().get("faults") or {}).get("mailbox", "")
+    raw = MAILBOX.get()
+    if raw is None:
+        raw = (config.settings().get("faults") or {}).get("mailbox", "")
     op = raw.strip() if isinstance(raw, str) and raw.strip() else f"{(found.operator if found else None) or 'operator'}@{box}"
     corr = {k: v for k, v in (("drive", dr), ("ask", found.id if found else ""), ("run", run_id)) if v}
     if isinstance(r := state.subjects.get(run_id), Run) and r.about and r.about != corr.get("ask"):

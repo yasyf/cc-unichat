@@ -1160,6 +1160,7 @@ def alive(state: State, event: Event) -> Result:
 
 HANDLERS["box.ran"] = lambda s, e: (s.defect("box.failed") if e.data["exit"] is None else s, [])
 HANDLERS["run.ended"] = lambda s, e: ended(s, e, r, e.data["outcome"]) if (r := s[e.subject]).open else (s, [])
+HANDLERS["slots.available"] = lambda s, e: schedule(s, e)
 
 
 def label(state: State, doc: Mapping[str, Any]) -> str:

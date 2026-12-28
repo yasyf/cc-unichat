@@ -322,6 +322,14 @@ def _events(rows: Iterable[tuple[int, float, str, str, str]]) -> list[Event]:
     return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
 
 
+def is_drive_log(path: Path | str) -> bool:
+    p = Path(path)
+    if not p.is_file():
+        return False
+    with closing(sqlite3.connect(_ro_uri(p), uri=True, isolation_level=None, timeout=30.0)) as db:
+        return any(r[1] == "drive" for r in db.execute("pragma table_info(events)"))
+
+
 class Log:
     _on: tuple[str, tuple[str, ...]] = ("", ())
 
@@ -330,6 +338,9 @@ class Log:
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
+            if any(r[1] == "drive" for r in self.db.execute("pragma table_info(events)")):
+                self.db.close()
+                raise StateError(f"{self.path} is a multi-drive DriveLog; open it with DriveLog, not legacy Log")
             self.db.executescript(SCHEMA)
 
     @contextmanager
@@ -661,6 +672,8 @@ class Log:
         qs, encoded, routed = ("?, " if d else ""), json.dumps(data), ()
         self.routed: tuple[str, ...] = ()
         tok = meta.DRIVE.set(d[0] if d else "")
+        mb = self.store.fault_mailbox if isinstance(self, DriveSlice) else None
+        mb_tok = meta.MAILBOX.set(mb) if mb is not None else None
         try:
             self.db.execute("begin immediate")
             with self.db:
@@ -678,6 +691,8 @@ class Log:
                 if d:
                     routed = self._route_refs(d[0], seq, state, after)
         finally:
+            if mb_tok is not None:
+                meta.MAILBOX.reset(mb_tok)
             meta.DRIVE.reset(tok)
         self.routed = routed
         return after, box
@@ -735,10 +750,14 @@ class DriveLog:
     """The event log with every row owned by one drive, named by its root ask id; each call names its drive."""
 
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
-        self.path, self.readonly = Path(path), readonly
+        self.path, self.readonly, self.fault_mailbox = Path(path), readonly, None
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
+            cols = {r[1] for r in self.db.execute("pragma table_info(events)")}
+            if cols and "drive" not in cols:
+                self.db.close()
+                raise StateError(f"{self.path} is a legacy single-log DB; transfer it explicitly with carry()")
             self.db.executescript(DRIVE_SCHEMA)
 
     def of(self, drive: str) -> DriveSlice:
@@ -1332,6 +1351,8 @@ def hand_over(live: Path, copy: Path, *, lock_path: Path | None = None) -> int:
     with WriterLock("handover", path=lock_path):
         if not live.exists():
             raise StateError(f"{live} does not exist")
+        if is_drive_log(live):
+            raise StateError(f"{live} is a multi-drive DriveLog; legacy handover supports single-log stores only")
         if copy.exists():
             raise StateError(f"{copy} already exists; a handover writes a fresh copy")
         with closing(open_live_read(live)) as src:
@@ -1352,6 +1373,8 @@ def give_back(copy: Path, live: Path, *, lock_path: Path | None = None) -> int:
     with WriterLock("give_back", path=lock_path):
         if not copy.exists() or not live.exists():
             raise StateError(f"{copy if not copy.exists() else live} does not exist")
+        if is_drive_log(copy) or is_drive_log(live):
+            raise StateError("legacy handover --back supports single-log stores only; DriveLog has no reverse path")
         if copy.resolve() == live.resolve():
             raise StateError(f"{copy} and {live} are the same file")
         with closing((back := Log(copy)).db) as src:

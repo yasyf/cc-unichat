@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .changes import REPOS, named, spawned
-from .daemon import Daemon
+from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower
 from .model import Effect, State
@@ -79,10 +79,20 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         deliver(daemon, *found)
 
 
-def follower(daemon: Daemon) -> Executor:
+def follower(daemon: Daemon | Drives) -> Executor:
     async def follow(id: str, effect: Effect, state: State) -> Outcome:
         drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
         subject = f"cci:{drive}"
+        target: Daemon | None = (
+            next(
+                (d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr) and subject in d.state.subjects),
+                None,
+            )
+            if isinstance(daemon, Drives)
+            else daemon
+        )
+        if target is None:
+            return None
         params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES.get(drive, ()))]
         if isinstance(stream := state.subjects.get(subject), Follower) and stream.cursor:
             params.append(f"since={stream.cursor}")
@@ -93,16 +103,16 @@ def follower(daemon: Daemon) -> Executor:
             status = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)).split(b" ", 2)[1]
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
-            daemon.submit("cci.up", subject, attempt)
+            target.submit("cci.up", subject, attempt)
             if drive == "github":
-                daemon.submit("github.missed", drive, {})
+                target.submit("github.missed", drive, {})
             async for line in reader:
                 if not line.startswith(b"data: "):
                     continue
                 try:
-                    take(daemon, json.loads(line[6:]))
+                    take(target, json.loads(line[6:]))
                 except (ValueError, LookupError, TypeError, AttributeError) as error:
-                    daemon.submit("cci.unread", subject, {"error": repr(error)})
+                    target.submit("cci.unread", subject, {"error": repr(error)})
             return "cci.lost", subject, {**attempt, "error": "the stream ended"}
         except Exception as error:
             return "cci.lost", subject, {**attempt, "error": repr(error)}

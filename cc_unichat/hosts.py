@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
+from contextvars import ContextVar
 from typing import Any
 
 from . import config
@@ -16,6 +17,7 @@ EVIDENCE_CHARS = 200_000
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 Slots = dict[str | None, list[tuple[str, Task | None]]]
+SLOT_COUNTS: ContextVar[Any] = ContextVar("ccu_slot_counts", default=None)
 
 
 def reachable(starts: Iterable[str], adj: Callable[[str], Iterable[str]]) -> set[str]:
@@ -244,7 +246,8 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
     if repo_name and isinstance(over := rc.get(repo_name), Mapping) and pool in over:
         return int(over[pool])
     if pool == "jobs":
-        return int(jc) if (jc := getattr(budget, "job_caps", None)) is not None else BOXES
+        base = int(jc) if (jc := getattr(budget, "job_caps", None)) is not None else BOXES
+        return s.cap("job", base) if (s := SLOT_COUNTS.get()) else base
     caps = getattr(budget, "caps", None)
     return caps if isinstance(caps, int) else int(caps[str(task.rank)]) if caps else CAPS[task.rank]
 
@@ -301,10 +304,14 @@ def boxed(subject: Task | Run) -> bool:
 def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
     live = [state[rid] for rid in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)]
     occ, t = occupancy(state, live), Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
+    s, j_cap = SLOT_COUNTS.get(), pool_cap(state, t, "jobs")
+    j_in = s.count("job") if s else len(occ.get(None, ()))
+    l_in = s.count("local") if s else sum(1 for r in live if local(r))
+    l_cap = s.cap("local") if s else PROFILES["hosts"]["local"]
     return {
         "agents": {"in_use": len(occ.get(lane.id, ())), "cap": pool_cap(state, t, "agents"), "scope": "lane"},
-        "jobs": {"in_use": len(occ.get(None, ())), "cap": pool_cap(state, t, "jobs"), "scope": "shared"},
-        "local": {"in_use": sum(1 for r in live if local(r)), "cap": PROFILES["hosts"]["local"], "scope": "machine"},
+        "jobs": {"in_use": j_in, "cap": s.cap("job", j_cap) if s else j_cap, "scope": "shared"},
+        "local": {"in_use": l_in, "cap": l_cap, "scope": "machine"},
     }
 
 

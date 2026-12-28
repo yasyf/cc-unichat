@@ -17,7 +17,7 @@ from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
 from .log import DriveLog, DriveSlice, Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
+from .model import Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
@@ -178,40 +178,207 @@ def logged(log: Log, state: State, subject: str, data: Mapping[str, Any]) -> dic
     return {"events": [asdict(e) for e in log.search(drive, text, where, after, before, limit, terms)]}
 
 
-class PhysicalSlots:
-    """Machine-wide physical slot arbiter shared across isolated drives; exposes no drive state."""
+def _run_pools(run: Run) -> tuple[str, ...]:
+    return (*(["local"] if hosts.local(run) else ()), *(["job"] if run.role == hosts.JOB else ()))
 
-    def __init__(self, *, local: int = hosts.LOCAL, boxes: int = hosts.BOXES) -> None:
-        self.caps, self.held, self.woke = {"local": local, "box": boxes}, {"local": set(), "box": set()}, asyncio.Event()
+
+def _data_pools(state: State, data: Mapping[str, Any]) -> tuple[str, ...]:
+    if isinstance(r := state.subjects.get(data.get("run", "")), Run):
+        return _run_pools(r)
+    role, t = data.get("role", ""), state.subjects.get(data.get("about", ""))
+    is_job = role == hosts.JOB
+    is_local = (isinstance(t, Task) and t.needs.get("host") == "local") if is_job else (
+        hosts.PROFILES["role"].get(role, {}).get("host") == "local"
+    )
+    return (*(["local"] if is_local else ()), *(["job"] if is_job else ()))
+
+
+def _drive_job_cap(state: State) -> int:
+    jc = getattr(state.subjects.get("budget"), "job_caps", None)
+    return int(jc) if jc is not None else hosts.PROFILES["hosts"]["boxes"]
+
+
+class SlotView:
+    """Counts-only per-drive view of machine-wide local and job slot pools; exposes no foreign IDs."""
+
+    def __init__(self, slots: PhysicalSlots, drive: str) -> None:
+        self._slots, self._drive = slots, drive
+
+    def count(self, pool: str, *, owner_only: bool = False) -> int:
+        return self._slots.count(pool, owner_only=owner_only)
+
+    def other(self, pool: str, *, owner_only: bool = False) -> int:
+        return self._slots.other(self._drive, pool, owner_only=owner_only)
+
+    def cap(self, pool: str, default: int | None = None) -> int:
+        return self._slots.cap(pool, default)
+
+    def blocked(self, pool: str, own: int, cap: int, *, owner_only: bool = False) -> bool:
+        return self._slots.blocked(self._drive, pool, own, cap, owner_only=owner_only)
+
+
+class PhysicalSlots:
+    """Machine-wide local and job slot arbiter shared across isolated drives; exposes counts only."""
+
+    def __init__(self, *, local: int | None = None, jobs: int | None = None, boxes: int | None = None) -> None:
+        self._local, self._jobs = local, jobs if jobs is not None else boxes
+        self.active: dict[str, dict[str, set[tuple[str, bool]]]] = {"local": {}, "job": {}}
+        self.waiting: dict[str, dict[str, int]] = {"local": {}, "job": {}}
+        self._exec_waiters: dict[str, dict[tuple[str, str], int]] = {"local": {}, "job": {}}
+        self.deferred_starts: set[tuple[str, str]] = set()
+        self._seq, self._dispatching, self.woke = 0, False, asyncio.Event()
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def view(self, drive: str) -> SlotView:
+        return SlotView(self, drive)
+
+    def cap(self, pool: str, default: int | None = None) -> int:
+        if pool == "local":
+            return self._local if self._local is not None else (
+                hosts.PROFILES["hosts"]["local"] if default is None else default
+            )
+        return self._jobs if self._jobs is not None else (
+            hosts.PROFILES["hosts"]["boxes"] if default is None else default
+        )
+
+    def count(self, pool: str, *, owner_only: bool = False) -> int:
+        if owner_only and pool == "local":
+            return sum(1 for rs in self.active[pool].values() for _, is_own in rs if is_own)
+        return sum(len(rs) for rs in self.active[pool].values())
+
+    def other(self, drive: str, pool: str, *, owner_only: bool = False) -> int:
+        if owner_only and pool == "local":
+            return sum(1 for d, rs in self.active[pool].items() if d != drive for _, is_own in rs if is_own)
+        return sum(len(rs) for d, rs in self.active[pool].items() if d != drive)
+
+    def own_count(self, drive: str, pool: str) -> int:
+        return len(self.active[pool].get(drive, ()))
+
+    def blocked(self, drive: str, pool: str, own: int, cap: int, *, owner_only: bool = False) -> bool:
+        free = cap - (self.other(drive, pool, owner_only=owner_only) + own)
+        if free <= 0:
+            return True
+        fewer = sum(1 for d in self.waiting[pool] if d != drive and self.own_count(d, pool) < own)
+        return fewer >= free
+
+    def sync(
+        self, drive: str, state: State, *, paused: bool = False, at: float | None = None, adopt_only: bool = False
+    ) -> bool:
+        live_ids = {r.id for r in state.live(Run)}
+        self.deferred_starts -= {(d, r) for d, r in self.deferred_starts if d == drive and r not in live_ids}
+        new_active: dict[str, set[tuple[str, bool]]] = {"local": set(), "job": set()}
+        for r in state.live(Run):
+            if r.held is not None:
+                continue
+            if adopt_only and r.stream is None:
+                self.deferred_starts.add((drive, r.id))
+                continue
+            if (paused and r.stream is None) or (drive, r.id) in self.deferred_starts:
+                continue
+            entry = (r.id, r.role in ("owner", "side"))
+            for p in _run_pools(r):
+                new_active[p].add(entry)
+        released = False
+        grew: set[str] = set()
+        for p in ("local", "job"):
+            old_n, new_n = len(self.active[p].get(drive, ())), len(new_active[p])
+            if new_active[p]:
+                self.active[p][drive] = new_active[p]
+            else:
+                self.active[p].pop(drive, None)
+            if new_n < old_n:
+                released = True
+                self.woke.set()
+            elif new_n > old_n:
+                grew.add(p)
+        want_wait: set[str] = set()
+        if not paused:
+            tok = hosts.SLOT_COUNTS.set(None)
+            try:
+                now = time.time() if at is None else at
+                for r in state.live(Run):
+                    if r.held is None or not (pools := _run_pools(r)):
+                        continue
+                    if reduce.lane_stopped(state, reduce.lane_of_run(state, r)) and reduce.task_stopped(state, r):
+                        continue
+                    if isinstance(t := state.subjects.get(r.about), Task) and not hosts.runnable(state, t):
+                        continue
+                    if spend.stopped(state, r, now) is None:
+                        want_wait.update(pools)
+                box_hold = isinstance(h := state.subjects.get(hosts.HOLD_BOX), Hold) and h.open
+                for t in hosts.queued(state):
+                    if t.role == hosts.JOB and not (box_hold and hosts.boxed(t)):
+                        want_wait.add("job")
+                        if t.needs.get("host") == "local":
+                            want_wait.add("local")
+            finally:
+                hosts.SLOT_COUNTS.reset(tok)
+        for p in ("local", "job"):
+            if p in want_wait:
+                if p in grew or drive not in self.waiting[p]:
+                    self.waiting[p][drive] = self._next_seq()
+            else:
+                self.waiting[p].pop(drive, None)
+        return released
 
     async def acquire(self, drive: str, run: str, state: State, data: Mapping[str, Any]) -> None:
-        role, t = data.get("role", ""), state.subjects.get(data.get("about", ""))
-        h = hosts.PROFILES["role"].get(role, {}).get("host")
-        kind = (
-            ("local" if isinstance(t, Task) and t.needs.get("host") == "local" else "box")
-            if role == hosts.JOB
-            else "local"
-            if h == "local"
-            else "box"
-            if h == "remote"
-            else None
-        )
-        while kind and len(self.held[kind]) >= self.caps[kind] and (drive, run) not in self.held[kind]:
-            self.woke.clear()
-            await self.woke.wait()
-        if kind:
-            self.held[kind].add((drive, run))
+        r = state.subjects.get(run)
+        pools = _run_pools(r) if isinstance(r, Run) else _data_pools(state, data)
+        if not pools:
+            return
+        entry = (run, (r.role if isinstance(r, Run) else data.get("role", "")) in ("owner", "side"))
+        if all(entry in self.active[p].get(drive, ()) for p in pools):
+            self.deferred_starts.discard((drive, run))
+            return
+        wait_seq, key = self._next_seq(), (drive, run)
+        for p in pools:
+            self._exec_waiters[p][key] = wait_seq
+        try:
+            while True:
+                can = True
+                for p in pools:
+                    cap = self.cap(p, _drive_job_cap(state) if p == "job" else None)
+                    my_rank = (self.own_count(drive, p), wait_seq, drive)
+                    if self.count(p) >= cap or any(
+                        (self.own_count(d2, p), s2, d2) < my_rank
+                        for (d2, _), s2 in self._exec_waiters[p].items()
+                        if d2 != drive
+                    ):
+                        can = False
+                        break
+                if can:
+                    for p in pools:
+                        self.active[p].setdefault(drive, set()).add(entry)
+                    self.deferred_starts.discard(key)
+                    return
+                self.woke.clear()
+                await self.woke.wait()
+        finally:
+            for p in pools:
+                self._exec_waiters[p].pop(key, None)
 
-    def release(self, drive: str, *runs: str, state: State | None = None) -> None:
-        for pool in self.held.values():
-            gone = (
-                {(d, r) for d, r in pool if d == drive and not (isinstance(s := state.subjects.get(r), Run) and s.open)}
-                if state
-                else set()
-            )
-            if drop := ({(drive, r) for r in runs} | gone) & pool:
-                pool -= drop
-                self.woke.set()
+    def release(
+        self, drive: str, *runs: str, state: State | None = None, paused: bool = False, at: float | None = None
+    ) -> bool:
+        if state is not None:
+            return self.sync(drive, state, paused=paused, at=at)
+        released, drop = False, set(runs)
+        for r in drop:
+            self.deferred_starts.discard((drive, r))
+        for p in ("local", "job"):
+            if cur := self.active[p].get(drive):
+                kept = {e for e in cur if e[0] not in drop}
+                if len(kept) < len(cur):
+                    if kept:
+                        self.active[p][drive] = kept
+                    else:
+                        self.active[p].pop(drive, None)
+                    released = True
+                    self.woke.set()
+        return released
 
 
 class Daemon:
@@ -227,9 +394,11 @@ class Daemon:
         slots: PhysicalSlots | None = None,
         prep: dict[str, asyncio.Semaphore] | None = None,
         notify: Callable[[Collection[str]], None] | None = None,
+        on_slot_free: Callable[[], None] | None = None,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
         self.ready, self.drive, self.slots, self.notify = not defer, drive, slots, notify
+        self._on_slot_free = on_slot_free
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running, self.follows = set[asyncio.Task[None]](), dict[str, asyncio.Task[None]]()
@@ -275,7 +444,12 @@ class Daemon:
         if not was_paused:
             self.wake()
         before, at = self.state, self.now()
-        self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+        slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
+        try:
+            self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+        finally:
+            if slot_tok is not None:
+                hosts.SLOT_COUNTS.reset(slot_tok)
         moved = self.state.subjects.get(subject)
         self.awake.set()
         for woke, task in self.followers.items():
@@ -295,9 +469,8 @@ class Daemon:
             if id.startswith("cci:") and id not in self.state.subjects
         }:
             self.drop({eid for eid, e in self.log.pending("cci.follow") if e.data.get("drive") in gone})
-        if self.slots and before.subjects is not self.state.subjects:
-            self.slots.release(self.drive, state=self.state)
         now_paused = self._is_paused()
+        freed = self.slots.sync(self.drive, self.state, paused=now_paused, at=at) if self.slots else False
         if not now_paused:
             for id, effect in outbox:
                 self.spawn(id, effect)
@@ -305,6 +478,8 @@ class Daemon:
             self.resume()
         else:
             self.arm()
+        if (freed or (was_paused and not now_paused)) and self._on_slot_free:
+            self._on_slot_free()
         if self.notify and (routed := getattr(self.log, "routed", ())):
             self.log.routed = ()
             self.notify(routed)
@@ -346,6 +521,8 @@ class Daemon:
         pairs: list[tuple[Any, Any]] = [(runner.PROGRESS, self.progress)] if effect.kind == "run.follow" else []
         if effect.kind == "run.start":
             pairs = [(runner.CURRENT, lambda: self.state), (runner.EMIT, self.submit)]
+            if self.slots:
+                pairs.append((hosts.SLOT_COUNTS, self.slots.view(self.drive)))
         tokens = [(var, var.set(val)) for var, val in pairs]
         slotted, outcome = False, None
         try:
@@ -368,7 +545,8 @@ class Daemon:
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         finally:
             if slotted and self.slots and (outcome is None or outcome[0] != "run.started"):
-                self.slots.release(self.drive, effect.data["run"])
+                if self.slots.release(self.drive, effect.data["run"]) and self._on_slot_free:
+                    self._on_slot_free()
             self.follows.pop(id, None)
             self.publishing.pop(id, None)
             for var, tok in tokens:
@@ -473,7 +651,13 @@ class Daemon:
                     return short_change(asdict(found))
                 drv = reduce.drive_of(self.state.subjects, found.id) if isinstance(found, Lane) else None
                 box = {"mail": drv.mail, "operator": drv.operator or "operator"} if drv and drv.mail else {}
-                return asdict(found) | runner.ask_facts(self.state, found) | box
+                slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
+                try:
+                    facts = runner.ask_facts(self.state, found)
+                finally:
+                    if slot_tok is not None:
+                        hosts.SLOT_COUNTS.reset(slot_tok)
+                return asdict(found) | facts | box
             if subject:
                 return {"unknown": subject}
             if data.get("json"):
@@ -661,8 +845,11 @@ class Drives:
         now: Callable[[], float] = time.time,
         *,
         slots: PhysicalSlots | None = None,
+        fault_mailbox: str | None = None,
     ) -> None:
         self.store, self.executors, self.now, self.slots = store, executors, now, slots or PhysicalSlots()
+        if fault_mailbox is not None:
+            store.fault_mailbox = fault_mailbox
         self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
         [self.open(d) for d in store.drives()]
 
@@ -679,10 +866,54 @@ class Drives:
                 slots=self.slots,
                 prep=self.prep,
                 notify=self._wake,
+                on_slot_free=self._dispatch_slots,
             )
             d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
             self.daemons[drive] = d
+            self.slots.sync(drive, d.state, paused=self.store.paused(drive), at=self.now(), adopt_only=True)
         return self.daemons[drive]
+
+    def _dispatch_slots(self) -> None:
+        if self.slots._dispatching:
+            return
+        self.slots._dispatching = True
+        try:
+            while True:
+                progressed = False
+                for pool in ("local", "job"):
+                    cands = sorted(
+                        self.slots.waiting[pool],
+                        key=lambda d: (self.slots.own_count(d, pool), self.slots.waiting[pool][d], d),
+                    )
+                    for dr in cands:
+                        dm = self.daemons.get(dr)
+                        if dm is None or not dm.ready or self.store.paused(dr):
+                            self.slots.waiting[pool].pop(dr, None)
+                            continue
+                        cap = self.slots.cap(pool, _drive_job_cap(dm.state) if pool == "job" else None)
+                        if self.slots.count(pool) >= cap:
+                            break
+                        before = self.slots.own_count(dr, pool)
+                        dm.submit("slots.available", "slots", {})
+                        if self.slots.own_count(dr, pool) > before:
+                            progressed = True
+                            break
+                        self.slots.waiting[pool].pop(dr, None)
+                if not progressed:
+                    break
+        finally:
+            self.slots._dispatching = False
+
+    def route_event(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        ch = data.get("channel")
+        for dr, dm in self.daemons.items():
+            if self.store.paused(dr) or not dm.ready:
+                continue
+            if subject in dm.state.subjects or (
+                ch and any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", ""))
+            ):
+                dm.submit(kind, subject, data)
+                return
 
     def _wake(self, drives: Collection[str]) -> None:
         for dr in drives:
@@ -735,6 +966,7 @@ class Drives:
 
     def resume(self) -> None:
         [d.resume() for dr, d in self.daemons.items() if not self.store.paused(dr)]
+        self._dispatch_slots()
 
     async def listen(self, socket: Path) -> asyncio.Server:
         socket.unlink(missing_ok=True)
@@ -744,10 +976,42 @@ class Drives:
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            if line := await reader.readline():
-                writer.write(json.dumps(await self.respond(json.loads(line)), default=sorted).encode() + b"\n")
-                await writer.drain()
-        except (ConnectionError, json.JSONDecodeError):
+            if not (line := await reader.readline()):
+                return
+            if line.startswith(b"POST /box "):
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+                hdrs = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in head if h)}
+                body = json.loads(await reader.readexactly(int(hdrs.get("content-length", "0"))))
+                dm: Daemon | None = None
+                if dr := body.get("drive"):
+                    dm = self.daemons.get(dr)
+                elif rid := body.get("run"):
+                    dm = next(
+                        (
+                            d
+                            for d in self.daemons.values()
+                            if isinstance(r := d.state.subjects.get(rid), Run) and r.open and hosts.local(r)
+                        ),
+                        None,
+                    )
+                if dm is None:
+                    why = (
+                        f"unknown drive {body['drive']}"
+                        if body.get("drive")
+                        else f"no open local run for {body.get('run') or 'caller'}"
+                    )
+                    writer.write(picture.response(403, json.dumps({"refused": why}).encode()))
+                    return await writer.drain()
+                if self.store.paused(dm.drive):
+                    writer.write(picture.response(403, json.dumps({"refused": f"drive {dm.drive} is paused"}).encode()))
+                    return await writer.drain()
+                await dm.wait_ready()
+                r = dm.state.subjects.get(body.get("run") or "")
+                caller = r if isinstance(r, Run) and r.open and hosts.local(r) else None
+                return await dm.box(writer, caller, body, local=True)
+            writer.write(json.dumps(await self.respond(json.loads(line)), default=sorted).encode() + b"\n")
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError, json.JSONDecodeError):
             pass
         finally:
             writer.close()

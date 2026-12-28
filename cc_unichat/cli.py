@@ -26,12 +26,12 @@ import httpx
 import ccu
 
 from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
-from .daemon import Daemon
+from .daemon import Daemon, Drives
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import Log, StateError, WriterLock, give_back, hand_over, load_state
+from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over, is_drive_log, load_state
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
@@ -238,19 +238,63 @@ async def install_ui(daemon: Daemon) -> None:
         daemon.submit("effect.failed", "ui.install", {"kind": "ui.install", "error": repr(error)})
 
 
+def _fault_mailbox(cfg: Mapping[str, Any]) -> str:
+    raw = (cfg.get("faults") or {}).get("mailbox")
+    if raw is None:
+        raw = (config.machine().get("faults") or {}).get("mailbox")
+    if raw is None:
+        raw = (config.settings().get("faults") or {}).get("mailbox", "")
+    if raw != "" and not (isinstance(raw, str) and config.MAILBOX.fullmatch(raw.strip())):
+        raise StateError(f"[faults] mailbox {raw!r} is no cci mailbox")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+async def _serve_drives(db_path: Path) -> None:
+    await changes.load(HOME / "config.toml")
+    raw = tomllib.loads((HOME / "config.toml").read_text())
+    mailbox = _fault_mailbox(raw)
+    table = dict(EXECUTORS)
+    store = DriveLog(db_path)
+    running = Drives(store, table, fault_mailbox=mailbox)
+    dashboard = web.Web(running)
+    try:
+        table["subscribe"] = intake.subscriber(running.route_event, raw["owner"])
+        table["cci.follow"] = cci.follower(running)
+        running.started()
+        async with await running.listen(HOME / "ccu.sock") as server:
+            click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
+            async with await webhook.listen(running, webhook.secret(HOME)):
+                await server.serve_forever()
+    finally:
+        tasks = [t for d in running.daemons.values() for t in d.running]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for d in running.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        await dashboard.close()
+        await WATCHER.close()
+        store.db.close()
+
+
 async def serve() -> None:
     with WriterLock("daemon"):
+        db_path = HOME / "log.db"
+        if is_drive_log(db_path):
+            await _serve_drives(db_path)
+            return
         await changes.load(HOME / "config.toml")
-        config = tomllib.loads((HOME / "config.toml").read_text())
+        raw = tomllib.loads((HOME / "config.toml").read_text())
         table = dict(EXECUTORS)
-        running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
+        running = Daemon(Log(db_path), table, replay=replay_remembering_sent, defer=True)
         pre: asyncio.Task[str] | None = None
         dashboard = web.Web(running)
         try:
-            table["subscribe"] = intake.subscriber(running.submit, config["owner"])
+            table["subscribe"] = intake.subscriber(running.submit, raw["owner"])
             table["cci.follow"] = cci.follower(running)
             pre = asyncio.create_task(
-                intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None)
+                intake.connect(intake.SOCKET, running.log.enqueue, raw["owner"], lambda: None)
             )
             async with await running.listen(HOME / "ccu.sock") as server:
                 click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
@@ -259,7 +303,7 @@ async def serve() -> None:
                 await asyncio.gather(pre, return_exceptions=True)
                 running.finish(state)
                 rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-                cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
+                cfg = spend.DEFAULT | raw.get("budget", {}) | ({"repo_caps": rc} if rc else {})
                 running.started()
                 running.submit("budget.configured", spend.BUDGET, cfg)
                 running.resume()
@@ -362,8 +406,9 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
     body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
-    base, who = os.environ.get("CCU_URL"), {"run": r} if (r := current_run()) else {}
-    lines, url = 0, f"{base.rstrip('/')}/box" if base else "http://localhost/box"
+    who = ({"run": r} if (r := current_run()) else {}) | ({"drive": d} if (d := call_env().get("CCU_DRIVE")) else {})
+    base, lines, url = os.environ.get("CCU_URL"), 0, ""
+    url = f"{base.rstrip('/')}/box" if base else "http://localhost/box"
     via = httpx.HTTPTransport(retries=BOX_CONNECTS, **({} if base else {"uds": str(HOME / "ccu.sock")}))
     with httpx.Client(transport=via, timeout=None) as client:
         for _ in range(BOX_RECONNECTS):
