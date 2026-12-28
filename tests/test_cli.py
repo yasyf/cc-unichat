@@ -24,7 +24,6 @@ from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Run, State, Task, Wait, until
 from tests.test_reduce import Story
-from tests.test_spend import lane
 
 
 def test_the_suite_starts_out_of_reach_of_any_live_daemon() -> None:
@@ -757,46 +756,31 @@ async def test_cli_show_prints_live_summary_and_json_returns_raw_hosts(
 
 
 @pytest.mark.anyio
-async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup(
+async def test_cli_spend_prints_one_drives_total_against_its_ceiling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.delenv("CCU_URL", raising=False)
     story = Story()
     story("budget.configured", spend.BUDGET, **spend.DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 12.0}})
-    for n in range(1, 13):
-        lane(story, n)
-        story("run.ended", f"run-{story.state.seq}", outcome="ok", dollars=float(n), model="opus")
+    story("lane.configured", "lane-a", channel="C1")
+    item = {"id": "a1", "worker": "builder", "brief": "part 1"}
+    story("drive.started", "lane-a", drive={"deliverable": "Alpha storage", "items": [item]})
+    ask, task = f"ask-{story.state.seq}", f"task-{story.state.seq}.a1"
+    story("run.ended", next(r.id for r in story.state.live(Run) if r.about == task), outcome="ok", dollars=13.0)
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 0.0)
     daemon.state = story.state
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
-            bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend"])
-            raw = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", "--json"])
+            bare = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", ask])
+            raw = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", ask, "--json"])
     finally:
         daemon.log.db.close()
 
-    assert raw.exit_code == 0
-    assert json.loads(raw.output) == json.loads(json.dumps(spend.summary(story.state, 0.0), default=sorted))
-    assert len(json.loads(raw.output)["by"]["ask"]) == 12
-
-    assert bare.exit_code == 0 and not bare.output.lstrip().startswith("{")
-    lines = bare.output.splitlines()
-    assert lines[:6] == [
-        f"Spend {spend.today(0.0, spend.DEFAULT['zone'])}: $78.00",
-        "Ceilings:",
-        "  incident  $0.00 / $100.00",
-        "  priority  $0.00 / $100.00",
-        "  other  $78.00 / $12.00  OVER",
-        f"  meta  $0.00 / ${0.15 * 12:,.2f}",
-    ]
-    lanes = lines[lines.index("By lane (12):") + 1 : lines.index("By role:")]
-    assert lanes[:2] == ["  lane-12  $12.00", "  lane-11  $11.00"]
-    assert lanes[10:] == ["  +2 more  $3.00"] and len(lanes) == 11
-    assert lines[lines.index("By role:") + 1] == "  owner  $78.00"
-    assert lines[lines.index("By model:") + 1] == "  opus  $78.00"
-    assert lines[-3:] == ["Per merged change: -", "Per answered ask: -", "Meta share: 0%"]
-    assert "ask-" not in bare.output
+    day = spend.today(0.0, spend.DEFAULT["zone"])
+    want = {"drive": ask, "name": "Alpha storage", "day": day, "dollars": 13.0, "ceiling": 12.0}
+    assert raw.exit_code == 0 and json.loads(raw.output) == want
+    assert bare.output == f"Spend {day} for drive Alpha storage: $13.00 / $12.00  OVER\n"
 
 
 @pytest.mark.anyio

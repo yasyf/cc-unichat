@@ -44,7 +44,7 @@ from cc_unichat.model import (
     until,
 )
 from cc_unichat.pages import Idle, Page
-from cc_unichat.spend import BUDGET, DEFAULT, Budget, Raise
+from cc_unichat.spend import BUDGET, DEFAULT, Budget, Raise, Spent
 from tests import schema
 from tests.walk import walk
 
@@ -519,6 +519,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             amount=50.0,
             label="Raise $50 today",
         ),
+        Spent(id="spent-2", wait=None, day="2026-12-08", dollars=50.0, raises=("dec-2",)),
         Change(
             id="o/r#1",
             wait=OWNER,

@@ -1397,6 +1397,36 @@
       "type": "str | None"
     }
   },
+  "Spent": {
+    "day": {
+      "default": false,
+      "type": "str"
+    },
+    "dollars": {
+      "default": true,
+      "type": "float"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "raises": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Subject": {
     "id": {
       "default": false,

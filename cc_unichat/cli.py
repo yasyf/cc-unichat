@@ -752,10 +752,11 @@ def logged(subject: str, kind: str, text: str, after: int, before: int, limit: i
 
 
 @main.command(name="spend")
-@click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
-def spent(raw: bool) -> None:
-    """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
-    got = rpc("spend", "")
+@click.argument("drive")
+@click.option("--json", "raw", is_flag=True, help="Print the JSON.")
+def spent(drive: str, raw: bool) -> None:
+    """Print DRIVE's spend today, from midnight in the budget's time zone, against its ceiling."""
+    got = rpc("spend", drive)
     click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
 
 
