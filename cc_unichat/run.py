@@ -830,7 +830,7 @@ def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
         f"ccu_p=$(git -C {t} log -g --remotes --grep-reflog='update by push' --format=%H 2>/dev/null | "
         """awk 'NR == FNR {s[$1]; next} $2 in s {h = $2} END {print h}' - "$ccu_r"); rm -f "$ccu_r"; """
     )
-    return (f'ccu_r=$(mktemp); export GIT_CONFIG_PARAMETERS="$GIT_CONFIG_PARAMETERS {hook}"; ' if ref else "") + pre, (
+    return (f'ccu_r=$(mktemp); export GIT_CONFIG_PARAMETERS="{hook} $GIT_CONFIG_PARAMETERS"; ' if ref else "") + pre, (
         f"ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); {push if ref else 'ccu_p=$ccu_h; '}"
         """[ -n "$ccu_p" ] && printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_p"; """
     )
