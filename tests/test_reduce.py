@@ -8,12 +8,29 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import pages, pi
+from cc_unichat import hosts, pages, pi
+from cc_unichat import reduce as reduce_mod
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, prepare
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Release, Run, State, Task, Wait, until
+from cc_unichat.model import (
+    OWNER,
+    Ask,
+    Decision,
+    Effect,
+    Event,
+    Lane,
+    Ordered,
+    Post,
+    Release,
+    Run,
+    State,
+    Subjects,
+    Task,
+    Wait,
+    until,
+)
 from cc_unichat.pages import Page
 from cc_unichat.reduce import (
     CHECK_LEASE,
@@ -2433,6 +2450,212 @@ def test_handed_off_followup_lost_before_start_releases_box_on_retry() -> None:
 
     story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
     assert prior_pi(story.state, t2) == story.state[r1]
+
+
+def test_handoff_box_bounds_visits_across_six_starts_without_double_assignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(CAPS, 2, 10)
+
+    def ref_handoff(st: State, effs: list[Effect]) -> State:
+        def ref_held(s: State, ws: str | None) -> bool:
+            for r in s.of(Run) if ws else ():
+                if r.workspace == ws and r.open:
+                    return True
+                lost = r.workspace == ws and r.outcome == "lost" and r.stream and r.released is not True
+                if lost and hosts.host(r) == "remote" and isinstance(t := s.subjects.get(r.about), Task):
+                    if t.open and not reduce_mod.lane_stopped(s, t.lane) and not hosts.run_fenced(s, r):
+                        later = (o for o in s.of(Run) if o.about == t.id and o.workspace and o.outcome != "lost")
+                        if not any(hosts.seq(o.id) > hosts.seq(r.id) for o in later):
+                            return True
+            return False
+
+        def ref_prior(s: State, about: str) -> Run | None:
+            if not isinstance(task := s.subjects.get(about), Task):
+                return None
+            busy = reduce_mod.releasing_workspaces(s, active=True)
+            pool = [
+                r for r in s.of(Run)
+                if r.driver == pi.DRIVER and r.finished is not None and r.outcome in ("ok", "failed")
+                and r.host and r.workspace and r.session and r.released is not True
+                and r.workspace not in busy and not ref_held(s, r.workspace)
+            ]
+
+            def pick(runs: list[Run]) -> Run | None:
+                return max(runs, key=lambda r: (r.finished or 0.0, hosts.seq(r.id)), default=None)
+
+            if same := pick([r for r in pool if r.about == task.id]):
+                return same
+            if not pool or task.needs.get("node") is not None:
+                return None
+            after = {
+                *task.after,
+                *(w for d in task.after if isinstance(dt := s.subjects.get(d), Task) and (w := dt.needs.get("work"))),
+            }
+            matched = [
+                (r, pt) for r in pool
+                if isinstance(pt := s.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
+            ]
+            dep = pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"])
+            return dep or pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
+
+        for eff in (e for e in effs if e.kind == "run.start"):
+            prof = hosts.PROFILES["role"].get(role := eff.data["role"], {})
+            if prof.get("host") != "remote" or (nxt := st[eff.data["run"]]).workspace:
+                continue
+            prior = ref_prior(st, about := eff.data["about"])
+            if prior and reduce_mod.keep_box(st, prior) and pi.is_pi(role, prof, task_model=st[about].model):
+                if isinstance(rel := st.subjects.get(f"release-{prior.id}"), Release) and rel.release_after is not None:
+                    nxt = replace(
+                        nxt, host=prior.host, workspace=prior.workspace, session=prior.session, driver=pi.DRIVER
+                    )
+                    st = st.drop(rel.id).put(nxt)
+        return st
+
+    def run_case(history_runs: int) -> tuple[dict[str, Any], dict[str, int], State, list[Effect], list[str]]:
+        story = routed()
+        specs = [
+            ("warm 1", "implement", "bx_w1", "w-warm-1", "/s/w1.jsonl", {"driver": pi.DRIVER}),
+            ("warm 2", "implement", "bx_w2", "w-warm-2", "/s/w2.jsonl", {"driver": pi.DRIVER}),
+            ("held src", "implement", "bx_held", "w-held", "/s/hs.jsonl", {"driver": pi.DRIVER}),
+            ("retrying lost", "builder", "bx_held", "w-held", "/s/lost.jsonl", {}),
+            ("first", "implement", "bx_1", "w-1", "/s/1.jsonl", {"driver": pi.DRIVER}),
+        ]
+        pairs: list[tuple[str, str]] = []
+        for brief, role, h, ws, stream, extra in specs:
+            story("task", "ask-1", brief=brief, role=role, repo="o/r")
+            pairs.append((f"task-{story.state.seq}", f"run-{story.state.seq}"))
+        for (_, rid), (_, _, h, ws, stream, extra) in zip(pairs, specs, strict=True):
+            story("run.started", rid, host=h, workspace=ws, stream=stream, **extra)
+        (_, r_w1), (_, r_w2), (_, r_held), (_, r_lost), (t1, r1) = pairs
+
+        for rid, kw in (
+            (r_lost, {"outcome": "lost"}),
+            (r_w1, {"outcome": "ok", "session": "sess-w1"}),
+            (r_w2, {"outcome": "ok", "session": "sess-w2"}),
+            (r_held, {"outcome": "ok", "session": "sess-held"}),
+        ):
+            story.at += 5.0
+            story("run.ended", rid, **kw)
+        due = story.at + 900.0
+        story.state = story.state.put(
+            Release(id=f"release-{r_held}", wait=Wait(deadline=due), stream="/s/hs.jsonl", release_after=due)
+        )
+
+        followups: list[str] = []
+        for i in range(6):
+            story("task", "ask-1", brief=f"follow {i}", role="implement", repo="o/r", after=[t1])
+            followups.append(f"task-{story.state.seq}")
+
+        tk = dict(wait=None, lane="lane-a", role="implement", repo="o/r")
+        rk = dict(wait=None, role="implement", lane="lane-a", driver=pi.DRIVER, outcome="ok")
+        filler: list[Any] = [
+            Task(id="task-hist", ask="ask-hist", brief="h", **tk),
+            Task(id="task-hist-a1", ask="ask-1", brief="h1", **tk),
+            *(
+                Run(
+                    id=f"run-{50_000 + i}",
+                    about="task-hist-a1" if i % 2 else "task-hist",
+                    host=f"bx_h{i}",
+                    workspace=f"w-hist-{i}",
+                    session=f"sess-h{i}",
+                    finished=1.0,
+                    released=True,
+                    **rk,
+                )
+                for i in range(history_runs)
+            ),
+            *(
+                s
+                for i in range(20)
+                for s in (
+                    Task(id=f"task-ok-{i}", ask="ask-other", brief="o", **tk),
+                    Run(
+                        id=f"run-{80_000 + i}",
+                        about=f"task-ok-{i}",
+                        host=f"bx_o{i}",
+                        workspace=f"w-other-{i}",
+                        session=f"sess-o{i}",
+                        finished=5.0,
+                        released=False,
+                        **rk,
+                    ),
+                )
+            ),
+        ]
+        story.state = story.state.put(*filler)
+        assert story.state.subjects.links == Subjects(dict(story.state.subjects)).links
+
+        counts, in_handoff, captured = {"of": 0, "held": 0, "pool": 0, "reads": 0}, [False], []
+        real_of, real_gi, real_get = State.of, Ordered.__getitem__, Ordered.get
+        real_held, real_pool, real_handoff = reduce_mod.held_workspaces, reduce_mod.pi_pool, reduce_mod.handoff_box
+
+        def spy_of(self: State, cls: type[Any]) -> Iterator[Any]:
+            for x in real_of(self, cls):
+                counts["of"] += 1
+                yield x
+
+        def spy_gi(self: Ordered[Any, Any], key: Any) -> Any:
+            counts["reads"] += in_handoff[0] and isinstance(self, Subjects)
+            return real_gi(self, key)
+
+        def spy_get(self: Ordered[Any, Any], key: Any, default: Any = None) -> Any:
+            counts["reads"] += in_handoff[0] and isinstance(self, Subjects)
+            return real_get(self, key, default)
+
+        def spy_held(s: State) -> set[str]:
+            counts["held"] += 1
+            return real_held(s)
+
+        def spy_pool(s: State, *, warm: bool = False) -> Any:
+            counts["pool"] += 1
+            return real_pool(s, warm=warm)
+
+        def spy_handoff(s: State, effs: list[Effect]) -> State:
+            captured.append((s, effs))
+            in_handoff[0] = True
+            try:
+                return real_handoff(s, effs)
+            finally:
+                in_handoff[0] = False
+
+        story.at += 10.0
+        with monkeypatch.context() as mp:
+            mp.setattr(State, "of", spy_of)
+            mp.setattr(Ordered, "__getitem__", spy_gi)
+            mp.setattr(Ordered, "get", spy_get)
+            mp.setattr(reduce_mod, "held_workspaces", spy_held)
+            mp.setattr(reduce_mod, "pi_pool", spy_pool)
+            mp.setattr(reduce_mod, "handoff_box", spy_handoff)
+            ended = story("run.ended", r1, outcome="ok", session="pi-sess-1")
+
+        starts = {
+            e.data["about"]: e.data["run"] for e in ended if e.kind == "run.start" and e.data["role"] == "implement"
+        }
+        assert set(starts) == set(followups)
+        picks = {
+            t: (r.host, r.workspace, r.session, r.driver) for t, rid in starts.items() for r in (story.state[rid],)
+        }
+        assert {f"release-{r1}", f"release-{r_w2}", f"release-{r_w1}"}.isdisjoint(story.state.subjects)
+        assert f"release-{r_held}" in story.state.subjects and prior_pi(story.state, followups[3]) is None
+        return picks, counts, *captured[0], followups
+
+    small_picks, small_counts, pre_state, pre_effs, _ = run_case(20)
+    big_picks, big_counts, _, _, f_big = run_case(2_000)
+    ref_state = ref_handoff(pre_state, pre_effs)
+    ref_starts = {
+        e.data["about"]: e.data["run"] for e in pre_effs if e.kind == "run.start" and e.data["role"] == "implement"
+    }
+    ref_picks = {
+        t: (r.host, r.workspace, r.session, r.driver) for t, rid in ref_starts.items() for r in (ref_state[rid],)
+    }
+    assert small_picks == ref_picks == big_picks
+    assigned = [ws for _, ws, _, _ in big_picks.values() if ws is not None]
+    assert assigned == ["w-1", "w-warm-2", "w-warm-1"] and len(assigned) == len(set(assigned))
+    assert "w-held" not in assigned
+    assert [big_picks[t][1] for t in f_big] == ["w-1", "w-warm-2", "w-warm-1", None, None, None]
+    assert small_counts == big_counts and big_counts["of"] == 0 and big_counts["pool"] == 1 and big_counts["held"] == 2
+    assert big_counts["reads"] < 250
 
 
 class WorkGrew(AssertionError):
