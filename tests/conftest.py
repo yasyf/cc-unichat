@@ -49,6 +49,7 @@ def pytest_configure(config: pytest.Config) -> None:
         atexit.register(shutil.rmtree, config.option.basetemp, ignore_errors=True)
     from cc_unichat import log, reduce
 
+    log.LOCK_PATH = Path(SCRATCH) / "cc-unichat" / "log.lock"
     real = reduce.reduce
     table = log.kinds()
     known = {n: frozenset(f.name for f in log.dataclasses.fields(c) if f.init) for n, c in table.items()}
