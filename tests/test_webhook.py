@@ -628,10 +628,10 @@ async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_app
     seed.db.execute("delete from outbox")
     seed.db.close()
 
-    def frame(guid: str, check: str, number: int = 7) -> bytes:
+    def frame(guid: str, check: str, number: int = 7, head: str = H1) -> bytes:
         run = {
             "name": check, "status": "completed", "conclusion": "success",
-            "head_sha": H1, "pull_requests": [{"number": number}],
+            "head_sha": head, "pull_requests": [{"number": number}],
         }
         payload = {
             "action": "completed", "check_run": run,
@@ -639,8 +639,8 @@ async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_app
         }
         body = json.dumps(payload).encode()
         hdrs = headers(body, event="check_run", key=key, guid=guid)
-        head = b"".join(f"{k}: {v}\r\n".encode() for k, v in hdrs.items())
-        return b"POST /github HTTP/1.1\r\n" + head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+        raw_head = b"".join(f"{k}: {v}\r\n".encode() for k, v in hdrs.items())
+        return b"POST /github HTTP/1.1\r\n" + raw_head + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
 
     async def send(addr: tuple[str, int], raw: bytes) -> tuple[bytes, float]:
         t0 = time.perf_counter()
@@ -691,7 +691,7 @@ async def test_100_simultaneous_deliveries_ack_under_stalled_application_and_app
     first_loop, addr = await asyncio.wrap_future(ready)
     frames = [frame(f"synth-{i:03d}", f"ci-{i:03d}") for i in range(100)]
     try:
-        status, _ = await send(addr, frame("synth-stall", "ci-stall", number=999))
+        status, _ = await send(addr, frame("synth-stall", "ci-stall", number=999, head=H2))
         assert status.startswith(b"HTTP/1.1 200")
         assert await asyncio.to_thread(stalled.wait, 5.0)
 
