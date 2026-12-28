@@ -18,6 +18,7 @@ VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 Slots = dict[str | None, list[tuple[str, Task | None]]]
 SLOT_COUNTS: ContextVar[Any] = ContextVar("ccu_slot_counts", default=None)
+DRIVE: ContextVar[str] = ContextVar("ccu_drive", default="")
 
 
 def reachable(starts: Iterable[str], adj: Callable[[str], Iterable[str]]) -> set[str]:

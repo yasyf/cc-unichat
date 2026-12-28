@@ -898,6 +898,35 @@ def _caller_refused(
     return None
 
 
+def _resolve_drive(
+    db: sqlite3.Connection,
+    explicit: str | None,
+    run_id: object,
+    local: bool,
+) -> tuple[str | None, str | None]:
+    rid = run_id if isinstance(run_id, str) and run_id else None
+    rows = db.execute("select drive, data from subjects where id = ? and kind = 'Run'", (rid,)).fetchall() if rid else []
+    if explicit:
+        if len(rows) > 1:
+            return None, f"ambiguous drive for run {rid}"
+        if rows and rows[0][0] != explicit:
+            return None, f"run {rid} belongs to {rows[0][0]}, not {explicit}"
+        return explicit, None
+    if not rid:
+        return None, "drive id is required"
+    if not rows:
+        return None, f"unknown run {rid}; drive id is required"
+    if len(rows) > 1:
+        return None, f"ambiguous drive for run {rid}"
+    owned_drive, raw_s = rows[0]
+    raw = dec(json.loads(raw_s))
+    if raw.get("wait") is None:
+        return None, f"run {rid} is closed; drive id is required"
+    if local and _host(raw, profiles()["role"]) == "remote":
+        return None, f"{rid} is a remote run and must call the daemon over the tailnet"
+    return owned_drive, None
+
+
 def read_db(
     db: sqlite3.Connection,
     kind: str,
@@ -912,9 +941,14 @@ def read_db(
     try:
         multi = _has_drive(db)
         if multi:
-            dr = drive if drive is not None else data.get("drive")
-            if not dr:
-                return {"refused": "drive id is required"}
+            data_dr = data.get("drive") if isinstance(data.get("drive"), str) and data.get("drive") else None
+            if drive and data_dr and drive != data_dr:
+                return {"refused": f"conflicting drive {drive} vs {data_dr}"}
+            explicit = drive if isinstance(drive, str) and drive else data_dr
+            dr, why = _resolve_drive(db, explicit, data.get("run"), local)
+            if why is not None:
+                return {"refused": why}
+            assert dr is not None
             on, d = "drive = ? and ", (dr,)
         else:
             on, d = "", ()

@@ -41,6 +41,7 @@ create table if not exists events (seq integer primary key, at real not null, ki
     subject text not null, data text not null);
 create index if not exists events_kind on events (kind);
 create index if not exists events_subject on events (subject);
+create index if not exists events_answer_req on events (json_extract(data, '$.request_id')) where kind = 'decision.answered' and json_extract(data, '$.request_id') is not null;
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
 create index if not exists subjects_open on subjects (kind, id) where json_valid(data) and json_extract(data, '$.wait') is not null;
@@ -70,6 +71,7 @@ create table if not exists events (seq integer primary key, drive text not null 
 create index if not exists events_drive on events (drive, seq);
 create index if not exists events_drive_kind on events (drive, kind, seq);
 create index if not exists events_drive_subject on events (drive, subject, seq);
+create index if not exists events_answer_req on events (drive, json_extract(data, '$.request_id')) where kind = 'decision.answered' and json_extract(data, '$.request_id') is not null;
 create table if not exists outbox (drive text not null check (drive != ''), id text primary key, kind text not null,
     data text not null);
 create table if not exists subjects (drive text not null check (drive != ''), id text not null, kind text not null,
@@ -645,6 +647,17 @@ class Log:
         on, d = self._on
         return baselines(self.db.execute(f"select key, value from state where {on}key like 'sent:%' order by rowid", d))
 
+    def answer_request(self, request_id: str) -> tuple[int, str, dict[str, Any]] | None:
+        on, d = self._on
+        q = f"select seq, subject, data from events where {on}kind = 'decision.answered' and json_extract(data, '$.request_id') = ? order by seq limit 1"
+        row = self.db.execute(q, (*d, request_id)).fetchone()
+        return (row[0], row[1], json.loads(row[2])) if row else None
+
+    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
+        on, d = self._on
+        found = self.db.execute(f"select value from state where {on}key = ?", (*d, f"steer:{request_id}")).fetchone()
+        return json.loads(found[0]) if found else None
+
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         _, d = self._on
         cols, qs = ("drive, ", "?, ") if d else ("", "")
@@ -688,6 +701,9 @@ class Log:
                 self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
                 self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
                 self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+                if kind == "cci.record" and isinstance(rid := data.get("request_id"), str):
+                    rec = json.dumps({"seq": seq, "lane": (data.get("to") or [""])[0].partition("@")[0], "text": data.get("text", "")})
+                    self.db.execute(DRIVE_META if d else UPSERT_META, (*d, f"steer:{rid}", rec))
                 if d:
                     routed = self._route_refs(d[0], seq, state, after)
         finally:
@@ -815,6 +831,10 @@ class DriveLog:
                 return drive
         raise KeyError(id)
 
+    def run_drives(self, run_id: str) -> list[tuple[str, dict[str, Any]]]:
+        q = "select drive, data from subjects where id = ? and kind = 'Run'"
+        return [(dr, json.loads(raw)) for dr, raw in self.db.execute(q, (run_id,))]
+
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)
         if loaded is not None and saved != current and not self.readonly:
@@ -848,6 +868,8 @@ class DriveLog:
             "search",
             "last_at",
             "seq_at",
+            "answer_request",
+            "steer_receipt",
         ):
             return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
         raise AttributeError(name)

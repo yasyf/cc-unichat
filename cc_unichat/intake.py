@@ -246,15 +246,17 @@ def unread(state: State, event: Event) -> Result:
 
 @on("cci.record")
 def cci_record(state: State, event: Event) -> Result:
-    box, rec_seq = f"@{event.subject.removeprefix('cci:')}", int(event.data["seq"])
+    box = f"@{event.subject.removeprefix('cci:')}"
+    rec_seq = int(event.data["seq"]) if "seq" in event.data else None
     to = (t for t in event.data.get("to") or () if isinstance(t, str) and ("@" not in t or t.endswith(box)))
     targets = list(dict.fromkeys(t.removesuffix(box) for t in to))
-    fl = state.subjects.get(event.subject)
+    fl, effects = state.subjects.get(event.subject), list[Effect]()
     if event.subject == CCU:
-        stream = fl if isinstance(fl, Follower) else Follower(id=CCU, wait=None)
-        if rec_seq <= stream.cursor:
-            return state, []
-        state, effects = state.put(replace(stream, cursor=rec_seq)), []
+        if rec_seq is not None:
+            stream = fl if isinstance(fl, Follower) else Follower(id=CCU, wait=None)
+            if rec_seq <= stream.cursor:
+                return state, []
+            state = state.put(replace(stream, cursor=rec_seq))
         for target in targets:
             if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
                 state, more = settle(deliver(state, target, event, live=True), target, event)
@@ -262,10 +264,11 @@ def cci_record(state: State, event: Event) -> Result:
         return state, effects
     if (drive := active_drives(state).get(event.subject)) is None:
         return state, []
-    if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
-        return state, []
-    stream = replace(fl, cursor=rec_seq) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None)
-    state, effects = state.put(replace(stream, cursor=rec_seq), replace(drive, mail_cursor=rec_seq)), []
+    if rec_seq is not None:
+        if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
+            return state, []
+        stream = replace(fl, cursor=rec_seq) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None)
+        state = state.put(replace(stream, cursor=rec_seq), replace(drive, mail_cursor=rec_seq))
     for target in targets:
         if target == drive.lane:
             state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)

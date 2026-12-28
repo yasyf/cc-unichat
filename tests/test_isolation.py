@@ -18,14 +18,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+import ccu
 from ccu import ro
 from cc_unichat import cli, config, log, meta, pages, pi, reduce, spend, web
-from cc_unichat.changes import Approval, Change
+from cc_unichat.changes import APPROVE, Approval, Change, PastQueue
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
-from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, scoped
-from tests.cases import QUESTION
+from tests.cases import QUESTION, YES_NO
 from tests.test_reduce import Story
 from tests.test_web import frames
 
@@ -957,7 +958,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
             "head": head_a,
             "checks": "green",
             "approval": app_a,
-            "actions": [],
+            "actions": ["approve"],
         }
         for bad_ap in (
             f"/api/drives/drive%3Aa/lanes/wrong-lane/approval?id={quote(app_a, safe='')}",
@@ -2178,3 +2179,629 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
             print(f"\nSCOPED_STARTUP_TIMINGS={json.dumps({'first': first, 'reopen': reopen})}", flush=True)
         assert first["startup_event_queries"] == 0 and reopen["startup_event_queries"] == 0
         assert first["durable_write_ms"] < 2000.0 and reopen["durable_write_ms"] < 2000.0
+
+
+@pytest.mark.anyio
+async def test_expected_run_refuses_stale_reply_and_stop_after_replacement_without_write_or_effects(
+    tmp_path: Path,
+) -> None:
+    stopped: list[str] = []
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "local", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def stop_run(_id: str, effect: Effect, _state: State) -> None:
+        stopped.append(effect.data["run"])
+        return None
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    executors = {
+        "run.start": start_run,
+        "run.stop": stop_run,
+        "run.follow": noop,
+        "judge": noop,
+        "title": noop,
+        "host.release": noop,
+    }
+    store = log.DriveLog(tmp_path / "drives.db")
+    drives = Drives(store, executors, now=lambda: 100.0)
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "alpha"})
+        ask_a, coord_a = f"ask-{da.state.seq}", da.state["lane-a"].run
+        da.submit("task", ask_a, {"brief": "primary", "role": "operator"})
+        task_a, run_a = f"task-{da.state.seq}", f"run-{da.state.seq}"
+        da.submit("task", ask_a, {"brief": "sibling", "role": "operator"})
+        task_sib, run_sib = f"task-{da.state.seq}", f"run-{da.state.seq}"
+
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "beta"})
+        ask_b = f"ask-{db.state.seq}"
+        db.submit("task", ask_b, {"brief": "other drive", "role": "operator"})
+        task_b, run_b = f"task-{db.state.seq}", f"run-{db.state.seq}"
+
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+        assert da.state[run_a].open and da.state[run_sib].open and db.state[run_b].open
+
+        da.submit("run.ended", run_a, {"outcome": "lost"})
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        rep = next(r.id for r in da.state.live(Run) if r.about == task_a)
+        assert rep != run_a and not da.state[run_a].open and da.state[rep].open and db.state[run_b].open
+
+        seq_a, seq_b = da.state.seq, db.state.seq
+        rows_a = store.db.execute("select count(*) from events where drive = ?", ("drive-a",)).fetchone()[0]
+        rows_b = store.db.execute("select count(*) from events where drive = ?", ("drive-b",)).fetchone()[0]
+        pend_a = da.log.pending()
+        assert stopped == []
+
+        def send(kind: str, **data: Any) -> dict[str, Any]:
+            return drives.answer({"drive": "drive-a", "kind": kind, "subject": task_a, "data": data})
+
+        for kind, body in (
+            ("task.answered", {"text": "stale", "expected_run": run_a}),
+            ("task.answered", {"run": coord_a, "text": "stale", "expected_run": run_a}),
+            ("task.stopped", {"why": "stale", "expected_run": run_a}),
+            ("task.stopped", {"why": "other drive", "expected_run": run_b}),
+        ):
+            assert "refused" in send(kind, **body)
+
+        assert da.state.seq == seq_a and db.state.seq == seq_b
+        assert store.db.execute("select count(*) from events where drive = ?", ("drive-a",)).fetchone()[0] == rows_a
+        assert store.db.execute("select count(*) from events where drive = ?", ("drive-b",)).fetchone()[0] == rows_b
+        assert da.log.pending() == pend_a and not da.running and stopped == []
+        assert da.state[task_a].open and da.state[rep].open and da.state[rep].inbox == ()
+        assert da.state[task_sib].open and da.state[run_sib].open
+        assert db.state[task_b].open and db.state[run_b].open and db.state[run_b].inbox == ()
+
+        ok_ans = send("task.answered", run=coord_a, text="hit", expected_run=rep)
+        assert "seq" in ok_ans and da.state[task_a].open and da.state[rep].inbox == (ok_ans["seq"],)
+        assert db.state[run_b].inbox == () and stopped == []
+
+        ok_stop = send("task.stopped", why="done", expected_run=rep)
+        assert "seq" in ok_stop
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert not da.state[task_a].open and da.state[task_a].outcome == "stopped"
+        assert stopped == [rep]
+        assert da.state[task_sib].open and da.state[run_sib].open
+        assert db.state[task_b].open and db.state[run_b].open
+
+        seq_done = da.state.seq
+        assert "refused" in send("task.stopped", why="again", expected_run=rep)
+        assert da.state.seq == seq_done
+    finally:
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_scoped_stream(tmp_path: Path) -> None:
+    import re as _re
+
+    clock, db_path, delivered = [100.0], tmp_path / "drives.db", list[dict[str, Any]]()
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        pid = effect.data["post"]
+        return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
+
+    async def deliver(_id: str, effect: Effect, _state: State) -> None:
+        delivered.append(dict(effect.data))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    inert = ("run.follow", "run.check", "run.stop", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell", "change.read")
+    executors = {"run.start": start_run, "publish": publish, "deliver_answer": deliver, **{k: noop for k in inert}}
+
+    async def boot() -> tuple[log.DriveLog, Drives, web.Web, int]:
+        st = log.DriveLog(db_path)
+        dr = Drives(st, executors, now=lambda: clock[0], slots=PhysicalSlots(local=4, jobs=4))
+        ch = web.Web(dr)
+        urls = await ch.listen(port=0)
+        return st, dr, ch, int(urls[0].rsplit(":", 1)[1].rstrip("/"))
+
+    async def shutdown(st: log.DriveLog, dr: Drives, ch: web.Web) -> None:
+        await ch.close()
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        st.db.close()
+
+    async def open_sse(port: int, path: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, Any, dict[str, Any]]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        await w.drain()
+        await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5.0)
+        dec, buf = zlib.decompressobj(31), bytearray()
+        while b"\n\n" not in buf:
+            buf += dec.decompress(await asyncio.wait_for(r.read(65536), 5.0))
+        first, _, rest = bytes(buf).partition(b"\n\n")
+        return r, w, (dec, bytearray(rest)), json.loads(first.decode().splitlines()[1].split(": ", 1)[1])
+
+    async def next_sse(r: asyncio.StreamReader, state_buf: tuple[Any, bytearray]) -> dict[str, Any]:
+        dec, buf = state_buf
+        while b"\n\n" not in buf:
+            buf += dec.decompress(await asyncio.wait_for(r.read(65536), 5.0))
+        idx = buf.index(b"\n\n")
+        frame = bytes(buf[:idx]).decode().splitlines()
+        del buf[: idx + 2]
+        return json.loads(frame[1].split(": ", 1)[1])
+
+    st, dr, ch, port = await boot()
+    try:
+        da, db = dr.open("drive-a"), dr.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}})
+        da_ask = next(a.id for a in da.state.live(Ask) if a.mail)
+        da_task = next(t.id for t in da.state.live(Task) if t.ask == da_ask)
+        run_a = next(r.id for r in da.state.live(Run) if r.about == da_task)
+        db_ask = next(a.id for a in db.state.live(Ask) if a.mail)
+        db_task = next(t.id for t in db.state.live(Task) if t.ask == db_ask)
+        run_b = next(r.id for r in db.state.live(Run) if r.about == db_task)
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+
+        # Nested ask under da_ask inside drive-a; originating worker must belong to drive-a.
+        da.submit("lane.asked", "lane-a", {"text": "nested child ask", "parent": da_ask})
+        nested_ask = next(a.id for a in da.state.live(Ask) if a.parent == da_ask)
+        assert nested_ask != "drive-a" and nested_ask != da_ask
+        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_b, "request_id": "req-cross", "doc": YES_NO}}, local=False)
+        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": "lane-a", "data": {"run": run_a, "request_id": "req-bad", "doc": YES_NO}}, local=False)
+
+        dup_doc = {
+            "title": "Pick lane path",
+            "blocks": [{"kind": "options", "options": [
+                {"label": "Proceed", "detail": "Fast path"},
+                {"label": "Proceed", "detail": "Safe path"},
+            ]}],
+        }
+        asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_a, "request_id": "req-orig-nested", "doc": dup_doc}}, local=False)
+        dec_id = f"dec-{asked['seq']}"
+        # Also put Approval & PastQueue in drive-a to confirm exclusion from option_id projection and /api/answers.
+        head_p = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        app_id, pq_id = f"acme/repo#1@{head_p[:7]}", "pq-1"
+        _persist_subjects(
+            st,
+            "drive-a",
+            Change(id="acme/repo#1", wait=OWNER, repo="acme/repo", number=1, ask=da_ask, lane="lane-a", head=head_p, active=100.0, read=head_p, approval=app_id),
+            Approval(id=app_id, wait=OWNER, ask=da_ask, lane="lane-a", change="acme/repo#1", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            PastQueue(id=pq_id, wait=OWNER, ask=da_ask, lane="lane-a", change="acme/repo#1", head=head_p, doc={"blocks": [{"kind": "options", "options": [{"label": "Keep"}]}]}),
+        )
+        da.state = st.load("drive-a")
+        while da.running:
+            await asyncio.gather(*list(da.running))
+
+        # Extract real joined shell token from GET / HTML.
+        c_shell, _, body_shell = await http_get_full(port, "/")
+        assert c_shell == 200
+        m_tok = _re.search(r'<meta name="ccu-token" content="([^"]+)">', body_shell.decode())
+        assert m_tok is not None
+        shell_token = m_tok.group(1)
+
+        # Open scoped SSE streams on both drive-a and drive-b.
+        ra, wa, bufa, snapa = await open_sse(port, "/stream?drive=drive-a")
+        rb, wb, bufb, _ = await open_sse(port, "/stream?drive=drive-b")
+        try:
+            dec_view = snapa["view"]["decisions"][dec_id]
+            opts = dec_view["options"]
+            assert len(opts) == 2 and opts[0]["label"] == opts[1]["label"] == "Proceed" and opts[0]["id"] != opts[1]["id"]
+            assert snapa["view"]["decisions"][app_id]["options"] == [APPROVE] and "revision" not in snapa["view"]["decisions"][app_id]
+            assert snapa["view"]["decisions"][pq_id]["options"] == ["Keep"] and "revision" not in snapa["view"]["decisions"][pq_id]
+            rev = dec_view["revision"]
+            second_opt = opts[1]["id"]
+
+            # Reject bad auth, extra label/position fields, wrong drive, unknown option, and Approval/PastQueue.
+            assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "r-bad-auth"}, None))[0] == 403
+            assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "r-extra", "label": "Proceed"}, shell_token))[0] == 400
+            assert (await http_post_full(port, "/api/answers", {"drive": "drive-b", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "r-wrong-d"}, shell_token))[0] == 409
+            assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": dec_id, "option_id": "Proceed", "revision": rev, "request_id": "r-raw-lbl"}, shell_token))[0] == 409
+            assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": app_id, "option_id": second_opt, "revision": rev, "request_id": "r-app"}, shell_token))[0] == 400
+            assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": pq_id, "option_id": second_opt, "revision": rev, "request_id": "r-pq"}, shell_token))[0] == 400
+
+            # Authenticated POST /api/answers using joined shell token -> delivers actual selected drive "drive-a" + option_id + original question request_id!
+            code_a, _, body_a = await http_post_full(
+                port, "/api/answers",
+                {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "ans-req-1"},
+                shell_token,
+            )
+            assert code_a == 200
+            rcpt = json.loads(body_a)
+            assert rcpt == {"saved": True, "private": True, "receipt": da.state[dec_id].answer_seq, "option_id": second_opt, "label": "Proceed"}
+            while da.running:
+                await asyncio.gather(*list(da.running))
+            assert delivered == [{
+                "drive": "drive-a",
+                "run": run_a,
+                "request_id": "req-orig-nested",
+                "decision": dec_id,
+                "answer": "Proceed",
+                "answer_seq": rcpt["receipt"],
+                "option_id": second_opt,
+            }]
+
+            # Scoped stream change reaches drive-a board after answer, NOT drive-b.
+            ch.flush()
+            delta_ans = await next_sse(ra, bufa)
+            assert delta_ans["view"]["decisions"][dec_id]["answer"] == "Proceed"
+            assert delta_ans["view"]["decisions"][dec_id]["answer_seq"] == rcpt["receipt"]
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(rb.read(1), 0.05)
+
+            # Receipt-bound Undo via existing /act with answer_seq (wrong seq -> 409, matching seq -> 200 & scoped stream update).
+            assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": rcpt["receipt"] + 99}, shell_token))[0] == 409
+            c_u, _, _ = await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": rcpt["receipt"]}, shell_token)
+            assert c_u == 200 and da.state[dec_id].open and da.state[dec_id].answer is None
+            ch.flush()
+            delta_undo = await next_sse(ra, bufa)
+            assert delta_undo["view"]["decisions"][dec_id]["open"] is True and delta_undo["view"]["decisions"][dec_id]["answer"] is None
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(rb.read(1), 0.05)
+
+            # Answer again with new request_id, then restart and prove idempotent retry + conflict refusal.
+            c_a2, _, b_a2 = await http_post_full(
+                port, "/api/answers",
+                {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "ans-req-2"},
+                shell_token,
+            )
+            assert c_a2 == 200
+            rcpt2 = json.loads(b_a2)
+            while da.running:
+                await asyncio.gather(*list(da.running))
+            assert len(delivered) == 2
+        finally:
+            wa.close()
+            wb.close()
+    finally:
+        await shutdown(st, dr, ch)
+
+    # Restart and verify idempotent retry returns original receipt with zero extra delivery, conflicting reuse returns 409.
+    st2, dr2, ch2, port2 = await boot()
+    try:
+        dr2.started()
+        dr2.resume()
+        c_rep, _, b_rep = await http_post_full(
+            port2, "/api/answers",
+            {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "ans-req-2"},
+            ch2.token,
+        )
+        assert c_rep == 200 and json.loads(b_rep) == rcpt2 and len(delivered) == 2
+        c_conf, _, _ = await http_post_full(
+            port2, "/api/answers",
+            {"drive": "drive-a", "id": dec_id, "option_id": opts[0]["id"], "revision": rev, "request_id": "ans-req-2"},
+            ch2.token,
+        )
+        assert c_conf == 409 and len(delivered) == 2
+    finally:
+        await shutdown(st2, dr2, ch2)
+
+
+@pytest.mark.anyio
+async def test_web_act_steer_dispatches_single_steer_run_for_active_worker_only_no_resume(tmp_path: Path) -> None:
+    steered: list[dict[str, Any]] = []
+    started: list[str] = []
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        started.append(rid)
+        return "run.started", rid, {"host": "local", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1, "driver": pi.DRIVER}
+
+    async def fake_steer(_id: str, effect: Effect, _state: State) -> None:
+        steered.append(dict(effect.data))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    execs = {"run.start": start_run, "run.steer": fake_steer, **{k: noop for k in ("run.follow", "run.stop", "judge", "title", "publish", "react", "cci.follow", "cci.reads")}}
+    store = log.DriveLog(tmp_path / "steer-web.db")
+    drives = Drives(store, execs, now=lambda: 100.0, slots=PhysicalSlots(local=4, jobs=2))
+    channel = web.Web(drives)
+    urls = await channel.listen(port=0)
+    port = int(urls[0].rsplit(":", 1)[1].rstrip("/"))
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "alpha"})
+        ask_a, coord_a = f"ask-{da.state.seq}", da.state["lane-a"].run
+        da.submit("task", ask_a, {"brief": "active worker", "role": "operator"})
+        task_a, run_a = f"task-{da.state.seq}", f"run-{da.state.seq}"
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "beta"})
+        ask_b = f"ask-{db.state.seq}"
+        db.submit("task", ask_b, {"brief": "other worker", "role": "operator"})
+        run_b = f"run-{db.state.seq}"
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+
+        # Auth, origin, fromCustom, blank text, cross-drive, coordinator refusals.
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "hi"}, None))[0] == 403
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "hi"}, channel.token, origin="http://evil.invalid"))[0] == 403
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "hi", "fromCustom": True}, channel.token))[0] == 403
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "   "}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-b", "action": f"steer:{run_a}", "value": "hi"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{coord_a}", "value": "hi"}, channel.token))[0] == 409
+        assert steered == []
+
+        # Valid steer on active worker dispatches once to steer_run({drive, run, text}).
+        c_ok, _, b_ok = await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "focus on tests"}, channel.token)
+        assert c_ok == 200 and json.loads(b_ok)["status"] == "queued"
+        assert steered == [{"drive": "drive-a", "run": run_a, "text": "focus on tests"}]
+
+        # Ended run is refused with 409 and NEVER resumed or restarted.
+        starts_before = len(started)
+        da.submit("run.ended", run_a, {"outcome": "ok"})
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"steer:{run_a}", "value": "too late"}, channel.token))[0] == 409
+        assert len(steered) == 1 and len(started) == starts_before
+        assert db.state[run_b].open
+    finally:
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbound: list[str] = []
+
+    async def noop(_id: str, effect: Effect, _state: State) -> None:
+        if effect.kind in ("enqueue", "withdraw", "change.read"):
+            outbound.append(effect.kind)
+        return None
+
+    execs = {k: noop for k in ("run.start", "run.follow", "publish", "react", "judge", "title", "enqueue", "withdraw", "change.read", "change.grade")}
+    db_path = tmp_path / "approval-drives.db"
+
+    async def boot() -> tuple[log.DriveLog, Drives, web.Web, int]:
+        st = log.DriveLog(db_path)
+        dr = Drives(st, execs, now=lambda: 100.0)
+        ch = web.Web(dr, owner="owner@example.test")
+        urls = await ch.listen(port=0)
+        return st, dr, ch, int(urls[0].rsplit(":", 1)[1].rstrip("/"))
+
+    async def shutdown(st: log.DriveLog, dr: Drives, ch: web.Web) -> None:
+        await ch.close()
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        st.db.close()
+
+    h1 = "1111111122222222333333334444444455555555"
+    h2 = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
+    app_ok, app_unread = f"acme/app#7@{h1[:7]}", f"acme/app#8@{h2[:7]}"
+    st, dr, ch, port = await boot()
+    try:
+        da, db, dp = dr.open("drive-a"), dr.open("drive-b"), dr.open("drive-p")
+        for d, ln in ((da, "lane-a"), (db, "lane-b"), (dp, "lane-p")):
+            d.submit("lane.configured", ln, {"channel": f"C-{ln}"})
+            d.submit("lane.asked", ln, {"text": f"ask {ln}"})
+        ask_a = next(a.id for a in da.state.live(Ask))
+        ask_p = next(a.id for a in dp.state.live(Ask))
+        _persist_subjects(
+            st,
+            "drive-a",
+            Change(id="acme/app#7", wait=OWNER, repo="acme/app", number=7, ask=ask_a, lane="lane-a", head=h1, active=100.0, read=h1, title="Eligible PR", verdict="green", fresh=True, approval=app_ok),
+            Approval(id=app_ok, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#7", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Change(id="acme/app#8", wait=OWNER, repo="acme/app", number=8, ask=ask_a, lane="lane-a", head=h2, active=100.0, read="", title="Unread PR", verdict="pending", approval=app_unread),
+            Approval(id=app_unread, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#8", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+        )
+        _persist_subjects(
+            st,
+            "drive-p",
+            Change(id="acme/app#9", wait=OWNER, repo="acme/app", number=9, ask=ask_p, lane="lane-p", head=h1, active=100.0, read=h1, title="Paused PR", verdict="green", approval=f"acme/app#9@{h1[:7]}"),
+            Approval(id=f"acme/app#9@{h1[:7]}", wait=OWNER, ask=ask_p, lane="lane-p", change="acme/app#9", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+        )
+        st.pause("drive-p")
+        da.state, dp.state = st.load("drive-a"), st.load("drive-p")
+
+        # GET eligibility: eligible -> ["approve"]; unread head -> []; paused drive -> [].
+        url_ok = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_ok, safe='')}"
+        url_un = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_unread, safe='')}"
+        url_p = f"/api/drives/drive-p/lanes/lane-p/approval?id={quote(f'acme/app#9@{h1[:7]}', safe='')}"
+        assert json.loads((await http_get(port, url_ok))[1])["actions"] == ["approve"]
+        assert json.loads((await http_get(port, url_un))[1])["actions"] == []
+        assert json.loads((await http_get(port, url_p))[1])["actions"] == []
+
+        # POST auth, validation, scoping, stale/unread head, paused drive.
+        assert (await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, None))[0] == 403
+        assert (await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token, origin="http://other.invalid"))[0] == 403
+        assert (await http_post_full(port, url_ok, {"action": "hold", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 400
+        assert (await http_post_full(port, f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_ok, safe='')}", {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 404
+        assert (await http_post_full(port, f"/api/drives/drive-a/lanes/wrong/approval?id={quote(app_ok, safe='')}", {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 404
+        assert (await http_post_full(port, url_ok, {"action": "approve", "head": h2, "request_id": "ap-stale"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_un, {"action": "approve", "head": h2, "request_id": "ap-un"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_p, {"action": "approve", "head": h1, "request_id": "ap-p"}, ch.token))[0] == 409
+
+        # Valid POST commits normal head-bound approval and returns real receipt.
+        c_ap, _, b_ap = await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token)
+        assert c_ap == 200
+        rcpt = json.loads(b_ap)
+        assert rcpt == {"approved": True, "action": "approve", "head": h1, "request_id": "ap-1", "receipt": da.state[app_ok].answer_seq}
+        assert not da.state[app_ok].open and da.state[app_ok].answer == APPROVE and da.state["acme/app#7"].approved == h1
+        assert (await http_get(port, url_ok))[0] == 404
+    finally:
+        await shutdown(st, dr, ch)
+
+    # Restart: identical retry returns same 200 receipt; conflicting request_id or second request_id gets 409.
+    st2, dr2, ch2, port2 = await boot()
+    try:
+        c_retry, _, b_retry = await http_post_full(port2, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch2.token)
+        assert c_retry == 200 and json.loads(b_retry) == rcpt
+        assert (await http_post_full(port2, url_ok, {"action": "approve", "head": h2, "request_id": "ap-1"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_ok, {"action": "approve", "head": h1, "request_id": "ap-2"}, ch2.token))[0] == 409
+    finally:
+        await shutdown(st2, dr2, ch2)
+
+
+@pytest.mark.anyio
+async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import effects as _effects
+    from cc_unichat import run as _run
+    from tests.test_pi_resident import make_test_daemon, setup_fake_env, wait_until
+
+    home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(_effects, "HOME", home)
+    monkeypatch.setattr(_run, "HOME", home)
+    monkeypatch.setitem(_run.PROFILES["role"], "find", {**_run.PROFILES["role"]["find"], "model": "pi:neon"})
+
+    # 1. Start a REAL worker on the legacy single-log build (env has CCU_RUN and NO CCU_DRIVE).
+    legacy_daemon = make_test_daemon(home)
+    try:
+        legacy_daemon.submit("lane.configured", "lane-a", {"channel": "C1", "model": "pi:neon", "driver": pi.DRIVER})
+        legacy_daemon.submit("lane.asked", "lane-a", {"text": "legacy drive alpha"})
+        await wait_until(lambda: next((r for r in legacy_daemon.state.of(Run) if r.role == "owner" and not r.open), None))
+        ask_a = next(a.id for a in legacy_daemon.state.of(Ask))
+        legacy_daemon.submit("task", ask_a, {"brief": "HOLD:pre1 legacy worker", "role": "find"})
+        pid1 = await wait_until(lambda: (p := gate_dir / "pre1.ready").is_file() and int(p.read_text()))
+        w1 = await wait_until(
+            lambda: (r := next((x for x in legacy_daemon.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        assert w1.pid == pid1
+        # Verify the legacy build launched this worker with NO CCU_DRIVE.
+        launch_rows = [json.loads(ln) for ln in log_file.read_text().splitlines() if json.loads(ln).get("op") == "launch"]
+        w1_launch = next(r for r in launch_rows if r.get("pid") == pid1)
+        assert w1_launch.get("drive", "") == ""
+
+        # Also add a second lane + drive and a pre-transfer open remote run on drive-b.
+        legacy_daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
+        legacy_daemon.submit("lane.asked", "lane-b", {"text": "legacy drive beta"})
+        ask_b = next(a.id for a in legacy_daemon.state.of(Ask) if a.id != ask_a)
+        legacy_daemon.submit("task", ask_b, {"brief": "remote work", "role": "builder"})
+        rem_run = next(r.id for r in legacy_daemon.state.live(Run) if r.role == "builder")
+        legacy_daemon.submit("run.started", rem_run, {"host": "bx-rem", "workspace": "ws-beta", "stream": str(tmp_path / "rem.jsonl"), "pid": 2})
+
+        for t in list(legacy_daemon.running):
+            t.cancel()
+        if legacy_daemon.timer:
+            legacy_daemon.timer.cancel()
+        if legacy_daemon.running:
+            await asyncio.gather(*list(legacy_daemon.running), return_exceptions=True)
+        legacy_daemon.log.db.close()
+        _run.SENT.clear()
+        _run.STEERING.clear()
+        assert _run.living(pid1)
+
+        # 2. Transfer legacy DB into multi-drive DriveLog via carry() and boot scoped Drives + Web.
+        carried_home = tmp_path / "carried"
+        carried_home.mkdir()
+        legacy_ro = Log(home / "log.db", readonly=True)
+        carried_store = log.DriveLog(carried_home / "log.db")
+        try:
+            log.carry(legacy_ro, carried_store, {"lane-a": ask_a, "lane-b": ask_b})
+        finally:
+            legacy_ro.db.close()
+
+        async def noop(_id: str, _effect: Effect, _state: State) -> None:
+            return None
+
+        execs = dict(_effects.EXECUTORS) | {k: noop for k in ("publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")}
+        drives = Drives(carried_store, execs, slots=PhysicalSlots(local=4, jobs=2))
+        channel = web.Web(drives, owner="owner@example.test")
+        peer_node = ["ws-beta"]
+
+        async def fake_whois(*_args: str) -> str:
+            return json.dumps({"Node": {"Name": f"{peer_node[0]}.example.invalid."}, "UserProfile": {"LoginName": "tagged-devices"}})
+
+        monkeypatch.setattr(web, "run", fake_whois)
+        sock = carried_home / "ccu.sock"
+        drives.started()
+        unix_srv = await drives.listen(sock)
+        tailnet_srv = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+        tport = tailnet_srv.sockets[0].getsockname()[1]
+        try:
+            da = drives.daemons[ask_a]
+            await wait_until(lambda: not any(e.kind == "run.check" for _, e in da.log.pending()))
+            assert da.state[w1.id].open and da.state[w1.id].pid == pid1
+
+            # 3. Actual old client calls WITHOUT CCU_DRIVE from the adopted legacy worker!
+            # 3a. Local mode=ro reads (ccu show / show --list / spend / log)
+            got_show, err_show = ccu.local_read({"kind": "show", "subject": w1.about, "data": {"run": w1.id}}, carried_home)
+            assert err_show is None and got_show["id"] == w1.about
+            got_list, err_list = ccu.local_read({"kind": "show", "subject": "", "data": {"run": w1.id, "list": True}}, carried_home)
+            assert err_list is None and "lane-a" in got_list and "lane-b" not in got_list
+            got_spend, err_spend = ccu.local_read({"kind": "spend", "subject": "", "data": {"run": w1.id}}, carried_home)
+            assert err_spend is None and "dollars" in got_spend
+            got_log, err_log = ccu.local_read({"kind": "log", "subject": "", "data": {"run": w1.id, "limit": 5}}, carried_home)
+            assert err_log is None and got_log["events"]
+
+            # 3b. Local ccu.sock JSONL calls (inbox, problem, tell) without drive
+            raw_inbox = await asyncio.to_thread(ccu.wire, {"kind": "inbox", "subject": w1.id, "data": {"run": w1.id}}, carried_home)
+            assert "items" in json.loads(raw_inbox)
+            raw_prob = await asyncio.to_thread(ccu.wire, {"kind": "problem", "subject": "pre-transfer-check", "data": {"run": w1.id, "words": "legacy env ok"}}, carried_home)
+            assert "seq" in json.loads(raw_prob)
+
+            # 3c. Remote pre-transfer worker POST /ccu WITHOUT drive (authenticated by Tailscale node).
+            c_rem, _, b_rem = await http_post_full(tport, "/ccu", {"kind": "show", "subject": rem_run}, None, origin="")
+            assert c_rem == 200 and json.loads(b_rem)["workspace"] == "ws-beta"
+            # Conflicting explicit drive on remote /ccu is refused 403.
+            assert (await http_post_full(tport, "/ccu", {"drive": ask_a, "kind": "show", "subject": rem_run}, None, origin=""))[0] == 403
+
+            # 4. Strict refusals: missing drive without run, conflicting explicit drive, ambiguity, closed run.
+            assert ccu.local_read({"kind": "show", "subject": "lane-a", "data": {}}, carried_home)[1] == "drive id is required"
+            assert "refused" in json.loads(await asyncio.to_thread(ccu.wire, {"kind": "show", "subject": "lane-a", "data": {}}, carried_home))
+            assert "belongs to" in (ccu.local_read({"kind": "show", "subject": w1.about, "data": {"run": w1.id, "drive": ask_b}}, carried_home)[1] or "")
+            assert "belongs to" in json.loads(await asyncio.to_thread(ccu.wire, {"drive": ask_b, "kind": "inbox", "subject": w1.id, "data": {"run": w1.id}}, carried_home)).get("refused", "")
+
+            # Conflicting explicit drive on local /box is refused 403.
+            br, bw = await asyncio.open_unix_connection(str(sock))
+            try:
+                box_body = json.dumps({"drive": ask_b, "run": w1.id, "command": "echo hi"}).encode()
+                bw.write(f"POST /box HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(box_body)}\r\n\r\n".encode() + box_body)
+                await bw.drain()
+                box_resp = await asyncio.wait_for(br.read(), 5.0)
+                assert b"403" in box_resp.split(b"\r\n", 1)[0] and b"belongs to" in box_resp
+            finally:
+                bw.close()
+
+            # Ambiguity across drives (simulated duplicate persisted run row bypassing one_drive trigger) is refused everywhere.
+            carried_store.db.execute("drop trigger if exists one_drive")
+            raw_w1 = carried_store.db.execute("select data from subjects where drive = ? and id = ?", (ask_a, w1.id)).fetchone()[0]
+            carried_store.db.execute("insert into subjects values(?, ?, 'Run', ?)", (ask_b, w1.id, raw_w1))
+            assert "ambiguous" in (ccu.local_read({"kind": "show", "subject": w1.about, "data": {"run": w1.id}}, carried_home)[1] or "")
+            assert "ambiguous" in json.loads(await asyncio.to_thread(ccu.wire, {"kind": "inbox", "subject": w1.id, "data": {"run": w1.id}}, carried_home)).get("refused", "")
+            carried_store.db.execute("delete from subjects where drive = ? and id = ?", (ask_b, w1.id))
+
+            # Finish worker -> closed run without drive is refused!
+            (gate_dir / "pre1.go").write_text("go")
+            await wait_until(lambda: not da.state[w1.id].open)
+            assert "closed" in (ccu.local_read({"kind": "show", "subject": w1.about, "data": {"run": w1.id}}, carried_home)[1] or "")
+            assert "closed" in json.loads(await asyncio.to_thread(ccu.wire, {"kind": "inbox", "subject": w1.id, "data": {"run": w1.id}}, carried_home)).get("refused", "")
+        finally:
+            unix_srv.close()
+            tailnet_srv.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+                for t in list(dm.running):
+                    t.cancel()
+            carried_store.db.close()
+    finally:
+        await pi.terminate_residents(home)
+        for p in (home / "runs").glob("*.pid"):
+            await pi.terminate_group(_run.read_pid(p))

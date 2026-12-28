@@ -8,12 +8,11 @@ from typing import Any
 from . import config
 from .changes import spawned
 from .effects import Outcome, executor, wait
-from .hosts import META, reachable, seq
+from .hosts import DRIVE, META, reachable, seq
 from .model import OWNER, Ask, Effect, Event, Lane, Run, State, Subject, Task, Wait, dashboard
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, lane_of, mail, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
-DRIVE: ContextVar[str] = ContextVar("ccu_drive", default="")
 MAILBOX: ContextVar[str | None] = ContextVar("ccu_fault_mailbox", default=None)
 
 

@@ -223,6 +223,8 @@ class Decision(Subject):
     picked: tuple[str, ...] = ()
     closed: str | None = None
     closed_at: float | None = None
+    run: str | None = None
+    request_id: str | None = None
 
     def edges(self) -> set[tuple[str, str]]:
         out = super().edges()

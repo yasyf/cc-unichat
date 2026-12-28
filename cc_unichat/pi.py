@@ -8,29 +8,26 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
-import uuid
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from . import effects
 from .hosts import PROFILES, parse_json, price
 
-DRIVER, PROTOCOL_VERSION, PRICES = "pi", 1, PROFILES["prices"]
+DRIVER, PRICES = "pi", PROFILES["prices"]
 TOOLS = {"read": "Read", "edit": "Edit", "write": "Write", "bash": "Bash", "grep": "Grep", "find": "Glob", "ls": "LS"}
 QUIET = frozenset(
     "agent_start agent_end turn_start turn_end message_start message_update "
     "tool_execution_start tool_execution_update tool_execution_end queue_update "
-    "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
+    "thinking_level_changed session_info_changed compaction_start auto_retry_start ccu.pid".split()
 )
-SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+STEER_ID = re.compile(r"^ccu-s(\d+)-")
 NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 GIT_PIN = re.compile(
     r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
@@ -160,7 +157,7 @@ def ccu_daemon_registered() -> bool:
     tdir = Path(e) if (e := os.environ.get("AGENT_CORE_TOOLS_DIR")) else Path.home() / ".local/state/agent-core/tools"
     if (tdir / "ccu.sock").exists():
         return True
-    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == PROTOCOL_VERSION:
+    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == 1:
         if row.get("name") == "ccu" and isinstance(sock := row.get("socket"), str) and sock:
             return True
     return any(
@@ -231,6 +228,11 @@ def prepare_home(
     return agent_dir, sess_dir
 
 
+def session_arg(sess_dir: Path, session_id: str) -> str:
+    matches = sorted(sess_dir.glob(f"*_{session_id}.jsonl"))
+    return str(matches[-1]) if matches else session_id
+
+
 def pi_argv(
     provider: str | None,
     model: str,
@@ -266,80 +268,29 @@ def argv(
     return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
 
 
-def sessions_dir() -> Path:
-    if raw := os.environ.get("AGENT_CORE_SESSIONS_DIR"):
-        return Path(raw)
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-core" / "sessions"
+def consumed_seqs(event: Mapping[str, Any]) -> list[int]:
+    if event.get("type") != "message_end" or not isinstance(msg := event.get("message"), Mapping):
+        return []
+    if msg.get("role") != "user":
+        return []
+    body = parse_json(content_text(msg.get("content")))
+    if any(k in body for k in ("projection", "role", "session")) or not isinstance(evs := body.get("events"), list):
+        return []
+    return [s for e in evs if isinstance(e, Mapping) and isinstance(s := e.get("seq"), int)]
 
 
-def meta_path(home: Path, lane: str) -> Path:
-    return home / "pi" / f"{hashlib.sha256(lane.encode()).hexdigest()[:12]}.json"
+def meta_path(home: Path, lane: str, drive: str = "") -> Path:
+    key = f"{drive}\x1f{lane}" if drive else lane
+    return home / "pi" / f"{hashlib.sha256(key.encode()).hexdigest()[:12]}.json"
 
 
-def read_meta(home: Path, lane: str) -> dict[str, Any]:
-    return parse_json(p.read_bytes()) if (p := meta_path(home, lane)).is_file() else {}
+def read_meta(home: Path, lane: str, drive: str = "") -> dict[str, Any]:
+    return parse_json(p.read_bytes()) if (p := meta_path(home, lane, drive)).is_file() else {}
 
 
-def write_meta(home: Path, lane: str, data: Mapping[str, Any]) -> Path:
-    write_atomic(p := meta_path(home, lane), json.dumps(data, sort_keys=True) + "\n", mode=0o600)
+def write_meta(home: Path, lane: str, data: Mapping[str, Any], drive: str = "") -> Path:
+    write_atomic(p := meta_path(home, lane, drive), json.dumps(data, sort_keys=True) + "\n", mode=0o600)
     return p
-
-
-def remove_meta(home: Path, lane: str) -> None:
-    meta_path(home, lane).unlink(missing_ok=True)
-
-
-def registry_path(session_id: str, directory: Path | None = None) -> Path:
-    return (directory or sessions_dir()) / f"{SAFE_ID.sub('_', session_id).strip('.') or 'session'}.json"
-
-
-def read_registry(session_id: str | None, directory: Path | None = None) -> dict[str, Any] | None:
-    if session_id and (p := registry_path(session_id, directory)).is_file():
-        if (row := parse_json(p.read_bytes())).get("v") == PROTOCOL_VERSION:
-            return row
-    return None
-
-
-def remove_stale_registry(session_id: str, directory: Path | None = None) -> None:
-    reg = read_registry(session_id, directory)
-    if reg is None or not pid_alive(reg.get("pid"), reg.get("pid_started_ms")):
-        registry_path(session_id, directory).unlink(missing_ok=True)
-
-
-def pid_started_ms(pid: int) -> int | None:
-    env = os.environ | {"LC_ALL": "C"}
-    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, env=env, timeout=5)
-    if out.returncode != 0 or not (raw := out.stdout.strip()):
-        return None
-    try:
-        dt = datetime.strptime(" ".join(raw.split()), "%a %b %d %H:%M:%S %Y").astimezone(UTC)
-        return int(dt.timestamp() * 1000)
-    except ValueError:
-        return None
-
-
-def pid_alive(pid: int | None, started_ms: int | None = None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        if os.waitpid(pid, os.WNOHANG)[0]:
-            return False
-    except ChildProcessError:
-        try:
-            os.kill(pid, 0)
-        except (ProcessLookupError, PermissionError):
-            return False
-    return started_ms is None or (actual := pid_started_ms(pid)) is None or abs(actual - started_ms) <= 2000
-
-
-def entry_alive(entry: Mapping[str, Any] | None) -> bool:
-    if not isinstance(entry, Mapping) or not pid_alive(entry.get("pid"), entry.get("pid_started_ms")):
-        return False
-    sock = entry.get("deliver_socket")
-    try:
-        return isinstance(sock, str) and bool(sock) and stat.S_ISSOCK(os.stat(sock).st_mode)
-    except OSError:
-        return False
 
 
 def _ndjson_offsets(raw: bytes) -> Iterator[tuple[int, dict[str, Any]]]:
@@ -356,24 +307,23 @@ def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:
     return (ev for _, ev in _ndjson_offsets(raw))
 
 
-def span_lines(
-    stream: Path, *, limit: int | None = None, head: dict[str, Any] | None = None, rest: bytes | None = None
-) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
-    if head is None:
-        if not stream.is_file():
-            return {}, [], 0
-        raw = stream.read_bytes()
-        first, sep, rest = raw.partition(b"\n")
-        head = parse_json(first.removesuffix(b"\r")) if sep and first else {}
-    else:
-        raw = b""
+def span_lines(stream: Path, *, limit: int | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    if not stream.is_file():
+        return {}, [], 0
+    raw = stream.read_bytes()
+    first, sep, rest = raw.partition(b"\n")
+    head = parse_json(first.removesuffix(b"\r")) if sep and first else {}
     if head.get("driver") == DRIVER and isinstance(res := head.get("resident"), str):
         base, events, ended, size = int(head.get("offset", 0)), [head], False, 0
         if (rp := Path(res)).is_file():
             chunk = rp.read_bytes()[base:limit]
             for size, ev in _ndjson_offsets(chunk):
                 events.append(ev)
-                if ev.get("type") in ("agent_settled", "ccu.exit"):
+                k = ev.get("type")
+                handled = ev.get("command") == "prompt" and (
+                    not ev.get("success") or (ev.get("data") or {}).get("disposition") == "handled"
+                )
+                if k in ("agent_settled", "ccu.exit") or (k == "response" and handled):
                     ended = True
                     break
             else:
@@ -387,156 +337,98 @@ def span_lines(
 
 def span_started(stream: Path, run_id: str) -> bool:
     head, evs, _ = span_lines(stream)
-    if head.get("driver") != DRIVER or head.get("run") != run_id or not isinstance(head.get("resident"), str):
-        return False
-    return any(
-        e.get("type") in ("agent_start", "agent_settled", "ccu.exit") or span_owner(e)[0] == run_id for e in evs[1:]
+    return (
+        head.get("driver") == DRIVER
+        and head.get("run") == run_id
+        and any(
+            e.get("type") in ("agent_start", "agent_settled", "ccu.exit")
+            or (e.get("type") == "response" and e.get("command") == "prompt" and e.get("success"))
+            for e in evs[1:]
+        )
     )
 
 
-def tail_span(res_out: Path) -> tuple[int, list[dict[str, Any]]]:
-    after, tail = 0, []
-    for end, ev in _ndjson_offsets(res_out.read_bytes()) if res_out.is_file() else ():
-        after, tail = (end, []) if ev.get("type") in ("agent_settled", "ccu.exit") else (after, [*tail, ev])
-    return after, tail
+def acked_seqs(stream: Path) -> set[int]:
+    return {
+        int(m[1])
+        for e in span_lines(stream)[1][1:]
+        if e.get("type") == "response" and e.get("success") and (m := STEER_ID.match(str(e.get("id") or "")))
+    }
 
 
-def _ccu_details(event: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    if event.get("type") != "message_end" or not isinstance(msg := event.get("message"), Mapping):
-        return None
-    if msg.get("role") == "custom" and isinstance(det := msg.get("details"), Mapping) and det.get("source") == "ccu":
-        return det
-    return None
+def ccu_pid(out_file: Path) -> int | None:
+    evs = iter_ndjson(out_file.read_bytes()) if out_file.is_file() else ()
+    return next((p for e in evs if e.get("type") == "ccu.pid" and isinstance(p := e.get("pid"), int)), None)
 
 
-def consumed_seq(event: Mapping[str, Any], run_id: str) -> int | None:
-    det = _ccu_details(event)
-    if det and det.get("subject_id") == f"{run_id}:inbox" and isinstance(s := det.get("seq"), int):
-        return s
-    return None
-
-
-def span_owner(event: Mapping[str, Any]) -> tuple[str | None, int | None]:
-    if not (det := _ccu_details(event)):
-        return None, None
-    meta = det.get("meta")
-    rid = str(meta["run"]) if isinstance(meta, Mapping) and meta.get("run") else None
-    return rid, det["seq"] if isinstance(det.get("seq"), int) else None
-
-
-async def deliver_call(sock: Path | str, frame: Mapping[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
-    writer: asyncio.StreamWriter | None = None
-    try:
-        conn = asyncio.open_unix_connection(str(sock), limit=1 << 20)
-        reader, writer = await asyncio.wait_for(conn, min(timeout, 5.0))
-        writer.write(json.dumps(frame, ensure_ascii=False).encode("utf-8") + b"\n")
-        await writer.drain()
-        raw = await asyncio.wait_for(reader.readline(), timeout)
-        return parse_json(raw.rstrip(b"\r\n")) if raw else {"ok": False, "error": "eof"}
-    except (OSError, TimeoutError) as err:
-        return {"ok": False, "error": repr(err)}
-    finally:
-        if writer is not None:
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
-
-
-async def health_ping(sock: Path | str, *, timeout: float = 5.0) -> dict[str, Any]:
-    frame = {"v": PROTOCOL_VERSION, "type": "health.ping", "id": f"hp-{uuid.uuid4().hex[:8]}"}
-    r = await deliver_call(sock, frame, timeout=timeout)
-    return r if r.get("type") == "health.ok" and r.get("ok") is True else {}
-
-
-async def deliver_message(
-    sock: Path | str,
-    *,
-    session_id: str,
-    subject_id: str,
-    seq: int,
-    content: str,
-    deliver_as: str = "auto",
-    event_type: str = "run.start",
-    meta: Mapping[str, str] | None = None,
-    timeout: float = 15.0,
-) -> dict[str, Any]:
-    frame: dict[str, Any] = {"v": PROTOCOL_VERSION, "type": "message.deliver", "id": f"ccu-{uuid.uuid4().hex[:12]}"}
-    frame |= {"source": "ccu", "session_id": session_id, "subject_id": subject_id, "seq": seq}
-    frame |= {"event_type": event_type, "deliver_as": deliver_as, "content": content}
-    if meta:
-        frame["meta"] = {str(k): str(v) for k, v in meta.items()}
-    return await deliver_call(sock, frame, timeout=timeout)
-
-
-def fifo_write(fifo: Path | str, payload: Mapping[str, Any]) -> bool:
-    try:
-        with os.fdopen(os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK), "wb") as out:
-            out.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
-        return True
-    except OSError:
-        return False
-
-
-def _err_tail(out_file: Path, fallback: str) -> str:
+def err_tail(out_file: Path, fallback: str = "pi exited") -> str:
     err = out_file.with_suffix(".log")
     return (err.read_text(errors="replace").strip().splitlines() or [fallback])[-1] if err.is_file() else fallback
 
 
-async def wait_registry(
-    session_id: str,
-    out_file: Path,
-    *,
-    pgid: int | None = None,
-    stopped: Callable[[], str | None] | None = None,
-    timeout: float = 30.0,
-) -> dict[str, Any]:
+async def fifo_write(fifo: Path, data: bytes, *, timeout: float = 15.0) -> bool:
+    try:
+        fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
     loop = asyncio.get_running_loop()
-    deadline, step = loop.time() + timeout, 0.02
-    while True:
-        if stopped and (why := stopped()):
-            raise RuntimeError(why)
-        if out_file.is_file():
-            evs = iter_ndjson(out_file.read_bytes())
-            if ex := next((e for e in evs if e.get("type") == "ccu.exit"), None):
-                raise RuntimeError(_err_tail(out_file, f"resident pi exited ({ex.get('code')})"))
-        if pgid is not None and not pid_alive(pgid):
-            raise RuntimeError(_err_tail(out_file, f"resident pi process {pgid} exited before registering"))
-        if (reg := read_registry(session_id)) and entry_alive(reg):
-            ping = await health_ping(reg["deliver_socket"], timeout=3.0)
-            if ping.get("ok") and ping.get("session_id") == session_id:
-                return reg | {"idle": bool(ping.get("idle", True))}
-        if loop.time() >= deadline:
-            raise TimeoutError(f"resident pi {session_id} did not publish agent-core registry / deliver_socket")
-        await effects.wait(min(step, max(0.01, deadline - loop.time())))
-        step = min(step * 1.5, 0.1)
+    view, deadline = memoryview(data), loop.time() + timeout
+    try:
+        while view:
+            try:
+                view = view[os.write(fd, view) :]
+            except BlockingIOError:
+                if (rem := deadline - loop.time()) <= 0:
+                    return False
+                ready = asyncio.Event()
+                loop.add_writer(fd, ready.set)
+                try:
+                    await asyncio.wait_for(ready.wait(), rem)
+                finally:
+                    loop.remove_writer(fd)
+        return True
+    except (OSError, TimeoutError):
+        return False
+    finally:
+        os.close(fd)
 
 
-async def terminate_resident(
-    reg: Mapping[str, Any] | None, meta: Mapping[str, Any] | None = None, *, timeout: float = 5.0
-) -> None:
-    reg, meta = reg or {}, meta or {}
-    started, pi_pid, pgid = reg.get("pid_started_ms"), reg.get("pid"), meta.get("pgid")
-    pi_pid, pgid = (pi_pid if pid_alive(pi_pid, started) else None), (pgid if pid_alive(pgid) else None)
-    with suppress(ProcessLookupError, PermissionError):
-        if pi_pid:
-            os.kill(pi_pid, signal.SIGTERM)
-        elif pgid:
-            os.killpg(pgid, signal.SIGTERM)
-    deadline, step = asyncio.get_running_loop().time() + timeout, 0.02
-    while asyncio.get_running_loop().time() < deadline and (pid_alive(pi_pid, started) or pid_alive(pgid)):
-        await effects.wait(step)
-        step = min(step * 1.5, 0.1)
-    for target, fn, st in ((pi_pid, os.kill, started), (pgid, os.killpg, None)):
-        if pid_alive(target, st):
-            with suppress(ProcessLookupError, PermissionError):
-                fn(target, signal.SIGKILL)
-    if sid := reg.get("id") or meta.get("session"):
-        remove_stale_registry(sid)
+def alive(pid: int | None, *, group: bool = False) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    with suppress(ChildProcessError):
+        if not os.waitpid(pid, os.WNOHANG)[0]:
+            return True
+        if not group:
+            return False
+    try:
+        return (os.killpg if group else os.kill)(pid, 0) is None
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+async def terminate_group(pgid: int | None, pi_pid: int | None = None, *, timeout: float = 5.0) -> None:
+    for sig, wait_s in ((signal.SIGTERM, timeout), (signal.SIGKILL, 1.0)):
+        if not (alive(pgid, group=True) or alive(pi_pid)):
+            return
+        for target, fn in ((pgid, os.killpg), (pi_pid, os.kill)):
+            if isinstance(target, int) and target > 0:
+                try:
+                    fn(target, sig)
+                    break
+                except (ProcessLookupError, PermissionError):
+                    pass
+        deadline, step = asyncio.get_running_loop().time() + wait_s, 0.02
+        while asyncio.get_running_loop().time() < deadline and (alive(pgid, group=True) or alive(pi_pid)):
+            await effects.wait(step)
+            step = min(step * 1.5, 0.1)
 
 
 async def terminate_residents(home: Path) -> None:
     for path in (home / "pi").glob("*.json"):
-        await terminate_resident(read_registry((meta := parse_json(path.read_bytes())).get("session")), meta)
+        meta = parse_json(path.read_bytes())
+        await terminate_group(meta.get("pgid"), meta.get("pi_pid"))
+        path.unlink(missing_ok=True)
 
 
 def _usage_dict(inp: int, out: int, cr: int, cw5: int, cw1: int) -> dict[str, Any]:
@@ -606,9 +498,14 @@ class Translator:
                 self.session = event.get("id") or self.session
                 return event
             case "response":
-                if event.get("command") == "prompt" and not event.get("success"):
+                cmd = event.get("command")
+                if cmd == "get_state" and event.get("success") and isinstance(d := event.get("data"), Mapping):
+                    self.session = str(d.get("sessionId") or self.session or "") or None
+                elif cmd == "prompt" and not event.get("success"):
                     self.error = str(event.get("error") or "prompt failed")
                     return self._result(True, self.error)
+                elif cmd == "prompt" and (event.get("data") or {}).get("disposition") == "handled":
+                    return self._result(False, self.text)
                 return {}
             case "message_end":
                 msg = event.get("message") or {}
@@ -638,6 +535,8 @@ class Translator:
                     item = {"type": "tool_result", "tool_use_id": msg["toolCallId"]}
                     body = item | {"is_error": bool(msg.get("isError")), "content": content_text(msg.get("content"))}
                     return {"type": "user", "message": {"content": [body]}}
+                if role == "user" and (txt := content_text(msg.get("content"))):
+                    return {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": txt}]}}
                 return {}
             case "compaction_end":
                 res = event.get("result")
