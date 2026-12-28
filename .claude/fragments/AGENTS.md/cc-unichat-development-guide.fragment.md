@@ -77,12 +77,12 @@ cc-unichat/
 │   ├── config.py    # The layered settings and prompt files: package < target repo .claude/unichat/ < ~/.config/unichat/
 │   ├── voice/       # Generic voice rules, examples, gold-standard post and post checks; a target repo replaces them
 │   ├── roles/       # Each role's prompt, generic; a target repo replaces or adds them
-│   ├── run.py       # Runs: start, follow, check, stop and release local, Sprite and Cursor (implement) sessions
-│   ├── hosts.py     # The host queue, rank caps, local/Sprite predicates and the CursorCloud API client
+│   ├── run.py       # Runs: start, follow, check, stop and release local and remote box sessions
+│   ├── hosts.py     # The host queue, rank caps, and local/remote predicates
 │   ├── spend.py     # Cost roll-up, the Budget's ceilings per rank and the gate that holds a run over one
 │   ├── meta.py      # Defects tallied and clustered by Jev; a recurring or blocking cluster earns meta work
 │   ├── pages.py     # Page: a lane's, a decision's or an agent's page, drawn from live state
-│   ├── profiles.toml # Session profile per role (implement picks host cursor), token prices, light flags and rank caps
+│   ├── profiles.toml # Session profile per role, token prices, light flags and rank caps
 │   ├── intake.py    # cc-slack's subscription: owner messages, edits, deletes, reactions and taps become events
 │   ├── sim/         # ccu sim: plays scenario timelines and grades speed, cost and stalls
 │   ├── mcp.py       # ccu mcp: the same verbs as MCP tools on stdio; show and log answer within a character budget
