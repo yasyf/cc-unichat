@@ -1304,7 +1304,7 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     assert (fakes / "keys-stdin").read_text() == "grant-token-1\n"
     assert "grant-token-1" not in "\n".join(calls)
     assert calls[2] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
-    assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu && git config --file ")
+    assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu")
     assert calls[4].startswith(f"step --detach --ttl 24h --id ccu-{seq}-0 --stdin m-1 --config c.yaml -- env ")
     assert f"CCU_RUN=run-{seq}" in calls[4]
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in calls[4]
@@ -1343,11 +1343,12 @@ cat "$FAKE_STREAM"
 """
 
 
-async def test_a_remote_run_commits_to_a_yasyf_clone_as_the_noreply_address_and_to_any_other_as_the_host_keys_say(
+async def test_a_remote_run_commits_to_a_configured_clone_as_its_repo_email_and_to_any_other_as_the_host_keys_say(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setitem(PROFILES, "repos", {"owner/*": {"email": "1+owner@users.noreply.github.com"}})
     clones = []
-    urls = ("https://github.com/yasyf/cc-unichat.git", "git@github.com:yasyf/cc-slack", "https://github.com/acme/app")
+    urls = ("https://github.com/owner/app-one.git", "git@github.com:owner/app-two", "https://github.com/acme/app")
     for url in urls:
         clones.append(clone := tmp_path / "clones" / url.rsplit("/", 1)[1])
         subprocess.run(["git", "init", "-q", str(clone)], check=True)
@@ -1363,7 +1364,7 @@ async def test_a_remote_run_commits_to_a_yasyf_clone_as_the_noreply_address_and_
     await settle(server)
     seq = server.submit("task", "ask-1", {"brief": "fix the flaky test", "role": "builder"}).seq
     await settle(server)
-    noreply, other = "709645+yasyf@users.noreply.github.com", "dev@acme.example"
+    noreply, other = "1+owner@users.noreply.github.com", "dev@acme.example"
     assert (fakes / f"emails.run-{seq}").read_text().splitlines() == [f"{noreply} {noreply}"] * 2 + [f"{other} {other}"]
 
 
@@ -2608,7 +2609,8 @@ def test_every_worker_role_gets_shared_secret_hygiene_guidance_without_altering_
     assert run.told("implement") == config.text("roles/implement.md").strip()
 
 
-def test_builtin_worker_commands_and_checks_avoid_broad_config_or_env_dumps() -> None:
+def test_builtin_worker_commands_and_checks_avoid_broad_config_or_env_dumps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(PROFILES, "repos", {"owner/*": {"email": "owner@example.invalid"}})
     setup, git_env = changes.identities()
     artifacts = [
         setup,

@@ -1,6 +1,6 @@
 {
   "stamp": "ccui-main-r3",
-  "package": "/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-main",
+  "package": "/path/to/cc-unichat/ccui-main",
   "repeat": 3,
   "cases": [
     "converge-to-options",
@@ -928,7 +928,7 @@
     }
   },
   "agreement": [],
-  "baseline": "/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-writer/evals/results/baseline.json",
+  "baseline": "/path/to/cc-unichat/ccui-writer/evals/results/baseline.json",
   "deltas": {
     "converge-to-options": {
       "astra-medium": "—"
