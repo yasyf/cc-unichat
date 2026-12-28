@@ -51,6 +51,10 @@ class Subject:
     def open(self) -> bool:
         return self.wait is not None
 
+    @property
+    def working(self) -> bool:
+        return self.open
+
 
 @dataclass(frozen=True, kw_only=True)
 class Lane(Subject):
@@ -111,6 +115,10 @@ class Task(Subject):
     pick: str = ""
     after: tuple[str, ...] = ()
     priority: int = 0
+
+    @property
+    def working(self) -> bool:
+        return self.open or "pending" in self.needs
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -246,21 +254,41 @@ class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    index: dict[str, Subject] | None = field(default=None, compare=False, repr=False)
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
+    @property
+    def active(self) -> Mapping[str, Subject]:
+        """The working subjects, kept current by each put and drop so a scheduling pass never reads history."""
+        if (idx := self.index) is None:
+            idx = {k: s for k, s in self.subjects.items() if s.working}
+            object.__setattr__(self, "index", idx)
+        return idx
+
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        act = dict(self.active)
+        for s in subjects:
+            if s.working:
+                act[s.id] = s
+            else:
+                act.pop(s.id, None)
+        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}), index=act)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        act = {k: v for k, v in self.active.items() if k not in ids}
+        kept = MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids})
+        return replace(self, subjects=kept, index=act)
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))
 
+    def working[S: Subject](self, cls: type[S]) -> Iterator[S]:
+        return (s for s in self.active.values() if isinstance(s, cls))
+
     def live[S: Subject](self, cls: type[S]) -> Iterator[S]:
-        return (s for s in self.of(cls) if s.open)
+        return (s for s in self.working(cls) if s.open)
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
