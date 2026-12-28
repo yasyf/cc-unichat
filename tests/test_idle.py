@@ -689,12 +689,16 @@ def test_idle_and_settle_bound_to_affected_asks_across_drives_and_old_snapshots(
     d1_s1 = replace(d1_old.put(dec, post_ret), seq=d1_old.seq + 1)
     assert pages.rejected(d1_s1, dec) is True and ask_a not in reduce.live_by(d1_s1)[1]
 
-    # Switch to drive 2, clear deliverable, then switch back to drive 1 and old snapshots.
-    d2_s1 = d2_old.put(replace(d2_old[ask2], deliverable=""))
-    ev2 = Event(d2_s1.seq + 1, drive2.at + 5.0, "ask.deliverable", ask2, {})
-    d2_s2, _ = pages.watch_idle(d2_old, d2_s1, ev2, [])
-    assert f"idle-{ask2}" not in d2_s2.subjects and ask2 in checked
+    # Switch to drive 2, update then clear deliverable, then switch back to drive 1 and old snapshots.
+    d2_v2 = d2_old.put(replace(d2_old[ask2], deliverable="Ship Drive 2 v2"))
+    ev2 = Event(d2_v2.seq + 1, drive2.at + 5.0, "ask.deliverable", ask2, {})
+    pages.watch_idle(d2_old, d2_v2, ev2, [])
+    assert ask2 in checked and ask_b not in checked
     checked.clear()
+
+    d2_s1 = d2_old.put(replace(d2_old[ask2], deliverable=""))
+    d2_s2, _ = pages.watch_idle(d2_old, d2_s1, ev2, [])
+    assert f"idle-{ask2}" not in d2_s2.subjects and checked == []
 
     post_ok = replace(post_ret, returned=(), ref="https://acme.slack.com/archives/C1/p99")
     d1_s2 = d1_s1.put(post_ok)
