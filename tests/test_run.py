@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import math
 import os
 import re
 import select
@@ -18,7 +17,6 @@ import tomllib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +89,9 @@ def make_cc_remote(extra: str = "") -> str:
         "def step_machine(items: list[str]) -> str:\n"
         "    i = 1\n"
         "    while i < len(items) and items[i] != '--':\n"
-        "        if items[i] in ('--ttl', '--id', '--config', '--only'):\n"
+        "        if items[i] in (\n"
+        "            '--ttl', '--id', '--config', '--only', '--credential-url', '--credential-grant-file'\n"
+        "        ):\n"
         "            i += 2\n"
         "        elif items[i].startswith('-'):\n"
         "            i += 1\n"
@@ -109,6 +109,9 @@ def make_cc_remote(extra: str = "") -> str:
         "        sys.exit(1)\n"
         "    print(json.dumps({'workspace': 'w-1', 'machine': 'm-1', 'allocation': 'warm'}))\n"
         "elif args[:2] == ['keys', 'push']:\n"
+        "    if flag_val(args[2:], '--credential-grant-file') == '-':\n"
+        "        with (log / 'keys-stdin').open('a') as f:\n"
+        "            f.write(sys.stdin.read())\n"
         "    if fk := os.environ.get('FAKE_KEYS'):\n"
         "        print(fk)\n"
         "    else:\n"
@@ -376,17 +379,32 @@ def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bin, log = tmp_path / "bin", tmp_path / "log"
     bin.mkdir()
     log.mkdir()
+    grant_signer = (
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "log = pathlib.Path(os.environ['FAKE_LOG'])\n"
+        "with (log / 'grant-signer').open('a') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if os.environ.get('FAKE_GRANT_FAIL'):\n"
+        "    sys.stderr.write('grant signer failed\\n')\n"
+        "    sys.exit(1)\n"
+        "print(os.environ.get('FAKE_GRANT', 'grant-token-1'))\n"
+    )
     for name, body in (
         ("claude", fake_agent("claude", "FAKE_STREAM")),
         ("codex", fake_agent("codex", "FAKE_CODEX_STREAM")),
         ("cc-remote", CC_REMOTE),
+        ("grant-signer", grant_signer),
         ("uv", UV),
     ):
         (bin / name).write_text(body)
         (bin / name).chmod(0o755)
     home = tmp_path / "state" / "cc-unichat"
     home.mkdir(parents=True)
-    (home / "config.toml").write_text(f'[remote]\ncommand = ["{bin / "cc-remote"}"]\nflags = ["--config", "c.yaml"]\n')
+    (home / "config.toml").write_text(
+        f'[remote]\ncommand = ["{bin / "cc-remote"}"]\nflags = ["--config", "c.yaml"]\n'
+        f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin / "grant-signer"}"]\n'
+    )
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run, "ALIVE", 0.2)
     monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
@@ -1275,7 +1293,12 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     await settle(server)
     calls = (fakes / "cc-remote").read_text().splitlines()
     calls = calls[calls.index(f"pool claim ccu-{seq}-0 --config c.yaml") :]
-    assert calls[1] == "keys push m-1 --config c.yaml"
+    assert calls[1] == (
+        "keys push --credential-url https://creds.example.test --credential-grant-file - m-1 --config c.yaml"
+    )
+    assert (fakes / "grant-signer").read_text().splitlines() == [f"--run run-{seq} --box m-1 --ttl 24h"]
+    assert (fakes / "keys-stdin").read_text() == "grant-token-1\n"
+    assert "grant-token-1" not in "\n".join(calls)
     assert calls[2] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
     assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu && git config --file ")
     assert calls[4].startswith(f"step --detach --ttl 24h --id ccu-{seq}-0 --stdin m-1 --config c.yaml -- env ")
@@ -4737,126 +4760,6 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
     assert child_asked["last_told"] is None
 
 
-async def test_a_remote_host_gets_its_keys_again_before_its_github_app_token_expires(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[str, ...]] = []
-    hour = datetime.fromtimestamp(time.time() + 3600, UTC).isoformat()
-
-    async def pushing(*argv: str) -> bytes:
-        calls.append(argv)
-        return json.dumps({"machine": "m-1", "expires": hour}).encode()
-
-    monkeypatch.setattr(run, "output", pushing)
-    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
-    monkeypatch.setattr(run, "KEYS", {})
-    monkeypatch.setattr(run, "RENEWING", {})
-    task = run.renew("m-1")
-    assert task is not None and run.renew("m-1") is None
-    await task
-    assert run.renew("m-1") is None and calls == [("keys", "push", "m-1")] and run.RENEWING == {}
-    run.KEYS["m-1"] = time.time() + run.RENEW - 1
-    task = run.renew("m-1")
-    assert task is not None
-    await task
-    assert calls == [("keys", "push", "m-1")] * 2
-
-    soon = datetime.fromtimestamp(time.time() + 10, UTC).isoformat()
-    run.pushed("m-1", json.dumps({"machine": "m-1", "expires": soon}).encode())
-    assert run.KEYS["m-1"] - time.time() > run.RENEW and run.renew("m-1") is None
-
-    for reply in (RuntimeError("cc-remote keys exited 1: mint failed"), b"[]", b'{"expires": 123}'):
-
-        async def bad(*argv: str, reply: bytes | Exception = reply) -> bytes:
-            calls.append(argv)
-            if isinstance(reply, Exception):
-                raise reply
-            return reply
-
-        monkeypatch.setattr(run, "output", bad)
-        run.KEYS["m-1"] = 0.0
-        task = run.renew("m-1")
-        assert task is not None
-        await task
-        assert run.KEYS["m-1"] - time.time() > run.RENEW and run.renew("m-1") is None
-
-    assert len(calls) == 5 and run.renew(None) is None
-    run.pushed("m-2", b'{"machine": "m-2"}')
-    assert run.renew("m-2") is None and len(calls) == 5 and run.KEYS["m-2"] == math.inf
-
-
-async def test_a_hung_key_push_never_blocks_follow_or_probe_and_runs_one_push_per_host(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    calls: list[tuple[str, ...]] = []
-    started, release = asyncio.Event(), asyncio.Event()
-
-    hour = datetime.fromtimestamp(time.time() + 3600, UTC).isoformat()
-
-    async def hung(*argv: str) -> bytes:
-        calls.append(argv)
-        started.set()
-        await release.wait()
-        return json.dumps({"machine": "m-1", "expires": hour}).encode()
-
-    async def ok(*args: object) -> tuple[str, str, dict]:
-        return "run.ended", "run-1", {"outcome": "ok"}
-
-    monkeypatch.setattr(run, "output", hung)
-    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
-    monkeypatch.setattr(run, "KEYS", {})
-    monkeypatch.setattr(run, "RENEWING", {})
-    monkeypatch.setattr(run.BoxHost, "sync", ok)
-
-    def fake_spool(head: dict[str, Any]) -> run.Spool:
-        return (head, 0, None, None, None, {}, 0)
-
-    stream, box = tmp_path / "s.jsonl", Run(id="run-1", wait=Wait(deadline=1.0), role="builder", about="a", host="m-2")
-    stream.write_text(json.dumps({"type": "ccu.start", "host": "m-1", "step": "ccu-1"}) + "\n")
-    want = ("run.ended", "run-1", {"outcome": "ok"})
-    assert await run.BOX_HOST.follow(box, stream, {"host": "m-1", "step": "ccu-1"}, 0, State()) == want
-    await started.wait()
-    assert await run.BOX_HOST.probe(box, stream, fake_spool({"host": "m-1", "step": "ccu-1"}), "9.0", State()) == want
-    run.KEYS["m-1"] = 0.0
-    assert run.renew("m-1") is None
-    assert await run.BOX_HOST.probe(box, stream, fake_spool({"step": "ccu-1"}), "9.0", State()) == want
-    await asyncio.sleep(0)
-    assert calls == [("keys", "push", "m-1"), ("keys", "push", "m-2")]
-    release.set()
-    await asyncio.gather(*list(run.RENEWING.values()))
-    assert run.RENEWING == {}
-
-
-async def test_a_timed_out_key_push_kills_its_child_and_backs_off(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    pid_file = tmp_path / "push.pid"
-    monkeypatch.setattr(run, "remote", lambda *verb: ["sh", "-c", 'echo $$ > "$1"; exec sleep 60', "_", str(pid_file)])
-    monkeypatch.setattr(run, "KEYS", {})
-    monkeypatch.setattr(run, "RENEWING", {})
-    monkeypatch.setattr(run, "RENEW_TIMEOUT", 0.2)
-    task = run.renew("m-1")
-    assert task is not None
-    await task
-    pid = int(pid_file.read_text().strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
-    assert run.RENEWING == {} and run.KEYS["m-1"] - time.time() > run.RENEW
-
-
-async def test_start_ignores_unparseable_keys_push_output_and_clears_cached_expiry(
-    fakes: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_KEYS", "[1]")
-    monkeypatch.setattr(run, "KEYS", {"m-1": time.time() + 7200})
-    story = routed()
-    story("task", "ask-1", brief="build it")
-    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
-    kind, _, data = await run.start("6.0", effect, story.state)
-    assert (kind, data["host"]) == ("run.started", "m-1") and "m-1" not in run.KEYS
-
-
 async def test_start_fails_immediately_when_required_keys_are_missing_without_exposing_values(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4865,7 +4768,6 @@ async def test_start_fails_immediately_when_required_keys_are_missing_without_ex
     monkeypatch.setenv(
         "FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": secret, "github": "secret-2"}})
     )
-    monkeypatch.setattr(run, "KEYS", {})
     story = routed()
     story("task", "ask-1", brief="build it")
     effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
@@ -4873,6 +4775,7 @@ async def test_start_fails_immediately_when_required_keys_are_missing_without_ex
     assert (kind, data["outcome"]) == ("run.ended", "unstarted")
     assert "m-1 missing required keys: github, github_app" in data["result"]
     assert secret not in data["result"] and "secret-2" not in data["result"]
+    assert "grant-token-1" not in data["result"]
     assert "destroy w-1" in (fakes / "cc-remote").read_text()
 
 
@@ -8090,6 +7993,15 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         pi_log4 = (fakes / "pi").read_text().splitlines()
         assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
         assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
+        assert (fakes / "grant-signer").read_text().splitlines() == [
+            f"--run {r1.id} --box bx_1 --repo o/r --ttl 24h",
+            f"--run {r2.id} --box bx_1 --repo o/r --ttl 24h",
+            f"--run {r3.id} --box bx_2 --repo o/r --ttl 24h",
+            f"--run {wruns[0].id} --box bx_3 --repo o/r --ttl 24h",
+            f"--run {wruns[1].id} --box bx_3 --repo o/r --ttl 24h",
+        ]
+        assert (fakes / "keys-stdin").read_text().splitlines() == ["grant-token-1"] * 5
+        assert "grant-token-1" not in "\n".join(calls4)
     finally:
         if server.timer:
             server.timer.cancel()

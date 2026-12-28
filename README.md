@@ -51,7 +51,6 @@ zone = "America/New_York"   # the package default is UTC
 boxes = 30
 box_checkout = "~/app"
 box_repo = "owner/app"
-box_keys = ["github"]       # [] pushes no keys to a box
 
 [secrets]
 SEARCH_KEY = ["security", "find-generic-password", "-s", "search-key", "-w"]

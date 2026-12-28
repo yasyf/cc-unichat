@@ -8,8 +8,6 @@ local = 12
 boxes = 1
 box_checkout = ""
 box_repo = ""  # the repo box_checkout holds; set both in a repo or machine layer
-box_keys = ["github", "github_app"]
-renew_before = 1200
 
 [resurface]
 0 = 900
