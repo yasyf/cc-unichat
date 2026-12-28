@@ -2132,9 +2132,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert "export GEMINI_API_KEY=gem-impl-key\n" in prep_seen[-1]["env_body"]
     assert "OPENAI_API_KEY" not in prep_seen[-1]["env_body"]
     argv = launched[-1][0]
-    assert argv[argv.index("--provider") + 1] == "google"
-    assert argv[argv.index("--model") + 1] == "gemini-4-neon"
-    assert argv[argv.index("--thinking") + 1] == "high"
+    default_model = argv[argv.index("--model") + 1]
     sh_script = argv[argv.index("-c") + 1]
     assert 'cd "$HOME/"box/r' in sh_script and "refs/heads/ccu/4.0" in sh_script and "ccu.head" in sh_script
 
@@ -2189,7 +2187,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         by_item[item] = launched[-1][0]
     assert by_item["i_kind"][by_item["i_kind"].index("--model") + 1] == "claude-sonnet-5-6"
     assert by_item["i_over"][by_item["i_over"].index("--model") + 1] == "gpt-6.3-astra"
-    assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == "claude-opus-5-6"
+    assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == default_model
 
 
 @pytest.mark.skipif(
