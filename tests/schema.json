@@ -696,6 +696,10 @@
       "default": false,
       "type": "str"
     },
+    "notified": {
+      "default": true,
+      "type": "bool"
+    },
     "reported": {
       "default": true,
       "type": "bool"

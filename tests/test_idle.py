@@ -622,3 +622,162 @@ def test_ordinary_run_alive_heartbeat_skips_idle_scan(monkeypatch: pytest.Monkey
     story.at += 30.0
     story("run.alive", run_id, progress="working", dollars=0.25, tokens={"input": 100})
     assert story.state[run_id].progress == "working" and story.state[run_id].dollars == 0.25
+
+
+@pytest.mark.anyio
+async def test_stranded_drive_notifies_own_operator_once_across_restart_and_suppresses_on_progress(
+    tmp_path: Path,
+) -> None:
+    now, tells, op_starts, cur, streams = [1000.0], [], [], [], {}
+    spec = {"deliverable": "Ship release", "items": [{"id": "w", "worker": "builder", "brief": "build"}]}
+
+    async def stub_start(id: str, effect: Effect, st: State) -> Outcome:
+        if effect.data["role"] == "operator":
+            op_starts.append(dict(effect.data))
+        return "run.started", effect.data["run"], {"host": "local", "stream": "/s/stub.jsonl", "pid": 1}
+
+    async def stub_tell(id: str, effect: Effect, st: State) -> Outcome:
+        d = dict(effect.data)
+        tells.append(d)
+        box = d["mail"]
+        rec = {
+            "kind": d.get("kind", "report"),
+            "lane": d["lane"],
+            "text": d["text"],
+            "seq": len(streams.setdefault(box, [])) + 1,
+            "to": [d.get("to") or d["operator"]],
+        }
+        streams[box].append(rec)
+        if f"cci:{box}" in cur[0].state.subjects:
+            cur[0].submit("cci.record", f"cci:{box}", rec)
+        return "operator.told", d["about"], {}
+
+    async def stub_follow(id: str, effect: Effect, st: State) -> Outcome:
+        return "cci.up", f"cci:{effect.data['drive']}", {"attempt": effect.data["attempt"]}
+
+    async def stub_reads(id: str, effect: Effect, st: State) -> Outcome:
+        return "cci.read", "cci:ccu", {}
+
+    async def stub_alive(id: str, effect: Effect, st: State) -> Outcome:
+        return "run.alive", effect.data["run"], {"progress": "ok"}
+
+    execs = {
+        **EXECUTORS,
+        "cci.follow": stub_follow,
+        "cci.reads": stub_reads,
+        "operator.tell": stub_tell,
+        "run.start": stub_start,
+        "run.check": stub_alive,
+        "run.follow": stub_alive,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+    }
+    db_path = tmp_path / "log.db"
+
+    async def reopen(*, drain: bool = False) -> Daemon:
+        d = Daemon(Log(db_path), execs, now=lambda: now[0])
+        cur[:] = [d]
+        d.started()
+        d.resume()
+        if drain:
+            d.drain()
+        await settle(d)
+        return d
+
+    d1 = Daemon(Log(db_path), execs, now=lambda: now[0])
+    cur[:] = [d1]
+    d1.submit("budget.configured", BUDGET, DEFAULT)
+    d1.submit("cci.start", "cci:ccu", {})
+    asks: dict[str, str] = {}
+    for lane, ch in (("lane-a", "C1"), ("lane-b", "C2")):
+        d1.submit("lane.configured", lane, {"channel": ch})
+        rep = d1.answer({"kind": "drive.started", "subject": lane, "data": {"drive": spec}})
+        asks[lane] = rep["ask"]
+        w_run = next(r.id for r in d1.state.live(Run) if r.about == rep["tasks"]["w"])
+        await settle(d1)
+        d1.submit("run.ended", w_run, {"outcome": "ok"})
+        await settle(d1)
+        c_run = d1.state[lane].run
+        assert c_run is not None
+        d1.submit("run.ended", c_run, {"outcome": "ok"})
+        await settle(d1)
+        assert d1.state[f"idle-{asks[lane]}"].open
+
+    ask_a, ask_b = asks["lane-a"], asks["lane-b"]
+    now[0] += IDLE_GRACE + 1.0
+    d1.drain()
+    await settle(d1)
+    wake_a, wake_b = d1.state["lane-a"].run, d1.state["lane-b"].run
+    assert wake_a and wake_b and tells == [] and op_starts == []
+    d1.log.db.close()
+
+    # Restart mid-wake-turn: preserves reported=True without premature notice.
+    now[0] += 5.0
+    d2 = await reopen()
+    assert d2.state[f"idle-{ask_a}"].reported and not d2.state[f"idle-{ask_a}"].notified
+    assert tells == [] and op_starts == []
+
+    # Abnormal completion retries without notice; normal unchanged completion notifies only Drive A's operator once.
+    now[0] += 5.0
+    d2.submit("run.ended", wake_a, {"outcome": "failed", "result": "crash"})
+    await settle(d2)
+    retry_a = d2.state["lane-a"].run
+    assert retry_a and retry_a != wake_a and tells == []
+
+    now[0] += 5.0
+    d2.submit("run.ended", retry_a, {"outcome": "ok"})
+    await settle(d2)
+    assert len(tells) == 1 and tells[0]["mail"] == f"ccu-{ask_a}" and tells[0]["operator"] == f"operator@ccu-{ask_a}"
+    assert tells[0]["about"] == ask_a and tells[0]["lane"] == "lane-a"
+    assert d2.state[f"idle-{ask_a}"] == Idle(
+        id=f"idle-{ask_a}", wait=None, target=ask_a, lane="lane-a", reported=True, notified=True
+    )
+    assert len(op_starts) == 1 and op_starts[0]["lane"] == "lane-a"
+
+    # Unbound operator turn exiting without progress does not re-arm or loop.
+    now[0] += 5.0
+    d2.submit("run.ended", op_starts[0]["run"], {"outcome": "ok"})
+    await settle(d2)
+    if (after_op := d2.state["lane-a"].run) is not None:
+        now[0] += 5.0
+        d2.submit("run.ended", after_op, {"outcome": "ok"})
+        await settle(d2)
+    assert len(tells) == 1 and len(op_starts) == 1 and d2.state[f"idle-{ask_a}"].notified
+
+    # Drive B makes meaningful progress during wake turn -> suppresses operator notice.
+    d2.submit("decide", ask_b, {"doc": QUESTION})
+    await settle(d2)
+    assert f"idle-{ask_b}" not in d2.state.subjects
+    now[0] += 5.0
+    d2.submit("run.ended", wake_b, {"outcome": "ok"})
+    await settle(d2)
+    assert len(tells) == 1 and len(op_starts) == 1
+
+    # Re-stranding Drive B then pausing drops Idle and suppresses wake/notice across restart.
+    dec_b = next(d.id for d in d2.state.live(Decision) if d.ask == ask_b)
+    d2.submit("decision.answered", dec_b, {"answer": "Wait for Friday"})
+    await settle(d2)
+    c_b2 = d2.state["lane-b"].run
+    assert c_b2 is not None
+    now[0] += 5.0
+    d2.submit("run.ended", c_b2, {"outcome": "ok"})
+    await settle(d2)
+    assert d2.state[f"idle-{ask_b}"].open
+    assert "seq" in d2.answer({"kind": "drive.paused", "subject": ask_b, "data": {"why": "holding"}})
+    await settle(d2)
+    assert f"idle-{ask_b}" not in d2.state.subjects
+    d2.log.db.close()
+
+    # Restart after notification and advance past IDLE_GRACE: no repeating timer, no repeat notice, no paused wake.
+    now[0] += IDLE_GRACE + 500.0
+    d3 = await reopen(drain=True)
+    assert len(tells) == 1 and len(op_starts) == 1
+    assert d3.state["lane-a"].run is None and d3.state["lane-b"].run is None
+    assert d3.state[f"idle-{ask_a}"].notified and not d3.state[f"idle-{ask_a}"].open
+    assert f"idle-{ask_b}" not in d3.state.subjects
+    assert d3.state.defects == {} and dangling(d3.state) == [] and stalled(d3.state) == []
+    assert Log(db_path).replay() == d3.state
+    assert Log(db_path).replay(rebuild=True) == d3.state
+    d3.log.db.close()
