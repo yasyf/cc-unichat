@@ -977,7 +977,7 @@ async def pi_rpc(
 ) -> dict[str, Any]:
     fifo, loop = out_file.with_suffix(".in"), asyncio.get_running_loop()
     rid = str(fields.pop("id", "") or f"ccu-{uuid.uuid4().hex[:12]}")
-    payload = pi.rpc_line(command, req_id=rid, **fields)
+    payload = json.dumps({"id": rid, "type": command, **fields}, ensure_ascii=False).encode("utf-8") + b"\n"
     deadline, step = loop.time() + timeout, 0.01
 
     def fail(err: str) -> dict[str, Any]:
@@ -1265,11 +1265,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
-            head |= {"step": found["step"] or step} | ({"driver": pi.DRIVER} if is_pi else {})
+            head |= {"step": found["step"] or step} | ({"driver": pi.DRIVER, "run": data["run"]} if is_pi else {})
             head |= {"session": resume} if is_pi and resume else {}
             head |= {"resumed": True} if found.get("resumed") else {}
-            if found["step"] and is_pi:
-                head |= {"run": data["run"]} | ({"fifo": found["fifo"]} if found.get("fifo") else {})
+            head |= {"fifo": found["fifo"]} if is_pi and found.get("fifo") else {}
         elif not head:
             head = await claim_box(step, **({"driver": pi.DRIVER} if is_pi else {}))
         if not (already := gate.exists() or step_gate.exists()):
@@ -1314,7 +1313,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         secrets = await pi_secrets(role, profile, picked, task_model=task_model)
                         ef = f"/dev/shm/{head['step']}.env"
                         payload = pi.remote_prepare(
-                            role, profile, secrets=secrets, env_file=ef, step=head["step"], rules=lead.decode()
+                            role, profile, step=head["step"], secrets=secrets, env_file=ef, rules=lead.decode()
                         )
                         prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
@@ -1328,9 +1327,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         pi.write_atomic(stream, json.dumps(head) + "\n", mode=0o600)
                         load = f". {shlex.quote(ef)}; rm -f {shlex.quote(ef)}; " if ef else ""
                         setup = f"exec 2>{shlex.quote(str(sdir / 'pi.err'))}; " + (f"cd {at}; " if at else "") + load
-                        clean = (fifo, w_pid, *((str(sdir / "sys.md"),) if lead else ()))
-                        tidy = "".join(f"rm -f {shlex.quote(p)}; " for p in clean)
                         pre, post = hooks or ("", "")
+                        tidy = f"rm -rf {shlex.quote(str(sdir))}; "
                         script = detach_script(setup=setup, pre=pre, post=post, tidy=tidy, fifo=fifo)
                         argv = ["sh", "-c", script, w_pid, *argv]
                     elif at:
@@ -1343,7 +1341,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         SENT[data["about"]] = (data["run"], current)
                     await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
                     if is_pi:
-                        init = pi.rpc_line("get_state") + pi.rpc_line("prompt", message=body.decode("utf-8"))
+                        prompt = json.dumps({"type": "prompt", "message": body.decode("utf-8")}, ensure_ascii=False)
+                        init = f'{{"type":"get_state"}}\n{prompt}\n'.encode()
                         try:
                             await remote_fifo_write(head["host"], fifo, init)
                         except BaseException:
@@ -1936,10 +1935,7 @@ class BoxHost(Host):
             await asyncio.wait_for(output(*cmd), 30.0)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
-        res = await self.sync(run, stream, info)
-        if res[0] == "run.alive" and info[2] is not None and info[0].get("driver") == pi.DRIVER:
-            await self.settle(stream, info[0])
-        return res
+        return await self.sync(run, stream, info)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         key = (head["host"], head["step"])
@@ -2159,7 +2155,6 @@ async def appended(
         if result and not exited and not settled_sent and is_pi and not resident:
             settled_sent = True
             await host_driver(h, target := stream or Path(spool.name)).settle(target, h)
-            continue
         if not exited and resident and stream is not None:
             tail = pi.span_lines(stream)[1]
             if tail and tail[-1].get("type") == "ccu.exit":
