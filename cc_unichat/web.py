@@ -211,6 +211,8 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
         return {"kind": "run"} | run_row(state, s, lane_names(state), pages.produced(state))
+    if isinstance(s, Ruling):
+        return citation(state, s)
     row = decision_row(state, s, at, pages.posts_by(state)) if isinstance(s, Decision) else None
     return {"kind": "decision", "seq": state.seq} | row | alias if row is not None else None
 
@@ -705,6 +707,8 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float) -> dict[str, Any] | 
         return item_row(ro.state(subs, seq_n), req_id, at, ro)
     subs.update(ro.by_ids((sid,)))
     if (s := subs.get(sid)) is None:
+        if (cited := ro.archived_citations((sid,)).get(sid)) is not None and isinstance(cited[1], Ruling | Record):
+            return citation(State(), cited[1]) | {"archived": True, "archive": cited[0], "inert": True}
         return None
     if isinstance(s, pages.Page):
         subs.update(ro.by_kind("Lane"))
@@ -923,9 +927,13 @@ def _load_project(
         subs.update(ro.by_field("run", run_ids, ("Record", "Change")))
     docs = [d.doc for d in decs] + [p.doc for p in subs.values() if isinstance(p, Post) and p.about in asked]
     p_refs = [(p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page)]
-    targets = {t for doc in (*docs, *p_refs) for t, _ in REF.findall(json.dumps(doc))}
+    doc_targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
+    targets = doc_targets | {t for doc in p_refs for t, _ in REF.findall(json.dumps(doc))}
+    archived_cites: dict[str, tuple[str, Subject]] = {}
     if targets:
         subs.update(ro.by_ids(targets))
+        if missing := [t for t in targets if t not in subs]:
+            archived_cites = ro.archived_citations(missing)
         extra_refs = [t.removeprefix("ruling-") for t in targets if isinstance(subs.get(t), Ruling)]
         extra_refs += [f"ruling-{t}" for t in targets if isinstance(subs.get(t), Record)]
         if extra_refs:
@@ -933,6 +941,11 @@ def _load_project(
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
     view = project(ro.state(subs, seq_n), at, drive, about, **({"isolated": True} if isolated else {}))
+    for tid, (arch, sub) in archived_cites.items():
+        if tid not in view["citations"] and isinstance(sub, Ruling | Record):
+            view["citations"][tid] = citation(State(), sub) | {"archived": True, "archive": arch, "inert": True}
+            if tid in doc_targets:
+                view["links"][tid] = f"#/item/{tid}"
     view["repos"] = ro.change_repos()
     return view
 

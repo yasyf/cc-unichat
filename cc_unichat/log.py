@@ -12,13 +12,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import clock
+from . import clock, doc
 from .model import (
     Ask,
     Decision,
     Effect,
     Event,
     Lane,
+    Record,
     Ruling,
     Run,
     State,
@@ -111,6 +112,8 @@ OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record
 RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+ARCHIVE_REF = "archive"
+CITED_RULING = re.compile(r"(?<![A-Za-z0-9_/-])ruling-[0-9]+(?![A-Za-z0-9_/-])")
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
 INDEX = "insert into search(rowid, drive, data) values(?,?,?)"
@@ -379,6 +382,31 @@ class Log:
             q = f"select id, kind, data from subjects where {on}id in ({','.join('?' * len(chunk))})"
             rows.extend(self.db.execute(q, (*d, *chunk)))
         return self.decode_rows(rows)
+
+    def archived_citations(self, ids: Iterable[str] | None = None) -> dict[str, tuple[str, Subject]]:
+        _, d = self._on
+        if not d:
+            return {}
+        base = (
+            "select distinct s.id, s.drive, s.kind, s.data from refs r "
+            "join state st on st.key = 'inert' "
+            "join subjects s on s.drive = st.drive and s.id = r.target "
+            "where r.kind = ? and r.drive = ?"
+        )
+        rows: list[tuple[str, str, str, str]] = []
+        if ids is None:
+            rows.extend(self.db.execute(f"{base} order by st.drive", (ARCHIVE_REF, d[0])))
+        else:
+            need = list(dict.fromkeys(i for i in ids if i))
+            for off in range(0, len(need), 400):
+                chunk = need[off : off + 400]
+                q = f"{base} and r.target in ({','.join('?' * len(chunk))}) order by st.drive"
+                rows.extend(self.db.execute(q, (ARCHIVE_REF, d[0], *chunk)))
+        by_id, arch_of = dict[str, tuple[str, str, str]](), dict[str, str]()
+        for sid, arch, kind, data in rows:
+            if sid not in by_id:
+                by_id[sid], arch_of[sid] = (sid, kind, data), arch
+        return {sid: (arch_of[sid], sub) for sid, sub in self.decode_rows(by_id.values()).items()}
 
     def open_subjects(self, kinds_filter: Sequence[str] = ()) -> dict[str, Subject]:
         on, d = self._on
@@ -835,6 +863,7 @@ class DriveLog:
             "search",
             "last_at",
             "seq_at",
+            "archived_citations",
         ):
             return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
         raise AttributeError(name)
@@ -1118,6 +1147,27 @@ def carry(
         drive_states[d] = sync_lanes(State(), State(MappingProxyType(subs), state.seq, d_def))
     arch_subs = {id: s for id, s in state.subjects.items() if homes.get(id) == archive}
     arch_subs |= {r.id: r for r in state.of(Ruling) if not ruling_targets[r.id]}
+    ruling_by_id = {r.id: r for r in state.of(Ruling)}
+    cite_refs, cited_by = list[tuple[str, str, str, str]](), dict[str, set[str]]()
+    for d in active_drives:
+        for sid, s in drive_states[d].subjects.items():
+            raw_s = row(s)[2]
+            hits = {t for t, _ in doc.REF.findall(raw_s) if t in ruling_by_id}
+            hits.update(t for t in CITED_RULING.findall(raw_s) if t in ruling_by_id)
+            if isinstance(s, Record):
+                hits.update(c for c in s.cites if c in ruling_by_id)
+            if isinstance(s, Ruling) and s.supersedes and s.supersedes in ruling_by_id:
+                hits.add(s.supersedes)
+            hits.discard(sid)
+            for rid in sorted(hits):
+                if d not in ruling_targets[rid]:
+                    cite_refs.append((d, sid, ARCHIVE_REF, rid))
+                    cited_by.setdefault(rid, set()).add(d)
+    for rid, citers in sorted(cited_by.items()):
+        r = ruling_by_id[rid]
+        arch_subs[rid] = r
+        if ruling_targets[rid]:
+            kept.append((archive, rid, f"cited cross-drive by: {' '.join(sorted(citers))}", raw.get(rid) or row(r)[2]))
 
     legacy_plan = spend.budget(state)
     zone, day = legacy_plan.zone, spend.today(at, legacy_plan.zone)
@@ -1262,6 +1312,8 @@ def carry(
         a_def = state.defects if archive == defects_home else MappingProxyType({})
         store.persist(archive, State(), State(MappingProxyType(arch_subs), state.seq, a_def), sent_by[archive], full=True)
         store.db.executemany(DRIVE_META, [(archive, "inert", "true"), (archive, "source_log", str(legacy.path))])
+        if cite_refs:
+            store.db.executemany("insert or ignore into refs values(?,?,?,?)", cite_refs)
         store.db.executemany("insert or replace into carried values(?,?,?,?)", kept)
 
     drives_usd = sum(by_drive_usd.values(), Decimal("0"))

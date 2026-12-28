@@ -713,6 +713,17 @@ def _lane_box(db: sqlite3.Connection, lane_id: str, on: str = "", d: tuple[str, 
     return {"mail": drv["mail"], "operator": drv.get("operator") or "operator"} if drv and drv.get("mail") else {}
 
 
+def _archived_citation(db: sqlite3.Connection, drive: str, target: str) -> dict[str, Any] | None:
+    row = db.execute(
+        "select s.drive, s.kind, s.data from refs r "
+        "join state st on st.key = 'inert' "
+        "join subjects s on s.drive = st.drive and s.id = r.target "
+        "where r.kind = 'archive' and r.drive = ? and r.target = ? order by st.drive limit 1",
+        (drive, target),
+    ).fetchone()
+    return None if row is None else _row(row[1], row[2])[1] | {"archived": True, "archive": row[0], "inert": True}
+
+
 def read_show(
     db: sqlite3.Connection,
     subject: str,
@@ -735,7 +746,8 @@ def read_show(
     if subject:
         row = db.execute(f"select kind, data from subjects where {on}id = ?", (*d, subject)).fetchone()
         if row is None:
-            return {"unknown": subject}
+            found = _archived_citation(db, d[0], subject) if d else None
+            return found if found is not None else {"unknown": subject}
         kind, found = _row(row[0], row[1])
         if kind == "Task":
             runs = [

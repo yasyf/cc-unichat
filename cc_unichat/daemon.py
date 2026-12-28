@@ -475,6 +475,8 @@ class Daemon:
                 box = {"mail": drv.mail, "operator": drv.operator or "operator"} if drv and drv.mail else {}
                 return asdict(found) | runner.ask_facts(self.state, found) | box
             if subject:
+                if (cited := self.log.archived_citations((subject,)).get(subject)) is not None:
+                    return asdict(cited[1]) | {"archived": True, "archive": cited[0], "inert": True}
                 return {"unknown": subject}
             if data.get("json"):
                 return spend.hosts(self.state, self.now())
