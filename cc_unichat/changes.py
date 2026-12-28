@@ -952,10 +952,9 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     out = {"asked": effect.data["head"], "head": pr["headRefOid"], "title": pr["title"], "body": pr["body"]}
     out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"], "files": files}
     out |= {"comments": [c["body"] for c in pr["comments"]["nodes"]], "node": pr["id"], "home": home}
-    rollup = next(iter(pr["commits"]["nodes"]), {}).get("commit", {}).get("statusCheckRollup") or {}
-    own, admin = (None, {"name": pr["headRefName"]}), setting(change.repo, "admin_merge", False)
-    raw = [c for c in (rollup.get("contexts") or {}).get("nodes") or [] if c.get("checkSuite", {}).get("branch") in own]
-    zero, checks = set(), {}
+    nodes = (pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", [])
+    raw = [c for c in nodes if c.get("checkSuite", {}).get("branch") in (None, {"name": pr["headRefName"]})]
+    zero, checks, admin = set(), {}, setting(change.repo, "admin_merge", False)
     for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
         try:
             jobs = json.loads(await gh("api", f"repos/{home}/actions/runs/{run}/jobs?per_page=100", "--jq", ".jobs"))
