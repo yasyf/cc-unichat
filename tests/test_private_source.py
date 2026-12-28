@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ccu_preview.preview_source import snapshot
 
-_DRIVE_KEYS = {"id", "name", "waiting", "state", "position", "decisions", "counts", "running", "spend"}
+_DRIVE_KEYS = {"id", "name", "waiting", "state", "position", "decisions", "counts", "running", "spend", "progress"}
 _DEC_KEYS = {
     "id", "title", "since", "options", "recommended", "blocking", "bundle", "revision",
     "explanation", "reason", "consequences", "tables", "page_url",
@@ -66,7 +66,7 @@ def test_snapshot_isolates_drives_allowlists_and_leaves_input_unchanged(tmp_path
     assert [p.name for p in tmp_path.iterdir()] == ["copy.db"] and [d["id"] for d in drives] == ["ask-1", "ask-2"]
     assert all(set(d) == _DRIVE_KEYS and d["position"] == 42 and d["waiting"] == 1 for d in drives)
     assert (drives[0]["name"], drives[0]["state"], drives[1]["name"], drives[1]["state"]) == ("Alpha", "running", "ask-2", "")
-    assert all(d["counts"] == {} and d["spend"] is None for d in drives)
+    assert all(d["counts"] == {} and d["spend"] is None and d["progress"] is None for d in drives)
     assert drives[0]["running"] == [{"id": "run-1", "title": "run-1"}] and drives[1]["running"] == []
     d1, d2 = drives[0]["decisions"][0], drives[1]["decisions"][0]
     assert set(d1) == _DEC_KEYS and set(d2) == _DEC_KEYS and "SECRET" not in json.dumps(drives)
@@ -122,3 +122,28 @@ def test_card_context_tuples_tables_changed_labels_and_page_link(tmp_path: Path)
     assert same_rev[0]["decisions"][0]["revision"] == dm["revision"] and same_rev[0]["decisions"][0]["page_url"] is None
     assert dc["revision"] != dm["revision"] and dc["consequences"] == {"Ship now": "Reuses cache", "Hold": None}
     assert dc["tables"] == dm["tables"] and dc["page_url"] is None
+
+
+def test_progress_lists_only_outcomes_a_check_or_verdict_proved(tmp_path: Path) -> None:
+    def task(ask: str, node: str, outcome: str | None, **needs: object) -> dict:
+        return {"ask": ask, "outcome": outcome, "advances": needs.pop("advances", ""), "needs": {"node": node} | needs}
+    crit = [{"id": "c1", "text": "p99 read under 100 ms", "check": "bench"}, {"id": "c2", "text": "restart loses nothing"}]
+    db = _seed(tmp_path / "p.db", 30, [
+        ("ask-1", "Ask", {"title": "Rebuild", "kinds": {"w": {}}}),
+        ("ask-2", "Ask", {"title": "Other", "kinds": {"w": {}}}),
+        ("ask-3", "Ask", {"title": "No proof", "kinds": {"w": {}}}),
+        ("t.a", "Task", task("ask-1", "work", "ok", item="a", order=0, advances="Reads: fast", criteria=crit)),
+        ("t.a.check.bench", "Task", task("ask-1", "check", "ok", item="a", work="t.a", check_id="bench")),
+        ("t.a.review", "Task", task("ask-1", "review", "failed", item="a", work="t.a")),
+        ("t.b", "Task", task("ask-1", "work", "ok", item="b", order=1, criteria=[{"id": "c1", "text": "old code deleted"}])),
+        ("t.b.review", "Task", task("ask-1", "review", "ok", item="b", work="t.b")),
+        ("t.c", "Task", task("ask-1", "work", "ok", item="c", order=2, dropped=True, criteria=[{"id": "c1", "text": "gone"}])),
+        ("t.x.review", "Task", task("ask-2", "review", "ok", item="a", work="t.a")),
+        ("t.n", "Task", task("ask-3", "work", "ok", item="n", order=0)),
+    ])
+    progress = {d["id"]: d["progress"] for d in snapshot(db)[1]}
+    assert progress == {
+        "ask-1": {"proven": ["Reads: fast — p99 read under 100 ms", "b — old code deleted"], "remaining": ["Reads: fast — restart loses nothing"]},
+        "ask-2": None,
+        "ask-3": None,
+    }

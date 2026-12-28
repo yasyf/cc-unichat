@@ -144,6 +144,7 @@ def _decision_view(sid: str, data: dict[str, Any], page_ids: set[str]) -> dict[s
 
 
 def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
+    from .preview_progress import attach_progress, query_progress
     from .preview_running import attach_running, drive_sort_key, query_running
 
     db_path = Path(path).resolve(strict=True)
@@ -157,6 +158,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         rows = conn.execute(_SUB_SQL).fetchall()
         page_rows = conn.execute(_PAGE_SQL).fetchall()
         run_rows = query_running(conn)
+        progress_rows = query_progress(conn)
         conn.execute("COMMIT")
     finally:
         if conn.in_transaction:
@@ -186,7 +188,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
                 "waiting": 0,
                 "state": raw_doing if isinstance(raw_doing, str) else "",
                 "position": source_seq,
-                "decisions": [], "counts": {}, "running": [], "spend": None,
+                "decisions": [], "counts": {}, "running": [], "spend": None, "progress": None,
             }
             drives.append(drive)
             by_id[sid] = drive
@@ -198,6 +200,7 @@ def snapshot(path: str | os.PathLike[str]) -> tuple[int, list[dict[str, Any]]]:
         if isinstance(ask_id, str) and ask_id in by_id:
             by_id[ask_id]["decisions"].append(_decision_view(sid, data, page_ids))
     attach_running(by_id, run_rows)
+    attach_progress(by_id, progress_rows)
     for drive in drives:
         drive["waiting"] = len(drive["decisions"])
     drives.sort(key=lambda d: drive_sort_key(d["waiting"], len(d["running"])))
