@@ -1148,7 +1148,7 @@ def test_packaged_wheel_serves_only_its_own_shared_dashboard_assets_isolated_fro
     repo_root = Path(__file__).resolve().parent.parent
     dist = tmp_path / "dist"
     subprocess.run(
-        ["uv", "build", "--wheel", "--offline", "--out-dir", str(dist)],
+        ["uv", "build", "--offline", "--out-dir", str(dist)],
         cwd=repo_root,
         check=True,
         capture_output=True,
