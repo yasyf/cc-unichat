@@ -8,9 +8,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ccu_preview.preview_source import snapshot
 
-_DRIVE_KEYS = {"id", "name", "waiting", "state", "position", "decisions", "counts", "running", "spend"}
+_DRIVE_KEYS = {"id", "name", "waiting", "state", "position", "decisions", "approvals", "counts", "running", "spend"}
 _DEC_KEYS = {
-    "id", "title", "since", "options", "recommended", "blocking", "bundle", "revision",
+    "id", "title", "since", "options", "recommended", "blockers", "bundle", "revision",
     "explanation", "reason", "consequences", "tables", "page_url",
 }
 _DDL = (
@@ -72,7 +72,7 @@ def test_snapshot_isolates_drives_allowlists_and_leaves_input_unchanged(tmp_path
     assert set(d1) == _DEC_KEYS and set(d2) == _DEC_KEYS and "SECRET" not in json.dumps(drives)
     assert (d1["id"], d1["title"], d1["options"], d1["recommended"]) == ("dec-1", "Ship v1?", ["Yes", "No"], "Yes")
     assert (d2["id"], d2["title"], d2["options"], d2["recommended"]) == ("dec-2", "Keep?", ["Keep", "Drop"], None)
-    assert d1["since"] == 0 and d1["blocking"] is None and d1["bundle"] is None
+    assert d1["since"] == 0 and d1["blockers"] == [] and d1["bundle"] is None
     assert d1["explanation"] == "Why Ship v1?" and d1["reason"] is None and d1["consequences"] == {"Yes": "Detail Yes", "No": "Detail No"}
     assert d1["tables"] == [] and d1["page_url"] == "/api/pages/page-dec-1" and d2["page_url"] is None
 
@@ -122,3 +122,38 @@ def test_card_context_tuples_tables_changed_labels_and_page_link(tmp_path: Path)
     assert same_rev[0]["decisions"][0]["revision"] == dm["revision"] and same_rev[0]["decisions"][0]["page_url"] is None
     assert dc["revision"] != dm["revision"] and dc["consequences"] == {"Ship now": "Reuses cache", "Hold": None}
     assert dc["tables"] == dm["tables"] and dc["page_url"] is None
+
+
+def test_approvals_and_blockers_stay_inside_their_drive(tmp_path: Path) -> None:
+    w = lambda *ids: {"~w": [list(ids), None, False]}
+    _, drives = snapshot(_seed(tmp_path / "w.db", 30, [
+        ("ask-1", "Ask", {"title": "A", "kinds": {"w": {}}, "wait": w("dec-1")}),
+        ("ask-2", "Ask", {"title": "B", "kinds": {"w": {}}}),
+        ("ask-x", "Ask", {"title": "Not a drive", "kinds": {}}),
+        ("dec-1", "Decision", {"ask": "ask-1", "wait": w(), "doc": _doc("Pick?", ["A", "B"])}),
+        ("t-1", "Task", {"ask": "ask-1", "wait": w("dec-1"), "advances": "Faster reads", "title": "Index"}),
+        ("t-2", "Task", {"ask": "ask-1", "wait": w("t-1"), "advances": " ", "title": "Ship it"}),
+        ("t-3", "Task", {"ask": "ask-1", "wait": w("t-2")}),
+        ("t-done", "Task", {"ask": "ask-1", "wait": None, "title": "Old"}),
+        ("t-other", "Task", {"ask": "ask-2", "wait": w("dec-1"), "title": "Elsewhere"}),
+        ("o/r#1", "Change", {"ask": "ask-1", "wait": w("dec-1"), "title": "Fix reads", "head": "abc", "verdict": "green", "approval": "apr-1"}),
+        ("apr-1", "Approval", {"ask": "ask-1", "wait": w(), "change": "o/r#1", "doc": {"title": "Merge?"}}),
+        ("o/r#2", "Change", {"ask": "ask-1", "wait": w(), "title": "Done", "head": "def", "approval": "apr-2"}),
+        ("apr-2", "Approval", {"ask": "ask-1", "wait": None, "change": "o/r#2", "doc": {"title": "Merge?"}}),
+        ("o/r#3", "Change", {"ask": "ask-1", "wait": w(), "title": "New", "head": "123", "verdict": None, "approval": "apr-3"}),
+        ("apr-3", "Approval", {"ask": "ask-1", "wait": w(), "change": "o/r#3", "doc": {"title": "Merge?"}}),
+        ("o/r#4", "Change", {"ask": "ask-x", "wait": w(), "title": "Outside", "head": "456", "approval": "apr-4"}),
+        ("apr-4", "Approval", {"ask": "ask-x", "wait": w(), "change": "o/r#4", "doc": {"title": "Merge?"}}),
+    ]))
+    one, two = (next(d for d in drives if d["id"] == i) for i in ("ask-1", "ask-2"))
+    assert one["approvals"] == [
+        {"id": "o/r#1", "head": "abc", "checks": "green", "approval": "apr-1", "actions": []},
+        {"id": "o/r#3", "head": "123", "checks": "pending", "approval": "apr-3", "actions": []},
+    ]
+    assert two["approvals"] == [] and [d["id"] for d in one["decisions"]] == ["dec-1"]
+    assert one["decisions"][0]["blockers"] == [
+        {"id": "o/r#1", "title": "Fix reads"},
+        {"id": "t-1", "title": "Faster reads"},
+        {"id": "t-2", "title": "Ship it"},
+        {"id": "t-3", "title": "A task"},
+    ]
