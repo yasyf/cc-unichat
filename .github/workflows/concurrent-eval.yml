@@ -139,7 +139,7 @@ jobs:
               printf '### Concurrent eval (%sx)\n' "$scale"
               printf 'Workflow pin: `%s` · Target: `%s` (`%s`)\n' "$WORKFLOW_SHA" "$TARGET_REF" "$TARGET_SHA"
               printf '```\n%s\n```\n' "$(cat "$out")"
-              printf 'Rerun against another SHA:\n```bash\ngh workflow run concurrent-eval.yml --ref %s -f candidate_ref=<TARGET_SHA> -f scales=%s\n```\n' "${GITHUB_REF_NAME:-daemon-concurrent-load}" "$scale"
+              printf 'Rerun against another SHA:\n```bash\ngh workflow run concurrent-eval.yml --ref %s -f candidate_ref=<TARGET_SHA> -f scales=%s\n```\n' "${GITHUB_REF_NAME:-daemon-startup-eval}" "$scale"
             } >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$failed"

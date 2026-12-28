@@ -3,7 +3,7 @@
 Reuses evals/perf.py's synthetic history fixture and timing tools to measure real serving paths under
 arriving events in an isolated loopback-only Linux network namespace with external effects disabled:
   - event apply+save (isolated Log.append latency, cold/warm)
-  - startup to first usable ccu show read (cold/warm, pre-arrival; not concurrent)
+  - startup to first usable CLI read and first durable daemon write receipt (cold/warm, pre-arrival; not concurrent)
   - end-to-end ccu show (subject + summary) under arriving events (cold/warm + overlap proof)
   - dashboard to first meaningful rendered screen via headless Chrome CDP (cold/warm + overlap proof)
   - controlled paused writer before commit (readers immediately see last committed state, then new state
@@ -43,7 +43,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-WEBHOOK_PORT, COLD_STARTS, MISS_MS = 40990, 3, 100.0
+WEBHOOK_PORT, COLD_STARTS, MISS_MS, STARTUP_MAX_MS = 40990, 3, 100.0, 1000.0
 DEFAULT_ARRIVAL_HZ, DEFAULT_DURATION_S, DEFAULT_PAUSE_MS, MAX_IN_FLIGHT = 20.0, 15.0, 800.0, 4
 SYNTH_SECRET = b"0123456789abcdef" * 4
 DECISION_TITLE = "Synthetic concurrent read gate?"
@@ -54,8 +54,9 @@ CHROME_APPS = (
 )
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
 REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
+STARTUP_SURFACES = ("startup_to_first_usable_read", "startup_to_first_daemon_write")
 READ_SURFACES = ("ccu_show_subject", "ccu_show_summary", "dashboard_render")
-ALL_SURFACES = ("event_apply_save", "startup_to_first_usable_read", *READ_SURFACES)
+ALL_SURFACES = ("event_apply_save", *STARTUP_SURFACES, *READ_SURFACES)
 
 STUB_GH = """#!/bin/bash
 printf '%s gh %s\\n' "$EPOCHREALTIME" "$*" >> "$CONCURRENT_STUB_LOG"
@@ -856,6 +857,118 @@ def surface_block(
     }
 
 
+def verify_durable_task_updated(
+    db_path: Path, *, seq_before: int, reply: Any, subject: str, priority: int
+) -> tuple[int | None, str]:
+    if not isinstance(reply, Mapping) or "refused" in reply:
+        return None, f"invalid write reply: {reply!r}"[:160]
+    if (seq := _opt_int(reply.get("seq"))) is None:
+        return None, f"write reply missing seq: {reply!r}"[:160]
+    if seq <= seq_before:
+        return None, f"non-advancing write seq {seq} <= {seq_before}"
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)) as db:
+            got = db.execute("select kind, subject, data from events where seq = ?", (seq,)).fetchone()
+    except sqlite3.Error as exc:
+        return None, f"sqlite verify error: {exc}"[:160]
+    if got is None:
+        return None, f"durable event seq={seq} not found in events"
+    kind, ev_subject, raw_data = got
+    if kind != "task.updated" or ev_subject != subject:
+        return None, f"event seq={seq} mismatch: kind={kind!r} subject={ev_subject!r}"
+    try:
+        payload = json.loads(raw_data)
+    except (TypeError, json.JSONDecodeError):
+        return None, f"event seq={seq} invalid JSON data"
+    if not isinstance(payload, Mapping) or _opt_int(payload.get("priority")) != priority:
+        return None, f"event seq={seq} priority mismatch: {raw_data[:120]!r}"
+    return seq, ""
+
+
+def measure_startup_spawn(
+    ccu: Path, env: Mapping[str, str], sock: Path, db_path: Path, *,
+    ask_id: str, task_id: str, phase: str, spawn_idx: int, priority: int,
+    daemon_log: Path, timeout_s: float = 120.0,
+) -> tuple[subprocess.Popen[bytes], IntervalSample, dict[str, Any], IntervalSample, dict[str, Any]]:
+    seq_before, t0 = db_max_seq(db_path), time.perf_counter()
+    with daemon_log.open("ab") as into:
+        proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
+    deadline, read_out, write_out = t0 + timeout_s, {}, {}
+    r_base = {"phase": phase, "spawn": spawn_idx, "subject": ask_id}
+    w_base = {"phase": phase, "spawn": spawn_idx, "seq_before": seq_before, "seq": None, "kind": "task.updated", "subject": task_id, "priority": priority}
+
+    def log_tail() -> str:
+        with suppress(OSError):
+            return daemon_log.read_text()[-400:]
+        return ""
+
+    def put(out: dict[str, Any], t1: float, ok: bool, proof: dict[str, Any], err: str = "") -> None:
+        msg = err[:240]
+        out["sample"] = IntervalSample(phase, t0, t1, (t1 - t0) * 1000, ok, msg)
+        out["proof"] = proof | ({"error": msg} if msg else {})
+
+    def probe_read() -> None:
+        last_err = "no ccu show response"
+        while True:
+            if proc.poll() is not None:
+                return put(read_out, time.perf_counter(), False, r_base | {"verified": False}, f"daemon exited {proc.returncode}: {log_tail()}")
+            if (rem := deadline - time.perf_counter()) <= 0:
+                return put(read_out, time.perf_counter(), False, r_base | {"verified": False}, f"ccu show never answered usable subject: {last_err}")
+            try:
+                r = subprocess.run([ccu, "show", ask_id], env=env, capture_output=True, text=True, timeout=min(30.0, max(0.2, rem)))
+            except subprocess.TimeoutExpired:
+                last_err = "ccu show timed out"
+                continue
+            t1 = time.perf_counter()
+            if r.returncode == 0:
+                with suppress(json.JSONDecodeError, TypeError, AttributeError):
+                    if isinstance(got := json.loads(r.stdout), Mapping) and got.get("id") == ask_id:
+                        return put(read_out, t1, True, r_base | {"verified": True})
+                last_err = f"unexpected payload: {r.stdout.strip()[:120]!r}"
+            else:
+                last_err = r.stderr.strip()[-160:] or f"rc={r.returncode}"
+            if time.perf_counter() < deadline:
+                time.sleep(0.01)
+
+    def probe_write() -> None:
+        last_err = "socket unavailable or stale"
+        while True:
+            if proc.poll() is not None:
+                return put(write_out, time.perf_counter(), False, w_base | {"durable_verified": False}, f"daemon exited {proc.returncode}: {log_tail()}")
+            if (rem := deadline - time.perf_counter()) <= 0:
+                return put(write_out, time.perf_counter(), False, w_base | {"durable_verified": False}, f"daemon never returned durable task.updated receipt: {last_err}")
+            res = call_sock(sock, "task.updated", task_id, timeout=min(30.0, max(0.1, rem)), priority=priority)
+            t1 = time.perf_counter()
+            if res is None:
+                last_err = "socket unavailable or stale"
+            elif isinstance(res, Mapping) and "refused" in res:
+                last_err = f"refused: {res['refused']}"[:160]
+            else:
+                seq, err = verify_durable_task_updated(db_path, seq_before=seq_before, reply=res, subject=task_id, priority=priority)
+                if err or proc.poll() is not None:
+                    why = err or f"daemon exited {proc.returncode} before receipt verified"
+                    return put(write_out, t1, False, w_base | {"seq": seq, "durable_verified": False}, why)
+                return put(write_out, t1, True, w_base | {"seq": seq, "durable_verified": True})
+            if time.perf_counter() < deadline:
+                time.sleep(0.005)
+
+    threads = [threading.Thread(target=fn, daemon=True) for fn in (probe_read, probe_write)]
+    try:
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=timeout_s + 35.0)
+    except BaseException:
+        stop_proc(proc)
+        raise
+    now = time.perf_counter()
+    r_s = read_out.get("sample") or IntervalSample(phase, t0, now, (now - t0) * 1000, False, "startup read probe timed out")
+    r_p = read_out.get("proof") or (r_base | {"verified": False, "error": r_s.error})
+    w_s = write_out.get("sample") or IntervalSample(phase, t0, now, (now - t0) * 1000, False, "startup write probe timed out")
+    w_p = write_out.get("proof") or (w_base | {"durable_verified": False, "error": w_s.error})
+    return proc, r_s, r_p, w_s, w_p
+
+
 def measure_concurrent(
     ccu: Path, fix: Path, *, apply_save: Mapping[str, Any] | None = None, ui_modules: Path | None = None,
     scale: float = 1.0, arrival_hz: float = DEFAULT_ARRIVAL_HZ, duration_s: float = DEFAULT_DURATION_S,
@@ -864,11 +977,14 @@ def measure_concurrent(
     perf = load_perf()
     meta = json.loads(meta_path(fix).read_text())
     active = meta["active"]
-    ask0, lane0, dec_id, dec_title = active[0]["ask"], active[0]["lane"], meta["decision"], meta["decision_title"]
+    ask0, lane0, task0, dec_id, dec_title = active[0]["ask"], active[0]["lane"], active[0]["task"], meta["decision"], meta["decision_title"]
     summary_tokens = (dec_id, dec_title, lane0, ask0)
     chrome_bin = find_chrome()
 
-    startup_s: list[IntervalSample] = []
+    startup_read_s: list[IntervalSample] = []
+    startup_read_proofs: list[dict[str, Any]] = []
+    startup_write_s: list[IntervalSample] = []
+    startup_write_proofs: list[dict[str, Any]] = []
     subj_s: list[IntervalSample] = []
     sum_s: list[IntervalSample] = []
     dash_s: list[IntervalSample] = []
@@ -914,35 +1030,19 @@ def measure_concurrent(
         else:
             unavailable["dashboard_render"] = "chrome binary not found"
 
-        def start_daemon(phase: str) -> subprocess.Popen[bytes]:
-            t0 = time.perf_counter()
-            with (said := root / "daemon.log").open("ab") as into:
-                proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
-                procs.append(proc)
-            deadline = t0 + 120.0
-            while not sock.exists():
-                if proc.poll() is not None:
-                    raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
-                if time.perf_counter() > deadline:
-                    raise RuntimeError("daemon socket did not appear in 120 s")
-                time.sleep(0.005)
-            while True:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
-                rem = max(5.0, deadline - time.perf_counter())
-                try:
-                    r = subprocess.run([ccu, "show", ask0], env=env, capture_output=True, text=True, timeout=min(60.0, rem))
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"ccu show timed out during startup; log: {said.read_text()[-400:]}") from None
-                if r.returncode == 0:
-                    with suppress(json.JSONDecodeError):
-                        if json.loads(r.stdout).get("id") == ask0:
-                            break
-                if time.perf_counter() > deadline:
-                    raise RuntimeError(f"daemon never answered usable ccu show: {r.stderr.strip()[-200:]}")
-                time.sleep(0.01)
-            t1 = time.perf_counter()
-            startup_s.append(IntervalSample(phase, t0, t1, (t1 - t0) * 1000, True))
+        def start_daemon(phase: str, spawn_idx: int) -> subprocess.Popen[bytes]:
+            proc, r_s, r_p, w_s, w_p = measure_startup_spawn(
+                ccu, env, sock, db_path, ask_id=ask0, task_id=task0,
+                phase=phase, spawn_idx=spawn_idx, priority=100 + spawn_idx, daemon_log=root / "daemon.log",
+            )
+            procs.append(proc)
+            startup_read_s.append(r_s)
+            startup_read_proofs.append(r_p)
+            startup_write_s.append(w_s)
+            startup_write_proofs.append(w_p)
+            if not r_s.ok or not w_s.ok:
+                errs = [e for e in (r_s.error, w_s.error) if e]
+                raise RuntimeError(f"daemon startup failed ({phase}): {'; '.join(errs)}")
             port_dl = time.perf_counter() + 20.0
             while time.perf_counter() < port_dl and not (listening(perf.PORT) and listening(WEBHOOK_PORT)):
                 time.sleep(0.02)
@@ -951,7 +1051,7 @@ def measure_concurrent(
         try:
             proc, dash_url = None, f"http://127.0.0.1:{perf.PORT}/#/queue"
             for i in range(COLD_STARTS):
-                proc = start_daemon("cold" if i == 0 else "warm")
+                proc = start_daemon("cold" if i == 0 else "warm", i)
                 if not listening(WEBHOOK_PORT):
                     unavailable["arriving_events"] = f"webhook port {WEBHOOK_PORT} not listening"
                 if not listening(perf.PORT):
@@ -1026,8 +1126,26 @@ def measure_concurrent(
     )
     surfaces = {
         "event_apply_save": (dict(apply_save) if apply_save is not None else {"status": "missing"}) | {"concurrent": False},
-        "startup_to_first_usable_read": surface_block(startup_s, (), 0, require_overlap=False)
-        | {"concurrent": False, "measured_before_arrivals": True},
+        "startup_to_first_usable_read": surface_block(startup_read_s, (), 0, require_overlap=False)
+        | {
+            "concurrent": False, "measured_before_arrivals": True,
+            "proof": {
+                "command": "ccu show", "subject": ask0,
+                "verified_cold": sum(p.get("phase") == "cold" and p.get("verified") is True for p in startup_read_proofs),
+                "verified_warm": sum(p.get("phase") == "warm" and p.get("verified") is True for p in startup_read_proofs),
+                "reads": startup_read_proofs,
+            },
+        },
+        "startup_to_first_daemon_write": surface_block(startup_write_s, (), 0, require_overlap=False)
+        | {
+            "concurrent": False, "measured_before_arrivals": True,
+            "proof": {
+                "kind": "task.updated", "subject": task0,
+                "verified_cold": sum(p.get("phase") == "cold" and p.get("durable_verified") is True for p in startup_write_proofs),
+                "verified_warm": sum(p.get("phase") == "warm" and p.get("durable_verified") is True for p in startup_write_proofs),
+                "events": startup_write_proofs,
+            },
+        },
         "ccu_show_subject": surface_block(subj_s, arrivals, read_seq_delta, require_overlap=True) | {"concurrent": True},
         "ccu_show_summary": surface_block(sum_s, arrivals, read_seq_delta, require_overlap=True) | {"concurrent": True},
         "dashboard_render": dash_block | {"concurrent": True},
@@ -1044,6 +1162,59 @@ def measure_concurrent(
 
 def _opt_int(val: Any) -> int | None:
     return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _validate_startup_proofs(surfaces: Mapping[str, Any]) -> list[str]:
+    issues: list[str] = []
+    spawns_by_surface: dict[str, list[tuple[int, str]]] = {}
+
+    def check(name: str, items_key: str, *, durable: bool) -> None:
+        entry = surfaces.get(name)
+        if not isinstance(entry, Mapping) or entry.get("status") != "ok":
+            return
+        proof = entry.get("proof")
+        items = proof.get(items_key) if isinstance(proof, Mapping) else None
+        hdr_ok = (
+            isinstance(proof, Mapping) and isinstance(items, list) and bool(items)
+            and (proof.get("kind") == "task.updated" if durable else proof.get("command") == "ccu show" and bool(proof.get("subject")))
+        )
+        if not hdr_ok:
+            issues.append(f"{name}: missing or invalid proof")
+            return
+        seen_spawns, seen_seqs, counts, spawns, bad = set(), set(), {"cold": 0, "warm": 0}, [], False
+        for item in items:
+            if not isinstance(item, Mapping):
+                bad = True
+                break
+            sp, ph = _opt_int(item.get("spawn")), item.get("phase")
+            ok_item = (
+                ph in counts and sp is not None and sp not in seen_spawns
+                and isinstance(item.get("subject"), str) and bool(item["subject"])
+            )
+            if durable:
+                sb, sq, pr = _opt_int(item.get("seq_before")), _opt_int(item.get("seq")), _opt_int(item.get("priority"))
+                ok_item = ok_item and item.get("durable_verified") is True and item.get("kind") == "task.updated" and sb is not None and sq is not None and sq > sb and sq not in seen_seqs and pr is not None
+                if ok_item and sq is not None:
+                    seen_seqs.add(sq)
+            else:
+                ok_item = ok_item and item.get("verified") is True
+            if not ok_item:
+                bad = True
+                break
+            seen_spawns.add(sp)
+            counts[ph] += 1
+            spawns.append((sp, ph))
+        cold_n, warm_n = (entry.get("cold") or {}).get("n") or 0, (entry.get("warm") or {}).get("n") or 0
+        if bad or counts["cold"] < cold_n or counts["warm"] < warm_n or _opt_int(proof.get("verified_cold")) != counts["cold"] or _opt_int(proof.get("verified_warm")) != counts["warm"]:
+            issues.append(f"{name}: incomplete or unverified proof")
+        else:
+            spawns_by_surface[name] = sorted(spawns)
+
+    check("startup_to_first_usable_read", "reads", durable=False)
+    check("startup_to_first_daemon_write", "events", durable=True)
+    if len(spawns_by_surface) == 2 and spawns_by_surface["startup_to_first_usable_read"] != spawns_by_surface["startup_to_first_daemon_write"]:
+        issues.append("startup_to_first_daemon_write: read/write startup spawns mismatch")
+    return issues
 
 
 def validate_report(report: Mapping[str, Any]) -> list[str]:
@@ -1069,6 +1240,7 @@ def validate_report(report: Mapping[str, Any]) -> list[str]:
             ov = entry.get("overlap") or {}
             if ov.get("overlapping_reads", 0) <= 0 or ov.get("db_events_committed_during_reads", 0) <= 0:
                 issues.append(f"{name}: no_overlap")
+    issues.extend(_validate_startup_proofs(surfaces))
     arr = report.get("arriving_events")
     if not isinstance(arr, Mapping) or not arr:
         issues.append("arriving_events: missing")
@@ -1147,6 +1319,13 @@ def grade_report(report: Mapping[str, Any]) -> list[str]:
                 failures.append(f"event_apply_save wall median {ov['wall_median_ms']:.2f} ms > {perf.EVENT_MEDIAN_MS:g} ms")
             if ov["wall_max_ms"] >= perf.EVENT_MAX_MS:
                 failures.append(f"event_apply_save wall max {ov['wall_max_ms']:.2f} ms >= {perf.EVENT_MAX_MS:g} ms")
+    for name in STARTUP_SURFACES:
+        if (entry := surfaces.get(name) or {}).get("status") == "ok":
+            for bucket in ("cold", "warm"):
+                b = entry.get(bucket)
+                if isinstance(b, Mapping) and (b.get("n") or 0) > 0 and b.get("max_ms") is not None:
+                    if (max_ms := float(b["max_ms"])) >= STARTUP_MAX_MS:
+                        failures.append(f"{name}.{bucket}: max {max_ms:.1f} ms >= {STARTUP_MAX_MS:g} ms")
     for name in READ_SURFACES:
         if (entry := surfaces.get(name) or {}).get("status") == "ok":
             for bucket in ("cold", "warm"):
@@ -1186,8 +1365,12 @@ def format_report(report: Mapping[str, Any]) -> list[str]:
     for name in ALL_SURFACES:
         entry = (report.get("surfaces") or {}).get(name) or {"status": "missing"}
         status, ov = str(entry.get("status", "missing")), entry.get("overlap")
+        proof = entry.get("proof") if isinstance(entry.get("proof"), Mapping) else {}
+        tot_n = ((entry.get("cold") or {}).get("n") or 0) + ((entry.get("warm") or {}).get("n") or 0)
+        ver_n = (proof.get("verified_cold") or 0) + (proof.get("verified_warm") or 0)
         ov_s = (
-            "pre-arrival (not concurrent)" if name == "startup_to_first_usable_read"
+            f"pre-arrival (not concurrent; cli show {ver_n}/{tot_n})" if name == "startup_to_first_usable_read"
+            else f"pre-arrival (not concurrent; durable task.updated {ver_n}/{tot_n})" if name == "startup_to_first_daemon_write"
             else f"{ov['overlapping_reads']}/{ov['total_reads']} ({ov['overlap_ratio']:.0%}, db+{ov['db_events_committed_during_reads']})" if ov
             else "isolated"
         )
