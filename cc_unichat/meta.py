@@ -6,7 +6,7 @@ from .changes import Change, spawned
 from .effects import Outcome, executor, wait
 from .hosts import META, seq
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
-from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, child_of, deliver, on, schedule, settle
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, child_of, deliver, drive_of, mail, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 
@@ -97,10 +97,10 @@ def forwarded(before: State, after: State, event: Event, effects: list[Effect]) 
     ask, was = after.subjects.get(id), before.subjects.get(id)
     if event.kind not in ("owner.said", "judge.answered") or not isinstance(ask, Ask) or ask.lane != META:
         return after, effects
-    if getattr(was, "lane", None) == META:
+    if getattr(was, "lane", None) == META or (drive := drive_of(after.subjects, META)) is None:
         return after, effects
     text = f"The owner wrote to lane-meta ({ask.id}): “{ask.words}” {ask.source}"
-    return after, [*effects, Effect("operator.tell", {"about": ask.id, "lane": META, "kind": "owner", "text": text})]
+    return after, [*effects, mail(drive, ask.id, META, text, kind="owner")]
 
 
 AFTER.append(forwarded)
@@ -109,8 +109,8 @@ AFTER.append(forwarded)
 @executor("operator.tell")
 async def tell(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
-    argv = ["--drive", "ccu", "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
-    argv += ["--to", data.get("to", "operator@ccu"), "--path", "-"]
+    argv = ["--drive", data["mail"], "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
+    argv += ["--to", data.get("to") or data["operator"], "--path", "-"]
     while (posted := await spawned("cci", "post", *argv, stdin=data["text"], warned=True))[0] == BUS_DOWN:
         await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
     code, said = posted

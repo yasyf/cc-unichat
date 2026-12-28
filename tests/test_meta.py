@@ -119,27 +119,50 @@ def test_a_defect_that_recurs_while_its_fix_is_built_earns_no_second_task_until_
     assert story.state["defect-2.0"].ask == second[0].ask
 
 
-def test_his_message_routed_to_lane_meta_is_forwarded_to_the_operator_once_with_his_words_and_link() -> None:
+DRIVE = {"deliverable": "Ship it", "items": [{"id": "w", "worker": "builder", "brief": "build"}]}
+
+
+def driven(story: Story, lane: str) -> str:
+    story("drive.started", lane, drive=DRIVE)
+    return f"ccu-ask-{story.state.seq}"
+
+
+def test_his_message_routed_to_lane_meta_is_forwarded_to_its_drives_operator_once_with_his_words_and_link() -> None:
     story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    mail = driven(story, META)
     story("owner.said", "https://acme.slack.com/archives/D1/p1", text="why is CI usage so high", channel="D1")
-    routed = story("judge.answered", "ask-1", question="route", lane=META, channel="D1")
-    text = "The owner wrote to lane-meta (ask-1): “why is CI usage so high” https://acme.slack.com/archives/D1/p1"
-    told = {"about": "ask-1", "lane": META, "kind": "owner", "text": text}
+    ask = f"ask-{story.state.seq}"
+    routed = story("judge.answered", ask, question="route", lane=META, channel="D1")
+    text = f"The owner wrote to lane-meta ({ask}): “why is CI usage so high” https://acme.slack.com/archives/D1/p1"
+    told = {"about": ask, "lane": META, "kind": "owner", "text": text, "mail": mail, "operator": f"operator@{mail}"}
     assert [e for e in routed if e.kind == "operator.tell"] == [Effect("operator.tell", told)]
     story("owner.said", "C1/2.0", text="ship it", channel="C1")
-    elsewhere = story("judge.answered", "ask-3", question="route", lane="lane-a", channel="C1")
+    elsewhere = story("judge.answered", f"ask-{story.state.seq}", question="route", lane="lane-a", channel="C1")
     assert not [e for e in elsewhere if e.kind == "operator.tell"]
 
 
-def test_a_run_tells_the_operator_through_ccu_and_the_daemon_alone_names_the_drive_lane_and_kind() -> None:
+def test_a_drive_mails_its_own_operator_in_its_own_namespace_and_hears_the_reply_there() -> None:
     story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
     story("owner.said", "C1/1.0", text="ship it", channel="C1")
-    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("judge.answered", f"ask-{story.state.seq}", question="route", lane="lane-a", channel="C1")
     coordinator = story.state["lane-a"].run
+    request = {"kind": "tell", "subject": coordinator, "data": {"run": coordinator, "text": "x", "operator": True}}
+    why = f"--operator and --to mail from a drive's own namespace, and {coordinator} works in no drive"
+    assert refusal(story.state, request) == why
+    mail = driven(story, "lane-a")
+    assert refusal(story.state, request) is None
     told = story("tell", coordinator, run=coordinator, text="live at abc123", operator=True)
-    line = {"about": coordinator, "lane": "lane-a", "text": "live at abc123"}
-    assert told == [Effect("operator.tell", line)]
-    assert story.state[coordinator].inbox == ()
+    line = {"about": coordinator, "lane": "lane-a", "text": "live at abc123", "mail": mail}
+    assert told == [Effect("operator.tell", line | {"operator": f"operator@{mail}"})]
+    story("cci.start", "cci:ccu")
+    assert story("cci.up", "cci:ccu", attempt=1) == [
+        Effect("cci.follow", {"drive": mail, "attempt": 1}),
+        Effect("cci.reads", {"lanes": ["lane-a@ccu", f"lane-a@{mail}", "lane-meta@ccu"]}),
+    ]
+    story("cci.record", f"cci:{mail}", kind="report", lane="operator", text="ack", seq=1, to=[f"lane-a@{mail}"])
+    assert story.state[coordinator].inbox[-1] == story.state.seq
 
 
 def test_a_run_tells_any_other_lane_through_cci_and_a_tell_cci_refuses_comes_back_to_its_lane() -> None:
@@ -147,12 +170,15 @@ def test_a_run_tells_any_other_lane_through_cci_and_a_tell_cci_refuses_comes_bac
     story("owner.said", "C1/1.0", text="ship it", channel="C1")
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
     coordinator = story.state["lane-a"].run
+    mail = driven(story, "lane-a")
+    inbox = story.state[coordinator].inbox
     told = story("tell", coordinator, run=coordinator, text="review attached", to="stall-fix")
-    line = {"about": coordinator, "lane": "lane-a", "text": "review attached", "to": "stall-fix"}
-    assert told == [Effect("operator.tell", line)] and story.state[coordinator].inbox == ()
-    assert story("operator.told", coordinator) == [] and story.state[coordinator].inbox == ()
+    line = {"about": coordinator, "lane": "lane-a", "text": "review attached", "to": "stall-fix", "mail": mail}
+    assert told == [Effect("operator.tell", line | {"operator": f"operator@{mail}"})]
+    assert story.state[coordinator].inbox == inbox
+    assert story("operator.told", coordinator) == [] and story.state[coordinator].inbox == inbox
     story("operator.told", coordinator, text="cci did not deliver to stall-fx: did you mean stall-fix?")
-    assert story.state[coordinator].inbox == (story.state.seq,)
+    assert story.state[coordinator].inbox == (*inbox, story.state.seq)
     for owner in ("owner", "all@ccu", "owner-relay"):
         request = {"kind": "tell", "subject": coordinator, "data": {"run": coordinator, "text": "x", "to": owner}}
         why = f"{owner} reaches the owner, who hears a lane only through ccu say, decide and page"
@@ -178,11 +204,11 @@ async def test_a_tell_to_a_lane_no_session_reads_comes_back_with_what_cci_said(
     )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-    told = {"about": "run-1", "lane": "lane-a", "text": "review attached\nthe rest"}
+    told = {"about": "run-1", "lane": "lane-a", "text": "review attached\nthe rest", "mail": "ccu-ask-1"}
     warned = await meta.tell("e1", Effect("operator.tell", told | {"to": "gone"}), State())
     notice = "cci stored the tell to gone and said: cci: --to gone: no live session reads gone on drive ccu"
     assert warned == ("operator.told", "run-1", {"text": notice})
-    argv = "post --drive ccu --lane lane-a --kind report --id ccu-e1 --to gone --path -"
+    argv = "post --drive ccu-ask-1 --lane lane-a --kind report --id ccu-e1 --to gone --path -"
     assert seen.read_text() == f"{argv}\nreview attached\nthe rest"
     read = await meta.tell("e2", Effect("operator.tell", told | {"to": "stall-fix"}), State())
     assert read == ("operator.told", "run-1", {})
@@ -206,9 +232,11 @@ async def test_a_tell_cci_could_not_store_is_retold_under_the_same_id_until_its_
         waits.append(seconds)
 
     monkeypatch.setattr(meta, "tell_wait", waited)
-    told = {"about": "idle-ask-1", "lane": "lane-a", "text": "Idle ask ask-1"}
+    told = {"about": "idle-ask-1", "lane": "lane-a", "text": "Idle ask ask-1", "mail": "ccu-ask-1"}
+    told |= {"operator": "operator@ccu-ask-1"}
     assert await meta.tell("9.0", Effect("operator.tell", told), State()) == ("operator.told", "idle-ask-1", {})
-    argv = "post --drive ccu --lane lane-a --kind report --id ccu-9.0 --to operator@ccu --path - Idle ask ask-1"
+    argv = "post --drive ccu-ask-1 --lane lane-a --kind report --id ccu-9.0 --to operator@ccu-ask-1 --path -"
+    argv += " Idle ask ask-1"
     assert seen.read_text().splitlines() == [argv] * 3
     assert waits == [meta.RETELL] * 2
 

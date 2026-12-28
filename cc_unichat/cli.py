@@ -713,8 +713,8 @@ def show(subject: str, listed: bool, raw: bool) -> None:
 
 @main.command()
 @click.argument("text")
-@click.option("--operator", is_flag=True, help="Send it to the owner's operator instead, from any run.")
-@click.option("--to", "lane", help="Send it to this cci lane instead, as LANE or LANE@DRIVE, from any run.")
+@click.option("--operator", is_flag=True, help="Send it to your drive's operator instead.")
+@click.option("--to", "lane", help="Send it to this cci lane instead, as LANE or LANE@DRIVE, from your drive's mail.")
 @click.option("--done", help="The ask this line finishes, closed with no post to the owner.")
 def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
     """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any

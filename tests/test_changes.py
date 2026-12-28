@@ -2753,9 +2753,10 @@ async def test_failing_subprocess_executors_carry_command_output(
         await slack.cc_slack("send", "--channel", "C1", "--text", "hi")
 
     with pytest.raises(RuntimeError, match="cci stdout fail"):
-        told = {"about": "ask-1", "lane": "lane-meta", "kind": "owner", "text": "hi"}
+        told = {"about": "ask-1", "lane": "lane-meta", "kind": "owner", "text": "hi", "mail": "ccu-ask-1"}
+        told |= {"operator": "operator@ccu-ask-1"}
         await meta.tell("1.0", Effect("operator.tell", told), State())
-    lane = {"about": "run-1", "lane": "lane-a", "text": "hi", "to": "stall-fx"}
+    lane = {"about": "run-1", "lane": "lane-a", "text": "hi", "to": "stall-fx", "mail": "ccu-ask-1"}
     refused = {"text": "cci did not deliver to stall-fx: cci stdout fail"}
     assert await meta.tell("1.0", Effect("operator.tell", lane), State()) == ("operator.told", "run-1", refused)
 

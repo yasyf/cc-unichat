@@ -186,13 +186,25 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
 AFTER.append(hearing)
 
 
+def mailboxes(state: State) -> list[str]:
+    return sorted(
+        f"{s.id}@ccu" if isinstance(s, Lane) else f"{s.lane}@{s.mail}"
+        for s in state.subjects.values()
+        if isinstance(s, Lane) or isinstance(s, Ask) and s.open and s.mail
+    )
+
+
 def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
     arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
     if not (up and (arrived or len(before.subjects) != len(after.subjects))):
         return after, effects
-    was, now = (sorted(lane.id for lane in s.of(Lane)) for s in (before, after))
-    return after, [*effects, *[Effect("cci.reads", {"lanes": now})] * (arrived or was != now)]
+    if (now := mailboxes(after)) == mailboxes(before) and not arrived:
+        return after, effects
+    for stream in sorted({f"cci:{box.partition('@')[2]}" for box in now} - after.subjects.keys()):
+        after, more = connecting(after, event, Follower(id=stream, wait=None))
+        effects = [*effects, *more]
+    return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
 
 AFTER.append(reading)
@@ -211,7 +223,8 @@ def cci_record(state: State, event: Event) -> Result:
     if (rec_seq := int(event.data["seq"])) <= stream.cursor:
         return state, []
     state, effects = state.put(replace(stream, cursor=rec_seq)), []
-    for target in dict.fromkeys(t.removesuffix("@ccu") for t in event.data.get("to") or () if isinstance(t, str)):
+    box = f"@{event.subject.removeprefix('cci:')}"
+    for target in dict.fromkeys(t.removesuffix(box) for t in event.data.get("to") or () if isinstance(t, str)):
         if isinstance(state.subjects.get(target), Lane):
             state, more = settle(deliver(state, target, event, live=True), target, event)
             effects += more
