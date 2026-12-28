@@ -20,7 +20,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_pla
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_DIR = ROOT / "dashboard"
-ANSWER_KEYS = frozenset(("drive", "id", "revision", "choice", "request_id"))
+ANSWER_KEYS = frozenset(("drive", "id", "option_id", "revision", "request_id"))
 APPROVAL = {
     "drive_id": "ask-1001",
     "lane_id": "widget-lane",
@@ -35,6 +35,10 @@ APPROVAL = {
 APPROVAL_PATH = "/#/drives/ask-1001/lanes/{lane}/approval?id=" + quote(APPROVAL["approval"], safe="")
 APPROVE_KEYS = frozenset(("action", "head", "request_id"))
 NEW_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def _opt(opt_id: str, label: str) -> dict[str, str]:
+    return {"id": opt_id, "label": label}
 
 
 def _approval_key(raw_path: str) -> tuple:
@@ -87,7 +91,7 @@ def _initial_drives() -> dict[str, dict]:
                     },
                     "page_url": "https://external.example/api/pages/page-dec-9",
                     "since": 0,
-                    "options": ["Keep literal", "Strip tags"],
+                    "options": [_opt("opt-keep-literal", "Keep literal"), _opt("opt-strip-tags", "Strip tags")],
                     "recommended": None,
                     "blocking": None,
                     "bundle": "/untrusted/bundle.js",
@@ -154,8 +158,12 @@ def _initial_drives() -> dict[str, dict]:
                     },
                     "page_url": "/api/pages/page-dec-42",
                     "since": 1700001000,
-                    "options": ["US-West", "EU-Central", "Hold"],
-                    "recommended": "US-West",
+                    "options": [
+                        _opt("opt-us-west", "US-West"),
+                        _opt("opt-eu-central", "EU-Central"),
+                        _opt("opt-hold", "Hold"),
+                    ],
+                    "recommended": "opt-us-west",
                     "blocking": 2,
                     "bundle": "/untrusted/other.js",
                     "revision": "rev-o1",
@@ -182,8 +190,8 @@ def _initial_drives() -> dict[str, dict]:
                     "consequences": {},
                     "page_url": "//external.example/pages/page-dec-abc",
                     "since": 1700009000,
-                    "options": ["02:00 UTC", "06:00 UTC"],
-                    "recommended": "06:00 UTC",
+                    "options": [_opt("opt-0200", "02:00 UTC"), _opt("opt-0600", "06:00 UTC")],
+                    "recommended": "opt-0600",
                     "blocking": 0,
                     "bundle": None,
                     "revision": "rev-h2",
@@ -197,8 +205,8 @@ def _initial_drives() -> dict[str, dict]:
                     "consequences": {},
                     "page_url": None,
                     "since": 1700004000,
-                    "options": ["Cap at 3", "Cap at 5"],
-                    "recommended": "Cap at 3",
+                    "options": [_opt("opt-cap-3", "Cap at 3"), _opt("opt-cap-5", "Cap at 5")],
+                    "recommended": "opt-cap-3",
                     "blocking": 1,
                     "bundle": None,
                     "revision": "rev-h1",
@@ -248,6 +256,8 @@ class SyntheticStore:
             self.seq = 0
             self.fail_next_post_status: int | None = None
             self.stale_next_decision_id: str | None = None
+            self.force_next_ack_option_id: str | None = None
+            self.stored_option_labels: dict[tuple[str, str, str], str] = {}
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
             self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
@@ -298,18 +308,44 @@ class SyntheticStore:
             if self.stale_next_decision_id == dec["id"]:
                 self.stale_next_decision_id = None
                 dec["revision"] = f"{dec['revision']}b"
-                dec["options"] = ["Cap at 3", "Cap at 5", "Cap at 8"]
+                dec["options"] = [
+                    _opt("opt-cap-3", "Cap at 3"),
+                    _opt("opt-cap-5", "Cap at 5"),
+                    _opt("opt-cap-8", "Cap at 8"),
+                ]
                 drv["position"] += 1
                 return 409, {"error": "stale"}
 
             if body["revision"] != dec["revision"]:
                 return 409, {"error": "stale"}
 
+            opt = next((o for o in dec["options"] if isinstance(o, dict) and o.get("id") == body["option_id"]), None)
+            if opt is None:
+                return 409, {"error": "stale"}
+
+            if self.force_next_ack_option_id is not None:
+                bad_id = self.force_next_ack_option_id
+                self.force_next_ack_option_id = None
+                return 200, {
+                    "saved": True,
+                    "private": True,
+                    "receipt": self.seq + 1,
+                    "option_id": bad_id,
+                    "label": opt["label"],
+                }
+
             self.seq += 1
             drv["decisions"] = [d for d in drv["decisions"] if d["id"] != body["id"]]
             drv["waiting"] = len(drv["decisions"])
             drv["position"] += 1
-            res = {"saved": True, "private": True, "receipt": self.seq}
+            stored_label = self.stored_option_labels.get((body["drive"], dec["id"], opt["id"]), opt["label"])
+            res = {
+                "saved": True,
+                "private": True,
+                "receipt": self.seq,
+                "option_id": opt["id"],
+                "label": stored_label,
+            }
             self.receipts[body["request_id"]] = (dict(body), res)
             return 200, res
 
@@ -758,7 +794,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert store.calls[0]["drive"] == "orbiter"
     assert store.calls[0]["id"] == "d-oldest"
     assert store.calls[0]["revision"] == "rev-o1"
-    assert store.calls[0]["choice"] == "Hold"
+    assert store.calls[0]["option_id"] == "opt-hold"
     assert page.locator("#waiting-count").inner_text() == "1"
     assert page.locator(".decision-title").inner_text() == "Keep <script>alert(1)</script> literal?"
     saved_text = page.locator("#status-banner").inner_text()
@@ -791,7 +827,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert store.calls[2]["drive"] == "orbiter"
     assert store.calls[2]["id"] == "d-unknown"
     assert store.calls[2]["revision"] == "rev-u1"
-    assert store.calls[2]["choice"] == "Keep literal"
+    assert store.calls[2]["option_id"] == "opt-keep-literal"
     assert "receipt #2" in page.locator("#status-banner").inner_text()
 
     # Switch to Harbor via single switcher; verify empty context hidden and 409 stale flow
@@ -818,7 +854,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
                 "id": "h-later",
                 "title": "Confirm synthetic log retention",
                 "since": 1700012000,
-                "options": ["7 days", "30 days"],
+                "options": [_opt("opt-7d", "7 days"), _opt("opt-30d", "30 days")],
                 "recommended": None,
                 "blocking": None,
                 "bundle": None,
@@ -839,7 +875,7 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert "Choose nightly backup window" not in harbor_saved
     assert store.calls[-1]["revision"] == "rev-h1b"
     assert store.calls[-1]["request_id"] != stale_req_id
-    assert store.calls[-1]["choice"] == "Cap at 5"
+    assert store.calls[-1]["option_id"] == "opt-cap-5"
     # Explicit waiting-list navigation clears saved confirmation
     page.locator(".waiting-item[data-decision-id='h-later']").click()
     page.locator("#status-banner").wait_for(state="hidden", timeout=5000)
@@ -923,7 +959,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     page.evaluate("document.querySelector(\".option-btn[data-choice='EU-Central']\")?.click()")
     page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
     assert len(store.calls) == 1
-    assert store.calls[0]["choice"] == "EU-Central"
+    assert store.calls[0]["option_id"] == "opt-eu-central"
     assert store.calls[0]["drive"] == "orbiter"
     assert store.calls[0]["id"] == "d-oldest"
     assert store.calls[0]["revision"] == "rev-o1"
@@ -1081,8 +1117,8 @@ def _run_drive_summary_flow(
                         "consequences": {},
                         "page_url": None,
                         "since": 1700015000,
-                        "options": ["Archive", "Keep 7 days"],
-                        "recommended": "Archive",
+                        "options": [_opt("opt-archive", "Archive"), _opt("opt-keep-7d", "Keep 7 days")],
+                        "recommended": "opt-archive",
                         "blocking": None,
                         "blockers": [{"id": "task-201", "title": "Close practice bucket"}],
                         "bundle": None,
@@ -1200,7 +1236,7 @@ def _run_drive_summary_flow(
         page.locator(".option-btn[data-choice='Archive']").click()
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert len(store.calls) == 1 and store.calls[0]["drive"] == "solstice"
-        assert store.calls[0]["id"] == "s-final" and store.calls[0]["choice"] == "Archive"
+        assert store.calls[0]["id"] == "s-final" and store.calls[0]["option_id"] == "opt-archive"
 
         assert not bad_requests, f"Forbidden requests on {label} summary check: {bad_requests}"
         assert not page_errors, f"Page errors on {label} summary check: {page_errors}"
@@ -1220,8 +1256,8 @@ def _synthetic_blocks_decision() -> dict:
         },
         "page_url": "/api/pages/page-dec-88",
         "since": 1700002000,
-        "options": ["Partitioned", "Shared"],
-        "recommended": "Partitioned",
+        "options": [_opt("opt-partitioned", "Partitioned"), _opt("opt-shared", "Shared")],
+        "recommended": "opt-partitioned",
         "blocking": 1,
         "bundle": None,
         "revision": "rev-b1",
@@ -1597,7 +1633,7 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert len(store.calls) == calls_before + 1
         assert store.calls[-1]["id"] == "b-interactive"
-        assert store.calls[-1]["choice"] == "Partitioned"
+        assert store.calls[-1]["option_id"] == "opt-partitioned"
 
         assert not bad_requests, f"Forbidden requests on blocks {label}: {bad_requests}"
         assert not page_errors, f"Page errors on blocks {label}: {page_errors}"
@@ -1655,7 +1691,7 @@ def _native_drive() -> dict:
         "consequences": {},
         "page_url": "/pages/dec-7",
         "since": 1700001000,
-        "options": ["Bucket", "Host disk"],
+        "options": [_opt("opt-bucket", "Bucket"), _opt("opt-host-disk", "Host disk")],
         "recommended": None,
         "blocking": None,
         "bundle": None,
@@ -1703,8 +1739,8 @@ def _native_drive() -> dict:
         "consequences": {},
         "page_url": None,
         "since": 1700002000,
-        "options": ["Rename", "Keep"],
-        "recommended": "Rename",
+        "options": [_opt("opt-rename", "Rename"), _opt("opt-keep", "Keep")],
+        "recommended": "opt-rename",
         "blocking": None,
         "bundle": None,
         "revision": "rev-n2",
@@ -1734,8 +1770,8 @@ def _native_drive() -> dict:
         "consequences": {},
         "page_url": "/api/pages/page-dec-42",
         "since": 1700003000,
-        "options": ["Publish", "Hold"],
-        "recommended": "Publish",
+        "options": [_opt("opt-publish", "Publish"), _opt("opt-hold-story", "Hold")],
+        "recommended": "opt-publish",
         "blocking": None,
         "bundle": None,
         "revision": "rev-n3",
@@ -1912,7 +1948,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         # One tap answers; the card-only decision follows with card_blocks and no page link
         page.locator(".option-btn[data-choice='Bucket']").click()
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
-        assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["choice"] == "Bucket"
+        assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["option_id"] == "opt-bucket"
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
         assert page.locator(".decision-blocks").count() == 0
         assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
@@ -1966,6 +2002,149 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert not loaded, f"Forbidden requests on native blocks {label}: {loaded}"
         assert not page_errors, f"Page errors on native blocks {label}: {page_errors}"
         ctx.close()
+
+
+def _run_option_id_flow(browser, origin: str, store: SyntheticStore) -> None:
+    """Regression checks: reordered options post exact opaque option_id only, and saved receipt displays server label."""
+    store.reset()
+    with store.lock:
+        store.items = {
+            "order-check": {
+                "id": "order-check",
+                "name": "Order check",
+                "waiting": 3,
+                "active": True,
+                "state": "verifying option IDs",
+                "position": 1,
+                "counts": {},
+                "running": [],
+                "spend": None,
+                "decisions": [
+                    {
+                        "id": "d-reordered",
+                        "title": "Pick synthetic lane route?",
+                        "explanation": "",
+                        "reason": "",
+                        "tables": [],
+                        "consequences": {},
+                        "page_url": None,
+                        "since": 1700001000,
+                        "options": [
+                            _opt("opt-gamma", "Third route"),
+                            _opt("opt-zeta", "Second route"),
+                            _opt("opt-alpha", "First route"),
+                        ],
+                        "recommended": "opt-alpha",
+                        "blocking": 1,
+                        "bundle": None,
+                        "revision": "rev-ord-1",
+                    },
+                    {
+                        "id": "d-server-label",
+                        "title": "Confirm stored label receipt?",
+                        "explanation": "",
+                        "reason": "",
+                        "tables": [],
+                        "consequences": {},
+                        "page_url": None,
+                        "since": 1700002000,
+                        "options": [
+                            _opt("opt-stable-42", "Stale page wording"),
+                            _opt("opt-other-99", "Other route"),
+                        ],
+                        "recommended": "opt-stable-42",
+                        "blocking": 1,
+                        "bundle": None,
+                        "revision": "rev-srv-1",
+                    },
+                    {
+                        "id": "d-missing-id",
+                        "title": "Reject label-only fallback?",
+                        "explanation": "",
+                        "reason": "",
+                        "tables": [],
+                        "consequences": {},
+                        "page_url": None,
+                        "since": 1700003000,
+                        "options": ["Legacy label without ID"],
+                        "recommended": None,
+                        "blocking": None,
+                        "bundle": None,
+                        "revision": "rev-miss-1",
+                    },
+                ],
+            }
+        }
+        store.stored_option_labels[("order-check", "d-server-label", "opt-stable-42")] = "Authoritative stored route"
+
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+
+    page.goto(f"{origin}/", wait_until="networkidle")
+    page.locator(".decision-title", has_text="Pick synthetic lane route?").wait_for(timeout=5000)
+
+    # 400 on missing option_id (including legacy choice-only payload); no fallback label submission
+    bad_status = page.evaluate(
+        """async () => (await fetch('/api/answers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                drive: 'order-check', id: 'd-reordered', revision: 'rev-ord-1',
+                choice: 'First route', request_id: 'req-missing-opt-id',
+            }),
+        })).status"""
+    )
+    assert bad_status == 400 and not store.calls, (bad_status, store.calls)
+
+    # 409 stale when option_id is removed on the server without changing revision
+    with store.lock:
+        dec = store.items["order-check"]["decisions"][0]
+        dec["options"] = [_opt("opt-gamma", "Third route"), _opt("opt-alpha", "First route")]
+    page.locator(".option-btn[data-option-id='opt-zeta']").click()
+    page.locator("#status-banner[data-kind='conflict']").wait_for(state="visible", timeout=5000)
+    page.locator(".option-btn[data-option-id='opt-zeta']").wait_for(state="detached", timeout=5000)
+    page.locator(".option-btn[data-option-id='opt-alpha']:not(:disabled)").wait_for(timeout=5000)
+    assert store.calls[-1].keys() == ANSWER_KEYS and store.calls[-1]["option_id"] == "opt-zeta"
+
+    # Regression 1: reordered options + mutated DOM label still post exact bound option_id only
+    page.evaluate(
+        """() => {
+            const btn = document.querySelector(".option-btn[data-option-id='opt-alpha']");
+            btn.dataset.choice = "Mutated DOM label";
+            btn.querySelector(".option-label").textContent = "Mutated DOM label";
+        }"""
+    )
+    page.locator(".option-btn[data-option-id='opt-alpha']").click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    reordered_call = store.calls[-1]
+    assert set(reordered_call.keys()) == ANSWER_KEYS, reordered_call
+    assert reordered_call["id"] == "d-reordered" and reordered_call["option_id"] == "opt-alpha"
+    saved_reordered = page.locator("#status-banner").inner_text()
+    assert "First route" in saved_reordered and "Mutated DOM label" not in saved_reordered
+
+    # Regression 2: 200 with mismatched option_id is NOT shown as saved; exact retry displays server label, not page text
+    page.locator(".decision-title", has_text="Confirm stored label receipt?").wait_for(timeout=5000)
+    store.force_next_ack_option_id = "opt-wrong-99"
+    page.locator(".option-btn[data-option-id='opt-stable-42']:not(:disabled)").click()
+    page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=5000)
+    assert "Saved privately" not in page.locator("#status-banner").inner_text()
+    mismatch_call = store.calls[-1]
+    assert set(mismatch_call.keys()) == ANSWER_KEYS and mismatch_call["option_id"] == "opt-stable-42"
+
+    page.get_by_role("button", name="Retry same answer").click()
+    page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
+    retry_call = store.calls[-1]
+    assert retry_call == mismatch_call, (retry_call, mismatch_call)
+    server_receipt = page.locator("#status-banner").inner_text()
+    assert "Authoritative stored route" in server_receipt
+    assert "Stale page wording" not in server_receipt
+
+    # Label-only options without IDs render no submittable button (no fallback label submission)
+    page.locator(".decision-title", has_text="Reject label-only fallback?").wait_for(timeout=5000)
+    assert page.locator(".option-btn").count() == 0
+    assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    ctx.close()
 
 
 def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
@@ -2170,6 +2349,7 @@ def main() -> int:
                 _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
                 _run_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
+                _run_option_id_flow(browser, origin, store)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()

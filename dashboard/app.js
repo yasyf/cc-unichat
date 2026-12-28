@@ -440,11 +440,29 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return older.length > 0 ? older[0].id : drives[0].id;
   }
 
+  function normalizeOption(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const id = typeof raw.id === "string" && raw.id.length > 0 ? raw.id : "";
+    const label = typeof raw.label === "string" && raw.label.length > 0 ? raw.label : "";
+    return id && label ? { id, label } : null;
+  }
+
+  function normalizeOptions(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      const opt = normalizeOption(item);
+      if (opt) out.push(opt);
+    }
+    return out;
+  }
+
   function getConsequence(decision, option) {
     const map = decision && decision.consequences;
-    if (!map || typeof map !== "object" || Array.isArray(map)) return "";
-    if (!Object.prototype.hasOwnProperty.call(map, option)) return "";
-    return nonEmptyText(map[option]);
+    if (!map || typeof map !== "object" || Array.isArray(map) || !option) return "";
+    if (Object.prototype.hasOwnProperty.call(map, option.id)) return nonEmptyText(map[option.id]);
+    if (Object.prototype.hasOwnProperty.call(map, option.label)) return nonEmptyText(map[option.label]);
+    return "";
   }
 
   function normalizeTables(tables) {
@@ -532,9 +550,11 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
   }
 
   function sameOptions(a, b) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) return false;
+    const left = normalizeOptions(a);
+    const right = normalizeOptions(b);
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (left[i].id !== right[i].id || left[i].label !== right[i].label) return false;
     }
     return true;
   }
@@ -756,28 +776,40 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     ]);
   }
 
-  async function submitAnswer(decision, choice, existingPayload = null) {
+  async function submitAnswer(decision, option, existingRetry = null) {
     if (state.inFlightSubmit) return;
-    if (!existingPayload && isOptionGuarded(decision)) return;
+    if (!existingRetry && isOptionGuarded(decision)) return;
 
+    const boundOption = existingRetry ? null : normalizeOption(option);
     const driveId = state.selectedDriveId;
-    const payload = existingPayload
-      ? { ...existingPayload }
+    const payload = existingRetry
+      ? {
+          drive: existingRetry.payload.drive,
+          id: existingRetry.payload.id,
+          option_id: existingRetry.payload.option_id,
+          revision: existingRetry.payload.revision,
+          request_id: existingRetry.payload.request_id,
+        }
       : {
           drive: driveId,
           id: decision && decision.id,
+          option_id: boundOption && boundOption.id,
           revision: decision && decision.revision,
-          choice,
           request_id: createRequestId(),
         };
+    const pendingLabel = existingRetry
+      ? existingRetry.label
+      : boundOption
+        ? boundOption.label
+        : "";
 
     const allNonEmptyStrings =
       payload.drive &&
       payload.id &&
+      payload.option_id &&
       payload.revision &&
-      payload.choice &&
       payload.request_id &&
-      [payload.drive, payload.id, payload.revision, payload.choice, payload.request_id].every(
+      [payload.drive, payload.id, payload.option_id, payload.revision, payload.request_id].every(
         (v) => typeof v === "string" && v.length > 0
       );
 
@@ -807,7 +839,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     state.pendingRetry = null;
     state.notice = {
       kind: "pending",
-      text: `Saving “${payload.choice}” privately…`,
+      text: `Saving “${pendingLabel}” privately…`,
     };
     render();
 
@@ -823,10 +855,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         finishSubmit(payload);
         return;
       }
-      state.pendingRetry = payload;
+      state.pendingRetry = { payload, label: pendingLabel };
       state.notice = {
         kind: "error",
-        text: `Could not confirm private save for “${payload.choice}”. Retry uses the same request ID so it will not double-save.`,
+        text: `Could not confirm private save for “${pendingLabel}”. Retry uses the same request ID so it will not double-save.`,
       };
       finishSubmit(payload);
       return;
@@ -838,19 +870,26 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     if (result.status === 200) {
+      const serverLabel =
+        result.data && typeof result.data.label === "string" && result.data.label.trim().length > 0
+          ? result.data.label
+          : "";
       const ack =
         result.data &&
         result.data.saved === true &&
         result.data.private === true &&
-        Number.isInteger(result.data.receipt);
+        Number.isInteger(result.data.receipt) &&
+        result.data.option_id === payload.option_id &&
+        serverLabel.length > 0;
 
       if (ack) {
         state.pendingRetry = null;
         state.notice = {
           kind: "saved",
-          text: `Saved privately for “${question}” — “${payload.choice}” (receipt #${result.data.receipt})`,
+          text: `Saved privately for “${question}” — “${serverLabel}” (receipt #${result.data.receipt})`,
           receipt: result.data.receipt,
-          choice: payload.choice,
+          option_id: result.data.option_id,
+          label: serverLabel,
         };
         render();
         await refreshCurrentDrive(payload.drive, {
@@ -862,10 +901,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         return;
       }
 
-      state.pendingRetry = payload;
+      state.pendingRetry = { payload, label: pendingLabel };
       state.notice = {
         kind: "error",
-        text: `Private save acknowledgement was missing for “${payload.choice}”. Retry uses the same request ID.`,
+        text: `Private save acknowledgement was missing or mismatched for “${pendingLabel}”. Retry uses the same request ID.`,
       };
       finishSubmit(payload);
       return;
@@ -916,10 +955,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       return;
     }
 
-    state.pendingRetry = payload;
+    state.pendingRetry = { payload, label: pendingLabel };
     state.notice = {
       kind: "error",
-      text: `Server returned HTTP ${result.status} — private save not confirmed for “${payload.choice}”. Retry uses the same request ID.`,
+      text: `Server returned HTTP ${result.status} — private save not confirmed for “${pendingLabel}”. Retry uses the same request ID.`,
     };
     finishSubmit(payload);
   }
@@ -1127,7 +1166,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     p.textContent = state.notice.text;
     el.statusBanner.appendChild(p);
 
-    if (state.pendingRetry && state.pendingRetry.drive === state.selectedDriveId) {
+    if (state.pendingRetry && state.pendingRetry.payload.drive === state.selectedDriveId) {
       const actions = document.createElement("div");
       actions.className = "status-actions";
 
@@ -1326,16 +1365,21 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     }
 
     const optionsBlock = findOptionsBlock(decision);
-    const recommended =
+    const recommendedRaw =
       typeof decision.recommended === "string" && decision.recommended.length > 0
         ? decision.recommended
         : optionsBlock && nonEmptyText(optionsBlock.recommended)
           ? optionsBlock.recommended
           : null;
 
-    const options = Array.isArray(decision.options)
-      ? decision.options.filter((o) => typeof o === "string" && o.length > 0)
-      : [];
+    const options = normalizeOptions(decision.options);
+    const recommendedOption =
+      recommendedRaw === null
+        ? null
+        : options.find((o) => o.id === recommendedRaw) ||
+          options.find((o) => o.label === recommendedRaw) ||
+          null;
+    const recommendedDisplay = recommendedOption ? recommendedOption.label : recommendedRaw;
 
     const reason =
       nonEmptyText(decision.reason) || (optionsBlock ? nonEmptyText(optionsBlock.reason) : "");
@@ -1351,10 +1395,10 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       recTag.className = "badge badge-recommended";
       recTag.textContent = "Recommended";
       recHeader.appendChild(recTag);
-      if (recommended) {
+      if (recommendedDisplay) {
         const recChoice = document.createElement("span");
         recChoice.className = "recommendation-choice";
-        recChoice.textContent = recommended;
+        recChoice.textContent = recommendedDisplay;
         recHeader.appendChild(recChoice);
       }
       const recReason = document.createElement("p");
@@ -1388,8 +1432,8 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
       const lockedForRetry = Boolean(
         state.pendingRetry &&
-          state.pendingRetry.drive === state.selectedDriveId &&
-          state.pendingRetry.id === decision.id
+          state.pendingRetry.payload.drive === state.selectedDriveId &&
+          state.pendingRetry.payload.id === decision.id
       );
       const submittingThis = Boolean(
         state.inFlightSubmit &&
@@ -1402,15 +1446,17 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         const option = options[idx];
         const item = document.createElement("div");
         item.className = "option-item";
-        item.dataset.choice = option;
+        item.dataset.optionId = option.id;
+        item.dataset.choice = option.label;
 
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "option-btn";
-        btn.dataset.choice = option;
+        btn.dataset.optionId = option.id;
+        btn.dataset.choice = option.label;
         btn.setAttribute("aria-pressed", "false");
 
-        const isRecommended = recommended !== null && option === recommended;
+        const isRecommended = recommendedOption !== null && option.id === recommendedOption.id;
         if (isRecommended) {
           item.dataset.recommended = "true";
           btn.dataset.recommended = "true";
@@ -1420,7 +1466,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           submittingThis &&
           state.notice &&
           state.notice.kind === "pending" &&
-          state.inFlightSubmit.choice === option;
+          state.inFlightSubmit.option_id === option.id;
         if (isPendingThisOption) {
           btn.dataset.pending = "true";
         }
@@ -1429,7 +1475,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
 
         const labelSpan = document.createElement("span");
         labelSpan.className = "option-label";
-        labelSpan.textContent = option;
+        labelSpan.textContent = option.label;
         btn.appendChild(labelSpan);
 
         if (isRecommended || isPendingThisOption) {
