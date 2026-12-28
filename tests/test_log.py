@@ -1724,290 +1724,397 @@ def test_a_drive_log_reads_and_writes_only_the_named_drive(tmp_path: Path) -> No
     assert [kind for _, kind, _, _ in reopened.queued("ask-b")] == ["tap"]
 
 
-def test_carrying_two_asks_on_a_shared_lane_splits_its_queue_and_parks_an_unowned_ruling(tmp_path: Path) -> None:
-    lane = Lane(
-        id="lane-a", wait=None, channel="C1", pending=(2, 3), held=(1,), session="s1", asks=frozenset({"ask-20"})
-    )
-    roots = [Ask(id=f"ask-{n}", wait=None, words="w", source=f"C1/{n}.0", lane="lane-a") for n in (10, 20)]
-    plan = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="b", needs={"node": "work"})
-    child = Ask(id="ask-30", wait=None, words="w", source="C1/30.0", parent="ask-10")
-    card = Decision(id="dec-40", wait=None, ask="ask-20", lane="lane-a", doc={})
-    legacy = Log(tmp_path / "log.db")
-    legacy.persist(State(), base := State().put(lane, *roots, plan, child, card), {}, full=True)
-    state, _ = legacy.append(base, 1.0, "ruling", "deploys", {"words": "staging first"})
-    state, _ = legacy.append(state, 2.0, "ask.deliverable", "ask-10", {"deliverable": "d"})
-    legacy.append(state, 3.0, "ask.deliverable", "ask-20", {"deliverable": "d"})
-    legacy.enqueue("tap", "dec-40", {"frame": "f1"})
-    legacy.db.execute("insert into outbox values ('3.0', 'post', '{\"about\": \"dec-40\"}')")
-    store = log.DriveLog(tmp_path / "drives.db")
-    with pytest.raises(StateError, match=r"^2 rows .*event 1 \(unowned\), ruling-1 \(unowned\)$"):
-        log.carry(legacy, store)
-    assert store.drives() == [] and store.events("ask-10") == []
-    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-10", "ask-20", "upkeep"]
-    a, b, kept = store.load("ask-10"), store.load("ask-20"), store.load("upkeep")
-    assert set(a.subjects) == {"lane-a", "ask-10", "task-10.w", "ask-30"}
-    assert set(b.subjects) == {"lane-a", "ask-20", "dec-40"} and set(kept.subjects) == {"lane-a", "ruling-1"}
-    split = [(s["lane-a"].pending, s["lane-a"].held, s["lane-a"].asks, s["lane-a"].session) for s in (a, b, kept)]
-    assert split == [((2,), (), frozenset(), None), ((3,), (), {"ask-20"}, None), ((), (1,), frozenset(), None)]
-    assert [[e.seq for e in store.events(d)] for d in ("ask-10", "ask-20", "upkeep")] == [[2], [3], [1]]
-    assert [id for id, *_ in store.queued("ask-20")] == [id for id, *_ in legacy.queued()]
-    assert store.pending("ask-20") == legacy.pending() and store.pending("ask-10") == store.pending("upkeep") == []
-    original = dict(legacy.db.execute("select id, data from subjects"))
-    assert store.db.execute("select drive, row, why, data from carried order by drive, row").fetchall() == [
-        ("upkeep", "event 1", "unowned", json.dumps({"words": "staging first"})),
-        ("upkeep", "lane-a", "split across ask-10 ask-20 upkeep", original["lane-a"]),
-        ("upkeep", "ruling-1", "unowned", original["ruling-1"]),
-    ]
-
-
-def test_carry_refuses_shared_lane_open_turns_until_drained_and_routes_created_ask_news(tmp_path: Path) -> None:
-    legacy = Log(tmp_path / "log.db")
-    state, _ = legacy.append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
-    state, _ = legacy.append(state, 2.0, "lane.asked", "lane-a", {"text": "first"})
-    state, _ = legacy.append(state, 3.0, "lane.asked", "lane-a", {"text": "second"})
-    assert state["lane-a"].run == "run-2" and state["run-2"].stream is None and state["run-2"].held is None
-    store = log.DriveLog(tmp_path / "drives.db")
-    with pytest.raises(StateError, match="lane-a"):
-        log.carry(legacy, store, maintenance="upkeep")
-    assert store.drives() == [] and store.db.execute("select count(*) from events").fetchone()[0] == 0
-    assert store.db.execute("select count(*) from carried").fetchone()[0] == 0
-
-    state, _ = legacy.append(state, 4.0, "run.started", "run-2", {"stream": "/s/2.jsonl", "pid": 7})
-    with pytest.raises(StateError, match="lane-a"):
-        log.carry(legacy, store, maintenance="upkeep")
-    assert store.drives() == [] and store.db.execute("select count(*) from events").fetchone()[0] == 0
-
-    state, _ = legacy.append(state, 5.0, "run.ended", "run-2", {"outcome": "ok"})
-    assert state["lane-a"].run == "run-5" and state["run-5"].stream is None
-    with pytest.raises(StateError, match="lane-a"):
-        log.carry(legacy, store, maintenance="upkeep")
-    assert store.drives() == []
-
-    legacy.append(state, 6.0, "run.ended", "run-5", {"outcome": "ok"})
-    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-2", "ask-3", "upkeep"]
-    a, b = store.load("ask-2"), store.load("ask-3")
-    assert a["lane-a"].run is None and b["lane-a"].run is None
-    assert not list(a.live(Run)) and not list(b.live(Run))
-    assert "run-2" in a.subjects and "run-5" in b.subjects
-    assert [e.seq for e in store.events("ask-2")] == [2, 4, 5]
-    assert [e.seq for e in store.events("ask-3")] == [3, 6]
-    a2, _ = store.append("ask-2", a, 7.0, "lane.asked", "lane-a", {"text": "after carry"})
-    assert [r.id for r in a2.live(Run)] == [a2["lane-a"].run]
-
-    held_log = Log(tmp_path / "held.db")
-    held_run = Run(
-        id="run-9",
-        wait=until(BUDGET),
-        role="owner",
-        about="lane-a",
-        lane="lane-a",
-        held={"run": "run-9"},
-        asks=frozenset({"ask-10"}),
-    )
-    held_state = State().put(
-        Lane(id="lane-a", wait=until("run-9"), channel="C1", run="run-9"),
-        Ask(id="ask-10", wait=OWNER, words="a", source="ask-10", lane="lane-a"),
-        Ask(id="ask-20", wait=OWNER, words="b", source="ask-20", lane="lane-a"),
-        held_run,
-    )
-    held_log.persist(State(), held_state, {}, full=True)
-    held_store = log.DriveLog(tmp_path / "held-drives.db")
-    with pytest.raises(StateError, match="lane-a"):
-        log.carry(held_log, held_store, maintenance="upkeep")
-    assert held_store.drives() == []
-
-    news_log = Log(tmp_path / "news.db")
-    news_log.db.execute("insert into events values (1, 1.0, 'lane.asked', 'lane-b', ?)", (json.dumps({"text": "new"}),))
-    news_state = State(
-        MappingProxyType(
-            {
-                "lane-b": Lane(id="lane-b", wait=OWNER, channel="C1", pending=(1,), asks=frozenset({"ask-1"})),
-                "ask-10": Ask(id="ask-10", wait=None, words="old", source="ask-10", lane="lane-b"),
-                "ask-1": Ask(id="ask-1", wait=OWNER, words="new", source="ask-1", lane="lane-b"),
-            }
-        ),
-        seq=1,
-    )
-    news_log.persist(State(), news_state, {}, full=True)
-    news_store = log.DriveLog(tmp_path / "news-drives.db")
-    assert log.carry(news_log, news_store, maintenance="upkeep") == ["ask-1", "ask-10"]
-    assert news_store.load("ask-1")["lane-b"].pending == (1,)
-    assert news_store.load("ask-1")["lane-b"].asks == frozenset({"ask-1"})
-    assert news_store.load("ask-10")["lane-b"].pending == ()
-    assert [e.seq for e in news_store.events("ask-1")] == [1] and news_store.events("ask-10") == []
-
-
-def test_carry_strips_shared_notes_and_baselines_while_retaining_solo_context(tmp_path: Path) -> None:
+def test_carry_one_lane_one_drive_paused_closed_and_closed_ask_open_work(tmp_path: Path) -> None:
     shared_lane = Lane(
         id="lane-shared",
-        wait=None,
+        wait=OWNER,
         channel="C1",
-        brief="shared brief",
-        ledger=("shared 1", "shared 2"),
+        brief="shared notes",
+        ledger=("note 1", "note 2"),
         briefed=1,
         session="s-shared",
-        asks=frozenset({"ask-20"}),
+        context="org/repo:ctx/shared",
+        pending=(1, 2),
+        held=(3,),
+        asks=frozenset({"ask-10", "ask-20", "ask-21"}),
     )
-    solo_lane = Lane(
-        id="lane-solo",
+    other_lane = Lane(id="lane-other", wait=OWNER, channel="C2", brief="other notes", session="s-other")
+    closed_lane = Lane(id="lane-closed", wait=None, channel="C3", brief="old history")
+    ask10 = Ask(id="ask-10", wait=OWNER, words="main shared", source="C1/10.0", lane="lane-shared")
+    ask20 = Ask(id="ask-20", wait=OWNER, words="idle unresolved", source="C1/20.0", lane="lane-shared")
+    ask21 = Ask(id="ask-21", wait=OWNER, words="explicitly finished", source="C1/21.0", lane="lane-shared")
+    ask22 = Ask(id="ask-22", wait=None, words="closed with work", source="C1/22.0", lane="lane-shared", parent="ask-10")
+    ask30 = Ask(id="ask-30", wait=OWNER, words="isolated other", source="C2/30.0", lane="lane-other")
+    ask31 = Ask(
+        id="ask-31", wait=None, words="closed other with work", source="C2/31.0", lane="lane-other", parent="ask-10"
+    )
+    ask40 = Ask(id="ask-40", wait=None, words="old done", source="C3/40.0", lane="lane-closed")
+    ask_orphan = Ask(id="ask-50", wait=OWNER, words="no lane finished", source="C9/50.0", lane=None)
+
+    task10 = Task(id="task-10", wait=OWNER, ask="ask-10", lane="lane-shared", brief="open main work")
+    dec22 = Decision(id="dec-22", wait=OWNER, ask="ask-22", lane="lane-shared", doc={"title": "d22", "blocks": []})
+    task22 = Task(id="task-22", wait=Wait(deadline=500.0), ask="ask-22", lane="lane-shared", brief="open under closed")
+    chg22 = Change(
+        id="org/r#22", wait=OWNER, repo="org/r", number=22, ask="ask-22", lane="lane-shared", head="a" * 7, active=10.0
+    )
+    dec31 = Decision(id="dec-31", wait=OWNER, ask="ask-31", lane="lane-other", doc={"title": "d31", "blocks": []})
+    task31 = Task(id="task-31", wait=Wait(deadline=600.0), ask="ask-31", lane="lane-other", brief="open other")
+    chg31 = Change(
+        id="org/r#31", wait=OWNER, repo="org/r", number=31, ask="ask-31", lane="lane-other", head="b" * 7, active=10.0
+    )
+    run_coord = Run(
+        id="run-10",
         wait=None,
-        channel="C2",
-        brief="solo brief",
-        ledger=("solo 1",),
-        briefed=1,
-        session="s-solo",
-        context="org/repo:ctx/solo",
+        role="owner",
+        about="lane-shared",
+        lane="lane-shared",
+        asks=frozenset({"ask-10", "ask-20"}),
+        inbox=(4,),
+        outcome="ok",
     )
-    other_lane = Lane(id="lane-other", wait=None, channel="C3")
-    ask10 = Ask(id="ask-10", wait=None, words="a", source="C1/10.0", lane="lane-shared")
-    ask11 = Ask(id="ask-11", wait=None, words="a2", source="C2/11.0", parent="ask-10", lane="lane-solo")
-    ask20 = Ask(id="ask-20", wait=None, words="b", source="C1/20.0", lane="lane-shared")
-    ask30 = Ask(id="ask-30", wait=None, words="c", source="C3/30.0", lane="lane-other")
-    shared_sent = ("run-1", {"brief": "shared brief", "open": [{"id": "ask-10"}, {"id": "ask-20"}]})
-    solo_sent = ("run-2", {"brief": "solo brief", "open": [{"id": "ask-11"}]})
-    legacy = Log(tmp_path / "log.db")
-    base = State().put(shared_lane, solo_lane, other_lane, ask10, ask11, ask20, ask30)
-    legacy.persist(State(), base, {"lane-shared": shared_sent, "lane-solo": solo_sent}, full=True)
+    run_old = Run(id="run-40", wait=None, role="builder", about="ask-40", lane="lane-closed", outcome="ok")
+    post_live = Post(id="post-22", wait=OWNER, about="dec-22", channel="C1", doc={"title": "d22", "blocks": []}, at=5.0)
+    shared_sent = ("run-10", {"brief": "shared notes", "open": [{"id": "ask-10"}, {"id": "ask-20"}]})
 
+    legacy_path = tmp_path / "legacy.db"
+    legacy = Log(legacy_path)
+    base = State().put(
+        shared_lane,
+        other_lane,
+        closed_lane,
+        ask10,
+        ask20,
+        ask21,
+        ask22,
+        ask30,
+        ask31,
+        ask40,
+        ask_orphan,
+        task10,
+        dec22,
+        task22,
+        chg22,
+        dec31,
+        task31,
+        chg31,
+        run_coord,
+        run_old,
+        post_live,
+    )
+    legacy.persist(State(), base, {"lane-shared": shared_sent}, full=True)
+    legacy.db.executemany(
+        "insert into events values(?,?,?,?,?)",
+        [
+            (1, 1.0, "ask.deliverable", "ask-10", json.dumps({"deliverable": "d10"})),
+            (2, 2.0, "ask.deliverable", "ask-20", json.dumps({"deliverable": "d20"})),
+            (3, 3.0, "lane.configured", "lane-shared", json.dumps({"channel": "C1"})),
+            (4, 4.0, "tell", "run-10", json.dumps({"text": "mail inside shared lane"})),
+            (5, 5.0, "ask.deliverable", "ask-30", json.dumps({"deliverable": "d30"})),
+            (6, 6.0, "ask.deliverable", "ask-40", json.dumps({"deliverable": "old"})),
+        ],
+    )
+    legacy.db.execute("insert into state values('seq', '6') on conflict(key) do update set value='6'")
+    legacy.enqueue("tap", "dec-22", {"frame": "f-22"})
+    legacy.db.execute("insert into outbox values ('1.0', 'run.start', '{\"about\": \"task-22\", \"run\": \"run-99\"}')")
+    legacy.db.execute("insert into outbox values ('2.0', 'publish', '{\"post\": \"post-22\", \"about\": \"dec-22\"}')")
+    legacy_snapshot = legacy_path.read_bytes()
+    legacy.db.close()
+
+    ro_legacy = Log(legacy_path, readonly=True)
     store = log.DriveLog(tmp_path / "drives.db")
-    with pytest.raises(StateError, match=r"lane-shared.*sent:lane-shared"):
-        log.carry(legacy, store)
-    assert store.drives() == [] and store.db.execute("select count(*) from carried").fetchone()[0] == 0
 
-    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-10", "ask-20", "ask-30"]
-    a, b, c = store.load("ask-10"), store.load("ask-20"), store.load("ask-30")
-    assert (a["lane-shared"].brief, a["lane-shared"].ledger, a["lane-shared"].briefed, a["lane-shared"].session) == (
-        "",
-        (),
-        0,
-        None,
+    # Refuses unmapped open lane / ask (no newest-ask heuristic, no split lanes, never auto-closes unresolved asks)
+    with pytest.raises(StateError, match="open subjects"):
+        log.carry(ro_legacy, store, {"lane-shared": "ask-10"})
+    assert store.drives() == [] and store.archives() == []
+
+    # Refuses explicitly closing an open ask that still has open work, or leaving an unmapped orphan open
+    with pytest.raises(StateError, match="still has open work"):
+        log.carry(ro_legacy, store, {"lane-shared": "ask-10", "lane-other": "ask-30"}, close={"ask-10"})
+    with pytest.raises(StateError, match="ask-50"):
+        log.carry(ro_legacy, store, {"lane-shared": "ask-10", "lane-other": "ask-30"})
+
+    export_path = tmp_path / "private-export.json"
+    report = log.carry(
+        ro_legacy,
+        store,
+        {"lane-shared": "ask-10", "lane-other": "ask-30"},
+        paused=True,
+        close={"ask-21": "confirmed done", "ask-50": "orphan done"},
+        export=export_path,
     )
-    assert (b["lane-shared"].brief, b["lane-shared"].ledger, b["lane-shared"].briefed, b["lane-shared"].session) == (
-        "",
-        (),
-        0,
-        None,
+    assert legacy_path.read_bytes() == legacy_snapshot  # original log untouched and retained as archive
+    assert report.drives == ("ask-10", "ask-30") and report.paused == ("ask-10", "ask-30")
+    assert report.closed_asks["count"] == 2 and report.closed_asks["ids"] == ["ask-21", "ask-50"]
+    assert all(
+        item["evidence"]["explicit"] and item["evidence"]["open_tasks"] == 0 for item in report.closed_asks["items"]
     )
-    assert "brief" not in run.projection(a, "lane-shared") and "ledger" not in run.projection(a, "lane-shared")
-    assert "brief" not in run.projection(b, "lane-shared") and "ledger" not in run.projection(b, "lane-shared")
-    assert "lane-shared" not in c.subjects
+    exported = json.loads(export_path.read_text())
+    assert exported["closed_asks"] == report.closed_asks
+
+    reopened = log.DriveLog(tmp_path / "drives.db")
+    assert reopened.drives() == ["ask-10", "ask-30"] and reopened.archives() == ["archive"]
+    assert reopened.paused("ask-10") and reopened.paused("ask-30") and reopened.inert("archive")
+
+    # Shared lane kept whole in ONE drive: open asks, idle ask, notes, mail, baseline, closed ask + open work
+    a, b, arch = reopened.load("ask-10"), reopened.load("ask-30"), reopened.load("archive")
+    assert a["lane-shared"].brief == "shared notes" and a["lane-shared"].ledger == ("note 1", "note 2")
+    assert a["lane-shared"].briefed == 1 and a["lane-shared"].session == "s-shared"
+    assert a["lane-shared"].pending == (1, 2) and a["lane-shared"].held == (3,)
+    assert a["lane-shared"].asks == frozenset({"ask-10", "ask-20"})
+    assert reopened.sent("ask-10") == {"lane-shared": shared_sent}
+    assert a["ask-10"].open and a["ask-20"].open  # idle/unresolved ask stays OPEN
+    assert not a["ask-21"].open and a["ask-21"].stopped == "confirmed done"
+    assert not a["ask-22"].open and a["ask-22"].parent == "ask-10"
+    assert a["dec-22"].open and a["dec-22"].ask == "ask-22"
+    assert a["task-22"].open and a["task-22"].ask == "ask-22"
+    assert a["org/r#22"].open and a["org/r#22"].ask == "ask-22"
+    assert [e.seq for e in reopened.events("ask-10")] == [1, 2, 3, 4]
+    assert "lane-other" not in a.subjects and "lane-shared" not in b.subjects
+
+    # Isolated unrelated lane keeps its own closed ask + pending decision/task/change with cross-lane parent linkage
+    assert b["ask-30"].open and not b["ask-31"].open and b["ask-31"].parent == "ask-10"
+    assert b["dec-31"].open and b["dec-31"].ask == "ask-31"
+    assert b["task-31"].open and b["task-31"].ask == "ask-31"
+    assert b["org/r#31"].open and b["org/r#31"].ask == "ask-31"
+    assert [e.seq for e in reopened.events("ask-30")] == [5]
+
+    # Closed history & orphan closed ask readable in inert archive, never runnable or resumable
+    assert {"lane-closed", "ask-40", "run-40", "ask-50"} <= set(arch.subjects) and not arch["ask-50"].open
+    assert [e.seq for e in reopened.events("archive")] == [6]
     assert (
-        a["lane-solo"].brief,
-        a["lane-solo"].ledger,
-        a["lane-solo"].briefed,
-        a["lane-solo"].session,
-        a["lane-solo"].context,
-    ) == ("solo brief", ("solo 1",), 1, "s-solo", "org/repo:ctx/solo")
-    assert store.sent("ask-10") == {"lane-solo": solo_sent}
-    assert store.sent("ask-20") == {} and store.sent("ask-30") == {} and store.sent("upkeep") == {}
-    original = dict(legacy.db.execute("select id, data from subjects"))
-    orig_sent = legacy.db.execute("select value from state where key = 'sent:lane-shared'").fetchone()[0]
-    assert store.db.execute("select drive, row, why, data from carried order by drive, row").fetchall() == [
-        ("upkeep", "lane-shared", "split across ask-10 ask-20", original["lane-shared"]),
-        ("upkeep", "sent:lane-shared", "split across ask-10 ask-20", orig_sent),
-    ]
+        reopened.pending("archive") == [] and reopened.queued("archive") == [] and reopened.deadlines("archive") == []
+    )
+    for bad_op in (
+        lambda: reopened.resume("archive"),
+        lambda: reopened.enqueue("archive", "tap", "x", {}),
+        lambda: reopened.append("archive", arch, 9.0, "ruling", "x", {"words": "no"}),
+    ):
+        with pytest.raises(StateError, match="inert"):
+            bad_op()
+
+    # Paused drives emit no start, wake, or post before explicit resume (even with closed ask open work)
+    for drv, ln_id in (("ask-10", "lane-shared"), ("ask-30", "lane-other")):
+        assert reopened.pending(drv) == [] and reopened.queued(drv) == [] and reopened.deadlines(drv) == []
+        with pytest.raises(StateError, match="paused"):
+            reopened.append(drv, reopened.load(drv), 10.0, "lane.asked", ln_id, {"text": "blocked"})
+
+    reopened.resume("ask-10")
+    again = log.DriveLog(tmp_path / "drives.db")
+    assert not again.paused("ask-10") and again.paused("ask-30")
+    assert sorted(e.kind for _, e in again.pending("ask-10")) == ["publish", "run.start"]
+    assert [kind for _, kind, _, _ in again.queued("ask-10")] == ["tap"]
+    assert (500.0, "task-22") in again.deadlines("ask-10") and again.deadlines("ask-30") == []
+    after, _ = again.append("ask-10", again.load("ask-10"), 11.0, "ask.deliverable", "ask-10", {"deliverable": "ok"})
+    assert after["ask-10"].deliverable == "ok"
 
 
-def test_carry_initializes_independent_budgets_without_copying_charges(tmp_path: Path) -> None:
-    cfg = {
-        "ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0, "ask-10": 1200.0, "ask-20": 800.0},
-        "meta": 0.15,
-        "zone": "America/Los_Angeles",
-        "drive": 2500.0,
-        "meta_base": 40.0,
-        "long_run_hours": 6.0,
-        "caps": {"0": 8, "1": 4, "2": 2},
-        "job_caps": 24,
-        "repo_caps": {"org/r": {"agents": 2}},
-    }
-    lane = Lane(id="lane-a", wait=None, channel="C1")
-    roots = [Ask(id=f"ask-{n}", wait=None, words=f"w{n}", source=f"C1/{n}.0", lane="lane-a") for n in (10, 20)]
-    works = [
-        Task(id=f"task-{n}.w", wait=None, ask=f"ask-{n}", lane="lane-a", brief="b", needs={"node": "work"})
-        for n in (10, 20)
-    ]
+def test_carry_routes_rulings_multi_lane_guidance_and_exact_cent_charges(tmp_path: Path) -> None:
+    lane_a = Lane(id="lane-shared", wait=None, channel="C1")
+    lane_b = Lane(id="lane-other", wait=None, channel="C2")
+    lane_old = Lane(id="lane-closed", wait=None, channel="C3")
+    ask10 = Ask(id="ask-10", wait=OWNER, words="a", source="C1/10.0", lane="lane-shared")
+    ask20 = Ask(id="ask-20", wait=OWNER, words="a2", source="C1/20.0", lane="lane-shared")
+    ask30 = Ask(id="ask-30", wait=OWNER, words="b", source="C2/30.0", lane="lane-other")
+    ask40 = Ask(id="ask-40", wait=None, words="old", source="C3/40.0", lane="lane-closed")
+    task10 = Task(id="task-10", wait=None, ask="ask-10", lane="lane-shared", brief="t10")
+    task20 = Task(id="task-20", wait=None, ask="ask-20", lane="lane-shared", brief="t20")
+    task30 = Task(id="task-30", wait=None, ask="ask-30", lane="lane-other", brief="t30")
     runs = [
-        Run(id="run-10", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=50.0, finished=100.0),
-        Run(id="run-20", wait=None, role="builder", about="task-20.w", lane="lane-a", dollars=12.0, finished=100.0),
-        Run(id="run-30", wait=None, role="owner", about="lane-a", lane="lane-a", dollars=99.0, finished=100.0),
-    ]
-    legacy = Log(tmp_path / "log.db")
-    base = State().put(lane, *roots, *works, *runs)
-    legacy.persist(State(), base, {}, full=True)
-    legacy.append(base, 100.0, "budget.configured", BUDGET, cfg)
-
-    store = log.DriveLog(tmp_path / "drives.db")
-    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-10", "ask-20", "upkeep"]
-    a, b, kept = store.load("ask-10"), store.load("ask-20"), store.load("upkeep")
-    for s in (a, b, kept):
-        assert s[BUDGET].zone == "America/Los_Angeles" and s[BUDGET].drive == 2500.0
-        assert s[BUDGET].long_run_hours == 6.0 and s[BUDGET].meta_base == 40.0
-        assert s[BUDGET].caps == {"0": 8, "1": 4, "2": 2} and s[BUDGET].job_caps == 24
-        assert s[BUDGET].repo_caps == {"org/r": {"agents": 2}}
-    assert a[BUDGET].ceilings == {"0": 5000.0, "1": 3000.0, "2": 3500.0, "ask-10": 1200.0}
-    assert b[BUDGET].ceilings == {"0": 5000.0, "1": 3000.0, "2": 3500.0, "ask-20": 800.0}
-    assert kept[BUDGET].ceilings == {"0": 5000.0, "1": 3000.0, "2": 3500.0}
-    sa, sb = spend.summary(a, 100.0), spend.summary(b, 100.0)
-    assert sa["day"] == sb["day"] == "1969-12-31"
-    assert sa["dollars"] == 50.0 and sb["dollars"] == 12.0
-    assert sa["ceilings"]["drive w10 (ask-10)"] == [50.0, 1200.0]
-    assert sb["ceilings"]["drive w20 (ask-20)"] == [12.0, 800.0]
-    store.append("ask-10", a, 200.0, "budget.configured", BUDGET, cfg | {"drive": 900.0})
-    assert store.load("ask-10")[BUDGET].drive == 900.0 and store.load("ask-20")[BUDGET].drive == 2500.0
-
-
-def test_carry_applies_unambiguous_ask_ownership_to_scoped_rulings_and_runs_without_inventing_owners(
-    tmp_path: Path,
-) -> None:
-    shared = Lane(id="lane-shared", wait=None, channel="C1", asks=frozenset({"ask-20"}))
-    solo = Lane(id="lane-solo", wait=None, channel="C2")
-    ask10 = Ask(id="ask-10", wait=None, words="a", source="C1/10.0", lane="lane-shared")
-    ask11 = Ask(id="ask-11", wait=None, words="s", source="C2/11.0", parent="ask-10", lane="lane-solo")
-    ask20 = Ask(id="ask-20", wait=None, words="b", source="C1/20.0", lane="lane-shared")
-    runs = [
-        Run(id="run-solo", wait=None, role="owner", about="lane-solo", lane="lane-solo", outcome="ok"),
+        Run(id="run-1", wait=None, role="builder", about="task-10", lane="lane-shared", dollars=12.34, finished=10.0),
+        Run(id="run-2", wait=None, role="builder", about="task-20", lane="lane-shared", dollars=5.67, finished=10.0),
+        Run(id="run-3", wait=None, role="builder", about="task-30", lane="lane-shared", dollars=8.91, finished=10.0),
         Run(
-            id="run-one",
-            wait=None,
-            role="owner",
-            about="lane-shared",
-            lane="lane-shared",
-            asks=frozenset({"ask-10"}),
-            outcome="ok",
-        ),
-        Run(id="run-none", wait=None, role="owner", about="lane-shared", lane="lane-shared", outcome="ok"),
-        Run(
-            id="run-both",
+            id="run-4",
             wait=None,
             role="owner",
             about="lane-shared",
             lane="lane-shared",
             asks=frozenset({"ask-10", "ask-20"}),
-            outcome="ok",
+            dollars=3.05,
+            finished=10.0,
         ),
+        Run(
+            id="run-5",
+            wait=None,
+            role="owner",
+            about="lane-shared",
+            lane="lane-shared",
+            asks=frozenset({"ask-10", "ask-30"}),
+            dollars=4.02,
+            finished=10.0,
+        ),
+        Run(id="run-6", wait=None, role="builder", about="ask-40", lane="lane-closed", dollars=1.01, finished=10.0),
     ]
     legacy = Log(tmp_path / "log.db")
-    base = State().put(shared, solo, ask10, ask11, ask20, *runs)
+    base = State().put(lane_a, lane_b, lane_old, ask10, ask20, ask30, ask40, task10, task20, task30, *runs)
     legacy.persist(State(), base, {}, full=True)
-    state, _ = legacy.append(base, 1.0, "ruling", "ask-10", {"words": "ask rule"})
-    state, _ = legacy.append(state, 2.0, "ruling", "lane-solo", {"words": "solo rule"})
-    state, _ = legacy.append(state, 3.0, "ruling", "lane-shared", {"words": "sourced rule", "source": "ask-20"})
-    state, _ = legacy.append(state, 4.0, "ruling", "lane-shared", {"words": "shared rule"})
-    legacy.append(state, 5.0, "ruling", "deploys", {"words": "global rule", "source": "chat"})
+    state, _ = legacy.append(base, 1.0, "ruling", "lane-shared", {"words": "shared lane rule"})
+    state, _ = legacy.append(state, 2.0, "ruling", "ask-20", {"words": "sub-ask rule"})
+    state, _ = legacy.append(state, 3.0, "ruling", "deploys", {"words": "where given rule", "source": "ask-30"})
+    state, _ = legacy.append(
+        state, 4.0, "ruling", "lane-shared, lane-other", {"words": "multi lane guidance", "source": "ask-10"}
+    )
+    state, _ = legacy.append(
+        state, 5.0, "ruling", "shared-policy", {"words": "explicit multi guidance", "source": "s5"}
+    )
+    state, _ = legacy.append(state, 6.0, "ruling", "deploys", {"words": "first line\nsecond line", "source": "chat"})
+    legacy.append(state, 7.0, "ruling", "lane-closed", {"words": "closed lane rule"})
 
     store = log.DriveLog(tmp_path / "drives.db")
-    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-10", "ask-20", "upkeep"]
-    a, b, kept = store.load("ask-10"), store.load("ask-20"), store.load("upkeep")
-    assert {"ruling-1", "ruling-2", "run-solo", "run-one"} <= set(a.subjects)
-    assert "ruling-3" in b.subjects and not ({"ruling-4", "ruling-5", "run-none", "run-both"} & set(b.subjects))
-    assert {"ruling-4", "ruling-5", "run-none", "run-both"} <= set(kept.subjects)
-    assert [[e.seq for e in store.events(d)] for d in ("ask-10", "ask-20", "upkeep")] == [[1, 2], [3], [4, 5]]
-    reasons = dict(store.db.execute("select row, why from carried where drive = 'upkeep'").fetchall())
-    assert reasons["ruling-4"] == "ambiguous: ask-10 ask-20" and reasons["ruling-5"] == "unowned"
-    assert reasons["run-none"] == "ambiguous: ask-10 ask-20" and reasons["run-both"] == "ambiguous: ask-10 ask-20"
+    report = log.carry(
+        legacy,
+        store,
+        {"lane-shared": "ask-10", "lane-other": "ask-30"},
+        rulings={"ruling-5": ["lane-shared", "lane-other"]},
+    )
+    a, b, arch = store.load("ask-10"), store.load("ask-30"), store.load("archive")
+
+    # Single-drive and explicit multi-lane rulings keep original IDs and source; unplaceable never broadcast
+    assert {"ruling-1", "ruling-2", "ruling-4", "ruling-5"} <= set(a.subjects)
+    assert {"ruling-3", "ruling-4", "ruling-5"} <= set(b.subjects)
+    assert (a["ruling-4"].id, b["ruling-4"].id, a["ruling-4"].source, b["ruling-4"].source) == (
+        "ruling-4",
+        "ruling-4",
+        "ask-10",
+        "ask-10",
+    )
+    assert a["ruling-5"].id == b["ruling-5"].id == "ruling-5" and a["ruling-5"].source == b["ruling-5"].source == "s5"
+    assert not ({"ruling-6", "ruling-7"} & (set(a.subjects) | set(b.subjects)))
+    assert {"ruling-6", "ruling-7"} <= set(arch.subjects)
+    assert [e.seq for e in store.events("archive") if e.kind == "ruling"] == [4, 5, 6, 7]
+    assert list(report.unplaceable_rulings) == [
+        {"id": "ruling-6", "time": 6.0, "first_line": "first line", "reason": "unowned"},
+        {"id": "ruling-7", "time": 7.0, "first_line": "closed lane rule", "reason": "closed scope: lane-closed"},
+    ]
+
+    # Charges follow owning ask; cross-lane archived once; exact cent conservation across drives + archive
+    assert {"run-1", "run-2", "run-4"} <= set(a.subjects) and "run-3" in b.subjects
+    assert {"run-5", "run-6"} <= set(arch.subjects) and "run-5" not in a.subjects and "run-5" not in b.subjects
+    assert report.charges == {
+        "legacy_cents": 3500,
+        "drives_cents": 2997,
+        "archive_cents": 503,
+        "total_cents": 3500,
+        "by_drive_cents": {"ask-10": 2106, "ask-30": 891},
+    }
+    moved = {m["run"]: m for m in report.moved_charges}
+    assert set(moved) == {"run-2", "run-3", "run-4", "run-5", "run-6"}
+    assert moved["run-3"]["drive"] == "ask-30" and "follows owning ask ask-30" in moved["run-3"]["why"]
+    assert moved["run-5"]["drive"] == "archive" and "cross-lane" in moved["run-5"]["why"]
+    reopened = log.DriveLog(tmp_path / "drives.db")
+    reopened_cents = sum(
+        round(r.dollars * 100) for d in (*reopened.drives(), *reopened.archives()) for r in reopened.load(d).of(Run)
+    )
+    assert reopened_cents == 3500
 
 
-def test_carry_routes_earned_defect_pending_start_through_reopen_despite_ambiguous_judge_charge(tmp_path: Path) -> None:
+def test_carry_budgets_never_clone_shared_ceilings_and_keep_single_accounting_across_reopen(tmp_path: Path) -> None:
+    # Part 1: Proportional reduction when combined desired remainders exceed former remaining allowance today
+    cfg1 = {
+        "ceilings": {"0": 5000.0, "1": 3000.0, "2": 1000.0, "lane-a": 600.0},
+        "meta": 0.15,
+        "zone": "UTC",
+        "drive": 800.0,
+    }
+    lanes1 = [Lane(id=f"lane-{c}", wait=None, channel=f"C{c}") for c in ("a", "b", "c")]
+    asks1 = [
+        Ask(id="ask-10", wait=OWNER, words="a", source="Ca/1", lane="lane-a"),
+        Ask(id="ask-20", wait=OWNER, words="b", source="Cb/1", lane="lane-b"),
+        Ask(id="ask-30", wait=OWNER, words="c", source="Cc/1", lane="lane-c"),
+    ]
+    runs1 = [
+        Run(id="run-a1", wait=None, role="builder", about="ask-10", lane="lane-a", dollars=150.0, finished=100.0),
+        Run(
+            id="run-a2",
+            wait=None,
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            asks=frozenset({"ask-10", "ask-20"}),
+            dollars=50.0,
+            finished=100.0,
+        ),
+        Run(id="run-b1", wait=None, role="builder", about="ask-20", lane="lane-b", dollars=100.0, finished=100.0),
+        Run(id="run-c1", wait=None, role="builder", about="ask-30", lane="lane-c", dollars=50.0, finished=100.0),
+    ]
+    leg1 = Log(tmp_path / "leg1.db")
+    leg1.persist(State(), b1 := State().put(*lanes1, *asks1, *runs1), {}, full=True)
+    leg1.append(b1, 100.0, "budget.configured", BUDGET, cfg1)
+    st1 = log.DriveLog(tmp_path / "st1.db")
+    log.carry(leg1, st1, {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"}, at=100.0)
+
+    re1 = log.DriveLog(tmp_path / "st1.db")
+    # Former remaining in rank "2": 1000 - (150 + 50 + 100 + 50) = 650.
+    # Desired: ask-10 wants 600 - 200 = 400; ask-20 wants 800; ask-30 wants 800 -> sum 2000 -> scaled to 130, 260, 260.
+    rems1 = {
+        d: round(spend.ceiling(s := re1.load(d), "2", 100.0) - spend.summary(s, 100.0)["dollars"], 2)
+        for d in ("ask-10", "ask-20", "ask-30")
+    }
+    assert rems1 == {"ask-10": 130.0, "ask-20": 260.0, "ask-30": 260.0}
+    assert sum(rems1.values()) <= 650.0
+    for d in ("ask-10", "ask-20", "ask-30"):
+        assert re1.load(d)[BUDGET].ceilings["0"] == 0.0 and re1.load(d)[BUDGET].ceilings["1"] == 0.0
+    assert re1.load("archive")[BUDGET].ceilings == {"0": 0.0, "1": 0.0, "2": 0.0}
+    # Verify spend.stopped enforces single accounting (no double subtraction of $150 in ask-10)
+    sa = re1.load("ask-10")
+    probe = Run(id="run-probe", wait=OWNER, role="builder", about="ask-10", lane="lane-a", dollars=0.0)
+    assert spend.stopped(sa, probe, 100.0) is None
+    spent_out = sa.put(
+        Run(id="run-new", wait=None, role="builder", about="ask-10", lane="lane-a", dollars=130.0, finished=105.0)
+    )
+    assert spend.stopped(spent_out, probe, 105.0) == ("2", until(BUDGET))
+
+    # Part 2: Specific ask/lane limits without double subtraction + ordinary new-drive default (no shared ceiling clone)
+    cfg2 = {
+        "ceilings": {"0": 5000.0, "1": 3000.0, "2": 5000.0, "ask-10": 1200.0, "lane-b": 600.0},
+        "meta": 0.15,
+        "zone": "UTC",
+        "drive": 800.0,
+    }
+    work10 = Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="w", needs={"node": "work"})
+    raise10 = Raise(
+        id="dec-5.ask-10",
+        wait=None,
+        ask="ask-10",
+        lane="lane-a",
+        doc={},
+        answer="Raise $200 today",
+        key="ask-10",
+        day="1970-01-01",
+        amount=200.0,
+        label="Raise $200 today",
+    )
+    runs2 = [
+        Run(id="run-w1", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=50.0, finished=100.0),
+        Run(id="run-b1", wait=None, role="builder", about="ask-20", lane="lane-b", dollars=150.0, finished=100.0),
+        Run(
+            id="run-b2",
+            wait=None,
+            role="owner",
+            about="lane-b",
+            lane="lane-b",
+            asks=frozenset({"ask-20", "ask-30"}),
+            dollars=50.0,
+            finished=100.0,
+        ),
+        Run(id="run-c1", wait=None, role="builder", about="ask-30", lane="lane-c", dollars=100.0, finished=100.0),
+    ]
+    leg2 = Log(tmp_path / "leg2.db")
+    leg2.persist(State(), b2 := State().put(*lanes1, *asks1, work10, raise10, *runs2), {}, full=True)
+    leg2.append(b2, 100.0, "budget.configured", BUDGET, cfg2)
+    st2 = log.DriveLog(tmp_path / "st2.db")
+    log.carry(leg2, st2, {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"}, at=100.0)
+
+    re2 = log.DriveLog(tmp_path / "st2.db")
+    s_a, s_b, s_c = re2.load("ask-10"), re2.load("ask-20"), re2.load("ask-30")
+    assert spend.ceiling(s_a, "ask-10", 100.0) - spend.summary(s_a, 100.0)["dollars"] == 1350.0
+    assert spend.ceiling(s_b, "2", 100.0) - spend.summary(s_b, 100.0)["dollars"] == 400.0
+    assert spend.ceiling(s_c, "2", 100.0) - spend.summary(s_c, 100.0)["dollars"] == 800.0
+    assert spend.ceiling(s_c, "2", 100.0) == 900.0  # $100 spent + $800 default, NOT cloned $5000
+
+
+def test_carry_routes_earned_defect_pending_start_through_reopen_on_mapped_meta_lane(tmp_path: Path) -> None:
     spent = [{"model": "claude-sonnet-4-6", "tokens": {"input": 10, "output": 5}, "dollars": 0.01}]
     legacy = Log(tmp_path / "log.db")
     state, out = legacy.append(State(), 1.0, "lane.asked", "lane-meta", {"text": "prior upkeep"})
@@ -2042,29 +2149,30 @@ def test_carry_routes_earned_defect_pending_start_through_reopen_despite_ambiguo
         done=next(i for i, e in out if e.kind == "judge"),
     )
 
-    drive, task_id, run_id = "ask-9.defect-6.0", "task-9.defect-6.0", "run-9-task-9.defect-6.0"
-    assert state[task_id].wait == until(run_id) and state[run_id].stream is None and "run-9.jev0" in state.subjects
+    task_id, run_id = "task-9.defect-6.0", "run-9-task-9.defect-6.0"
     store = log.DriveLog(tmp_path / "drives.db")
-    assert log.carry(legacy, store, maintenance="upkeep") == ["ask-1", drive, "upkeep"]
+    report = log.carry(legacy, store, {"lane-meta": "ask-1"})
+    assert report.drives == ("ask-1",) and report.charges["legacy_cents"] == report.charges["total_cents"] == 3
 
     reopened = log.DriveLog(tmp_path / "drives.db")
-    assert reopened.owner(task_id) == drive and reopened.owner(run_id) == drive
-    assert 9 in [e.seq for e in reopened.events(drive)] and 5 in [e.seq for e in reopened.events("upkeep")]
-    reasons = dict(reopened.db.execute("select row, why from carried where drive = 'upkeep'").fetchall())
-    assert reasons["run-9.jev0"] == f"ambiguous: ask-1 {drive}"
-    assert reasons["run-5.jev0"] == f"ambiguous: ask-1 {drive}" and reasons["event 5"] == "unowned"
-
-    starts = reopened.pending(drive, "run.start")
+    assert reopened.owner(task_id) == "ask-1" and reopened.owner(run_id) == "ask-1"
+    assert reopened.owner("run-9.jev0") == "ask-1"
+    starts = reopened.pending("ask-1", "run.start")
     assert len(starts) == 1 and starts[0][1].data["run"] == run_id
-    assert reopened.pending("ask-1", "run.start") == [] and reopened.pending("upkeep", "run.start") == []
 
-    start_id = starts[0][0]
+    loaded = reopened.load("ask-1")
     after, box = reopened.append(
-        drive, reopened.load(drive), 10.0, "run.started", run_id, {"stream": "/s/9.jsonl", "pid": 42}, done=start_id
+        "ask-1",
+        loaded,
+        10.0,
+        "run.started",
+        run_id,
+        {"stream": "/s/9.jsonl", "pid": 42},
+        done=starts[0][0],
     )
-    assert after[run_id].stream == "/s/9.jsonl" and after[run_id].pid == 42 and not after.defects
+    assert after[run_id].stream == "/s/9.jsonl" and after[run_id].pid == 42 and after.defects == loaded.defects
     assert [e.kind for _, e in box] == ["run.follow"]
 
     again = log.DriveLog(tmp_path / "drives.db")
-    assert again.load(drive)[run_id].stream == "/s/9.jsonl" and again.pending(drive, "run.start") == []
-    assert [e.subject for e in again.events(drive) if e.kind == "run.started"] == [run_id]
+    assert again.load("ask-1")[run_id].stream == "/s/9.jsonl" and again.pending("ask-1", "run.start") == []
+    assert [e.subject for e in again.events("ask-1") if e.kind == "run.started"] == ["run-1", run_id]

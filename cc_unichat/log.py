@@ -5,12 +5,14 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Ask, Effect, Event, Lane, Run, State, Subject, Task, Undo, Wait, until
-from .reduce import reduce, sync_lanes
+from . import clock
+from .model import Ask, Decision, Effect, Event, Lane, Ruling, Run, State, Subject, Task, Undo, Wait, until
+from .reduce import named, reduce, sync_lanes
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -34,7 +36,7 @@ create table if not exists outbox (drive text not null check (drive != ''), id t
 create table if not exists subjects (drive text not null check (drive != ''), id text not null, kind text not null,
     data text not null, primary key (drive, id));
 create index if not exists subjects_id on subjects (id);
-create trigger if not exists one_drive before insert on subjects when new.kind not in ('Lane', 'Budget')
+create trigger if not exists one_drive before insert on subjects when new.kind not in ('Budget', 'Ruling')
     and exists (select 1 from subjects where id = new.id and drive != new.drive)
     begin select raise(abort, 'subject id belongs to another drive'); end;
 create table if not exists carried (drive text not null check (drive != ''), row text not null, why text not null,
@@ -51,6 +53,7 @@ DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update 
 OWNING = ("asks", "parent", "about", "ask", "change", "decision", "run", "record", "target", "source", "lane", "scope")
 RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
+TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
 SCALARS = (str, int, float, bool, type(None))
@@ -172,54 +175,40 @@ def baselines(rows: Iterable[tuple[str, str]]) -> Sent:
     return out
 
 
-def owning(state: State, assign: Mapping[str, str]) -> Callable[[Iterable[Any]], frozenset[str]]:
-    roots = {t.ask for t in state.of(Task) if t.needs.get("node") == "work"} | {
-        a.id for a in state.of(Ask) if a.parent is None
-    }
+@dataclasses.dataclass(frozen=True)
+class CarryReport:
+    drives: tuple[str, ...]
+    archive: str
+    paused: tuple[str, ...]
+    source: str
+    closed_asks: Mapping[str, Any]
+    unplaceable_rulings: tuple[Mapping[str, Any], ...]
+    moved_charges: tuple[Mapping[str, Any], ...]
+    charges: Mapping[str, Any]
+    budgets: Mapping[str, Any]
 
-    def pick(resolve: Callable[[str], frozenset[str]], refs: Iterable[Any]) -> frozenset[str]:
-        groups = ((r,) if isinstance(r, str) else r if isinstance(r, frozenset | tuple | list) else () for r in refs)
-        found = (frozenset().union(*(resolve(i) for i in group if isinstance(i, str))) for group in groups)
-        return next((d for d in found if d), frozenset())
-
-    def walker(memo: dict[str, frozenset[str]], *, skip_lanes: bool = False) -> Callable[[str], frozenset[str]]:
-        def of(id: str) -> frozenset[str]:
-            if id in assign or id in roots:
-                return frozenset({assign.get(id, id)})
-            if not (s := state.subjects.get(id)) or (skip_lanes and isinstance(s, Lane)):
-                return frozenset()
-            if id not in memo:
-                memo[id] = frozenset()
-                memo[id] = pick(of, (getattr(s, f, None) for f in OWNING))
-            return memo[id]
-
-        return of
-
-    direct = walker({}, skip_lanes=True)
-    lanes = {ln.id: set[str]().union(*(direct(a) for a in ln.asks)) for ln in state.of(Lane)}
-    for s in state.subjects.values():
-        if not isinstance(s, Lane) and (ln := getattr(s, "lane", None)) in lanes:
-            lanes[ln].update(direct(s.id))
-    of = walker({id: frozenset(ds) for id, ds in lanes.items() if ds})
-    return lambda refs: pick(of, refs)
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
 
 
-def why(found: frozenset[str]) -> str:
-    return f"ambiguous: {' '.join(sorted(found))}" if found else "unowned"
+def _dec(x: float) -> Decimal:
+    return Decimal(str(x))
 
 
-def split(lane: Lane, drive: str, homes: Mapping[str, str], of: Callable[[int], str]) -> Lane:
-    return dataclasses.replace(
-        lane,
-        run=None,
-        session=None,
-        brief="",
-        ledger=(),
-        briefed=0,
-        pending=tuple(q for q in lane.pending if of(q) == drive),
-        held=tuple(q for q in lane.held if of(q) == drive),
-        asks=frozenset(a for a in lane.asks if homes.get(a) == drive),
-    )
+def _cents(amount: Decimal) -> int:
+    return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _floor_cent(amount: Decimal) -> Decimal:
+    return max(Decimal("0.00"), amount.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+
+
+def read_state(legacy: Log) -> State:
+    loaded, _, _, _ = load_state(legacy.db)
+    state, last = (State() if loaded is None else loaded), None
+    for last in legacy.events(after=state.seq):
+        state, _ = reduce(state, last)
+    return unfired(state, last.at - 60.0) if loaded is None and last is not None else state
 
 
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:
@@ -385,7 +374,33 @@ class DriveLog:
         self.db.executescript(DRIVE_SCHEMA)
 
     def drives(self) -> list[str]:
-        return [d for (d,) in self.db.execute("select drive from state where key = 'seq' order by drive")]
+        q = "select drive from state where key = 'seq' and drive not in (select drive from state where key = 'inert')"
+        return [d for (d,) in self.db.execute(f"{q} order by drive")]
+
+    def archives(self) -> list[str]:
+        return [d for (d,) in self.db.execute("select drive from state where key = 'inert' order by drive")]
+
+    def inert(self, drive: str) -> bool:
+        return bool(self.db.execute("select 1 from state where drive = ? and key = 'inert'", (drive,)).fetchone())
+
+    def paused(self, drive: str) -> bool:
+        q = "select 1 from state where drive = ? and key in ('paused', 'inert')"
+        return bool(self.db.execute(q, (drive,)).fetchone())
+
+    def pause(self, drive: str) -> None:
+        self.db.execute("begin immediate")
+        with self.db:
+            self.db.execute(DRIVE_META, (drive, "paused", "true"))
+
+    def resume(self, drive: str) -> None:
+        if self.inert(drive):
+            raise StateError(f"drive {drive} is an inert archive and cannot be resumed")
+        self.db.execute("begin immediate")
+        with self.db:
+            self.db.execute("delete from state where drive = ? and key = 'paused'", (drive,))
+
+    def deadlines(self, drive: str) -> list[tuple[float, str]]:
+        return [] if self.paused(drive) else clock.deadlines(self.load(drive))
 
     def owner(self, id: str) -> str:
         match self.db.execute("select drive from subjects where id = ?", (id,)).fetchall():
@@ -433,6 +448,8 @@ class DriveLog:
         done: str | None = None,
         queued: int | None = None,
     ) -> tuple[State, Outbox]:
+        if self.paused(drive):
+            raise StateError(f"drive {drive} is {'inert' if self.inert(drive) else 'paused'}")
         encoded = json.dumps(data)
         self.db.execute("begin immediate")
         with self.db:
@@ -448,6 +465,8 @@ class DriveLog:
         return after, box
 
     def enqueue(self, drive: str, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        if self.inert(drive):
+            raise StateError(f"drive {drive} is inert")
         self.db.execute("begin immediate")
         with self.db:
             values = (drive, kind, subject, json.dumps(data), data.get("frame"))
@@ -456,10 +475,14 @@ class DriveLog:
             )
 
     def queued(self, drive: str) -> list[tuple[int, str, str, dict[str, Any]]]:
+        if self.paused(drive):
+            return []
         rows = self.db.execute("select id, kind, subject, data from inbox where drive = ? order by id", (drive,))
         return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
 
     def pending(self, drive: str, kind: str = "%") -> Outbox:
+        if self.paused(drive):
+            return []
         query = "select id, kind, data from outbox where drive = ? and kind like ? order by rowid"
         return [(id, Effect(kind, json.loads(data))) for id, kind, data in self.db.execute(query, (drive, kind))]
 
@@ -468,98 +491,410 @@ class DriveLog:
 
 
 def carry(
-    legacy: Log, store: DriveLog, assign: Mapping[str, str] | None = None, *, maintenance: str | None = None
-) -> list[str]:
-    """Copy a legacy log under the one drive each row's owners name, as an import into a disposable store.
+    legacy: Log,
+    store: DriveLog,
+    lanes: Mapping[str, str],
+    *,
+    archive: str = "archive",
+    paused: bool | Collection[str] = False,
+    close: Collection[str] | Mapping[str, str] = (),
+    rulings: Mapping[str, str | Collection[str]] | None = None,
+    assign: Mapping[str, str] | None = None,
+    at: float | None = None,
+    export: Path | str | None = None,
+) -> CarryReport:
+    """Transfer a legacy log into drive-scoped stores via an explicit lane -> main-ask mapping (one lane, one drive)."""
+    from . import spend
+    from .changes import Change
 
-    `assign` settles rows by id. Rows still without one owner go to the `maintenance` drive, each with why and its
-    original bytes in `carried`; with no maintenance drive they fail the copy and nothing is written. A lane several
-    drives use is copied into each, holding only that drive's queued events and asks and none of the shared session.
-    """
-    state, assign = legacy.replay(), assign or {}
-    first, made, bad, used = owning(state, assign), dict[int, list[str]](), dict[str, frozenset[str]](), set[str]()
-    raw, meta, kept = (
-        dict(legacy.db.execute("select id, data from subjects")),
-        dict(legacy.db.execute("select key, value from state")),
-        list[tuple[str, str, str, str]](),
+    if not archive:
+        raise StateError("archive name must be non-empty")
+    state, raw = read_state(legacy), dict(legacy.db.execute("select id, data from subjects"))
+    lane_drive: dict[str, str] = {}
+    for ln, drv in lanes.items():
+        if not ln or not drv or drv == archive or not isinstance(state.subjects.get(drv), Ask):
+            raise StateError(f"invalid lane mapping: {ln!r} -> {drv!r}")
+        lane_drive[ln] = drv
+    for ln, drv in lane_drive.items():
+        if (a_ln := state[drv].lane) in lane_drive and lane_drive[a_ln] != drv:
+            raise StateError(f"lane {ln} maps to {drv}, whose lane {a_ln} maps to {lane_drive[a_ln]}")
+    active_drives = tuple(sorted(set(lane_drive.values())))
+    active_set = set(active_drives)
+
+    def norm(ref: str) -> str:
+        if (target := lane_drive.get(ref, ref)) not in active_set and target != archive:
+            raise StateError(f"unknown target drive {ref!r}")
+        return target
+
+    assign_map = {k: norm(v) for k, v in (assign or {}).items()}
+    paused_set = (
+        set(active_drives) if paused is True else set() if paused is False else {norm(x) for x in paused} - {archive}
     )
+    close_map = dict(close) if isinstance(close, Mapping) else dict.fromkeys(close, "explicitly closed on carry")
+    if bad_close := [aid for aid in close_map if not isinstance(state.subjects.get(aid), Ask)]:
+        raise StateError(f"cannot close {bad_close[0]}: not an ask")
+    open_close, closed_items = {aid for aid in close_map if state[aid].open}, list[dict[str, Any]]()
+    if open_close:
+        zero_ev = dict.fromkeys(("open_tasks", "open_decisions", "open_changes", "open_runs", "open_posts"), 0)
+        zero_ev |= {"open_children": 0, "explicit": True}
+        for aid in sorted(open_close):
+            live_work = (
+                [
+                    s.id
+                    for s in state.subjects.values()
+                    if s.open and isinstance(s, Task | Decision | Change) and s.ask == aid
+                ]
+                + [r.id for r in state.live(Run) if r.about == aid or aid in r.asks or spend.ask_of(state, r.id) == aid]
+                + [
+                    s.id
+                    for s in state.subjects.values()
+                    if s.open and type(s).__name__ in ("Post", "Page") and s.about == aid
+                ]
+                + [a.id for a in state.live(Ask) if a.parent == aid and a.id not in open_close]
+            )
+            if live_work:
+                raise StateError(f"cannot close {aid}: still has open work ({', '.join(sorted(live_work)[:10])})")
+            row_ev = {"id": aid, "lane": state[aid].lane, "reason": close_map[aid], "evidence": dict(zero_ev)}
+            closed_items.append(row_ev)
+        updates: list[Subject] = [
+            dataclasses.replace(state[a], wait=None, front=None, stopped=state[a].stopped or close_map[a])
+            for a in open_close
+        ]
+        updates += [dataclasses.replace(ln, asks=ln.asks - open_close) for ln in state.of(Lane) if ln.asks & open_close]
+        state = state.put(*updates)
+
+    budget_sub: Any = s if type(s := state.subjects.get("budget")).__name__ == "Budget" else None
+    memo: dict[str, frozenset[str]] = {}
+
+    def resolve_refs(refs: Iterable[Any]) -> frozenset[str]:
+        for ref in refs:
+            group = (ref,) if isinstance(ref, str) else ref if isinstance(ref, frozenset | tuple | list) else ()
+            if found := frozenset().union(*(resolve_id(i) for i in group if isinstance(i, str))):
+                return found
+        return frozenset()
+
+    def resolve_run(r: Run) -> frozenset[str]:
+        if r.asks:
+            ds = frozenset().union(*(resolve_id(a) for a in r.asks))
+            return active if (active := ds - {archive}) else ds
+        if not isinstance(state.subjects.get(r.about), Lane):
+            if (aid := spend.ask_of(state, r.about)) and (ds := resolve_id(aid)):
+                return ds
+            if ds := resolve_id(r.about):
+                return ds
+        elif r.about in lane_drive or r.about in state.subjects:
+            return frozenset({lane_drive.get(r.about, archive)})
+        return frozenset({lane_drive.get(r.lane, archive)}) if r.lane is not None else frozenset()
+
+    def resolve_id(id: str) -> frozenset[str]:
+        if id in assign_map or id in lane_drive or id in active_set:
+            return frozenset({assign_map.get(id, lane_drive.get(id, id))})
+        if id in memo:
+            return memo[id]
+        if not (s := state.subjects.get(id)) or isinstance(s, Lane | Ruling) or s is budget_sub:
+            return frozenset()
+        memo[id] = frozenset()
+        ln = getattr(s, "lane", None)
+        found = (
+            resolve_run(s)
+            if isinstance(s, Run)
+            else frozenset({lane_drive.get(ln, archive)})
+            if ln is not None
+            else resolve_refs(getattr(s, f, None) for f in OWNING)
+        )
+        memo[id] = found
+        return found
+
+    skip_open = frozenset({"Follower", "Transport", "Heard", "Hold", "Defect"})
+    if unmapped := sorted(
+        f"{s.id} (lane {ln})" if (ln := getattr(s, "lane", None)) else s.id
+        for s in state.subjects.values()
+        if s.open and not isinstance(s, Lane | Ruling) and s is not budget_sub
+        and type(s).__name__ not in skip_open and len(resolve_id(s.id) - {archive}) != 1
+    ):
+        raise StateError(f"{len(unmapped)} open subjects have no single mapped drive: {', '.join(unmapped[:20])}")
+
+    kept, homes, home_why = list[tuple[str, str, str, str]](), dict[str, str](), dict[str, str]()
+    for s in state.subjects.values():
+        if s is budget_sub or isinstance(s, Ruling):
+            continue
+        if isinstance(s, Lane):
+            homes[s.id] = lane_drive.get(s.id, archive)
+            if s.id not in lane_drive:
+                home_why[s.id] = "closed lane"
+                kept.append((archive, s.id, "closed lane", raw.get(s.id) or row(s)[2]))
+            continue
+        ds = resolve_id(s.id)
+        if len(active := ds - {archive}) == 1:
+            homes[s.id] = next(iter(active))
+        else:
+            why_s = (
+                f"cross-lane: {' '.join(sorted(active))}"
+                if active
+                else "closed ask"
+                if s.id in open_close
+                else "closed history"
+                if archive in ds
+                else "unowned"
+            )
+            homes[s.id], home_why[s.id] = archive, why_s
+            kept.append((archive, s.id, why_s, raw.get(s.id) or row(s)[2]))
+
+    def ref_drive(ref: str) -> str | None:
+        if not ref:
+            return None
+        if ref in active_set or ref in lane_drive or ref in homes:
+            return lane_drive.get(ref, homes.get(ref, ref))
+        return homes[f] if (f := named(state, ref)) and f in homes else None
+
+    ruling_override, ruling_targets, unplaceable = rulings or {}, dict[str, tuple[str, ...]](), list[dict[str, Any]]()
+    for r in sorted(state.of(Ruling), key=lambda x: (x.at, x.id)):
+        targets, reason = (), ""
+        if r.id in ruling_override:
+            vals = (v,) if isinstance(v := ruling_override[r.id], str) else tuple(v)
+            res = tuple(sorted({norm(x) for x in vals}))
+            if len(res) > 1 and archive in res:
+                raise StateError(f"ruling {r.id} cannot target both archive and active drives")
+            targets, reason = ((), "explicitly archived") if res == (archive,) else (res, "")
+        elif r.id in assign_map:
+            targets, reason = ((), "explicitly archived") if (d := assign_map[r.id]) == archive else ((d,), "")
+        elif (exact := ref_drive(r.scope)) in active_set:
+            targets = (exact,)
+        elif exact == archive:
+            reason = f"closed scope: {r.scope}"
+        elif toks := {lane_drive.get(t, t) for t in TOKEN.findall(r.scope) if t in lane_drive or t in active_set}:
+            targets = tuple(sorted(toks))
+        elif (src := ref_drive(r.source)) in active_set:
+            targets = (src,)
+        else:
+            reason = f"closed source: {r.source}" if src == archive else "unowned"
+        ruling_targets[r.id] = targets
+        if not targets:
+            home_why[r.id] = reason
+            kept.append((archive, r.id, reason, raw.get(r.id) or row(r)[2]))
+            first = next((ln.strip() for ln in r.words.splitlines() if ln.strip()), "")
+            unplaceable.append({"id": r.id, "time": r.at, "first_line": first, "reason": reason})
+
+    made, made_judge = dict[int, list[str]](), dict[int, list[str]]()
     for id, s in state.subjects.items():
-        if not (isinstance(s, Run) and s.role == "judge") and (m := CREATED.match(id)):
-            made.setdefault(int(m[1]), []).append(id)
+        if m := CREATED.match(id):
+            (made_judge if isinstance(s, Run) and s.role == "judge" else made).setdefault(int(m[1]), []).append(id)
 
-    def one(label: str, seq: int | None, subject: str, data: Mapping[str, Any], original: str) -> str:
-        extra = [*(data.get(f) for f in OWNING), f"ask-{seq}" if seq else None, made.get(seq or 0, ())]
-        refs = [*extra, subject] if isinstance(state.subjects.get(subject), Lane) else [subject, *extra]
-        if len(found := first(refs)) == 1:
-            used.update(found)
-            return next(iter(found))
-        if maintenance is None:
-            bad[label] = found
-            return "?"
-        kept.append((maintenance, label, why(found), original))
-        used.add(maintenance)
-        return maintenance
+    def event_drive(seq: int, kind: str, subject: str, data: Mapping[str, Any]) -> tuple[str, str]:
+        if (lbl := f"event {seq}") in assign_map:
+            return assign_map[lbl], ""
+        if kind == "ruling" and (rid := f"ruling-{seq}") in ruling_targets:
+            ts = ruling_targets[rid]
+            if len(ts) == 1:
+                return ts[0], ""
+            return archive, f"multi-lane: {' '.join(ts)}" if ts else home_why.get(rid, "unowned")
+        if kind in ("budget.configured", "daemon.started", "host.woke") or kind.startswith(("transport.", "cci.")):
+            return archive, "global"
+        if created := made.get(seq) or made_judge.get(seq) or ():
+            if ds := {homes[i] for i in created if i in homes}:
+                if len(active := ds - {archive}) == 1:
+                    return next(iter(active)), ""
+                return archive, f"cross-lane: {' '.join(sorted(active))}" if active else "closed history"
+        if subject in homes:
+            return homes[subject], home_why.get(subject, "") if homes[subject] == archive else ""
+        ds = frozenset().union(*(resolve_refs([data.get(f)]) for f in OWNING))
+        if len(active := ds - {archive}) == 1:
+            return next(iter(active)), ""
+        why_e = (
+            f"cross-lane: {' '.join(sorted(active))}" if active else "closed history" if archive in ds else "unowned"
+        )
+        return archive, why_e
 
-    def of(seq: int) -> str:
-        return store.db.execute("select drive from events where seq = ?", (seq,)).fetchone()[0]
+    if at is None:
+        ev_max = legacy.db.execute("select max(at) from events").fetchone()[0]
+        times = (ev_max, *(t for r in state.of(Run) for t in (r.finished, r.started)))
+        at = max((t for t in times if t is not None), default=0.0)
 
-    budget: Any = s if type(s := state.subjects.get("budget")).__name__ == "Budget" else None
-    live_about = {r.about for r in state.live(Run)}
+    legacy_usd, archive_usd, by_drive_usd = Decimal("0"), Decimal("0"), dict.fromkeys(active_drives, Decimal("0"))
+    moved_charges: list[dict[str, Any]] = []
+    for r in sorted(state.of(Run), key=lambda x: x.id):
+        amt, dest = _dec(r.dollars), homes[r.id]
+        legacy_usd += amt
+        if dest == archive:
+            archive_usd += amt
+        else:
+            by_drive_usd[dest] += amt
+        if amt > 0:
+            own_ask, lane_dest, why_m = spend.ask_of(state, r.id), lane_drive.get(r.lane) if r.lane else None, ""
+            if dest == archive:
+                why_m = home_why.get(r.id, "archived")
+            elif own_ask is not None and (own_ask != dest or (r.lane is not None and lane_dest != dest)):
+                tail = f" (was lane {r.lane})" if r.lane else ""
+                why_m = (
+                    f"owning ask {own_ask} on mapped lane {r.lane} -> {dest}"
+                    if lane_dest == dest
+                    else f"follows owning ask {own_ask} -> {dest}{tail}"
+                )
+            elif own_ask is None:
+                why_m = f"lane {r.about if isinstance(state.subjects.get(r.about), Lane) else r.lane} -> {dest}"
+            if why_m:
+                moved_charges.append(
+                    {"run": r.id, "dollars": r.dollars, "cents": _cents(amt), "ask": own_ask, "lane": r.lane}
+                    | {"drive": dest, "why": why_m}
+                )
+
+    defects_home = assign_map.get("defects", lane_drive.get(spend.META, archive)) if state.defects else None
+    drive_states: dict[str, State] = {}
+    for d in active_drives:
+        subs = {id: s for id, s in state.subjects.items() if homes.get(id) == d}
+        subs |= {r.id: r for r in state.of(Ruling) if d in ruling_targets[r.id]}
+        d_def = state.defects if d == defects_home else MappingProxyType({})
+        drive_states[d] = sync_lanes(State(), State(MappingProxyType(subs), state.seq, d_def))
+    arch_subs = {id: s for id, s in state.subjects.items() if homes.get(id) == archive}
+    arch_subs |= {r.id: r for r in state.of(Ruling) if not ruling_targets[r.id]}
+
+    legacy_plan = spend.budget(state)
+    zone, day = legacy_plan.zone, spend.today(at, legacy_plan.zone)
+    legacy_runs, legacy_works = spend.spent(state, at, zone), spend.drives(state)
+    legacy_adds = spend.raised(state.of(spend.Raise), day)
+    legacy_by = spend.tally(state, legacy_runs, legacy_works)
+    budgets_report: dict[str, Any] = {}
+    if budget_sub is not None or any(r.dollars for r in legacy_runs):
+        def_val = legacy_plan.drive if legacy_plan.drive is not None else legacy_plan.ceilings.get("2")
+        default_drive = _dec(def_val if def_val is not None else float(spend.DEFAULT["ceilings"]["2"]))
+
+        def old_rem(k: str) -> Decimal:
+            return max(Decimal("0"), _dec(spend.ceiling(state, k, at, legacy_adds)) - _dec(legacy_by.get(k, 0.0)))
+
+        def spec_rem(k: str, by_lane: bool) -> Decimal:
+            cap = _dec(legacy_plan.ceilings.get(k, float(default_drive))) + _dec(legacy_adds.get(k, 0.0))
+            of = spend.lane_of if by_lane else spend.ask_of
+            inc = sum((_dec(r.dollars) for r in legacy_runs if of(state, r.id) == k), Decimal("0"))
+            return max(Decimal("0"), cap - inc)
+
+        d_by, d_adds, d_lanes, d_asks, d_ranks = {}, {}, {}, {}, {}
+        d_ceil: dict[str, dict[str, float]] = {d: {} for d in active_drives}
+        d_work_rem: dict[str, dict[str, float]] = {d: {} for d in active_drives}
+        for d in active_drives:
+            s_d = drive_states[d]
+            runs_d, works_d = spend.spent(s_d, at, zone), spend.drives(s_d)
+            d_by[d], d_adds[d] = spend.tally(s_d, runs_d, works_d), spend.raised(s_d.of(spend.Raise), day)
+            d_lanes[d] = {ln.id: str(ln.rank) for ln in s_d.of(Lane)}
+            d_asks[d] = {a.id for a in s_d.of(Ask)}
+            d_ranks[d] = set(d_lanes[d].values()) | {k for k in d_by[d] if k in RANKS} or {"2"}
+            for w in sorted(works_d):
+                w_ln = getattr(state.subjects.get(w), "lane", None)
+                if w in legacy_plan.ceilings or w in legacy_adds:
+                    rem_w = old_rem(w)
+                elif w_ln and (w_ln in legacy_plan.ceilings or w_ln in legacy_adds):
+                    rem_w = spec_rem(w_ln, True)
+                else:
+                    rem_w = min(default_drive, old_rem(w))
+                d_ceil[d][w] = float(_dec(d_by[d].get(w, 0.0)) + rem_w - _dec(d_adds[d].get(w, 0.0)))
+                d_work_rem[d][w] = float(rem_w)
+        legacy_rem_ranks, rank_allocs = dict[str, float](), dict[str, dict[str, Decimal]]()
+        spec_pool = (set(legacy_plan.ceilings) | set(legacy_adds)) - set(RANKS) - legacy_works
+        for rk in ("0", "1", "2"):
+            former_r = old_rem(rk)
+            legacy_rem_ranks[rk] = float(former_r)
+            users_r = [d for d in active_drives if rk in d_ranks[d]]
+            wants = {
+                d: (
+                    sum((spec_rem(k, k in d_lanes[d]) for k in spec), Decimal("0"))
+                    if (spec := sorted(spec_pool & (set(d_lanes[d]) | d_asks[d])))
+                    else default_drive
+                )
+                for d in users_r
+            }
+            total_w = sum(wants.values(), Decimal("0"))
+            alloc = {d: _floor_cent(wants[d] * former_r / total_w) for d in users_r} if total_w > former_r > 0 else (
+                dict.fromkeys(users_r, Decimal("0")) if former_r == 0 else wants
+            )
+            rank_allocs[rk] = alloc
+            for d in active_drives:
+                d_ceil[d][rk] = (
+                    float(_dec(d_by[d].get(rk, 0.0)) + alloc[d] - _dec(d_adds[d].get(rk, 0.0))) if d in alloc else 0.0
+                )
+        former_meta = old_rem("meta")
+        for d in active_drives:
+            meta_base = (
+                float(_dec(d_by[d].get("meta", 0.0)) + former_meta - _dec(d_adds[d].get("meta", 0.0)))
+                if spend.META in d_lanes[d]
+                else 0.0
+            )
+            drv_cap = (
+                float(min(default_drive, rank_allocs["2"].get(d, Decimal("0"))))
+                if legacy_plan.drive is not None
+                else None
+            )
+            plan_d = dataclasses.replace(legacy_plan, ceilings=d_ceil[d], drive=drv_cap, meta_base=meta_base)
+            drive_states[d] = drive_states[d].put(plan_d)
+        if budget_sub is not None:
+            arch_subs[budget_sub.id] = dataclasses.replace(
+                budget_sub, wait=None, ceilings={"0": 0.0, "1": 0.0, "2": 0.0}, drive=0.0, meta_base=0.0
+            )
+        budgets_report = {
+            "day": day,
+            "legacy_remaining": legacy_rem_ranks | {w: float(old_rem(w)) for w in sorted(legacy_works)},
+            "drives": {
+                d: {
+                    "ranks": {rk: float(rank_allocs[rk].get(d, Decimal("0"))) for rk in ("0", "1", "2")},
+                    "work": d_work_rem[d],
+                }
+                for d in active_drives
+            },
+        }
+
+    sent_by: dict[str, Sent] = {d: {} for d in (*active_drives, archive)}
+    for a, pair in legacy.sent().items():
+        sent_by[homes.get(a, assign_map.get(f"sent:{a}", archive))][a] = pair
+
+    event_dest: dict[int, str] = {}
     store.db.execute("begin immediate")
     with store.db:
-        for seq, at, kind, subject, data in legacy.db.execute("select seq, at, kind, subject, data from events"):
-            values = (seq, one(f"event {seq}", seq, subject, json.loads(data), data), at, kind, subject, data)
-            store.db.execute("insert into events values(?,?,?,?,?,?)", values)
+        ev_sql = "select seq, at, kind, subject, data from events order by seq"
+        for seq, ev_at, kind, subject, data in legacy.db.execute(ev_sql):
+            dest, why_e = event_drive(seq, kind, subject, json.loads(data))
+            event_dest[seq] = dest
+            if dest == archive and why_e:
+                kept.append((archive, f"event {seq}", why_e, data))
+            store.db.execute("insert into events values(?,?,?,?,?,?)", (seq, dest, ev_at, kind, subject, data))
         for id, kind, data in legacy.db.execute("select id, kind, data from outbox order by rowid"):
-            found = first(json.loads(data).get(f) for f in OWNING)
-            drive = next(iter(found)) if len(found) == 1 else of(int(id.split(".")[0]))
-            store.db.execute("insert into outbox values(?,?,?,?)", (drive, id, kind, data))
+            active = resolve_refs(json.loads(data).get(f) for f in OWNING) - {archive}
+            dest = next(iter(active)) if len(active) == 1 else event_dest.get(int(id.split(".")[0]), archive)
+            if dest == archive:
+                kept.append((archive, f"outbox {id}", "archived outbox", data))
+            else:
+                store.db.execute("insert into outbox values(?,?,?,?)", (dest, id, kind, data))
         for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
-            values = (id, one(f"queued {id}", None, subject, json.loads(data), data), kind, subject, data, frame)
-            store.db.execute("insert into inbox values(?,?,?,?,?,?)", values)
-        plain = [s for s in state.subjects.values() if not isinstance(s, Lane) and s is not budget]
-        homes = {s.id: one(s.id, None, s.id, {}, raw[s.id]) for s in plain}
-        users, lanes = dict[str, set[str]](), dict[tuple[str, str], Lane]()
-        splits, open_lanes = dict[str, list[str]](), list[str]()
-        for s in plain:
-            if name := getattr(s, "lane", None):
-                users.setdefault(name, set()).add(homes[s.id])
-        for lane in state.of(Lane):
-            on = users.get(lane.id, set()) | {homes[a] for a in lane.asks if a in homes}
-            if len(on := on | {of(q) for q in lane.pending + lane.held}) > 1:
-                if lane.run or lane.id in live_about:
-                    open_lanes.append(lane.id)
-                splits[lane.id] = (names := sorted(on))
-                if maintenance is not None:
-                    kept.append((maintenance, lane.id, f"split across {' '.join(names)}", raw[lane.id]))
-                elif lane.brief or lane.ledger or lane.briefed:
-                    bad[lane.id] = frozenset(on)
-                lanes |= {(d, lane.id): split(lane, d, homes, of) for d in on}
+            active = (resolve_id(subject) | resolve_refs(json.loads(data).get(f) for f in OWNING)) - {archive}
+            if len(active) == 1:
+                vals = (id, next(iter(active)), kind, subject, data, frame)
+                store.db.execute("insert into inbox values(?,?,?,?,?,?)", vals)
             else:
-                homes[lane.id] = on.pop() if on else one(lane.id, None, lane.id, {}, raw[lane.id])
-        sent: dict[str, tuple[str, tuple[str, dict[str, Any]]]] = {}
-        for a, pair in legacy.sent().items():
-            if names := splits.get(a):
-                if maintenance is None:
-                    bad[f"sent:{a}"] = frozenset(names)
-                else:
-                    kept.append((maintenance, f"sent:{a}", f"split across {' '.join(names)}", meta[f"sent:{a}"]))
-            else:
-                sent[a] = (homes[a] if a in homes else one(f"sent:{a}", None, a, {}, meta[f"sent:{a}"]), pair)
-        keep = one("defects", None, "defects", {}, meta["defects"]) if state.defects else None
-        if open_lanes:
-            raise StateError(f"shared lanes have open turns; drain before carry: {', '.join(sorted(open_lanes))}")
-        if bad:
-            shown = ", ".join(f"{k} ({why(d)})" for k, d in bad.items())
-            raise StateError(f"{len(bad)} rows have no single owning drive: {shown[:4000]}")
-        for drive in sorted(used):
-            subs = {id: s for id, s in state.subjects.items() if homes.get(id) == drive}
-            subs |= {id: lane for (d, id), lane in lanes.items() if d == drive}
-            if budget is not None:
-                ceilings = {k: v for k, v in budget.ceilings.items() if k in RANKS or homes.get(k) == drive}
-                subs[budget.id] = dataclasses.replace(budget, ceilings=ceilings)
-            defects = state.defects if drive == keep else MappingProxyType({})
-            mine = sync_lanes(State(), State(MappingProxyType(subs), state.seq, defects))
-            store.persist(drive, State(), mine, {a: p for a, (d, p) in sent.items() if d == drive})
-        store.db.executemany("insert into carried values(?,?,?,?)", kept)
-    return sorted(used)
+                kept.append((archive, f"queued {id}", "archived inbox", data))
+        for d in active_drives:
+            store.persist(d, State(), drive_states[d], sent_by[d])
+            if d in paused_set:
+                store.db.execute(DRIVE_META, (d, "paused", "true"))
+        a_def = state.defects if archive == defects_home else MappingProxyType({})
+        store.persist(archive, State(), State(MappingProxyType(arch_subs), state.seq, a_def), sent_by[archive])
+        store.db.executemany(DRIVE_META, [(archive, "inert", "true"), (archive, "source_log", str(legacy.path))])
+        store.db.executemany("insert or replace into carried values(?,?,?,?)", kept)
+
+    drives_usd = sum(by_drive_usd.values(), Decimal("0"))
+    report = CarryReport(
+        drives=active_drives,
+        archive=archive,
+        paused=tuple(sorted(paused_set)),
+        source=str(legacy.path),
+        closed_asks={"count": len(closed_items), "ids": [c["id"] for c in closed_items], "items": closed_items},
+        unplaceable_rulings=tuple(unplaceable),
+        moved_charges=tuple(moved_charges),
+        charges={
+            "legacy_cents": _cents(legacy_usd),
+            "drives_cents": _cents(drives_usd),
+            "archive_cents": _cents(archive_usd),
+            "total_cents": _cents(drives_usd + archive_usd),
+            "by_drive_cents": {d: _cents(v) for d, v in by_drive_usd.items()},
+        },
+        budgets=budgets_report,
+    )
+    if export is not None:
+        Path(export).write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
+    return report
