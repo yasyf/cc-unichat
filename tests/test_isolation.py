@@ -1918,9 +1918,9 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
                 await asyncio.gather(*tasks)
 
         # 1. Agent caps remain lane-specific: remote builders on both drives run without hitting local/job limits.
-        da.submit("task", ask_a, {"brief": "rem a", "role": "builder"})
+        da.submit("task", ask_a, {"brief": "rem a", "role": "builder", "needs": {"follow": ask_a}})
         rem_a = f"run-{da.state.seq}"
-        db.submit("task", ask_b, {"brief": "rem b", "role": "builder"})
+        db.submit("task", ask_b, {"brief": "rem b", "role": "builder", "needs": {"follow": ask_b}})
         rem_b = f"run-{db.state.seq}"
         await drain_all()
         assert sum(1 for _, _, role in started if role == "builder") == 2
@@ -1929,13 +1929,13 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         await drain_all()
 
         # 2. Local pool fairness: Drive A takes 2 local slots + queues 1; Drive B queues 1 -> Drive A frees 1 -> Drive B wins!
-        da.submit("task", ask_a, {"brief": "loc a1", "role": "find"})
+        da.submit("task", ask_a, {"brief": "loc a1", "role": "find", "needs": {"follow": ask_a}})
         ra1 = f"run-{da.state.seq}"
-        da.submit("task", ask_a, {"brief": "loc a2", "role": "find"})
+        da.submit("task", ask_a, {"brief": "loc a2", "role": "find", "needs": {"follow": ask_a}})
         ra2 = f"run-{da.state.seq}"
-        da.submit("task", ask_a, {"brief": "loc a3", "role": "find"})
+        da.submit("task", ask_a, {"brief": "loc a3", "role": "find", "needs": {"follow": ask_a}})
         ra3 = f"run-{da.state.seq}"
-        db.submit("task", ask_b, {"brief": "loc b1", "role": "find"})
+        db.submit("task", ask_b, {"brief": "loc b1", "role": "find", "needs": {"follow": ask_b}})
         rb1 = f"run-{db.state.seq}"
         await drain_all()
         assert da.state[ra1].held is None and da.state[ra2].held is None
@@ -1958,13 +1958,13 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
         assert db.state[rb1].held is None and da.state[ra3].held is not None
 
         # 3. Job pool fairness (separate from local!): Drive A takes 2 box jobs + queues 1; Drive B queues 1 -> Drive B wins!
-        da.submit("task", ask_a, {"brief": "job a1", "role": "job", "needs": {"command": "echo 1", "host": "box"}})
+        da.submit("task", ask_a, {"brief": "job a1", "role": "job", "needs": {"command": "echo 1", "host": "box", "follow": ask_a}})
         ja1 = f"run-{da.state.seq}"
-        da.submit("task", ask_a, {"brief": "job a2", "role": "job", "needs": {"command": "echo 2", "host": "box"}})
+        da.submit("task", ask_a, {"brief": "job a2", "role": "job", "needs": {"command": "echo 2", "host": "box", "follow": ask_a}})
         ja2 = f"run-{da.state.seq}"
-        da.submit("task", ask_a, {"brief": "job a3", "role": "job", "needs": {"command": "echo 3", "host": "box"}})
+        da.submit("task", ask_a, {"brief": "job a3", "role": "job", "needs": {"command": "echo 3", "host": "box", "follow": ask_a}})
         ja3_task = f"task-{da.state.seq}"
-        db.submit("task", ask_b, {"brief": "job b1", "role": "job", "needs": {"command": "echo b", "host": "box"}})
+        db.submit("task", ask_b, {"brief": "job b1", "role": "job", "needs": {"command": "echo b", "host": "box", "follow": ask_b}})
         jb1 = f"run-{db.state.seq}"
         await drain_all()
         assert da.state[ja1].held is None and da.state[ja2].held is None
