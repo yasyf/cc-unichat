@@ -55,7 +55,8 @@ DRIVE = {
     "counts": {}, "running": [], "spend": None, "progress": None,
     "approvals": [{"id": "o/r#9", "title": "Index the reader", "head": "abc1234def", "checks": "green", "approval": "o/r#9@abc1234", "lane": "lane-a", "actions": []}],
     "decisions": [{
-        "id": "dec-7", "title": "Ship the reader?", "since": None, "options": ["Ship", "Hold"], "recommended": "Ship",
+        "id": "dec-7", "title": "Ship the reader?", "since": None,
+        "options": [{"id": "opt-ship", "label": "Ship"}, {"id": "opt-hold", "label": "Hold"}], "recommended": "opt-ship",
         "blockers": [], "bundle": None, "revision": "r1", "explanation": None, "reason": None, "consequences": {}, "tables": [],
         "page_url": None, "story": None, "glance": {"status": "Waiting on {dec-8|the read check}.", "next": "Ship once checks pass."},
         "card_blocks": [STORY, {"kind": "options", "options": [{"label": "Ship"}, {"label": "Hold"}]}],
