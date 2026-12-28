@@ -205,6 +205,10 @@ def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
     return None
 
 
+def drive_mail(ask_id: str) -> dict[str, str]:
+    return {"mail": f"ccu-{ask_id}", "operator": "operator"}
+
+
 def mail(drive: Ask, about: str, lane: str, text: str, **extra: str) -> Effect:
     box = {"mail": drive.mail, "operator": f"{drive.operator}@{drive.mail}"}
     return Effect("operator.tell", {"about": about, "lane": lane, "text": text} | box | extra)

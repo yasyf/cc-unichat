@@ -9,6 +9,7 @@ import sqlite3
 import time
 import warnings
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -22,13 +23,15 @@ from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon, logged
-from cc_unichat.intake import Follower, Heard, Transport
+from cc_unichat.hosts import META
+from cc_unichat.intake import Follower, Heard, Transport, mailboxes
 from cc_unichat.log import Log, StateError
 from cc_unichat.meta import Defect
 from cc_unichat.model import (
     OWNER,
     Ask,
     Decision,
+    Effect,
     Hold,
     Lane,
     Post,
@@ -1799,3 +1802,186 @@ async def test_cli_compare_two_builds_from_same_saved_state(
     assert a["log"][3]["data"]["words"] == "after copy"
     want = {"same": False, "differs": [], "intended:ruling-handler": [expected]}
     assert differences(a, b, {expected: "intended:ruling-handler"}) == want
+
+
+@pytest.mark.anyio
+async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair(tmp_path: Path) -> None:
+    live = tmp_path / "live.db"
+    src, st = Log(live), State()
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> None:
+        nonlocal st
+        st, _ = src.append(st, 100.0, kind, subject, data)
+
+    step("budget.configured", BUDGET, DEFAULT | {"caps": 1})
+    step("owner.said", "C1/1.0", {"text": "plan one", "channel": "C1"})
+    ask_root = f"ask-{st.seq}"
+    step("judge.answered", ask_root, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    coord = st["lane-a"].run
+    assert coord is not None
+    d1 = {"deliverable": "plan one", "items": [{"id": "w1", "worker": "builder", "brief": "one"}]}
+    step("drive.started", ask_root, {"drive": d1})
+    step("run.ended", next(r.id for r in st.live(Run) if r.role == "builder"), {"outcome": "ok"})
+    step("lane.asked", "lane-a", {"text": "plan two"})
+    ask_newer = f"ask-{st.seq}"
+    d2 = {"deliverable": "plan two", "items": [{"id": "w2", "worker": "builder", "brief": "two"}]}
+    step("drive.started", ask_newer, {"drive": d2})
+    step("run.ended", next(r.id for r in st.live(Run) if r.role == "builder"), {"outcome": "ok"})
+    step("owner.said", "C2/1.0", {"text": "custom drive", "channel": "C2"})
+    ask_custom = f"ask-{st.seq}"
+    step("judge.answered", ask_custom, {"question": "route", "lane": "lane-b", "channel": "C2"})
+    step("owner.said", "C3/1.0", {"text": "unmapped", "channel": "C3"})
+    ask_unmapped = f"ask-{st.seq}"
+    step("judge.answered", ask_unmapped, {"question": "route", "lane": "lane-c", "channel": "C3"})
+    assert st[ask_root].open and st[ask_newer].open
+
+    # Simulate a legacy saved snapshot with null mail/operator on legacy asks and one established identity.
+    for aid, extra in (
+        (ask_root, {}),
+        (ask_newer, {}),
+        (ask_unmapped, {}),
+        (ask_custom, {"mail": "ccu-custom", "operator": "ops"}),
+    ):
+        raw = json.loads(src.db.execute("select data from subjects where id = ?", (aid,)).fetchone()[0])
+        raw.pop("mail", None)
+        raw.pop("operator", None)
+        src.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw | extra), aid))
+    saved_schema = json.loads(src.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Ask"].pop("mail", None)
+    saved_schema["Ask"].pop("operator", None)
+    src.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema, sort_keys=True),))
+    src.db.close()
+
+    tells: list[Effect] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def spy_tell(id: str, effect: Effect, state: State) -> None:
+        tells.append(effect)
+        return None
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"operator.tell": spy_tell}
+
+    async def close_daemon(d: Daemon) -> None:
+        if d.timer:
+            d.timer.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        d.log.db.close()
+
+    def add_trailing_tells(path: Path) -> None:
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            seq0 = log.high_water(db)
+            for n in (1, 2):
+                payload = json.dumps({"run": coord, "text": f"ping {n}", "operator": True})
+                db.execute("insert into events values(?,?,?,?,?)", (seq0 + n, 150.0 + n, "tell", coord, payload))
+
+    # 1. Reopening without import performs no live startup mutation and keeps tell permissions intact.
+    log.hand_over(live, unimp := tmp_path / "unimp.db")
+    d_raw = Daemon(Log(unimp), execs, now=lambda: 200.0)
+    try:
+        assert (d_raw.state[ask_root].mail, d_raw.state[ask_root].operator) == (None, None)
+        assert (d_raw.state[ask_newer].mail, d_raw.state[ask_newer].operator) == (None, None)
+        assert (d_raw.state[ask_custom].mail, d_raw.state[ask_custom].operator) == ("ccu-custom", "ops")
+        d_raw.started()
+        assert d_raw.state[ask_root].mail is None
+        refused = d_raw.answer(
+            {"kind": "tell", "subject": coord, "data": {"run": coord, "text": "x", "operator": True}}
+        )
+        assert "works in no drive" in refused["refused"]
+    finally:
+        await close_daemon(d_raw)
+
+    # 2. Without import, folding two legacy tells produces a false repair that displaces legitimate work.
+    log.hand_over(live, unimp_replay := tmp_path / "unimp-replay.db")
+    add_trailing_tells(unimp_replay)
+    d_bad = Daemon(Log(unimp_replay), execs, now=lambda: 200.0)
+    try:
+        assert d_bad.state.defects.get("tell:PermissionError") == 2
+        [repair_task] = [t for t in d_bad.state.live(Task) if t.lane == META]
+        repair_run = next(r for r in d_bad.state.live(Run) if r.about == repair_task.id)
+        legit_req = {"kind": "task", "subject": ask_newer, "data": {"brief": "real work", "role": "builder"}}
+        legit_bad = d_bad.answer(legit_req)
+        legit_bad_id = f"task-{legit_bad['seq']}"
+        assert not [r for r in d_bad.state.live(Run) if r.about == legit_bad_id]
+        assert d_bad.state[legit_bad_id].wait == until(repair_run.id)
+    finally:
+        await close_daemon(d_bad)
+
+    # 3. Explicit offline import on a destination copy populates only owning roots and preserves non-null identities.
+    log.hand_over(live, imp := tmp_path / "imp.db")
+    add_trailing_tells(imp)
+    roots = {"lane-a": ask_root, "lane-b": ask_custom}
+    want_map = {ask_root: (f"ccu-{ask_root}", "operator"), ask_custom: ("ccu-custom", "ops")}
+    assert log.import_mail(imp, roots) == want_map
+    assert log.import_mail(imp, roots) == want_map
+
+    with closing((rl1 := Log(imp)).db):
+        reopened_once = rl1.replay()
+    with closing((rl2 := Log(imp)).db):
+        reopened_twice = rl2.replay()
+    assert reopened_once == reopened_twice
+    assert (reopened_once[ask_root].mail, reopened_once[ask_root].operator) == (f"ccu-{ask_root}", "operator")
+    assert (reopened_once[ask_newer].mail, reopened_once[ask_newer].operator) == (None, None)
+    assert (reopened_once[ask_custom].mail, reopened_once[ask_custom].operator) == ("ccu-custom", "ops")
+    assert (reopened_once[ask_unmapped].mail, reopened_once[ask_unmapped].operator) == (None, None)
+    assert not reopened_once.defects and not list(reopened_once.of(Defect))
+    assert not [t for t in reopened_once.of(Task) if t.lane == META]
+
+    # 4. Imported copy routes tells from writing lane and newer-plan workers to actual root with no spurious repair.
+    d_imp = Daemon(Log(imp), execs, now=lambda: 200.0)
+    try:
+        legit_ok = d_imp.answer(legit_req)
+        legit_ok_id = f"task-{legit_ok['seq']}"
+        worker_run = next(r.id for r in d_imp.state.live(Run) if r.about == legit_ok_id)
+        t1 = d_imp.answer(
+            {"kind": "tell", "subject": coord, "data": {"run": coord, "text": "status", "operator": True}}
+        )
+        t2 = d_imp.answer(
+            {"kind": "tell", "subject": worker_run, "data": {"run": worker_run, "text": "note", "to": "peer"}}
+        )
+        assert "seq" in t1 and "seq" in t2
+        boxes = mailboxes(d_imp.state)
+        assert f"lane-a@ccu-{ask_root}" in boxes and "lane-b@ccu-custom" in boxes
+        assert f"lane-a@ccu-{ask_newer}" not in boxes
+    finally:
+        await close_daemon(d_imp)
+
+    root_box = {"mail": f"ccu-{ask_root}", "operator": f"operator@ccu-{ask_root}"}
+    assert tells == [
+        Effect("operator.tell", {"about": coord, "lane": "lane-a", "text": "status"} | root_box),
+        Effect("operator.tell", {"about": worker_run, "lane": "lane-a", "text": "note", "to": "peer"} | root_box),
+    ]
+
+    # 5. Ambiguous or invalid mappings are rejected without mutating the copy; live DB stays untouched.
+    log.hand_over(live, bad := tmp_path / "bad.db")
+    for invalid in (
+        [("lane-a", ask_root), ("lane-a", ask_newer)],
+        {"lane-a": [ask_root, ask_newer]},
+        {"lane-b": ask_root},
+        {"lane-missing": ask_root},
+        {"lane-a": "ask-999"},
+    ):
+        with pytest.raises(StateError):
+            log.import_mail(bad, invalid)  # type: ignore[arg-type]
+    with pytest.raises(StateError):
+        log.import_mail(tmp_path / "missing.db", roots)
+    with closing((rl_bad := Log(bad)).db):
+        assert rl_bad.replay()[ask_root].mail is None
+    with pytest.raises(StateError):
+        log.import_mail(imp, {"lane-a": ask_newer})
+
+    log.hand_over(live, col := tmp_path / "col.db")
+    with closing(sqlite3.connect(col, isolation_level=None)) as db:
+        raw = json.loads(db.execute("select data from subjects where id = ?", (ask_custom,)).fetchone()[0])
+        patched = json.dumps(raw | {"mail": f"ccu-{ask_unmapped}"})
+        db.execute("update subjects set data = ? where id = ?", (patched, ask_custom))
+    with pytest.raises(StateError):
+        log.import_mail(col, {"lane-c": ask_unmapped})
+    with closing((rl_col := Log(col)).db):
+        assert rl_col.replay()[ask_unmapped].mail is None
+
+    with closing(Log(live, readonly=True).db) as db:
+        live_state = log.load_state(db)[0]
+        assert live_state is not None and live_state[ask_root].mail is None

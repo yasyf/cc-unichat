@@ -9,8 +9,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
-from .reduce import drive_lane, reduce
+from .model import Ask, Effect, Event, Lane, Run, State, Subject, Undo, Wait, until
+from .reduce import drive_lane, drive_mail, drive_of, reduce
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -350,3 +350,50 @@ def give_back(copy: Path, live: Path) -> int:
 
 def high_water(db: sqlite3.Connection) -> int:
     return db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
+
+
+def import_mail(
+    copy: Path | str, roots: Mapping[str, str] | Iterable[tuple[str, str]]
+) -> dict[str, tuple[str, str]]:
+    if not (path := Path(copy)).is_file():
+        raise StateError(f"{path} does not exist")
+    if isinstance(roots, str | bytes):
+        raise StateError("roots must map writing lane to owning drive root")
+    mapped: dict[str, str] = {}
+    for entry in roots.items() if isinstance(roots, Mapping) else roots:
+        if isinstance(entry, str | bytes) or not isinstance(entry, Sequence) or len(entry) != 2:
+            raise StateError(f"invalid mapping entry: {entry!r}")
+        lane, aid = entry
+        if not (isinstance(lane, str) and lane and isinstance(aid, str) and aid) or mapped.get(lane, aid) != aid:
+            raise StateError(f"ambiguous or invalid mapping for {lane!r}: {aid!r}")
+        mapped[lane] = aid
+    with closing(sqlite3.connect(path, isolation_level=None, timeout=30.0)) as db:
+        if (state := load_state(db)[0]) is None:
+            raise StateError(f"{path} has no saved state")
+        updates, result = list[Ask](), dict[str, tuple[str, str]]()
+        for lane, aid in mapped.items():
+            if not isinstance(state.subjects.get(lane), Lane):
+                raise StateError(f"unknown lane {lane!r}")
+            if not isinstance(ask := state.subjects.get(aid), Ask) or ask.deleted or ask.lane != lane:
+                raise StateError(f"{aid!r} is not an ask on lane {lane!r}")
+            if ask.mail == "" or ask.operator == "":
+                raise StateError(f"{aid} has blank mail/operator")
+            if others := [a.id for a in state.live(Ask) if a.lane == lane and a.id != aid and a.mail is not None]:
+                raise StateError(f"ambiguous mail identity on {lane}: {', '.join(others)} already established")
+            want = {k: v if getattr(ask, k) is None else getattr(ask, k) for k, v in drive_mail(ask.id).items()}
+            result[aid] = (want["mail"], want["operator"])
+            if (updated := dataclasses.replace(ask, **want)) != ask:
+                updates.append(updated)
+        after = state.put(*updates) if updates else state
+        for lane, aid in mapped.items():
+            if (got := drive_of(after.subjects, lane)) is None or got.id != aid:
+                raise StateError(f"{lane} resolves to {got.id if got else None!r}, not {aid!r}")
+        owners = {a.mail: a.id for a in state.of(Ask) if a.mail is not None and a.id not in result}
+        for aid, (mail, _) in result.items():
+            if (prev := owners.setdefault(mail, aid)) != aid:
+                raise StateError(f"mail namespace {mail!r} collides between {prev} and {aid}")
+        if updates:
+            db.execute("begin immediate")
+            with db:
+                db.executemany(UPSERT_SUB, [row(s) for s in updates])
+    return result

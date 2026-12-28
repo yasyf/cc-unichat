@@ -683,7 +683,7 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
             kinds = {k: v for k, v in ask.kinds.items() if k not in dd} | {k: walk(v) for k, v in kd.items()}
             ask = replace(ask, kinds=kinds)
         if event.kind == "drive.started":
-            ask = replace(ask, mail=f"ccu-{aid}", operator="operator")
+            ask = replace(ask, **reduce.drive_mail(aid))
         if ask is not state.subjects.get(aid):
             state = state.put(ask)
         for wid in dp.get("drop", ()):
