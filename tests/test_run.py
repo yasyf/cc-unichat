@@ -1446,6 +1446,10 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
+        harness = tmp_path / "harness"
+        (harness / "profiles/remote").mkdir(parents=True)
+        (harness / "profiles/remote/settings.json").write_text('{"packages": []}\n')
+        monkeypatch.setitem(PROFILES, "pi", {**PROFILES["pi"], "harness": str(harness)})
         plugin = []
     elif is_codex:
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
@@ -7948,22 +7952,35 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
     fake_pi.write_text(
         f"""#!/bin/sh
 set -eu
+if [ "$#" -ge 4 ] && [ "$1" = "--agent-dir" ] && [ "$3" = "install" ]; then
+  ad="$2"; spec="${{4#git:}}"; hp="${{spec%@*}}"; sha="${{spec#*@}}"
+  mkdir -p "$ad/git/$hp/.git" "$ad/git/$hp/profiles/remote"
+  printf '%s\\n' "$sha" > "$ad/git/$hp/.git/HEAD"
+  printf '{{"packages":["git:github.com/yasyf/pi-harness"]}}\\n' > "$ad/git/$hp/profiles/remote/settings.json"
+  printf '{{"packages":["%s"]}}\\n' "$4" > "$ad/settings.json"
+  exit 0
+fi
 cat >/dev/null
-sess=""; prev=""
+sess=""; sdir="${{PI_CODING_AGENT_SESSION_DIR:-}}"; adir=""; prev=""
 for arg in "$@"; do
   if [ "$prev" = "--session" ]; then sess="$arg"; fi
+  if [ "$prev" = "--session-dir" ]; then sdir="$arg"; fi
+  if [ "$prev" = "--agent-dir" ]; then adir="$arg"; fi
   prev="$arg"
 done
+case "$sdir" in "~/"*) sdir="$HOME/${{sdir#\\~/}}" ;; esac
+case "$adir" in "~/"*) adir="$HOME/${{adir#\\~/}}" ;; esac
+test -f "$adir/settings.json"
 if [ -n "$sess" ]; then
-  if [ ! -f "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl" ]; then
-    echo "missing session $sess in $PI_CODING_AGENT_SESSION_DIR" >&2
+  if [ ! -f "$sdir/$sess.jsonl" ]; then
+    echo "missing session $sess in $sdir" >&2
     exit 1
   fi
 else
   n=$(( $(cat "$FAKE_LOG/pi-n" 2>/dev/null || echo 0) + 1 ))
   printf '%s\\n' "$n" > "$FAKE_LOG/pi-n"
   sess="pi-sess-$n"
-  : > "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl"
+  : > "$sdir/$sess.jsonl"
 fi
 step=$(( $(cat "$FAKE_LOG/commit-n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\\n' "$step" > "$FAKE_LOG/commit-n"
@@ -8017,7 +8034,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert calls2.count("suspend w-1 --config c.yaml") == 2
         assert not any(c.startswith(("destroy ", "extend ")) for c in calls2)
         pi_log = (fakes / "pi").read_text().splitlines()
-        assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session" not in pi_log[0]
+        assert len(pi_log) == 2 and pi_log[0].startswith(f"{fakes / 'bx_1'}|none|") and "--session " not in pi_log[0]
         assert pi_log[1].startswith(f"{fakes / 'bx_1'}|step-1|") and "--session pi-sess-1" in pi_log[1]
 
         monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
@@ -8035,7 +8052,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert "suspend w-2 --config c.yaml" in calls3
         assert not any(c.startswith("extend ") or "--depth" in c for c in calls3)
         pi_log3 = (fakes / "pi").read_text().splitlines()
-        assert pi_log3[2].startswith(f"{fakes / 'bx_2'}|step-2|") and "--session" not in pi_log3[2]
+        assert pi_log3[2].startswith(f"{fakes / 'bx_2'}|step-2|") and "--session " not in pi_log3[2]
 
         monkeypatch.delenv("FAKE_RESUME_FAIL")
         chk = f'f={shlex.quote(str(fakes / "chk"))}; if [ -f "$f" ]; then exit 0; else : > "$f"; exit 1; fi'
@@ -8074,7 +8091,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         assert [c for c in calls4 if c.startswith("destroy ")] == ["destroy w-1 --config c.yaml"]
         assert not any(c.startswith("extend ") for c in calls4)
         pi_log4 = (fakes / "pi").read_text().splitlines()
-        assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session" not in pi_log4[3]
+        assert len(pi_log4) == 5 and pi_log4[3].startswith(f"{fakes / 'bx_3'}|none|") and "--session " not in pi_log4[3]
         assert pi_log4[4].startswith(f"{fakes / 'bx_3'}|step-4|") and "--session pi-sess-3" in pi_log4[4]
 
         t4 = f"task-{server.submit('task', 'ask-1', {'brief': 'chain 1', 'role': 'implement', 'repo': 'o/r'}).seq}"

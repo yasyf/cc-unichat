@@ -4513,8 +4513,6 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
         return None
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
-        if "python3" in argv and pi.REMOTE_PREP in argv:
-            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
         if argv[1:3] == ("step", "--detach"):
             launched.append(list(argv))
             return json.dumps({"pid": "42"}).encode()
@@ -8382,8 +8380,6 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             if now[0] < hold_until[0]:
                 return 1, quota_err.format(frees=hold_iso[0])
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
-        if "python3" in argv and pi.REMOTE_PREP in argv:
-            return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
         if argv[:3] == ("cc-remote", "step", "--detach"):
             return 0, json.dumps({"pid": "42"})
         return 0, ""

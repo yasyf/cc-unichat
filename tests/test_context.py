@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cci, cli, context, pages, pi, run, slack, threads, web, webhook
+from cc_unichat import cci, cli, context, pages, run, slack, threads, web, webhook
 from cc_unichat import daemon as daemon_mod
 from cc_unichat.changes import REPOS, Change, Repo
 from cc_unichat.daemon import TOOLS, Daemon
@@ -799,8 +799,6 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
         return None
 
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
-        if "python3" in argv and pi.REMOTE_PREP in argv:
-            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
         if argv[1:3] == ("step", "--detach"):
             sent["stdin"] = stdin
             return json.dumps({"pid": "42"}).encode()

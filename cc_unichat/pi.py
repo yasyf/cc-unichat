@@ -8,62 +8,33 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
-from datetime import UTC, datetime
-from pathlib import Path
+from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import effects
-from .hosts import PROFILES, parse_json, price
+from .hosts import PROFILES, parse_json
 
-DRIVER, PROTOCOL_VERSION, PRICES = "pi", 1, PROFILES["prices"]
+DRIVER, PRIVATE = "pi", partial(os.open, mode=0o600)
 TOOLS = {"read": "Read", "edit": "Edit", "write": "Write", "bash": "Bash", "grep": "Grep", "find": "Glob", "ls": "LS"}
 QUIET = frozenset(
     "agent_start agent_end turn_start turn_end message_start message_update "
     "tool_execution_start tool_execution_update tool_execution_end queue_update "
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
-SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
-NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
-GIT_PIN = re.compile(
-    r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
-)
-PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
+HARNESS_PIN = re.compile(r"^git:([^/:\s]+/[^/@\s#]+(?:/[^/@\s#]+)+)@([0-9a-fA-F]{40})$")
+REMOTE_HOME = "~/.local/state/cc-unichat/pi"
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
     'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
 )
-REMOTE_PREP = (
-    "import json, os, shutil, sys, tempfile\n"
-    "from pathlib import Path\n"
-    "os.umask(0o077)\n"
-    "d = json.load(sys.stdin)\n"
-    "def put(p, s):\n"
-    "    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "    fd, t = tempfile.mkstemp(dir=p.parent)\n"
-    "    os.fchmod(fd, 0o600)\n"
-    "    with os.fdopen(fd, 'w') as f: f.write(s)\n"
-    "    os.replace(t, p)\n"
-    "h = Path(d['home']).expanduser()\n"
-    "ad, sd = h / 'agents' / d['role'], h / 'sessions'\n"
-    "sd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "sf, gd = ad / 'settings.json', ad / 'git'\n"
-    "try: old = json.loads(sf.read_text()).get('packages') if sf.is_file() and not sf.is_symlink() else None\n"
-    "except Exception: old = None\n"
-    "if old != json.loads(d['files']['settings.json']).get('packages') and gd.is_dir() and not gd.is_symlink():\n"
-    "    shutil.rmtree(gd)\n"
-    "for k, v in d['files'].items():\n"
-    "    (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
-    "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
-    "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd)}))\n"
-)
+LIVE: set[Proc] = set()
 
 
 def is_pi_model(model: str | None) -> bool:
@@ -85,8 +56,7 @@ def resolve_model(
     role: str, profile: Mapping[str, Any], lane_model: str | None = None, *, task_model: str | None = None
 ) -> tuple[str | None, str]:
     raw = task_model or (lane_model if role == "owner" and is_pi_model(lane_model) else str(profile["model"]))
-    aliases = (PROFILES.get("pi") or {}).get("aliases") or {}
-    spec = str(aliases.get(s := raw.removeprefix("pi:"), s))
+    spec = raw.removeprefix("pi:")
     if "/" in spec:
         p, _, m = spec.partition("/")
         return p, m
@@ -117,33 +87,21 @@ def home_rel(path: Path) -> str:
     return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
 
 
-def validate_package(entry: Any) -> str | dict[str, Any]:
-    src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
-    if not isinstance(src, str) or not (spec := src.strip()):
-        raise ValueError("pi package source must be a non-empty string")
-    if not (
-        NPM_PIN.fullmatch(spec)
-        or GIT_PIN.fullmatch(spec)
-        or (local_source(spec) and ((spec.startswith("~/") and len(spec) > 2) or Path(spec).is_absolute()))
-    ):
-        raise ValueError(f"invalid or unpinned pi package source: {spec}")
-    if isinstance(entry, str):
-        return spec
-    if set(entry) - PKG_KEYS or not all(
-        isinstance(v, bool) if k == "autoload" else isinstance(v, list) and all(isinstance(x, str) for x in v)
-        for k, v in entry.items()
-        if k != "source"
-    ):
-        raise ValueError("invalid pi package entry")
-    return {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()} | {"source": spec}
-
-
-def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
-    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
-        raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
-    return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
+def resolve_profile(role: str, profile: Mapping[str, Any]) -> tuple[str, str]:
+    cfg = PROFILES.get("pi") or {}
+    raw_h = cfg.get("harness", "") if (h := profile.get("pi_harness")) is None else h
+    default_p = "profiles/orchestrator" if role == "owner" else cfg.get("profile", "profiles/remote")
+    raw_p = default_p if (p := profile.get("pi_profile")) is None else p
+    if not isinstance(raw_h, str) or not (harness := raw_h.strip()):
+        raise ValueError("pi harness must be a non-empty string")
+    abs_or_home = (harness.startswith("~/") and len(harness) > 2) or Path(harness).is_absolute()
+    if not (HARNESS_PIN.fullmatch(harness) or (local_source(harness) and abs_or_home)):
+        raise ValueError(f"invalid or unpinned pi harness: {harness}")
+    if not isinstance(raw_p, str) or not (rel := raw_p.strip()) or "\\" in rel:
+        raise ValueError(f"invalid pi profile: {raw_p!r}")
+    if (pure := PurePosixPath(rel)).is_absolute() or ".." in pure.parts or not pure.parts:
+        raise ValueError(f"invalid pi profile: {raw_p!r}")
+    return harness, rel
 
 
 def config_fingerprint(*parts: Any) -> str:
@@ -168,7 +126,7 @@ def ccu_daemon_registered() -> bool:
     tdir = Path(e) if (e := os.environ.get("AGENT_CORE_TOOLS_DIR")) else Path.home() / ".local/state/agent-core/tools"
     if (tdir / "ccu.sock").exists():
         return True
-    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == PROTOCOL_VERSION:
+    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == 1:
         if row.get("name") == "ccu" and isinstance(sock := row.get("socket"), str) and sock:
             return True
     return any(
@@ -185,10 +143,10 @@ def mcp_flags(profile: Mapping[str, Any], *, local: bool = True) -> tuple[bool, 
     return want and (ccu or bool(profile.get("mcp"))), ccu
 
 
-def home_files(
+def mcp_doc(
     profile: Mapping[str, Any], verbs: Sequence[str] = (), *, local: bool = True, python: str = sys.executable
-) -> dict[str, str | None]:
-    pkgs, exp, servers = resolve_packages(profile), (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
+) -> str | None:
+    exp, servers = (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
     if mcp_flags(profile, local=local)[1]:
         servers["ccu"] = {
             "command": python,
@@ -198,47 +156,79 @@ def home_files(
         }
     for name, spec in (profile.get("mcp") or {}).items():
         servers[name] = {k: v for k, v in spec.items() if k != "type"} | {"exposure": spec.get("exposure", exp)}
-    doc = {"cacheWarming": "off", "quietStartup": True, "defaultProjectTrust": "never", "packages": list(pkgs)}
-    return {
-        "settings.json": json.dumps(doc, indent=2) + "\n",
-        "mcp.json": json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None,
-    }
+    return json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None
 
 
-def remote_prepare(
+def sh_path(path: str) -> str:
+    return f'"$HOME/"{shlex.quote(path[2:])}' if path.startswith("~/") else shlex.quote(path)
+
+
+def remote_setup(
     role: str,
     profile: Mapping[str, Any],
     *,
     secrets: Mapping[str, str] | None = None,
     env_file: str = "",
-    home: str = "~/.local/state/cc-unichat/pi",
-) -> dict[str, Any]:
-    files, sec = home_files(profile, local=False), dict(secrets or ())
+    home: str = REMOTE_HOME,
+) -> tuple[str, str]:
+    harness, rel = resolve_profile(role, profile)
+    sec = dict(secrets or ())
     if bad := [k for k in sec if not (k.isidentifier() and k.isascii())]:
         raise ValueError(f"invalid secret {bad[0]!r}")
     env_body = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sec.items())
-    return {"home": home, "role": role, "files": files, "env_file": env_file if sec else "", "env_body": env_body}
+    ad = f"{sh_path(home)}/agents/{shlex.quote(role)}"
+    lines = [
+        "set -e; umask 077",
+        f'ad={ad}; mkdir -p "$ad" {sh_path(home)}/sessions; rm -f "$ad/settings.json" "$ad/mcp.json"',
+    ]
+    if match := HARNESS_PIN.fullmatch(harness):
+        hp, ref = shlex.quote(match[1]), shlex.quote(match[2].lower())
+        lines += [
+            f'src="$ad/git/"{hp}/{shlex.quote(rel)}/settings.json',
+            f'[ "$(cat "$ad/git/"{hp}/.git/HEAD 2>/dev/null)" = {ref} ] && [ -f "$src" ]'
+            f' || pi --agent-dir "$ad" install {shlex.quote(harness)}',
+        ]
+    else:
+        lines.append(f"src={sh_path(harness)}/{shlex.quote(rel)}/settings.json")
+    lines.append('rm -f "$ad/settings.json" && cp "$src" "$ad/settings.json"')
+    if mcp := mcp_doc(profile, local=False):
+        lines.append(f'printf %s {shlex.quote(mcp)} > "$ad/mcp.json"')
+    if env_file and env_body:
+        ef = shlex.quote(env_file)
+        lines.append(f'mkdir -p "$(dirname {ef})" && rm -f {ef} && cat > {ef}')
+    return "\n".join(lines), env_body
 
 
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
-    agent_dir, sess_dir, pkgs = home / "agents" / role, home / "sessions", resolve_packages(profile)
-    missing = [
-        home_rel(p)
-        for e in pkgs
-        if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists()
-    ]
-    if missing:
-        raise FileNotFoundError(f"missing pi package {', '.join(missing)}")
+    harness, rel = resolve_profile(role, profile)
+    agent_dir, sess_dir = home / "agents" / role, home / "sessions"
+    agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sf, gd = agent_dir / "settings.json", agent_dir / "git"
-    old = parse_json(sf.read_bytes()).get("packages") if sf.is_file() and not sf.is_symlink() else None
-    if old != list(pkgs) and gd.is_dir() and not gd.is_symlink():
-        shutil.rmtree(gd)
-    for name, want in home_files(profile, verbs, python=python).items():
-        (agent_dir / name).unlink(missing_ok=True) if want is None else write_atomic(agent_dir / name, want)
+    if match := HARNESS_PIN.fullmatch(harness):
+        root = agent_dir / "git" / match[1]
+        src, head = root / rel / "settings.json", root / ".git" / "HEAD"
+        if not (src.is_file() and head.is_file() and head.read_text().strip() == match[2].lower()):
+            (agent_dir / "settings.json").unlink(missing_ok=True)
+            cmd = [resolve_binary(local=True), "--agent-dir", str(agent_dir), "install", harness]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode:
+                err = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+                raise RuntimeError(f"pi install {harness} failed: {err}")
+    else:
+        src = Path(harness).expanduser() / rel / "settings.json"
+    if not src.is_file():
+        raise FileNotFoundError(f"missing pi profile {rel if match else home_rel(src)}")
+    write_atomic(agent_dir / "settings.json", src.read_bytes())
+    mcp = mcp_doc(profile, verbs, python=python)
+    (agent_dir / "mcp.json").unlink(missing_ok=True) if mcp is None else write_atomic(agent_dir / "mcp.json", mcp)
     return agent_dir, sess_dir
+
+
+def session_arg(sess_dir: Path, session_id: str) -> str:
+    matches = sorted(sess_dir.glob(f"*_{session_id}.jsonl"))
+    return str(matches[-1]) if matches else session_id
 
 
 def pi_argv(
@@ -247,7 +237,8 @@ def pi_argv(
     effort: str,
     *,
     mode: str = "rpc",
-    session_dir: Path | None = None,
+    agent_dir: Path | str | None = None,
+    session_dir: Path | str | None = None,
     session_id: str | None = None,
     resume: str | None = None,
     sys_file: Path | None = None,
@@ -258,101 +249,19 @@ def pi_argv(
     base_flags = PROFILES["pi"]["args"]
     cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
-    pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
-    return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
+    pairs = (
+        ("--agent-dir", agent_dir),
+        ("--session-dir", session_dir),
+        ("--append-system-prompt", sys_file),
+        ("--session-id", session_id),
+        ("--session", resume),
+    )
+    return [*cmd, *(a for flag, val in pairs if val for a in (flag, str(val))), *extra]
 
 
-def argv(
-    provider: str | None,
-    model: str,
-    effort: str,
-    rules: str,
-    *,
-    resume: str | None = None,
-    mcp: bool = True,
-    extra: Sequence[str] = (),
-    local: bool = True,
-) -> tuple[list[str], bytes]:
-    cmd = pi_argv(provider, model, effort, mode="json", resume=resume, mcp=mcp, extra=extra, local=local)
+def argv(provider: str | None, model: str, effort: str, rules: str, **kw: Any) -> tuple[list[str], bytes]:
+    cmd = pi_argv(provider, model, effort, mode="json", **kw)
     return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
-
-
-def sessions_dir() -> Path:
-    if raw := os.environ.get("AGENT_CORE_SESSIONS_DIR"):
-        return Path(raw)
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-core" / "sessions"
-
-
-def meta_path(home: Path, lane: str) -> Path:
-    return home / "pi" / f"{hashlib.sha256(lane.encode()).hexdigest()[:12]}.json"
-
-
-def read_meta(home: Path, lane: str) -> dict[str, Any]:
-    return parse_json(p.read_bytes()) if (p := meta_path(home, lane)).is_file() else {}
-
-
-def write_meta(home: Path, lane: str, data: Mapping[str, Any]) -> Path:
-    write_atomic(p := meta_path(home, lane), json.dumps(data, sort_keys=True) + "\n", mode=0o600)
-    return p
-
-
-def remove_meta(home: Path, lane: str) -> None:
-    with suppress(OSError):
-        meta_path(home, lane).unlink()
-
-
-def registry_path(session_id: str, directory: Path | None = None) -> Path:
-    return (directory or sessions_dir()) / f"{SAFE_ID.sub('_', session_id).strip('.') or 'session'}.json"
-
-
-def read_registry(session_id: str | None, directory: Path | None = None) -> dict[str, Any] | None:
-    if session_id and (p := registry_path(session_id, directory)).is_file():
-        if (row := parse_json(p.read_bytes())).get("v") == PROTOCOL_VERSION:
-            return row
-    return None
-
-
-def remove_stale_registry(session_id: str, directory: Path | None = None) -> None:
-    reg = read_registry(session_id, directory)
-    if reg is None or not pid_alive(reg.get("pid"), reg.get("pid_started_ms")):
-        with suppress(OSError):
-            registry_path(session_id, directory).unlink()
-
-
-def pid_started_ms(pid: int) -> int | None:
-    env = os.environ | {"LC_ALL": "C"}
-    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, env=env, timeout=5)
-    if out.returncode != 0 or not (raw := out.stdout.strip()):
-        return None
-    try:
-        dt = datetime.strptime(" ".join(raw.split()), "%a %b %d %H:%M:%S %Y").astimezone(UTC)
-        return int(dt.timestamp() * 1000)
-    except ValueError:
-        return None
-
-
-def pid_alive(pid: int | None, started_ms: int | None = None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        if os.waitpid(pid, os.WNOHANG)[0]:
-            return False
-    except ChildProcessError:
-        try:
-            os.kill(pid, 0)
-        except (ProcessLookupError, PermissionError):
-            return False
-    return started_ms is None or (actual := pid_started_ms(pid)) is None or abs(actual - started_ms) <= 2000
-
-
-def entry_alive(entry: Mapping[str, Any] | None) -> bool:
-    if not isinstance(entry, Mapping) or not pid_alive(entry.get("pid"), entry.get("pid_started_ms")):
-        return False
-    sock = entry.get("deliver_socket")
-    try:
-        return isinstance(sock, str) and bool(sock) and stat.S_ISSOCK(os.stat(sock).st_mode)
-    except OSError:
-        return False
 
 
 def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:
@@ -361,215 +270,226 @@ def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:
             yield parse_json(line)
 
 
-def span_lines(
-    stream: Path, *, limit: int | None = None, head: dict[str, Any] | None = None, rest: bytes | None = None
-) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
-    if head is None:
-        if not stream.is_file():
-            return {}, [], 0
-        raw = stream.read_bytes()
-        first, sep, rest = raw.partition(b"\n")
-        head = parse_json(first.removesuffix(b"\r")) if sep and first else {}
-    else:
-        raw = b""
-    if head.get("driver") == DRIVER and isinstance(res := head.get("resident"), str):
-        base, events, ended, size = int(head.get("offset", 0)), [head], False, 0
-        if (rp := Path(res)).is_file():
-            chunk = rp.read_bytes()[base:limit]
-            for part in chunk.split(b"\n"):
-                if not part and size >= len(chunk):
-                    break
-                size += len(part) + (1 if size + len(part) < len(chunk) else 0)
-                if not (line := part.removesuffix(b"\r")):
-                    continue
-                events.append(ev := parse_json(line))
-                if ev.get("type") in ("agent_settled", "ccu.exit"):
-                    ended = True
-                    break
-        if not ended and rest:
-            events.extend(iter_ndjson(rest))
-        return head, events, base + size
-    view = raw if limit is None else raw[:limit]
-    return head, list(iter_ndjson(view)), len(view)
-
-
-def span_started(stream: Path, run_id: str) -> bool:
-    head, evs, _ = span_lines(stream)
-    if head.get("driver") != DRIVER or head.get("run") != run_id or not isinstance(head.get("resident"), str):
-        return False
-    return any(
-        e.get("type") in ("agent_start", "agent_settled", "ccu.exit") or span_owner(e)[0] == run_id for e in evs[1:]
-    )
-
-
-def tail_span(res_out: Path) -> tuple[int, list[dict[str, Any]]]:
-    if not res_out.is_file():
-        return 0, []
-    raw, pos, after, tail = res_out.read_bytes(), 0, 0, []
-    for part in raw.split(b"\n"):
-        end = pos + len(part) + (1 if pos + len(part) < len(raw) else 0)
-        if line := part.removesuffix(b"\r"):
-            ev = parse_json(line)
-            after, tail = (end, []) if ev.get("type") in ("agent_settled", "ccu.exit") else (after, [*tail, ev])
-        pos = end
-    return after, tail
-
-
-def _ccu_details(event: Mapping[str, Any]) -> Mapping[str, Any] | None:
+def consumed_seqs(event: Mapping[str, Any]) -> list[int]:
     if event.get("type") != "message_end" or not isinstance(msg := event.get("message"), Mapping):
-        return None
-    if msg.get("role") == "custom" and isinstance(det := msg.get("details"), Mapping) and det.get("source") == "ccu":
-        return det
-    return None
+        return []
+    if msg.get("role") != "user":
+        return []
+    body = parse_json(content_text(msg.get("content")))
+    if any(k in body for k in ("projection", "role", "session")) or not isinstance(evs := body.get("events"), list):
+        return []
+    return [s for e in evs if isinstance(e, Mapping) and isinstance(s := e.get("seq"), int)]
 
 
-def consumed_seq(event: Mapping[str, Any], run_id: str) -> int | None:
-    det = _ccu_details(event)
-    if det and det.get("subject_id") == f"{run_id}:inbox" and isinstance(s := det.get("seq"), int):
-        return s
-    return None
+class Proc:
+    def __init__(
+        self,
+        proc: asyncio.subprocess.Process,
+        err_path: Path,
+        *,
+        home: Path | None = None,
+        resident: bool = False,
+        config: str = "",
+        lane: str | None = None,
+        drive: str | None = None,
+        session: str | None = None,
+        run_file: Path | None = None,
+        cleanup: Sequence[Path] = (),
+        on_done: Callable[[Proc], Awaitable[None]] | None = None,
+    ) -> None:
+        self.proc, self.err_path, self.home, self.resident = proc, err_path, home, resident
+        self.config, self.lane, self.drive, self.session, self.run_file = config, lane, drive, session, run_file
+        self.cleanup, self._on_done = tuple(cleanup), on_done
+        self.run_id: str | None = None
+        self.stream: Path | None = None
+        self.read, self.settled_code, self.sent_seqs = 0, None, set[int]()
+        self.changed, self.idle = asyncio.Event(), asyncio.Event()
+        self.idle.set()
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._closing: asyncio.Task[None] | None = None
+        LIVE.add(self)
+        self._reader = asyncio.create_task(self._read_loop(), name=f"pi.rpc.{proc.pid}")
 
+    @classmethod
+    async def spawn(cls, cmd: Sequence[str], err_path: Path, env: Mapping[str, str], cwd: Path, **kw: Any) -> Proc:
+        err_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pipe = asyncio.subprocess.PIPE
+        with open(err_path, "ab", opener=PRIVATE) as err:
+            sub = await asyncio.create_subprocess_exec(
+                *cmd, stdin=pipe, stdout=pipe, stderr=err, env=env, cwd=cwd, start_new_session=True
+            )
+        return cls(sub, err_path, **kw)
 
-def span_owner(event: Mapping[str, Any]) -> tuple[str | None, int | None]:
-    if not (det := _ccu_details(event)):
-        return None, None
-    meta = det.get("meta")
-    rid = str(meta["run"]) if isinstance(meta, Mapping) and meta.get("run") else None
-    return rid, det["seq"] if isinstance(det.get("seq"), int) else None
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
 
+    @property
+    def alive(self) -> bool:
+        return self.proc.returncode is None and not self._reader.done()
 
-async def deliver_call(sock: Path | str, frame: Mapping[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
-    writer: asyncio.StreamWriter | None = None
-    try:
-        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock)), min(timeout, 5.0))
-        writer.write(json.dumps(frame, ensure_ascii=False).encode("utf-8") + b"\n")
-        await writer.drain()
-        buf, deadline, rem = bytearray(), asyncio.get_running_loop().time() + timeout, timeout
-        while (rem := deadline - asyncio.get_running_loop().time()) > 0:
-            if not (chunk := await asyncio.wait_for(reader.read(65536), rem)):
-                break
-            buf.extend(chunk)
-            if (nl := buf.find(b"\n")) != -1:
-                return parse_json(bytes(buf[:nl]).removesuffix(b"\r"))
-        if buf:
-            return parse_json(bytes(buf).removesuffix(b"\r"))
-        return {"ok": False, "error": "eof" if rem > 0 else "timeout"}
-    except (OSError, TimeoutError) as err:
-        return {"ok": False, "error": repr(err)}
-    finally:
-        if writer is not None:
-            writer.close()
+    def error_tail(self, fallback: str = "pi exited") -> str:
+        tail = self.err_path.read_text(errors="replace").strip().splitlines() if self.err_path.is_file() else []
+        return tail[-1] if tail else fallback
+
+    @staticmethod
+    def _append(stream: Path, data: bytes) -> None:
+        with open(stream, "ab", opener=PRIVATE) as out:
+            out.write(data)
+
+    def attach(self, run_id: str, stream: Path, *, read: int = 0) -> None:
+        self.run_id, self.stream, self.read, self.settled_code = run_id, stream, read, None
+        self.sent_seqs.clear()
+        self.idle.clear()
+        self.changed.set()
+
+    def detach(self) -> None:
+        self.run_id, self.stream = None, None
+        self.sent_seqs.clear()
+        self.idle.set()
+        self.changed.set()
+
+    def _close_stdin(self) -> None:
+        if self.proc.stdin is not None and not self.proc.stdin.is_closing():
             with suppress(OSError):
-                await writer.wait_closed()
+                self.proc.stdin.close()
 
+    async def _kill_group(self, grace: float = 2.0) -> None:
+        for sig, wait_s in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
+            if self.proc.returncode is None:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(self.pid, sig)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.proc.wait(), wait_s)
 
-async def health_ping(sock: Path | str, *, timeout: float = 5.0) -> dict[str, Any]:
-    frame = {"v": PROTOCOL_VERSION, "type": "health.ping", "id": f"hp-{uuid.uuid4().hex[:8]}"}
-    r = await deliver_call(sock, frame, timeout=timeout)
-    return r if r.get("type") == "health.ok" and r.get("ok") is True else {}
+    def _request_exit(self) -> None:
+        self._close_stdin()
+        if self._closing is None or self._closing.done():
+            self._closing = asyncio.create_task(self._drain_exit(5.0), name=f"pi.exit.{self.pid}")
 
+    async def _drain_exit(self, grace: float) -> None:
+        if self.proc.returncode is None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.proc.wait(), grace)
+        await self._kill_group()
 
-async def deliver_message(
-    sock: Path | str,
-    *,
-    session_id: str,
-    subject_id: str,
-    seq: int,
-    content: str,
-    deliver_as: str = "auto",
-    event_type: str = "run.start",
-    meta: Mapping[str, str] | None = None,
-    timeout: float = 15.0,
-) -> dict[str, Any]:
-    frame: dict[str, Any] = {"v": PROTOCOL_VERSION, "type": "message.deliver", "id": f"ccu-{uuid.uuid4().hex[:12]}"}
-    frame |= {"source": "ccu", "session_id": session_id, "subject_id": subject_id, "seq": seq}
-    frame |= {"event_type": event_type, "deliver_as": deliver_as, "content": content}
-    if meta:
-        frame["meta"] = {str(k): str(v) for k, v in meta.items()}
-    return await deliver_call(sock, frame, timeout=timeout)
-
-
-def fifo_write(fifo: Path | str, payload: Mapping[str, Any]) -> bool:
-    try:
-        fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+    async def rpc(self, command: str, *, timeout: float = 15.0, **fields: Any) -> dict[str, Any]:
+        if not self.alive or self.proc.stdin is None or self.proc.stdin.is_closing():
+            return {"type": "response", "command": command, "success": False, "error": self.error_tail()}
+        req_id = f"ccu-{uuid.uuid4().hex[:12]}"
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        payload = json.dumps({"id": req_id, "type": command, **fields}, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
-            os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
-            return True
+            self.proc.stdin.write(payload)
+            await self.proc.stdin.drain()
+            return await asyncio.wait_for(fut, timeout)
+        except TimeoutError:
+            return {"type": "response", "command": command, "success": False, "error": f"{command} timed out"}
+        except OSError as err:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.proc.wait(), 1.0)
+            return {"type": "response", "command": command, "success": False, "error": self.error_tail(repr(err))}
         finally:
-            os.close(fd)
-    except OSError:
-        return False
+            self._pending.pop(req_id, None)
 
+    async def state(self, *, timeout: float = 5.0) -> Mapping[str, Any] | None:
+        r = await self.rpc("get_state", timeout=timeout)
+        return d if r.get("success") and isinstance(d := r.get("data"), Mapping) else None
 
-def _err_tail(out_file: Path, fallback: str) -> str:
-    err = out_file.with_suffix(".log")
-    tail = err.read_text(errors="replace").strip().splitlines() if err.is_file() else []
-    return tail[-1] if tail else fallback
+    def _on_line(self, raw: bytes) -> None:
+        ev = parse_json(raw)
+        kind = ev.get("type")
+        if kind == "response" and isinstance(rid := ev.get("id"), str):
+            if (fut := self._pending.pop(rid, None)) is not None and not fut.done():
+                fut.set_result(ev)
+        handled = (
+            kind == "response"
+            and ev.get("command") == "prompt"
+            and bool(ev.get("success"))
+            and (ev.get("data") or {}).get("disposition") == "handled"
+        )
+        if self.stream is not None and kind != "response":
+            self._append(self.stream, raw + b"\n")
+            self.changed.set()
+        if kind == "agent_settled" or handled:
+            if handled and self.stream is not None:
+                self._append(self.stream, b'{"type":"agent_settled","aborted":false}\n')
+            code = 1 if (kind == "agent_settled" and ev.get("aborted")) else 0
+            self.settled_code = code
+            if self.resident:
+                if self.stream is not None:
+                    self._append(self.stream, json.dumps({"type": "ccu.exit", "code": code}).encode() + b"\n")
+                self.detach()
+            else:
+                self._request_exit()
 
+    async def _read_loop(self) -> None:
+        assert self.proc.stdout is not None
+        try:
+            buf = bytearray()
+            while chunk := await self.proc.stdout.read(65536):
+                buf.extend(chunk)
+                while (nl := buf.find(b"\n")) != -1:
+                    if raw := bytes(buf[:nl]).removesuffix(b"\r"):
+                        self._on_line(raw)
+                    del buf[: nl + 1]
+            if raw := bytes(buf).removesuffix(b"\r"):
+                self._on_line(raw)
+        finally:
+            if self.proc.returncode is None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.proc.wait(), 5.0)
+                await self._kill_group()
+            rc, err = self.proc.returncode, self.error_tail(f"pi exited ({self.proc.returncode})")
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_result({"type": "response", "command": "", "success": False, "error": err})
+            self._pending.clear()
+            try:
+                if self._on_done is not None:
+                    await self._on_done(self)
+            finally:
+                if self.stream is not None:
+                    payload = (
+                        {"type": "ccu.exit", "code": rc if rc else self.settled_code}
+                        if self.settled_code is not None
+                        else {"type": "ccu.exit", "code": rc, "why": f"lost: {err}"}
+                    )
+                    self._append(self.stream, json.dumps(payload).encode() + b"\n")
+                for p in self.cleanup:
+                    with suppress(OSError):
+                        p.unlink()
+                self.detach()
+                LIVE.discard(self)
 
-async def wait_registry(
-    session_id: str,
-    out_file: Path,
-    *,
-    pgid: int | None = None,
-    stopped: Callable[[], str | None] | None = None,
-    timeout: float = 30.0,
-) -> dict[str, Any]:
-    loop = asyncio.get_running_loop()
-    deadline, step = loop.time() + timeout, 0.02
-    while True:
-        if stopped and (why := stopped()):
-            raise RuntimeError(why)
-        if out_file.is_file():
-            evs = iter_ndjson(out_file.read_bytes())
-            if ex := next((e for e in evs if e.get("type") == "ccu.exit"), None):
-                raise RuntimeError(_err_tail(out_file, f"resident pi exited ({ex.get('code')})"))
-        if pgid is not None and not pid_alive(pgid):
-            raise RuntimeError(_err_tail(out_file, f"resident pi process {pgid} exited before registering"))
-        if (reg := read_registry(session_id)) and entry_alive(reg):
-            ping = await health_ping(reg["deliver_socket"], timeout=3.0)
-            if ping.get("ok") and ping.get("session_id") == session_id:
-                return reg | {"idle": bool(ping.get("idle", True))}
-        if loop.time() >= deadline:
-            raise TimeoutError(f"resident pi {session_id} did not publish agent-core registry / deliver_socket")
-        await effects.wait(min(step, max(0.01, deadline - loop.time())))
-        step = min(step * 1.5, 0.1)
-
-
-async def terminate_resident(
-    reg: Mapping[str, Any] | None, meta: Mapping[str, Any] | None = None, *, timeout: float = 5.0
-) -> None:
-    reg, meta = reg or {}, meta or {}
-    started, pi_pid, pgid = reg.get("pid_started_ms"), reg.get("pid"), meta.get("pgid")
-    pi_pid, pgid = (pi_pid if pid_alive(pi_pid, started) else None), (pgid if pid_alive(pgid) else None)
-    with suppress(ProcessLookupError, PermissionError):
-        if pi_pid:
-            os.kill(pi_pid, signal.SIGTERM)
-        elif pgid:
-            os.killpg(pgid, signal.SIGTERM)
-    deadline, step = asyncio.get_running_loop().time() + timeout, 0.02
-    while asyncio.get_running_loop().time() < deadline and (pid_alive(pi_pid, started) or pid_alive(pgid)):
-        await effects.wait(step)
-        step = min(step * 1.5, 0.1)
-    for target, fn, st in ((pi_pid, os.kill, started), (pgid, os.killpg, None)):
-        if pid_alive(target, st):
-            with suppress(ProcessLookupError, PermissionError):
-                fn(target, signal.SIGKILL)
-    if sid := reg.get("id") or meta.get("session"):
-        remove_stale_registry(sid)
-
-
-async def terminate_residents(home: Path) -> None:
-    for path in (home / "pi").glob("*.json"):
-        await terminate_resident(read_registry((meta := parse_json(path.read_bytes())).get("session")), meta)
+    async def close(self, *, grace: float = 2.0) -> None:
+        self._close_stdin()
+        await self._kill_group(grace)
+        if self._closing is not None and not self._closing.done():
+            self._closing.cancel()
+        if not self._reader.done() and self._reader is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._reader), 2.0)
+            except TimeoutError:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(self.pid, signal.SIGKILL)
+                self._reader.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._reader
+        LIVE.discard(self)
 
 
 def normalize_usage(u: Mapping[str, Any]) -> dict[str, Any]:
-    inp, out = int(u.get("input") or 0), int(u.get("output") or 0)
-    cr, cw, cw1 = int(u.get("cacheRead") or 0), int(u.get("cacheWrite") or 0), int(u.get("cacheWrite1h") or 0)
-    cc = {"ephemeral_5m_input_tokens": max(0, cw - cw1), "ephemeral_1h_input_tokens": cw1}
-    base = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cr}
-    return base | {"cache_creation_input_tokens": cw, "cache_write_input_tokens": cw, "cache_creation": cc}
+    cost = u.get("cost")
+    usd = float(cost.get("total") or 0.0) if isinstance(cost, Mapping) else 0.0
+    return {
+        "input_tokens": int(u.get("input") or 0),
+        "output_tokens": int(u.get("output") or 0),
+        "cache_read_input_tokens": int(u.get("cacheRead") or 0),
+        "cache_creation_input_tokens": int(u.get("cacheWrite") or 0),
+        "cost_usd": usd,
+    }
 
 
 def tool_name(name: str) -> str:
@@ -589,36 +509,32 @@ def tool_args(name: str, args: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def content_text(raw: Any) -> str:
+def content_text(raw: object) -> str:
     if isinstance(raw, list):
         return "\n".join(str(b.get("text", "")) for b in raw if isinstance(b, Mapping) and b.get("type") == "text")
     return raw if isinstance(raw, str) else ""
 
 
 class Translator:
-    def __init__(self, model: str = "", prices: Mapping[str, Mapping[str, float]] = PRICES) -> None:
-        self.model, self.prices, self.session, self.text, self.error, self.seq = model, prices, None, "", None, 0
-        self.usage: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
+    def __init__(self, model: str = "") -> None:
+        self.model, self.session, self.text, self.error, self.seq = model, None, "", None, 0
+        self.usage: dict[str, list[Any]] = defaultdict(lambda: [0, 0, 0, 0, 0.0])
 
     def _add_usage(self, model: str, u: Mapping[str, Any]) -> dict[str, Any]:
-        n, cc = (norm := normalize_usage(u)), norm["cache_creation"]
-        vals = (n["input_tokens"], n["cache_read_input_tokens"], cc["ephemeral_5m_input_tokens"])
-        vals = (*vals, cc["ephemeral_1h_input_tokens"], n["output_tokens"])
-        if model and any(vals):
-            for i, v in enumerate(vals):
-                self.usage[model][i] += v
-        return norm
+        n = normalize_usage(u)
+        vals = (n["input_tokens"], n["output_tokens"], n["cache_read_input_tokens"], n["cache_creation_input_tokens"])
+        if model and (any(vals) or n["cost_usd"]):
+            row = self.usage[model]
+            for i, v in enumerate((*vals, n["cost_usd"])):
+                row[i] += v
+        return n
 
     def _model_usage(self) -> dict[str, dict[str, Any]]:
-        mu: dict[str, dict[str, Any]] = {}
-        for m, (inp, cr, cw5, cw1, out) in self.usage.items():
-            cw = cw5 + cw1
-            cc = {"ephemeral_5m_input_tokens": cw5, "ephemeral_1h_input_tokens": cw1}
-            u = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cr}
-            u |= {"cache_write_input_tokens": cw, "cache_creation": cc}
-            row = {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": cr}
-            mu[m] = row | {"cacheCreationInputTokens": cw, "costUSD": price(m, u, self.prices)}
-        return mu
+        out: dict[str, dict[str, Any]] = {}
+        for m, (i, o, r, w, c) in self.usage.items():
+            row = {"inputTokens": i, "outputTokens": o, "cacheReadInputTokens": r}
+            out[m] = row | {"cacheCreationInputTokens": w, "costUSD": c}
+        return out
 
     def _result(self, failed: bool, text: str) -> dict[str, Any]:
         head = {"type": "result", "subtype": "error" if failed else "success", "is_error": failed}
@@ -667,7 +583,10 @@ class Translator:
                     rid = msg.get("responseId") or f"pi-{self.seq}"
                     out_msg: dict[str, Any] = {"id": rid, "role": "assistant", "model": model, "content": blocks}
                     u = msg.get("usage")
-                    if isinstance(u, Mapping) and any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite")):
+                    if isinstance(u, Mapping) and (
+                        any(u.get(k) for k in ("input", "output", "cacheRead", "cacheWrite"))
+                        or (isinstance(c := u.get("cost"), Mapping) and bool(c.get("total")))
+                    ):
                         out_msg["usage"] = self._add_usage(model, u)
                     return {"type": "assistant", "message": out_msg}
                 if role == "toolResult":

@@ -309,18 +309,25 @@ async def test_a_sim_run_that_crashes_ends_every_resident_it_started(
 ) -> None:
     from cc_unichat import pi
 
-    spawned: list[subprocess.Popen[bytes]] = []
+    spawned: list[pi.Proc] = []
 
     async def crash(scenario: Scenario, home: Path, executors: Any = None) -> None:
-        resident = subprocess.Popen(["sh", "-c", "sleep 60 & wait"], start_new_session=True)
-        spawned.append(resident)
-        pi.write_meta(home, "lane-main", {"pgid": resident.pid})
+        proc = await pi.Proc.spawn(
+            ["sh", "-c", "sleep 60 & wait"],
+            home / "pi.log",
+            os.environ,
+            home,
+            home=home,
+            resident=True,
+            lane="lane-main",
+        )
+        spawned.append(proc)
         raise RuntimeError("sim crashed")
 
     monkeypatch.setattr(live, "play", crash)
     with pytest.raises(RuntimeError, match="sim crashed"):
         await live.fronted({"name": "status", "said": "status?", "answer_s": 30})
-    assert spawned[0].wait(timeout=5) is not None
+    assert spawned[0].proc.returncode is not None
     with pytest.raises(ProcessLookupError):
         os.killpg(spawned[0].pid, 0)
 
