@@ -140,13 +140,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = (
-                    "running"
-                    if any(state[rid].held is None for rid in state.linked("run_about", d))
-                    else "blocked"
-                    if any(blockers(state, s))
-                    else "queued"
-                )
+                busy = any(state[rid].held is None for rid in state.linked("run_about", d))
+                out[d] = "running" if busy else "blocked" if any(blockers(state, s)) else "queued"
     return out
 
 
@@ -254,11 +249,7 @@ def drive_key(task: Task) -> int | None:
 
 def occupancy(state: State, runs: Iterable[Run] | None = None, *, exclude: str | None = None) -> Slots:
     occ: Slots = {}
-    live = (
-        (state[rid] for rid in sorted(state.linked("live_run", ""), key=state.subjects.ordinal))
-        if runs is None
-        else runs
-    )
+    live = (state[i] for i in sorted(state.linked("live_run", ""), key=state.subjects.ordinal)) if runs is None else runs
     for r in (r for r in live if r.held is None and r.id != exclude):
         if r.role == JOB:
             occ.setdefault(None, []).append((r.id, t if isinstance(t := state.subjects.get(r.about), Task) else None))

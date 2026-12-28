@@ -184,11 +184,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
         asks = state.linked("lane_ask", lane) if lane else [a.id for a in state.live(Ask) if a.lane is None]
         tids = {tid for aid in asks for tid in state.linked("of_ask", aid) if tid not in seen}
         all_tasks = [t for tid in sorted(tids, key=order) if isinstance(t := state[tid], Task)]
-        owners = [
-            r
-            for rid in sorted(state.linked("run_of", lane), key=order)
-            if (r := state[rid]).role == "owner" and r.outcome == "ok"
-        ] if lane else []
+        r_lane = (state[i] for i in sorted(state.linked("run_of", lane), key=order)) if lane else ()
+        owners = [r for r in r_lane if r.role == "owner" and r.outcome == "ok"]
         last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
         after = (last.started or 0.0) if last else 0.0
         live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
@@ -211,9 +208,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
         ]
         slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     scopes = ruling_scopes(state, subject, seen, lane)
-    cand = set(state.linked("ruling_global", ""))
-    for sc in scopes:
-        cand.update(state.linked("ruling_scope", sc))
+    cand = {i for sc in scopes for i in state.linked("ruling_scope", sc)} | set(state.linked("ruling_global", ""))
     applying = [state[rid] for rid in sorted(cand, key=order) if not state.linked("ruling_sup", rid)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     holds = [
@@ -223,11 +218,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"open": rows} | ({} if is_task else {"tasks": told, "runs": slim}) | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}
     n = subject.needs if isinstance(subject, Task) else {}
-    tries = (
-        [r for rid in sorted(state.linked("run_of", about), key=order) if (r := state[rid]).finished is not None]
-        if is_task
-        else []
-    )
+    r_about = (state[i] for i in sorted(state.linked("run_of", about), key=order)) if is_task else ()
+    tries = [r for r in r_about if r.finished is not None]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})

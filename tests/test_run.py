@@ -8496,7 +8496,10 @@ def test_projection_reads_snapshot_links_without_traversing_unrelated_history(
     assert [t["id"] for t in got_lane["tasks"]] == ["task-done", "task-run", "task-next"]
     assert got_lane["tasks"][-1]["gen"] == 1 and got_lane["tasks"][-1]["blocked_by"] == {"task-run": "running"}
     assert "wakes" in got_lane["tasks"][-1]
-    assert got_lane["returns"] == [{"task": "task-done", "run": "run-12", "outcome": "ok"}]
+    assert got_lane["returns"] == [
+        {"task": "task-next", "run": "run-14", "outcome": "failed"},
+        {"task": "task-done", "run": "run-12", "outcome": "ok"},
+    ]
     assert [r["id"] for r in got_lane["rulings"]] == ["ruling-1", "ruling-4", "ruling-5", "ruling-6", "ruling-7"]
     assert got_lane["open"][0]["last_told"]["post"] == "post-1"
     assert got_lane["context"] == ["proj/D1 [decision done] Keep links"]
