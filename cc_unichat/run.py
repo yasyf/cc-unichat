@@ -240,9 +240,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome} for r in done]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
-    out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
+    out |= {"ledger": list(recent)} if is_lane and bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
-    return out | ({"context": context.index_rows(state, bound.context)} if bound and bound.context else {})
+    return out | ({"context": context.index_rows(state, bound.context)} if is_lane and bound and bound.context else {})
 
 
 def normalized(proj: Mapping[str, Any]) -> dict[str, Any]:

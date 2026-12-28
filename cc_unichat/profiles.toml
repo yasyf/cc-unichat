@@ -88,6 +88,7 @@ codex_config = [
     "include_apps_instructions=false",
     "include_collaboration_mode_instructions=false",
     'model_reasoning_summary="none"',
+    "model_auto_compact_token_limit=60000",
 ]
 
 [role.side]
