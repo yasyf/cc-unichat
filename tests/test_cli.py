@@ -615,6 +615,110 @@ async def test_cli_stop_refuses_non_tasks_and_other_lanes_and_stops_its_own_whil
 
 
 @pytest.mark.anyio
+async def test_cli_reply_refuses_running_implement_task_without_stopping_it_and_answers_child_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    stopped: list[str] = []
+
+    async def started(id: str, effect: Effect, state: State) -> Outcome:
+        extra = {"driver": "pi"} if effect.data["role"] == "implement" else {}
+        return "run.started", effect.data["run"], {"host": "local", "stream": f"/s/{id}.jsonl"} | extra
+
+    async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        stopped.append(effect.data["run"])
+        return "run.ended", effect.data["run"], {"outcome": "stopped"}
+
+    async def titled(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+    daemon = Daemon(
+        Log(tmp_path / "log.db"),
+        {"run.start": started, "run.follow": follow, "run.stop": stop_run, "title": titled},
+    )
+
+    async def drain() -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10})
+    daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+    daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
+    daemon.submit("lane.asked", "lane-a", {"text": "ship fix"})
+    ask_a = f"ask-{daemon.state.seq}"
+    daemon.submit("lane.asked", "lane-b", {"text": "other lane"})
+    await drain()
+    owner_a = daemon.state["lane-a"].run
+    owner_b = daemon.state["lane-b"].run
+    assert owner_a and owner_b
+
+    daemon.submit("task", ask_a, {"run": owner_a, "brief": "build fix", "role": "implement", "repo": "acme/app"})
+    t_impl = f"task-{daemon.state.seq}"
+    daemon.submit("lane.asked", "child-a", {"run": owner_a, "text": "subtask", "parent": ask_a})
+    ask_child = f"ask-{daemon.state.seq}"
+    await drain()
+    run_impl = next(r.id for r in daemon.state.live(Run) if r.about == t_impl)
+    owner_child = daemon.state["child-a"].run
+    assert owner_child
+
+    daemon.submit("task", ask_child, {"run": owner_child, "brief": "Keep legacy?", "role": "parent"})
+    t_parent = f"task-{daemon.state.seq}"
+    await drain()
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            seq_before = daemon.state.seq
+            misdirected = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["reply", t_impl, "use the helper instead"],
+                env={"CCU_RUN": owner_a},
+            )
+            assert misdirected.exit_code == 1 and "not a child question" in misdirected.output
+            await drain()
+            assert daemon.state.seq == seq_before
+            assert daemon.state[t_impl].open and daemon.state[t_impl].outcome is None
+            assert daemon.state[run_impl].open and stopped == []
+            stopped_rows = daemon.log.page(
+                "kind = ? and subject = ?", 0, daemon.state.seq + 1, 10, ("task.stopped", t_impl)
+            )
+            assert stopped_rows == []
+
+            other_lane = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["reply", t_parent, "nope"], env={"CCU_RUN": owner_b}
+            )
+            self_reply = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["reply", t_parent, "self"], env={"CCU_RUN": owner_child}
+            )
+            assert other_lane.exit_code == 1 and "outside this run's lane" in other_lane.output
+            assert self_reply.exit_code == 1 and "outside this run's lane" in self_reply.output
+            assert daemon.state[t_parent].open
+
+            answered = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["reply", t_parent, "keep legacy"], env={"CCU_RUN": owner_a}
+            )
+            assert answered.exit_code == 0
+            reply_seq = json.loads(answered.output)["seq"]
+            assert daemon.log.events([reply_seq])[0].kind == "task.replied"
+            assert not daemon.state[t_parent].open
+            assert (daemon.state[t_parent].outcome, daemon.state[t_parent].why) == ("answered", "keep legacy")
+
+            again = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["reply", t_parent, "again"], env={"CCU_RUN": owner_a}
+            )
+            assert again.exit_code == 1 and "already closed" in again.output
+            assert daemon.state.defects == {}
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
 async def test_cli_fails_loudly_when_daemon_drops_the_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
 
