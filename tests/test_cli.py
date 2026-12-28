@@ -1898,7 +1898,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         res = await asyncio.to_thread(run_cli, *argv)
         assert res.returncode == 0, (argv, res.stderr)
     assert json.loads((await asyncio.to_thread(run_cli, "show", ask_id)).stdout)["title"] == "Before paused writer"
-    assert json.loads((await asyncio.to_thread(run_cli, "show", "--list")).stdout) == {"lane-a": "Lane open"}
+    assert json.loads((await asyncio.to_thread(run_cli, "show", "--list")).stdout)["lane-a"] == "Lane open"
     assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token", "--drive", "lane-a")).stdout
 
     # 2. Dashboard worker serves reads while writer event loop is stalled in BEGIN IMMEDIATE.

@@ -20,21 +20,21 @@ create index if not exists events_kind on events (kind);
 create index if not exists events_subject on events (subject);
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
-create index if not exists subjects_open on subjects (kind, id) where json_extract(data, '$.wait') is not null;
+create index if not exists subjects_open on subjects (kind, id) where json_valid(data) and json_extract(data, '$.wait') is not null;
 create index if not exists subjects_kind on subjects (kind);
-create index if not exists subjects_lane on subjects (json_extract(data, '$.lane'), kind);
-create index if not exists subjects_ask on subjects (json_extract(data, '$.ask'), kind);
-create index if not exists subjects_about on subjects (json_extract(data, '$.about'), kind);
-create index if not exists subjects_run_finished on subjects (json_extract(data, '$.finished')) where kind = 'Run' and json_extract(data, '$.finished') is not null;
-create index if not exists subjects_work on subjects (json_extract(data, '$.ask')) where kind = 'Task' and json_extract(data, '$.needs.node') = 'work';
-create index if not exists subjects_merged on subjects (json_extract(data, '$.active')) where kind = 'Change' and json_extract(data, '$.status') = 'merged';
-create index if not exists subjects_done_post on subjects (json_extract(data, '$.at')) where kind = 'Post' and json_extract(data, '$.done') = 1;
-create index if not exists subjects_ask_source on subjects (json_extract(data, '$.source')) where kind = 'Ask';
-create index if not exists subjects_ask_parent on subjects (json_extract(data, '$.parent')) where kind = 'Ask' and json_extract(data, '$.parent') is not null;
-create index if not exists subjects_ask_prio on subjects (id) where kind = 'Ask' and json_extract(data, '$.priorities."~t"[0]') is not null;
-create index if not exists subjects_change_num on subjects (json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change';
-create index if not exists subjects_produced on subjects (json_extract(data, '$.run')) where kind in ('Record', 'Change') and json_extract(data, '$.run') is not null;
-create index if not exists subjects_post_to on subjects (json_extract(data, '$.to')) where kind = 'Post' and json_extract(data, '$.to') is not null;
+create index if not exists subjects_lane on subjects (json_extract(data, '$.lane'), kind) where json_valid(data) and json_extract(data, '$.lane') is not null;
+create index if not exists subjects_ask on subjects (json_extract(data, '$.ask'), kind) where json_valid(data) and json_extract(data, '$.ask') is not null;
+create index if not exists subjects_about on subjects (json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
+create index if not exists subjects_run_finished on subjects (json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
+create index if not exists subjects_work on subjects (json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
+create index if not exists subjects_merged on subjects (json_extract(data, '$.active')) where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged';
+create index if not exists subjects_done_post on subjects (json_extract(data, '$.at')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1;
+create index if not exists subjects_ask_source on subjects (json_extract(data, '$.source')) where kind = 'Ask' and json_valid(data);
+create index if not exists subjects_ask_parent on subjects (json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
+create index if not exists subjects_ask_prio on subjects (id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
+create index if not exists subjects_change_num on subjects (json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
+create index if not exists subjects_produced on subjects (json_extract(data, '$.run')) where kind in ('Record', 'Change') and json_valid(data) and json_extract(data, '$.run') is not null;
+create index if not exists subjects_post_to on subjects (json_extract(data, '$.to')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.to') is not null;
 create table if not exists state (key text primary key, value text not null);
 create table if not exists inbox (id integer primary key, kind text not null,
     subject text not null, data text not null, frame text unique);
@@ -216,9 +216,9 @@ class Log:
 
     def open_subjects(self, kinds_filter: Sequence[str] = ()) -> dict[str, Subject]:
         if kinds_filter:
-            q = f"select id, kind, data from subjects where json_extract(data, '$.wait') is not null and kind in ({','.join('?' * len(kinds_filter))}) order by rowid"
+            q = f"select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null and kind in ({','.join('?' * len(kinds_filter))}) order by rowid"
             return self.decode_rows(self.db.execute(q, kinds_filter))
-        return self.decode_rows(self.db.execute("select id, kind, data from subjects where json_extract(data, '$.wait') is not null order by rowid"))
+        return self.decode_rows(self.db.execute("select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.wait') is not null order by rowid"))
 
     def by_kind(self, *kinds_filter: str) -> dict[str, Subject]:
         if not kinds_filter:
@@ -231,55 +231,55 @@ class Log:
         if not vals:
             return {}
         kf = f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else ""
-        nn = f" and json_extract(data, '$.{field}') is not null" if field in ("parent", "to", "run") else ""
+        nn = f" and json_extract(data, '$.{field}') is not null" if field != "source" else ""
         for off in range(0, len(vals), 400):
             chunk = vals[off : off + 400]
-            q = f"select id, kind, data from subjects where json_extract(data, '$.{field}') in ({','.join('?' * len(chunk))}){kf}{nn} order by rowid"
+            q = f"select id, kind, data from subjects where json_valid(data){nn} and json_extract(data, '$.{field}') in ({','.join('?' * len(chunk))}){kf} order by rowid"
             rows.extend(self.db.execute(q, (*chunk, *kinds_filter)))
         return self.decode_rows(rows)
 
     def runs_finished(self, start: float, end: float | None = None) -> dict[str, Subject]:
         if end is None:
-            q = "select id, kind, data from subjects where kind = 'Run' and json_extract(data, '$.finished') >= ? order by rowid"
+            q = "select id, kind, data from subjects where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ? order by rowid"
             return self.decode_rows(self.db.execute(q, (start,)))
-        q = "select id, kind, data from subjects where kind = 'Run' and json_extract(data, '$.finished') >= ? and json_extract(data, '$.finished') < ? order by rowid"
+        q = "select id, kind, data from subjects where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ? and json_extract(data, '$.finished') < ? order by rowid"
         return self.decode_rows(self.db.execute(q, (start, end)))
 
     def drive_work_rows(self) -> dict[str, Subject]:
-        q = "select id, kind, data from subjects where kind = 'Task' and json_extract(data, '$.needs.node') = 'work' group by json_extract(data, '$.ask')"
+        q = "select id, kind, data from subjects where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' group by json_extract(data, '$.ask')"
         return self.decode_rows(self.db.execute(q))
 
     def merged_changes(self, start: float, end: float) -> dict[str, Subject]:
-        q = "select id, kind, data from subjects where kind = 'Change' and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ? order by rowid"
+        q = "select id, kind, data from subjects where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ? order by rowid"
         return self.decode_rows(self.db.execute(q, (start, end)))
 
     def done_posts(self, start: float, end: float) -> dict[str, Subject]:
-        q = "select id, kind, data from subjects where kind = 'Post' and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ? order by rowid"
+        q = "select id, kind, data from subjects where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ? order by rowid"
         return self.decode_rows(self.db.execute(q, (start, end)))
 
     def changes_by_num(self, pairs: Iterable[tuple[str, int]]) -> dict[str, Subject]:
         rows: list[tuple[str, str, str]] = []
-        q = "select id, kind, data from subjects where kind = 'Change' and json_extract(data, '$.repo') = ? and json_extract(data, '$.number') = ? order by rowid"
+        q = "select id, kind, data from subjects where kind = 'Change' and json_valid(data) and json_extract(data, '$.repo') = ? and json_extract(data, '$.number') = ? order by rowid"
         for repo, num in dict.fromkeys(pairs):
             rows.extend(self.db.execute(q, (repo, num)))
         return self.decode_rows(rows)
 
     def change_repos(self) -> list[str]:
-        return [r[0] for r in self.db.execute("select distinct json_extract(data, '$.repo') from subjects where kind = 'Change' order by 1") if r[0]]
+        return [r[0] for r in self.db.execute("select distinct json_extract(data, '$.repo') from subjects where kind = 'Change' and json_valid(data) order by 1") if r[0]]
 
     def prioritized_asks(self) -> dict[str, Subject]:
-        q = "select id, kind, data from subjects where kind = 'Ask' and json_extract(data, '$.priorities.\"~t\"[0]') is not null order by rowid"
+        q = "select id, kind, data from subjects where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities.\"~t\"[0]') is not null order by rowid"
         return self.decode_rows(self.db.execute(q))
 
     def has_non_meta_ref(self, ask_id: str) -> dict[str, Subject]:
         for field in ("ask", "about"):
-            q = f"select id, kind, data from subjects where json_extract(data, '$.{field}') = ? and kind not in ('Ask', 'Run', 'Defect') limit 1"
+            q = f"select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.{field}') is not null and json_extract(data, '$.{field}') = ? and kind not in ('Ask', 'Run', 'Defect') limit 1"
             if row := self.db.execute(q, (ask_id,)).fetchone():
                 return self.decode_rows((row,))
         return {}
 
     def latest_owner_run(self, lane_id: str, asked: Collection[str]) -> dict[str, Subject]:
-        q = "select id, kind, data from subjects where json_extract(data, '$.about') = ? and kind = 'Run' order by rowid desc"
+        q = "select id, kind, data from subjects where json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? and kind = 'Run' order by rowid desc"
         for sid, k, d in self.db.execute(q, (lane_id,)):
             raw = json.loads(d)
             asks = raw.get("asks")

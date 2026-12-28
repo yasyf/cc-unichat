@@ -199,7 +199,11 @@ class Daemon:
         return await asyncio.to_thread(fold)
 
     def finish(self, state: State) -> None:
-        self.state, self.ready = state, True
+        before, self.state, self.ready = self.state, state, True
+        if state.subjects and (before.subjects or state.seq != self.log.saved_seq()):
+            self.log.db.execute("begin immediate")
+            with self.log.db:
+                self.log.persist(before, state, {}, full=not before.subjects)
 
     def submit(
         self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
