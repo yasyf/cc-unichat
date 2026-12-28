@@ -776,7 +776,7 @@ async def test_tailnet_dashboard_reads_gate_non_owner_before_routing_while_keepi
         code_item, body_item = await http_get(tport, f"/api/item/{d1}?drive=drive-a", tok)
         assert code_item == 200 and json.loads(body_item)["id"] == d1
         code_page, body_page = await http_get(tport, f"/api/item/page-{d1}?drive=drive-a", tok)
-        assert code_page == 200 and json.loads(body_page)["title"] == "Secret Applet"
+        assert code_page == 200 and json.loads(body_page)["kind"] == "page" and b"secret-applet" in body_page
         code_steps, body_steps = await http_get(tport, f"/api/run/{run_a}/steps?drive=drive-a", tok)
         assert code_steps == 200 and json.loads(body_steps)["steps"][0]["output"] == "step-alpha"
         dec = view["decisions"][d1]

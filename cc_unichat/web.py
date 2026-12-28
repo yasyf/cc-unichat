@@ -710,11 +710,11 @@ class Web:
             qs, signed = parse_qs(query, keep_blank_values=True), secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             qdrive, same = qs.get("drive", [None])[0], bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
-            ready = all(d.ready for d in self.daemon.daemons.values()) if isinstance(self.daemon, Drives) else self.daemon.ready
             who = None if local or worker or not self.owner else await self._whois(writer)
             denied = not local and not worker and not (isinstance(p := (who or {}).get("UserProfile"), Mapping) and p.get("LoginName") == self.owner)
             if worker and path == "/box" and not isinstance(self.daemon, Drives):
                 await self.daemon.wait_ready()
+            ready = all(d.ready for d in self.daemon.daemons.values()) if isinstance(self.daemon, Drives) else self.daemon.ready
             dm, err = self._dm(qdrive) if not denied and method == "GET" and (path in ("/stream", "/history") or api) else (self.daemon, b"")
             if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu", "/box") or api)):
                 if not denied and path == "/stream":
