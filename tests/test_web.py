@@ -31073,6 +31073,16 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 devtools, session, f"Boolean(document.querySelector({json.dumps(sel)})?.open)", f"{label}-open"
             )
 
+        async def wait_applet(dec_id: str, label: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(dec_id)}"
+                " && document.querySelector('iframe.applet-frame')?.style?.height === '680px'"
+                " && !document.querySelector('.ds-state-refresh')",
+                label,
+            )
+
         for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
             fx = fixtures[name]
             is_mobile = mobile
@@ -31090,13 +31100,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_ans']}&applet=/test/lantern-applet.html"
             )
             await open_url(bare_ans_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_ans_a'])}"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-1a-init",
-            )
+            await wait_applet(fx["dec_ans_a"], f"{name}-1a-init")
             await open_details(".preview-original", f"{name}-1a-orig")
             ans_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["ans_page"]}"]'
             await press(f"document.querySelector({json.dumps(ans_link)})", f"{name}-1a-classic")
@@ -31152,13 +31156,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
             # 1b. Bare queue A applet -> classic page -> A withdrawn -> Back shows withdrawn A, never B.
             bare_wd_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_wd']}&applet=/test/lantern-applet.html"
             await open_url(bare_wd_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_wd_a'])}"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-1b-init",
-            )
+            await wait_applet(fx["dec_wd_a"], f"{name}-1b-init")
             await open_details(".preview-original", f"{name}-1b-orig")
             wd_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["wd_page"]}"]'
             await press(f"document.querySelector({json.dumps(wd_link)})", f"{name}-1b-classic")
@@ -31196,13 +31194,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 f"#/queue/{fx['dec_chg']}?drive={fx['d_chg']}&applet=/test/lantern-applet.html"
             )
             await open_url(chg_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_chg'])}"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-2-init",
-            )
+            await wait_applet(fx["dec_chg"], f"{name}-2-init")
             await press("document.querySelector('[data-preview-mode=\"practice\"]')", f"{name}-2-practice")
             await _cdp_poll(
                 devtools,
@@ -31261,14 +31253,7 @@ async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
                 f"document.querySelector('.preview-original-body a.ds-evidence-link[href={json.dumps(other_href)}]')"
             )
             await open_url(six_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_six'])}"
-                " && document.querySelector('iframe.applet-frame')?.style?.height === '680px'"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-3-init",
-            )
+            await wait_applet(fx["dec_six"], f"{name}-3-init")
             await open_details(".preview-option-drawer", f"{name}-3-drawer")
             await open_details(".preview-original", f"{name}-3-orig")
             await press(lead_sel, f"{name}-3-lead")
@@ -31785,6 +31770,16 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 devtools, session, f"Boolean(document.querySelector({json.dumps(sel)})?.open)", f"{label}-open"
             )
 
+        async def wait_applet(dec_id: str, label: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(dec_id)}"
+                " && document.querySelector('iframe.applet-frame')?.style?.height === '460px'"
+                " && !document.querySelector('.ds-state-refresh')",
+                label,
+            )
+
         async def set_ask_draft(dec_id: str, text: str, label: str) -> None:
             if not await devtools.evaluate("Boolean(document.querySelector('#ds-ask-input'))", session):
                 await press(f"document.querySelector('[data-toggle-ask=\"{dec_id}\"]')", f"{label}-open")
@@ -31821,14 +31816,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_retry']}&applet=/test/observatory-applet.html"
             )
             await open_url(bare_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                "document.querySelector('iframe.applet-frame')?.dataset?.appletFrame"
-                f" === {json.dumps(fx['dec_retry_a'])}"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-1-init",
-            )
+            await wait_applet(fx["dec_retry_a"], f"{name}-1-init")
             await open_details(".preview-original", f"{name}-1-orig")
             retry_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["retry_page"]}"]'
             await press(f"document.querySelector({json.dumps(retry_link)})", f"{name}-1-classic")
@@ -32349,13 +32337,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 f"?drive={fx['d_inv']}&applet=/test/observatory-applet.html"
             )
             await open_url(inv_app_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_inv'])}"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-4b-init",
-            )
+            await wait_applet(fx["dec_inv"], f"{name}-4b-init")
             await devtools.evaluate(
                 f"""(() => {{
                   const btn = document.querySelector('[data-answer="{fx["dec_inv"]}"][data-value="Anchor south"]');
@@ -32557,13 +32539,7 @@ async def test_drive_shell_back_retry_sent_draft_and_option_invalidation(
                 f"?drive={fx['d_big']}&applet=/test/observatory-applet.html"
             )
             await open_url(big_app_url)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_big'])}"
-                " && !document.querySelector('.ds-state-refresh')",
-                f"{name}-5b-init",
-            )
+            await wait_applet(fx["dec_big"], f"{name}-5b-init")
             await open_details(".preview-option-drawer", f"{name}-5b-drawer")
             await devtools.evaluate(
                 """(() => {
