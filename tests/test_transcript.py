@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import stat
 from pathlib import Path
 from typing import Any
 
@@ -190,9 +189,8 @@ async def test_transcript_http_and_unix_socket_auth_and_drive_isolation(
     monkeypatch.setattr(web, "run", fake_whois)
     local_srv = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     tailnet_srv = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
-    shared_sock, owner_sock = tmp_path / "shared.sock", tmp_path / "owner.sock"
-    shared_unix = await drives.listen(shared_sock)
-    owner_unix = await drives.listen(owner_sock, owner=True)
+    sock = tmp_path / "ccu.sock"
+    unix_srv = await drives.listen(sock)
     lport, tport = local_srv.sockets[0].getsockname()[1], tailnet_srv.sockets[0].getsockname()[1]
     try:
         da, db = drives.open("drive-a"), drives.open("drive-b")
@@ -213,6 +211,7 @@ async def test_transcript_http_and_unix_socket_auth_and_drive_isolation(
         run_b = next(r.id for r in db.state.live(Run) if r.about == db_task)
         while pending := [t for t in (*da.running, *db.running) if not t.done()]:
             await asyncio.gather(*pending)
+        da.submit("run.alive", run_a, {"progress": "building alpha"})
 
         tok = {"X-CCU-Token": channel.token}
         # Authorization checks: unauthenticated, bad token, and non-owner tailnet peer are all 403.
@@ -237,24 +236,36 @@ async def test_transcript_http_and_unix_socket_auth_and_drive_isolation(
         assert http_payload["entries"][0]["text"] == f"reply from {run_a} …"
         assert f"HIDDEN_{run_a}" not in body_ok.decode()
 
-        # Existing shared Unix socket refuses transcript (cannot distinguish owner from local workers).
-        shared_reply = await unix_rpc(shared_sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0})
-        assert "refused" in shared_reply
+        # Remote /ccu worker path refuses both transcript and workers.
+        assert "refused" in await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0}, local=False)
+        assert "refused" in await drives.respond({"drive": "drive-a", "kind": "workers", "subject": ""}, local=False)
 
-        # Remote /ccu worker path also refuses transcript.
-        assert "refused" in await drives.respond({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0}, local=False, owner=False)
+        # Normal local Unix socket serves scoped transcript and open workers list with strict drive isolation.
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0}) == http_payload
+        tx_b = await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": run_b, "after": 0})
+        assert tx_b["entries"][0]["text"] == f"reply from {run_b} …"
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_b, "after": 0}) == {"unknown": run_b}
+        assert await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": run_a, "after": 0}) == {"unknown": run_a}
+        assert "refused" in await unix_rpc(sock, {"kind": "transcript", "subject": run_a, "after": 0})
+        assert "refused" in await unix_rpc(sock, {"drive": "missing", "kind": "transcript", "subject": run_a, "after": 0})
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": -1})
 
-        # Dedicated owner-only Unix socket returns the exact same redacted contract, with drive isolation and no worker access.
-        assert stat.S_IMODE(owner_sock.stat().st_mode) == 0o600
-        owner_reply = await unix_rpc(owner_sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0})
-        assert owner_reply == http_payload
-        assert await unix_rpc(owner_sock, {"drive": "drive-a", "kind": "transcript", "subject": run_b, "after": 0}) == {"unknown": run_b}
-        assert "refused" in await unix_rpc(owner_sock, {"kind": "transcript", "subject": run_a, "after": 0})
-        assert "refused" in await unix_rpc(owner_sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": -1})
-        assert "refused" in await unix_rpc(owner_sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": 0, "data": {"run": run_a}})
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": ""}) == {
+            "workers": [
+                {"run": run_a, "role": "builder", "lane": "lane-a", "about": da_task, "progress": "building alpha"},
+                {"run": coord_a, "role": "owner", "lane": "lane-a", "about": "lane-a", "progress": None},
+            ]
+        }
+        assert await unix_rpc(sock, {"drive": "drive-b", "kind": "workers", "subject": ""}) == {
+            "workers": [{"run": run_b, "role": "builder", "lane": "lane-b", "about": db_task, "progress": None}]
+        }
+        assert "refused" in await unix_rpc(sock, {"kind": "workers", "subject": ""})
+        assert "refused" in await unix_rpc(sock, {"drive": "missing", "kind": "workers", "subject": ""})
+        db.submit("run.ended", run_b, {"outcome": "ok"})
+        wb_after = await unix_rpc(sock, {"drive": "drive-b", "kind": "workers", "subject": ""})
+        assert run_b not in {w["run"] for w in wb_after["workers"]}
     finally:
-        shared_unix.close()
-        owner_unix.close()
+        unix_srv.close()
         local_srv.close()
         tailnet_srv.close()
         for d in drives.daemons.values():
