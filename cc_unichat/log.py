@@ -856,6 +856,7 @@ def carry(
     """Transfer a legacy log into drive-scoped stores via an explicit lane -> main-ask mapping (one lane, one drive)."""
     from . import spend
     from .changes import Change
+    from .intake import REDELIVERY, Follower, Heard, Transport
 
     if not archive:
         raise StateError("archive name must be non-empty")
@@ -968,7 +969,7 @@ def carry(
 
     kept, homes, home_why = list[tuple[str, str, str, str]](), dict[str, str](), dict[str, str]()
     for s in state.subjects.values():
-        if s is budget_sub or isinstance(s, Ruling):
+        if s is budget_sub or isinstance(s, Ruling | Follower | Heard):
             continue
         if isinstance(s, Lane):
             homes[s.id] = lane_drive.get(s.id, archive)
@@ -1040,6 +1041,9 @@ def carry(
         if m := CREATED.match(id):
             (made_judge if isinstance(s, Run) and s.role == "judge" else made).setdefault(int(m[1]), []).append(id)
 
+    by_mail = {f"cci:{a.mail}": a for a in state.of(Ask) if a.mail}
+    mail_drive = {sid: d for sid, a in by_mail.items() if a.open and (d := homes.get(a.id)) in active_set}
+
     def event_drive(seq: int, kind: str, subject: str, data: Mapping[str, Any]) -> tuple[str, str]:
         if (lbl := f"event {seq}") in assign_map:
             return assign_map[lbl], ""
@@ -1048,6 +1052,8 @@ def carry(
             if len(ts) == 1:
                 return ts[0], ""
             return archive, f"multi-lane: {' '.join(ts)}" if ts else home_why.get(rid, "unowned")
+        if kind == "cci.record" and subject in mail_drive:
+            return mail_drive[subject], ""
         if kind in ("budget.configured", "daemon.started", "host.woke") or kind.startswith(("transport.", "cci.")):
             return archive, "global"
         if created := made.get(seq) or made_judge.get(seq) or ():
@@ -1067,7 +1073,7 @@ def carry(
 
     if at is None:
         ev_max = legacy.db.execute("select max(at) from events").fetchone()[0]
-        times = (ev_max, *(t for r in state.of(Run) for t in (r.finished, r.started)))
+        times = (ev_max, *(t for r in state.of(Run) for t in (r.finished, r.started)), *(h.at for h in state.of(Heard)))
         at = max((t for t in times if t is not None), default=0.0)
 
     legacy_usd, archive_usd, by_drive_usd = Decimal("0"), Decimal("0"), dict.fromkeys(active_drives, Decimal("0"))
@@ -1225,31 +1231,96 @@ def carry(
             budget_sub, wait=None, ceilings={"0": 0.0, "1": 0.0, "2": 0.0}, drive=0.0, meta_base=0.0
         )
 
+    listener_outbox: list[tuple[str, str, str, str]] = []
+    transport_targets: tuple[str, ...] = ()
+    ctx_drives = tuple(d for d in active_drives if any(ln.context for ln in drive_states[d].of(Lane)))
+    for s in sorted(state.of(Follower), key=lambda x: x.id):
+        att, is_tr = max(1, s.attempt), isinstance(s, Transport)
+        if s.id in assign_map:
+            targets = () if (t := assign_map[s.id]) == archive else (t,)
+        elif is_tr or (s.id not in by_mail and not s.id.startswith("cci:ccu-") and s.id != "cci:context"):
+            targets = active_drives
+        else:
+            targets = ctx_drives if s.id == "cci:context" else (d,) if (d := mail_drive.get(s.id)) else ()
+        if is_tr:
+            transport_targets = targets
+        if not targets:
+            why_l = "explicitly archived" if s.id in assign_map else "closed mail" if s.id in by_mail else "unowned"
+            arch_subs[s.id] = s
+            kept.append((archive, s.id, why_l, raw.get(s.id) or row(s)[2]))
+            continue
+        for d in targets:
+            cur = s.cursor
+            if s.id in by_mail and (a := drive_states[d].subjects.get(by_mail[s.id].id)) is not None:
+                cur = max(cur, a.mail_cursor)
+                if a.mail_cursor < cur:
+                    drive_states[d] = drive_states[d].put(dataclasses.replace(a, mail_cursor=cur))
+            sub: Subject = (
+                Transport(id=s.id, wait=None, attempt=att, tries=0, up=None)
+                if is_tr
+                else Follower(id=s.id, wait=None, attempt=att, tries=0, up=None, cursor=cur)
+            )
+            eff = ("subscribe", {"attempt": att}) if is_tr else (
+                "cci.follow",
+                {"drive": s.id.removeprefix("cci:"), "attempt": att},
+            )
+            drive_states[d] = drive_states[d].put(sub)
+            listener_outbox.append((d, f"carry:{d}:{s.id}", eff[0], json.dumps(eff[1])))
+
     sent_by: dict[str, Sent] = {d: {} for d in (*active_drives, archive)}
     for a, pair in legacy.sent().items():
         sent_by[homes.get(a, assign_map.get(f"sent:{a}", archive))][a] = pair
 
-    event_dest: dict[int, str] = {}
+    chan_drive = {ln.channel: lane_drive[ln.id] for ln in state.of(Lane) if ln.id in lane_drive and ln.channel}
+    event_dest, frame_drive = dict[int, str](), dict[str, str]()
     store.db.execute("begin immediate")
     with store.db:
         ev_sql = "select seq, at, kind, subject, data from events order by seq"
         search_rows: list[tuple[int, str, str]] = []
         for seq, ev_at, kind, subject, data in legacy.db.execute(ev_sql):
-            dest, why_e = event_drive(seq, kind, subject, json.loads(data))
+            ev_data = json.loads(data)
+            dest, why_e = event_drive(seq, kind, subject, ev_data)
             event_dest[seq] = dest
+            if isinstance(fid := ev_data.get("frame"), str):
+                f_dest = dest if dest in active_set else chan_drive.get(ev_data.get("channel") or "", archive)
+                if f_dest in active_set or fid not in frame_drive:
+                    frame_drive[fid] = f_dest
             if dest == archive and why_e:
                 kept.append((archive, f"event {seq}", why_e, data))
             store.db.execute("insert into events values(?,?,?,?,?,?)", (seq, dest, ev_at, kind, subject, data))
             search_rows.append((seq, f"\x1f{dest}\x1f", data))
         if search_rows:
             store.db.executemany(INDEX, search_rows)
+        for h in sorted(state.of(Heard), key=lambda x: x.id):
+            fid, stale = h.id.removeprefix("heard:"), h.at < at - REDELIVERY
+            if h.id in assign_map:
+                targets = () if (t := assign_map[h.id]) == archive else (t,)
+            elif stale:
+                targets = ()
+            elif fid in frame_drive:
+                targets = (d,) if (d := frame_drive[fid]) in active_set else ()
+            else:
+                targets = transport_targets
+            if not targets:
+                why_h = "explicitly archived" if h.id in assign_map else "stale heard" if stale else "closed history"
+                arch_subs[h.id] = h
+                kept.append((archive, h.id, why_h, raw.get(h.id) or row(h)[2]))
+            else:
+                for d in targets:
+                    drive_states[d] = drive_states[d].put(h)
+        skip_out = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
         for id, kind, data in legacy.db.execute("select id, kind, data from outbox order by rowid"):
+            if kind in skip_out:
+                kept.append((archive, f"outbox {id}", "archived outbox", data))
+                continue
             active = resolve_refs(json.loads(data).get(f) for f in OWNING) - {archive}
             dest = next(iter(active)) if len(active) == 1 else event_dest.get(int(id.split(".")[0]), archive)
             if dest == archive:
                 kept.append((archive, f"outbox {id}", "archived outbox", data))
             else:
                 store.db.execute("insert into outbox values(?,?,?,?)", (dest, id, kind, data))
+        if listener_outbox:
+            store.db.executemany("insert into outbox values(?,?,?,?)", listener_outbox)
         for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
             active = (resolve_id(subject) | resolve_refs(json.loads(data).get(f) for f in OWNING)) - {archive}
             if len(active) == 1:

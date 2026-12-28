@@ -386,6 +386,8 @@ def put(state: State, event: Event) -> Result:
         if seq <= stream.cursor:
             return state, []
         state = state.put(replace(stream, cursor=seq))
+        if event.subject and event.subject not in state.subjects:
+            return state, []
     items = resolve_put(state, event.subject, event.data, event.seq)
     day, first, files, records = datetime.fromtimestamp(event.at, UTC).date().isoformat(), items[0], [], []
     for p in items:

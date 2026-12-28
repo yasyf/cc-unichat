@@ -16,10 +16,11 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from ccu import ro
-from cc_unichat import log, meta, spend, web
+from cc_unichat import cci, intake, log, meta, spend, web
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
+from cc_unichat.intake import Follower, Heard, Transport
 from cc_unichat.log import Log, StateError
-from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, scoped
 from tests.cases import QUESTION
 from tests.test_reduce import Story
@@ -633,3 +634,366 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
             for t in list(d.running):
                 t.cancel()
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_carry_transfers_committed_listener_checkpoints_and_resumes_handoff_items_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at = 20_000.0
+    lane_a = Lane(
+        id="lane-a", wait=OWNER, channel="C1", asks=frozenset({"ask-10"}), context="o/docs:context/a", indexed="init0"
+    )
+    lane_b = Lane(id="lane-b", wait=OWNER, channel="C2", asks=frozenset({"ask-20"}))
+    lane_c = Lane(id="lane-c", wait=OWNER, channel="C3", asks=frozenset({"ask-30"}))
+    lane_old = Lane(id="lane-closed", wait=None, channel="C9")
+    ask10 = Ask(
+        id="ask-10", wait=OWNER, words="Alpha", source="C1/10.0", lane="lane-a",
+        mail="ccu-ask-10", operator="operator", mail_cursor=4,
+    )
+    ask20 = Ask(
+        id="ask-20", wait=OWNER, words="Beta", source="C2/20.0", lane="lane-b",
+        mail="ccu-ask-20", operator="operator", mail_cursor=2,
+    )
+    ask30 = Ask(
+        id="ask-30", wait=OWNER, words="Gamma", source="C3/30.0", lane="lane-c",
+        mail="ccu-ask-30", operator="operator", mail_cursor=0,
+    )
+    ask99 = Ask(
+        id="ask-99", wait=None, words="Closed", source="C9/99.0", lane="lane-closed",
+        mail="ccu-ask-99", operator="operator", mail_cursor=9,
+    )
+    dec10 = Decision(id="dec-10", wait=OWNER, ask="ask-10", lane="lane-a", doc=QUESTION)
+    dec20 = Decision(id="dec-20", wait=OWNER, ask="ask-20", lane="lane-b", doc=QUESTION)
+
+    legacy_path = tmp_path / "legacy.db"
+    legacy = Log(legacy_path)
+    base = State().put(
+        lane_a, lane_b, lane_c, lane_old, ask10, ask20, ask30, ask99, dec10, dec20,
+        Follower(id="cci:ccu", wait=None, attempt=2, up=at - 20.0, cursor=10),
+        Follower(id="cci:ccu-ask-10", wait=None, attempt=1, up=at - 20.0, cursor=5),
+        Follower(id="cci:ccu-ask-20", wait=None, attempt=1, up=at - 20.0, cursor=2),
+        Follower(id="cci:ccu-ask-99", wait=None, attempt=1, up=at - 20.0, cursor=9),
+        Follower(id="cci:context", wait=None, attempt=1, up=at - 20.0, cursor=3),
+        Transport(id="transport", wait=None, attempt=3, up=at - 20.0),
+        Heard(id="heard:f-a-old", wait=None, kind="owner.said", at=at - 10.0),
+        Heard(id="heard:f-arch", wait=None, kind="owner.said", at=at - 10.0),
+        Heard(id="heard:f-stale", wait=None, kind="owner.said", at=1.0),
+    )
+    legacy.persist(State(), base, {}, full=True)
+    link_a = "https://acme.slack.com/archives/C1/p1"
+    link_arch = "https://acme.slack.com/archives/C9/p9"
+    legacy.db.executemany(
+        "insert into events values(?,?,?,?,?)",
+        [
+            (101, at - 10.0, "owner.said", link_a, json.dumps({"frame": "f-a-old", "channel": "C1", "text": "old a"})),
+            (102, at - 10.0, "owner.said", link_arch, json.dumps({"frame": "f-arch", "channel": "C9", "text": "arch"})),
+            (103, at - 10.0, "cci.record", "cci:ccu-ask-10", json.dumps({"seq": 5, "lane": "lane-a", "to": ["op"]})),
+        ],
+    )
+    legacy.db.execute("insert into state values('seq', '103') on conflict(key) do update set value='103'")
+    # Legacy global outbox entries must be replaced by per-drive carried listeners, never leaked across drives.
+    legacy.db.executemany(
+        "insert into outbox values(?,?,?)",
+        [
+            ("101.0", "hear", json.dumps({"channels": ["C1", "C2", "C3"]})),
+            ("101.1", "cci.reads", json.dumps({"lanes": ["lane-a@ccu", "lane-b@ccu", "lane-c@ccu"]})),
+            ("101.2", "cci.follow", json.dumps({"drive": "ccu-ask-10", "attempt": 1})),
+            ("101.3", "subscribe", json.dumps({"attempt": 3})),
+        ],
+    )
+    legacy.db.close()
+
+    drives_db = tmp_path / "drives.db"
+    store = log.DriveLog(drives_db)
+    log.carry(
+        Log(legacy_path, readonly=True),
+        store,
+        {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"},
+        paused={"ask-20"},
+        at=at,
+    )
+    # Checkpoints go to exact consumers; private mail never broadcast; new mailbox not advanced; closed/stale archived.
+    sa, sb, sc, sarch = (store.load(d) for d in ("ask-10", "ask-20", "ask-30", "archive"))
+    assert sa["cci:ccu"].cursor == 10 and sa["cci:ccu-ask-10"].cursor == 5 and sa["ask-10"].mail_cursor == 5
+    assert sa["cci:context"].cursor == 3 and "transport" in sa.subjects and "heard:f-a-old" in sa.subjects
+    a_forbid = {"cci:ccu-ask-20", "cci:ccu-ask-30", "cci:ccu-ask-99", "heard:f-arch", "heard:f-stale"}
+    assert not (a_forbid & set(sa.subjects))
+    assert sb["cci:ccu"].cursor == 10 and sb["cci:ccu-ask-20"].cursor == 2 and sb["ask-20"].mail_cursor == 2
+    assert not ({"cci:ccu-ask-10", "cci:ccu-ask-99", "cci:context", "heard:f-a-old"} & set(sb.subjects))
+    assert sc["cci:ccu"].cursor == 10 and sc["ask-30"].mail_cursor == 0 and "cci:ccu-ask-30" not in sc.subjects
+    assert not ({"cci:ccu-ask-10", "cci:ccu-ask-20", "cci:ccu-ask-99", "cci:context"} & set(sc.subjects))
+    assert {"cci:ccu-ask-99", "heard:f-arch", "heard:f-stale"} <= set(sarch.subjects)
+    assert [e.seq for e in store.events("ask-10") if e.kind == "cci.record"] == [103]
+    store.db.close()
+
+    # Synthetic items arriving during handoff alongside already-committed items (to prove since= and dedupe).
+    ctx_body = "---\nkind: observation\nstatus: open\n---\n# Handoff note\n"
+
+    def mail_rec(drv: str, seq: int, ln: str, text: str) -> dict[str, Any]:
+        return {"drive": drv, "seq": seq, "kind": "report", "lane": ln, "text": text, "to": ["operator"]}
+
+    cci_streams: dict[str, list[dict[str, Any]]] = {
+        "ccu": [
+            {"drive": "ccu", "seq": 10, "kind": "note", "lane": "operator", "text": "old ccu", "to": ["lane-a@ccu"]},
+            {"drive": "ccu", "seq": 11, "kind": "note", "lane": "operator", "text": "handoff a", "to": ["lane-a@ccu"]},
+            {"drive": "ccu", "seq": 12, "kind": "note", "lane": "operator", "text": "handoff b", "to": ["lane-b@ccu"]},
+        ],
+        "ccu-ask-10": [mail_rec("ccu-ask-10", 5, "lane-a", "old a"), mail_rec("ccu-ask-10", 6, "lane-a", "handoff a")],
+        "ccu-ask-20": [mail_rec("ccu-ask-20", 2, "lane-b", "old b"), mail_rec("ccu-ask-20", 3, "lane-b", "handoff b")],
+        "ccu-ask-30": [mail_rec("ccu-ask-30", 1, "lane-c", "unseen c mail")],
+        "context": [
+            {"drive": "context", "kind": "ccu.context", "seq": 3, "lane": "lane-a", "body": {"text": ctx_body}},
+            {"drive": "context", "kind": "ccu.context", "seq": 4, "lane": "lane-a", "body": {"text": ctx_body}},
+        ],
+    }
+    stop_streams = asyncio.Event()
+    close_after_feed = False
+    cci_reqs: list[tuple[str, str | None]] = []
+
+    async def cci_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].decode()
+            query = line.split(" ", 2)[1].partition("?")[2]
+            params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+            drv, since = params["drive"], params.get("since")
+            cci_reqs.append((drv, since))
+            writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            for rec in cci_streams.get(drv, ()):
+                writer.write(f"data: {json.dumps(rec)}\n".encode())
+            await writer.drain()
+            if not close_after_feed:
+                await stop_streams.wait()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    cci_server = await asyncio.start_server(cci_handler, "127.0.0.1", 0)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", cci_server.sockets[0].getsockname()[1]))
+
+    def tap_fr(fid: str, ch: str, dec: str, val: str) -> dict[str, Any]:
+        return {
+            "id": fid, "kind": "tap", "user": "U1", "channel": ch, "ts": "2.0",
+            "link": f"{ch}/2.0", "action_id": f"ccu:{dec}:0", "value": val,
+        }
+
+    old_msg = {"id": "f-a-old", "kind": "message", "user": "U1", "channel": "C1", "ts": "1.0", "link": link_a}
+    transport_frames: dict[str, list[dict[str, Any]]] = {
+        "ask-10": [old_msg, tap_fr("f-a-new", "C1", "dec-10", "Merge")],
+        "ask-20": [tap_fr("f-b-new", "C2", "dec-20", "Hold")],
+        "ask-30": [],
+    }
+    transport_acks: dict[str, list[str]] = {d: [] for d in transport_frames}
+    transport_connected: dict[str, int] = dict.fromkeys(transport_frames, 0)
+    transport_servers: list[asyncio.Server] = []
+    socks = {d: tmp_path / f"{d}.sock" for d in transport_frames}
+
+    def make_slack(dr: str) -> Any:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                assert json.loads(await reader.readline()) == {"op": "subscribe"}
+                transport_connected[dr] += 1
+                writer.write(b'{"ok":true}\n')
+                await writer.drain()
+                for fr in list(transport_frames[dr]):
+                    if fr["id"] in transport_acks[dr]:
+                        continue
+                    writer.write(json.dumps(fr).encode() + b"\n")
+                    await writer.drain()
+                    ack = json.loads(await reader.readline())["ack"]
+                    transport_acks[dr].append(ack)
+                await stop_streams.wait()
+            except (ConnectionError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                writer.close()
+
+        return handle
+
+    for dr, sock in socks.items():
+        transport_servers.append(await asyncio.start_unix_server(make_slack(dr), sock))
+
+    async def run_drives(
+        clock_at: float,
+    ) -> tuple[log.DriveLog, Drives, dict[str, list[Any]], dict[str, asyncio.Event]]:
+        reopened = log.DriveLog(drives_db)
+        events_log: dict[str, list[Any]] = {"starts": [], "reads": [], "hears": [], "ctx": []}
+        ready = {d: asyncio.Event() for d in ("ask-10", "ask-20", "ask-30")}
+
+        async def noop(*_: Any) -> None:
+            return None
+
+        drives = Drives(reopened, {}, now=lambda: clock_at)
+
+        def check_done(dr: str, st: State) -> None:
+            if dr == "ask-10":
+                if (
+                    st["cci:ccu"].cursor == 12
+                    and st["cci:ccu-ask-10"].cursor == 6
+                    and st["cci:context"].cursor == 4
+                    and st["dec-10"].answer == "Merge"
+                    and any(d == "ask-10" for d, _ in events_log["reads"])
+                    and any(d == "ask-10" for d, _ in events_log["hears"])
+                ):
+                    ready[dr].set()
+            elif dr == "ask-20":
+                if (
+                    st["cci:ccu"].cursor == 12
+                    and st["cci:ccu-ask-20"].cursor == 3
+                    and st["dec-20"].answer == "Hold"
+                    and any(d == "ask-20" for d, _ in events_log["reads"])
+                    and any(d == "ask-20" for d, _ in events_log["hears"])
+                ):
+                    ready[dr].set()
+            elif dr == "ask-30":
+                if (
+                    st["cci:ccu"].cursor == 12
+                    and "cci:ccu-ask-30" in st.subjects
+                    and st["cci:ccu-ask-30"].cursor == 1
+                    and any(d == "ask-30" for d, _ in events_log["reads"])
+                ):
+                    ready[dr].set()
+
+        for dr, dm in drives.daemons.items():
+            async def rec_start(_i: str, e: Effect, _s: State, d_id: str = dr) -> None:
+                events_log["starts"].append((d_id, dict(e.data)))
+                return None
+
+            async def rec_reads(_i: str, e: Effect, s: State, d_id: str = dr) -> tuple[str, str, dict[str, Any]]:
+                events_log["reads"].append((d_id, list(e.data["lanes"])))
+                check_done(d_id, s)
+                return "cci.read", "cci:ccu", {}
+
+            async def rec_hear(_i: str, e: Effect, s: State, d_id: str = dr) -> None:
+                events_log["hears"].append((d_id, list(e.data["channels"])))
+                check_done(d_id, s)
+                return None
+
+            async def rec_ctx(_i: str, e: Effect, _s: State, d_id: str = dr) -> None:
+                events_log["ctx"].append((d_id, dict(e.data)))
+                return None
+
+            dm.executors = {
+                "run.start": rec_start,
+                "cci.reads": rec_reads,
+                "hear": rec_hear,
+                "context.write": rec_ctx,
+                "publish": noop,
+                "react": noop,
+                "judge": noop,
+                "title": noop,
+                "operator.tell": noop,
+                "cci.follow": cci.follower(dm),
+                "subscribe": intake.subscriber(dm.submit, "U1", socks[dr]),
+            }
+            dm.watchers.append(lambda _b, a, _e, d_id=dr: check_done(d_id, a))
+
+        return reopened, drives, events_log, ready
+
+    async def shutdown(reopened: log.DriveLog, drives: Drives) -> None:
+        tasks = [t for dm in drives.daemons.values() for t in list(dm.running)]
+        for dm in drives.daemons.values():
+            if dm.timer is not None:
+                dm.timer.cancel()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        reopened.db.close()
+
+    def ccu_seqs(reopened: log.DriveLog, dr: str, st: State, starts: list[Any]) -> list[int]:
+        evs = {e.seq: e for e in reopened.events(dr)}
+        seen = [s for d, data in starts if d == dr and data["role"] == "owner" for s in data.get("events", ())]
+        seen += [s for r in st.of(Run) if r.role == "owner" for s in r.inbox]
+        return [evs[s].data["seq"] for s in seen if evs[s].kind == "cci.record" and evs[s].subject == "cci:ccu"]
+
+    def op_mails(st: State) -> list[int]:
+        return [t.needs["operator_mail"] for t in st.of(Task) if t.role == "operator"]
+
+    reopened1: log.DriveLog | None = None
+    drives1: Drives | None = None
+    reopened2: log.DriveLog | None = None
+    drives2: Drives | None = None
+    try:
+        # Reopen #1: NO manual cci.start / transport.start seeding and NO timers.
+        reopened1, drives1, log1, ready1 = await run_drives(at + 60.0)
+        drives1.started()
+        drives1.resume()
+        await asyncio.wait_for(asyncio.gather(ready1["ask-10"].wait(), ready1["ask-30"].wait()), 5.0)
+
+        # Verify committed since= checkpoints and that new mailbox ccu-ask-30 started at cursor 0 (no since=).
+        assert ("ccu", "10") in cci_reqs
+        assert ("ccu-ask-10", "5") in cci_reqs
+        assert ("context", "3") in cci_reqs
+        assert ("ccu-ask-30", None) in cci_reqs
+        assert all(drv != "ccu-ask-20" for drv, _ in cci_reqs)
+        assert all(drv != "ccu-ask-99" for drv, _ in cci_reqs)
+
+        # Drive A delivered each handoff item once; old items & redelivered Heard frame were not replayed.
+        st_a = drives1.daemons["ask-10"].state
+        assert st_a["dec-10"].answer == "Merge" and not st_a["dec-10"].open
+        assert [a.id for a in st_a.of(Ask)] == ["ask-10"]  # redelivered f-a-old created no duplicate Ask
+        assert op_mails(st_a) == [6] and ccu_seqs(reopened1, "ask-10", st_a, log1["starts"]) == [11]
+        assert len([d for d, _ in log1["ctx"] if d == "ask-10"]) == 1
+        assert [c for d, c in log1["hears"] if d == "ask-10"] == [["C1"]]
+        assert [ls for d, ls in log1["reads"] if d == "ask-10"] == [
+            ["lane-a@ccu", "lane-a@ccu-ask-10", "operator@ccu-ask-10"]
+        ]
+        assert st_a["ask-10"].mail_cursor == 6 and st_a.defects == {}
+
+        # Drive C delivered unseen seq=1 on its new mailbox once without advancing past it.
+        st_c = drives1.daemons["ask-30"].state
+        assert op_mails(st_c) == [1] and st_c["ask-30"].mail_cursor == 1 and st_c.defects == {}
+
+        # Paused Drive B: zero listeners started, zero transport connections, zero items offered while paused.
+        assert transport_connected["ask-20"] == 0 and transport_acks["ask-20"] == []
+        assert not any(d == "ask-20" for d, _ in (*log1["starts"], *log1["reads"], *log1["hears"], *log1["ctx"]))
+        assert drives1.daemons["ask-20"].state["dec-20"].open
+        assert list(drives1.daemons["ask-20"].state.of(Task)) == []
+        assert reopened1.pending("ask-20") == [] and reopened1.deadlines("ask-20") == []
+
+        # Explicit drive.resumed starts Drive B's listeners at committed cursors and delivers handoff items once.
+        assert "seq" in drives1.answer({"drive": "ask-20", "kind": "drive.resumed", "subject": "ask-20", "data": {}})
+        await asyncio.wait_for(ready1["ask-20"].wait(), 5.0)
+        assert ("ccu-ask-20", "2") in cci_reqs
+        st_b = drives1.daemons["ask-20"].state
+        assert st_b["dec-20"].answer == "Hold" and not st_b["dec-20"].open
+        assert op_mails(st_b) == [3] and ccu_seqs(reopened1, "ask-20", st_b, log1["starts"]) == [12]
+        assert [c for d, c in log1["hears"] if d == "ask-20"] == [["C2"]]
+        assert [ls for d, ls in log1["reads"] if d == "ask-20"] == [
+            ["lane-b@ccu", "lane-b@ccu-ask-20", "operator@ccu-ask-20"]
+        ]
+        assert st_b["ask-20"].mail_cursor == 3 and st_b.defects == {}
+
+        await shutdown(reopened1, drives1)
+        reopened1 = drives1 = None
+
+        # Reopen #2: servers still hold all records, yet nothing repeats after reconnect and full stream drain.
+        cci_reqs.clear()
+        close_after_feed = True
+        reopened2, drives2, log2, _ = await run_drives(at + 120.0)
+        drained = {k: asyncio.Event() for k in ("cci:ccu-ask-10", "cci:context", "cci:ccu-ask-20", "cci:ccu-ask-30")}
+        for dr in ("ask-10", "ask-20", "ask-30"):
+            drives2.daemons[dr].watchers.append(
+                lambda _b, _a, e: drained[e.subject].set() if e.kind == "cci.lost" and e.subject in drained else None
+            )
+        drives2.started()
+        drives2.resume()
+        await asyncio.wait_for(asyncio.gather(*(ev.wait() for ev in drained.values())), 5.0)
+        assert ("ccu-ask-10", "6") in cci_reqs and ("ccu-ask-20", "3") in cci_reqs and ("ccu-ask-30", "1") in cci_reqs
+        assert ("context", "4") in cci_reqs
+        assert op_mails(drives2.daemons["ask-10"].state) == [6]
+        assert op_mails(drives2.daemons["ask-20"].state) == [3]
+        assert op_mails(drives2.daemons["ask-30"].state) == [1]
+        assert log2["ctx"] == []
+    finally:
+        if reopened1 is not None and drives1 is not None:
+            await shutdown(reopened1, drives1)
+        if reopened2 is not None and drives2 is not None:
+            await shutdown(reopened2, drives2)
+        stop_streams.set()
+        cci_server.close()
+        for srv in transport_servers:
+            srv.close()
+        await asyncio.gather(cci_server.wait_closed(), *(srv.wait_closed() for srv in transport_servers))
