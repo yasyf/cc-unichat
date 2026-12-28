@@ -1,0 +1,27 @@
+{
+  "name": "cc-unichat-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:css": "tailwindcss -i src/styles.css -o dist/styles.css --minify",
+    "build:js": "bun build src/app.tsx --outfile=dist/app.js --target=browser --format=esm --minify --define process.env.NODE_ENV='\"production\"'",
+    "build": "bun run build:css && bun run build:js",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "cc-ui": "github:yasyf/cc-ui#ff4c0d4eff37b05c59b0ccab4d8167fab623d5e4",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.2.2",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.2.0",
+    "@types/bun": "^1.2.0",
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "tailwindcss": "^4.2.0",
+    "typescript": "^5.8.0"
+  }
+}

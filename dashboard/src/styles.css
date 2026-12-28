@@ -1,0 +1,19 @@
+@import "cc-ui/shadcn/styles.css";
+@source "./";
+
+:root {
+  --warn-bg: oklch(0.968 0.03 75);
+  --warn-border: oklch(0.83 0.085 72);
+  --warn-fg: oklch(0.35 0.095 60);
+}
+
+.dark,
+[data-theme="dark"] {
+  --warn-bg: oklch(0.26 0.045 70);
+  --warn-border: oklch(0.46 0.09 70);
+  --warn-fg: oklch(0.94 0.05 80);
+}
+
+[hidden] {
+  display: none !important;
+}
