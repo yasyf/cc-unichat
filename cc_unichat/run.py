@@ -124,7 +124,13 @@ def open_row(
 
 
 def subject_row(s: Subject) -> dict[str, Any]:
-    skip = ("brief", "ledger", "briefed") if isinstance(s, Lane) else ("kinds",) if isinstance(s, Ask) else ()
+    skip = (
+        ("brief", "ledger", "briefed", "paused")
+        if isinstance(s, Lane)
+        else ("kinds", "operator_session", "mail_cursor")
+        if isinstance(s, Ask)
+        else ()
+    )
     row = {k: v for k, v in asdict(s).items() if k not in skip}
     if isinstance(s, Task) and s.needs.get("node"):
         row["needs"] = {k: v for k, v in row["needs"].items() if k not in TASK_QUIET}
