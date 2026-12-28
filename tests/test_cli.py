@@ -2025,15 +2025,15 @@ def test_direct_ask_show_matches_daemon_and_uses_indexed_plans(tmp_path: Path) -
         Task(id="task-18", wait=OWNER, ask="ask-1", lane="lane-a", brief="blocked on blocked", role="implement", after=("task-17",)),
         *(Task(id=f"task-hist-{i}", wait=None, ask=f"ask-hist-{i // 5}", lane="lane-hist", brief="old", outcome="ok") for i in range(400)),
         Post(id="post-1", wait=None, about="ask-1", channel="C1", doc={"title": "first", "blocks": [{"kind": "text", "text": "initial update"}]}, at=1_700_000_300.0, ref="r-1", lands=1_700_008_000.0),
-        Post(id="post-2", wait=None, about="ask-child-closed", channel="C1", doc={"title": "child update"}, at=1_700_000_400.0, ref="r-2"),
+        Post(id="post-2", wait=None, about="ask-child-closed", channel="C1", doc={"title": "child update", "blocks": [{"kind": "text", "text": "child progress"}]}, at=1_700_000_400.0, ref="r-2"),
         Post(id="post-3", wait=None, about="task-10", channel="C1", doc={"title": "task update", "blocks": [{"kind": "text", "text": "worker progress"}]}, at=1_700_000_500.0, ref="r-3", lands=1_700_009_500.0),
         # Newer non-qualifying posts must all be skipped without losing post-3.
-        Post(id="post-3.thread", wait=None, about="ask-1", channel="C1", doc={"title": "thread"}, at=1_700_000_510.0, ref="r-t"),
-        Post(id="post-4", wait=None, about="ask-1", channel="C1", doc={"title": "draft"}, at=1_700_000_520.0, ref="r-d", draft=True),
-        Post(id="post-5", wait=None, about="ask-1", channel="C1", doc={"title": "gone"}, at=1_700_000_530.0, ref="r-g", gone=True),
-        Post(id="post-6", wait=None, about="ask-1", channel="C1", doc={"title": "returned"}, at=1_700_000_540.0, ref="r-r", returned=("redo",)),
-        Post(id="post-7", wait=None, about="ask-1", channel="C1", doc={"title": "unref"}, at=1_700_000_550.0, ref=None),
-        Post(id="post-8", wait=None, about="dec-open", channel="C1", doc={"title": "decision card"}, at=1_700_000_560.0, ref="r-dec"),
+        Post(id="post-3.thread", wait=None, about="ask-1", channel="C1", doc={"title": "thread", "blocks": [{"kind": "text", "text": "t"}]}, at=1_700_000_510.0, ref="r-t"),
+        Post(id="post-4", wait=None, about="ask-1", channel="C1", doc={"title": "draft", "blocks": [{"kind": "text", "text": "d"}]}, at=1_700_000_520.0, ref="r-d", draft=True),
+        Post(id="post-5", wait=None, about="ask-1", channel="C1", doc={"title": "gone", "blocks": [{"kind": "text", "text": "g"}]}, at=1_700_000_530.0, ref="r-g", gone=True),
+        Post(id="post-6", wait=None, about="ask-1", channel="C1", doc={"title": "returned", "blocks": [{"kind": "text", "text": "r"}]}, at=1_700_000_540.0, ref="r-r", returned=("redo",)),
+        Post(id="post-7", wait=None, about="ask-1", channel="C1", doc={"title": "unref", "blocks": [{"kind": "text", "text": "u"}]}, at=1_700_000_550.0, ref=None),
+        Post(id="post-8", wait=None, about="dec-open", channel="C1", doc={"title": "decision card", "blocks": [{"kind": "text", "text": "c"}]}, at=1_700_000_560.0, ref="r-dec"),
     )
     daemon = Daemon(log, {})
     try:
@@ -2062,7 +2062,7 @@ def test_direct_ask_show_matches_daemon_and_uses_indexed_plans(tmp_path: Path) -
 
         # 2. Historical-post path (>= 256 trailing irrelevant posts on other asks) still finds post-3 without truncation.
         st2 = st.put(
-            *(Post(id=f"post-other-{i}", wait=None, about=f"ask-hist-{i % 50}", channel="C2", doc={"title": "other"}, at=1_700_001_000.0 + i, ref=f"ro-{i}") for i in range(300))
+            *(Post(id=f"post-other-{i}", wait=None, about=f"ask-hist-{i % 50}", channel="C2", doc={"title": "other", "blocks": [{"kind": "text", "text": "o"}]}, at=1_700_001_000.0 + i, ref=f"ro-{i}") for i in range(300))
         )
         daemon.finish(State(st2.subjects, st.seq + 2))
         got2 = check_parity("ask-1")

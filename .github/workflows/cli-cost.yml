@@ -130,11 +130,11 @@ jobs:
               *(Task(id=f"tr-hist-{i}", wait=None, ask="ask-rich", lane="lane-r", brief=f"closed {i}", outcome="ok") for i in range(5_000)),
               *(Task(id=f"to-hist-{i}", wait=None, ask=f"ask-o-{i // 10}", lane="lane-o", brief=f"other {i}", outcome="ok") for i in range(30_000)),
               *(Decision(id=f"dr-{i}", wait=None, ask="ask-rich", lane="lane-r", doc={"title": f"d{i}"}) for i in range(200)),
-              *(Post(id=f"pdr-{i}", wait=None, about=f"dr-{i}", channel="C1", doc={"title": f"dp{i}"}, at=1_700_000_200.0 + i, ref=f"rd-{i}") for i in range(200)),
-              *(Post(id=f"par-{i}", wait=None, about="ask-rich", channel="C1", doc={"title": f"upd {i}"}, at=1_700_001_000.0 + i, ref=f"ra-{i}") for i in range(50)),
-              Post(id="post-task-latest", wait=None, about="task-r1", channel="C1", doc={"title": "latest worker update"}, at=1_700_002_000.0, ref="rt-last"),
-              Post(id="post-dec-newer", wait=None, about="dec-open", channel="C1", doc={"title": "ignored dec card"}, at=1_700_002_100.0, ref="rd-new"),
-              *(Post(id=f"po-{i}", wait=None, about=f"ask-o-{i % 100}", channel="C2", doc={"title": "other"}, at=1_700_003_000.0 + i, ref=f"ro-{i}") for i in range(500)),
+              *(Post(id=f"pdr-{i}", wait=None, about=f"dr-{i}", channel="C1", doc={"title": f"dp{i}", "blocks": [{"kind": "text", "text": f"d{i}"}]}, at=1_700_000_200.0 + i, ref=f"rd-{i}") for i in range(200)),
+              *(Post(id=f"par-{i}", wait=None, about="ask-rich", channel="C1", doc={"title": f"upd {i}", "blocks": [{"kind": "text", "text": f"body {i}"}]}, at=1_700_001_000.0 + i, ref=f"ra-{i}") for i in range(50)),
+              Post(id="post-task-latest", wait=None, about="task-r1", channel="C1", doc={"title": "latest worker update", "blocks": [{"kind": "text", "text": "worker update"}]}, at=1_700_002_000.0, ref="rt-last"),
+              Post(id="post-dec-newer", wait=None, about="dec-open", channel="C1", doc={"title": "ignored dec card", "blocks": [{"kind": "text", "text": "card"}]}, at=1_700_002_100.0, ref="rd-new"),
+              *(Post(id=f"po-{i}", wait=None, about=f"ask-o-{i % 100}", channel="C2", doc={"title": "other", "blocks": [{"kind": "text", "text": "o"}]}, at=1_700_003_000.0 + i, ref=f"ro-{i}") for i in range(500)),
           )
           rdaemon = Daemon(rlog, {})
           rdaemon.finish(State(rst.subjects, rst.seq + 1))
