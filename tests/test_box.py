@@ -33,88 +33,10 @@ MERGED = (
 )
 
 
-async def test_keyed_signs_grant_and_pipes_it_on_stdin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    calls: list[tuple[tuple[str, ...], str | bytes | None]] = []
-
-    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
-        calls.append((argv, stdin))
-        return b"signed-grant-secret\n" if argv[0] == "/opt/signer" else b'{"machine": "bx_1"}\n'
-
-    monkeypatch.setattr(run, "HOME", tmp_path)
-    monkeypatch.setattr(run, "output", fake_output)
-
-    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
-    await run.keyed("bx_1", "run-1", "o/r")
-    assert calls == []
-
-    (tmp_path / "config.toml").write_text(
-        '[remote]\ncommand = ["cc-remote"]\nflags = ["--config", "c.yaml"]\n'
-        'credential_url = "https://creds.example.test"\n'
-        'credential_grant = ["/opt/signer", "sign"]\n'
-        'credential_ttl = "12h"\n'
-    )
-    await run.keyed("bx_1", "run-7", "o/r")
-    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_repo": "acme/mono"})
-    await run.keyed("bx_2", "run-8")
-    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_repo": ""})
-    await run.keyed("bx_3", "run-9")
-
-    assert calls == [
-        (("/opt/signer", "sign", "--run", "run-7", "--box", "bx_1", "--repo", "o/r", "--ttl", "12h"), None),
-        (
-            (
-                "cc-remote",
-                "keys",
-                "push",
-                "--credential-url",
-                "https://creds.example.test",
-                "--credential-grant-file",
-                "-",
-                "bx_1",
-                "--config",
-                "c.yaml",
-            ),
-            "signed-grant-secret\n",
-        ),
-        (("/opt/signer", "sign", "--run", "run-8", "--box", "bx_2", "--repo", "acme/mono", "--ttl", "12h"), None),
-        (
-            (
-                "cc-remote",
-                "keys",
-                "push",
-                "--credential-url",
-                "https://creds.example.test",
-                "--credential-grant-file",
-                "-",
-                "bx_2",
-                "--config",
-                "c.yaml",
-            ),
-            "signed-grant-secret\n",
-        ),
-        (("/opt/signer", "sign", "--run", "run-9", "--box", "bx_3", "--ttl", "12h"), None),
-        (
-            (
-                "cc-remote",
-                "keys",
-                "push",
-                "--credential-url",
-                "https://creds.example.test",
-                "--credential-grant-file",
-                "-",
-                "bx_3",
-                "--config",
-                "c.yaml",
-            ),
-            "signed-grant-secret\n",
-        ),
-    ]
-    assert all("signed-grant-secret" not in " ".join(argv) for argv, _ in calls)
-
-
 @pytest.mark.parametrize(
     "extra",
     [
+        pytest.param("", id="neither-set"),
         pytest.param('credential_url = "https://creds.example.test"\n', id="url-without-grant"),
         pytest.param('credential_grant = ["/opt/signer", "sign"]\n', id="grant-without-url"),
         pytest.param('credential_url = "https://creds.example.test"\ncredential_grant = []\n', id="empty-grant-argv"),

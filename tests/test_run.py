@@ -391,7 +391,7 @@ def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "if os.environ.get('FAKE_GRANT_FAIL'):\n"
         "    sys.stderr.write('grant signer failed\\n')\n"
         "    sys.exit(1)\n"
-        "print(os.environ.get('FAKE_GRANT', 'grant-token-1'))\n"
+        "print('grant-token-1')\n"
     )
     for name, body in (
         ("claude", fake_agent("claude", "FAKE_STREAM")),
@@ -4816,6 +4816,22 @@ async def test_start_fails_immediately_when_required_keys_are_missing_without_ex
     assert "destroy w-1" in (fakes / "cc-remote").read_text()
 
 
+async def test_start_fails_and_destroys_workspace_when_grant_signing_fails(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, _, data = await run.start("6.0", effect, story.state)
+    assert (kind, data["outcome"]) == ("run.ended", "unstarted")
+    assert "grant signer failed" in data["result"]
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert "destroy w-1 --config c.yaml" in calls
+    assert not any(c.startswith("keys push ") for c in calls)
+
+
 def make_remote_config_repo(tmp_path: Path, *, repo_url: str = "https://github.com/acme/mono") -> tuple[Path, Path]:
     def git(*argv: str) -> None:
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
@@ -4861,6 +4877,7 @@ async def test_remote_config_refreshes_when_stale_and_swaps_atomically(
     bin_dir = fakes.parent / "bin"
     (run.HOME / "config.toml").write_text(
         f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+        f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin_dir / "grant-signer"}"]\n'
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     story = routed()
@@ -4972,6 +4989,7 @@ async def test_remote_config_refresh_failure_keeps_old_copy_and_logs(
     bin_dir = fakes.parent / "bin"
     (run.HOME / "config.toml").write_text(
         f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+        f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin_dir / "grant-signer"}"]\n'
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     story = routed()
@@ -5005,6 +5023,7 @@ async def test_remote_config_failed_fetch_backs_off_for_ttl_and_logs_error_type(
     bin_dir = fakes.parent / "bin"
     (run.HOME / "config.toml").write_text(
         f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+        f'credential_url = "https://creds.example.test"\ncredential_grant = ["{bin_dir / "grant-signer"}"]\n'
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
 

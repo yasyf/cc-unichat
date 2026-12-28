@@ -6737,6 +6737,7 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
     for k, v in (
         ("GIT_AUTHOR_NAME", "t"),
@@ -7156,6 +7157,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     for k, v in (
         ("GIT_AUTHOR_NAME", "t"),
         ("GIT_AUTHOR_EMAIL", "t@t"),
@@ -7467,6 +7469,7 @@ async def test_only_box_drive_work_items_record_and_push_head(
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     for k, v in (
         ("GIT_AUTHOR_NAME", "t"),
         ("GIT_AUTHOR_EMAIL", "t@t"),
