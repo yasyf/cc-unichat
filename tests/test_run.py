@@ -8083,6 +8083,60 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         server.log.db.close()
 
 
+async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_resets(fakes: Path, tmp_path: Path) -> None:
+    story = routed()
+    story.at = time.time()
+    story("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone="UTC")
+    (d1 := tmp_path / "s1").mkdir()
+    h1 = {"type": "ccu.start", "host": "bx_1", "workspace": "w-1", "step": "ccu-3-0", "driver": pi.DRIVER}
+    s1 = spool(d1, h1, b"")
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream=str(s1), driver=pi.DRIVER)
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2 = f"task-{story.state.seq}"
+    ended = story("run.ended", r1, outcome="ok", session="pi-sess-1", dollars=0.2)
+    start2 = next(e for e in ended if e.kind == "run.start" and e.data["about"] == t2)
+    r2 = start2.data["run"]
+    assert story.state[r2].workspace == "w-1" and not any(e.kind == "host.release" for e in ended)
+
+    story("run.ended", "run-2", outcome="ok", dollars=1.0)
+    outcome = await run.start("9.0", start2, story.state)
+    assert outcome == ("run.held", r2, dict(start2.data))
+    held_effs = story(outcome[0], outcome[1], **outcome[2])
+    assert story.state[r2].held == start2.data and story.state[r2].wait == until(BUDGET)
+    assert (story.state[r2].host, story.state[r2].workspace, story.state[r2].session) == (None, None, None)
+    [rel1] = [e for e in held_effs if e.kind == "host.release"]
+    assert rel1 == Effect("host.release", {"release": f"release-{r1}", "stream": str(s1)})
+    rk1, rs1, rd1 = await run.release("10.0", rel1, story.state)
+    assert (rk1, rs1, rd1) == ("host.released", f"release-{r1}", {"host": "bx_1", "workspace": "w-1", "kept": True})
+    assert "suspend w-1 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
+    story(rk1, rs1, **rd1)
+    assert f"release-{r1}" not in story.state.subjects and story.state[r1].released is False
+
+    raised = next(story.state.of(spend.Raise))
+    woke = story("decision.answered", raised.id, answer=raised.label)
+    assert start2 in woke and reduce.prior_pi(story.state, t2) == story.state[r1]
+
+    (d3 := tmp_path / "s3").mkdir()
+    h3 = {"type": "ccu.start", "host": "bx_2", "workspace": "w-2", "step": "ccu-9-0", "driver": pi.DRIVER}
+    s3 = spool(d3, h3, b"")
+    story("task", "ask-1", brief="third", role="implement", repo="o/r")
+    t3, r3 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r3, host="bx_2", workspace="w-2", stream=str(s3), driver=pi.DRIVER)
+    story("task", "ask-1", brief="fourth", role="implement", repo="o/r", after=[t3])
+    t4 = f"task-{story.state.seq}"
+    ended3 = story("run.ended", r3, outcome="ok", session="pi-sess-2", dollars=5.0)
+    [r4] = [r for r in story.state.live(Run) if r.about == t4]
+    assert r4.held is not None and r4.wait == until(BUDGET) and r4.workspace is None
+    assert not any(e.kind == "run.start" and e.data["run"] == r4.id for e in ended3)
+    [rel3] = [e for e in ended3 if e.kind == "host.release"]
+    assert rel3 == Effect("host.release", {"release": f"release-{r3}", "stream": str(s3)})
+    rk3, rs3, rd3 = await run.release("11.0", rel3, story.state)
+    assert (rk3, rs3, rd3) == ("host.released", f"release-{r3}", {"host": "bx_2", "workspace": "w-2", "kept": True})
+    assert "suspend w-2 --config c.yaml" in (fakes / "cc-remote").read_text().splitlines()
+
+
 async def test_shared_step_watcher_multiplexes_concurrent_remote_runs_retires_when_idle_and_recovers_after_crash(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
