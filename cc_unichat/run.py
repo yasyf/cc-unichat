@@ -822,15 +822,15 @@ def shell_path(path: str) -> str:
 
 
 def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
-    t = shell_path(tree)
-    log = f"git -C {t} log -g --remotes --grep-reflog='update by push' --date=unix --format='%gd %H' 2>/dev/null"
+    t, hook = shell_path(tree), "'hook.ccu-head.event'='pre-push' 'hook.ccu-head.command'='cat >> $ccu_r; :'"
     pre, nb = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if ref and base else ("", "")
     push = (
         f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {nb}--remotes=origin 2>/dev/null); '
         f'[ "${{ccu_n:-0}}" -gt 0 ] && {{ git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2 || ccu_f=1; }}; '
-        f"ccu_p=$({log} | grep -vxF \"$ccu_s\" | awk -F'[{{}} ]+' '$2 > m {{m = $2; h = $3}} END {{print h}}'); "
+        f"ccu_p=$(git -C {t} log -g --remotes --grep-reflog='update by push' --format=%H 2>/dev/null | "
+        """awk 'NR == FNR {s[$1]; next} $2 in s {h = $2} END {print h}' - "$ccu_r"); rm -f "$ccu_r"; """
     )
-    return (f"ccu_s=$({log}); " if ref else "") + pre, (
+    return (f'ccu_r=$(mktemp); export GIT_CONFIG_PARAMETERS="$GIT_CONFIG_PARAMETERS {hook}"; ' if ref else "") + pre, (
         f"ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); {push if ref else 'ccu_p=$ccu_h; '}"
         """[ -n "$ccu_p" ] && printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_p"; """
     )
