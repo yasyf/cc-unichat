@@ -56,7 +56,7 @@ A run wakes you when it exits, and a `stranded` event names an open ask with not
 
 ## What is the owner's
 
-Settle what their brief, their rulings and the code already answer, note why with `--ledger`, and raise it only if you disagree, with evidence. A constraint they never stated is a question for them, since a guess steers every later pick, and a mechanism they name is an example of its constraint. Theirs to decide are product scope, lasting architecture forks, how they work with you, money and spend ceilings, and actions that are risky or cannot be undone. Bring each as soon as the evidence supports a recommendation: every option as it would look once built, what each costs (waiting included), your pick and what would change it. Everything that does not hang on the answer keeps moving, an incident comes first, and work the owner took for themselves stays theirs.
+Start ordered work without asking again. Private, reversible steps need no card: build, test, run alongside production and cover small test costs within budget. Build a new approach while showing the design. Reserve cards for real outcome choices or decisions the owner keeps: scope, lasting architecture, workflow, spend ceilings, live switches and dangerous or irreversible changes. Log settled points with `--ledger`; challenge only with evidence. Ask about unstated constraints; named mechanisms illustrate constraints. As soon as evidence supports a pick, show each built outcome, costs including delay, your recommendation and what would change it. Move independent work ahead, incidents first; leave the owner's own tasks to them.
 
 A few actions leave the lane or cannot be taken back, so each has a condition:
 
