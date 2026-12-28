@@ -2468,7 +2468,8 @@ def test_carry_gives_each_drive_own_ceilings_and_meta_only_to_lane_meta(tmp_path
 
     # Admission before Pacific midnight: plans use own limits, grants stay single, meta only on lane-meta.
     def check_limit(st: State, about: str, lid: str, rem: float, key: str, ts: float) -> None:
-        probe = Run(id=f"run-p-{key}", wait=OWNER, role="builder", about=about, lane=lid)
+        probe = Run(id=f"run-p-{key}", wait=OWNER, role="builder", about=about, lane=lid, held={})
+        st = st.put(probe)
         assert spend.stopped(st.put(done(f"run-u-{key}", about, lid, round(rem - 0.01, 2), ts)), probe, ts) is None
         assert spend.stopped(st.put(done(f"run-u-{key}", about, lid, rem, ts)), probe, ts) == (key, until(BUDGET))
 
