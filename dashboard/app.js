@@ -1469,5 +1469,55 @@ import { renderBlocks } from "./page-blocks.js";
     }
   });
 
-  loadDrivesList({ selectIfEmpty: true });
+  async function loadApproval(drive, lane, id) {
+    document.querySelector(".drive-controls").hidden = true;
+    document.getElementById("rail").hidden = true;
+    const path = [drive, lane].map((s) => encodeURIComponent(decodeURIComponent(s)));
+    const url = `/api/drives/${path[0]}/lanes/${path[1]}/approval?id=${encodeURIComponent(decodeURIComponent(id))}`;
+    let result;
+    try {
+      result = await fetchJson(url);
+    } catch (_) {
+      result = { ok: false, status: 0, data: null };
+    }
+    const box = document.createElement("div");
+    const h2 = document.createElement("h2");
+    const p = document.createElement("p");
+    p.className = "muted-state";
+    if (!result.ok || !result.data) {
+      box.className = "empty-state";
+      h2.className = "state-title";
+      el.driveName.textContent = "Approval";
+      h2.textContent = result.status === 404 ? "Not open in this lane" : "Could not load this approval";
+      p.textContent = result.status === 404 ? "It may be closed, or belong to another lane." : `HTTP ${result.status || "unreachable"}`;
+      box.append(h2, p);
+      el.decisionContent.replaceChildren(box);
+      return;
+    }
+    const a = result.data;
+    el.driveName.textContent = a.lane_title;
+    h2.className = "decision-title approval-title";
+    h2.textContent = a.title;
+    const wrap = document.createElement("div");
+    wrap.className = "evidence-table-wrap";
+    const table = document.createElement("table");
+    table.className = "evidence-table approval-facts";
+    const tbody = table.createTBody();
+    for (const [k, v] of [["Pull request", a.id], ["Head", a.head.slice(0, 12)], ["Checks", a.checks], ["Approval", a.approval]]) {
+      const row = tbody.insertRow();
+      row.insertCell().textContent = k;
+      row.insertCell().textContent = v;
+    }
+    wrap.appendChild(table);
+    p.textContent = "Read only: approving from here is not wired yet.";
+    box.append(h2, wrap, p);
+    el.decisionContent.replaceChildren(box);
+  }
+
+  const approvalRoute = location.hash.match(/^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/);
+  if (approvalRoute) {
+    loadApproval(...approvalRoute.slice(1));
+  } else {
+    loadDrivesList({ selectIfEmpty: true });
+  }
 })();

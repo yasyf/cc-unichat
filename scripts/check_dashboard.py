@@ -12,13 +12,25 @@ from pathlib import Path
 import shutil
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_DIR = ROOT / "dashboard"
 ANSWER_KEYS = frozenset(("drive", "id", "revision", "choice", "request_id"))
+APPROVAL = {
+    "drive_id": "ask-1001",
+    "lane_id": "widget-lane",
+    "lane_title": "Synthetic widget lane",
+    "id": "acme/widgets#7",
+    "title": "Rename the synthetic widget flag",
+    "head": "0123456789abcdef0123456789abcdef01234567",
+    "checks": "green",
+    "approval": "dec-77",
+    "actions": [],
+}
+APPROVAL_PATH = "/#/drives/ask-1001/lanes/{lane}/approval?id=" + quote(APPROVAL["id"], safe="")
 
 
 def _initial_drives() -> dict[str, dict]:
@@ -329,6 +341,11 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 return
             if path == "/api/drives":
                 self._send_json(200, {"drives": store.drives()})
+                return
+            if path.startswith("/api/drives/") and path.endswith("/approval"):
+                key = (*map(unquote, path.split("/")[3:6:2]), parse_qs(urlsplit(self.path).query).get("id"))
+                ok = key == (APPROVAL["drive_id"], APPROVAL["lane_id"], [APPROVAL["id"]])
+                self._send_json(200, APPROVAL) if ok else self._send_json(404, {"error": "not_found"})
                 return
             if path.startswith("/api/drives/"):
                 drive_id = unquote(path[12:])
@@ -1621,21 +1638,57 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         ctx.close()
 
 
+def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    store.reset()
+    for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        api: list[str] = []
+        page.on("request", lambda r: "/api/" in r.url and api.append(r.url.removeprefix(origin)))
+
+        page.goto(origin + APPROVAL_PATH.format(lane="widget-lane"), wait_until="networkidle")
+        page.locator(".approval-title").wait_for(state="visible", timeout=5000)
+        assert api == ["/api/drives/ask-1001/lanes/widget-lane/approval?id=acme%2Fwidgets%237"], api
+        assert page.locator("#drive-name").inner_text() == "Synthetic widget lane"
+        assert page.locator(".approval-title").inner_text() == "Rename the synthetic widget flag"
+        assert page.locator(".approval-facts td").all_inner_texts() == [
+            "Pull request", "acme/widgets#7", "Head", "0123456789ab", "Checks", "green", "Approval", "dec-77",
+        ]
+        assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
+        assert page.locator("#rail").is_hidden()
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-07-approval.png"), full_page=True)
+
+        page.goto("about:blank")
+        page.goto(origin + APPROVAL_PATH.format(lane="other-lane"), wait_until="networkidle")
+        page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=5000)
+        assert page.locator(".approval-title").count() == 0
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-08-approval-404.png"), full_page=True)
+
+        assert not store.calls, f"The approval view must never answer: {store.calls}"
+        assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        ctx.close()
+
+
 MILESTONES = {
     "drive": "() => { const n = document.getElementById('drive-name').textContent; return n && n !== 'Loading drive…' && performance.now(); }",
     "decision": "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
 }
+APPROVAL_MILESTONE = {"approval": "() => document.querySelector('.approval-title') && performance.now()"}
 APPLET = "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready' && performance.now()"
 
 
-def _run_timing(browser, origin: str, source: str) -> None:
+def _run_timing(browser, origin: str, source: str, *, path: str = "/", milestones: dict[str, str] = MILESTONES) -> None:
     """Milliseconds from navigation start to each usable milestone, cold then warm, as measured; nothing is asserted."""
     for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
         ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
         for load in ("cold", "warm"):
             page = ctx.new_page()
-            page.goto(f"{origin}/", wait_until="commit")
-            got = {name: round(page.wait_for_function(js, polling="raf", timeout=15000).json_value()) for name, js in MILESTONES.items()}
+            page.goto(origin + path, wait_until="commit")
+            got = {name: round(page.wait_for_function(js, polling="raf", timeout=15000).json_value()) for name, js in milestones.items()}
             has_applet = page.locator("iframe.pb-custom-frame").count() > 0
             got["applet"] = round(page.wait_for_function(APPLET, polling="raf", timeout=15000).json_value()) if has_applet else None
             print(json.dumps({"source": source, "viewport": label, "load": load} | {f"{k}_ms": v for k, v in got.items()}))
@@ -1685,11 +1738,14 @@ def main() -> int:
                 _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
                 _run_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
+                _run_approval_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:
                         store.items = {"native": _native_drive()}
                     _run_timing(browser, origin, "fixture")
+                    approval = APPROVAL_PATH.format(lane="widget-lane")
+                    _run_timing(browser, origin, "fixture approval", path=approval, milestones=APPROVAL_MILESTONE)
             finally:
                 browser.close()
     finally:
