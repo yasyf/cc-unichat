@@ -184,10 +184,6 @@
       "default": true,
       "type": "bool"
     },
-    "day_ceilings": {
-      "default": true,
-      "type": "Mapping[str, Mapping[str, float]]"
-    },
     "drive": {
       "default": true,
       "type": "float | None"

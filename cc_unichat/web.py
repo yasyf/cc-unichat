@@ -747,6 +747,8 @@ def _load_spend(ro: Log, subs: dict[str, Subject], at: float) -> None:
     subs.update(ro.by_kind("Lane", "Raise"))
     subs.update(ro.open_subjects(("Run",)))
     plan = subs.get(spend.BUDGET)
+    if isinstance(plan, spend.Budget) and (extra := [k for k in plan.ceilings if k not in spend.RANKS]):
+        subs.update(ro.by_ids(extra))
     zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
     start, end = spend.bounds(at, zone)
     subs.update(ro.runs_finished(start))

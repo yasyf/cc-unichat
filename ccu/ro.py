@@ -418,20 +418,6 @@ def _key_of(
     return next(iter(found)) if len(found) == 1 else rk
 
 
-def _keys_of(
-    db: sqlite3.Connection,
-    subs: Mapping[str, tuple[str, dict[str, Any]]],
-    r: Mapping[str, Any],
-    works: set[str],
-    scoped: bool,
-    on: str = "",
-    d: tuple[str, ...] = (),
-) -> tuple[str, ...]:
-    k = _key_of(db, subs, r, works, on, d)
-    m = ("meta",) if _lane_of(subs, r["id"]) == META else ()
-    return (k, *(("2",) if k not in RANKS and scoped else ()), *m)
-
-
 def _why_held(r: Mapping[str, Any]) -> str:
     ids = (r.get("wait") or {}).get("until") or ()
     return "spend" if BUDGET in ids else "quota" if HOLD_BOX in ids else "slot"
@@ -777,12 +763,12 @@ def read_spend(
     d: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     plan, roles = _budget(db, prof, on, d), prof["role"]
-    zone, is_scoped = plan["zone"], bool(plan.get("scoped"))
+    zone = plan["zone"]
     start, end = _bounds(at, zone)
     all_runs = _runs_today(db, start, on, d)
     runs = [r for r in all_runs if (r.get("wait") is not None and r.get("held") is None) or (r.get("finished") is not None and start <= r["finished"] < end)]
     subs: dict[str, tuple[str, dict[str, Any]]] = {r["id"]: ("Run", r) for r in runs}
-    need: set[str] = {META, *([subject] if subject else ())}
+    need: set[str] = {META, *(k for k in plan["ceilings"] if k not in RANKS), *([subject] if subject else ())}
     for r in runs:
         need.update(x for x in (r.get("lane"), r.get("about"), *(r.get("asks") or ())) if x)
     while need:
@@ -804,7 +790,7 @@ def read_spend(
     for r in runs:
         if usd := r.get("dollars", 0.0):
             lane = _lane_of(subs, r["id"])
-            for k in _keys_of(db, subs, r, works, is_scoped, on, d):
+            for k in (_key_of(db, subs, r, works, on, d), *(("meta",) if lane == META else ())):
                 by_key[k] += usd
             cols = {"lane": lane, "role": r["role"], "model": _model_of(r), "class": "meta" if lane == META else "product", "ask": _ask_of(db, subs, r["id"], on, d)}
             for k, v in cols.items():
@@ -816,13 +802,13 @@ def read_spend(
         r = dec(json.loads(raw))
         if r.get("day") == day and (m := RAISED.fullmatch(r.get("answer") or "")):
             adds[r["key"]] += r["amount"] if r["answer"] == r["label"] else float(m[1].replace(",", ""))
+    has_meta = not plan.get("scoped") or (META in subs and subs[META][0] == "Lane")
     mr = str(subs[META][1].get("rank", 2)) if META in subs and subs[META][0] == "Lane" else "2"
-    day_caps = (plan.get("day_ceilings") or {}).get(day) or {}
 
     def ceiling(k: str) -> float:
-        if k in day_caps:
-            base = day_caps[k]
-        elif k == "meta":
+        if k == "meta":
+            if not has_meta:
+                return 0.0
             base = plan["meta"] * ceiling(mr) if plan.get("meta_base") is None else plan["meta_base"]
         else:
             base = plan["ceilings"].get(k, plan["ceilings"]["2"] if k in RANKS or plan.get("drive") is None else plan["drive"])
@@ -840,9 +826,10 @@ def read_spend(
     pq = f"select count(distinct json_extract(data, '$.about')) from subjects where {on}kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ?"
     answered = _indexed(db, "subjects_done_post", pq, (*d, start, end)).fetchone()[0]
     product, meta = by["class"].get("product", 0.0), by["class"].get("meta", 0.0)
+    meta_key = ("meta",) if has_meta else ()
     caps = {
         RANKS[k] if k in RANKS else f"drive {dname(k)} ({k})": [by_key[k], ceiling(k)]
-        for k in (*plan["ceilings"], *sorted((k for k in by_key if k not in RANKS), key=seq), "meta")
+        for k in (*plan["ceilings"], *sorted((k for k in by_key if k not in RANKS), key=seq), *meta_key)
     }
     loc = [
         {"run": r["id"], "role": r["role"], "about": r["about"], "started": r.get("started"), "finished": r.get("finished")}
