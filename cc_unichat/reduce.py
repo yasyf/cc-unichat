@@ -1282,8 +1282,50 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
     return None
 
 
+def live_worker(subjects: Mapping[str, Subject], task: Task) -> Run | None:
+    fence = task.needs.get("fence_seq", 0)
+    runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == task.id)
+    return next((r for r in runs if r.role != "judge" and r.held is None and seq(r.id) >= fence), None)
+
+
+def worker_deliverable(task: Task, run: Run | None) -> bool:
+    if run is None or run.stream is None or task.role in (JOB, "parent"):
+        return False
+    profile = hosts.PROFILES["role"].get(run.role, {})
+    is_pi = run.driver == pi.DRIVER or pi.is_pi(run.role, profile, task_model=task.model)
+    return hosts.local(run) and bool(profile.get("plugin")) and not is_pi
+
+
+def task_replied_rule(subjects: Mapping[str, Subject], subject: str, _: Mapping[str, Any]) -> str | None:
+    if not isinstance(t := subjects.get(subject), Task):
+        return f"{subject} is not a task"
+    if t.role != "parent":
+        return f"{subject} is not a child question; use ccu message for a running worker or ccu stop to stop it"
+    return None if t.open else f"{subject} is already closed"
+
+
+def task_messaged_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(t := subjects.get(subject), Task):
+        return f"{subject} is not a task"
+    if t.role == "parent":
+        return f"{subject} is a child question; use ccu reply"
+    if not t.open:
+        return f"{subject} is already closed"
+    if why := stopped_msg(subjects, subject):
+        return why
+    if not isinstance(data.get("text"), str) or not data["text"].strip():
+        return "message text cannot be empty"
+    if t.role == JOB:
+        return f"{subject} is a job and cannot receive messages"
+    if (run := live_worker(subjects, t)) is None:
+        return f"{subject} has no running worker"
+    return f"{subject} is still starting and cannot receive messages yet" if run.stream is None else None
+
+
 RULES["task"] = task_rule
 RULES["task.updated"] = task_updated_rule
+RULES["task.replied"] = task_replied_rule
+RULES["task.messaged"] = task_messaged_rule
 
 
 @on("task")
@@ -1334,6 +1376,7 @@ def update_task(state: State, event: Event) -> Result:
     return schedule(state.put(replace(state[event.subject], **fields)), event)
 
 
+@on("task.replied")
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
@@ -1350,6 +1393,14 @@ def stop_task(state: State, event: Event) -> Result:
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
     return state, [*effects, *ce, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+
+
+@on("task.messaged")
+def message_task(state: State, event: Event) -> Result:
+    if (run := live_worker(state.subjects, state[event.subject])) is None:
+        return state, []
+    inbox = run.inbox if event.seq in run.inbox else (*run.inbox, event.seq)
+    return state.put(replace(run, inbox=inbox, wakes=run.wakes | {event.seq})), []
 
 
 @on("judge:checkback")

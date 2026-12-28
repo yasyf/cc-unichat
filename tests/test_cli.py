@@ -186,7 +186,7 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
         ("task", "ask-5", {"brief": "Which table?", "role": "parent"}),
         ("task", "chg-1", {"brief": "PR open", "role": "parent", "needs": {"fyi": True, "ref": "chg-1"}}),
         ("task", "ask-5", {"brief": "All done", "role": "parent", "needs": done_needs}),
-        ("task.stopped", "task-7", {"why": "Keep legacy"}),
+        ("task.replied", "task-7", {"why": "Keep legacy"}),
     ]
 
 
@@ -623,8 +623,9 @@ async def test_cli_reply_refuses_running_implement_task_without_stopping_it_and_
     stopped: list[str] = []
 
     async def started(id: str, effect: Effect, state: State) -> Outcome:
-        extra = {"driver": "pi"} if effect.data["role"] == "implement" else {}
-        return "run.started", effect.data["run"], {"host": "local", "stream": f"/s/{id}.jsonl"} | extra
+        impl = effect.data["role"] == "implement"
+        data = {"host": "box-1" if impl else "local", "stream": f"/s/{id}.jsonl"} | ({"driver": "pi"} if impl else {})
+        return "run.started", effect.data["run"], data
 
     async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
@@ -694,8 +695,12 @@ async def test_cli_reply_refuses_running_implement_task_without_stopping_it_and_
             self_reply = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["reply", t_parent, "self"], env={"CCU_RUN": owner_child}
             )
+            wrong_verb = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["message", t_parent, "keep legacy"], env={"CCU_RUN": owner_a}
+            )
             assert other_lane.exit_code == 1 and "outside this run's lane" in other_lane.output
             assert self_reply.exit_code == 1 and "outside this run's lane" in self_reply.output
+            assert wrong_verb.exit_code == 1 and "child question" in wrong_verb.output
             assert daemon.state[t_parent].open
 
             answered = await asyncio.to_thread(
@@ -712,6 +717,131 @@ async def test_cli_reply_refuses_running_implement_task_without_stopping_it_and_
             )
             assert again.exit_code == 1 and "already closed" in again.output
             assert daemon.state.defects == {}
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cli_message_delivers_to_live_inbox_worker_and_refuses_undeliverable_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    stopped: list[str] = []
+    unstarted: set[str] = set()
+
+    async def started(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.data["about"] in unstarted:
+            return None
+        role = effect.data["role"]
+        about = state.subjects.get(effect.data["about"])
+        is_pi = role == "implement" or (isinstance(about, Task) and str(about.model or "").startswith("pi:"))
+        host = "box-1" if role in ("implement", "builder", "rote", "job") else "local"
+        extra = {"driver": "pi"} if is_pi else {}
+        return "run.started", effect.data["run"], {"host": host, "stream": f"/s/{id}.jsonl"} | extra
+
+    async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        stopped.append(effect.data["run"])
+        return "run.ended", effect.data["run"], {"outcome": "stopped"}
+
+    async def titled(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+    daemon = Daemon(
+        Log(tmp_path / "log.db"),
+        {"run.start": started, "run.follow": follow, "run.stop": stop_run, "title": titled},
+    )
+
+    async def drain() -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 20, "job_caps": 10})
+    daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+    daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
+    daemon.submit("lane.asked", "lane-a", {"text": "coordinate work"})
+    ask_a = f"ask-{daemon.state.seq}"
+    daemon.submit("lane.asked", "lane-b", {"text": "other lane"})
+    await drain()
+    owner_a = daemon.state["lane-a"].run
+    owner_b = daemon.state["lane-b"].run
+    assert owner_a and owner_b
+
+    def queue(brief: str, role: str, **extra: Any) -> str:
+        daemon.submit("task", ask_a, {"run": owner_a, "brief": brief, "role": role, **extra})
+        return f"task-{daemon.state.seq}"
+
+    t_res = queue("read lock path", "research")
+    t_impl = queue("build change", "implement", repo="acme/app")
+    t_rev = queue("review diff", "review")
+    t_pi = queue("local pi research", "research", model="pi:haiku")
+    t_job = queue("run tests", "job", needs={"command": "pytest", "host": "box"})
+    t_queued = queue("after research", "research", after=[t_res])
+    t_done = queue("already finished", "research")
+    t_starting = f"task-{daemon.state.seq + 1}"
+    unstarted.add(t_starting)
+    assert queue("still booting", "research") == t_starting
+    await drain()
+
+    def live_of(tid: str) -> str:
+        return next(r.id for r in daemon.state.live(Run) if r.about == tid)
+
+    run_res, run_impl, run_done = live_of(t_res), live_of(t_impl), live_of(t_done)
+    daemon.submit("run.ended", run_done, {"outcome": "ok", "result": "finished"})
+    await drain()
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            accepted = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["message", t_res, "check the lock path too"],
+                env={"CCU_RUN": owner_a},
+            )
+            assert accepted.exit_code == 0
+            msg_seq = json.loads(accepted.output)["seq"]
+            assert daemon.state[t_res].open and daemon.state[run_res].open
+            assert daemon.state[run_res].inbox == (msg_seq,) and msg_seq in daemon.state[run_res].wakes
+            assert daemon.state[run_res].read == 0
+
+            first_mail = await asyncio.to_thread(CliRunner().invoke, cli.main, ["inbox"], env={"CCU_RUN": run_res})
+            second_mail = await asyncio.to_thread(CliRunner().invoke, cli.main, ["inbox"], env={"CCU_RUN": run_res})
+            assert first_mail.exit_code == 0 and first_mail.output == "task.messaged: check the lock path too\n"
+            assert second_mail.exit_code == 0 and second_mail.output == ""
+            assert daemon.state[run_res].read == 1
+
+            refusals = [
+                (t_impl, "use helper", owner_a, "no live message delivery"),
+                (t_rev, "focus on tests", owner_a, "no live message delivery"),
+                (t_pi, "check rpc", owner_a, "no live message delivery"),
+                (t_job, "stop early", owner_a, "is a job"),
+                (t_starting, "too early", owner_a, "still starting"),
+                (t_queued, "not started", owner_a, "no running worker"),
+                (t_done, "too late", owner_a, "already closed"),
+                (t_res, "   ", owner_a, "cannot be empty"),
+                (t_res, "self note", run_res, "only a lane's coordinator"),
+                (t_res, "wrong lane", owner_b, "outside this run's lane"),
+            ]
+            for target, body, caller, expected in refusals:
+                before = daemon.state.seq
+                res = await asyncio.to_thread(
+                    CliRunner().invoke, cli.main, ["message", target, body], env={"CCU_RUN": caller}
+                )
+                assert res.exit_code == 1 and expected in res.output, (target, res.output)
+                assert daemon.state.seq == before
+
+            assert daemon.state[t_impl].open and daemon.state[run_impl].open and daemon.state[run_impl].inbox == ()
+            assert daemon.state[t_rev].open and daemon.state[t_pi].open and daemon.state[t_job].open
+            assert daemon.state[t_starting].open and daemon.state[t_queued].open and stopped == []
+            assert daemon.log.page("kind = ?", 0, daemon.state.seq + 1, 10, ("task.stopped",)) == []
+            with contextlib.closing((replay_log := Log(tmp_path / "log.db")).db):
+                replayed = replay_log.replay()
+            assert replayed.defects == {} and replayed[run_res].inbox == (msg_seq,) and replayed[run_res].read == 1
     finally:
         if daemon.timer:
             daemon.timer.cancel()

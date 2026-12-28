@@ -23,8 +23,9 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
+    "say decide page task task.updated task.stopped task.replied task.messaged lane.stopped ruling change.reported "
+    "lane.configured context.put lane.asked ask.deliverable ask.title curated problem tell "
+    "drive.started drive.revised".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 RETIRED = ("canvas", "rewrite")
@@ -45,19 +46,23 @@ def prepare(
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
-    if kind in ("task.stopped", "lane.stopped", "task.updated"):
+    if kind in ("task.stopped", "task.replied", "task.messaged", "lane.stopped", "task.updated"):
         t = subjects.get(subject)
-        if kind == "task.stopped" and not isinstance(t, Task):
+        if kind != "lane.stopped" and not isinstance(t, Task):
             return f"{subject} is not a task"
         ok_lanes = (
             (t.id, t.parent)
             if kind == "lane.stopped" and isinstance(t, Lane)
-            else (t.lane, *((state[t.lane].parent,) if kind == "task.stopped" and t.role == "parent" else ()))
+            else (state[t.lane].parent,)
+            if kind == "task.replied" and isinstance(t, Task) and t.role == "parent"
+            else (t.lane, *((state[t.lane].parent,) if kind != "task.updated" and t.role == "parent" else ()))
             if kind != "lane.stopped" and isinstance(t, Task)
             else ()
         )
         if ok_lanes and not ((local and not data.get("run")) or bool(lane and lane in ok_lanes)):
             return f"{subject} is outside this run's lane"
+        if kind in ("task.messaged", "task.replied") and isinstance(run, Run) and run.role != "owner":
+            return "only a lane's coordinator can message a worker or reply to a child question"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "curated":
@@ -122,7 +127,12 @@ def prepare(
         except drive.DriveError as error:
             return str(error)
         return {k: v for k, v in data.items() if k in ("run", "ledger") and v is not None} | {"plan": plan}
-    return why if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None else data
+    if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None:
+        return why
+    if kind == "task.messaged" and isinstance(t := subjects.get(subject), Task):
+        if not reduce.worker_deliverable(t, reduce.live_worker(subjects, t)):
+            return f"{subject}'s {t.role} worker has no live message delivery"
+    return data
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:

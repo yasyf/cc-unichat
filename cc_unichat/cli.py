@@ -40,7 +40,7 @@ TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda 
 ROLE_HELP = "; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + "."
 DEFAULT_VERBS = (
     *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
-    *"reply change show log ruling page check spend problem tell title".split(),
+    *"reply message change show log ruling page check spend problem tell title".split(),
     *"context put|drive check|drive start|drive revise|drive stop".split("|"),
 )
 MCP_VERBS = (*DEFAULT_VERBS, "steer")
@@ -486,7 +486,15 @@ def stop_lane(lane: str, why: str, owner: str | None) -> None:
 @click.argument("answer")
 def reply(task: str, answer: str) -> None:
     """Answer a child lane's ask-parent question."""
-    send("task.stopped", task, why=answer)
+    send("task.replied", task, why=answer)
+
+
+@main.command()
+@click.argument("task")
+@click.argument("text")
+def message(task: str, text: str) -> None:
+    """Message a running worker (if deliverable)."""
+    send("task.messaged", task, text=text)
 
 
 @main.command("ask-parent")
