@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .hosts import PROFILES, parse_json
@@ -28,38 +28,11 @@ QUIET = frozenset(
     "tool_execution_start tool_execution_update tool_execution_end queue_update "
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
-NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
-GIT_PIN = re.compile(
-    r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
-)
-PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
+HARNESS_PIN = re.compile(r"^git:([^/:\s]+/[^/@\s#]+(?:/[^/@\s#]+)+)@([0-9a-fA-F]{40})$")
+REMOTE_HOME = "~/.local/state/cc-unichat/pi"
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
     'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
-)
-REMOTE_PREP = (
-    "import json, os, shutil, sys, tempfile\n"
-    "from pathlib import Path\n"
-    "os.umask(0o077)\n"
-    "d = json.load(sys.stdin)\n"
-    "def put(p, s):\n"
-    "    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "    fd, t = tempfile.mkstemp(dir=p.parent)\n"
-    "    os.fchmod(fd, 0o600)\n"
-    "    with os.fdopen(fd, 'w') as f: f.write(s)\n"
-    "    os.replace(t, p)\n"
-    "h = Path(d['home']).expanduser()\n"
-    "ad, sd = h / 'agents' / d['role'], h / 'sessions'\n"
-    "sd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
-    "sf, gd = ad / 'settings.json', ad / 'git'\n"
-    "try: old = json.loads(sf.read_text()).get('packages') if sf.is_file() and not sf.is_symlink() else None\n"
-    "except Exception: old = None\n"
-    "if old != json.loads(d['files']['settings.json']).get('packages') and gd.is_dir() and not gd.is_symlink():\n"
-    "    shutil.rmtree(gd)\n"
-    "for k, v in d['files'].items():\n"
-    "    (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
-    "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
-    "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd)}))\n"
 )
 LIVE: set[Proc] = set()
 
@@ -114,33 +87,21 @@ def home_rel(path: Path) -> str:
     return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
 
 
-def validate_package(entry: object) -> str | dict[str, Any]:
-    src = entry if isinstance(entry, str) else entry.get("source") if isinstance(entry, Mapping) else None
-    if not isinstance(src, str) or not (spec := src.strip()):
-        raise ValueError("pi package source must be a non-empty string")
-    if not (
-        NPM_PIN.fullmatch(spec)
-        or GIT_PIN.fullmatch(spec)
-        or (local_source(spec) and ((spec.startswith("~/") and len(spec) > 2) or Path(spec).is_absolute()))
-    ):
-        raise ValueError(f"invalid or unpinned pi package source: {spec}")
-    if isinstance(entry, str):
-        return spec
-    if set(entry) - PKG_KEYS or not all(
-        isinstance(v, bool) if k == "autoload" else isinstance(v, list) and all(isinstance(x, str) for x in v)
-        for k, v in entry.items()
-        if k != "source"
-    ):
-        raise ValueError("invalid pi package entry")
-    return {k: (list(v) if isinstance(v, list) else v) for k, v in entry.items()} | {"source": spec}
-
-
-def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
-    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
-        raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
-    return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
+def resolve_profile(role: str, profile: Mapping[str, Any]) -> tuple[str, str]:
+    cfg = PROFILES.get("pi") or {}
+    raw_h = cfg.get("harness", "") if (h := profile.get("pi_harness")) is None else h
+    default_p = "profiles/orchestrator" if role == "owner" else cfg.get("profile", "profiles/remote")
+    raw_p = default_p if (p := profile.get("pi_profile")) is None else p
+    if not isinstance(raw_h, str) or not (harness := raw_h.strip()):
+        raise ValueError("pi harness must be a non-empty string")
+    abs_or_home = (harness.startswith("~/") and len(harness) > 2) or Path(harness).is_absolute()
+    if not (HARNESS_PIN.fullmatch(harness) or (local_source(harness) and abs_or_home)):
+        raise ValueError(f"invalid or unpinned pi harness: {harness}")
+    if not isinstance(raw_p, str) or not (rel := raw_p.strip()) or "\\" in rel:
+        raise ValueError(f"invalid pi profile: {raw_p!r}")
+    if (pure := PurePosixPath(rel)).is_absolute() or ".." in pure.parts or not pure.parts:
+        raise ValueError(f"invalid pi profile: {raw_p!r}")
+    return harness, rel
 
 
 def config_fingerprint(*parts: Any) -> str:
@@ -182,10 +143,10 @@ def mcp_flags(profile: Mapping[str, Any], *, local: bool = True) -> tuple[bool, 
     return want and (ccu or bool(profile.get("mcp"))), ccu
 
 
-def home_files(
+def mcp_doc(
     profile: Mapping[str, Any], verbs: Sequence[str] = (), *, local: bool = True, python: str = sys.executable
-) -> dict[str, str | None]:
-    pkgs, exp, servers = resolve_packages(profile), (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
+) -> str | None:
+    exp, servers = (PROFILES.get("pi") or {}).get("exposure", "direct"), {}
     if mcp_flags(profile, local=local)[1]:
         servers["ccu"] = {
             "command": python,
@@ -195,46 +156,73 @@ def home_files(
         }
     for name, spec in (profile.get("mcp") or {}).items():
         servers[name] = {k: v for k, v in spec.items() if k != "type"} | {"exposure": spec.get("exposure", exp)}
-    doc = {"cacheWarming": "off", "quietStartup": True, "defaultProjectTrust": "never", "packages": list(pkgs)}
-    return {
-        "settings.json": json.dumps(doc, indent=2) + "\n",
-        "mcp.json": json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None,
-    }
+    return json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None
 
 
-def remote_prepare(
+def sh_path(path: str) -> str:
+    return f'"$HOME/"{shlex.quote(path[2:])}' if path.startswith("~/") else shlex.quote(path)
+
+
+def remote_setup(
     role: str,
     profile: Mapping[str, Any],
     *,
     secrets: Mapping[str, str] | None = None,
     env_file: str = "",
-    home: str = "~/.local/state/cc-unichat/pi",
-) -> dict[str, Any]:
-    files, sec = home_files(profile, local=False), dict(secrets or ())
+    home: str = REMOTE_HOME,
+) -> tuple[str, str]:
+    harness, rel = resolve_profile(role, profile)
+    sec = dict(secrets or ())
     if bad := [k for k in sec if not (k.isidentifier() and k.isascii())]:
         raise ValueError(f"invalid secret {bad[0]!r}")
     env_body = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sec.items())
-    return {"home": home, "role": role, "files": files, "env_file": env_file if sec else "", "env_body": env_body}
+    ad = f"{sh_path(home)}/agents/{shlex.quote(role)}"
+    lines = [
+        "set -e; umask 077",
+        f'ad={ad}; mkdir -p "$ad" {sh_path(home)}/sessions; rm -f "$ad/settings.json" "$ad/mcp.json"',
+    ]
+    if match := HARNESS_PIN.fullmatch(harness):
+        hp, ref = shlex.quote(match[1]), shlex.quote(match[2].lower())
+        lines += [
+            f'src="$ad/git/"{hp}/{shlex.quote(rel)}/settings.json',
+            f'[ "$(cat "$ad/git/"{hp}/.git/HEAD 2>/dev/null)" = {ref} ] && [ -f "$src" ]'
+            f' || pi --agent-dir "$ad" install {shlex.quote(harness)}',
+        ]
+    else:
+        lines.append(f"src={sh_path(harness)}/{shlex.quote(rel)}/settings.json")
+    lines.append('rm -f "$ad/settings.json" && cp "$src" "$ad/settings.json"')
+    if mcp := mcp_doc(profile, local=False):
+        lines.append(f'printf %s {shlex.quote(mcp)} > "$ad/mcp.json"')
+    if env_file and env_body:
+        ef = shlex.quote(env_file)
+        lines.append(f'mkdir -p "$(dirname {ef})" && rm -f {ef} && cat > {ef}')
+    return "\n".join(lines), env_body
 
 
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
-    agent_dir, sess_dir, pkgs = home / "agents" / role, home / "sessions", resolve_packages(profile)
-    missing = [
-        home_rel(p)
-        for e in pkgs
-        if local_source(s := e if isinstance(e, str) else e["source"]) and not (p := Path(s).expanduser()).exists()
-    ]
-    if missing:
-        raise FileNotFoundError(f"missing pi package {', '.join(missing)}")
+    harness, rel = resolve_profile(role, profile)
+    agent_dir, sess_dir = home / "agents" / role, home / "sessions"
+    agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sf, gd = agent_dir / "settings.json", agent_dir / "git"
-    old = parse_json(sf.read_bytes()).get("packages") if sf.is_file() and not sf.is_symlink() else None
-    if old != list(pkgs) and gd.is_dir() and not gd.is_symlink():
-        shutil.rmtree(gd)
-    for name, want in home_files(profile, verbs, python=python).items():
-        (agent_dir / name).unlink(missing_ok=True) if want is None else write_atomic(agent_dir / name, want)
+    if match := HARNESS_PIN.fullmatch(harness):
+        root = agent_dir / "git" / match[1]
+        src, head = root / rel / "settings.json", root / ".git" / "HEAD"
+        if not (src.is_file() and head.is_file() and head.read_text().strip() == match[2].lower()):
+            (agent_dir / "settings.json").unlink(missing_ok=True)
+            cmd = [resolve_binary(local=True), "--agent-dir", str(agent_dir), "install", harness]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode:
+                err = (res.stderr or res.stdout).strip() or f"exit {res.returncode}"
+                raise RuntimeError(f"pi install {harness} failed: {err}")
+    else:
+        src = Path(harness).expanduser() / rel / "settings.json"
+    if not src.is_file():
+        raise FileNotFoundError(f"missing pi profile {rel if match else home_rel(src)}")
+    write_atomic(agent_dir / "settings.json", src.read_bytes())
+    mcp = mcp_doc(profile, verbs, python=python)
+    (agent_dir / "mcp.json").unlink(missing_ok=True) if mcp is None else write_atomic(agent_dir / "mcp.json", mcp)
     return agent_dir, sess_dir
 
 
@@ -249,7 +237,8 @@ def pi_argv(
     effort: str,
     *,
     mode: str = "rpc",
-    session_dir: Path | None = None,
+    agent_dir: Path | str | None = None,
+    session_dir: Path | str | None = None,
     session_id: str | None = None,
     resume: str | None = None,
     sys_file: Path | None = None,
@@ -260,22 +249,18 @@ def pi_argv(
     base_flags = PROFILES["pi"]["args"]
     cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
-    pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
-    return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
+    pairs = (
+        ("--agent-dir", agent_dir),
+        ("--session-dir", session_dir),
+        ("--append-system-prompt", sys_file),
+        ("--session-id", session_id),
+        ("--session", resume),
+    )
+    return [*cmd, *(a for flag, val in pairs if val for a in (flag, str(val))), *extra]
 
 
-def argv(
-    provider: str | None,
-    model: str,
-    effort: str,
-    rules: str,
-    *,
-    resume: str | None = None,
-    mcp: bool = True,
-    extra: Sequence[str] = (),
-    local: bool = True,
-) -> tuple[list[str], bytes]:
-    cmd = pi_argv(provider, model, effort, mode="json", resume=resume, mcp=mcp, extra=extra, local=local)
+def argv(provider: str | None, model: str, effort: str, rules: str, **kw: Any) -> tuple[list[str], bytes]:
+    cmd = pi_argv(provider, model, effort, mode="json", **kw)
     return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
 
 

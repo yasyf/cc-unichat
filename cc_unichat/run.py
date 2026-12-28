@@ -320,10 +320,14 @@ def command(
     rules = role_rules(role, project_rules, repo=repo)
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model, task_model=task_model):
-        pi.resolve_packages(profile)
+        pi.resolve_profile(role, profile)
         (prov, mod), extra = pi.resolve_model(role, profile, model, task_model=task_model), profile.get("args", ())
         mcp = pi.mcp_flags(profile, local=local)[0]
-        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extra=extra, local=local)
+        ad = HOME / "pi" / "agents" / role if local else f"{pi.REMOTE_HOME}/agents/{role}"
+        sd = HOME / "pi" / "sessions" if local else f"{pi.REMOTE_HOME}/sessions"
+        return pi.argv(
+            prov, mod, effort, rules, agent_dir=ad, session_dir=sd, resume=resume, mcp=mcp, extra=extra, local=local
+        )
     if codex.is_codex(picked := task_model or profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
@@ -404,7 +408,7 @@ async def pi_secrets(
     await remember_secrets()
     prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
-    allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
+    allow |= {"openai": {"OPENAI_API_KEY"}, "google": {"GEMINI_API_KEY"}}.get(prov, set())
     names = (config.settings()["secrets"].keys() | allow) - config.kept() - ({"OPENAI_API_KEY", "EXA_API_KEY"} - allow)
     out = {k: v for k in sorted(names) if (v := os.environ.get(k))}
     return out | (await anthropic_key() if prov == "anthropic" else {})
@@ -435,7 +439,7 @@ async def environment(
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
     if is_pi:
         verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
-        agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
+        agent_dir, sess_dir = await asyncio.to_thread(pi.prepare_home, HOME / "pi", role, profile, verbs)
         extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
         prov = pi.resolve_model(role, profile, lane_model, task_model=task_model)[0]
         allow |= {"OPENAI_API_KEY"} if prov == "openai" else set()
@@ -983,14 +987,14 @@ async def start_local_pi(
         mark = int(head["read"]) if "read" in head else existing.read
         return started_out(existing.pid, head.get("model") or model_id, existing.session or head.get("session"), mark)
 
-    watermark, pkgs = int(head["read"]) if "read" in head else read, pi.resolve_packages(profile)
+    watermark, prof_spec = int(head["read"]) if "read" in head else read, pi.resolve_profile(role, profile)
     sys_rules, flags, extra_args = (
         role_rules(role, rules, repo=repo_name),
         pi.mcp_flags(profile),
         profile.get("args", ()),
     )
     pi_env = PROFILES["pi"].get("env", {})
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, list(pkgs), list(extra_args), pi_env)
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, flags, *prof_spec, list(extra_args), pi_env)
     proc: pi.Proc | None = None
     events_only, prior_sent = False, None
     if resident and bound is not None and lane_id is not None:
@@ -1043,7 +1047,7 @@ async def start_local_pi(
         if proc is None:
             pi_dir = HOME / "pi"
             local_env = await environment(run_id, role, verify=True, lane_model=picked, task_model=task_model)
-            sess_dir = Path(local_env["PI_CODING_AGENT_SESSION_DIR"])
+            agent_dir, sess_dir = Path(local_env["PI_CODING_AGENT_DIR"]), Path(local_env["PI_CODING_AGENT_SESSION_DIR"])
             if trees:
                 roots = {var: r.split("/")[1] for var, r in PROFILES["session"]["roots"].items()}
                 local_env |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
@@ -1061,6 +1065,7 @@ async def start_local_pi(
                 provider,
                 model_id,
                 effort,
+                agent_dir=agent_dir,
                 session_dir=sess_dir,
                 session_id=new_sid,
                 resume=resume_arg,
@@ -1224,13 +1229,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     pi_env, env_file = {}, ""
                     if is_pi:
                         secrets = await pi_secrets(role, profile, picked, task_model=task_model)
-                        env_file = f"/dev/shm/{head['step']}.env"
-                        payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=env_file)
-                        prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
-                        got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                        pi_env, env_file = PROFILES["pi"].get("env", {}), payload["env_file"]
-                        extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
-                        extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
+                        env_file = f"/dev/shm/{head['step']}.env" if secrets else ""
+                        script, env_body = pi.remote_setup(role, profile, secrets=secrets, env_file=env_file)
+                        step_cmd = remote("step", *(["--stdin"] if env_body else []), head["host"])
+                        await output(*step_cmd, "--", "sh", "-c", script, stdin=env_body or None)
+                        pi_env = PROFILES["pi"].get("env", {})
                     all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
                     env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
                     load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
@@ -1964,8 +1967,9 @@ LOCAL_HOST, BOX_HOST, PI_HOST = Host(), BoxHost(), PiHost()
 def host_driver(head: Mapping[str, Any], stream: Path | None = None) -> Host:
     if "step" in head:
         # TODO: delete once no pre-swap runs remain after the install
-        legacy = stream is not None and not stream.with_suffix(".step").is_file() and stream.with_suffix(".pid").is_file()
-        return LOCAL_HOST if legacy else BOX_HOST
+        if stream is not None and not stream.with_suffix(".step").is_file() and stream.with_suffix(".pid").is_file():
+            return LOCAL_HOST
+        return BOX_HOST
     return PI_HOST if head.get("driver") == pi.DRIVER else LOCAL_HOST
 
 

@@ -76,6 +76,7 @@ effort = "medium"
 host = "local"
 resume = true
 plugin = true
+pi_profile = "profiles/orchestrator"
 instructions = "roles/codex.md"
 codex_config = [
     'web_search="disabled"',
@@ -113,6 +114,7 @@ pushes = true
 model = "pi:google/gemini-4-neon"
 effort = "high"
 host = "remote"
+pi_profile = "profiles/remote"
 help = "code on a remote machine, pushed to a branch"
 
 [role.operator]
@@ -182,8 +184,9 @@ admin_merge = true
 email = "709645+yasyf@users.noreply.github.com"
 
 [pi]
-args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes"]
-packages = []
+args = ["--no-approve", "--no-context-files", "--no-prompt-templates", "--no-themes"]
+harness = "git:github.com/yasyf/pi-harness@6c3d4744ad81a7c0599c40c28e046799913b8598"
+profile = "profiles/remote"
 mcp = true
 exposure = "direct"
 

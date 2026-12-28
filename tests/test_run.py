@@ -1446,6 +1446,10 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
+        harness = tmp_path / "harness"
+        (harness / "profiles/remote").mkdir(parents=True)
+        (harness / "profiles/remote/settings.json").write_text('{"packages": []}\n')
+        monkeypatch.setitem(PROFILES, "pi", {**PROFILES["pi"], "harness": str(harness)})
         plugin = []
     elif is_codex:
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
@@ -7956,22 +7960,35 @@ async def test_remote_pi_follow_up_and_rework_resume_kept_box_and_session(
     fake_pi.write_text(
         f"""#!/bin/sh
 set -eu
+if [ "$#" -ge 4 ] && [ "$1" = "--agent-dir" ] && [ "$3" = "install" ]; then
+  ad="$2"; spec="${{4#git:}}"; hp="${{spec%@*}}"; sha="${{spec#*@}}"
+  mkdir -p "$ad/git/$hp/.git" "$ad/git/$hp/profiles/remote"
+  printf '%s\\n' "$sha" > "$ad/git/$hp/.git/HEAD"
+  printf '{{"packages":["git:github.com/yasyf/pi-harness"]}}\\n' > "$ad/git/$hp/profiles/remote/settings.json"
+  printf '{{"packages":["%s"]}}\\n' "$4" > "$ad/settings.json"
+  exit 0
+fi
 cat >/dev/null
-sess=""; prev=""
+sess=""; sdir="${{PI_CODING_AGENT_SESSION_DIR:-}}"; adir=""; prev=""
 for arg in "$@"; do
   if [ "$prev" = "--session" ]; then sess="$arg"; fi
+  if [ "$prev" = "--session-dir" ]; then sdir="$arg"; fi
+  if [ "$prev" = "--agent-dir" ]; then adir="$arg"; fi
   prev="$arg"
 done
+case "$sdir" in "~/"*) sdir="$HOME/${{sdir#~/}}" ;; esac
+case "$adir" in "~/"*) adir="$HOME/${{adir#~/}}" ;; esac
+test -f "$adir/settings.json"
 if [ -n "$sess" ]; then
-  if [ ! -f "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl" ]; then
-    echo "missing session $sess in $PI_CODING_AGENT_SESSION_DIR" >&2
+  if [ ! -f "$sdir/$sess.jsonl" ]; then
+    echo "missing session $sess in $sdir" >&2
     exit 1
   fi
 else
   n=$(( $(cat "$FAKE_LOG/pi-n" 2>/dev/null || echo 0) + 1 ))
   printf '%s\\n' "$n" > "$FAKE_LOG/pi-n"
   sess="pi-sess-$n"
-  : > "$PI_CODING_AGENT_SESSION_DIR/$sess.jsonl"
+  : > "$sdir/$sess.jsonl"
 fi
 step=$(( $(cat "$FAKE_LOG/commit-n" 2>/dev/null || echo 0) + 1 ))
 printf '%s\\n' "$step" > "$FAKE_LOG/commit-n"
