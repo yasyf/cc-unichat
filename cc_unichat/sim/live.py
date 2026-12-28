@@ -146,7 +146,8 @@ async def fronted(case: Mapping[str, Any]) -> list[str]:
     said = {"kind": "owner.said", "subject": "https://sim.slack/archives/C1/p1", "data": {"text": case["said"]}}
     expect, turns = {"answer_s": case["answer_s"], "closed": ["ask-1"]}, [{"role": "owner", "real": True}]
     front = Scenario(case["name"], [said], turns=turns, expect=expect)
-    repos = {at[0]: await changes.plugin(at[0], at[1])} if (at := config.target()) else {}
+    at = config.machine().get("sim", {})
+    repos = {at["repo"]: await changes.plugin(at["repo"], Path(at["clone"]).expanduser())} if at else {}
     with tempfile.TemporaryDirectory(prefix="ccu-") as scratch, patch.dict("os.environ", XDG_STATE_HOME=scratch):
         (home := Path(scratch) / "cc-unichat").mkdir()
         with patch.dict(changes.REPOS, repos), patch("cc_unichat.run.HOME", home):
