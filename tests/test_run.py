@@ -8033,6 +8033,7 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         await settle(server)
         [r3] = [r for r in server.state.of(Run) if r.about == t3]
         assert (r3.outcome, r3.host, r3.workspace, r3.session, r3.released) == ("ok", "bx_2", "w-2", "pi-sess-2", False)
+        assert server.state[r1.id].released is True and server.state[r2.id].released is True
         assert r3.head == git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD")
         assert git("-C", str(fakes / "bx_2" / "box" / "r"), "rev-parse", "HEAD^") == r2.head
         calls3 = (fakes / "cc-remote").read_text().splitlines()
@@ -8184,16 +8185,46 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
     t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
     start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
 
-    monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
-    assert await run.kept(story.state, t2, resume_pi=True) is None
-    assert (fakes / "cc-remote").read_text().splitlines() == [
-        "resume w-1 --config c.yaml",
-        "destroy w-1 --config c.yaml",
-    ]
-    monkeypatch.setenv("FAKE_DESTROY", "1")
-    assert await run.kept(story.state, t2, resume_pi=True) is None
+    before = story.state
+    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
+    try:
+        monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is True
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "resume w-1 --config c.yaml",
+            "destroy w-1 --config c.yaml",
+        ]
+
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.delenv("FAKE_RESUME_FAIL")
+        story("run.ended", r2, outcome="failed", result="failed")
+        [start3] = [
+            e
+            for e in story("task", "ask-1", brief="later follow up", role="implement", repo="o/r", after=[t1])
+            if e.kind == "run.start"
+        ]
+        assert await run.kept(story.state, start3.data["about"], resume_pi=True) is None
+        assert (fakes / "cc-remote").read_text().splitlines() == []
+        monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
+        k0, _, d0 = await run.start("11.0", start3, story.state)
+        assert (k0, d0["outcome"]) == ("run.ended", "unstarted")
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "pool claim ccu-11-0 --config c.yaml",
+            "destroy w-1 --config c.yaml",
+        ]
+
+        monkeypatch.delenv("FAKE_GRANT_FAIL")
+        story.state = before
+        monkeypatch.setenv("FAKE_RESUME_FAIL", "1")
+        monkeypatch.setenv("FAKE_DESTROY", "1")
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is True
+    finally:
+        run.EMIT.reset(tok)
     monkeypatch.delenv("FAKE_DESTROY")
     monkeypatch.delenv("FAKE_RESUME_FAIL")
+    story.state = before
 
     (fakes / "cc-remote").write_text("")
     monkeypatch.setenv("FAKE_GRANT_FAIL", "1")
