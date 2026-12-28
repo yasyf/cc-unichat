@@ -36,7 +36,6 @@ MERGED = (
 @pytest.mark.parametrize(
     "extra",
     [
-        pytest.param("", id="neither-set"),
         pytest.param('credential_url = "https://creds.example.test"\n', id="url-without-grant"),
         pytest.param('credential_grant = ["/opt/signer", "sign"]\n', id="grant-without-url"),
         pytest.param('credential_url = "https://creds.example.test"\ncredential_grant = []\n', id="empty-grant-argv"),
@@ -49,6 +48,29 @@ async def test_keyed_rejects_incomplete_credential_config(
     monkeypatch.setattr(run, "HOME", tmp_path)
     (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n' + extra)
     with pytest.raises(RuntimeError, match="credential_url and credential_grant"):
+        await run.keyed("bx_1", "run-1", "o/r")
+
+
+async def test_keyed_without_credential_config_pushes_keys_plainly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    calls: list[tuple[str, ...]] = []
+
+    async def pushed(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
+        calls.append(argv)
+        return b'{"machine": "bx_1"}'
+
+    monkeypatch.setattr(run, "output", pushed)
+    await run.keyed("bx_1", "run-1", "o/r", only=["github"])
+    assert calls == [("cc-remote", "keys", "push", "--only", "github", "bx_1")]
+
+    async def missing_keys(*argv: str, stdin: str | bytes | None = None, err_only: bool = False) -> bytes:
+        return b'{"machine": "bx_1", "missing": {"claude": "x"}}'
+
+    monkeypatch.setattr(run, "output", missing_keys)
+    with pytest.raises(RuntimeError, match="bx_1 missing required keys: claude"):
         await run.keyed("bx_1", "run-1", "o/r")
 
 
