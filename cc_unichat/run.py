@@ -1520,25 +1520,13 @@ class StepWatcher:
         self._reader: asyncio.Task[None] | None = None
         self._retired: dict[asyncio.Task[None], asyncio.subprocess.Process] = {}
         self._argv: tuple[str, ...] | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._lock: asyncio.Lock | None = None
+        self._lock = asyncio.Lock()
         self._crashes = 0
 
-    def _sync_loop(self, want: tuple[str, ...] | None = None) -> asyncio.Lock:
-        if self._loop is not (loop := asyncio.get_running_loop()):
-            self.terminate()
-            self._loop, self._lock = loop, asyncio.Lock()
-        elif want is not None and self._argv is not None and self._argv != want:
-            self._retire(self._proc)
-        assert self._lock is not None
-        return self._lock
-
     def note_fresh(self, key: tuple[str, str]) -> None:
-        self._sync_loop()
         self.fresh.add(key)
 
     def take_fresh(self, key: tuple[str, str]) -> bool:
-        self._sync_loop()
         return (key in self.fresh) and (self.fresh.discard(key) is None)
 
     def _retire(self, proc: asyncio.subprocess.Process | None) -> None:
@@ -1575,7 +1563,7 @@ class StepWatcher:
         await proc.stdin.drain()
 
     async def add(self, machine: str, step: str, pid: str, stream: Path, offset: int) -> WatchEntry:
-        lock, key = self._sync_loop(want := tuple(remote("step", "watch"))), (machine, step)
+        want, key = tuple(remote("step", "watch")), (machine, step)
         self.fresh.discard(key)
         if existing := self.entries.get(key):
             existing.offset = max(existing.offset, offset) if existing.stream == stream else offset
@@ -1583,9 +1571,11 @@ class StepWatcher:
             entry = existing
         else:
             entry = self.entries[key] = WatchEntry(stream, pid, offset)
-        async with lock:
+        async with self._lock:
             if self.entries.get(key) is not entry:
                 return entry
+            if self._argv is not None and self._argv != want:
+                self._retire(self._proc)
             fresh = self._proc is None or self._proc.returncode is not None
             proc = await self._spawn(want)
             try:
@@ -1623,11 +1613,11 @@ class StepWatcher:
             self._crashes, entry.pid = 0, str(ev.get("pid") or entry.pid)
             if (ev_off := int(ev["offset"])) > entry.offset:
                 raw = (ev.get("data") or "").encode("utf-8")
-                if part := raw[max(0, entry.offset - (ev_off - len(raw))) :]:
+                if part := raw[max(0, entry.offset - max(0, ev_off - len(raw))) :]:
                     write_private(entry.stream, part, "ab")
-                entry.offset = ev_off
-                write_step(entry.stream, entry.pid, entry.offset)
-                entry.changed.set()
+                    entry.offset = min(ev_off, entry.offset + len(part))
+                    write_step(entry.stream, entry.pid, entry.offset)
+                    entry.changed.set()
             return
         if kind not in ("exit", "lost", "error") or (entry := self.entries.pop((machine, step), None)) is None:
             return
@@ -1667,12 +1657,12 @@ class StepWatcher:
             return
         self._crashes += 1
         await effects.wait(min(0.1 * (2 ** min(self._crashes - 1, 5)), 5.0))
-        async with self._sync_loop():
+        async with self._lock:
             if self.entries and self._proc is None:
                 with suppress(OSError):
                     await self._send_all(await self._spawn(tuple(remote("step", "watch"))))
 
-    def _drain(self) -> tuple[list[asyncio.Task[Any]], list[asyncio.subprocess.Process]]:
+    async def close(self) -> None:
         for entry in list(self.entries.values()):
             entry.changed.set()
         self.entries.clear()
@@ -1683,10 +1673,6 @@ class StepWatcher:
         self._retired.clear()
         self._proc = self._reader = self._argv = None
         self._crashes = 0
-        return tasks, procs
-
-    async def close(self) -> None:
-        tasks, procs = self._drain()
         for p in procs:
             if p.stdin is not None and not p.stdin.is_closing():
                 with suppress(OSError):
@@ -1700,12 +1686,6 @@ class StepWatcher:
                 with suppress(ProcessLookupError):
                     p.kill()
                 await p.wait()
-
-    def terminate(self) -> None:
-        _, procs = self._drain()
-        for p in procs:
-            with suppress(ProcessLookupError):
-                p.kill()
 
 
 WATCHER = StepWatcher()
@@ -1780,7 +1760,7 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
             pid = str(st.get("pid") or step_pid)
             return at | ({"pid": pid} if pid else {})
         err = str(st.get("error") or "").lower()
-        if st_state == "lost" and ("sandbox" in err or "sandbox_not_ready" in err):
+        if st_state == "lost" and "sandbox" in err:
             return None
         evs = (parse_json(line) for line in stream.read_bytes().splitlines())
         sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
@@ -1863,7 +1843,16 @@ class BoxHost(Host):
             c_head, skip, _, _, progress, _, size = cur
             step_meta = {"progress": progress} if progress else {}
             step_pid, saved = read_step(stream, skip, size)
-            st = await step_status(key[0], key[1], step_pid)
+            try:
+                st = await step_status(key[0], key[1], step_pid)
+            except Exception:
+                if done := ended_from(run, inspect_stream(stream), stream):
+                    WATCHER.remove(*key)
+                    return done
+                existing = WATCHER.entries.get(key)
+                if existing is None or WATCHER._proc is None or WATCHER._proc.returncode is not None:
+                    await WATCHER.add(*key, step_pid, stream, max(saved, existing.offset) if existing else saved)
+                return "run.alive", run.id, step_meta
             if existing := WATCHER.entries.get(key):
                 saved = max(saved, existing.offset)
             if (pid := str(st.get("pid") or step_pid)) and pid != step_pid:
@@ -1881,7 +1870,6 @@ class BoxHost(Host):
             why = f"lost: {err}" if err else f"lost: box {key[0]} ({c_head.get('workspace') or '?'}) is gone"
             return closed(stream, run.id, fresh[2], why=why, paid=fresh[5], head=fresh[0])
 
-        WATCHER._sync_loop()
         task = WATCHER.syncing[key] = asyncio.create_task(run_sync())
         task.add_done_callback(lambda t: WATCHER.syncing.pop(key, None) if WATCHER.syncing.get(key) is t else None)
         return await asyncio.shield(task)

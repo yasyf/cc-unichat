@@ -107,7 +107,10 @@ def reset_watcher(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     watcher = run.StepWatcher()
     monkeypatch.setattr(run, "WATCHER", watcher)
     yield
-    watcher.terminate()
+    for proc in (watcher._proc, *watcher._retired.values()):
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
 
 
 @pytest.fixture

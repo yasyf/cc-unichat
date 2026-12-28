@@ -75,7 +75,7 @@ CLAUDE_OWNER = {
 def make_cc_remote(extra: str = "") -> str:
     return (
         f"#!{sys.executable}\n"
-        "import json, os, pathlib, signal, subprocess, sys, threading\n"
+        "import codecs, json, os, pathlib, signal, subprocess, sys, threading\n"
         "args = sys.argv[1:]\n"
         "log = pathlib.Path(os.environ['FAKE_LOG'])\n"
         "with (log / 'cc-remote').open('a') as f:\n"
@@ -246,13 +246,15 @@ def make_cc_remote(extra: str = "") -> str:
         "            emit_ev('exit', pid, len(data), exitCode=0)\n"
         "            return\n"
         "        out_p, exit_p, lost_p, pid_p = sd / 'out', sd / 'exit', sd / 'lost', sd / 'pid'\n"
-        "        def flush_out(cur_pid: str) -> None:\n"
+        "        dec = codecs.getincrementaldecoder('utf-8')('replace')\n"
+        "        def flush_out(cur_pid: str, final: bool = False) -> None:\n"
         "            nonlocal off\n"
         "            if out_p.is_file():\n"
         "                data = out_p.read_bytes()\n"
-        "                if chunk := data[off:]:\n"
-        "                    off = len(data)\n"
-        "                    emit_ev('output', cur_pid, off, data=chunk.decode('utf-8', 'replace'))\n"
+        "                chunk = data[off:]\n"
+        "                off = len(data)\n"
+        "                if text := dec.decode(chunk, final):\n"
+        "                    emit_ev('output', cur_pid, off, data=text)\n"
         "        while not stop.is_set():\n"
         "            cur_pid = pid_p.read_text().strip() if pid_p.is_file() else pid\n"
         "            flush_out(cur_pid)\n"
@@ -261,12 +263,12 @@ def make_cc_remote(extra: str = "") -> str:
         "                emit_ev('lost', cur_pid, off, error=err)\n"
         "                return\n"
         "            if exit_p.is_file():\n"
-        "                flush_out(cur_pid)\n"
+        "                flush_out(cur_pid, True)\n"
         "                emit_ev('exit', cur_pid, off, exitCode=int(exit_p.read_text().strip()))\n"
         "                return\n"
         "            if cur_pid.isdigit() and not alive(int(cur_pid)):\n"
         "                stop.wait(0.02)\n"
-        "                flush_out(cur_pid)\n"
+        "                flush_out(cur_pid, True)\n"
         "                code = int(exit_p.read_text().strip()) if exit_p.is_file() else 143\n"
         "                emit_ev('exit', cur_pid, off, exitCode=code)\n"
         "                return\n"
@@ -8175,3 +8177,134 @@ async def test_detached_step_stop_kept_sandbox_not_ready_and_host_woke_rechecks_
     assert Effect("run.check", {"run": "run-9"}) in effs
     assert Effect("run.check", {"run": "run-10"}) not in effs
     assert st["run-9"].lapses == 0 and st["run-9"].wait == Wait(deadline=100.0 + RUN_LEASE)
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_step_status_errors_do_not_lapse_or_stop_a_healthy_remote_step(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = fakes / "gate"
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    server = daemon(run.HOME)
+    try:
+        server.submit("owner.said", "C1/1.0", {"text": "keep checking", "channel": "C1"})
+        await settle(server)
+        monkeypatch.setenv("FAKE_SPLIT", "5")
+        monkeypatch.setenv("FAKE_GATE", str(gate))
+        monkeypatch.setenv("FAKE_STEP_STATUS_FAIL", "1")
+        seq = server.submit("task", "ask-1", {"brief": "keep checking", "role": "builder"}).seq
+        await until_true(
+            lambda: any(
+                r.about == f"task-{seq}"
+                and r.stream is not None
+                and len(Path(r.stream).read_text().splitlines()) >= 6
+                for r in server.state.live(Run)
+            )
+        )
+        [builder] = [r for r in server.state.live(Run) if r.about == f"task-{seq}"]
+        assert builder.stream is not None
+        step = run.header(Path(builder.stream))[0]["step"]
+        step_pid = int((fakes / "steps" / step / "pid").read_text().strip())
+
+        def status_calls() -> int:
+            return sum(1 for line in (fakes / "cc-remote").read_text().splitlines() if line.startswith("step status "))
+
+        for _ in range(4):
+            cur = server.state[builder.id]
+            assert cur.open and cur.wait is not None
+            server.submit("deadline.fired", builder.id, {"deadline": cur.wait.deadline})
+            await until_true(lambda: not any(e.kind in ("run.check", "run.stop") for _, e in server.log.pending()))
+
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert status_calls() == 4
+        assert not any(c.startswith("step stop ") for c in calls)
+        assert server.state[builder.id].open and server.state[builder.id].lapses == 0
+        assert run.living(step_pid)
+
+        gate.write_text("")
+        await settle(server)
+        assert server.state[builder.id].outcome == "ok"
+        assert server.state[f"task-{seq}"].outcome == "ok"
+        assert not any(c.startswith("step stop ") for c in (fakes / "cc-remote").read_text().splitlines())
+    finally:
+        gate.write_text("")
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()
+
+
+async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunks(
+    fakes: Path, tmp_path: Path
+) -> None:
+    line1 = json.dumps(
+        {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "aé中😀b"}]}},
+        ensure_ascii=False,
+    )
+    line2 = json.dumps(
+        {"type": "result", "subtype": "success", "session_id": "s-utf8", "result": "aé中😀b"},
+        ensure_ascii=False,
+    )
+    raw_body = f"{line1}\n{line2}\n".encode()
+    zh_at = raw_body.index("中".encode())
+    emoji_at = raw_body.index("😀".encode())
+    cut1, cut2 = zh_at + 1, emoji_at + 2
+    blob, gate1, gate2 = fakes / "split.bin", fakes / "gate1", fakes / "gate2"
+    blob.write_bytes(raw_body)
+    claude_bin = fakes.parent / "bin" / "claude"
+    claude_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, time\n"
+        "sys.stdin.buffer.read()\n"
+        f"data = pathlib.Path({str(blob)!r}).read_bytes()\n"
+        f"chunks = ((data[:{cut1}], {str(gate1)!r}), (data[{cut1}:{cut2}], {str(gate2)!r}), (data[{cut2}:], ''))\n"
+        "for part, gate in chunks:\n"
+        "    sys.stdout.buffer.write(part)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    if gate:\n"
+        "        p = pathlib.Path(gate)\n"
+        "        while not p.exists():\n"
+        "            time.sleep(0.02)\n"
+    )
+    claude_bin.chmod(0o755)
+    story = routed()
+    story("task", "ask-1", brief="stream multibyte", role="builder")
+    [builder] = [r for r in story.state.live(Run) if r.role == "builder"]
+    eff = Effect("run.start", {"run": builder.id, "role": "builder", "about": builder.about, "lane": "lane-a"})
+    try:
+        kind, _, data = await run.start("30.0", eff, story.state)
+        assert kind == "run.started"
+        stream = Path(data["stream"])
+        skip = run.header(stream)[1]
+        started = replace(builder, host=data["host"], workspace=data["workspace"], stream=str(stream))
+        task = asyncio.create_task(follow_ended("30.1", started, story.state.put(started)))
+        await until_true(lambda: stream.read_bytes()[skip:] == raw_body[:zh_at])
+        assert run.read_step(stream, skip, stream.stat().st_size)[1] == zh_at
+        gate1.write_text("")
+        await until_true(lambda: stream.read_bytes()[skip:] == raw_body[:emoji_at])
+        assert run.read_step(stream, skip, stream.stat().st_size)[1] == emoji_at
+        assert run.WATCHER._proc is not None
+        first_watch_pid = run.WATCHER._proc.pid
+        run.WATCHER._proc.kill()
+        await until_true(
+            lambda: run.WATCHER._proc is not None
+            and run.WATCHER._proc.pid != first_watch_pid
+            and run.WATCHER._proc.returncode is None
+        )
+        gate2.write_text("")
+        res = await task
+    finally:
+        gate1.write_text("")
+        gate2.write_text("")
+    assert (res[0], res[2]["outcome"], res[2]["result"]) == ("run.ended", "ok", "aé中😀b")
+    assert b"".join(stream.read_bytes().splitlines(keepends=True)[1:-1]) == raw_body
+
+    overlap = tmp_path / "overlap.jsonl"
+    watcher = run.StepWatcher()
+    entry = watcher.entries[("m-1", "s-1")] = run.WatchEntry(overlap, "p1", 0)
+    watcher._handle({"type": "output", "machine": "m-1", "step": "s-1", "pid": "p1", "offset": 4, "data": "aé"})
+    assert entry.offset == 3
+    watcher._handle({"type": "output", "machine": "m-1", "step": "s-1", "pid": "p1", "offset": 10, "data": "aé中😀"})
+    assert entry.offset == 10
+    watcher._handle({"type": "output", "machine": "m-1", "step": "s-1", "pid": "p1", "offset": 12, "data": "b\n"})
+    assert entry.offset == 12
+    assert overlap.read_bytes() == "aé中😀b\n".encode()
