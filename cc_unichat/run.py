@@ -1152,6 +1152,7 @@ async def start_local_pi(
             pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
             if is_res and lane_id is not None:
                 pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid})
+        await pi.verify_packages(HOME / "pi" / "agents" / role, profile, spawned)
         guard_stopped(state, cur)
         if is_res:
             pi.write_atomic(out_file.with_suffix(".run"), run_id + "\n", mode=0o600)

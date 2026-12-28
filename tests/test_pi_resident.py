@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -37,7 +38,7 @@ def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 FAKE_PI = r"""
-import json, os, pathlib, queue, signal, subprocess, sys, threading, time, uuid
+import json, os, pathlib, queue, re, signal, subprocess, sys, threading, time, uuid
 
 args = sys.argv[1:]
 mode_arg = sess_dir = sess_id = resume_arg = model_arg = think_arg = sys_prompt_arg = None
@@ -115,6 +116,23 @@ if boot_tag := os.environ.get("FAKE_PI_HOLD_BOOT"):
     write_gate(f"{boot_tag}.boot", str(os.getpid()))
     while not (gate_dir / f"{boot_tag}.bootgo").exists():
         time.sleep(0.005)
+
+if ad and (mirror := os.environ.get("FAKE_PI_GIT_MIRROR")):
+    skip = {x for x in os.environ.get("FAKE_PI_SKIP_GIT", "").split(",") if x}
+    git_re = re.compile(
+        r"(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/|git:(?:git@([^:\s]+):|([^/:\s]+)/))"
+        r"([^/@\s#]+(?:/[^/@\s#]+)+)[@#](\S+)"
+    )
+    for entry in pkgs:
+        src = entry if isinstance(entry, str) else entry.get("source", "")
+        if not (m := git_re.fullmatch(src)) or src in skip:
+            continue
+        host = m[1].lower() if m[1] else (m[2] or m[3])
+        dst = pathlib.Path(ad) / "git" / host / m[4].removesuffix(".git")
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", mirror, str(dst)], check=True)
+            subprocess.run(["git", "-C", str(dst), "checkout", "-q", m[5]], check=True)
 
 sess_dir = sess_dir or pathlib.Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR", "."))
 sess_dir.mkdir(parents=True, exist_ok=True)
@@ -412,6 +430,8 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.delenv("AGENT_CORE_TOOL_SOCKETS", raising=False)
     monkeypatch.setenv("FAKE_PI_LOG", str(log_file))
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
+    monkeypatch.delenv("FAKE_PI_GIT_MIRROR", raising=False)
+    monkeypatch.delenv("FAKE_PI_SKIP_GIT", raising=False)
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
@@ -1128,7 +1148,9 @@ async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
     (clone / "a.txt").write_text("base\n")
     git("-C", str(clone), "add", "a.txt")
     git("-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base")
-    git("-C", str(clone), "push", "-u", "origin", "main")
+    git("-C", str(clone), "tag", "v1.0.0")
+    git("-C", str(clone), "push", "-u", "origin", "main", "--tags")
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
     monkeypatch.setitem(run.REPOS, "o/r", changes.Repo("o/r", {}, clone=clone))
 
     d = make_test_daemon(home)
@@ -1251,7 +1273,7 @@ async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
 
     agent_dir, _ = pi.prepare_home(home / "pi", "owner", {}, ())
     cached = agent_dir / "git" / "github.com" / "org" / "repo"
-    cached.mkdir(parents=True)
+    assert cached.is_dir()
     marker = cached / "marker"
     marker.write_text("v1\n")
     pi.prepare_home(home / "pi", "owner", {}, ())
@@ -1408,7 +1430,23 @@ async def test_resident_relaunches_on_config_fingerprint_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["git:github.com/org/repo@1111111"]})
+    origin, work = tmp_path / "pkg-origin.git", tmp_path / "pkg-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "pkg.txt").write_text("v1\n")
+    git("-C", str(work), "add", "pkg.txt")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1")
+    c1 = git("-C", str(work), "rev-parse", "HEAD")
+    (work / "pkg.txt").write_text("v2\n")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", "v2")
+    c2 = git("-C", str(work), "rev-parse", "HEAD")
+    git("-C", str(work), "push", "-u", "origin", "main")
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": [f"git:github.com/org/repo@{c1}"]})
     d = make_test_daemon(home)
     lane_id = "lane-pi"
     try:
@@ -1423,10 +1461,9 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         fp1 = meta1["config"]
 
         stale_git = home / "pi" / "agents" / "owner" / "git" / "github.com" / "org" / "repo"
-        stale_git.mkdir(parents=True)
-        (stale_git / "old").write_text("1111111\n")
+        (stale_git / "old").write_text("stale\n")
         monkeypatch.setitem(
-            hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["git:github.com/org/repo@2222222"]}
+            hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": [f"git:github.com/org/repo@{c2}"]}
         )
         d.submit("lane.asked", lane_id, {"text": "ECHO_META second"})
         r2 = await wait_until(
@@ -1437,7 +1474,7 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         assert "resumed=True" in (r2.result or "")
         meta2 = pi.read_meta(home, lane_id)
         assert meta2.get("config") != fp1
-        assert not (home / "pi" / "agents" / "owner" / "git").exists()
+        assert not (stale_git / "old").exists() and git("-C", str(stale_git), "rev-parse", "HEAD") == c2
 
         pid2 = r2.pid
         assert run.living(pid2)
@@ -2417,3 +2454,130 @@ async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
 
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})
     assert read_pkgs(await run.environment("run-op-over", "operator", task_model="pi:neon")) == []
+
+
+@pytest.mark.anyio
+async def test_local_pi_verifies_git_package_checkouts_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+
+    origin, work = tmp_path / "pkg-origin.git", tmp_path / "pkg-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "ext.ts").write_text("v1\n")
+    git("-C", str(work), "add", "ext.ts")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "old")
+    old_sha = git("-C", str(work), "rev-parse", "HEAD")
+    (work / "ext.ts").write_text("v2\n")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", "new")
+    new_sha = git("-C", str(work), "rev-parse", "HEAD")
+    git("-C", str(work), "push", "-u", "origin", "main")
+
+    ch_src = f"git:github.com/org/captain-hook@{new_sha}"
+    notes_src = f"git:github.com/org/cc-notes@{new_sha}"
+    plugin_src = f"git:github.com/org/cc-unichat@{new_sha}"
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {
+            **hosts.PROFILES["pi"],
+            "local_packages": [{"source": ch_src, "skills": []}, notes_src],
+            "local_plugin_packages": [plugin_src],
+        },
+    )
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "checkout": False})
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
+
+    def make_start(seq: int, role: str) -> tuple[State, Effect]:
+        s = State()
+        s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check pins", "channel": "C1"})
+        s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+        s, effs = step(s, seq, "task", "ask-1", {"brief": f"run {seq}", "role": role, "model": "pi:neon"})
+        return s, next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+
+    def log_rows() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
+
+    agent_dir = home / "pi" / "agents" / "operator"
+    git("clone", "-q", str(origin), str(agent_dir))
+    monkeypatch.setenv("FAKE_PI_SKIP_GIT", ch_src)
+    s_miss, eff_miss = make_start(3, "operator")
+    k_miss, _, d_miss = await run.start("3.0", eff_miss, s_miss)
+    assert k_miss == "run.ended" and d_miss["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {ch_src}" in d_miss["result"]
+    assert str(home) not in d_miss["result"]
+    rows_miss = log_rows()
+    assert len([r for r in rows_miss if r["op"] == "launch"]) == 1
+    assert not any(r["op"] == "turn" for r in rows_miss)
+    await wait_until(lambda: not run.living(rows_miss[-1]["pid"]))
+
+    ch_dir = agent_dir / "git" / "github.com" / "org" / "captain-hook"
+    ch_dir.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="missing or stale pi package checkout"):
+        await pi.verify_packages(agent_dir, hosts.PROFILES["role"]["operator"], changes.spawned)
+    ch_dir.rmdir()
+
+    git("clone", "-q", str(origin), str(ch_dir))
+    git("-C", str(ch_dir), "checkout", "-q", old_sha)
+    monkeypatch.delenv("FAKE_PI_SKIP_GIT")
+    s_stale, eff_stale = make_start(4, "operator")
+    k_stale, _, d_stale = await run.start("4.0", eff_stale, s_stale)
+    assert k_stale == "run.ended" and d_stale["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {ch_src}" in d_stale["result"]
+    rows_stale = log_rows()
+    assert len([r for r in rows_stale if r["op"] == "launch"]) == 2
+    assert not any(r["op"] == "turn" for r in rows_stale)
+    await wait_until(lambda: not run.living(rows_stale[-1]["pid"]))
+
+    git_root = agent_dir / "git"
+    shutil.rmtree(git_root)
+    assert not git_root.exists()
+    s_ok, eff_ok = make_start(5, "operator")
+    k_ok, _, d_ok = await run.start("5.0", eff_ok, s_ok)
+    assert k_ok == "run.started" and d_ok["driver"] == pi.DRIVER
+    r_ok = replace(
+        s_ok[eff_ok.data["run"]],
+        stream=d_ok["stream"],
+        pid=d_ok["pid"],
+        host="local",
+        driver=pi.DRIVER,
+        session=d_ok["session"],
+    )
+    ek_ok, _, ed_ok = await follow_end("5.1", r_ok.id, d_ok["stream"], s_ok.put(r_ok))
+    assert ek_ok == "run.ended" and ed_ok["outcome"] == "ok"
+    await wait_until(lambda: not run.living(d_ok["pid"]))
+    for name in ("captain-hook", "cc-notes", "cc-unichat"):
+        dst = agent_dir / "git" / "github.com" / "org" / name
+        assert git("-C", str(dst), "rev-parse", "HEAD") == new_sha
+    assert len([r for r in log_rows() if r["op"] == "turn"]) == 1
+
+    monkeypatch.setenv("FAKE_PI_SKIP_GIT", ch_src)
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:neon", "driver": pi.DRIVER})
+        d.submit("lane.asked", lane_id, {"text": "missing guard on resident"})
+        await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and not d.running
+                and (runs := [x for x in d.state.of(Run) if x.lane == lane_id])
+                and all(not x.open for x in runs)
+            )
+        )
+        runs = [x for x in d.state.of(Run) if x.lane == lane_id]
+        assert runs and all(
+            r.outcome == "unstarted" and f"missing or stale pi package checkout: {ch_src}" in (r.result or "")
+            for r in runs
+        )
+        assert not pi.meta_path(home, lane_id).exists()
+        rows_res = log_rows()
+        assert len([r for r in rows_res if r["op"] == "turn"]) == 1
+        await wait_until(lambda: not run.living(rows_res[-1]["pid"]))
+    finally:
+        await cleanup_daemon(d, home, lane_id)
