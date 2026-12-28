@@ -39,7 +39,7 @@ export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: Link
     root.render(<Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />);
   });
   const frag = document.createDocumentFragment();
-  while (host.firstChild) frag.appendChild(host.firstChild);
+  for (const child of Array.from(host.childNodes)) frag.appendChild(child.cloneNode(true));
   root.unmount();
   return frag;
 }
