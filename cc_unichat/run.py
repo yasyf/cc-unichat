@@ -1165,7 +1165,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         )
         root = not (bound and bound.parent)
         if sprite and not head and not fresh:
-            found = await kept(state, data["about"], resume_pi=is_pi and resuming)
+            if cur.host and cur.workspace:
+                found = {"host": cur.host, "workspace": cur.workspace, "step": None, "session": cur.session}
+            else:
+                found = await kept(state, data["about"], resume_pi=is_pi and resuming)
         if found and not found["step"]:
             resume = found["session"]
         elif is_pi and head.get("kept") and head.get("session"):
@@ -1196,7 +1199,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if fresh and (w := sub.needs.get("work")):
                 wrun = hosts.latest_run(state, w)
             elif sprite and is_pi and resuming and not head.get("kept"):
-                fallback = prior_pi(state, data["about"], kept_only=False)
+                fallback = reduce.prior_pi(state, data["about"], kept_only=False)
                 if fallback and (fallback.about == sub.id or not sub.needs.get("ref")):
                     wrun = fallback
         ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
@@ -1710,54 +1713,6 @@ class StepWatcher:
 WATCHER = StepWatcher()
 
 
-def keep_box(state: State, r: Subject | None) -> bool:
-    if not (isinstance(r, Run) and r.driver == pi.DRIVER and r.outcome in ("ok", "failed") and r.session):
-        return False
-    if reduce.lane_stopped(state, reduce.lane_of_run(state, r)):
-        return False
-    if not PROFILES["role"].get(r.role, {}).get("resume", True):
-        return False
-    return not (isinstance(t := state.subjects.get(r.about), Task) and t.needs.get("node") == "review")
-
-
-def prior_pi(state: State, about: str, *, kept_only: bool = True) -> Run | None:
-    if not isinstance(task := state.subjects.get(about), Task):
-        return None
-    pool = [
-        r
-        for r in state.of(Run)
-        if r.driver == pi.DRIVER
-        and r.finished is not None
-        and r.outcome in ("ok", "failed")
-        and (
-            bool(r.host and r.workspace and r.session and r.released is not True)
-            and not reduce.workspace_held(state, r.workspace)
-            if kept_only
-            else bool(r.head)
-        )
-    ]
-
-    def pick(runs: Sequence[Run]) -> Run | None:
-        return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
-
-    if same := pick([r for r in pool if r.about == task.id]):
-        return same
-    if not pool or task.needs.get("node") is not None:
-        return None
-    after = {
-        *task.after,
-        *(w for d in task.after if isinstance(dt := state.subjects.get(d), Task) and (w := dt.needs.get("work"))),
-    }
-    matched = [
-        (r, pt)
-        for r in pool
-        if isinstance(pt := state.subjects.get(r.about), Task) and pt.repo == task.repo and pt.role == task.role
-    ]
-    if dep := pick([r for r, pt in matched if r.about in after and pt.needs.get("node") != "review"]):
-        return dep
-    return pick([r for r, pt in matched if pt.ask == task.ask and not pt.needs.get("node")])
-
-
 async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str, Any] | None:
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
@@ -1786,7 +1741,7 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
         sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
         session = next((s for s in sids if isinstance(s, str) and s), None) or last.session
         return {"host": last.host, "workspace": last.workspace, "step": None, "session": session}
-    if not resume_pi or (prior := prior_pi(state, about)) is None:
+    if not resume_pi or (prior := reduce.prior_pi(state, about)) is None:
         return None
     try:
         await output(*remote("resume", prior.workspace))
@@ -1919,7 +1874,7 @@ class BoxHost(Host):
         self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
     ) -> dict[str, Any]:
         host, workspace = head.get("host"), head.get("workspace")
-        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and keep_box(state, run)
+        shared, keep = reduce.workspace_held(state, workspace), bool(workspace) and reduce.keep_box(state, run)
         if workspace and not shared:
             verb = ("suspend", workspace) if keep else ("destroy", workspace)
             try:
