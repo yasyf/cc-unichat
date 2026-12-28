@@ -10,7 +10,7 @@ import pytest
 from cc_unichat import marks, reduce
 from cc_unichat.intake import event_of
 from cc_unichat.marks import mark, note
-from cc_unichat.model import OWNER, Ask, Effect, Event, Post, State, Task
+from cc_unichat.model import OWNER, Ask, Effect, Event, Post, State, Subjects, Task
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
 from tests.walk import walk
@@ -217,7 +217,9 @@ def test_marks_read_only_the_asks_an_event_reaches_and_show_what_reading_every_a
     compared: list[Effect] = []
 
     def both(before: State, after: State, event: Event, effects: list[Effect]) -> reduce.Result:
-        assert dict(after.subjects.links.items()) == walked(after), event
+        mark_links = {k: set(v) for k, v in after.subjects.links.items() if k[0] in {"wait", "ask", "source", "reply"}}
+        assert mark_links == walked(after), event
+        assert after.subjects.links == Subjects(dict(after.subjects)).links, event
         got = marks.marked(before, after, event, effects)
         with monkeypatch.context() as every:
             every.setattr(marks, "near", lambda state, _: (a.id for a in state.of(Ask)))

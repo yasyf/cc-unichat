@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import changes, pages, run, spend
+from cc_unichat import changes, pages, reduce, run, spend
 from cc_unichat.changes import Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -622,3 +623,104 @@ def test_ordinary_run_alive_heartbeat_skips_idle_scan(monkeypatch: pytest.Monkey
     story.at += 30.0
     story("run.alive", run_id, progress="working", dollars=0.25, tokens={"input": 100})
     assert story.state[run_id].progress == "working" and story.state[run_id].dollars == 0.25
+
+
+def test_idle_and_settle_bound_to_affected_asks_across_drives_and_old_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story, ask_a, run_a = open_deliverable_story(deliverable="Ship A", with_context=False)
+    story("lane.configured", "lane-other", channel="C2")
+    story("lane.asked", "lane-other", text="Other work", deliverable="Ship B")
+    ask_b, run_b = f"ask-{story.state.seq}", story.state["lane-other"].run
+    assert run_b is not None
+    story("lane.asked", "lane-proj", text="Child work", parent=ask_a)
+    ask_child = f"ask-{story.state.seq}"
+    story("run.ended", run_a, outcome="ok")
+    if (run_child := story.state["lane-proj"].run) is not None:
+        story("run.ended", run_child, outcome="ok")
+    assert story.state[f"idle-{ask_a}"].open
+
+    def filler(tag: str) -> list[Any]:
+        return [
+            *(Ask(id=f"ask-{tag}-{i}", wait=None, words=f"old {i}", source=f"s-{tag}-{i}", lane="lane-other") for i in range(60)),
+            *(Task(id=f"task-{tag}-{i}", wait=None, ask=f"ask-{tag}-{i}", lane="lane-other", brief="old", outcome="ok") for i in range(60)),
+            *(Run(id=f"run-{tag}-{i}", wait=None, role="builder", about=f"task-{tag}-{i}", lane="lane-other", outcome="ok") for i in range(60)),
+            *(Post(id=f"post-{tag}-{i}", wait=None, about=f"ask-{tag}-{i}", channel="C2", doc=SAID, at=1.0, ref=f"r/{tag}/{i}") for i in range(60)),
+            *(Record(id=f"{tag}/QN{i}", wait=None, kind="question", path=f"p/{i}", title="old", status="done", lane="lane-other") for i in range(20)),
+        ]
+
+    story.state = story.state.put(*filler("d1"))
+
+    # Second independent drive with its own unrelated history.
+    drive2, ask2, run2 = open_deliverable_story(deliverable="Ship Drive 2", with_context=False)
+    drive2("run.ended", run2, outcome="ok")
+    drive2.state = drive2.state.put(*filler("d2"))
+    assert drive2.state[f"idle-{ask2}"].open
+
+    checked: list[str] = []
+    real_activity = pages.ask_activity
+
+    def record_activity(state: State, ask: Ask) -> tuple[str, list[str], bool]:
+        checked.append(ask.id)
+        return real_activity(state, ask)
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    monkeypatch.setattr(pages, "ask_activity", record_activity)
+    monkeypatch.setattr(pages, "runs_by", fail_scan)
+    monkeypatch.setattr(pages, "posts_by", fail_scan)
+
+    # 1. Heartbeat on lane-other triggers zero ask_activity evaluations.
+    story.at += 10.0
+    story("run.alive", run_b, progress="step 1", dollars=0.1, tokens={"input": 50})
+    assert checked == []
+
+    # 2. Deliverable change on ask_a evaluates only lane-proj, never lane-other.
+    story("ask.deliverable", ask_a, deliverable="Ship A v2")
+    assert ask_a in checked and ask_b not in checked
+    checked.clear()
+
+    # 3. Direct paths across alternating independent drives and old snapshots never call State.of.
+    monkeypatch.setattr(State, "of", fail_scan)
+    d1_old, d2_old = story.state, drive2.state
+    dec = Decision(id="dec-anc", wait=OWNER, ask=ask_child, lane="lane-proj", doc=QUESTION)
+    post_ret = Post(id="post-ret", wait=None, about="dec-anc", channel="C1", doc=QUESTION, at=20.0, returned=("bad",))
+    d1_s1 = replace(d1_old.put(dec, post_ret), seq=d1_old.seq + 1)
+    assert pages.rejected(d1_s1, dec) is True and ask_a not in reduce.live_by(d1_s1)[1]
+
+    # Switch to drive 2, clear deliverable, then switch back to drive 1 and old snapshots.
+    d2_s1 = d2_old.put(replace(d2_old[ask2], deliverable=""))
+    ev2 = Event(d2_s1.seq + 1, drive2.at + 5.0, "ask.deliverable", ask2, {})
+    d2_s2, _ = pages.watch_idle(d2_old, d2_s1, ev2, [])
+    assert f"idle-{ask2}" not in d2_s2.subjects and ask2 in checked
+    checked.clear()
+
+    post_ok = replace(post_ret, returned=(), ref="https://acme.slack.com/archives/C1/p99")
+    d1_s2 = d1_s1.put(post_ok)
+    assert d1_s2.changed(d1_s1) == [post_ok.id]
+    assert pages.rejected(d1_s2, dec) is False and {ask_child, ask_a} <= reduce.live_by(d1_s2)[1]
+
+    ev1 = Event(d1_s2.seq + 1, story.at + 5.0, "post.published", post_ok.id, {"ref": post_ok.ref})
+    d1_s3, _ = pages.watch_idle(d1_s1, d1_s2, ev1, [])
+    assert ask_b not in checked and f"idle-{ask_a}" not in d1_s3.subjects
+    checked.clear()
+
+    # Revisit old drive-2 snapshot and old drive-1 snapshot directly with no rebuild.
+    assert reduce.waiting(d2_old, d2_old[ask2]) == set() and d2_old[f"idle-{ask2}"].open
+    assert f"idle-{ask2}" not in pages.watch_idle(d2_old, d2_s1, ev2, [])[0].subjects
+    assert "dec-anc" in reduce.waiting(d1_s3, d1_s3[ask_child])
+    d1_s4, _ = reduce.settle(d1_s3, "lane-proj", ev1)
+    assert "dec-anc" in d1_s4[ask_child].wait.until
+    assert reduce.lane_work(d1_s4)[2]["lane-proj"]
+
+    # Core structural changed(): identical subjects -> [], independent snapshot -> exact diff without fallback.
+    same = replace(d1_s4, seq=d1_s4.seq + 1)
+    assert same.changed(d1_s4) == []
+    out, _ = pages.watch_idle(d1_s4, same, ev1, [])
+    assert out is same and checked == []
+
+    cleared = State(dict(d1_old.put(replace(d1_old[ask_a], deliverable="")).subjects))
+    assert cleared.changed(d1_old) == [ask_a]
+    after_diff, _ = pages.watch_idle(d1_old, cleared, Event(999, story.at + 20.0, "ask.deliverable", ask_a, {}), [])
+    assert f"idle-{ask_a}" not in after_diff.subjects

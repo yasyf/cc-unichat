@@ -9,12 +9,12 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cli, clock, intake, marks, pages, picture, prcard, reduce, slack
+from cc_unichat import changes, cli, clock, doc, intake, marks, pages, picture, prcard, reduce, slack
 from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
 from cc_unichat.effects import EXECUTORS, Refused
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Effect, Event, Post, State, Undo
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, State, Undo
 from cc_unichat.slack import Drawn, Slack, SlackError, SlackRefused, View, layout, rebind
 from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
 from tests.changes import ONE, QUEUE
@@ -2372,3 +2372,125 @@ def test_pr_card_rebind_omits_ack_pause_fold_only_without_decision_and_fails_clo
         ]
         with pytest.raises(SlackRefused):
             rebind(section, None, head, "", {})
+
+
+def test_marked_and_uncovered_bound_across_drives_and_old_snapshots_without_history_walk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(slack, "SLACK_INDEX")
+
+    def text_doc(text: str) -> dict[str, Any]:
+        return {"blocks": [{"kind": "text", "text": text}]}
+
+    def mk_post(id: str, about: str, raw_doc: dict[str, Any], at: float, ref: str | None = None, **kw: Any) -> Post:
+        return Post(id=id, wait=OWNER if ref is None else None, about=about, channel="C1", doc=raw_doc, at=at, ref=ref, **kw)
+
+    def make_drive(tag: str) -> State:
+        items: list[Any] = [
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="ship", source="web/1", lane="lane-a"),
+        ]
+        for i in range(60):
+            did, pid = f"dec-{tag}-{i}", f"post-{tag}-{i}"
+            items.extend(
+                (
+                    Decision(id=did, wait=None, ask="ask-1", lane="lane-a", doc=QUESTION, closed=f"old {i}", closed_at=1.0),
+                    mk_post(pid, "ask-1", text_doc(f"See {{{did}|h}}"), 1.0, f"{ROOT}{tag}h{i}"),
+                    mk_post(f"post-fold-{tag}-{i}", "ask-1", text_doc("old"), 0.5, f"{ROOT}{tag}f{i}", folded=True, cover=pid),
+                )
+            )
+        items.extend(
+            (
+                Decision(id="dec-open", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+                mk_post("post-open-card", "dec-open", QUESTION, 1.0, f"{ROOT}{tag}1"),
+                mk_post("post-ref", "ask-1", text_doc("Call: {dec-open|ship day}"), 1.0, f"{ROOT}{tag}2"),
+                pages.Page(id="page-ref", wait=None, about="dec-open", lane="lane-a", title="Notes", at=1.0),
+                mk_post("post-page", "page-ref", text_doc("Page link"), 1.0, f"{ROOT}{tag}3"),
+                Decision(id="dec-next", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+                mk_post("post-next", "dec-next", QUESTION, 2.0),
+                Decision(
+                    id="dec-old",
+                    wait=None,
+                    ask="ask-1",
+                    lane="lane-a",
+                    doc=QUESTION,
+                    closed="Use {dec-next|next}",
+                    closed_at=1.0,
+                ),
+                mk_post("post-old", "dec-old", QUESTION, 1.0, f"{ROOT}{tag}4"),
+                changes.Change(
+                    id=f"acme/{tag}#1",
+                    wait=None,
+                    repo=f"acme/{tag}",
+                    number=1,
+                    ask="ask-1",
+                    lane="lane-a",
+                    head="a" * 40,
+                    active=1.0,
+                    approval="dec-next",
+                ),
+                changes.Approval(
+                    id="app-old",
+                    wait=None,
+                    ask="ask-1",
+                    lane="lane-a",
+                    doc=QUESTION,
+                    change=f"acme/{tag}#1",
+                    closed="replaced",
+                    closed_at=1.0,
+                ),
+                mk_post("post-app-old", "app-old", QUESTION, 1.0, f"{ROOT}{tag}a"),
+                mk_post("post-cover", "ask-1", text_doc("cover"), 2.0, f"{ROOT}{tag}5"),
+                mk_post("post-covered", "ask-1", text_doc("covered"), 1.0, f"{ROOT}{tag}6", folded=True, cover="post-cover"),
+            )
+        )
+        return replace(State().put(*items), seq=100)
+
+    drive_a, drive_b = make_drive("a"), make_drive("b")
+
+    def fail_scan(*_: Any, **__: Any) -> Any:
+        raise AssertionError("unrelated history traversed")
+
+    parsed_docs: list[Any] = []
+    real_doc_refs = doc.doc_refs
+    monkeypatch.setattr(State, "of", fail_scan)
+    monkeypatch.setattr(slack, "trail", fail_scan)
+    monkeypatch.setattr(doc, "doc_refs", lambda raw: parsed_docs.append(raw) or real_doc_refs(raw))
+
+    # Drive A decision answered -> republishes referencing post and page post without doc_refs or State.of.
+    s1 = drive_a.put(replace(drive_a["dec-open"], wait=None, answer="Ship today"))
+    after1, effs1 = slack.marked(drive_a, s1, Event(101, 2.0, "decision.answered", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs1 if e.kind == "publish"} == {"post-ref", "post-page"}
+    assert parsed_docs == []
+
+    # Switch to independent Drive B -> same bound behavior, zero rebuilds.
+    b1 = drive_b.put(replace(drive_b["dec-open"], wait=None, answer="Ship today"))
+    _, effs_b1 = slack.marked(drive_b, b1, Event(101, 2.0, "decision.answered", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs_b1 if e.kind == "publish"} == {"post-ref", "post-page"}
+    assert parsed_docs == []
+
+    # Back to Drive A: publishing dec-next wakes both explicit closed_ref and Approval fallback post.
+    base2 = replace(after1, seq=101)
+    s2 = base2.put(replace(base2["post-next"], wait=None, ref=f"{ROOT}7"))
+    after2, effs2 = slack.marked(base2, s2, Event(102, 3.0, "post.published", "post-next", {}), [])
+    assert {e.data["post"] for e in effs2 if e.kind == "publish"} == {"post-old", "post-app-old"}
+
+    # Folding cover uncovers only its folded child, then revisit old drive_b snapshot.
+    base3 = replace(after2, seq=102)
+    s3 = base3.put(replace(base3["post-cover"], folded=True, cover="post-next"))
+    after3, effs3 = slack.uncovered(base3, s3, Event(103, 4.0, "curated", "lane-a", {}), [])
+    assert {e.data["post"] for e in effs3 if e.kind == "publish"} == {"post-covered"}
+    assert after3["post-covered"].folded is False and after3["post-covered"].cover is None
+
+    # Core structural changed(): identical snapshot -> [], detached snapshot -> exact diff.
+    base4 = replace(after3, seq=103)
+    assert base4.changed(base4) == []
+    assert slack.uncovered(base4, base4, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+    assert slack.marked(base4, base4, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+    assert slack.marked(drive_b, drive_b, Event(104, 5.0, "ping", "lane-a", {}), [])[1] == []
+
+    reopened = replace(base4["dec-open"], wait=OWNER, answer=None)
+    detached = State({**base4.subjects, "dec-open": reopened}, seq=base4.seq)
+    assert detached.changed(base4) == ["dec-open"]
+    _, effs4 = slack.marked(base4, detached, Event(105, 6.0, "decision.undone", "dec-open", {}), [])
+    assert {e.data["post"] for e in effs4 if e.kind == "publish"} == {"post-ref", "post-page"}

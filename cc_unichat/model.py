@@ -1,20 +1,49 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, ItemsView, Iterable, Iterator, Mapping, ValuesView
+from collections.abc import Callable, Collection, ItemsView, Iterable, Iterator, Mapping, ValuesView
 from dataclasses import dataclass, field, replace
 from functools import cached_property, reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Any, Self
 
+from . import doc
+
 WEB = "web/"
 LEAF, TOP = 32, 30
 EMPTY: Mapping[Any, Any] = MappingProxyType({})
+OPEN_REC, DONE_REC = ("question", "deviation", "edge", "chunk", "decision"), ("done", "ruled", "superseded", "closed")
+RUN_TITLE_WORDS = 6
 
 type Row = tuple[int, Any]
 type Node = tuple[Node, ...] | Mapping[Any, Any]
-type Links = Ordered[tuple[str, str], frozenset[str]]
+type Bucket = frozenset[str] | Ordered[str, bool]
+type Links = Ordered[tuple[str, str], Bucket]
+
+
+def project_prefix(ctx: str) -> str:
+    return f"{ctx.partition(':')[2].strip('/').rsplit('/', 1)[-1]}/"
+
+
+def child_of(s: Subject) -> str | None:
+    if isinstance(s, Post):
+        return s.about if s.draft or s.done else None
+    return s.parent if isinstance(s, Ask) else getattr(s, "ask", None)
+
+
+def live_post(s: Subject | None) -> bool:
+    return isinstance(s, Post) and bool(s.ref) and not (s.gone or s.draft or s.folded)
+
+
+def title_edges(s: Subject, text: str | None) -> set[tuple[str, str]]:
+    if not text:
+        return set()
+    d = s.title_digest or ""
+    out = {("title_digest", d)}
+    if s.title and not doc.usable_title(s.title, text):
+        out.add(("title_bad", d))
+    return out
 
 
 class Stall(Exception):
@@ -63,6 +92,9 @@ class Subject:
     def working(self) -> bool:
         return self.open
 
+    def edges(self) -> set[tuple[str, str]]:
+        return {("child", p)} if self.open and (p := getattr(self, "ask", None)) is not None else set()
+
 
 @dataclass(frozen=True, kw_only=True)
 class Lane(Subject):
@@ -86,6 +118,12 @@ class Lane(Subject):
     session: str | None = None
     driver: str | None = None
 
+    def edges(self) -> set[tuple[str, str]]:
+        out = {("lane", "")}
+        if self.context and self.parent is None:
+            out.add(("proj_lane", project_prefix(self.context)))
+        return out
+
 
 @dataclass(frozen=True, kw_only=True)
 class Ask(Subject):
@@ -105,6 +143,20 @@ class Ask(Subject):
     kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     mail: str | None = None
     operator: str | None = None
+
+    def edges(self) -> set[tuple[str, str]]:
+        out = title_edges(self, None if self.title_digest == doc.MANUAL else self.words or None)
+        if self.parent:
+            out.add(("ask_parent", self.parent))
+        if self.open:
+            out |= {("source", self.source), *(("wait", i) for i in self.wait.until)}
+            if self.parent is not None:
+                out.add(("child", self.parent))
+            if self.lane is not None:
+                out.add(("lane_ask", self.lane))
+            if self.about is not None:
+                out.add(("ask_about", self.about))
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,6 +182,13 @@ class Task(Subject):
     def working(self) -> bool:
         return self.open or "pending" in self.needs
 
+    def edges(self) -> set[tuple[str, str]]:
+        out = title_edges(self, self.brief or None)
+        if self.open:
+            out |= {("ask", self.ask), ("child", self.ask), *(("wait", i) for i in self.wait.until)}
+            out.update(("dep", d) for d in self.after if isinstance(d, str) and d)
+        return out
+
 
 @dataclass(frozen=True, kw_only=True)
 class Decision(Subject):
@@ -142,6 +201,12 @@ class Decision(Subject):
     picked: tuple[str, ...] = ()
     closed: str | None = None
     closed_at: float | None = None
+
+    def edges(self) -> set[tuple[str, str]]:
+        out = super().edges()
+        if self.closed is not None:
+            out.update(("closed_ref", t) for t, _ in doc.REF.findall(self.closed) if t != self.id)
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -169,6 +234,22 @@ class Post(Subject):
     @property
     def where(self) -> str:
         return self.to or self.channel
+
+    def edges(self, *, refs: bool = True) -> set[tuple[str, str]]:
+        out: set[tuple[str, str]] = {("post_ret" if self.returned else "post_ok", self.about)}
+        if self.open and (self.draft or self.done):
+            out.add(("child", self.about))
+        if self.done and self.ref:
+            out.add(("reply", self.about))
+        if self.ref or self.open:
+            out.add(("post_live", self.about))
+        if self.folded and self.cover and not self.gone:
+            out.add(("cover", self.cover))
+        if self.ref and not (self.gone or self.draft):
+            out.add(("post_about", self.about))
+        if refs and live_post(self):
+            out.update(("post_ref", t) for t in doc.doc_refs(self.doc))
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -203,6 +284,16 @@ class Run(Subject):
     released: bool | None = None
     usage: str | None = None
     driver: str | None = None
+
+    def edges(self) -> set[tuple[str, str]]:
+        titled = self.outcome == "ok" and len((self.result or "").split()) >= RUN_TITLE_WORDS
+        out = title_edges(self, self.result if titled else None)
+        if self.open:
+            if self.role != "judge":
+                out.add(("run_about", self.about))
+            for aid in self.asks if self.role == "owner" else (self.about,) if self.role == "side" else ():
+                out.add(("run_ask", aid))
+        return out
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -242,6 +333,16 @@ class Record(Subject):
     repo: str = ""
     pr: int | None = None
     run: str | None = None
+
+    def edges(self) -> set[tuple[str, str]]:
+        if self.kind not in OPEN_REC or self.status in DONE_REC:
+            return set()
+        out = {("open_rec", "")}
+        if self.lane:
+            out.add(("rec_lane", self.lane))
+        if "/" in self.id:
+            out.add(("rec_prefix", f"{self.id.partition('/')[0]}/"))
+        return out
 
 
 @dataclass(frozen=True)
@@ -369,45 +470,111 @@ class Items(ItemsView[Any, Any]):
         return chain.from_iterable(leaf.items() for leaf in leaves(self._mapping.rows))
 
 
-def edges(s: Subject | None) -> set[tuple[str, str]]:
-    match s:
-        case Ask(wait=Wait(until=until), source=source):
-            return {("source", source), *(("wait", i) for i in until)}
-        case Task(wait=Wait(until=until), ask=ask):
-            return {("ask", ask), *(("wait", i) for i in until)}
-        case Post(about=about, done=True) if s.ref:
-            return {("reply", about)}
-    return set()
+def edges_of(s: Subject | None, *, refs: bool = True) -> set[tuple[str, str]]:
+    if isinstance(s, Post):
+        return s.edges(refs=refs)
+    return fn() if (fn := getattr(s, "edges", None)) is not None else set()
 
 
-def tied(links: Links, id: str, old: Subject | None, new: Subject | None) -> Links:
-    was, now = edges(old), edges(new)
+def post_chain(subjects: Mapping[str, Subject], post: Post) -> set[tuple[str, str]]:
+    if post.returned:
+        return set()
+    out: set[tuple[str, str]] = set()
+    cur = getattr(subjects.get(post.about), "ask", None) or post.about
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        out.add(("heard", cur))
+        cur = a.parent if isinstance(a := subjects.get(cur), Ask) else None
+    return out
+
+
+def packed(ids: set[str]) -> Bucket:
+    return Ordered((x, True) for x in ids) if len(ids) > LEAF else frozenset(ids)
+
+
+def add_id(bucket: Bucket | None, id: str) -> Bucket:
+    if bucket is None:
+        return frozenset((id,))
+    if type(bucket) is frozenset:
+        out = bucket | {id}
+        return Ordered((x, True) for x in out) if len(out) > LEAF else out
+    return bucket.set(id, True)
+
+
+def drop_id(bucket: Bucket, id: str) -> Bucket | None:
+    if type(bucket) is frozenset:
+        return (bucket - {id}) or None
+    out = bucket.set(id, None)
+    return (frozenset(out) if len(out) <= LEAF else out) if out else None
+
+
+def patch(
+    links: Links, digests: frozenset[str], id: str, was: set[tuple[str, str]], now: set[tuple[str, str]]
+) -> tuple[Links, frozenset[str]]:
     for e in was - now:
-        links = links.set(e, (links[e] - {id}) or None)
+        bucket = drop_id(links[e], id)
+        links = links.set(e, bucket)
+        if bucket is None and e[0] == "title_digest":
+            digests = digests - {e[1]}
     for e in now - was:
-        links = links.set(e, links.get(e, frozenset()) | {id})
-    return links
+        prev = links.get(e)
+        links = links.set(e, add_id(prev, id))
+        if prev is None and e[0] == "title_digest":
+            digests = digests | {e[1]}
+    return links, digests
+
+
+def tied(
+    links: Links, digests: frozenset[str], id: str, old: Subject | None, new: Subject | None
+) -> tuple[Links, frozenset[str]]:
+    same_doc = live_post(old) and live_post(new) and old.doc is new.doc
+    return patch(links, digests, id, edges_of(old, refs=not same_doc), edges_of(new, refs=not same_doc))
 
 
 class Subjects(Ordered[str, Subject]):
-    """The subjects by id, with the working ones and the links marks follow kept current beside them on each set."""
+    """The subjects by id, with working subjects and per-snapshot links kept current beside them on each set."""
 
-    __slots__ = ("active", "links")
+    __slots__ = ("active", "links", "digests")
 
     def __init__(self, subjects: Mapping[str, Subject] = EMPTY) -> None:
         super().__init__(pairs := [*subjects.items()])
         ties: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
         for id, s in pairs:
-            for e in edges(s):
+            for e in edges_of(s):
                 ties[e].add(id)
+            if isinstance(s, Post) and not s.returned:
+                for e in post_chain(subjects, s):
+                    ties[e].add(id)
         self.active = Ordered((id, s) for id, s in pairs if s.working)
-        self.links = Ordered((e, frozenset(ids)) for e, ids in ties.items())
+        self.links = Ordered((e, packed(ids)) for e, ids in ties.items())
+        self.digests = frozenset(k[1] for k in ties if k[0] == "title_digest")
 
     def set(self, id: str, s: Subject | None) -> Subjects:
         if (old := self.get(id)) is s:
             return self
         new = super().set(id, s)
-        new.active, new.links = self.active.set(id, s if s and s.working else None), tied(self.links, id, old, s)
+        links, digests = tied(self.links, self.digests, id, old, s)
+        if isinstance(old, Post) or isinstance(s, Post):
+            same_heard = (
+                isinstance(old, Post)
+                and isinstance(s, Post)
+                and not (old.returned or s.returned)
+                and old.about == s.about
+            )
+            if not same_heard:
+                was_h = post_chain(self, old) if isinstance(old, Post) else set()
+                now_h = post_chain(new, s) if isinstance(s, Post) else set()
+                links, digests = patch(links, digests, id, was_h, now_h)
+        relink: set[str] = set()
+        if getattr(old, "ask", None) != getattr(s, "ask", None):
+            relink.update(self.links.get(("post_ok", id), ()))
+        if (old.parent if isinstance(old, Ask) else None) != (s.parent if isinstance(s, Ask) else None):
+            relink.update(self.links.get(("heard", id), ()))
+        for pid in relink:
+            if isinstance(post := new.get(pid), Post):
+                links, digests = patch(links, digests, pid, post_chain(self, post), post_chain(new, post))
+        new.active, new.links, new.digests = self.active.set(id, s if s and s.working else None), links, digests
         return new
 
 
@@ -443,9 +610,8 @@ class State:
         """Ids whose subjects differ from before's: this state's in its order, then the ones it dropped."""
         return self.subjects.changed(before.subjects)
 
-    def linked(self, link: str, id: str) -> frozenset[str]:
-        """Ids tied to id by link: "wait" for open asks and tasks waiting on it, "ask" for its open tasks, "source" for
-        open asks it sourced, and "reply" for done posts with a ref about it."""
+    def linked(self, link: str, id: str) -> Collection[str]:
+        """Ids tied to id by link in this snapshot."""
         return self.subjects.links.get((link, id), frozenset())
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:

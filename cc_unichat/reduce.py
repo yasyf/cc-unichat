@@ -436,35 +436,32 @@ def child_of(s: Subject) -> str | None:
     return s.parent if isinstance(s, Ask) else getattr(s, "ask", None)
 
 
+def ask_kids(state: State, ask: Ask) -> list[Subject]:
+    if not ask.open:
+        return []
+    get = state.subjects.get
+    out: dict[str, Subject] = {i: s for i in state.linked("run_ask", ask.id) if (s := get(i)) is not None}
+    out |= {i: s for i in state.linked("child", ask.id) if (s := get(i)) is not None}
+    out |= {t.id: t for i in ask.wait.until if (t := get(i)) and t.open and not isinstance(t, Run)}
+    return sorted(out.values(), key=lambda s: state.subjects.ordinal(s.id))
+
+
 def waiting(state: State, ask: Ask) -> set[str]:
-    return {s.id for s in state.subjects.values() if s.open and child_of(s) == ask.id}
+    return set(state.linked("child", ask.id))
 
 
 def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
-    raw, heard, asks, kids, seen = defaultdict(list), set(), [], {}, set()
-    for s in state.subjects.values():
-        if s.open and isinstance(s, Run):
-            for aid in s.asks if s.role == "owner" else (s.about,) if s.role == "side" else ():
-                raw[aid].append(s)
-        elif s.open and (p := child_of(s)) is not None:
-            raw[p].append(s)
-        if s.open and isinstance(s, Ask):
-            asks.append(s.id)
-            raw[s.id] += [t for i in s.wait.until if (t := state.subjects.get(i)) and t.open and not isinstance(t, Run)]
-        if isinstance(s, Post) and not s.returned:
-            cur = getattr(state.subjects.get(s.about), "ask", None) or s.about
-            while cur and cur not in heard:
-                heard.add(cur)
-                cur = a.parent if isinstance(a := state.subjects.get(cur), Ask) else None
-    for stack in ([(r, False)] for r in asks):
+    raw, kids, seen = {}, {}, set()
+    for stack in ([(a.id, False)] for a in state.live(Ask)):
         while stack:
             aid, done = stack.pop()
             if done:
-                kids[aid] = list({s.id: s for s in raw[aid]}.values())
+                kids[aid] = raw[aid]
             elif aid not in seen:
                 seen.add(aid)
-                stack += [(aid, True), *((s.id, False) for s in raw[aid] if isinstance(s, Ask) and s.id not in seen)]
-    return kids, heard
+                raw[aid] = own = ask_kids(state, state[aid])
+                stack += [(aid, True), *((s.id, False) for s in own if isinstance(s, Ask) and s.id not in seen)]
+    return kids, {aid for aid in kids if state.linked("heard", aid)}
 
 
 def task_stopped(state: State, run: Run) -> bool:
@@ -519,18 +516,25 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
     """Wake the lane if it has news, then wait each ask on what is open under it, or on the owner once nothing is."""
     if lane_stopped(state, lane_id):
         return state, []
-    asks, effects, lane = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], [], state[lane_id]
-    if lane.run is None and lane.pending:
+    lane, effects, updates = state[lane_id], [], []
+    asks = [a for aid in sorted(state.linked("lane_ask", lane_id), key=state.subjects.ordinal) if (a := state[aid]).front is None]
+    started = lane.run is None and bool(lane.pending)
+    if started:
         run_id = f"run-{event.seq}.{lane_id}" if f"run-{event.seq}" in state.subjects else f"run-{event.seq}"
         events = list(dict.fromkeys((*lane.held, *lane.pending)))
         run, effect = start(event, "owner", lane_id, lane_id, name=run_id, asks=lane.asks, events=events)
-        lane, effects = replace(lane, run=run.id, pending=(), asks=frozenset(), held=()), [*effects, effect]
-        state = state.put(run)
-    state = state.put(replace(lane, wait=until(lane.run) if lane.run else OWNER))
-    for ask in (state[a.id] for a in asks):
-        on = waiting(state, ask) | ({lane.run} if lane.run else set())
-        state = state.put(replace(ask, wait=until(*on) if on else OWNER))
-    return state, effects
+        lane, effects = replace(lane, run=run.id, pending=(), asks=frozenset(), held=()), [effect]
+        updates.append(run)
+    lw = until(lane.run) if lane.run else OWNER
+    if started or lane.wait != lw:
+        updates.append(replace(lane, wait=lw))
+    run_set = (lane.run,) if lane.run else ()
+    for ask in asks:
+        kids = state.linked("child", ask.id)
+        want = until(*kids, *run_set) if (kids or run_set) else OWNER
+        if ask.wait != want:
+            updates.append(replace(ask, wait=want))
+    return (state.put(*updates) if updates else state), effects
 
 
 def resident_lane(lane: Lane, live: Run | None = None) -> bool:
@@ -1591,13 +1595,13 @@ def effect_failed(state: State, event: Event) -> Result:
 
 
 def lane_work(state: State) -> tuple[list[Lane], set[str], dict[str, set[str]], set[str], list[Any]]:
-    lanes, decs, work, direct, devs = [], set(), {}, set(), []
+    lanes = [state[lid] for lid in sorted(state.linked("lane", ""), key=state.subjects.ordinal)]
+    decs, work, direct, devs = set(), {}, set(), []
     parents = {a.parent for a in state.live(Ask) if a.parent}
-    for s in state.subjects.values():
-        if s.wait is None:
-            lanes += [s] if type(s) is Lane else []
-        elif type(s) is Lane:
-            lanes.append(s)
+    for s in state.active.values():
+        if not s.open:
+            continue
+        if type(s) is Lane:
             direct.update((s.id,) if s.run else ())
         elif type(s) is model.Record and s.kind == "deviation":
             devs.append(s)
@@ -1617,7 +1621,8 @@ def lane_work(state: State) -> tuple[list[Lane], set[str], dict[str, set[str]], 
 
 def closed_child(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for old in (a for a in before.live(Ask) if (cur := state.subjects.get(a.id)) and not cur.open):
+    asks = (old for i in state.changed(before) if isinstance(old := before.subjects.get(i), Ask) and old.open)
+    for old in (a for a in asks if (cur := state.subjects.get(a.id)) and not cur.open):
         if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.lane and p.lane in state.subjects:
             state, more = settle(deliver(state, p.lane, event, p.id), p.lane, event)
             effects = [*effects, *more]

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .changes import Change, spawned
+from .changes import spawned
 from .effects import Outcome, executor, wait
-from .hosts import META, seq
+from .hosts import META, reachable, seq
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
-from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, child_of, deliver, drive_of, mail, on, schedule, settle
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_of, mail, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 
@@ -17,9 +17,21 @@ class Defect(Subject):
     tasked: int = 0
     ask: str | None = None
 
+    def edges(self) -> set[tuple[str, str]]:
+        out = super().edges()
+        if not self.signatures:
+            return out
+        out.update(("defect_sig", s) for i, s in enumerate(self.signatures) if not i or s.startswith(REPORTED))
+        if any(i and not s.startswith(REPORTED) for i, s in enumerate(self.signatures)):
+            out.add(("defect_stray", ""))
+        if not self.open:
+            out.add(("cluster", ""))
+            out.add(("defect_asked", "") if self.ask else ("defect_free", ""))
+        return out
+
 
 def clusters(state: State) -> list[Defect]:
-    return [d for d in state.of(Defect) if d.signatures and not d.open]
+    return [state[did] for did in sorted(state.linked("cluster", ""), key=state.subjects.ordinal)]
 
 
 def count(state: State, defect: Defect) -> int:
@@ -29,12 +41,10 @@ def count(state: State, defect: Defect) -> int:
 def detach(state: State, event: Event, defect: Defect, pre: int, origin: int = 0) -> Result:
     if count(state, defect) <= pre or not (isinstance(ask := state.subjects.get(defect.ask or ""), Ask) and ask.open):
         return state, []
-    asks = {ask.id}
-    while extra := {a.id for a in state.of(Ask) if a.parent in asks and a.id not in asks}:
-        asks |= extra
-    if ask.front is not None or any(s.open and child_of(s) in asks for s in state.subjects.values()):
+    if ask.front is not None:
         return state, []
-    if not any(c.ask in asks and c.status == "merged" for c in state.of(Change)):
+    asks = reachable((ask.id,), lambda aid: state.linked("ask_parent", aid))
+    if any(state.linked("child", aid) for aid in asks) or not any(state.linked("merged", aid) for aid in asks):
         return state, []
     state = state.put(detached := replace(defect, ask=None, tasked=pre))
     if earns(state, detached) or not (origin or event.kind == "problem") or ask.lane not in state.subjects:
@@ -66,24 +76,44 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
 
 
 def tallied(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    kept = {s for d in state.of(Defect) for i, s in enumerate(d.signatures) if not i or s.startswith(REPORTED)}
-    strays = {s for d in state.of(Defect) for s in d.signatures} - kept
-    for d in [d for d in state.of(Defect) if strays.intersection(d.signatures)]:
-        trimmed = replace(d, signatures=tuple(s for s in d.signatures if s not in strays))
-        state = state.put(replace(trimmed, tasked=min(d.tasked, count(state, trimmed))))
-    for n, signature in enumerate(s for s in state.defects if s not in kept):
+    strays: set[str] = set()
+    if stray_ids := state.linked("defect_stray", ""):
+        strays = {
+            s
+            for did in stray_ids
+            for i, s in enumerate(state[did].signatures)
+            if i and not s.startswith(REPORTED) and not state.linked("defect_sig", s)
+        }
+        if strays:
+            trimmed = [
+                replace(t, tasked=min(d.tasked, count(state, t)))
+                for did in sorted(stray_ids, key=state.subjects.ordinal)
+                if strays.intersection((d := state[did]).signatures)
+                for t in (replace(d, signatures=tuple(s for s in d.signatures if s not in strays)),)
+            ]
+            state = state.put(*trimmed) if trimmed else state
+    for n, signature in enumerate(s for s in state.defects if not state.linked("defect_sig", s)):
         reported, seen = signature.startswith(REPORTED), state.defects[signature] if signature in strays else 0
         wait = Wait(deadline=event.at + JUDGE_LEASE) if reported else None
         defect = Defect(id=f"defect-{event.seq}.{n}", wait=wait, signatures=(signature,), tasked=seen)
-        named = {d.id: d.signatures[0] for d in clusters(state)}
+        named = {d.id: d.signatures[0] for d in clusters(state)} if reported else {}
         judge = {"question": "defect", "about": defect.id, "defect": signature, "clusters": named}
         state, effects = state.put(defect), [*effects, *([Effect("judge", judge)] if reported else [])]
-    for d in [d for d in clusters(state) if d.ask] if before.defects is not state.defects else ():
-        state, more = detach(state, event, d, count(before, d))
-        effects = [*effects, *more]
-    fixed = [d for d in clusters(state) if d.ask and (ask := state.subjects.get(d.ask)) and not ask.open]
+    if before.defects is not state.defects:
+        for d in [state[did] for did in sorted(state.linked("defect_asked", ""), key=state.subjects.ordinal)]:
+            state, more = detach(state, event, d, count(before, d))
+            effects = [*effects, *more]
+    fixed = [
+        d
+        for did in sorted(state.linked("defect_asked", ""), key=state.subjects.ordinal)
+        if (ask := state.subjects.get((d := state[did]).ask or "")) and not ask.open
+    ]
     state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed)) if fixed else state
-    for defect in [d for d in clusters(state) if earns(state, d)]:
+    for defect in [
+        d
+        for did in sorted(state.linked("defect_free", ""), key=state.subjects.ordinal)
+        if earns(state, d := state[did])
+    ]:
         state, more = earn(state, event, defect)
         effects = [*effects, *more]
     return state, effects
