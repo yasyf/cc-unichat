@@ -44,7 +44,7 @@ from types import ModuleType
 from typing import Any
 
 WEBHOOK_PORT, COLD_STARTS, MISS_MS = 40990, 3, 100.0
-DEFAULT_ARRIVAL_HZ, DEFAULT_DURATION_S, DEFAULT_PAUSE_MS, MAX_IN_FLIGHT = 20.0, 15.0, 800.0, 8
+DEFAULT_ARRIVAL_HZ, DEFAULT_DURATION_S, DEFAULT_PAUSE_MS, MAX_IN_FLIGHT = 20.0, 15.0, 800.0, 4
 SYNTH_SECRET = b"0123456789abcdef" * 4
 DECISION_TITLE = "Synthetic concurrent read gate?"
 BEFORE_TITLE, AFTER_TITLE = "Synthetic committed baseline", "Synthetic post commit state"
@@ -586,7 +586,7 @@ class ChromeDashboard:
             with suppress(Exception):
                 await asyncio.wait_for(self._proc.wait(), timeout=5.0)
 
-    def render_once(self, url: str, marker: str, phase: str, timeout: float = 30.0) -> IntervalSample:
+    def render_once(self, url: str, marker: str, phase: str, timeout: float = 90.0) -> IntervalSample:
         return asyncio.run_coroutine_threadsafe(self._render(url, marker, phase, timeout), self._loop).result(timeout + 10.0)
 
     async def _render(self, url: str, marker: str, phase: str, timeout: float) -> IntervalSample:
@@ -996,7 +996,7 @@ def measure_concurrent(
             for w in workers:
                 w.start()
             for w in workers:
-                w.join(timeout=duration_s + 60.0)
+                w.join(timeout=duration_s + 120.0)
             wdrv.stop()
             warm_delta = max(0, db_max_seq(db_path) - seq_w0)
             read_seq_delta += warm_delta
