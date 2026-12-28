@@ -97,6 +97,18 @@ async def serve_daemon(
             t.cancel()
 
 
+def base_env(home: Path, workdir: Path, origin: Path) -> dict[str, str]:
+    return {"PATH": os.environ["PATH"], "HOME": str(home), "EVAL_CWD": str(workdir), "EVAL_REPO": str(origin)}
+
+
+async def noop_title(id: str, effect: Effect, state: State) -> Outcome:
+    return "titled", effect.data["about"], {"title": "eval", "text": effect.data["text"]}
+
+
+async def noop_release(id: str, effect: Effect, state: State) -> Outcome:
+    return "host.released", effect.data["release"], {}
+
+
 async def run_cli(*argv: str, cwd: Path, env: Mapping[str, str]) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -167,14 +179,10 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         clock[0] = spec["end"]
         return "run.ended", rid, {"outcome": "ok", **{k: spec[k] for k in ("head", "dollars", "tokens")}}
 
-    async def release(id: str, effect: Effect, state: State) -> Outcome:
-        return "host.released", effect.data["release"], {}
-
-    env = os.environ | {"HOME": str(tmp_path / "home"), "EVAL_CWD": str(workdir), "EVAL_REPO": str(origin)}
+    env = base_env(tmp_path / "home", workdir, origin)
     check = '[ "$(cat data.txt)" = fixed ]'
-    async with serve_daemon(
-        tmp_path, {"run.start": start, "run.follow": follow, "host.release": release}, children, lambda: clock[0]
-    ) as (daemon, sock):
+    execs = {"run.start": start, "run.follow": follow, "host.release": noop_release, "title": noop_title}
+    async with serve_daemon(tmp_path, execs, children, lambda: clock[0]) as (daemon, sock):
         common = ("--socket", str(sock), "--lane", "eval-pi", "--prompt", "Fix data.txt")
         rc, out, err = await run_cli(
             *common, "--model", "pi:anthropic/claude-haiku-5-5", "--ref", base, "--check", check, cwd=workdir, env=env
@@ -188,6 +196,7 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         )
         assert (workdir / "data.txt").read_text() == "fixed\n"
 
+        clock[0] = 2000.0
         git_run(workdir, "checkout", "-q", "--detach", base)
         rc2, out2, err2 = await run_cli(*common, "--model", "claude-haiku-5-5", "--check", check, cwd=workdir, env=env)
         assert rc2 == 0, err2
@@ -199,10 +208,12 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         assert got2["mac_processes"] == {"peak": 0, "end": 0, "commands": []}
         assert (workdir / "data.txt").read_text() == "broken\n"
 
+        clock[0] = 3000.0
         git_run(workdir, "checkout", "-q", "--detach", base)
         rc3, out3, err3 = await run_cli(*common, "--model", "pi:anthropic/claude-haiku-5-5", cwd=workdir, env=env)
         assert rc3 == 0 and json.loads(out3)["ok"] is True, err3
         assert (workdir / "data.txt").read_text() == "fixed\n"
+        assert not daemon.state.defects
 
 
 async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: Path) -> None:
@@ -241,11 +252,14 @@ async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: P
             ev.set()
         return "run.ended", rid, {"outcome": "stopped"}
 
-    async def release(id: str, effect: Effect, state: State) -> Outcome:
-        return "host.released", effect.data["release"], {}
-
-    env = os.environ | {"HOME": str(tmp_path / "home"), "EVAL_CWD": str(workdir), "EVAL_REPO": str(origin)}
-    execs = {"run.start": start, "run.follow": follow, "run.stop": stop_run, "host.release": release}
+    env = base_env(tmp_path / "home", workdir, origin)
+    execs = {
+        "run.start": start,
+        "run.follow": follow,
+        "run.stop": stop_run,
+        "host.release": noop_release,
+        "title": noop_title,
+    }
     async with serve_daemon(tmp_path, execs, children) as (daemon, sock):
         args = ("--socket", str(sock), "--lane", "eval-budget", "--prompt", "Work")
         rc, out, err = await run_cli(*args, "--check", "true", cwd=workdir, env=env | {"EVAL_MAX_DOLLARS": "0.05"})
@@ -277,13 +291,14 @@ async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: P
         assert got2["ok"] is False and got2["dollars"] == pytest.approx(0.02)
         assert (got2["input_tokens"], got2["output_tokens"]) == (400, 80)
         assert any(t.outcome == "stopped" and t.why == "eval wall budget" for t in daemon.state.of(Task))
+        assert not daemon.state.defects
 
 
 async def test_eval_arm_refuses_live_daemon_and_non_eval_lanes(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
     live_sock = fake_home / ".local" / "state" / "cc-unichat" / "ccu.sock"
     live_sock.parent.mkdir(parents=True)
-    env = os.environ | {"HOME": str(fake_home)}
+    env = {"PATH": os.environ["PATH"], "HOME": str(fake_home)}
 
     rc, _, err = await run_cli("--socket", str(live_sock), "--prompt", "hi", cwd=tmp_path, env=env)
     assert rc != 0 and "refusing live daemon" in err
