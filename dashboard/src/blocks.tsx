@@ -537,7 +537,7 @@ function FoldBlock({ title, sub, blockKind, blockId, className, children }: { ti
     <Collapsible open={open} onOpenChange={setOpen} asChild>
       <details open={open} onToggle={(e) => setOpen(e.currentTarget.open)} className={cn("pb-fold overflow-hidden rounded-lg border border-border bg-secondary open:bg-card", className)} data-block-kind={blockKind} data-block-id={blockId}>
         <CollapsibleTrigger asChild>
-          <summary onClick={(e) => e.preventDefault()} className={FOLD_SUMMARY_CLS}>
+          <summary onClick={(e) => { e.preventDefault(); setOpen((w) => !w); }} className={FOLD_SUMMARY_CLS}>
             <span className="pb-fold-head flex min-w-0 flex-col gap-0.5"><strong>{title}</strong>{sub && <span className="pb-fold-sub text-[0.8125rem] text-muted-foreground">{sub}</span>}</span>
             <Badge variant="outline" className="pb-fold-cue gap-1 bg-card text-primary" aria-hidden="true">
               {open ? "Hide" : "Show"}
