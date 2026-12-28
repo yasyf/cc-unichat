@@ -2177,8 +2177,12 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         {
             "drive": {
                 "deliverable": "Verify model propagation",
-                "kinds": {"fast": {"worker": "implement", "repo": "o/r", "model": "anthropic/claude-sonnet-5-6"}},
+                "kinds": {
+                    "fast": {"worker": "implement", "repo": "o/r", "model": "anthropic/claude-sonnet-5-6"},
+                    "build": {"worker": "builder", "repo": "o/r", "model": "pi:anthropic/claude-sonnet-5-6"},
+                },
                 "items": [
+                    {"id": "i_build", "kind": "build", "brief": "Push a proof branch"},
                     {"id": "i_kind", "kind": "fast", "brief": "Use kind model"},
                     {"id": "i_over", "kind": "fast", "model": "openai/gpt-6.3-astra", "brief": "Override model"},
                     {"id": "i_clear", "kind": "fast", "model": None, "brief": "Clear kind model"},
@@ -2187,7 +2191,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
         },
     )
     starts = [e for e in effs if e.kind == "run.start"]
-    assert len(starts) == 3
+    assert len(starts) == 4
     by_item: dict[str, list[str]] = {}
     for idx, eff in enumerate(starts):
         item = s[eff.data["about"]].needs["item"]
@@ -2197,6 +2201,8 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     assert by_item["i_kind"][by_item["i_kind"].index("--model") + 1] == "claude-sonnet-5-6"
     assert by_item["i_over"][by_item["i_over"].index("--model") + 1] == "gpt-6.3-astra"
     assert by_item["i_clear"][by_item["i_clear"].index("--model") + 1] == default_model
+    build = by_item["i_build"][by_item["i_build"].index("-c") + 1].replace("/dev/shm/", f"{shm_dir}/")
+    assert subprocess.run(["sh", "-c", build, "_", "true"], env=env, capture_output=True).returncode == 1
 
 
 @pytest.mark.skipif(

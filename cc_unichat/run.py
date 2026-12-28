@@ -1234,7 +1234,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         ref_head = f"refs/heads/ccu/{id}"
                         hooks = head_hooks(tree, ref_head, base=not head.get("kept")) if want_head else None
                         no_push = '[ "$rc" = 0 ] && { [ "$ccu_h" = "$ccu_b" ] || [ "$ccu_f" ]; } && rc=1; '
-                        none = no_push * (role == "implement")
+                        none = no_push * profile.get("pushes", False)
                         cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
                         argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
                     elif load:
