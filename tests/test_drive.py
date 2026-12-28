@@ -4512,17 +4512,16 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
         return None
 
-    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        if argv[1:3] == ("step", "--detach"):
+            launched.append(list(argv))
+            return json.dumps({"pid": "42"}).encode()
         return b""
 
     async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
         return {}
-
-    def fake_detach(argv: list[str], *args: Any, **kw: Any) -> int:
-        launched.append(argv)
-        return 42
 
     monkeypatch.setattr(run, "kept", no_kept)
     monkeypatch.setattr(run, "claim_box", fake_claim)
@@ -4530,7 +4529,6 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
-    monkeypatch.setattr(run, "detach", fake_detach)
 
     eff0 = story("run.ended", live_run(story.state, w), outcome="ok", result="v0")
     st0 = next(e for e in eff0 if e.kind == "run.start" and e.data["about"] == rev)
@@ -6769,6 +6767,16 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
     monkeypatch.setitem(run.REPOS, "o/demo", changes.Repo("o/demo", {}, clone))
 
     async def wait_exit(stream: Path, r: Run) -> tuple[str, dict[str, Any]]:
+        if "step" in run.header(stream)[0]:
+            st, off = State().put(r), 0
+            for _ in range(50):
+                eff = Effect("run.follow", {"run": r.id, "stream": str(stream), "offset": off})
+                res = await run.follow("f", eff, st)
+                assert res is not None
+                if res[0] == "run.ended":
+                    return res[0], res[2]
+                off = res[2]["offset"]
+            raise AssertionError(f"run {r.id} did not exit in time")
         for _ in range(400):
             info = run.inspect_stream(stream)
             if info[3] is not None:
@@ -6854,15 +6862,50 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
         )
 
     step_args_log = capture / "step.args"
+    steps_dir = tmp_path / "steps"
     fake_remote = tmp_path / "fake-cc-remote"
     fake_remote.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, subprocess, sys, tempfile\n"
+        "import json, os, pathlib, subprocess, sys, tempfile\n"
         "args = sys.argv[1:]\n"
+        f"sroot = pathlib.Path({json.dumps(str(steps_dir))})\n"
         "if args[:2] == ['pool', 'claim']:\n"
         "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
         "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
         "    pass\n"
+        "elif args[:2] == ['step', '--detach']:\n"
+        f"    open({json.dumps(str(step_args_log))}, 'a').write(json.dumps(args) + '\\n')\n"
+        "    sid = args[args.index('--id') + 1]\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    sd = sroot / sid\n"
+        "    sd.mkdir(parents=True, exist_ok=True)\n"
+        "    with tempfile.TemporaryDirectory() as box_home:\n"
+        "        env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "        env['HOME'] = box_home\n"
+        "        env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"        env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "        env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "        with open(sd / 'out', 'wb') as out:\n"
+        "            rc = subprocess.call(cmd, stdin=sys.stdin.buffer, stdout=out, stderr=subprocess.STDOUT, env=env)\n"
+        "    (sd / 'exit').write_text(str(rc))\n"
+        "    print(json.dumps({'machine': 'bx-1', 'step': sid, 'pid': '1', 'offset': 0}))\n"
+        "elif args[:2] == ['step', 'status']:\n"
+        "    sd = sroot / args[3]\n"
+        "    print(json.dumps({'machine': args[2], 'step': args[3], 'pid': '1', 'state': 'exited',"
+        " 'exitCode': int((sd / 'exit').read_text()), 'offset': (sd / 'out').stat().st_size}))\n"
+        "elif args[:2] == ['step', 'watch']:\n"
+        "    for raw in sys.stdin:\n"
+        "        req = json.loads(raw)\n"
+        "        if req.get('op') != 'add': continue\n"
+        "        sd = sroot / req['step']\n"
+        "        data = (sd / 'out').read_bytes()\n"
+        "        off = int(req.get('offset', 0))\n"
+        "        if tail := data[off:]:\n"
+        "            print(json.dumps({'type': 'output', 'machine': req['machine'], 'step': req['step'],"
+        " 'pid': '1', 'data': tail.decode('utf-8', 'replace'), 'offset': len(data)}), flush=True)\n"
+        "        print(json.dumps({'type': 'exit', 'machine': req['machine'], 'step': req['step'], 'pid': '1',"
+        " 'offset': len(data), 'exitCode': int((sd / 'exit').read_text())}), flush=True)\n"
         "elif args[:1] == ['step']:\n"
         f"    open({json.dumps(str(step_args_log))}, 'a').write(json.dumps(args) + '\\n')\n"
         "    cmd = args[args.index('--') + 1 :]\n"
@@ -7143,17 +7186,52 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     box_home_file = tmp_path / "box-home.txt"
     capture = tmp_path / "cap"
     capture.mkdir()
+    steps_dir = tmp_path / "steps"
     fake_remote = tmp_path / "fake-cc-remote"
     fake_remote.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, subprocess, sys\n"
+        "import json, os, pathlib, subprocess, sys\n"
         "args = sys.argv[1:]\n"
+        f"sroot = pathlib.Path({json.dumps(str(steps_dir))})\n"
         "if args[:2] == ['pool', 'claim']:\n"
         "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
         "elif args[:1] == ['status']:\n"
         "    print(json.dumps({'workspaces': [{'name': 'ws-1'}]}))\n"
         "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
         "    pass\n"
+        "elif args[:2] == ['step', '--detach']:\n"
+        "    sid = args[args.index('--id') + 1]\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    sd = sroot / sid\n"
+        "    sd.mkdir(parents=True, exist_ok=True)\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
+        "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "    with open(sd / 'out', 'wb') as out:\n"
+        "        rc = subprocess.call("
+        "cmd, stdin=sys.stdin.buffer, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=env['HOME'])\n"
+        "    (sd / 'exit').write_text(str(rc))\n"
+        "    print(json.dumps({'machine': 'bx-1', 'step': sid, 'pid': '1', 'offset': 0}))\n"
+        "elif args[:2] == ['step', 'status']:\n"
+        "    sd = sroot / args[3]\n"
+        "    print(json.dumps({'machine': args[2], 'step': args[3], 'pid': '1', 'state': 'exited',"
+        " 'exitCode': int((sd / 'exit').read_text()), 'offset': (sd / 'out').stat().st_size}))\n"
+        "elif args[:2] == ['step', 'watch']:\n"
+        "    for raw in sys.stdin:\n"
+        "        req = json.loads(raw)\n"
+        "        if req.get('op') != 'add': continue\n"
+        "        sd = sroot / req['step']\n"
+        "        data = (sd / 'out').read_bytes()\n"
+        "        off = int(req.get('offset', 0))\n"
+        "        if tail := data[off:]:\n"
+        "            print(json.dumps({'type': 'output', 'machine': req['machine'], 'step': req['step'],"
+        " 'pid': '1', 'data': tail.decode('utf-8', 'replace'), 'offset': len(data)}), flush=True)\n"
+        "        print(json.dumps({'type': 'exit', 'machine': req['machine'], 'step': req['step'], 'pid': '1',"
+        " 'offset': len(data), 'exitCode': int((sd / 'exit').read_text())}), flush=True)\n"
         "elif args[:1] == ['step']:\n"
         "    cmd = args[args.index('--') + 1 :]\n"
         "    if cmd[:2] == ['uv', 'tool']:\n"
@@ -7181,6 +7259,16 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
         return bh
 
     async def wait_exit(stream: Path, r: Run) -> tuple[str, dict[str, Any]]:
+        if "step" in run.header(stream)[0]:
+            st, off = State().put(r), 0
+            for _ in range(50):
+                eff = Effect("run.follow", {"run": r.id, "stream": str(stream), "offset": off})
+                res = await run.follow("f", eff, st)
+                assert res is not None
+                if res[0] == "run.ended":
+                    return res[0], res[2]
+                off = res[2]["offset"]
+            raise AssertionError(f"run {r.id} did not exit in time")
         for _ in range(400):
             info = run.inspect_stream(stream)
             if info[3] is not None:
@@ -7312,10 +7400,10 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     st_rote("run.ended", rote_run1, outcome="lost", result="dropped")
     rote_run2 = live_run(st_rote.state, wid_rote)
 
-    async def ended_step(box_host: str, step: str) -> tuple[str, str]:
-        return "ended", "1"
+    async def ended_step(box_host: str, step: str, pid: str = "") -> dict[str, Any]:
+        return {"state": "exited", "exitCode": 1}
 
-    monkeypatch.setattr(run, "step_state", ended_step)
+    monkeypatch.setattr(run, "step_status", ended_step)
     kept_py = commit_worker("box/demo", "kept-commit\n", expect=("keep.txt", "kept-work\n"))
     monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", kept_py], b""))
     kept_eff = Effect("run.start", {"run": rote_run2, "role": "rote", "about": wid_rote, "lane": "lane-a"})
@@ -7409,15 +7497,50 @@ async def test_only_box_drive_work_items_record_and_push_head(
 
     box_home_file = tmp_path / "box-home.txt"
     sha_file, cwd_file = tmp_path / "committed.sha", tmp_path / "committed.cwd"
+    steps_dir = tmp_path / "steps"
     fake_remote = tmp_path / "fake-cc-remote"
     fake_remote.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, subprocess, sys\n"
+        "import json, os, pathlib, subprocess, sys\n"
         "args = sys.argv[1:]\n"
+        f"sroot = pathlib.Path({json.dumps(str(steps_dir))})\n"
         "if args[:2] == ['pool', 'claim']:\n"
         "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
         "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
         "    pass\n"
+        "elif args[:2] == ['step', '--detach']:\n"
+        "    sid = args[args.index('--id') + 1]\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    sd = sroot / sid\n"
+        "    sd.mkdir(parents=True, exist_ok=True)\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
+        "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "    with open(sd / 'out', 'wb') as out:\n"
+        "        rc = subprocess.call("
+        "cmd, stdin=sys.stdin.buffer, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=env['HOME'])\n"
+        "    (sd / 'exit').write_text(str(rc))\n"
+        "    print(json.dumps({'machine': 'bx-1', 'step': sid, 'pid': '1', 'offset': 0}))\n"
+        "elif args[:2] == ['step', 'status']:\n"
+        "    sd = sroot / args[3]\n"
+        "    print(json.dumps({'machine': args[2], 'step': args[3], 'pid': '1', 'state': 'exited',"
+        " 'exitCode': int((sd / 'exit').read_text()), 'offset': (sd / 'out').stat().st_size}))\n"
+        "elif args[:2] == ['step', 'watch']:\n"
+        "    for raw in sys.stdin:\n"
+        "        req = json.loads(raw)\n"
+        "        if req.get('op') != 'add': continue\n"
+        "        sd = sroot / req['step']\n"
+        "        data = (sd / 'out').read_bytes()\n"
+        "        off = int(req.get('offset', 0))\n"
+        "        if tail := data[off:]:\n"
+        "            print(json.dumps({'type': 'output', 'machine': req['machine'], 'step': req['step'],"
+        " 'pid': '1', 'data': tail.decode('utf-8', 'replace'), 'offset': len(data)}), flush=True)\n"
+        "        print(json.dumps({'type': 'exit', 'machine': req['machine'], 'step': req['step'], 'pid': '1',"
+        " 'offset': len(data), 'exitCode': int((sd / 'exit').read_text())}), flush=True)\n"
         "elif args[:1] == ['step']:\n"
         "    cmd = args[args.index('--') + 1 :]\n"
         "    if cmd[:2] == ['uv', 'tool']:\n"
@@ -7464,14 +7587,14 @@ async def test_only_box_drive_work_items_record_and_push_head(
         eff = Effect("run.start", {"run": run_id, "role": role, "about": task_id, "lane": "lane-a"})
         kind, _, started = await run.start(eid, eff, state)
         assert kind == "run.started"
-        stream = Path(started["stream"])
-        for _ in range(400):
-            info = run.inspect_stream(stream)
-            if info[3] is not None:
-                done = run.ended_from(state[run_id], info, stream)
-                assert done is not None
-                return done[2], sha_file.read_text().strip() if sha_file.is_file() else ""
-            await asyncio.sleep(0.02)
+        stream, off = Path(started["stream"]), 0
+        for _ in range(50):
+            eff_f = Effect("run.follow", {"run": run_id, "stream": str(stream), "offset": off})
+            res = await run.follow("f", eff_f, state)
+            assert res is not None
+            if res[0] == "run.ended":
+                return res[2], sha_file.read_text().strip() if sha_file.is_file() else ""
+            off = res[2]["offset"]
         raise AssertionError(f"run {run_id} did not exit in time")
 
     bh_ord = fresh_box("ord")
@@ -7520,13 +7643,15 @@ async def test_only_box_drive_work_items_record_and_push_head(
     job_state = State().put(job_task, job_run)
     jk, _, jstart = await run.start("box-job", job_eff, job_state)
     assert jk == "run.started"
-    for _ in range(400):
-        jinfo = run.inspect_stream(Path(jstart["stream"]))
-        if jinfo[3] is not None:
-            jdone = run.ended_from(job_run, jinfo, Path(jstart["stream"]))
-            assert jdone is not None and jdone[2]["outcome"] == "ok" and "head" not in jdone[2]
+    joff = 0
+    for _ in range(50):
+        jeff = Effect("run.follow", {"run": "run-job", "stream": jstart["stream"], "offset": joff})
+        jres = await run.follow("f", jeff, job_state)
+        assert jres is not None
+        if jres[0] == "run.ended":
+            assert jres[2]["outcome"] == "ok" and "head" not in jres[2]
             break
-        await asyncio.sleep(0.02)
+        joff = jres[2]["offset"]
     else:
         raise AssertionError("box job did not exit in time")
     job_sha = git("-C", str(bh_job / "baked"), "rev-parse", "HEAD")
@@ -8258,6 +8383,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
+        if argv[:3] == ("cc-remote", "step", "--detach"):
+            return 0, json.dumps({"pid": "42"})
         return 0, ""
 
     monkeypatch.setattr(run, "spawned", fake_spawned)
@@ -8405,15 +8532,13 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
             if now[0] < frees_at:
                 return 1, quota_err
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        if argv[:3] == ("cc-remote", "step", "--detach"):
+            return 0, json.dumps({"pid": "42"})
         return 0, ""
 
     async def fake_keyed(*_: Any, **__: Any) -> None:
         keyed_entered.set()
         await keyed_release.wait()
-
-    def fake_detach(_argv: list[str], _stream: Path, _stdin: bytes, gate: Path, *_: Any) -> int:
-        gate.write_text("42\n")
-        return 42
 
     async def noop(*_: Any) -> Outcome:
         return None
@@ -8424,7 +8549,6 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
 
     monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "detach", fake_detach)
 
     execs = {"run.start": run.start, "run.follow": noop, "host.release": noop, "judge": noop, "title": noop}
     db = tmp_path / "log.db"
@@ -8455,7 +8579,7 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
 
         header_path = tmp_path / "runs" / f"{id1}.jsonl"
         assert run.header(header_path)[0]["workspace"] == "ws-1"
-        assert not header_path.with_suffix(".pid").exists()
+        assert not header_path.with_suffix(".step").exists()
         assert isinstance(daemon.state[hosts.HOLD_BOX], Hold) and daemon.state[hosts.HOLD_BOX].open
         assert len(claims) == 2
         run3 = live_run(daemon.state, j3)
@@ -8480,7 +8604,7 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
         assert restarted.state[hosts.HOLD_BOX].open
         r1 = restarted.state[run1]
         assert r1.open and r1.held is None and r1.stream == str(header_path)
-        assert r1.workspace == "ws-1" and r1.host == "bx_1" and header_path.with_suffix(".pid").exists()
+        assert r1.workspace == "ws-1" and r1.host == "bx_1" and header_path.with_suffix(".step").exists()
         assert len(claims) == 2
         assert restarted.state[run3].held is not None and restarted.state[run3].wait == until(hosts.HOLD_BOX)
 
@@ -8513,7 +8637,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
 
     async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
         if argv[1:2] == ("step",):
-            return 0, ""
+            return 0, json.dumps({"pid": "42"}) if "--detach" in argv else ""
         assert argv[:3] == ("cc-remote", "pool", "claim")
         claims.append(step := argv[3])
         n = len(allocated) + 1
@@ -8556,7 +8680,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         [(id1, eff1)] = daemon.log.pending("run.start")
         run1, step, header_path = eff1.data["run"], "ccu-" + id1.replace(".", "-"), tmp_path / "runs" / f"{id1}.jsonl"
         assert not any(daemon.state.of(Hold)) and claims == [step] and list(allocated) == [step]
-        assert not header_path.exists() and not header_path.with_suffix(".pid").exists()
+        assert not header_path.exists() and not header_path.with_suffix(".step").exists()
         assert daemon.state[run1].stream is None and daemon.state[run1].workspace is None
     finally:
         await close(daemon)
@@ -8577,7 +8701,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         assert list((tmp_path / "runs").glob("*.jsonl")) == [header_path] and run.header(header_path)[0] == head
         assert [json.loads(raw) for raw in header_path.read_text().splitlines()] == [head]
         assert r1.open and r1.held is None and (r1.stream, r1.host, r1.workspace) == (str(header_path), "bx_1", "ws-1")
-        assert r1.attach == ["cc-remote", "attach", "ws-1"] and header_path.with_suffix(".pid").exists()
+        assert r1.attach == ["cc-remote", "attach", "ws-1"] and header_path.with_suffix(".step").exists()
         assert len(restarted.answer({"kind": "log", "subject": run1, "data": {"of": "run.started"}})["events"]) == 1
         assert not (restarted.log.pending() or s.defects or dangling(s) or stalled(s))
     finally:

@@ -1789,7 +1789,9 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     fail_prep = False
     shm_dir = tmp_path / "box-shm"
 
-    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+    launched: list[tuple[list[str], bytes]] = []
+
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "destroy" in argv:
             destroyed.append(argv[-1])
             return b""
@@ -1811,27 +1813,24 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
             return proc.stdout.encode()
+        if argv[1:3] == ("step", "--detach"):
+            launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
+            return json.dumps({"pid": "4242"}).encode()
         return b""
-
-    launched: list[tuple[list[str], Path, bytes]] = []
-
-    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kwargs: Any) -> int:
-        launched.append((argv, stream, stdin))
-        return 4242
 
     monkeypatch.setattr(run, "remember_secrets", no_secrets)
     monkeypatch.setattr(run, "keyed", fake_keyed)
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
-    monkeypatch.setattr(run, "detach", fake_detach)
 
     kind, _, data = await run.start("3.1", eff, s)
     assert kind == "run.started"
     assert data["driver"] == pi.DRIVER and data["host"] == "box-1" and data["workspace"] == "w-1"
     assert claims == [(("ccu-3-1",), {"driver": pi.DRIVER})]
 
-    argv, stream, fed = launched[0]
+    argv, fed = launched[0]
+    stream = Path(data["stream"])
     head = run.header(stream)[0]
     assert head["driver"] == pi.DRIVER and head["step"] == "ccu-3-1"
     assert run.host_driver(head) is run.BOX_HOST
@@ -1891,11 +1890,11 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     async def fake_workspaces() -> list[dict[str, Any]]:
         return [{"name": "w-1"}]
 
-    async def fake_step_state(host: str, step_id: str) -> tuple[str, str]:
-        return "ended", "1"
+    async def fake_step_status(host: str, step_id: str, pid: str = "") -> dict[str, Any]:
+        return {"state": "exited", "exitCode": 1}
 
     monkeypatch.setattr(run, "box_workspaces", fake_workspaces)
-    monkeypatch.setattr(run, "step_state", fake_step_state)
+    monkeypatch.setattr(run, "step_status", fake_step_status)
     assert await run.kept(State().put(lost_run), "task-3") == {
         "host": "box-1",
         "workspace": "w-1",
@@ -1978,20 +1977,18 @@ async def test_anthropic_api_key_reaches_pi_lanes_only_never_claude_code(
     async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
         return None
 
-    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         assert pi.REMOTE_PREP not in argv
+        if argv[1:3] == ("step", "--detach"):
+            launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
+            return json.dumps({"pid": "5151"}).encode()
         return b""
-
-    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kwargs: Any) -> int:
-        launched.append((argv, stdin))
-        return 5151
 
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
-    monkeypatch.setattr(run, "detach", fake_detach)
 
     s = State()
     s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "claude build", "channel": "C1"})
@@ -2061,7 +2058,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     claims: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     prep_seen: list[dict[str, Any]] = []
     shell_cmds: list[str] = []
-    launched: list[tuple[list[str], Path, bytes]] = []
+    launched: list[tuple[list[str], bytes]] = []
 
     async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
         claims.append((args, kwargs))
@@ -2070,7 +2067,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     async def fake_keyed(machine: str, only: list[str] | None = None) -> None:
         return None
 
-    async def fake_output(*argv: str, stdin: str | None = None) -> bytes:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             assert stdin is not None
             body = json.loads(stdin)
@@ -2087,20 +2084,18 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
             return proc.stdout.encode()
+        if argv[1:3] == ("step", "--detach"):
+            launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
+            return json.dumps({"pid": "4242"}).encode()
         if "sh" in argv and "-c" in argv:
             shell_cmds.append(argv[argv.index("-c") + 1])
         return b""
-
-    def fake_detach(argv: list[str], stream: Path, stdin: bytes, *args: Any, **kwargs: Any) -> int:
-        launched.append((argv, stream, stdin))
-        return 4242
 
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
-    monkeypatch.setattr(run, "detach", fake_detach)
 
     s = State()
     s, _ = step(s, 1, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10})

@@ -79,7 +79,7 @@ async def test_a_box_renews_only_its_configured_keys(
     monkeypatch.setitem(run.PROFILES["hosts"], "box_keys", keys)
     for name in ("KEYS", "RENEWING"):
         monkeypatch.setattr(run, name, {})
-    monkeypatch.setattr(run.Host, "probe", alive)
+    monkeypatch.setattr(run.BoxHost, "sync", alive)
     box = Run(id="run-1", wait=Wait(deadline=1.0), role="builder", about="a", host="bx_1")
     head = {"driver": run.BOX, "host": "bx_1", "step": "ccu-1"}
     await run.keyed("bx_1", run.scope(head))

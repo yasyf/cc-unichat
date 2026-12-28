@@ -100,6 +100,16 @@ def no_runner_mac_git(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "MAC_GIT", MAC_GIT_SHIM)
 
 
+@pytest.fixture(autouse=True)
+def reset_watcher(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from cc_unichat import run
+
+    watcher = run.StepWatcher()
+    monkeypatch.setattr(run, "WATCHER", watcher)
+    yield
+    watcher.terminate()
+
+
 @pytest.fixture
 def quiet_meta(monkeypatch: pytest.MonkeyPatch) -> None:
     """A box test's own stalls and losses earn lane-meta no fix task, whose builder would take the test's box."""
