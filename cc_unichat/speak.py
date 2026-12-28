@@ -8,7 +8,7 @@ from typing import Any
 from . import config, reduce
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, until
-from .reduce import HANDLERS, RULES, Result, addressed, on, permalink, publish, settle, withdraw
+from .reduce import HANDLERS, Result, addressed, on, permalink, publish, settle, withdraw
 
 VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
 WORDLESS, BARE_NUMBER = re.compile(r"\{([^{}|\s]+)\}"), re.compile(r"(?<![\w&/#])#\d+\b")
@@ -73,11 +73,6 @@ def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
         case Ask(source=source):
             return source if permalink(source) or source.startswith(WEB) else ""
     return to if ADDRESS.match(to or "") else None
-
-
-unaddressed = RULES["say"] = lambda s, _, d: (
-    None if not (to := d.get("to")) or thread(s, to) is not None else NOWHERE.format(to)
-)
 
 
 def withdrawal(state: State, raw: Mapping[str, Any], withdrawn: str) -> str:

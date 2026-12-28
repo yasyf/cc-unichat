@@ -19,7 +19,7 @@ from .effects import HOME, executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
 from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
-from .speak import unaddressed
+from .speak import NOWHERE, thread
 
 APPROVE, HOLD, PAST, QUEUE, CONFLICT = "Merge", "Hold", "Merge past the queue", "Keep it in the queue", "conflict"
 IDLE, VERDICT_LEASE, COMPARED, PORTED, TAIL = 3600.0, 120.0, 300, 20_000, 2048
@@ -817,10 +817,14 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
     if data.get("done") and isinstance(a := subjects.get(id), reduce.Ask) and a.stopped is not None:
         return f"{id} was stopped and cannot be marked done"
+    if (t := task_of(subjects, data.get("run"))) and subjects[t.ask].source == t.ask:
+        return f"{t.ask} is not the owner's ask, so only its coordinator posts on it: report with ccu tell instead"
+    if (to := data.get("to")) and thread(subjects, to) is None:
+        return NOWHERE.format(to)
     w = subjects.get(data.get("withdraws") or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
-    if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
-        return msg
+    if isinstance(target, Approval):
+        return HOLD_CARD
     if isinstance(w, Post) and isinstance(target, Decision):
         return f"{w.id} is the card for {target.id}; withdraw the decision by its id"
     return None
