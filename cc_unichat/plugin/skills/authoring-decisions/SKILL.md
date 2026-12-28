@@ -20,7 +20,7 @@ Write the card first. The page reuses its words.
 
 ## The page
 
-Use this order: `summary`, `glance`, one `custom` applet, `risk`, then folds. Leave out an `options` block and any second table of the choices: the card above already lists them, and a second list goes stale.
+Use this order: `summary`, `glance`, one `custom` applet, `risk`, then folds. Leave out an `options` block and any second table of the choices: the card already lists them, and a second list goes stale.
 
 The applet is a trial run of the options, never a second way to answer:
 
