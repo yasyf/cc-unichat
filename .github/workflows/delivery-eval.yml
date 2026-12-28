@@ -53,10 +53,12 @@ jobs:
           for scale in $SCALES; do
             fix="$RUNNER_TEMP/delivery-$scale.db" log="$RUNNER_TEMP/measure-$scale.txt"
             : > "$log"
+            echo "[$(date -u +%T)] scale=$scale: building fixture"
             rc=0
             "$RUNNER_TEMP/base-env/bin/python" evals/delivery.py fixture "$fix" --scale "$scale" >> "$log" 2>&1 || rc=$?
             if [ "$rc" = 0 ]; then
               for build in base candidate; do
+                echo "[$(date -u +%T)] scale=$scale: measuring $build"
                 python3 evals/delivery.py measure "$RUNNER_TEMP/$build-env/bin/ccu" "$fix" \
                   "$RUNNER_TEMP/$build-$scale.json" 2>> "$log" || echo "$build was not measured" >> "$log"
               done

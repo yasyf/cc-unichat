@@ -108,7 +108,10 @@ def ensure_isolated(argv: Sequence[str]) -> None:
 
 
 def fixture(path: Path, scale: float) -> None:
-    load_perf().fixture(path, scale)
+    perf_py = Path(__file__).with_name("perf.py")
+    rc = subprocess.run([sys.executable, str(perf_py), "fixture", str(path), "--scale", str(scale)]).returncode
+    if rc != 0:
+        sys.exit(rc)
     from cc_unichat.log import Log
 
     log = Log(path)
@@ -340,6 +343,7 @@ class SearchWorker:
                 self.latencies.append(ms)
             else:
                 self.errors.append(f"{res!r}"[:120])
+            self.stop_ev.wait(0.05)
 
 
 def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, float]:
