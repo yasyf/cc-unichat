@@ -110,6 +110,7 @@ DRIVE_SUB = (
 )
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
+LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
 RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -848,8 +849,9 @@ def carry(
     export: Path | str | None = None,
 ) -> CarryReport:
     """Transfer a legacy log into drive-scoped stores via an explicit lane -> main-ask mapping (one lane, one drive)."""
-    from . import spend
+    from . import context, spend
     from .changes import Change
+    from .model import Record
 
     if not archive:
         raise StateError("archive name must be non-empty")
@@ -930,13 +932,67 @@ def carry(
             return frozenset({lane_drive.get(r.about, archive)})
         return frozenset({lane_drive.get(r.lane, archive)}) if r.lane is not None else frozenset()
 
+    def pick_one(ds: Collection[str], what: str) -> tuple[str | None, str]:
+        active = sorted(set(ds) - {archive})
+        if len(active) == 1:
+            return active[0], ""
+        if len(active) > 1:
+            return None, f"{what} is ambiguous across drives {', '.join(active)}"
+        return None, f"{what} belongs to closed history" if archive in ds else f"{what} has no active drive"
+
+    def cleanup_drive(lane_id: str | None) -> str | None:
+        seen_lns, cur = set[str](), lane_id
+        while cur and cur not in seen_lns:
+            seen_lns.add(cur)
+            if cur in lane_drive:
+                return lane_drive[cur]
+            ln = state.subjects.get(cur)
+            cur = ln.cleanup_owner if isinstance(ln, Lane) and ln.stopped is not None else None
+        return None
+
+    def run_owner(r: Run) -> frozenset[str]:
+        if len(active := resolve_id(r.id) - {archive}) == 1:
+            return active
+        return frozenset({lane_drive[r.lane]}) if r.lane in lane_drive else frozenset()
+
+    def resolve_release(rel_id: str, stream: str = "") -> tuple[str | None, str]:
+        rid = rel_id.removeprefix("release-")
+        if len(active := resolve_id(rid) - {archive}) == 1:
+            return next(iter(active)), ""
+        r = state.subjects.get(rid)
+        if isinstance(r, Run):
+            if r.lane in lane_drive:
+                return lane_drive[r.lane], ""
+            if cd := cleanup_drive(r.lane) or (
+                cleanup_drive(r.about) if isinstance(state.subjects.get(r.about), Lane) else None
+            ):
+                return cd, ""
+            if r.workspace and (
+                ds := frozenset().union(*(run_owner(o) for o in state.of(Run) if o.workspace == r.workspace))
+            ):
+                return pick_one(ds, f"workspace {r.workspace}")
+        if stream and (ds := frozenset().union(*(run_owner(o) for o in state.of(Run) if o.stream == stream))):
+            return pick_one(ds, f"stream for {rel_id}")
+        if rid and (not isinstance(r, Run) or not r.lane):
+            q = legacy.db.execute("select data from events where subject = ?", (rid,))
+            if ds := frozenset().union(*(resolve_refs(json.loads(d).get(f) for f in OWNING) - {archive} for (d,) in q)):
+                return pick_one(ds, f"run {rid} events")
+        if isinstance(r, Run):
+            ln = r.lane or (r.about if isinstance(state.subjects.get(r.about), Lane) else "")
+            co = getattr(state.subjects.get(ln), "cleanup_owner", None) if ln else None
+            msg = f"closed lane {ln}" + (f" (cleanup_owner={co})" if co else "") if ln else f"unowned run {rid}"
+            return None, msg
+        return None, f"unknown run {rid}"
+
     def resolve_id(id: str) -> frozenset[str]:
         if id in assign_map or id in lane_drive or id in active_set:
             return frozenset({assign_map.get(id, lane_drive.get(id, id))})
         if id in memo:
             return memo[id]
         if id.startswith("release-"):
-            return resolve_id(id.removeprefix("release-"))
+            rel = state.subjects.get(id)
+            dest, _ = resolve_release(id, rel.stream if hasattr(rel, "stream") else "")
+            return frozenset({dest}) if dest else resolve_id(id.removeprefix("release-"))
         if not (s := state.subjects.get(id)) or isinstance(s, Lane | Ruling) or s is budget_sub:
             return frozenset()
         memo[id] = frozenset()
@@ -1036,6 +1092,8 @@ def carry(
         if m := CREATED.match(id):
             (made_judge if isinstance(s, Run) and s.role == "judge" else made).setdefault(int(m[1]), []).append(id)
 
+    outbox_event_dest: dict[int, str] = {}
+
     def event_drive(seq: int, kind: str, subject: str, data: Mapping[str, Any]) -> tuple[str, str]:
         if (lbl := f"event {seq}") in assign_map:
             return assign_map[lbl], ""
@@ -1044,6 +1102,8 @@ def carry(
             if len(ts) == 1:
                 return ts[0], ""
             return archive, f"multi-lane: {' '.join(ts)}" if ts else home_why.get(rid, "unowned")
+        if kind == "config.merged" and spend.META in lane_drive:
+            return lane_drive[spend.META], ""
         if kind in ("budget.configured", "daemon.started", "host.woke") or kind.startswith(("transport.", "cci.")):
             return archive, "global"
         if created := made.get(seq) or made_judge.get(seq) or ():
@@ -1056,10 +1116,173 @@ def carry(
         ds = frozenset().union(*(resolve_refs([data.get(f)]) for f in OWNING))
         if len(active := ds - {archive}) == 1:
             return next(iter(active)), ""
+        if seq in outbox_event_dest:
+            return outbox_event_dest[seq], ""
         why_e = (
             f"cross-lane: {' '.join(sorted(active))}" if active else "closed history" if archive in ds else "unowned"
         )
         return archive, why_e
+
+    legacy_outbox = legacy.db.execute("select id, kind, data from outbox order by rowid").fetchall()
+    ctx_lanes = [(ln, *context.split_context(ln.context)) for ln in state.of(Lane) if ln.context]
+
+    def path_drives(repo_name: str, paths: Iterable[Any]) -> frozenset[str]:
+        return frozenset(
+            lane_drive.get(ln.id, archive)
+            for p in paths
+            if isinstance(p, str) and p
+            for ln, r, b in ctx_lanes
+            if r == repo_name and (p == b or p.startswith(f"{b}/"))
+        )
+
+    pr_drives: dict[tuple[str, int], set[str]] = {}
+    if any(k in ("context.read", "context.pr") for _, k, _ in legacy_outbox):
+        for rec in state.of(Record):
+            if rec.pr is not None:
+                rname = rec.repo or (
+                    context.split_context(ln.context)[0]
+                    if rec.lane and isinstance(ln := state.subjects.get(rec.lane), Lane) and ln.context
+                    else ""
+                )
+                if rname:
+                    pr_drives.setdefault((rname, rec.pr), set()).update(
+                        resolve_id(rec.id) or path_drives(rname, (rec.path,))
+                    )
+        for ch in state.of(Change):
+            if ch.repo and ch.number is not None:
+                pr_drives.setdefault((ch.repo, ch.number), set()).update(resolve_id(ch.id))
+        put_cache: dict[int, frozenset[str]] = {}
+
+        def put_drives(op_id: Any) -> frozenset[str]:
+            if not isinstance(op_id, str) or not op_id.startswith("ctx-op-"):
+                return frozenset()
+            if (ds := resolve_id(op_id)) or not (raw_s := op_id.removeprefix("ctx-op-")).isdigit():
+                return ds
+            if (pseq := int(raw_s)) not in put_cache:
+                ev_r = legacy.db.execute("select subject, data from events where seq = ?", (pseq,)).fetchone()
+                put_cache[pseq] = (
+                    resolve_id(ev_r[0]) or resolve_refs(json.loads(ev_r[1]).get(f) for f in OWNING)
+                    if ev_r
+                    else frozenset()
+                )
+            return put_cache[pseq]
+
+        for ev_sub, ev_raw in legacy.db.execute(
+            "select subject, data from events where kind in ('context.written', 'context.failed')"
+        ):
+            ed = json.loads(ev_raw)
+            rname, raw_pr = ed.get("repo"), ed.get("pr")
+            tail = "" if raw_pr is None else str(raw_pr).rstrip("/").rpartition("/")[2]
+            if isinstance(rname, str) and rname and tail.isdigit() and (
+                ds := resolve_refs((ed.get("lane"), ev_sub, ed.get("id"), ed.get("ids")))
+                or put_drives(ed.get("op") or ed.get("op_id"))
+                or path_drives(rname, (ed.get("path"), *(ed.get("paths") or ())))
+            ):
+                pr_drives.setdefault((rname, int(tail)), set()).update(ds)
+
+    def resolve_context(data: Mapping[str, Any]) -> tuple[str | None, str]:
+        op = state.subjects.get(op_id) if isinstance(op_id := data.get("op"), str) else None
+        ln_id = data.get("lane") or (op.lane if isinstance(op, context.Pending) else None)
+        if isinstance(ln_id, str) and ln_id:
+            return (lane_drive[ln_id], "") if ln_id in lane_drive else (None, f"closed lane {ln_id}")
+        if isinstance(op, context.Pending) and (ds := resolve_refs(([op.record, *(r for r, _ in op.records)],))):
+            return pick_one(ds, f"pending op {op.id}")
+        repo_name = data.get("repo") or (op.repo if isinstance(op, context.Pending) else "")
+        if not isinstance(repo_name, str) or not repo_name:
+            return None, "missing context repo"
+        if type(num := data.get("number")) is int and (ds := pr_drives.get((repo_name, num))):
+            return pick_one(ds, f"PR {repo_name}#{num}")
+        if isinstance(base := data.get("base"), str) and base:
+            b = base.strip("/")
+            if ds := {lane_drive.get(ln.id, archive) for ln, r, lb in ctx_lanes if r == repo_name and lb == b}:
+                return pick_one(ds, f"context {repo_name}:{b}")
+        if isinstance(proj := data.get("project"), str) and proj:
+            if ds := {
+                lane_drive.get(ln.id, archive) for ln, r, lb in ctx_lanes if r == repo_name and Path(lb).name == proj
+            }:
+                return pick_one(ds, f"context project {repo_name}:{proj}")
+        if isinstance(op, context.Pending) and op.path and (ds := path_drives(repo_name, (op.path,))):
+            return pick_one(ds, f"context path {repo_name}:{op.path}")
+        active_repo = sorted({lane_drive[ln.id] for ln, r, _ in ctx_lanes if r == repo_name and ln.id in lane_drive})
+        if len(active_repo) == 1:
+            return active_repo[0], ""
+        return None, (
+            f"repo {repo_name} is shared by active drives {', '.join(active_repo)}"
+            if active_repo
+            else f"no active drive binds context repo {repo_name}"
+        )
+
+    outbox_plan, outbox_archived = list[tuple[str, str, str, str]](), list[tuple[str, str, str, str]]()
+    outbox_sub_dest, outbox_ev_drives, unresolved_outbox = dict[str, str](), dict[int, set[str]](), list[str]()
+    for oid, kind, raw_data in legacy_outbox:
+        if kind in LISTENER_OUTBOX:
+            outbox_archived.append((archive, f"outbox {oid}", "archived outbox", raw_data))
+            continue
+        data = json.loads(raw_data)
+        head = oid.split(".", 1)[0]
+        oseq = int(head) if head.isdigit() else None
+        explicit_keys = (
+            f"outbox {oid}",
+            *(k for k in (data.get("op"), data.get("release")) if isinstance(k, str)),
+            *((f"event {oseq}",) if oseq is not None else ()),
+        )
+        explicit = next((assign_map[k] for k in explicit_keys if k in assign_map), None)
+        dest, why_o = None, ""
+        if explicit is not None:
+            if explicit == archive:
+                outbox_archived.append((archive, f"outbox {oid}", "explicitly archived", raw_data))
+                continue
+            dest = explicit
+        elif kind == "config.fetch":
+            dest = lane_drive.get(spend.META)
+            why_o = "" if dest else f"{spend.META} is not mapped"
+        elif kind in ("context.read", "context.pr"):
+            dest, why_o = resolve_context(data)
+        elif kind == "host.release":
+            rel_id = data.get("release") if isinstance(data.get("release"), str) else ""
+            stream = data.get("stream") if isinstance(data.get("stream"), str) else ""
+            dest, why_o = resolve_release(rel_id, stream)
+        else:
+            ds = resolve_refs(data.get(f) for f in (*OWNING, "post", "op"))
+            if len(active := ds - {archive}) == 1:
+                dest = next(iter(active))
+            elif len(active) > 1:
+                why_o = f"ambiguous across drives {', '.join(sorted(active))}"
+            elif oseq is not None and (
+                ev_row := legacy.db.execute("select kind, subject, data from events where seq = ?", (oseq,)).fetchone()
+            ):
+                edest, ewhy = event_drive(oseq, ev_row[0], ev_row[1], json.loads(ev_row[2]))
+                dest, why_o = (edest, "") if edest != archive else (None, ewhy or "archived event")
+            else:
+                why_o = "closed history" if archive in ds else "unowned"
+        if dest is None:
+            tags = ", ".join(
+                f"{k}={data[k]!r}"
+                for k in ("base", "repo", "number", "release", "op", "lane")
+                if data.get(k) is not None
+            )
+            info = f"{kind}, {tags}" if tags else kind
+            hint = f"assign={{'outbox {oid}': '<drive-or-{archive}>'}}"
+            unresolved_outbox.append(f"outbox {oid} ({info}): {why_o}; map its owner or pass {hint}")
+            continue
+        outbox_plan.append((dest, oid, kind, raw_data))
+        if oseq is not None:
+            outbox_ev_drives.setdefault(oseq, set()).add(dest)
+        for sid_key in ("op", "release"):
+            if isinstance(sid := data.get(sid_key), str) and sid in state.subjects and homes.get(sid) == archive:
+                outbox_sub_dest[sid] = dest
+    if unresolved_outbox:
+        raise StateError(
+            f"{len(unresolved_outbox)} pending outbox actions have no single mapped drive: "
+            f"{'; '.join(unresolved_outbox[:20])}"
+        )
+    if outbox_sub_dest:
+        for sid, dest in outbox_sub_dest.items():
+            homes[sid] = dest
+            home_why.pop(sid, None)
+        moved_sids = set(outbox_sub_dest)
+        kept = [row_k for row_k in kept if row_k[1] not in moved_sids]
+    outbox_event_dest.update({s: next(iter(ds)) for s, ds in outbox_ev_drives.items() if len(ds) == 1})
 
     if at is None:
         ev_max = legacy.db.execute("select max(at) from events").fetchone()[0]
@@ -1165,27 +1388,21 @@ def carry(
     for a, pair in legacy.sent().items():
         sent_by[homes.get(a, assign_map.get(f"sent:{a}", archive))][a] = pair
 
-    event_dest: dict[int, str] = {}
     store.db.execute("begin immediate")
     with store.db:
         ev_sql = "select seq, at, kind, subject, data from events order by seq"
         search_rows: list[tuple[int, str, str]] = []
         for seq, ev_at, kind, subject, data in legacy.db.execute(ev_sql):
             dest, why_e = event_drive(seq, kind, subject, json.loads(data))
-            event_dest[seq] = dest
             if dest == archive and why_e:
                 kept.append((archive, f"event {seq}", why_e, data))
             store.db.execute("insert into events values(?,?,?,?,?,?)", (seq, dest, ev_at, kind, subject, data))
             search_rows.append((seq, f"\x1f{dest}\x1f", data))
         if search_rows:
             store.db.executemany(INDEX, search_rows)
-        for id, kind, data in legacy.db.execute("select id, kind, data from outbox order by rowid"):
-            active = resolve_refs(json.loads(data).get(f) for f in OWNING) - {archive}
-            dest = next(iter(active)) if len(active) == 1 else event_dest.get(int(id.split(".")[0]), archive)
-            if dest == archive:
-                kept.append((archive, f"outbox {id}", "archived outbox", data))
-            else:
-                store.db.execute("insert into outbox values(?,?,?,?)", (dest, id, kind, data))
+        if outbox_plan:
+            store.db.executemany("insert into outbox values(?,?,?,?)", outbox_plan)
+        kept.extend(outbox_archived)
         for id, kind, subject, data, frame in legacy.db.execute("select * from inbox order by id"):
             active = (resolve_id(subject) | resolve_refs(json.loads(data).get(f) for f in OWNING)) - {archive}
             if len(active) == 1:

@@ -23,7 +23,7 @@ from cc_unichat import cli, config, log, meta, pages, pi, reduce, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
-from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Effect, Hold, Lane, Record, Release, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, scoped
 from tests.cases import QUESTION
 from tests.test_reduce import Story
@@ -1507,3 +1507,257 @@ async def test_repeated_fault_and_explicit_problem_mail_mailbox_once_across_rest
             await close_drives(drives4, store4)
     finally:
         reload_cfg(before_xdg)
+
+
+@pytest.mark.anyio
+async def test_carry_transfers_pending_actions_by_provenance_dedups_and_fails_closed(tmp_path: Path) -> None:
+    lanes = [
+        Lane(id="lane-a", wait=None, channel="C1", context="acme/docs:context/alpha", indexed="c0"),
+        Lane(id="lane-b", wait=None, channel="C2", context="acme/docs:context/beta", indexed="c0"),
+        Lane(id="lane-c", wait=None, channel="C3", context="acme/sole:context/gamma", indexed="c0"),
+        Lane(id=meta.META, wait=None, channel="Cm"),
+        Lane(id="lane-stopped", wait=None, channel="Cs", stopped="done", cleanup_owner=meta.META),
+        Lane(id="lane-closed", wait=None, channel="Cx"),
+    ]
+    asks = [
+        Ask(id="ask-a", wait=OWNER, words="alpha", source="C1/1", lane="lane-a"),
+        Ask(id="ask-b", wait=OWNER, words="beta", source="C2/1", lane="lane-b"),
+        Ask(id="ask-c", wait=OWNER, words="gamma", source="C3/1", lane="lane-c"),
+        Ask(id="ask-meta", wait=OWNER, words="meta", source="Cm/1", lane=meta.META),
+    ]
+    rec_b = Record(
+        id="beta/RS-1",
+        wait=None,
+        kind="research",
+        path="context/beta/research/RS-1.md",
+        title="Beta",
+        status="pending",
+        lane="lane-b",
+        repo="acme/docs",
+        pr=42,
+    )
+    run_stopped = Run(
+        id="run-50",
+        wait=None,
+        role="implement",
+        about="lane-stopped",
+        lane="lane-stopped",
+        host="bx-1",
+        workspace="ws-1",
+        stream="/s/50.jsonl",
+        finished=10.0,
+    )
+    rel_stopped = Release(id="release-run-50", wait=Wait(deadline=100.0), stream="/s/50.jsonl")
+
+    legacy_path = tmp_path / "legacy.db"
+    legacy = Log(legacy_path)
+    st = State().put(*lanes, *asks, rec_b, run_stopped, rel_stopped)
+    legacy.persist(State(), st, {}, full=True)
+    # Four config.fetch, three context.read (lane, shared-repo PR provenance, sole-repo), one host.release + listener.
+    cfg_ids: list[str] = []
+    for i in range(4):
+        st, out = legacy.append(st, 20.0 + i, "config.merged", "acme/config", {"base": "main"})
+        cfg_ids.append(out[0][0])
+    st, out = legacy.append(st, 30.0, "lane.configured", "lane-a", {"context": "acme/docs:context/alpha-2"})
+    ctx_lane_id, ctx_lane_op = out[0][0], out[0][1].data["op"]
+    st, out = legacy.append(st, 31.0, "context.merged", "acme/docs", {"commit": "c42", "number": 42})
+    ctx_pr_id, ctx_pr_op = out[0][0], out[0][1].data["op"]
+    st, out = legacy.append(st, 32.0, "context.merged", "acme/sole", {"commit": "c77"})
+    ctx_sole_id, ctx_sole_op = out[0][0], out[0][1].data["op"]
+    rel_id = "90.0"
+    legacy.db.executemany(
+        "insert into outbox values(?,?,?)",
+        [
+            (rel_id, "host.release", json.dumps({"release": "release-run-50", "stream": "/s/50.jsonl"})),
+            ("91.0", "subscribe", json.dumps({"attempt": 1})),
+        ],
+    )
+    legacy.db.close()
+
+    mapping = {"lane-a": "ask-a", "lane-b": "ask-b", "lane-c": "ask-c", meta.META: "ask-meta"}
+    drives_path = tmp_path / "drives.db"
+    store = log.DriveLog(drives_path)
+    log.carry(Log(legacy_path, readonly=True), store, mapping, paused={"ask-meta"}, at=40.0)
+    carried_rows = {r for (r,) in store.db.execute("select row from carried")}
+    all_eight = {*cfg_ids, ctx_lane_id, ctx_pr_id, ctx_sole_id, rel_id}
+    assert all(f"outbox {oid}" not in carried_rows for oid in all_eight)
+    assert "outbox 91.0" in carried_rows  # listener outbox left to scoped-hooks
+    # Exact single owner per action, preserved IDs, co-located Pending & Release subjects, zero broadcast.
+    out_rows = store.db.execute("select drive, id, kind from outbox order by id").fetchall()
+    expected_out = sorted(
+        [
+            *(("ask-meta", oid, "config.fetch") for oid in cfg_ids),
+            ("ask-a", ctx_lane_id, "context.read"),
+            ("ask-b", ctx_pr_id, "context.read"),
+            ("ask-c", ctx_sole_id, "context.read"),
+            ("ask-meta", rel_id, "host.release"),
+        ],
+        key=lambda x: x[1],
+    )
+    assert out_rows == expected_out
+    assert ctx_lane_op in store.load("ask-a").subjects and ctx_pr_op in store.load("ask-b").subjects
+    assert ctx_sole_op in store.load("ask-c").subjects and "release-run-50" in store.load("ask-meta").subjects
+    assert not ({ctx_lane_op, ctx_pr_op, ctx_sole_op, "release-run-50"} & set(store.load("archive").subjects))
+    store.db.close()
+
+    ran: list[tuple[str, str, dict[str, Any]]] = []
+    fetch_gate = asyncio.Event()
+
+    async def fake_fetch(oid: str, effect: Effect, _state: State) -> None:
+        await fetch_gate.wait()
+        ran.append((oid, effect.kind, dict(effect.data)))
+        return None
+
+    async def fake_read(oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        ran.append((oid, effect.kind, dict(effect.data)))
+        out_d = {"commit": effect.data.get("commit") or "c1", "records": [], "removed": []}
+        out_d |= {k: effect.data[k] for k in ("base", "project", "lane", "op") if effect.data.get(k) is not None}
+        return "context.indexed", effect.data["repo"], out_d
+
+    async def fake_release(oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        ran.append((oid, effect.kind, dict(effect.data)))
+        return "host.released", effect.data["release"], {"host": "bx-1", "workspace": "ws-1"}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(("publish", "judge", "title", "react", "status", "run.start", "operator.tell"), noop) | {
+        "config.fetch": fake_fetch,
+        "context.read": fake_read,
+        "host.release": fake_release,
+    }
+
+    async def close_drives(dr: Drives, st_db: log.DriveLog) -> None:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        if tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            [t.cancel() for t in tasks]
+            await asyncio.gather(*tasks, return_exceptions=True)
+        st_db.db.close()
+
+    async def drain(dr: Drives) -> None:
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+
+    # Active owners drain once; paused ask-meta stays completely inert across reopen.
+    st1 = log.DriveLog(drives_path)
+    dr1 = Drives(st1, execs, now=lambda: 50.0)
+    try:
+        assert st1.pending("ask-meta") == []
+        dr1.started()
+        dr1.resume()
+        await drain(dr1)
+        assert sorted((oid, k) for oid, k, _ in ran) == sorted(
+            [(ctx_lane_id, "context.read"), (ctx_pr_id, "context.read"), (ctx_sole_id, "context.read")]
+        )
+        assert ctx_lane_op not in dr1.daemons["ask-a"].state.subjects
+        assert ctx_pr_op not in dr1.daemons["ask-b"].state.subjects
+        assert ctx_sole_op not in dr1.daemons["ask-c"].state.subjects
+        assert "release-run-50" in dr1.daemons["ask-meta"].state.subjects
+    finally:
+        await close_drives(dr1, st1)
+
+    # Reopen before resume: active drives do not repeat; paused owner still inert; then resume + in-flight dedup.
+    st2 = log.DriveLog(drives_path)
+    dr2 = Drives(st2, execs, now=lambda: 60.0)
+    try:
+        dr2.resume()
+        await drain(dr2)
+        assert len(ran) == 3
+        assert "seq" in dr2.answer({"drive": "ask-meta", "kind": "drive.resumed", "subject": "ask-meta", "data": {}})
+        dr2.resume()  # duplicate resume while in-flight must dedup by preserved outbox id
+        fetch_gate.set()
+        await drain(dr2)
+        assert sorted((oid, k) for oid, k, _ in ran) == sorted(
+            [
+                *((oid, "config.fetch") for oid in cfg_ids),
+                (ctx_lane_id, "context.read"),
+                (ctx_pr_id, "context.read"),
+                (ctx_sole_id, "context.read"),
+                (rel_id, "host.release"),
+            ]
+        )
+        assert "release-run-50" not in dr2.daemons["ask-meta"].state.subjects
+    finally:
+        await close_drives(dr2, st2)
+
+    # Reopen after drain: zero actions repeat.
+    st3 = log.DriveLog(drives_path)
+    dr3 = Drives(st3, execs, now=lambda: 70.0)
+    try:
+        dr3.resume()
+        await drain(dr3)
+        assert len(ran) == 8 and all(st3.pending(d) == [] for d in st3.drives())
+    finally:
+        await close_drives(dr3, st3)
+
+    # Fail closed with actionable diagnostics on unresolved config.fetch, ambiguous/closed context.read, host.release.
+    def make_bad(
+        name: str, extra_outbox: list[tuple[str, str, dict[str, Any]]], extra_subs: tuple[Any, ...] = ()
+    ) -> Path:
+        p = tmp_path / f"{name}.db"
+        lg = Log(p)
+        s0 = State().put(
+            Lane(id="lane-a", wait=None, channel="C1", context="acme/docs:context/alpha"),
+            Lane(id="lane-b", wait=None, channel="C2", context="acme/docs:context/beta"),
+            Lane(id="lane-closed", wait=None, channel="Cx", context="acme/docs:context/old"),
+            Ask(id="ask-a", wait=OWNER, words="a", source="C1/1", lane="lane-a"),
+            Ask(id="ask-b", wait=OWNER, words="b", source="C2/1", lane="lane-b"),
+            *extra_subs,
+        )
+        lg.persist(State(), s0, {}, full=True)
+        lg.db.executemany(
+            "insert into outbox values(?,?,?)",
+            [(oid, k, json.dumps(d)) for oid, k, d in extra_outbox],
+        )
+        lg.db.close()
+        return p
+
+    base_map = {"lane-a": "ask-a", "lane-b": "ask-b"}
+    bad_cfg = make_bad("bad-cfg", [("10.0", "config.fetch", {"base": "main"})])
+    dst = log.DriveLog(tmp_path / "fail-cfg.db")
+    with pytest.raises(StateError, match=r"outbox 10\.0.*config\.fetch.*lane-meta.*assign"):
+        log.carry(Log(bad_cfg, readonly=True), dst, base_map)
+    assert dst.drives() == [] and dst.archives() == []
+    dst.db.close()
+
+    closed_rec = Record(
+        id="old/RS-9",
+        wait=None,
+        kind="research",
+        path="context/old/research/RS-9.md",
+        title="Old",
+        status="pending",
+        lane="lane-closed",
+        repo="acme/docs",
+        pr=99,
+    )
+    bad_ctx = make_bad(
+        "bad-ctx",
+        [
+            ("20.0", "context.read", {"repo": "acme/docs", "commit": "c1", "op": "ctx-op-20"}),
+            ("21.0", "context.read", {"repo": "acme/docs", "commit": "c2", "number": 99, "op": "ctx-op-21"}),
+        ],
+        (closed_rec,),
+    )
+    dst_ctx = log.DriveLog(tmp_path / "fail-ctx.db")
+    with pytest.raises(StateError, match=r"outbox 20\.0.*ask-a, ask-b.*outbox 21\.0.*closed history"):
+        log.carry(Log(bad_ctx, readonly=True), dst_ctx, base_map)
+    assert dst_ctx.drives() == [] and dst_ctx.archives() == []
+    dst_ctx.db.close()
+
+    closed_run = Run(
+        id="run-99", wait=None, role="implement", about="lane-closed", lane="lane-closed", stream="/s/99.jsonl"
+    )
+    rel_out = [("30.0", "host.release", {"release": "release-run-99", "stream": "/s/99.jsonl"})]
+    bad_rel = make_bad("bad-rel", rel_out, (closed_run,))
+    dst_rel = log.DriveLog(tmp_path / "fail-rel.db")
+    with pytest.raises(StateError, match=r"outbox 30\.0.*host\.release.*closed lane lane-closed.*assign"):
+        log.carry(Log(bad_rel, readonly=True), dst_rel, base_map)
+    assert dst_rel.drives() == [] and dst_rel.archives() == []
+    # Explicit assign resolves cleanly without guessing or silently discarding.
+    log.carry(Log(bad_rel, readonly=True), dst_rel, base_map, assign={"outbox 30.0": "ask-a"})
+    assert [oid for oid, _ in dst_rel.pending("ask-a", "host.release")] == ["30.0"]
+    assert dst_rel.pending("ask-b", "host.release") == []
+    dst_rel.db.close()
