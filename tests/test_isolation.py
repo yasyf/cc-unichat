@@ -2366,6 +2366,10 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
         assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_b, "request_id": "req-cross", "doc": YES_NO}}, local=False)
         assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": "lane-a", "data": {"run": run_a, "request_id": "req-bad", "doc": YES_NO}}, local=False)
 
+        # Validated decide with request_id + originating run on nested ask succeeds via dr.answer;
+        # stored equal-label doc tests distinct option IDs through commit, retry, and deliver_answer.
+        asked_yn = dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_a, "request_id": "req-orig-yn", "doc": YES_NO}}, local=False)
+        assert "seq" in asked_yn
         dup_doc = {
             "title": "Pick lane path",
             "blocks": [{"kind": "options", "options": [
@@ -2373,8 +2377,8 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
                 {"label": "Proceed", "detail": "Safe path"},
             ]}],
         }
-        asked = dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_a, "request_id": "req-orig-nested", "doc": dup_doc}}, local=False)
-        dec_id = f"dec-{asked['seq']}"
+        da.submit("decide", nested_ask, {"run": run_a, "request_id": "req-orig-nested", "doc": dup_doc})
+        dec_id = f"dec-{da.state.seq}"
         # Also put Approval & PastQueue in drive-a to confirm exclusion from option_id projection and /api/answers.
         head_p = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
         app_id, pq_id = f"acme/repo#1@{head_p[:7]}", "pq-1"
@@ -2661,10 +2665,14 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
 async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import select as _select
+
     from cc_unichat import effects as _effects
     from cc_unichat import run as _run
-    from tests.test_pi_resident import make_test_daemon, setup_fake_env, wait_until
+    from tests.test_pi_resident import make_test_daemon, setup_fake_env, ticking, wait_until
 
+    if not hasattr(_select, "kqueue"):
+        monkeypatch.setattr(_run, "watched", ticking)
     home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
     monkeypatch.setattr(_effects, "HOME", home)
     monkeypatch.setattr(_run, "HOME", home)

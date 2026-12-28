@@ -2377,7 +2377,8 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
     from cc_unichat.log import DriveLog
 
     drives_db = tmp_path / "scoped-drives.db"
-    exec_d = make_test_daemon(tmp_path / "exec-only")
+    (exec_dir := tmp_path / "exec-only").mkdir()
+    exec_d = make_test_daemon(exec_dir)
     execs = exec_d.executors
     exec_d.log.db.close()
     st1 = DriveLog(drives_db)
