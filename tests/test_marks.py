@@ -152,3 +152,12 @@ def test_his_loader_line_names_the_work_and_holds_while_a_job_prints_rec_lines()
         "Working on it",
         "Working on: CDN reliability browser loads",
     ]
+
+
+def test_his_loader_line_cuts_a_long_work_title_at_a_word_within_slacks_fifty_characters() -> None:
+    story = slack()
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="Sort the review queue by the oldest hold")
+    story("titled", "task-3", title="Sort the review queue by the oldest hold")
+    *_, shown = [e.data["text"] for e in story.effects if e.kind == "status"]
+    assert shown == "Working on: Sort the review queue by the oldest…"
