@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "dashboard/**"
+      - "cc_unichat/dashboard/**"
       - "scripts/check_dashboard.py"
       - ".github/workflows/dashboard.yml"
 
@@ -34,6 +35,22 @@ jobs:
           bun run typecheck
           bun test
           bun run build
+
+      - name: Verify tracked packaged dashboard assets match build without drift
+        run: |
+          python3 -c '
+          from pathlib import Path
+          pkg = Path("cc_unichat/dashboard")
+          want = {
+              "index.html": Path("dashboard/index.html"),
+              "app.js": Path("dashboard/dist/app.js"),
+              "styles.css": Path("dashboard/dist/styles.css"),
+          }
+          actual = sorted(p.relative_to(pkg).as_posix() for p in pkg.rglob("*") if p.is_file())
+          assert actual == sorted(want), f"unexpected packaged dashboard files: {actual}"
+          for name, src in want.items():
+              assert (pkg / name).read_bytes() == src.read_bytes(), f"packaged dashboard drift in cc_unichat/dashboard/{name}; rebuild with bun run build"
+          '
 
       - name: Phone and desktop browser check and timings against invented fixtures
         run: uv run --no-project --with playwright python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing

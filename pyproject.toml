@@ -41,22 +41,11 @@ Changelog = "https://github.com/yasyf/cc-unichat/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
-build-backend = "_build_backend"
-backend-path = ["."]
+build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = ["cc_unichat", "ccu"]
 module-root = ""
-source-include = [
-    "_build_backend.py",
-    "dashboard/index.html",
-    "dashboard/package.json",
-    "dashboard/bun.lock",
-    "dashboard/tsconfig.json",
-    "dashboard/src/**",
-    "dashboard/dist/app.js",
-    "dashboard/dist/styles.css",
-]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
