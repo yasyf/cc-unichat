@@ -2216,20 +2216,22 @@ def test_carry_splits_daily_rank_ceilings_preserves_plan_limits_and_lifts_transf
     probe_b = Run(id="run-pb", wait=OWNER, role="builder", about="ask-20", lane="lane-b")
     assert spend.stopped(s_b, probe_b, before_midnight) == ("2", until(BUDGET))
     # Unused ranks 0 and 1 are live (not zeroed) before midnight and enforce their exact allocated shares.
-    s_a_r0 = s_a.put(
-        Lane(id="lane-inc", wait=None, channel="Ci", rank=0),
-        Ask(id="ask-inc", wait=OWNER, words="inc", source="Ci/1", lane="lane-inc"),
-    )
-    probe_r0 = Run(id="run-p0", wait=OWNER, role="builder", about="ask-inc", lane="lane-inc")
-    assert (
-        spend.stopped(
-            s_a_r0.put(done("run-r0", "ask-inc", "lane-inc", 33.33, before_midnight)), probe_r0, before_midnight
+    for rk, lid, aid, cap in ((0, "lane-inc", "ask-inc", 33.34), (1, "lane-pri", "ask-pri", 66.67)):
+        probe_r = Run(id=f"run-p{rk}", wait=OWNER, role="builder", about=aid, lane=lid, held={})
+        s_r = s_a.put(
+            Lane(id=lid, wait=None, channel=f"C{rk}", rank=rk),
+            Ask(id=aid, wait=OWNER, words=f"r{rk}", source=f"C{rk}/1", lane=lid),
+            probe_r,
         )
-        is None
-    )
-    assert spend.stopped(
-        s_a_r0.put(done("run-r0", "ask-inc", "lane-inc", 33.34, before_midnight)), probe_r0, before_midnight
-    ) == ("0", until(BUDGET))
+        assert (
+            spend.stopped(
+                s_r.put(done(f"run-r{rk}", aid, lid, round(cap - 0.01, 2), before_midnight)), probe_r, before_midnight
+            )
+            is None
+        )
+        assert spend.stopped(
+            s_r.put(done(f"run-r{rk}", aid, lid, cap, before_midnight)), probe_r, before_midnight
+        ) == (str(rk), until(BUDGET))
 
     # After local Pacific midnight across reopen (even without wake): plain daily amounts apply; drive caps plans.
     again = log.DriveLog(tmp_path / "drives.db")
