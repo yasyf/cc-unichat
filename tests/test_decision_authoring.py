@@ -11,8 +11,12 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from cc_unichat import picture
+from cc_unichat import cli, pages, picture
+from cc_unichat.cli import main
+from cc_unichat.doc import DocError
+from cc_unichat.reduce import RULES
 
 SKILL = Path(__file__).parent.parent / "cc_unichat" / "plugin" / "skills" / "authoring-decisions"
 EXAMPLE = SKILL / "examples" / "receipt"
@@ -229,3 +233,90 @@ async def test_the_example_opens_at_once_and_each_trial_keeps_what_came_before(
     assert fail_early["say"] != first["say"] and two_early["say"] != two_late["say"]
     assert "1 ping" in two_early["screen"] and "2 pings" not in two_early["say"] and "2 pings" in two_late["say"]
     assert (back["screen"], back["say"]) == (two_late["screen"], two_late["say"])
+
+
+def test_sourced_decision_page_passes_and_unsourced_is_refused_before_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    runner = CliRunner()
+
+    # Sourced receipt example passes pages.check, ccu check page lists sources, and ccu page reaches daemon
+    pages.check(PAGE)
+    ok = runner.invoke(main, ["check", "page", "-"], input=json.dumps(PAGE))
+    assert ok.exit_code == 0, ok.output
+    assert runner.invoke(main, ["page", "ask-1", json.dumps(PAGE)]).exit_code == 1
+    payload = json.loads(ok.output)
+    assert payload["ok"] is True and payload["kind"] == "page"
+    by_num = {row["number"]: row for row in payload["numbers"]}
+    assert set(by_num) == {"0", "0.2", "1", "2", "4", "5"}
+    assert "blocks[1] (risk)" in by_num["4"]["where"] and "applet" in by_num["4"]["where"]
+    assert all(row["source"] for row in payload["numbers"])
+
+    # CSS dimensions, identifiers, SVG attributes, and unrelated JS code literals do not false-positive
+    noisy = copy.deepcopy(PAGE)
+    applet(noisy)["css"] += "\n.extra{width:720px;font-size:15px;opacity:.45;z-index:99}\n"
+    applet(noisy)["code"] += (
+        '\nconst pad9 = 42, step_7 = document.querySelector("#opt2");\n'
+        'if (step_7) { step_7.style.width = "120px"; step_7.setAttribute("tabindex", "7"); }\n'
+        'const bg = "rgba(0, 0, 0, 0.5)", hex = "#be123c", id = "ink-2";\n'
+    )
+    pages.check(noisy)
+    assert lint.check(CARD, noisy) == []
+
+    # Unrelated (non-decision-applet) pages with unsourced numbers pass untouched
+    for unrelated in (
+        {"title": "Rollout notes", "blocks": [{"kind": "text", "text": "Handled 73 requests in 19 ms."}]},
+        {
+            "title": "Live widget",
+            "blocks": [{"kind": "custom", "html": "<p>99 active</p>", "code": "kit.live(() => {})", "height": 120}],
+        },
+    ):
+        pages.check(unrelated)
+        res = runner.invoke(main, ["check", "page", json.dumps(unrelated)])
+        assert res.exit_code == 0 and json.loads(res.output) == {"ok": True, "kind": "page"}
+        assert RULES["page"]({}, "ask-1", unrelated) is None
+
+    # Unsourced applet outputs, stale supporting blocks, and missing/incomplete source tables are refused
+    def break_js(p: dict[str, Any]) -> None:
+        applet(p)["code"] += '\nconst extra = `${state.view === "fail" ? "Costs $180/mo" : "4 s"}`;'
+
+    def break_html(p: dict[str, Any]) -> None:
+        applet(p)["html"] += "<p>Estimated 25 jobs</p>"
+
+    def break_support_fold(p: dict[str, Any]) -> None:
+        p["blocks"].append({"kind": "text", "fold": True, "title": "Old bill", "text": "Previous run billed $180."})
+
+    def break_risk(p: dict[str, Any]) -> None:
+        p["blocks"][1]["text"] = p["blocks"][1]["text"].replace("4 s", "6 s")
+
+    def break_missing_table(p: dict[str, Any]) -> None:
+        p["blocks"].pop()
+
+    def break_no_source_col(p: dict[str, Any]) -> None:
+        p["blocks"][-1]["columns"] = ["Measure", "Value"]
+        p["blocks"][-1]["rows"] = [r[:2] for r in p["blocks"][-1]["rows"]]
+
+    def break_blank_source(p: dict[str, Any]) -> None:
+        p["blocks"][-1]["rows"][0][2] = "-"
+
+    for mutate, expected in (
+        (break_js, "180"),
+        (break_html, "25"),
+        (break_support_fold, "180"),
+        (break_risk, "6"),
+        (break_missing_table, "Where the numbers come from"),
+        (break_no_source_col, "needs a Source column"),
+        (break_blank_source, "needs an input fact or derivation"),
+    ):
+        bad = copy.deepcopy(PAGE)
+        mutate(bad)
+        with pytest.raises(DocError, match=re.escape(expected)):
+            pages.check(bad)
+        assert any(expected in err for err in lint.check(CARD, bad))
+        assert expected in (RULES["page"]({}, "ask-1", bad) or "")
+        chk = runner.invoke(main, ["check", "page", "-"], input=json.dumps(bad))
+        snd = runner.invoke(main, ["page", "ask-1", json.dumps(bad)])
+        assert chk.exit_code == 2 and expected in chk.output
+        assert snd.exit_code == 2 and expected in snd.output
+

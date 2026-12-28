@@ -27,20 +27,34 @@
       "text": "Synthetic example: every name and number here is invented.",
       "columns": [
         "Measure",
-        "Value"
+        "Value",
+        "Source"
       ],
       "rows": [
         [
           "Picture check",
-          "4 s"
+          "4 s",
+          "Supplied duration for this synthetic example"
         ],
         [
           "First receipt",
-          "0.2 s"
+          "0.2 s",
+          "Supplied initial receipt delay"
         ],
         [
           "Checks that fail",
-          "about 2 in 100"
+          "about 2 in 100",
+          "Supplied failure share"
+        ],
+        [
+          "Clock range",
+          "0 s, 1.0 s, 5 s",
+          "Reader slider from 0 s send to 5 s window, opening at 1.0 s"
+        ],
+        [
+          "Phone pings",
+          "0, 1, 2",
+          "Counted in code from ping events up to the clock"
         ]
       ]
     }

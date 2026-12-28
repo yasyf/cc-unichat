@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import importlib.util
 import json
 import re
 import shutil
@@ -383,6 +384,24 @@ def schema_for(path: Path) -> Draft202012Validator:
     return Draft202012Validator(ui | {"$defs": ui["$defs"] | mine | own | {"block": block}})
 
 
+@functools.cache
+def _decision_lint() -> Any:
+    path = Path(__file__).with_name("plugin") / "skills/authoring-decisions/lint.py"
+    spec = importlib.util.spec_from_file_location("_decision_lint", path)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod := importlib.util.module_from_spec(spec))
+    return mod
+
+
+def decision_numbers(raw: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    if not (mod := _decision_lint()).is_decision_applet(raw):
+        return None
+    entries, problems = mod.number_audit(raw)
+    if problems:
+        raise doc.DocError("; ".join(problems))
+    return entries
+
+
 def check(raw: Mapping[str, Any]) -> None:
     """Refuse a page document that neither cc-ui nor this drive's own kinds can draw, naming the first problem."""
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
@@ -405,6 +424,7 @@ def check(raw: Mapping[str, Any]) -> None:
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
         raise doc.DocError(f"duplicate block id {dup!r}")
+    decision_numbers(raw)
 
 
 def url(id: str) -> str:
@@ -440,7 +460,7 @@ RULES["page"] = lambda s, _, d: (
     f"{id} {NO_PAGE}"
     if (id := d.get("page"))
     and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
-    else None
+    else "; ".join(_decision_lint().number_audit(d)[1]) or None
 )
 
 
