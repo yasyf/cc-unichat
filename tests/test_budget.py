@@ -13,3 +13,9 @@ def test_the_package_stays_within_its_line_budget() -> None:
 def test_nothing_sleeps_or_polls() -> None:
     offenders = [path.name for path in SOURCES if "sleep(" in path.read_text()]
     assert offenders == []
+
+
+def test_the_skill_entry_and_its_description_stay_within_their_byte_budgets() -> None:
+    entry = (PACKAGE / "plugin/skills/starting-drives/SKILL.md").read_bytes()
+    assert len(entry) <= 4041
+    assert len(entry.split(b"\n")[2].removeprefix(b"description: ")) <= 300
