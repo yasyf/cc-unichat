@@ -84,9 +84,22 @@ def reply(line: str) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str, Any] | None, str | None]:
-    from .ro import read_request
+    if not (db_path := home / "log.db").is_file():
+        return None, f"no saved log at {db_path}"
+    import sqlite3
 
-    got = read_request(home / "log.db", request["kind"], request["subject"], request.get("data") or {})
+    from .ro import read_db
+
+    escaped = os.path.realpath(db_path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
+    try:
+        db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)
+        try:
+            got = read_db(db, request["kind"], request["subject"], request.get("data") or {})
+        finally:
+            db.close()
+    except sqlite3.Error as error:
+        return None, f"cannot read {db_path}: {error}"
     return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
 
 

@@ -2002,8 +2002,9 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
 
 @pytest.mark.anyio
 async def test_local_cli_reads_defer_remote_transport_imports_and_keep_http_wire(tmp_path: Path) -> None:
-    home = tmp_path / "cc-unichat"
-    home.mkdir()
+    state = tmp_path / "state #?% 1"
+    home = state / "cc-unichat"
+    home.mkdir(parents=True)
     log = Log(home / "log.db")
     st, _ = log.append(State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT)
     st, _ = log.append(st, 2.0, "lane.configured", "lane-a", {"model": "opus"})
@@ -2011,7 +2012,7 @@ async def test_local_cli_reads_defer_remote_transport_imports_and_keep_http_wire
     ask_id = next(a.id for a in st.of(Ask) if a.lane == "lane-a")
     log.db.close()
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(state)}
     guard = (
         "import sys, ccu; ccu.main(); "
         "bad = {'urllib.request', 'urllib.error', 'http.client', 'ssl', 'socket'}; "
