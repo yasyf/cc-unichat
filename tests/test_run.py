@@ -1313,6 +1313,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
                 "include_apps_instructions=false",
                 "include_collaboration_mode_instructions=false",
                 'model_reasoning_summary="none"',
+                "model_auto_compact_token_limit=60000",
             ]
             inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
             assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
@@ -5217,7 +5218,7 @@ def test_cold_projection_carries_only_ledger_lines_since_last_brief_while_show_k
     assert "first decision" not in json.dumps(after_brief, default=sorted)
 
     task_proj = run.projection(story.state, task_id)
-    assert task_proj["ledger"] == ["third decision"]
+    assert "ledger" not in task_proj and task_proj["brief"] == "Summarized phase 1"
     assert "first decision" not in json.dumps(task_proj, default=sorted)
 
     cold = json.loads(
@@ -5234,6 +5235,66 @@ def test_cold_projection_carries_only_ledger_lines_since_last_brief_while_show_k
         daemon.log.db.close()
     assert shown["ledger"] == ("first decision", "second decision", "third decision")
     assert shown["brief"] == "Summarized phase 1"
+
+
+def test_projection_sends_ledger_and_context_index_only_to_coordinator() -> None:
+    lane = Lane(
+        id="lane-a",
+        wait=until("run-1"),
+        channel="C1",
+        brief="Current brief",
+        ledger=("prior note", "recent note"),
+        briefed=1,
+        context="o/r:ctx/proj",
+        indexed="c1",
+    )
+    ask = Ask(id="ask-1", wait=until("run-1"), words="ship it", source="C1/1", lane="lane-a")
+    dep = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", role="find", brief="check it", outcome="ok")
+    dep_run = Run(id="run-2", wait=None, role="find", about="task-1", lane="lane-a", outcome="ok", result="found it")
+    worker = Task(
+        id="task-2",
+        wait=until("run-3"),
+        ask="ask-1",
+        lane="lane-a",
+        role="builder",
+        brief="build it",
+        after=("task-1",),
+    )
+    ruling = Ruling(id="ruling-1", wait=None, words="keep it small", scope="lane-a", at=1.0)
+    rec = Record(
+        id="proj/DV001",
+        wait=None,
+        kind="deviation",
+        path="ctx/proj/deviations/DV001.md",
+        title="Scope drifted",
+        status="open",
+        lane="lane-a",
+        commit="c1",
+        repo="o/r",
+    )
+    state = State().put(lane, ask, dep, dep_run, worker, ruling, rec)
+
+    coord = run.projection(state, "lane-a")
+    assert coord["ledger"] == ["recent note"]
+    assert coord["context"] == ["proj/DV001 [deviation open] Scope drifted"]
+
+    proj = run.projection(state, "task-2")
+    assert "ledger" not in proj and "context" not in proj
+    assert proj["subject"]["id"] == "task-2"
+    assert [row["id"] for row in proj["lineage"]] == ["ask-1", "lane-a"]
+    assert proj["evidence"] == [
+        {
+            "id": "task-1",
+            "kind": "task",
+            "role": "find",
+            "title": "check it",
+            "outcome": "ok",
+            "run": "run-2",
+            "result": "found it",
+        }
+    ]
+    assert [row["words"] for row in proj["rulings"]] == ["keep it small"]
+    assert proj["brief"] == "Current brief"
 
 
 @pytest.mark.anyio
@@ -5284,10 +5345,7 @@ async def test_superseding_stale_brief_forces_fresh_wake_and_shows_correction_on
         assert payload1["projection"]["ledger"] == ["L2: unsummarized", "Operator: withdrew serial brief; use DAG"]
 
         task_proj = run.projection(state, "task-7")
-        assert "brief" not in task_proj and task_proj["ledger"] == [
-            "L2: unsummarized",
-            "Operator: withdrew serial brief; use DAG",
-        ]
+        assert "brief" not in task_proj and "ledger" not in task_proj
 
         # Path B: replace brief with a new curated brief + provenance ledger line; prompt sees new brief once.
         state, _ = log.append(state, 32.0, "run.started", turn1.data["run"], {"host": "local", "stream": "/unused"})
