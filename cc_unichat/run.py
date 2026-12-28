@@ -91,7 +91,7 @@ def task_row(state: State, t: Task, runs: Mapping[str, Run] | None = None) -> di
 def ask_facts(state: State, ask: object, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
-    live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
+    live = sorted(reduce.live_tasks(state, ask), key=lambda t: (seq(t.id), t.id))
     runs = live_runs(state) if runs is None and live else runs
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:

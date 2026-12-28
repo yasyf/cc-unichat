@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.request
 import zlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1997,4 +1998,124 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         await asyncio.gather(*pending, return_exceptions=True)
         if daemon.timer is not None:
             daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.setattr(ro, "now_fn", lambda: 1000.0)
+    open_pr, closed_pr = "yasyf/cc-unichat#77", "yasyf/cc-unichat#78"
+    task_z = Task(id="task-100.z", wait=OWNER, ask="ask-100", lane="lane-a", brief="Tied z", after=("dec-11",))
+    task_a = Task(
+        id="task-100.a", wait=OWNER, ask="ask-100", lane="lane-a", brief="Tied a", after=("dec-11", "dec-12")
+    )
+    task_m = Task(id="task-100.m", wait=OWNER, ask="ask-100", lane="lane-a", brief="Tied m", after=("dec-10",))
+    live = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-100", wait=OWNER, lane="lane-a", words="Tie and card parity", source="ask-100"),
+        Decision(id="dec-10", wait=None, ask="ask-100", lane="lane-a", answer="Ship", doc={"title": "Answered dep"}),
+        Decision(id="dec-11", wait=None, ask="ask-100", lane="lane-a", closed="withdrawn", doc={"title": "Gone dep"}),
+        Change(
+            id=closed_pr,
+            wait=None,
+            repo="yasyf/cc-unichat",
+            number=78,
+            ask="ask-100",
+            lane="lane-a",
+            head="h78",
+            active=800.0,
+            status="closed",
+            title="Closed red PR",
+            checks={"ci": "failure"},
+        ),
+        Approval(
+            id="dec-12",
+            wait=None,
+            ask="ask-100",
+            lane="lane-a",
+            answer="Ship",
+            doc={"title": "Closed PR approval"},
+            change=closed_pr,
+        ),
+        Decision(id="dec-200", wait=OWNER, ask="ask-100", lane="lane-a", doc={"title": "Open choice", "blocks": []}),
+        Change(
+            id=open_pr,
+            wait=until("dec-201"),
+            repo="yasyf/cc-unichat",
+            number=77,
+            ask="ask-100",
+            lane="lane-a",
+            head="h77",
+            active=900.0,
+            title="Open PR card",
+            approval="dec-201",
+        ),
+        Approval(id="dec-201", wait=OWNER, ask="ask-100", lane="lane-a", doc={"title": "", "blocks": []}, change=open_pr),
+        task_z,
+        task_a,
+        task_m,
+    )
+    # Touch task_z after creation to exercise in-memory State.active vs SQLite rowid order.
+    live = live.put(replace(task_z, title="Tied z updated"))
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1000.0)
+    daemon.state = live
+    daemon.log.persist(State(), daemon.state, {}, full=True)
+    committed = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1000.0)
+    try:
+        runner = CliRunner()
+        bare = runner.invoke(main, ["show"])
+        full = runner.invoke(main, ["show", "--all"])
+        asked = runner.invoke(main, ["show", "ask-100"])
+        listed = runner.invoke(main, ["show", "--list", "ask-100"])
+        assert all(r.exit_code == 0 for r in (bare, full, asked, listed))
+
+        for source in (daemon, committed):
+            assert bare.output.rstrip("\n") == source.answer({"kind": "show", "subject": "", "data": {}})["text"]
+            assert (
+                full.output.rstrip("\n")
+                == source.answer({"kind": "show", "subject": "", "data": {"full": True}})["text"]
+            )
+            want_ask = json.loads(
+                json.dumps(source.answer({"kind": "show", "subject": "ask-100", "data": {}}), default=sorted)
+            )
+            got_ask = json.loads(asked.output)
+            assert got_ask == want_ask
+            assert [row["task"] for row in got_ask["running"]] == [row["task"] for row in want_ask["running"]]
+            want_list = source.answer({"kind": "show", "subject": "ask-100", "data": {"list": True}})
+            assert list(json.loads(listed.output).items()) == list(want_list.items())
+
+        # Closed dependencies used for blockers never leak into waiting/open cards; all open cards remain.
+        waiting_section = bare.output.split("Holds:")[0]
+        open_cards_section = full.output.split("Open cards ")[1]
+        assert "Waiting on you (2):" in waiting_section
+        assert open_cards_section.startswith("(2):\n")
+        for kept in ("dec-200", "Open choice", open_pr, "Open PR card"):
+            assert kept in waiting_section and kept in open_cards_section
+        for closed_tok in ("dec-10", "Answered dep", "dec-11", "Gone dep", "dec-12", "Closed PR approval", closed_pr):
+            assert closed_tok not in waiting_section and closed_tok not in open_cards_section
+        assert "Faults: none" in bare.output
+        assert (
+            "Blocked (2):\n"
+            "  task-100.a  builder  lane-a  blocked by dec-11 (withdrawn)\n"
+            "  task-100.z  builder  lane-a  blocked by dec-11 (withdrawn)\n"
+        ) in bare.output
+        assert [row["task"] for row in json.loads(asked.output)["running"]] == [
+            "task-100.a",
+            "task-100.m",
+            "task-100.z",
+        ]
+        assert json.loads(asked.output)["running"][0]["blocked_by"] == {"dec-11": "withdrawn"}
+
+        # Even if a task is closed and reopened in memory (changing active order), show ASK order stays identical.
+        reopened = live.put(replace(task_z, wait=None)).put(replace(task_z, title="Tied z updated", wait=OWNER))
+        daemon.state = reopened
+        want_reopened = json.loads(
+            json.dumps(daemon.answer({"kind": "show", "subject": "ask-100", "data": {}}), default=sorted)
+        )
+        assert json.loads(asked.output) == want_reopened
+    finally:
+        committed.log.db.close()
         daemon.log.db.close()

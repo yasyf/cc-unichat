@@ -509,7 +509,7 @@ def live(state: State, at: float) -> str:
     holds = [hold_row(state, h) for h in sorted(state.live(model.Hold), key=lambda h: h.id) if h.wait.deadline]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
-        for t in sorted(state.live(Task), key=lambda t: seq(t.id))
+        for t in sorted(state.live(Task), key=lambda t: (seq(t.id), t.id))
         if (blk := host.blocked_by(state, t))
     ]
     cards = [card_row(state, d) for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id))]
@@ -524,7 +524,7 @@ def attention(state: State, top: int = 10) -> str:
     held = Counter(why_held(r) for r in runs if r.held is not None)
     stops = sorted((why, n) for why, n in held.items() if why != "slot")
     tasks = [s for s in subs if isinstance(s, Task) and s.id not in {r.about for r in runs}]
-    stuck = sorted(((t, f) for t in tasks if (f := host.blockers(state, t)[1])), key=lambda tf: seq(tf[0].id))
+    stuck = sorted(((t, f) for t in tasks if (f := host.blockers(state, t)[1])), key=lambda x: (seq(x[0].id), x[0].id))
     ready = sum(host.runnable(state, t) for t in tasks)
     pauses = sorted(state.live(model.Hold), key=lambda h: h.id)
     red = sorted((c for c in state.live(Change) if RED & set(c.checks.values())), key=lambda c: c.id)

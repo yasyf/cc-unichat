@@ -273,7 +273,8 @@ class State:
 
     def put(self, *subjects: Subject) -> State:
         new = {s.id: s for s in subjects}
-        act = {k: v for k, v in self.active.items() if k not in new} | {k: s for k, s in new.items() if _working(s)}
+        act = {k: new[k] if k in new else v for k, v in self.active.items() if k not in new or _working(new[k])}
+        act |= {k: s for k, s in new.items() if k not in act and _working(s)}
         return self.moved(MappingProxyType({**self.subjects, **new}), new, act)
 
     def drop(self, *ids: str) -> State:

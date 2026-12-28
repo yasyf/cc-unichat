@@ -463,21 +463,21 @@ def _hosts(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> dict[s
 
 def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> str:
     zone, subs = _budget(db, prof)["zone"], _open(db)
-    tasks = [s for k, s in subs.values() if k == "Task"]
+    opened = list(subs.values())
+    tasks = [s for k, s in opened if k == "Task"]
+    open_asks = [s for k, s in opened if k == "Ask"]
+    open_decs = [(k, s) for k, s in opened if k in DECISIONS]
+    open_chgs = [s for k, s in opened if k == "Change"]
+    open_runs = [s for k, s in opened if k == "Run"]
+    open_lanes = sorted((s for k, s in opened if k == "Lane"), key=lambda x: x["id"])
     _load_deps(db, tasks, subs)
-    need = [s["change"] for k, s in subs.values() if k in ("Approval", "PastQueue")]
-    need += [s["about"] for k, s in subs.values() if k == "Run" and s.get("lane") is None and s.get("about")]
+    need = [s["change"] for k, s in open_decs if k in ("Approval", "PastQueue")]
+    need += [s["about"] for s in open_runs if s.get("lane") is None and s.get("about")]
     _by_ids(db, need, subs)
-    running_about = frozenset(s["about"] for k, s in subs.values() if k == "Run" and s.get("held") is None and s["role"] != "judge")
+    running_about = frozenset(s["about"] for s in open_runs if s.get("held") is None and s["role"] != "judge")
 
     def ref(sid: str) -> str:
         return e[1]["change"] if (e := subs.get(sid)) and e[0] in ("Approval", "PastQueue") else sid
-
-    open_asks = [s for k, s in subs.values() if k == "Ask"]
-    open_decs = [(k, s) for k, s in subs.values() if k in DECISIONS]
-    open_chgs = [s for k, s in subs.values() if k == "Change"]
-    open_runs = [s for k, s in subs.values() if k == "Run"]
-    open_lanes = sorted((s for k, s in subs.values() if k == "Lane"), key=lambda x: x["id"])
     lanes = []
     for ln in open_lanes:
         asks = [a for a in open_asks if a.get("lane") == ln["id"]]
@@ -515,10 +515,10 @@ def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> str:
     )
     queue = [f"  {t['id']}  {t['role']}  {t['lane']}  {(t.get('title') or t['brief'].strip().split('\n', 1)[0] or t['id'])[:60]}" for t in queued_tasks]
     queue += [f"  {r['id']}  {r['role']}  {r.get('lane') or _lane_of(subs, r['id']) or '-'}  held ({_why_held(r)}, {r['about']})" for r in held_runs]
-    holds = [_hold_row(zone, s) for _, (k, s) in sorted(subs.items()) if k == "Hold" and (s.get("wait") or {}).get("deadline")]
+    holds = [_hold_row(zone, s) for s in sorted((s for k, s in opened if k == "Hold"), key=lambda h: h["id"]) if (s.get("wait") or {}).get("deadline")]
     blocked = [
         f"  {t['id']}  {t['role']}  {t['lane']}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
-        for t in sorted(tasks, key=lambda t: seq(t["id"]))
+        for t in sorted(tasks, key=lambda t: (seq(t["id"]), t["id"]))
         if (blk := _blocked_by(subs, t, running_about))
     ]
     cards = [_card_row(subs, k, d) for k, d in sorted(open_decs, key=lambda kd: (kd[1]["lane"], kd[1]["id"]))]
@@ -528,23 +528,24 @@ def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any]) -> str:
 
 def _attention(db: sqlite3.Connection, prof: Mapping[str, Any], top: int = 10) -> str:
     zone, subs = _budget(db, prof)["zone"], _open(db)
-    open_tasks = [s for k, s in subs.values() if k == "Task"]
+    opened = list(subs.values())
+    open_tasks = [s for k, s in opened if k == "Task"]
     _load_deps(db, open_tasks, subs)
-    _by_ids(db, (s["change"] for k, s in subs.values() if k in ("Approval", "PastQueue")), subs)
-    runs = [s for k, s in subs.values() if k == "Run" and s["role"] != "judge"]
+    _by_ids(db, (s["change"] for k, s in opened if k in ("Approval", "PastQueue")), subs)
+    runs = [s for k, s in opened if k == "Run" and s["role"] != "judge"]
     held = Counter(_why_held(r) for r in runs if r.get("held") is not None)
     stops = sorted((why, n) for why, n in held.items() if why != "slot")
     tasks = [t for t in open_tasks if t["id"] not in {r["about"] for r in runs}]
-    stuck = sorted(((t, f) for t in tasks if (f := _blockers(subs, t)[1])), key=lambda tf: seq(tf[0]["id"]))
+    stuck = sorted(((t, f) for t in tasks if (f := _blockers(subs, t)[1])), key=lambda tf: (seq(tf[0]["id"]), tf[0]["id"]))
     ready = sum(_runnable(subs, t) for t in tasks)
-    pauses = sorted((s for k, s in subs.values() if k == "Hold"), key=lambda h: h["id"])
-    red = sorted((s for k, s in subs.values() if k == "Change" and RED & set((s.get("checks") or {}).values())), key=lambda c: c["id"])
-    cards = [_card_row(subs, k, d) for k, d in sorted(((k, s) for k, s in subs.values() if k in DECISIONS), key=lambda kd: (kd[1]["lane"], kd[1]["id"]))]
+    pauses = sorted((s for k, s in opened if k == "Hold"), key=lambda h: h["id"])
+    red = sorted((s for k, s in opened if k == "Change" and RED & set((s.get("checks") or {}).values())), key=lambda c: c["id"])
+    cards = [_card_row(subs, k, d) for k, d in sorted(((k, s) for k, s in opened if k in DECISIONS), key=lambda kd: (kd[1]["lane"], kd[1]["id"]))]
     holds = [_hold_row(zone, h) for h in pauses] + [f"  {n} run{'s' * (n > 1)} held for {why}" for why, n in stops]
     blocked = [f"  {t['id']}  {t['role']}  {t['lane']}  blocked by {', '.join(f'{d} ({_dep_state(subs, d)})' for d in f)}" for t, f in stuck]
     faults = [f"  {c['id']}  {c['lane']}  red: {', '.join(n for n, v in (c.get('checks') or {}).items() if v in RED)}" for c in red]
     parts = (("Waiting on you", cards, None), ("Holds", holds, len(pauses) + sum(n for _, n in stops)), ("Blocked", blocked, None), ("Faults", faults, None))
-    quiet = f"{len(runs) - held.total()} running, {ready + held['slot']} ready to start, {len(tasks) - ready - len(stuck)} waiting on other work, {sum(k == 'Lane' for k, _ in subs.values())} open lanes"
+    quiet = f"{len(runs) - held.total()} running, {ready + held['slot']} ready to start, {len(tasks) - ready - len(stuck)} waiting on other work, {sum(k == 'Lane' for k, _ in opened)} open lanes"
     return "\n".join([*(_section(n, r, t, top) for n, r, t in parts), f"Quiet: {quiet}; `ccu show --all` lists every row."])
 
 
@@ -556,11 +557,11 @@ def _ask_facts(db: sqlite3.Connection, ask: Mapping[str, Any], zone: str) -> dic
     ids = {aid} | {s["id"] for k, s in subs.values() if k == "Ask" and s.get("parent") == aid}
     live = sorted(
         (s for k, s in subs.values() if k == "Task" and s.get("ask") in ids and s.get("lane") == ask.get("lane") and (s.get("wait") or {}).get("deadline") is None and s.get("role") != "parent"),
-        key=lambda t: seq(t["id"]),
+        key=lambda t: (seq(t["id"]), t["id"]),
     )
-    _load_deps(db, live, subs)
     runs_by = {s["about"]: s for k, s in subs.values() if k == "Run" and s["role"] != "judge"}
     running_about = frozenset(s["about"] for k, s in subs.values() if k == "Run" and s.get("held") is None and s["role"] != "judge")
+    _load_deps(db, live, subs)
     rows = []
     for t in live:
         r = runs_by.get(t["id"])
