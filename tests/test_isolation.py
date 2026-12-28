@@ -1643,7 +1643,10 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         events_seen["run.start"].append((effect.data["run"], dict(effect.data)))
         rid = effect.data["run"]
         if effect.data.get("role") == "job":
-            box_stream.write_text(json.dumps({"type": "ccu.box", "text": "hello from scoped box\n"}) + "\n")
+            box_stream.write_text(
+                json.dumps({"type": "job.out", "text": "hello from scoped box"}) + "\n"
+                + json.dumps({"type": "ccu.exit", "code": 0}) + "\n"
+            )
             return "run.started", rid, {"host": "bx-1", "stream": str(box_stream), "pid": 22}
         return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 23}
 
@@ -1671,6 +1674,15 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         "publish": inert_publish,
         "operator.tell": inert_tell,
     }
+    import select
+    from cc_unichat import run as _runner
+
+    @contextlib.contextmanager
+    def _ticking(_spool: Any):
+        yield lambda: asyncio.sleep(0.01)
+
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(_runner, "watched", _ticking)
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", inert_execs)
     monkeypatch.setattr(cli.changes, "REPOS", {})
@@ -1924,8 +1936,9 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
             lane_b_proj = _runner.projection(db.state, "lane-b")
         finally:
             _hosts.SLOT_COUNTS.reset(tok)
+        proj_json = json.dumps(lane_b_proj, default=sorted)
         assert lane_b_proj["caps"]["local"] == {"in_use": 2, "cap": 2, "scope": "machine"}
-        assert "drive-a" not in json.dumps(lane_b_proj) and ra1 not in json.dumps(lane_b_proj)
+        assert "drive-a" not in proj_json and ra1 not in proj_json
 
         da.submit("run.ended", ra1, {"outcome": "ok"})
         await asyncio.sleep(0.02)
