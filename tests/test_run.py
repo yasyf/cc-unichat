@@ -70,6 +70,8 @@ CLAUDE_OWNER = {
     "env": {"DISABLE_AUTO_COMPACT": "1"},
     "args": ["--tools", "Bash,Skill"],
 }
+
+
 def make_cc_remote(extra: str = "") -> str:
     return (
         f"#!{sys.executable}\n"
@@ -101,9 +103,7 @@ def make_cc_remote(extra: str = "") -> str:
         "def box_home(machine: str) -> pathlib.Path:\n"
         "    home = log / machine if machine.startswith('bx_') or (log / machine).is_dir() else log / 'box'\n"
         "    home.mkdir(parents=True, exist_ok=True)\n"
-        "    return home\n"
-        + extra
-        + "if args[:2] == ['pool', 'claim']:\n"
+        "    return home\n" + extra + "if args[:2] == ['pool', 'claim']:\n"
         "    if os.environ.get('FAKE_REFUSE'):\n"
         "        sys.stderr.write('no warm workspace\\n')\n"
         "        sys.exit(1)\n"
@@ -134,7 +134,7 @@ def make_cc_remote(extra: str = "") -> str:
         "    if os.environ.get('FAKE_STATUS_FAIL'):\n"
         "        sys.stderr.write('status unavailable\\n')\n"
         "        sys.exit(1)\n"
-        '    print(\'{"workspaces": \' + os.environ.get(\'FAKE_RECORDED\', \'null\') + \'}\')\n'
+        "    print('{\"workspaces\": ' + os.environ.get('FAKE_RECORDED', 'null') + '}')\n"
         "elif args[:2] == ['step', '--detach']:\n"
         "    sep = args.index('--')\n"
         "    sid = flag_val(args[:sep], '--id')\n"
@@ -151,12 +151,12 @@ def make_cc_remote(extra: str = "") -> str:
         "        'import json, os, pathlib, subprocess, sys\\n'\n"
         "        'sd = pathlib.Path(sys.argv[1])\\n'\n"
         "        'cmd = json.loads(sys.argv[2])\\n'\n"
-        "        'fin = (sd / \"in\").open(\"rb\") if sys.argv[3] == \"1\" else subprocess.DEVNULL\\n'\n"
-        "        'with (sd / \"out\").open(\"ab\", buffering=0) as fout:\\n'\n"
+        '        \'fin = (sd / "in").open("rb") if sys.argv[3] == "1" else subprocess.DEVNULL\\n\'\n'
+        '        \'with (sd / "out").open("ab", buffering=0) as fout:\\n\'\n'
         "        '    rc = subprocess.call(cmd, stdin=fin, stdout=fout, stderr=subprocess.STDOUT)\\n'\n"
         "        'if fin is not subprocess.DEVNULL: fin.close()\\n'\n"
         "        '(sd / \"exit.tmp\").write_text(str(rc))\\n'\n"
-        "        'os.replace(sd / \"exit.tmp\", sd / \"exit\")\\n'\n"
+        '        \'os.replace(sd / "exit.tmp", sd / "exit")\\n\'\n'
         "    )\n"
         "    proc = subprocess.Popen(\n"
         "        [sys.executable, '-c', runner, str(sd), json.dumps(cmd), '1' if use_in else '0'],\n"
@@ -4842,11 +4842,7 @@ async def test_grant_signer_failure_never_puts_stdout_into_run_result(
     for i, stderr in enumerate(("signing timed out\n", "")):
         out = f"{partial}\n"
         signer.write_text(
-            f"#!{sys.executable}\n"
-            "import sys\n"
-            f"sys.stdout.write({out!r})\n"
-            f"sys.stderr.write({stderr!r})\n"
-            "sys.exit(2)\n"
+            f"#!{sys.executable}\nimport sys\nsys.stdout.write({out!r})\nsys.stderr.write({stderr!r})\nsys.exit(2)\n"
         )
         signer.chmod(0o755)
         story = routed()
@@ -5547,9 +5543,7 @@ def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
         first = proj["evidence"][0]
         assert first["gate"] == "task-1.dep-00.review" and first["gate_run"] == "run-1002"
         assert "gate_result" not in first
-        assert first["checks"] == [
-            {"id": "c1", "outcome": "ok", "task": "task-1.dep-00.check.c1", "run": "run-1001"}
-        ]
+        assert first["checks"] == [{"id": "c1", "outcome": "ok", "task": "task-1.dep-00.check.c1", "run": "run-1001"}]
         assert "CHK-00" not in raw and "REV-00" not in raw
 
         worker_rules = command("research", None, True)[1].decode()
@@ -5566,9 +5560,7 @@ def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
                 assert shown["id"] == rid and shown["result"] == want
 
         small_proj = json.loads(
-            prompt(
-                state, {"run": small_down_run.id, "about": small_down.id, "role": "research", "events": []}
-            ).decode()
+            prompt(state, {"run": small_down_run.id, "about": small_down.id, "role": "research", "events": []}).decode()
         )["projection"]
         assert small_proj["evidence"][0]["result"] == "compact finding" and "evidence_read" not in small_proj
     finally:
@@ -7990,8 +7982,8 @@ printf '{{"type":"agent_settled","aborted":false}}\\n'
         fakes,
         'if args[:2] == ["pool", "claim"]:\n'
         '    p = log / "claims"\n'
-        '    n = int(p.read_text()) + 1 if p.is_file() else 1\n'
-        '    p.write_text(str(n))\n'
+        "    n = int(p.read_text()) + 1 if p.is_file() else 1\n"
+        "    p.write_text(str(n))\n"
         '    print(json.dumps({"workspace": f"w-{n}", "machine": f"bx_{n}", "allocation": "warm"}))\n'
         "    sys.exit(0)\n",
     )
@@ -8305,9 +8297,11 @@ async def test_shared_step_watcher_multiplexes_concurrent_remote_runs_retires_wh
         first_watch_pid = run.WATCHER._proc.pid
         run.WATCHER._proc.kill()
         await until_true(
-            lambda: run.WATCHER._proc is not None
-            and run.WATCHER._proc.pid != first_watch_pid
-            and run.WATCHER._proc.returncode is None
+            lambda: (
+                run.WATCHER._proc is not None
+                and run.WATCHER._proc.pid != first_watch_pid
+                and run.WATCHER._proc.returncode is None
+            )
         )
         gate.write_text("")
         res_a, res_b = await asyncio.gather(t_a, t_b)
@@ -8388,9 +8382,7 @@ async def test_step_status_errors_do_not_lapse_or_stop_a_healthy_remote_step(
         seq = server.submit("task", "ask-1", {"brief": "keep checking", "role": "builder"}).seq
         await until_true(
             lambda: any(
-                r.about == f"task-{seq}"
-                and r.stream is not None
-                and len(Path(r.stream).read_text().splitlines()) >= 6
+                r.about == f"task-{seq}" and r.stream is not None and len(Path(r.stream).read_text().splitlines()) >= 6
                 for r in server.state.live(Run)
             )
         )
@@ -8426,9 +8418,7 @@ async def test_step_status_errors_do_not_lapse_or_stop_a_healthy_remote_step(
         server.log.db.close()
 
 
-async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunks(
-    fakes: Path, tmp_path: Path
-) -> None:
+async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunks(fakes: Path, tmp_path: Path) -> None:
     line1 = json.dumps(
         {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "aé中😀b"}]}},
         ensure_ascii=False,
@@ -8479,9 +8469,11 @@ async def test_step_watcher_tracks_raw_byte_offsets_across_split_multibyte_chunk
         first_watch_pid = run.WATCHER._proc.pid
         run.WATCHER._proc.kill()
         await until_true(
-            lambda: run.WATCHER._proc is not None
-            and run.WATCHER._proc.pid != first_watch_pid
-            and run.WATCHER._proc.returncode is None
+            lambda: (
+                run.WATCHER._proc is not None
+                and run.WATCHER._proc.pid != first_watch_pid
+                and run.WATCHER._proc.returncode is None
+            )
         )
         gate2.write_text("")
         res = await task
@@ -8544,7 +8536,7 @@ async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fak
         done_gate.write_text("")
         try:
             os.killpg(pid, 9)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         try:
             os.waitpid(pid, 0)
@@ -8583,7 +8575,7 @@ async def test_pre_swap_remote_run_without_step_file_keeps_its_local_process(fak
     finally:
         try:
             os.killpg(stop_pid, 9)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         try:
             os.waitpid(stop_pid, 0)
