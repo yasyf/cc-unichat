@@ -1546,7 +1546,7 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         # The card's story leads once, above the choices, with the interactive page below them
         lead = page.locator(".decision-lead")
         assert lead.locator(".pb-story-doc").inner_text().count("took their run logs") == 1
-        assert "Why it matters" in lead.inner_text()
+        assert "loses its log too" in lead.inner_text()
         assert page.locator(".pb-story-doc").count() == 1
         tops = [page.locator(sel).bounding_box()["y"] for sel in (".decision-title", ".decision-lead", ".options-section", ".decision-blocks")]
         assert tops == sorted(tops), f"{label}: title, story, choices, page out of order {tops}"
