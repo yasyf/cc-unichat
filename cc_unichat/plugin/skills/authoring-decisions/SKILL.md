@@ -34,7 +34,7 @@ Design the applet around **this decision**, not a cloned template or canned slid
 
 ## Say each thing once
 
-Keep every fact in one place: table for numbers, applet for how each option behaves, `risk` for what would overturn the pick. Omit internal IDs, file paths, and code identifiers. While open, revise the card with `ccu decide --replace`; once answered, the page stays as the outcome and a new question gets a new decision.
+Keep every fact in one place: table for numbers, applet for how each option behaves, `risk` for what would overturn the pick. Omit internal IDs, file paths, and code identifiers. While the decision is open, edit only the changed field for a correction—do not redo the rest; once answered, the page stays as the outcome and a new question gets a new decision.
 
 ## Check, then send
 
