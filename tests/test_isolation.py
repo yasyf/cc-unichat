@@ -138,21 +138,31 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
         cfg = DEFAULT | {"ceilings": {"0": 10.0, "1": 10.0, "2": 1.0}, "drive": 1.0, "zone": "America/New_York", "scoped": True}
         da.submit("budget.configured", BUDGET, cfg)
         da.submit("lane.configured", "lane-a", {"channel": "C1"})
-        da.submit("lane.asked", "lane-a", {"text": "Alpha storage"})
-        da_ask = next(a.id for a in da.state.live(Ask) if a.words == "Alpha storage")
-        da.submit("task", da_ask, {"brief": "job a1", "role": "job", "needs": {"command": "echo a1", "host": "box"}})
+        da.submit(
+            "drive.started",
+            "lane-a",
+            {"drive": {"deliverable": "Alpha storage", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}},
+        )
+        da_ask = next(a.id for a in da.state.live(Ask) if a.mail)
         da_task = next(t.id for t in da.state.live(Task) if t.ask == da_ask)
-        run_a = next(r.id for r in da.state.live(Run) if r.about == da_task)
+        da.submit("task", da_ask, {"brief": "job a1", "role": "job", "needs": {"command": "echo a1", "host": "box"}})
+        job_a_task = f"task-{da.state.seq}"
+        run_a = next(r.id for r in da.state.live(Run) if r.about == job_a_task)
         await asyncio.wait_for(a_started.wait(), 1.0)
 
         # Drive B shares the single physical job slot: its job waits until Drive A releases, with zero visibility.
         db.submit("budget.configured", BUDGET, cfg)
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
-        db.submit("lane.asked", "lane-b", {"text": "Beta ranking"})
-        db_ask = next(a.id for a in db.state.live(Ask) if a.words == "Beta ranking")
-        db.submit("task", db_ask, {"brief": "job b1", "role": "job", "needs": {"command": "echo b1", "host": "box"}})
+        db.submit(
+            "drive.started",
+            "lane-b",
+            {"drive": {"deliverable": "Beta ranking", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}},
+        )
+        db_ask = next(a.id for a in db.state.live(Ask) if a.mail)
         db_task = next(t.id for t in db.state.live(Task) if t.ask == db_ask)
-        run_b = next(r.id for r in db.state.live(Run) if r.about == db_task)
+        db.submit("task", db_ask, {"brief": "job b1", "role": "job", "needs": {"command": "echo b1", "host": "box"}})
+        job_b_task = f"task-{db.state.seq}"
+        run_b = next(r.id for r in db.state.live(Run) if r.about == job_b_task)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert not b_started.is_set() and run_a not in db.state.subjects and da_ask not in db.state.subjects
@@ -1557,7 +1567,7 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
         done=next(i for i, e in out if e.kind == "run.start"),
     )
-    st, out = legacy.append(st, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder"})
+    st, out = legacy.append(st, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
     paid_a = f"run-{st.seq}"
     st, _ = legacy.append(
         st, now_ts - 45, "run.ended", paid_a, {"outcome": "ok", "dollars": 3.5}, done=next(i for i, e in out if e.kind == "run.start")
@@ -1566,7 +1576,7 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     st, _ = legacy.append(st, now_ts - 40, "lane.configured", "lane-b", {"channel": "C2"})
     st, _ = legacy.append(st, now_ts - 39, "lane.asked", "lane-b", {"text": "Beta drive"})
     ask_b = f"ask-{st.seq}"
-    st, out = legacy.append(st, now_ts - 38, "task", ask_b, {"brief": "beta paid", "role": "builder"})
+    st, out = legacy.append(st, now_ts - 38, "task", ask_b, {"brief": "beta paid", "role": "builder", "needs": {"node": "work"}})
     paid_b = f"run-{st.seq}"
     st, _ = legacy.append(
         st, now_ts - 37, "run.ended", paid_b, {"outcome": "ok", "dollars": 7.25}, done=next(i for i, e in out if e.kind == "run.start")
@@ -1598,7 +1608,8 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     sa, sb = store.load(ask_a), store.load(ask_b)
     day = spend.today(now_ts, "UTC")
     grant_a = spend.Raise(
-        id="raise-1", wait=None, ask="", lane="", doc={}, key=ask_a, amount=15.0, day=day, label="Raise $15", answer="Raise"
+        id="raise-1", wait=None, ask="", lane="", doc={}, key=ask_a, amount=15.0, day=day,
+        label="Raise $15 today", answer="Raise $15 today",
     )
     sa_custom = sa.put(
         replace(sa[BUDGET], ceilings={"0": 55.0, "1": 33.0, "2": 18.0, ask_a: 12.0}, drive=21.0, scoped=True),
@@ -1703,9 +1714,9 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
         sp_b = await _unix_rpc(sock, {"drive": ask_b, "kind": "spend", "subject": ""})
         sc_a = await _unix_rpc(sock, {"drive": ask_a, "kind": "spend", "subject": ask_a})
         sc_b = await _unix_rpc(sock, {"drive": ask_b, "kind": "spend", "subject": ask_b})
-        assert sp_a["dollars"] == 3.5 and sp_a["ceilings"]["ordinary"] == [0.0, 18.0]
+        assert sp_a["dollars"] == 3.5 and sp_a["ceilings"]["other"] == [0.0, 18.0]
         assert sc_a["dollars"] == 3.5 and sc_a["ceiling"] == 27.0  # 12.0 plan limit + 15.0 single grant
-        assert sp_b["dollars"] == 7.25 and sp_b["ceilings"]["ordinary"] == [0.0, 42.0]
+        assert sp_b["dollars"] == 7.25 and sp_b["ceilings"]["other"] == [0.0, 42.0]
         assert sc_b["dollars"] == 7.25 and sc_b["ceiling"] == 30.0
 
         # Local /box over ccu.sock: succeeds for drive-a's open local run, refused cross-drive and on paused drive.
@@ -1910,7 +1921,7 @@ async def test_cross_drive_local_and_job_slots_reopen_adoption_counts_only_and_f
 
         tok = _hosts.SLOT_COUNTS.set(drives.slots.view("drive-b"))
         try:
-            lane_b_proj = _runner.projection(db.state, db.state["lane-b"])
+            lane_b_proj = _runner.projection(db.state, "lane-b")
         finally:
             _hosts.SLOT_COUNTS.reset(tok)
         assert lane_b_proj["caps"]["local"] == {"in_use": 2, "cap": 2, "scope": "machine"}
