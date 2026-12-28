@@ -302,6 +302,11 @@ class Log:
         on, d = self._on
         return baselines(self.db.execute(f"select key, value from state where {on}key like 'sent:%' order by rowid", d))
 
+    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
+        on, d = self._on
+        found = self.db.execute(f"select value from state where {on}key = ?", (*d, f"steer:{request_id}")).fetchone()
+        return json.loads(found[0]) if found else None
+
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         _, d = self._on
         cols, qs = ("drive, ", "?, ") if d else ("", "")
@@ -331,6 +336,9 @@ class Log:
             self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
             self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
             self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+            if kind == "cci.record" and isinstance(rid := data.get("request_id"), str):
+                rec = json.dumps({"seq": seq, "lane": (data.get("to") or [""])[0].partition("@")[0], "text": data.get("text", "")})
+                self.db.execute(DRIVE_META if d else UPSERT_META, (*d, f"steer:{rid}", rec))
         return after, box
 
     def pending(self, kind: str = "%") -> Outbox:
@@ -381,7 +389,7 @@ class DriveLog:
         return State() if loaded is None else loaded
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("events", "sent", "persist", "append", "enqueue", "queued", "pending", "drop", "page", "last_at", "seq_at"):
+        if name in ("events", "sent", "steer_receipt", "persist", "append", "enqueue", "queued", "pending", "drop", "page", "last_at", "seq_at"):
             return lambda drive, *a, **kw: getattr(self.of(drive), name)(*a, **kw)
         raise AttributeError(name)
 

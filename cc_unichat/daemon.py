@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import re
 import socket
@@ -20,7 +21,7 @@ from .log import DriveLog, Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
+SLEPT, PUT_WAIT, START_PREP, COORD_RUNS = 60.0, 25.0, 2, 50
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
@@ -211,6 +212,13 @@ class PhysicalSlots:
                 self.woke.set()
 
 
+def drive_ask(state: State, drive: str = "") -> Ask | None:
+    if isinstance(r := state.subjects.get(drive), Ask) and r.mail and isinstance(state.subjects.get(r.lane or ""), Lane):
+        return r
+    found = (a for a in state.of(Ask) if a.mail and a.lane and isinstance(state.subjects.get(a.lane), Lane))
+    return max(found, key=lambda a: (a.parent is None, a.open, hosts.seq(a.id)), default=None)
+
+
 class Daemon:
     def __init__(
         self, log: Log, executors: Mapping[str, Executor], now: Callable[[], float] = time.time,
@@ -227,6 +235,8 @@ class Daemon:
         self.awake, self.publishing, self.watchers = asyncio.Event(), dict[str, str](), list[Watcher]()
         self.prep: dict[str, asyncio.Semaphore] = {} if prep is None else prep
         self.drift = now() - time.monotonic()
+        self._coord_runs: dict[str, list[tuple[int, str]]] = {}
+        self._coord_ref: Any = None
 
     async def replay(self) -> State:
         def fold() -> State:
@@ -257,6 +267,15 @@ class Daemon:
         self.wake()
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+        if self._coord_ref is before.subjects:
+            for _, eff in outbox:
+                if eff.kind == "run.start" and eff.data.get("role") == "owner" and (ln := eff.data.get("about")):
+                    turns, item = self._coord_runs.setdefault(ln, []), (hosts.seq(rid := eff.data["run"]), rid)
+                    if not turns or turns[-1] < item:
+                        turns.append(item)
+                    elif turns[(i := bisect.bisect_left(turns, item)) : i + 1] != [item]:
+                        turns.insert(i, item)
+            self._coord_ref = self.state.subjects
         moved = self.state.subjects.get(subject)
         self.awake.set()
         for woke, task in self.followers.items():
@@ -402,11 +421,25 @@ class Daemon:
             self.resume()
         return server
 
+    def _coord_turns(self, lane: str | None) -> list[tuple[int, str]]:
+        if not lane:
+            return []
+        if self._coord_ref is not self.state.subjects:
+            by_lane: dict[str, list[tuple[int, str]]] = {}
+            for r in self.state.of(Run):
+                if r.role == "owner" and r.held is None and r.about:
+                    by_lane.setdefault(r.about, []).append((hosts.seq(r.id), r.id))
+            self._coord_runs, self._coord_ref = {ln: sorted(v) for ln, v in by_lane.items()}, self.state.subjects
+        return self._coord_runs.get(lane, [])
+
     def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if not self.ready:
             return {"refused": STARTING}
-        kind, subject, data = request["kind"], request.get("subject", ""), request.get("data") or {}
-        if kind in ("transcript", "workers") and not local:
+        kind, subject, raw_data = request["kind"], request.get("subject", ""), request.get("data")
+        if raw_data is not None and not isinstance(raw_data, Mapping):
+            return {"refused": "data must be an object"}
+        data = raw_data or {}
+        if kind in ("transcript", "workers", "steer") and not local:
             return {"refused": f"{kind} requires a local socket"}
         if kind == "transcript":
             after = request.get("after", data.get("after", 0))
@@ -415,8 +448,38 @@ class Daemon:
             r = self.state.subjects.get(subject)
             return runner.transcript(p, after) if isinstance(r, Run) and r.stream and (p := Path(r.stream)).is_file() else {"unknown": subject}
         if kind == "workers":
+            if (after_run := request.get("after_run", data.get("after_run"))) is not None and not isinstance(after_run, str):
+                return {"refused": "after_run must be a string"}
             live = sorted((r for r in self.state.live(Run) if r.role != "judge"), key=lambda r: (hosts.seq(r.id), r.id))
-            return {"workers": [{"run": r.id, "role": r.role, "lane": r.lane or spend.lane_of(self.state, r.id), "about": r.about, "progress": r.progress} for r in live]}
+            coord_lane = drv.lane if (drv := drive_ask(self.state, self.drive)) else None
+            turns = self._coord_turns(coord_lane)
+            sliced = turns[(i := bisect.bisect_right(turns, (hosts.seq(after_run), after_run))) : i + COORD_RUNS] if after_run else turns[-COORD_RUNS:]
+            return {
+                "workers": [{"run": r.id, "role": r.role, "lane": r.lane or spend.lane_of(self.state, r.id), "about": r.about, "progress": r.progress} for r in live],
+                "coordinator": {"lane": coord_lane, "runs": [rid for _, rid in sliced]},
+            }
+        if kind == "steer":
+            if data.get("run"):
+                return {"refused": "steer requires a local non-worker caller"}
+            if not isinstance(subject, str) or not subject.strip():
+                return {"refused": "lane is required"}
+            target, _, box = subject.partition("@")
+            if (drv := drive_ask(self.state, self.drive)) is None or not drv.mail or target != drv.lane:
+                return {"refused": f"{target} is not this drive's coordinator lane"}
+            if box and box not in ("ccu", drv.mail):
+                return {"refused": f"{target} does not belong to {box}"}
+            text, rid = data.get("text"), data.get("request_id")
+            if not isinstance(text, str) or not text.strip():
+                return {"refused": "steer text is required"}
+            if not isinstance(rid, str) or not rid.strip():
+                return {"refused": "request_id is required"}
+            if seen := self.log.steer_receipt(rid):
+                return {"status": "queued", "seq": seen["seq"]} if seen.get("lane") == target and seen.get("text") == text else {"refused": f"request_id {rid} already used for a different steer"}
+            if why := reduce.stopped_msg(self.state.subjects, target):
+                return {"refused": why}
+            self.flush()
+            note = {"kind": "note", "lane": drv.operator or "operator", "text": text, "to": [f"{target}@{drv.mail}"], "request_id": rid}
+            return {"status": "queued", "seq": self.submit("cci.record", f"cci:{drv.mail}", note).seq}
         if kind == "show" and data.get("list"):
             ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
             under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]

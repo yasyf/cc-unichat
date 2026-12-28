@@ -221,11 +221,13 @@ def unread(state: State, event: Event) -> Result:
 
 @on("cci.record")
 def cci_record(state: State, event: Event) -> Result:
-    if not isinstance(stream := state.subjects.get(event.subject), Follower):
-        stream = Follower(id=event.subject, wait=None)
-    if (rec_seq := int(event.data["seq"])) <= stream.cursor:
-        return state, []
-    state, effects = state.put(replace(stream, cursor=rec_seq)), []
+    effects: list[Effect] = []
+    if "seq" in event.data:
+        if not isinstance(stream := state.subjects.get(event.subject), Follower):
+            stream = Follower(id=event.subject, wait=None)
+        if (rec_seq := int(event.data["seq"])) <= stream.cursor:
+            return state, []
+        state = state.put(replace(stream, cursor=rec_seq))
     mail_ns = event.subject.removeprefix("cci:")
     box = f"@{mail_ns}"
     raw_to = (t for t in event.data.get("to") or () if isinstance(t, str) and (mail_ns == "ccu" or t.endswith(box) or "@" not in t))

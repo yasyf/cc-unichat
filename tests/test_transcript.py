@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import log, pi, run, web
+from cc_unichat import daemon, log, pi, run, web
 from cc_unichat.daemon import Drives, PhysicalSlots
-from cc_unichat.model import Ask, Effect, Run, State, Task
+from cc_unichat.model import Ask, Effect, Post, Run, State, Task
 from tests.test_isolation import http_get
 
 
@@ -254,10 +254,12 @@ async def test_transcript_http_and_unix_socket_auth_and_drive_isolation(
             "workers": [
                 {"run": run_a, "role": "builder", "lane": "lane-a", "about": da_task, "progress": "building alpha"},
                 {"run": coord_a, "role": "owner", "lane": "lane-a", "about": "lane-a", "progress": None},
-            ]
+            ],
+            "coordinator": {"lane": "lane-a", "runs": [coord_a]},
         }
         assert await unix_rpc(sock, {"drive": "drive-b", "kind": "workers", "subject": ""}) == {
-            "workers": [{"run": run_b, "role": "builder", "lane": "lane-b", "about": db_task, "progress": None}]
+            "workers": [{"run": run_b, "role": "builder", "lane": "lane-b", "about": db_task, "progress": None}],
+            "coordinator": {"lane": "lane-b", "runs": []},
         }
         assert "refused" in await unix_rpc(sock, {"kind": "workers", "subject": ""})
         assert "refused" in await unix_rpc(sock, {"drive": "missing", "kind": "workers", "subject": ""})
@@ -274,3 +276,141 @@ async def test_transcript_http_and_unix_socket_auth_and_drive_isolation(
             for task in list(d.running):
                 task.cancel()
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_terminal_steer_and_coordinator_turns_across_drives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        p = tmp_path / f"{rid}.jsonl"
+        p.write_text(
+            json.dumps({"type": "ccu.start", "host": "local"}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"turn {rid} sk-secret1234567890"}]}}) + "\n"
+        )
+        return "run.started", rid, {"host": "local", "stream": str(p), "pid": 1}
+
+    executors = {k: noop for k in ("run.follow", "run.stop", "run.steer", "lane.stop", "publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")} | {"run.start": start_run}
+    db_path, sock = tmp_path / "steer.db", tmp_path / "steer.sock"
+    store = log.DriveLog(db_path)
+    drives = Drives(store, executors, now=lambda: 100.0, slots=PhysicalSlots(local=4, boxes=2))
+    unix_srv = await drives.listen(sock)
+
+    async def settle_all() -> None:
+        while pending := [t for d in drives.daemons.values() for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    try:
+        da, db = drives.open("drive-a"), drives.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.configured", "lane-extra", {"channel": "C1X"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "builder", "brief": "a1"}]}})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "builder", "brief": "b1"}]}})
+        await settle_all()
+        asks_a, asks_b = {a.id for a in da.state.of(Ask)}, {a.id for a in db.state.of(Ask)}
+        mail_b = next(a.mail for a in db.state.of(Ask) if a.mail)
+
+        # Remote, worker-run, wrong-lane, wrong-mailbox, and malformed steers are refused.
+        assert "refused" in await drives.respond({"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "x", "request_id": "r0"}}, local=False)
+        for bad in (
+            {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "x", "request_id": "r0", "run": "run-1"}},
+            {"drive": "drive-a", "kind": "steer", "subject": "lane-b", "data": {"text": "x", "request_id": "r0"}},
+            {"drive": "drive-a", "kind": "steer", "subject": "lane-extra", "data": {"text": "x", "request_id": "r0"}},
+            {"drive": "drive-a", "kind": "steer", "subject": f"lane-a@{mail_b}", "data": {"text": "x", "request_id": "r0"}},
+            {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "  ", "request_id": "r0"}},
+            {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "x"}},
+            {"drive": "missing", "kind": "steer", "subject": "lane-a", "data": {"text": "x", "request_id": "r0"}},
+            {"drive": "drive-a", "kind": "workers", "subject": "", "after_run": 123},
+        ):
+            assert "refused" in await unix_rpc(sock, bad)
+        assert da.state["lane-a"].run is None and db.state["lane-b"].run is None
+
+        # Steer wakes owning coordinator with a note, never an ask or owner post; retries are idempotent per drive.
+        q1 = await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "turn one", "request_id": "req-1"}})
+        assert q1["status"] == "queued" and isinstance(q1["seq"], int)
+        await settle_all()
+        t1 = da.state["lane-a"].run
+        assert t1 is not None and {a.id for a in da.state.of(Ask)} == asks_a and not list(da.state.of(Post))
+        assert db.state["lane-b"].run is None
+
+        seq_after_q1 = da.state.seq
+        assert await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "turn one", "request_id": "req-1"}}) == q1
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "changed", "request_id": "req-1"}})
+        assert da.state.seq == seq_after_q1 and da.state[t1].inbox == ()
+
+        # Same request_id on drive-b is isolated and steers drive-b's own coordinator only.
+        qb1 = await unix_rpc(sock, {"drive": "drive-b", "kind": "steer", "subject": "lane-b", "data": {"text": "beta one", "request_id": "req-1"}})
+        assert qb1["status"] == "queued" and qb1["seq"] != q1["seq"]
+        await settle_all()
+        bt1 = db.state["lane-b"].run
+        assert bt1 is not None and {a.id for a in db.state.of(Ask)} == asks_b and not list(db.state.of(Post))
+
+        # Live steer queues for next turn when unread; successive turns appear in turn order with after_run & bounds.
+        q2 = await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "turn two", "request_id": "req-2"}})
+        assert q2 == {"status": "queued", "seq": q2["seq"]} and q2["seq"] in da.state[t1].inbox
+        da.submit("run.ended", t1, {"outcome": "ok"})
+        await settle_all()
+        t2 = da.state["lane-a"].run
+        assert t2 is not None and t2 != t1
+
+        da.submit("run.ended", t2, {"outcome": "ok"})
+        q3 = await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "turn three", "request_id": "req-3"}})
+        assert q3["status"] == "queued"
+        await settle_all()
+        t3 = da.state["lane-a"].run
+        assert t3 is not None and t3 != t2
+        assert {a.id for a in da.state.of(Ask)} == asks_a and not list(da.state.of(Post))
+
+        wa_all = await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": ""})
+        assert wa_all["coordinator"] == {"lane": "lane-a", "runs": [t1, t2, t3]}
+        assert (await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": "", "after_run": t1}))["coordinator"] == {"lane": "lane-a", "runs": [t2, t3]}
+        assert (await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": "", "data": {"after_run": t2}}))["coordinator"] == {"lane": "lane-a", "runs": [t3]}
+        assert (await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": "", "after_run": t3}))["coordinator"] == {"lane": "lane-a", "runs": []}
+        assert (await unix_rpc(sock, {"drive": "drive-b", "kind": "workers", "subject": ""}))["coordinator"] == {"lane": "lane-b", "runs": [bt1]}
+
+        # Reuse transcript across closed and live coordinator turns.
+        for rid in (t1, t2, t3):
+            tx = await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": rid, "after": 0})
+            assert tx["entries"][0]["text"] == f"turn {rid} …"
+
+        # Bounded window: tail when after_run omitted, forward page when after_run supplied.
+        da.submit("run.ended", t3, {"outcome": "ok"})
+        await unix_rpc(sock, {"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "turn four", "request_id": "req-4"}})
+        await settle_all()
+        t4 = da.state["lane-a"].run
+        assert t4 is not None and t4 != t3
+        monkeypatch.setattr(daemon, "COORD_RUNS", 2)
+        assert (await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": ""}))["coordinator"]["runs"] == [t3, t4]
+        assert (await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": "", "after_run": t1}))["coordinator"]["runs"] == [t2, t3]
+        assert (await unix_rpc(sock, {"drive": "drive-a", "kind": "workers", "subject": "", "after_run": t3}))["coordinator"]["runs"] == [t4]
+
+        # Stopped lane refuses new steers.
+        db.submit("lane.stopped", "lane-b", {"why": "done"})
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-b", "kind": "steer", "subject": "lane-b", "data": {"text": "late", "request_id": "req-late"}})
+    finally:
+        unix_srv.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for task in list(d.running):
+                task.cancel()
+        store.db.close()
+
+    # Durable retry and coordinator turn list survive restart.
+    store2 = log.DriveLog(db_path)
+    drives2 = Drives(store2, executors, now=lambda: 200.0, slots=PhysicalSlots(local=4, boxes=2))
+    try:
+        assert drives2.answer({"drive": "drive-a", "kind": "steer", "subject": "lane-a", "data": {"text": "turn one", "request_id": "req-1"}}) == q1
+        assert drives2.answer({"drive": "drive-a", "kind": "workers", "subject": "", "after_run": t2})["coordinator"] == {"lane": "lane-a", "runs": [t3, t4]}
+    finally:
+        for d in drives2.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for task in list(d.running):
+                task.cancel()
+        store2.db.close()
