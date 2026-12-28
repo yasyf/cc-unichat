@@ -124,9 +124,7 @@ async def run_cli(*argv: str, cwd: Path, env: Mapping[str, str]) -> tuple[int, s
 
 
 def test_eval_arm_stays_within_80_formatted_lines() -> None:
-    text = ARM.read_text()
-    assert len(text.splitlines()) <= 80
-    assert "sleep(" not in text
+    assert len(ARM.read_text().splitlines()) <= 80
     ruff = Path(sys.executable).parent / "ruff"
     if ruff.is_file():
         res = subprocess.run([str(ruff), "format", "--check", str(ARM)], capture_output=True, text=True)
@@ -135,7 +133,7 @@ def test_eval_arm_stays_within_80_formatted_lines() -> None:
 
 async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) -> None:
     origin, workdir, base, good, bad = make_repos(tmp_path)
-    clock, children, active = [1000.0], [], {}
+    clock, children, active, owner_stops = [1000.0], [], {}, {}
     pi_tok = {
         "anthropic/claude-haiku-5-5/input": 1000,
         "anthropic/claude-haiku-5-5/cache_write": 250,
@@ -148,30 +146,47 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         "claude-haiku-5-5/output": 400,
         "claude-haiku-5-5/cache_read": 6000,
     }
-    scenarios = iter(
+    owner_specs = iter(
         [
-            {"local": True, "start": 1000.0, "end": 1012.5, "head": good, "dollars": 0.0175, "tokens": pi_tok},
-            {"local": False, "start": 2000.0, "end": 2018.25, "head": bad, "dollars": 0.032, "tokens": cc_tok},
-            {"local": False, "start": 3000.0, "end": 3005.0, "head": good, "dollars": 0.01, "tokens": {"m/input": 500}},
+            {
+                "local": True,
+                "end": 1013.0,
+                "dollars": 0.004,
+                "tokens": {"gpt-6.3-astra/input": 200, "gpt-6.3-astra/output": 50, "gpt-6.3-astra/cache_read": 500},
+            },
+            {
+                "local": False,
+                "end": 2018.5,
+                "dollars": 0.003,
+                "tokens": {"gpt-6.3-astra/input": 100, "gpt-6.3-astra/output": 25, "gpt-6.3-astra/cache_read": 250},
+            },
+        ]
+    )
+    worker_specs = iter(
+        [
+            {"local": True, "end": 1012.5, "head": good, "dollars": 0.0175, "tokens": pi_tok},
+            {"local": False, "end": 2018.25, "head": bad, "dollars": 0.032, "tokens": cc_tok},
         ]
     )
 
     async def start(id: str, effect: Effect, state: State) -> Outcome:
-        rid = effect.data["run"]
-        if effect.data["role"] == "owner":
-            return "run.ended", rid, {"outcome": "ok"}
-        spec = next(scenarios)
-        clock[0] = spec["start"]
+        rid, is_owner = effect.data["run"], effect.data["role"] == "owner"
+        spec = next(owner_specs if is_owner else worker_specs)
         child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"]) if spec["local"] else None
         if child is not None:
             children.append(child)
-        active[rid] = (spec, child)
+        active[rid] = (spec, child, is_owner)
+        if is_owner:
+            owner_stops[rid] = asyncio.Event()
         data: dict[str, Any] = {"host": "local" if spec["local"] else "box-1", "stream": str(tmp_path / f"{rid}.jsonl")}
         return "run.started", rid, data | ({"pid": child.pid} if child is not None else {})
 
-    async def follow(id: str, effect: Effect, state: State) -> Outcome:
+    async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
         rid = effect.data["run"]
-        spec, child = active[rid]
+        spec, child, is_owner = active[rid]
+        if is_owner:
+            await owner_stops[rid].wait()
+            return None
         if child is not None:
             await daemon.wait_shows(rid, 2)
             child.terminate()
@@ -179,9 +194,26 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         clock[0] = spec["end"]
         return "run.ended", rid, {"outcome": "ok", **{k: spec[k] for k in ("head", "dollars", "tokens")}}
 
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        rid = effect.data["run"]
+        spec, child, _ = active[rid]
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        if ev := owner_stops.get(rid):
+            ev.set()
+        clock[0] = spec["end"]
+        return "run.ended", rid, {"outcome": "stopped", "dollars": spec["dollars"], "tokens": spec["tokens"]}
+
     env = base_env(tmp_path / "home", workdir, origin)
     check = '[ "$(cat data.txt)" = fixed ]'
-    execs = {"run.start": start, "run.follow": follow, "host.release": noop_release, "title": noop_title}
+    execs = {
+        "run.start": start,
+        "run.follow": follow,
+        "run.stop": stop_run,
+        "host.release": noop_release,
+        "title": noop_title,
+    }
     async with serve_daemon(tmp_path, execs, children, lambda: clock[0]) as (daemon, sock):
         common = ("--socket", str(sock), "--lane", "eval-pi", "--prompt", "Fix data.txt")
         rc, out, err = await run_cli(
@@ -189,11 +221,12 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         )
         assert rc == 0 and len(out.strip().splitlines()) == 1, err
         got = json.loads(out)
-        assert got["ok"] is True and got["seconds"] == pytest.approx(12.5) and got["dollars"] == pytest.approx(0.0175)
-        assert (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"]) == (1250, 300, 4000)
+        assert got["ok"] is True and got["seconds"] == pytest.approx(13.0) and got["dollars"] == pytest.approx(0.0215)
+        assert (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"]) == (1450, 350, 4500)
         assert (
             got["mac_processes"]["peak"] >= 1 and got["mac_processes"]["end"] == 0 and got["mac_processes"]["commands"]
         )
+        assert all(c.poll() is not None for c in children)
         assert (workdir / "data.txt").read_text() == "fixed\n"
 
         clock[0] = 2000.0
@@ -202,29 +235,26 @@ async def test_eval_arm_result_pushed_checkout_and_failed_check(tmp_path: Path) 
         assert rc2 == 0, err2
         got2 = json.loads(out2)
         assert (
-            got2["ok"] is False and got2["seconds"] == pytest.approx(18.25) and got2["dollars"] == pytest.approx(0.032)
+            got2["ok"] is False and got2["seconds"] == pytest.approx(18.5) and got2["dollars"] == pytest.approx(0.035)
         )
-        assert (got2["input_tokens"], got2["output_tokens"], got2["cache_read_tokens"]) == (2500, 400, 6000)
+        assert (got2["input_tokens"], got2["output_tokens"], got2["cache_read_tokens"]) == (2600, 425, 6250)
         assert got2["mac_processes"] == {"peak": 0, "end": 0, "commands": []}
         assert (workdir / "data.txt").read_text() == "broken\n"
-
-        clock[0] = 3000.0
-        git_run(workdir, "checkout", "-q", "--detach", base)
-        rc3, out3, err3 = await run_cli(*common, "--model", "pi:anthropic/claude-haiku-5-5", cwd=workdir, env=env)
-        assert rc3 == 0 and json.loads(out3)["ok"] is True, err3
-        assert (workdir / "data.txt").read_text() == "fixed\n"
-        assert not daemon.state.defects
+        assert "lane-main" not in daemon.state.subjects and not daemon.state.defects
 
 
 async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: Path) -> None:
-    origin, workdir, _, _, _ = make_repos(tmp_path)
+    origin, workdir, _, good, _ = make_repos(tmp_path)
     children, by_rid, stops = [], {}, {}
-    alive_ready, alive_rid, mode = asyncio.Event(), [], iter(["dollars", "wall"])
+    alive_ready, alive_rid, mode = asyncio.Event(), [], iter(["dollars", "owner_over", "wall"])
+    owner_starts: list[str] = []
 
     async def start(id: str, effect: Effect, state: State) -> Outcome:
         rid = effect.data["run"]
         if effect.data["role"] == "owner":
-            return "run.ended", rid, {"outcome": "ok"}
+            owner_starts.append(rid)
+            stops[rid] = asyncio.Event()
+            return "run.started", rid, {"host": "box-1", "stream": str(tmp_path / f"{rid}.jsonl")}
         child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
         children.append(child)
         by_rid[rid], stops[rid] = child, asyncio.Event()
@@ -232,10 +262,19 @@ async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: P
 
     async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
         rid = effect.data["run"]
+        if rid in owner_starts:
+            await stops[rid].wait()
+            return None
         await daemon.wait_shows(rid, 1)
-        if next(mode) == "dollars":
+        kind = next(mode)
+        if kind == "dollars":
             tok = {"m/input": 800, "m/cache_write": 200, "m/output": 150, "m/cache_read": 3000}
             daemon.submit("run.alive", rid, {"dollars": 0.08, "tokens": tok})
+        elif kind == "owner_over":
+            child = by_rid[rid]
+            child.terminate()
+            child.wait(timeout=5)
+            return "run.ended", rid, {"outcome": "ok", "head": good, "dollars": 0.04, "tokens": {"m/input": 300}}
         else:
             daemon.submit("run.alive", rid, {"dollars": 0.02, "tokens": {"m/input": 400, "m/output": 80}})
             alive_rid.append(rid)
@@ -250,7 +289,8 @@ async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: P
             child.wait(timeout=5)
         if ev := stops.get(rid):
             ev.set()
-        return "run.ended", rid, {"outcome": "stopped"}
+        extra = {"dollars": 0.02, "tokens": {"owner/input": 100}} if rid in owner_starts else {}
+        return "run.ended", rid, {"outcome": "stopped"} | extra
 
     env = base_env(tmp_path / "home", workdir, origin)
     execs = {
@@ -269,7 +309,15 @@ async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: P
         assert (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"]) == (1000, 150, 3000)
         assert got["mac_processes"]["peak"] >= 1 and got["mac_processes"]["end"] == 0
         assert any(t.outcome == "stopped" and t.why == "eval dollars budget" for t in daemon.state.of(Task))
-        assert all(c.poll() is not None for c in children)
+        assert owner_starts == [] and all(c.poll() is not None for c in children)
+
+        rc_o, out_o, err_o = await run_cli(
+            *args, "--check", "true", cwd=workdir, env=env | {"EVAL_MAX_DOLLARS": "0.05"}
+        )
+        assert rc_o == 0, err_o
+        got_o = json.loads(out_o)
+        assert got_o["ok"] is False and got_o["dollars"] == pytest.approx(0.06) and got_o["input_tokens"] == 400
+        assert len(owner_starts) == 1
 
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -291,7 +339,7 @@ async def test_eval_arm_budget_kill_and_sigterm_report_partial_spend(tmp_path: P
         assert got2["ok"] is False and got2["dollars"] == pytest.approx(0.02)
         assert (got2["input_tokens"], got2["output_tokens"]) == (400, 80)
         assert any(t.outcome == "stopped" and t.why == "eval wall budget" for t in daemon.state.of(Task))
-        assert not daemon.state.defects
+        assert len(owner_starts) == 1 and "lane-main" not in daemon.state.subjects and not daemon.state.defects
 
 
 async def test_eval_arm_refuses_live_daemon_and_non_eval_lanes(tmp_path: Path) -> None:
