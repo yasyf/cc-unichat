@@ -3,7 +3,7 @@
 Reuses evals/perf.py's synthetic history fixture and timing tools to measure real serving paths under
 arriving events in an isolated loopback-only Linux network namespace with external effects disabled:
   - event apply+save (isolated Log.append latency, cold/warm)
-  - startup to first usable ccu show read (cold/warm)
+  - startup to first usable ccu show read (cold/warm, pre-arrival; not concurrent)
   - end-to-end ccu show (subject + summary) under arriving events (cold/warm + overlap proof)
   - dashboard to first meaningful rendered screen via headless Chrome CDP (cold/warm + overlap proof)
   - controlled paused writer before commit (readers immediately see last committed state, then new state
@@ -263,7 +263,7 @@ class ArrivalSample:
 
 
 def compute_overlap(reads: Sequence[IntervalSample], arrivals: Sequence[ArrivalSample]) -> dict[str, Any]:
-    ok_reads, spans = [r for r in reads if r.ok], [(a.sent_at, a.done_at) for a in arrivals]
+    ok_reads, spans = [r for r in reads if r.ok], [(a.sent_at, a.done_at) for a in arrivals if a.ok]
     overlapping, pairs = 0, 0
     for r in ok_reads:
         if hits := sum(1 for s, e in spans if s < r.end and r.start < e):
@@ -1025,11 +1025,12 @@ def measure_concurrent(
         else surface_block(dash_s, arrivals, read_seq_delta, require_overlap=True)
     )
     surfaces = {
-        "event_apply_save": dict(apply_save) if apply_save is not None else {"status": "missing"},
-        "startup_to_first_usable_read": surface_block(startup_s, (), 0, require_overlap=False),
-        "ccu_show_subject": surface_block(subj_s, arrivals, read_seq_delta, require_overlap=True),
-        "ccu_show_summary": surface_block(sum_s, arrivals, read_seq_delta, require_overlap=True),
-        "dashboard_render": dash_block,
+        "event_apply_save": (dict(apply_save) if apply_save is not None else {"status": "missing"}) | {"concurrent": False},
+        "startup_to_first_usable_read": surface_block(startup_s, (), 0, require_overlap=False)
+        | {"concurrent": False, "measured_before_arrivals": True},
+        "ccu_show_subject": surface_block(subj_s, arrivals, read_seq_delta, require_overlap=True) | {"concurrent": True},
+        "ccu_show_summary": surface_block(sum_s, arrivals, read_seq_delta, require_overlap=True) | {"concurrent": True},
+        "dashboard_render": dash_block | {"concurrent": True},
     }
     arr_extra = {"unavailable": unavailable["arriving_events"]} if "arriving_events" in unavailable else {}
     return {
@@ -1041,7 +1042,12 @@ def measure_concurrent(
     }
 
 
+def _opt_int(val: Any) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
 def validate_report(report: Mapping[str, Any]) -> list[str]:
+    """Check diagnostic overlap validity: all surfaces measured cleanly and readers overlapped real arrivals."""
     issues: list[str] = []
     surfaces = report.get("surfaces") or {}
     for name in ALL_SURFACES:
@@ -1053,17 +1059,22 @@ def validate_report(report: Mapping[str, Any]) -> list[str]:
             detail = entry.get("error") or (entry.get("errors") or [""])[0]
             issues.append(f"{name}: {status}" + (f" ({detail})" if detail else ""))
             continue
+        if (err_n := entry.get("error_count", 0)) > 0 or entry.get("errors"):
+            issues.append(f"{name}: {err_n or len(entry.get('errors') or ())} errors")
         for bucket in ("cold", "warm"):
-            if (entry.get(bucket) or {}).get("n", 0) <= 0:
+            b = entry.get(bucket)
+            if not isinstance(b, Mapping) or (b.get("n") or 0) <= 0 or b.get("max_ms") is None:
                 issues.append(f"{name}: missing {bucket} samples")
         if name in READ_SURFACES:
             ov = entry.get("overlap") or {}
             if ov.get("overlapping_reads", 0) <= 0 or ov.get("db_events_committed_during_reads", 0) <= 0:
                 issues.append(f"{name}: no_overlap")
-    arr = report.get("arriving_events") or {}
-    if arr.get("unavailable"):
+    arr = report.get("arriving_events")
+    if not isinstance(arr, Mapping) or not arr:
+        issues.append("arriving_events: missing")
+    elif arr.get("unavailable"):
         issues.append(f"arriving_events: unavailable ({arr['unavailable']})")
-    elif arr.get("completed", 0) <= 0 or arr.get("db_seq_delta", 0) <= 0:
+    elif (arr.get("completed") or 0) <= 0 or (arr.get("db_seq_delta") or 0) <= 0:
         issues.append("arriving_events: no committed arrivals")
     pw = report.get("paused_writer") or {}
     if pw.get("status") != "ok":
@@ -1077,23 +1088,78 @@ def validate_report(report: Mapping[str, Any]) -> list[str]:
     return issues
 
 
+def sustained_load_issues(report: Mapping[str, Any]) -> list[str]:
+    """Check whether arriving-event load was sustained without skips, errors, underdelivery, or >100 ms ack."""
+    arr = report.get("arriving_events")
+    if not isinstance(arr, Mapping) or not arr:
+        return ["arriving_events: missing"]
+    if arr.get("unavailable"):
+        return [f"arriving_events: unavailable ({arr['unavailable']})"]
+    issues: list[str] = []
+    sched, sent, done = _opt_int(arr.get("scheduled")), _opt_int(arr.get("sent")), _opt_int(arr.get("completed"))
+    skipped, errors, db_delta = _opt_int(arr.get("skipped")), _opt_int(arr.get("errors")), _opt_int(arr.get("db_seq_delta"))
+    if sched is None or sched <= 0:
+        issues.append("arriving_events: missing scheduled writes")
+    if skipped is None:
+        issues.append("arriving_events: missing skipped count")
+    elif skipped > 0:
+        issues.append(f"arriving_events: skipped {skipped}/{sched or 0} scheduled writes")
+    if errors is None:
+        issues.append("arriving_events: missing error count")
+    elif errors > 0:
+        issues.append(f"arriving_events: {errors} write errors")
+    if sent is None or done is None or done <= 0:
+        issues.append("arriving_events: missing completed write samples")
+    elif sched is not None and sched > 0 and (sent < sched or done < sched):
+        issues.append(f"arriving_events: incomplete scheduled writes ({done}/{sched} completed, {sent}/{sched} sent)")
+    if db_delta is None or db_delta <= 0:
+        issues.append("arriving_events: no committed db_seq_delta")
+    elif done is not None and done > 0 and db_delta < done:
+        issues.append(f"arriving_events: committed db_seq_delta {db_delta} < {done} completed writes")
+    ack = arr.get("ack")
+    if not isinstance(ack, Mapping) or (ack.get("n") or 0) <= 0 or ack.get("max_ms") is None:
+        issues.append("arriving_events: missing write ack samples")
+    else:
+        if done is not None and done > 0 and ack["n"] < done:
+            issues.append(f"arriving_events: missing write ack samples ({ack['n']}/{done})")
+        max_ms = float(ack["max_ms"])
+        if (misses := max(int(ack.get("misses_over_100ms") or 0), int(max_ms > MISS_MS))) > 0:
+            issues.append(f"arriving_events: write ack > 100 ms ({misses}/{ack['n']} misses, max {max_ms:.1f} ms)")
+    return issues
+
+
 def grade_report(report: Mapping[str, Any]) -> list[str]:
     perf = load_perf()
     failures = list(validate_report(report))
+    for issue in sustained_load_issues(report):
+        if issue not in failures:
+            failures.append(issue)
     surfaces = report.get("surfaces") or {}
     ap = surfaces.get("event_apply_save") or {}
-    if ap.get("status") == "ok" and (ov := ap.get("overall")):
-        if ov["wall_median_ms"] > perf.EVENT_MEDIAN_MS:
-            failures.append(f"event_apply_save wall median {ov['wall_median_ms']:.2f} ms > {perf.EVENT_MEDIAN_MS:g} ms")
-        if ov["wall_max_ms"] >= perf.EVENT_MAX_MS:
-            failures.append(f"event_apply_save wall max {ov['wall_max_ms']:.2f} ms >= {perf.EVENT_MAX_MS:g} ms")
+    if ap.get("status") == "ok":
+        if ap.get("defects"):
+            failures.append(f"event_apply_save: defects {ap['defects']}")
+        ov = ap.get("overall")
+        if not isinstance(ov, Mapping) or ov.get("wall_median_ms") is None or ov.get("wall_max_ms") is None:
+            failures.append("event_apply_save: missing overall samples")
+        else:
+            if ov["wall_median_ms"] > perf.EVENT_MEDIAN_MS:
+                failures.append(f"event_apply_save wall median {ov['wall_median_ms']:.2f} ms > {perf.EVENT_MEDIAN_MS:g} ms")
+            if ov["wall_max_ms"] >= perf.EVENT_MAX_MS:
+                failures.append(f"event_apply_save wall max {ov['wall_max_ms']:.2f} ms >= {perf.EVENT_MAX_MS:g} ms")
     for name in READ_SURFACES:
         if (entry := surfaces.get(name) or {}).get("status") == "ok":
             for bucket in ("cold", "warm"):
-                if (b := entry.get(bucket) or {}).get("misses_over_100ms", 0) > 0:
-                    failures.append(f"{name}.{bucket}: {b['misses_over_100ms']}/{b['n']} misses > 100 ms (max {b['max_ms']:.1f} ms)")
+                b = entry.get(bucket)
+                if isinstance(b, Mapping) and (b.get("n") or 0) > 0 and b.get("max_ms") is not None:
+                    max_ms = float(b["max_ms"])
+                    if (misses := max(int(b.get("misses_over_100ms") or 0), int(max_ms > MISS_MS))) > 0:
+                        failures.append(f"{name}.{bucket}: {misses}/{b['n']} misses > 100 ms (max {max_ms:.1f} ms)")
     pw = report.get("paused_writer") or {}
-    if pw.get("status") == "ok" and pw.get("verdict") != "pass_non_blocking":
+    if pw.get("status") == "ok" and (
+        pw.get("verdict") != "pass_non_blocking"
+        or any((pw.get(r) or {}).get("verdict") != "pass_non_blocking" for r in ("ccu_show", "dashboard_api"))
+    ):
         failures.append(
             f"paused_writer: {pw.get('verdict')} (ccu_show={(pw.get('ccu_show') or {}).get('verdict')}, "
             f"dashboard_api={(pw.get('dashboard_api') or {}).get('verdict')})"
@@ -1115,12 +1181,16 @@ def format_report(report: Mapping[str, Any]) -> list[str]:
         f"Concurrent eval: scale={report.get('scale')}x  build={report.get('build', '')}",
         f"  workflow_pin={w_pin}  target_ref={t_ref}  target_sha={t_sha}  isolated_netns={iso}",
         f"  fixture: events={fx.get('history_events', 0):,}  saved_subjects={fx.get('saved_subjects', 0):,}  active_subjects={fx.get('active_subjects', 0)}",
-        f"{'surface':30} {'split':5} {'status':11} {'n':>4} {'med ms':>8} {'p99 ms':>8} {'max ms':>8} {'>100m':>5}  overlap",
+        f"{'surface':30} {'split':5} {'status':11} {'n':>4} {'med ms':>8} {'p99 ms':>8} {'max ms':>8} {'>100m':>5}  scope/overlap",
     ]
     for name in ALL_SURFACES:
         entry = (report.get("surfaces") or {}).get(name) or {"status": "missing"}
         status, ov = str(entry.get("status", "missing")), entry.get("overlap")
-        ov_s = f"{ov['overlapping_reads']}/{ov['total_reads']} ({ov['overlap_ratio']:.0%}, db+{ov['db_events_committed_during_reads']})" if ov else "-"
+        ov_s = (
+            "pre-arrival (not concurrent)" if name == "startup_to_first_usable_read"
+            else f"{ov['overlapping_reads']}/{ov['total_reads']} ({ov['overlap_ratio']:.0%}, db+{ov['db_events_committed_during_reads']})" if ov
+            else "isolated"
+        )
         if status in ("unavailable", "missing", "disk_limited"):
             lines.append(f"{name:30} {'-':5} {status:11} {'-':>4} {'-':>8} {'-':>8} {'-':>8} {'-':>5}  {entry.get('error', '')}".rstrip())
             continue
@@ -1142,8 +1212,9 @@ def format_report(report: Mapping[str, Any]) -> list[str]:
         f"paused_writer: status={pw.get('status')} verdict={pw.get('verdict')} "
         f"pause={pw.get('pause_actual_ms', 0):.1f}ms writer={pw.get('writer_ms', 0):.1f}ms ccu_show={c_s} dashboard_api={h_s}"
     )
-    val, gate = validate_report(report), grade_report(report)
-    lines.append(f"VALIDITY: {'PASS' if not val else 'FAIL: ' + '; '.join(val)}")
+    diag, load, gate = validate_report(report), sustained_load_issues(report), grade_report(report)
+    lines.append(f"DIAGNOSTIC_OVERLAP: {'PASS' if not diag else 'FAIL: ' + '; '.join(diag)}")
+    lines.append(f"SUSTAINED_LOAD: {'PASS' if not load else 'FAIL: ' + '; '.join(load)}")
     lines.append(f"CONCURRENCY_GATE: {'PASS' if not gate else 'FAIL: ' + '; '.join(gate)}")
     return lines
 
