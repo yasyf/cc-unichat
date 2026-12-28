@@ -251,7 +251,9 @@ async def serve() -> None:
             running.submit("transport.start", intake.TRANSPORT, {})
             for drive in cci.drives():
                 running.submit("cci.start", f"cci:{drive}", {})
-            async with await webhook.listen(running, key, reconciler=reconciler, since=row[0] if row else None):
+            async with await webhook.listen(running, key):
+                if reconciler is not None:
+                    reconciler.attach(running, since=row[0] if row else None)
                 running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
                 task.add_done_callback(running.running.discard)
                 await server.serve_forever()

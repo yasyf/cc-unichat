@@ -202,7 +202,7 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
 
 def kept() -> set[str]:
     kept = {n for n, s in settings()["secrets"].items() if isinstance(s, Mapping) and s.get("inherit") is False}
-    wh = settings().get("webhook") if isinstance(settings().get("webhook"), Mapping) else {}
+    wh = w if isinstance(w := settings().get("webhook"), Mapping) else {}
     hook = {n for k in ("token_secret", "secret_name") if isinstance(n := wh.get(k), str) and n}
     base = {settings()["title"]["key_env"], "ANTHROPIC_API_KEY", "GITHUB_WEBHOOK_TOKEN", "GITHUB_WEBHOOK_SECRET"}
     return kept | hook | base

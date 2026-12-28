@@ -130,7 +130,7 @@ class GitHubHooks:
         raise HookError(f"GitHub hooks API /{path} returned invalid JSON payload")
 
     def _hook(self, raw: Mapping[str, Any]) -> Hook:
-        cfg = raw.get("config") if isinstance(raw.get("config"), Mapping) else {}
+        cfg = c if isinstance(c := raw.get("config"), Mapping) else {}
         try:
             return Hook(_id(raw.get("id"), "hook_id"), str(raw.get("name") or ""), str(cfg.get("url") or ""))
         except ValueError as err:
@@ -346,15 +346,11 @@ async def handle(daemon: Daemon, key: bytes, reader: asyncio.StreamReader, write
             asyncio.get_running_loop().call_soon(daemon.flush)
 
 
-async def listen(
-    daemon: Daemon, key: bytes, port: int = PORT, *, reconciler: Reconciler | None = None, since: float | None = None
-) -> asyncio.Server:
+async def listen(daemon: Daemon, key: bytes, port: int = PORT) -> asyncio.Server:
     """Serve GitHub's signed deliveries on loopback from the daemon's loop, then catch up unless cci follows github."""
     if not key:
         raise ValueError("webhook secret must not be empty")
     server = await asyncio.start_server(partial(handle, daemon, key), "127.0.0.1", port, limit=25 * 1024 * 1024)
     if not any("github" in repo.config.get("follow", ()) for repo in REPOS.values()):
         daemon.submit("github.missed", "github", {})
-    if reconciler is not None:
-        reconciler.attach(daemon, since=since)
     return server
