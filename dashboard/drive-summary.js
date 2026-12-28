@@ -139,7 +139,7 @@
   }
 
   function runningKeys(item) {
-    return [item.id, item.run, item.task].map(nonEmptyText).filter(Boolean);
+    return [item.id, item.about, item.run, item.task].map(nonEmptyText).filter(Boolean);
   }
 
   function runningTitle(item) {
@@ -192,7 +192,12 @@
         for (const k of runningKeys(workMatch)) seenKeys.add(k);
       }
       for (const k of keys) seenKeys.add(k);
-      items.push({ id: keys[0] || "", title, who: formatWho(entry, workMatch) });
+      const started = isPositiveUnixSec(entry.started)
+        ? entry.started
+        : isPositiveUnixSec(workMatch && workMatch.started)
+          ? workMatch.started
+          : null;
+      items.push({ id: keys[0] || "", title, who: formatWho(entry, workMatch), started });
     }
     for (const w of activeWork) {
       if (matchedWork.has(w)) continue;
@@ -201,7 +206,8 @@
       const title = runningTitle(w);
       if (!title) continue;
       for (const k of keys) seenKeys.add(k);
-      items.push({ id: keys[0] || "", title, who: formatWho(w, null) });
+      const started = isPositiveUnixSec(w.started) ? w.started : null;
+      items.push({ id: keys[0] || "", title, who: formatWho(w, null), started });
     }
     return items;
   }
@@ -399,6 +405,16 @@
           whoEl.className = "running-who";
           whoEl.textContent = item.who;
           li.appendChild(whoEl);
+        }
+        if (item.started !== null) {
+          const formatted = formatUnixSec(item.started);
+          if (formatted) {
+            const startedEl = document.createElement("time");
+            startedEl.className = "running-started";
+            startedEl.setAttribute("datetime", new Date(item.started * 1000).toISOString());
+            startedEl.textContent = `Started ${formatted}`;
+            li.appendChild(startedEl);
+          }
         }
         ul.appendChild(li);
       }

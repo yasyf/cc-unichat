@@ -522,6 +522,7 @@ class SyntheticStore:
                 drv["decisions"].append(copy.deepcopy(snap))
             drv["waiting"] = len(drv["decisions"])
             drv["position"] += 1
+            self._emit_stream_locked(body["drive"], {"decisions": {dec_id: {"id": dec_id}}})
             return 200, {"seq": self.seq}
 
     def approval(self, key: tuple) -> dict | None:
@@ -1516,11 +1517,11 @@ def _run_work_history_flow(
         store.reset()
         with store.lock:
             store.items["orbiter"]["running"] = [
-                {"id": "run-1", "title": "Build preview assets", "role": "implement", "model": "sonnet"},
-                {"id": "run-2", "title": "Check <img src=x onerror=alert(1)> layout"},
+                {"id": "run-1", "title": "Build preview assets", "about": "task-1", "role": "implement", "model": "sonnet", "started": now_sec - 120},
+                {"id": "run-2", "title": "Check <img src=x onerror=alert(1)> layout", "about": "task-2", "role": "review", "model": None, "started": None},
             ]
             store.items["orbiter"]["work"] = [
-                {"id": "task-2", "run": "run-2", "title": "Check <img src=x onerror=alert(1)> layout", "worker": "review", "lane": "ui", "status": "running"},
+                {"id": "task-2", "title": "Check <img src=x onerror=alert(1)> layout", "lane": "ui", "status": "running"},
                 {"id": "task-3", "title": "Measure warm latency", "label": "Builder", "status": "working"},
                 {"id": "task-4", "title": "Finished archive pass", "role": "research", "status": "done"},
             ]
@@ -1545,8 +1546,12 @@ def _run_work_history_flow(
         assert runs.count() == 3, runs.all_inner_texts()
         assert runs.nth(0).locator(".running-title").inner_text() == "Build preview assets"
         assert runs.nth(0).locator(".running-who").inner_text() == "implement · sonnet"
+        started_el = runs.nth(0).locator(".running-started")
+        assert started_el.inner_text().startswith("Started ")
+        assert not (started_el.get_attribute("datetime") or "").startswith("1970-")
         assert runs.nth(1).locator(".running-title").inner_text() == "Check <img src=x onerror=alert(1)> layout"
         assert runs.nth(1).locator(".running-who").inner_text() == "review · ui"
+        assert runs.nth(1).locator(".running-started").count() == 0
         assert runs.nth(1).locator("img").count() == 0
         assert runs.nth(2).locator(".running-title").inner_text() == "Measure warm latency"
         assert runs.nth(2).locator(".running-who").inner_text() == "Builder"
@@ -2627,12 +2632,34 @@ def _run_undo_flow(browser, origin: str, store: SyntheticStore) -> None:
 
     page.goto(f"{origin}/", wait_until="load")
     page.locator(".decision-title", has_text="Keep synthetic cache warm?").wait_for(timeout=5000)
+    _wait_until(lambda: store.active_stream_drives() == ["undo-check"], label="undo-check stream")
 
-    # Answer stays in place with stored label + Undo, and survives selected-drive refresh
+    # Answer stays in place with stored label + Undo, and survives active SSE invalidations and refresh
     page.locator(".option-btn[data-option-id='opt-warm']").click()
     page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
     _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Stored warm policy", 1)
     assert page.locator("#waiting-count").inner_text() == "1"
+
+    with store.lock:
+        store.items["undo-check"]["running"] = [
+            {
+                "id": "run-live",
+                "title": "Stream live worker",
+                "about": "task-live",
+                "role": "implement",
+                "model": None,
+                "started": int(time.time()) - 30,
+            }
+        ]
+        store.items["undo-check"]["work"] = [
+            {"id": "task-live", "title": "Stream live worker", "status": "running"}
+        ]
+    store.emit_stream("undo-check", {"running": {"run-live": {"id": "run-live"}}})
+    page.locator(".running-item", has_text="Stream live worker").wait_for(state="visible", timeout=5000)
+    assert page.locator("#status-banner[data-kind='saved']").is_visible()
+    assert "Stored warm policy" in page.locator(".past-decisions-group").inner_text()
+    _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Stored warm policy", 1)
+
     with page.expect_response(lambda r: r.url == f"{origin}/api/drives/undo-check" and r.status == 200):
         page.locator("#refresh-btn").click()
     _assert_retained_receipt_in_view(page, 844, "Keep synthetic cache warm?", "Stored warm policy", 1)

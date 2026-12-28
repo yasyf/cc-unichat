@@ -275,6 +275,7 @@
   overflow-wrap: anywhere;
 }
 
+.running-started,
 .past-decision-window {
   font-size: 0.75rem;
   color: var(--muted-foreground);
