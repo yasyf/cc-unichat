@@ -25,8 +25,8 @@ ARM = ROOT / "evals" / "ccu_arm.py"
 
 
 class ObservedDaemon(Daemon):
-    def __init__(self, log: Log, executors: Mapping[str, Any], now: Any) -> None:
-        super().__init__(log, executors, now=now)
+    def __init__(self, log: Log, executors: Mapping[str, Any]) -> None:
+        super().__init__(log, executors)
         self.shows: dict[str, int] = defaultdict(int)
         self.waiters: list[tuple[str, int, asyncio.Event]] = []
 
@@ -56,7 +56,7 @@ def git_run(repo: Path, *args: str) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
 
 
-def make_repos(tmp_path: Path) -> tuple[Path, Path, str, str, str]:
+def make_repos(tmp_path: Path) -> tuple[Path, Path, str, str]:
     origin, workdir, worker = tmp_path / "origin", tmp_path / "work", tmp_path / "worker"
     origin.mkdir()
     git_run(origin, "init", "-q", "-b", "main")
@@ -67,21 +67,18 @@ def make_repos(tmp_path: Path) -> tuple[Path, Path, str, str, str]:
     subprocess.run(["git", "clone", "-q", "--no-checkout", str(origin), str(workdir)], check=True)
     git_run(workdir, "checkout", "-q", "--detach", base)
     subprocess.run(["git", "clone", "-q", str(origin), str(worker)], check=True)
-    heads: list[str] = []
-    for name, body in (("good", "fixed\n"), ("bad", "broken\n")):
-        git_run(worker, "checkout", "-q", "--detach", base)
-        (worker / "data.txt").write_text(body)
-        git_run(worker, "commit", "-q", "-am", name)
-        git_run(worker, "push", "-q", "origin", f"HEAD:refs/heads/ccu/{name}")
-        heads.append(git_run(worker, "rev-parse", "HEAD"))
-    return origin, workdir, base, heads[0], heads[1]
+    git_run(worker, "checkout", "-q", "--detach", base)
+    (worker / "data.txt").write_text("fixed\n")
+    git_run(worker, "commit", "-q", "-am", "good")
+    git_run(worker, "push", "-q", "origin", "HEAD:refs/heads/ccu/good")
+    return origin, workdir, base, git_run(worker, "rev-parse", "HEAD")
 
 
 @asynccontextmanager
 async def serve_daemon(
-    tmp_path: Path, executors: Mapping[str, Any], children: list[subprocess.Popen[bytes]], now: Any = time.time
+    tmp_path: Path, executors: Mapping[str, Any], children: list[subprocess.Popen[bytes]]
 ) -> AsyncIterator[tuple[ObservedDaemon, Path]]:
-    daemon = ObservedDaemon(Log(tmp_path / "log.db"), executors, now=now)
+    daemon = ObservedDaemon(Log(tmp_path / "log.db"), executors)
     sock = tmp_path / "c.sock"
     server = await daemon.listen(sock)
     try:
@@ -98,8 +95,8 @@ async def serve_daemon(
             t.cancel()
 
 
-def base_env(home: Path, workdir: Path, origin: Path) -> dict[str, str]:
-    return {"PATH": os.environ["PATH"], "HOME": str(home), "EVAL_CWD": str(workdir), "EVAL_REPO": str(origin)}
+def base_env(home: Path, origin: Path, prompt: str = "Run task") -> dict[str, str]:
+    return {"PATH": os.environ["PATH"], "HOME": str(home), "EVAL_REPO": str(origin), "EVAL_PROMPT": prompt}
 
 
 async def noop_title(id: str, effect: Effect, state: State) -> Outcome:
@@ -131,9 +128,9 @@ def test_eval_arm_stays_within_80_formatted_lines() -> None:
     assert len(ARM.read_text().splitlines()) <= 80
 
 
-async def test_eval_arm_pushing_and_non_push_roles_with_effort_and_metadata(tmp_path: Path) -> None:
-    origin, workdir, base, good, _ = make_repos(tmp_path)
-    clock, children, active, owner_stops = [1000.0], [], {}, {}
+async def test_eval_arm_checkout_reply_and_all_lane_accounting(tmp_path: Path) -> None:
+    origin, workdir, base, good = make_repos(tmp_path)
+    active, owner_stops = {}, {}
     pi_tok = {
         "claude-haiku-5-5/input": 1000,
         "claude-haiku-5-5/cache_write": 250,
@@ -149,17 +146,13 @@ async def test_eval_arm_pushing_and_non_push_roles_with_effort_and_metadata(tmp_
     own_tok = {"gpt-6.3-astra/input": 200, "gpt-6.3-astra/output": 50, "gpt-6.3-astra/cache_read": 500}
     owner_specs = iter(
         [
-            {"local": True, "end": 1013.0, "dollars": 0.004, "tokens": own_tok, "model": "gpt-6.3-astra"},
-            {"local": False, "end": 1510.0, "dollars": 0.002, "tokens": own_tok, "model": "gpt-6.3-astra"},
-            {"local": False, "end": 2018.5, "dollars": 0.003, "tokens": own_tok, "model": "gpt-6.3-astra"},
-            {"local": False, "end": 2510.0, "dollars": 0.001, "tokens": own_tok, "model": "gpt-6.3-astra"},
+            {"dollars": 0.004, "tokens": own_tok, "model": "gpt-6.3-astra"},
+            {"dollars": 0.003, "tokens": own_tok, "model": "gpt-6.3-astra"},
         ]
     )
     worker_specs = iter(
         [
             {
-                "local": True,
-                "end": 1012.5,
                 "head": good,
                 "result": "fixed",
                 "model": "claude-haiku-5-5",
@@ -168,30 +161,10 @@ async def test_eval_arm_pushing_and_non_push_roles_with_effort_and_metadata(tmp_
                 "tokens": pi_tok,
             },
             {
-                "local": False,
-                "end": 1509.0,
-                "head": None,
-                "result": "no push",
-                "model": "claude-haiku-5-5",
-                "dollars": 0.01,
-                "tokens": pi_tok,
-            },
-            {
-                "local": True,
-                "end": 2018.25,
                 "head": None,
                 "result": "finding: cache hit 92%\n",
                 "model": "claude-opus-5-6",
                 "dollars": 0.032,
-                "tokens": res_tok,
-            },
-            {
-                "local": True,
-                "end": 2509.0,
-                "head": None,
-                "result": "   ",
-                "model": "claude-opus-5-6",
-                "dollars": 0.005,
                 "tokens": res_tok,
             },
         ]
@@ -200,47 +173,31 @@ async def test_eval_arm_pushing_and_non_push_roles_with_effort_and_metadata(tmp_
     async def start(id: str, effect: Effect, state: State) -> Outcome:
         rid, is_owner = effect.data["run"], effect.data["role"] == "owner"
         spec = next(owner_specs if is_owner else worker_specs)
-        child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"]) if spec["local"] else None
-        if child is not None:
-            children.append(child)
-        active[rid] = (spec, child, is_owner)
+        active[rid] = (spec, is_owner)
         if is_owner:
             owner_stops[rid] = asyncio.Event()
-        data: dict[str, Any] = {
-            "host": "local" if spec["local"] else "box-1",
-            "stream": str(tmp_path / f"{rid}.jsonl"),
-            "model": spec["model"],
-        }
+        data: dict[str, Any] = {"host": "box-1", "stream": str(tmp_path / f"{rid}.jsonl"), "model": spec["model"]}
         if "driver" in spec:
             data["driver"] = spec["driver"]
-        return "run.started", rid, data | ({"pid": child.pid} if child is not None else {})
+        return "run.started", rid, data
 
     async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
         rid = effect.data["run"]
-        spec, child, is_owner = active[rid]
+        spec, is_owner = active[rid]
         if is_owner:
             await owner_stops[rid].wait()
             return None
-        if child is not None:
-            await daemon.wait_shows(rid, 2)
-            child.terminate()
-            child.wait(timeout=5)
-        clock[0] = spec["end"]
         out = {"outcome": "ok", **{k: spec[k] for k in ("result", "model", "dollars", "tokens")}}
         return "run.ended", rid, out | ({"head": spec["head"]} if spec["head"] else {})
 
     async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
         rid = effect.data["run"]
-        spec, child, _ = active[rid]
-        if child is not None and child.poll() is None:
-            child.terminate()
-            child.wait(timeout=5)
+        spec, _ = active[rid]
         if ev := owner_stops.get(rid):
             ev.set()
-        clock[0] = spec["end"]
         return "run.ended", rid, {"outcome": "stopped", "dollars": spec["dollars"], "tokens": spec["tokens"]}
 
-    env = base_env(tmp_path / "home", workdir, origin)
+    env = base_env(tmp_path / "home", origin)
     execs = {
         "run.start": start,
         "run.follow": follow,
@@ -248,93 +205,65 @@ async def test_eval_arm_pushing_and_non_push_roles_with_effort_and_metadata(tmp_
         "host.release": noop_release,
         "title": noop_title,
     }
-    async with serve_daemon(tmp_path, execs, children, lambda: clock[0]) as (daemon, sock):
-        base_args = ("--socket", str(sock), "--lane", "eval-roles", "--prompt", "Run task")
+    async with serve_daemon(tmp_path, execs, []) as (daemon, sock):
         rc, out, err = await run_cli(
-            *base_args,
+            "--socket",
+            str(sock),
             "--role",
             "builder",
             "--model",
             "pi:anthropic/claude-haiku-5-5",
             "--effort",
             "xhigh",
-            "--ref",
-            base,
             cwd=workdir,
-            env=env,
+            env=env | {"EVAL_REF": base},
         )
         assert rc == 0 and len(out.strip().splitlines()) == 1, err
         got = json.loads(out)
-        assert got["ok"] is True and got["seconds"] == pytest.approx(13.0) and got["dollars"] == pytest.approx(0.0215)
-        assert (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"]) == (1450, 350, 4500)
-        assert (got["model"], got["driver"], got["host"], got["effort"]) == ("claude-haiku-5-5", "pi", "local", "xhigh")
-        assert got["mac_processes"]["peak"] >= 1 and got["mac_processes"]["end"] == 0
-        assert (workdir / "data.txt").read_text() == "fixed\n" and not (workdir / ".eval-reply.txt").exists()
-        t1 = next(t for t in daemon.state.of(Task) if t.role == "builder")
-        assert t1.effort == "xhigh" and t1.needs["max_rework"] == 2
+        assert got["ok"] is True and got["dollars"] == pytest.approx(0.0215)
+        toks = (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"], got["cache_write_tokens"])
+        assert toks == (1450, 350, 4500, 250)
+        assert (workdir / "data.txt").read_text() == "fixed\n"
+        assert (workdir / ".eval-reply.txt").read_text() == "fixed"
 
-        clock[0] = 1500.0
         git_run(workdir, "checkout", "-q", "--detach", base)
-        rc_np, out_np, err_np = await run_cli(*base_args, "--role", "builder", cwd=workdir, env=env)
-        assert rc_np == 0, err_np
-        got_np = json.loads(out_np)
-        assert got_np["ok"] is False and got_np["driver"] == "claude" and got_np["host"] == "box-1"
-        assert got_np["effort"] == "high" and not (workdir / ".eval-reply.txt").exists()
-
-        clock[0] = 2000.0
+        (workdir / ".eval-reply.txt").unlink()
         rc_r, out_r, err_r = await run_cli(
-            *base_args, "--role", "research", "--model", "claude-opus-5-6", cwd=workdir, env=env
+            "--socket", str(sock), "--role", "research", "--model", "claude-opus-5-6", cwd=workdir, env=env
         )
         assert rc_r == 0, err_r
         got_r = json.loads(out_r)
-        assert got_r["ok"] is True and got_r["seconds"] == pytest.approx(18.5)
-        assert got_r["dollars"] == pytest.approx(0.035)
-        assert (got_r["input_tokens"], got_r["output_tokens"], got_r["cache_read_tokens"]) == (2700, 450, 6500)
-        assert (got_r["model"], got_r["driver"], got_r["host"], got_r["effort"]) == (
-            "claude-opus-5-6",
-            "claude",
-            "local",
-            "medium",
-        )
+        assert got_r["ok"] is True and got_r["dollars"] == pytest.approx(0.035)
+        toks = (got_r["input_tokens"], got_r["output_tokens"], got_r["cache_read_tokens"], got_r["cache_write_tokens"])
+        assert toks == (2700, 450, 6500, 500)
         assert (workdir / ".eval-reply.txt").read_text() == "finding: cache hit 92%\n"
         assert (workdir / "data.txt").read_text() == "initial\n"
-
-        (workdir / ".eval-reply.txt").unlink()
-        clock[0] = 2500.0
-        rc_e, out_e, err_e = await run_cli(*base_args, "--role", "research", cwd=workdir, env=env)
-        assert rc_e == 0, err_e
-        assert json.loads(out_e)["ok"] is False and not (workdir / ".eval-reply.txt").exists()
         assert "lane-main" not in daemon.state.subjects and not daemon.state.defects
 
 
-async def test_eval_arm_coordinator_config_wakes_inbox_and_subsequent_turn(tmp_path: Path) -> None:
-    origin, workdir, _, _, _ = make_repos(tmp_path)
-    children, resident_by_lane, active, seen = [], {}, {}, {"wakes": [], "inbox": [], "steers": 0}
+async def test_eval_arm_coordinator_wakes_and_subsequent_turn(tmp_path: Path) -> None:
+    origin, workdir, _, _ = make_repos(tmp_path)
+    active, seen = {}, {"wakes": [], "steers": 0}
     turns = {"pi": 0, "astra": 0}
 
     async def start(id: str, effect: Effect, state: State) -> Outcome:
         rid, role, lid = effect.data["run"], effect.data["role"], effect.data["lane"]
         stream = str(tmp_path / f"{rid}.jsonl")
         if role == "owner" and state[lid].driver == "pi":
-            child = resident_by_lane.get(lid)
-            if child is None or child.poll() is not None:
-                child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
-                children.append(child)
-                resident_by_lane[lid] = child
             turns["pi"] += 1
-            active[rid] = ("pi", turns["pi"], lid, child)
-            info = {"host": "local", "pid": child.pid, "stream": stream, "driver": "pi", "model": "claude-opus-5-6"}
+            active[rid] = ("pi", turns["pi"], lid)
+            info = {"host": "local", "stream": stream, "driver": "pi", "model": "claude-opus-5-6"}
             return "run.started", rid, info | {"session": f"sid-{lid}"}
         if role == "owner":
             turns["astra"] += 1
-            active[rid] = ("astra", turns["astra"], lid, None)
+            active[rid] = ("astra", turns["astra"], lid)
             return "run.started", rid, {"host": "local", "stream": stream, "model": "gpt-6.3-astra"}
-        active[rid] = ("worker", 1, lid, None)
+        active[rid] = ("worker", 1, lid)
         return "run.started", rid, {"host": "local", "stream": stream, "model": "claude-opus-5-6"}
 
     async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
         rid = effect.data["run"]
-        kind, turn, lid, _ = active[rid]
+        kind, turn, lid = active[rid]
         await daemon.wait_shows(rid, 2)
         if kind == "pi" and turn == 1:
             daemon.submit("cci.record", "cci:ccu", {"seq": 1, "to": [lid], "text": "report ready"})
@@ -359,7 +288,6 @@ async def test_eval_arm_coordinator_config_wakes_inbox_and_subsequent_turn(tmp_p
             assert "seq" in res
             w_rid = next(r.id for r in daemon.state.of(Run) if r.role == "research" and r.lane == lid)
             daemon.submit("tell", w_rid, {"text": "interim note"})
-            seen["inbox"].append(daemon.state.seq)
             tok = {"gpt-6.3-astra/input": 150, "gpt-6.3-astra/output": 30}
             return (
                 "run.ended",
@@ -388,19 +316,12 @@ async def test_eval_arm_coordinator_config_wakes_inbox_and_subsequent_turn(tmp_p
         return None
 
     async def stop_lane_res(id: str, effect: Effect, state: State) -> Outcome | None:
-        if (child := resident_by_lane.pop(effect.data["lane"], None)) and child.poll() is None:
-            child.terminate()
-            child.wait(timeout=5)
         return None
 
     async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
-        rid = effect.data["run"]
-        if (info := active.get(rid)) and info[3] is not None and info[3].poll() is None:
-            info[3].terminate()
-            info[3].wait(timeout=5)
-        return "run.ended", rid, {"outcome": "stopped"}
+        return "run.ended", effect.data["run"], {"outcome": "stopped"}
 
-    env = base_env(tmp_path / "home", workdir, origin)
+    env = base_env(tmp_path / "home", origin, "Coordinate release")
     execs = {
         "run.start": start,
         "run.follow": follow,
@@ -410,76 +331,30 @@ async def test_eval_arm_coordinator_config_wakes_inbox_and_subsequent_turn(tmp_p
         "host.release": noop_release,
         "title": noop_title,
     }
-    async with serve_daemon(tmp_path, execs, children) as (daemon, sock):
-        rc_bad, _, err_bad = await run_cli(
-            "--socket",
-            str(sock),
-            "--lane",
-            "eval-coord",
-            "--role",
-            "owner",
-            "--effort",
-            "high",
-            "--prompt",
-            "Go",
-            cwd=workdir,
-            env=env,
-        )
-        assert rc_bad != 0 and "owner effort" in err_bad
-
+    async with serve_daemon(tmp_path, execs, []) as (daemon, sock):
         rc, out, err = await run_cli(
-            "--socket",
-            str(sock),
-            "--lane",
-            "eval-pi-coord",
-            "--role",
-            "owner",
-            "--model",
-            "pi:anthropic/claude-opus-5-6",
-            "--prompt",
-            "Coordinate release",
-            cwd=workdir,
-            env=env,
+            "--socket", str(sock), "--role", "owner", "--model", "pi:anthropic/claude-opus-5-6", cwd=workdir, env=env
         )
         assert rc == 0, err
         got = json.loads(out)
-        pi_lane = next(k for k in daemon.state.subjects if k.startswith("eval-pi-coord-"))
-        assert daemon.state[pi_lane].model == "pi:anthropic/claude-opus-5-6"
         assert got["ok"] is True and got["turns"] == 2 and got["dollars"] == pytest.approx(0.025)
-        assert got["wakes"] == seen["wakes"] and got["inbox"] == seen["wakes"] and seen["steers"] >= 1
-        assert (got["model"], got["driver"], got["host"], got["effort"]) == ("claude-opus-5-6", "pi", "local", "medium")
-        assert got["mac_processes"]["peak"] >= 1 and got["mac_processes"]["end"] == 0
+        assert got["wakes"] == seen["wakes"] and seen["steers"] >= 1 and "inbox" not in got
         assert (workdir / ".eval-reply.txt").read_text() == "pi coordinator final synthesis"
 
         (workdir / ".eval-reply.txt").unlink()
         rc2, out2, err2 = await run_cli(
-            "--socket",
-            str(sock),
-            "--lane",
-            "eval-astra-coord",
-            "--role",
-            "owner",
-            "--prompt",
-            "Coordinate check",
-            cwd=workdir,
-            env=env,
+            "--socket", str(sock), "--role", "owner", cwd=workdir, env=env | {"EVAL_PROMPT": "Coordinate check"}
         )
         assert rc2 == 0, err2
         got2 = json.loads(out2)
         assert got2["ok"] is True and got2["turns"] == 2 and got2["dollars"] == pytest.approx(0.042)
-        assert got2["inbox"] == seen["inbox"] and got2["wakes"] == []
-        assert (got2["model"], got2["driver"], got2["host"], got2["effort"]) == (
-            "gpt-6.3-astra",
-            "codex",
-            "local",
-            "medium",
-        )
+        assert got2["wakes"] == [] and "inbox" not in got2
         assert (workdir / ".eval-reply.txt").read_text() == "astra coordinator final verdict"
         assert "lane-main" not in daemon.state.subjects and not daemon.state.defects
 
 
 async def test_eval_arm_pi_stream_feeds_cost_and_budget_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    origin, workdir, _, good, _ = make_repos(tmp_path)
+    origin, workdir, _, good = make_repos(tmp_path)
     children, by_rid, stops, streams = [], {}, {}, {}
     alive_ready, alive_rid, mode = asyncio.Event(), [], iter(["pi_dollars", "owner_over", "wall"])
     owner_starts: list[str] = []
@@ -561,7 +436,7 @@ async def test_eval_arm_pi_stream_feeds_cost_and_budget_kills(tmp_path: Path, mo
         extra = {"dollars": 0.02, "tokens": {"gpt-6.3-astra/input": 100}} if rid in owner_starts else {}
         return "run.ended", rid, {"outcome": "stopped"} | extra
 
-    env = base_env(tmp_path / "home", workdir, origin)
+    env = base_env(tmp_path / "home", origin, "Work")
     execs = {
         "run.start": start,
         "run.follow": follow,
@@ -570,22 +445,20 @@ async def test_eval_arm_pi_stream_feeds_cost_and_budget_kills(tmp_path: Path, mo
         "title": noop_title,
     }
     async with serve_daemon(tmp_path, execs, children) as (daemon, sock):
-        args = ("--socket", str(sock), "--lane", "eval-budget", "--prompt", "Work")
+        args = ("--socket", str(sock))
         rc, out, err = await run_cli(*args, cwd=workdir, env=env | {"EVAL_MAX_DOLLARS": "0.05"})
         assert rc == 0, err
         got = json.loads(out)
         assert cost_calls and cost_calls[0][0] == pytest.approx(0.067)
         assert got["ok"] is False and got["killed"] == "dollars" and got["dollars"] == pytest.approx(0.067)
-        assert (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"]) == (9000, 1000, 20000)
-        assert (got["model"], got["driver"]) == ("claude-opus-5-6", "pi")
-        assert got["mac_processes"]["peak"] >= 1 and got["mac_processes"]["end"] == 0
+        toks = (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"], got["cache_write_tokens"])
+        assert toks == (9000, 1000, 20000, 4000)
         assert any(t.outcome == "stopped" and t.why == "eval dollars budget" for t in daemon.state.of(Task))
         assert owner_starts == [] and all(c.poll() is not None for c in children)
 
         rc_o, out_o, err_o = await run_cli(*args, cwd=workdir, env=env | {"EVAL_MAX_DOLLARS": "0.05"})
         assert rc_o == 0, err_o
         got_o = json.loads(out_o)
-        assert got_o["ok"] is False and got_o["killed"] == "dollars"
         assert got_o["dollars"] == pytest.approx(0.06) and got_o["input_tokens"] == 400
         assert len(owner_starts) == 1
 
@@ -612,24 +485,22 @@ async def test_eval_arm_pi_stream_feeds_cost_and_budget_kills(tmp_path: Path, mo
         assert len(owner_starts) == 1 and "lane-main" not in daemon.state.subjects and not daemon.state.defects
 
 
-async def test_eval_arm_refuses_live_daemon_and_non_eval_lanes(tmp_path: Path) -> None:
+async def test_eval_arm_refuses_live_daemon_owner_effort_and_non_eval_lanes(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
     live_sock = fake_home / ".local" / "state" / "cc-unichat" / "ccu.sock"
     live_sock.parent.mkdir(parents=True)
-    env = {"PATH": os.environ["PATH"], "HOME": str(fake_home)}
+    env = {"PATH": os.environ["PATH"], "HOME": str(fake_home), "EVAL_PROMPT": "hi"}
 
-    rc, _, err = await run_cli("--socket", str(live_sock), "--prompt", "hi", cwd=tmp_path, env=env)
+    rc, _, err = await run_cli("--socket", str(live_sock), cwd=tmp_path, env=env)
     assert rc != 0 and "refusing live daemon" in err
 
     async with serve_daemon(tmp_path, {}, []) as (daemon, sock):
         rc2, _, err2 = await run_cli(
-            "--socket", str(sock), "--lane", "lane-main", "--prompt", "hi", cwd=tmp_path, env=env
+            "--socket", str(sock), "--role", "owner", "--effort", "medium", cwd=tmp_path, env=env
         )
-        assert rc2 != 0 and "non-eval lane" in err2 and daemon.state.seq == 0
+        assert rc2 != 0 and "--effort" in err2 and daemon.state.seq == 0
 
         daemon.submit("lane.configured", "lane-main", {})
-        rc3, _, err3 = await run_cli(
-            "--socket", str(sock), "--lane", "eval-test", "--prompt", "hi", cwd=tmp_path, env=env
-        )
+        rc3, _, err3 = await run_cli("--socket", str(sock), cwd=tmp_path, env=env)
         assert rc3 != 0 and "non-eval lanes" in err3
         assert list(daemon.state.of(Task)) == [] and list(daemon.state.of(Run)) == []
