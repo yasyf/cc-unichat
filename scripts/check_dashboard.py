@@ -1218,7 +1218,14 @@ def _synthetic_blocks_decision() -> dict:
             {
                 "kind": "visual",
                 "visual": "mermaid",
-                "source": "flowchart LR\n  router[Router] --> shard[Shard Cache]\n  shard -. miss .-> store[(Store)]",
+                "source": (
+                    "flowchart LR\n"
+                    "  ingest[Ingest] --> validate[Validate]\n"
+                    "  validate --> router[Router]\n"
+                    "  router --> shard[Shard Cache]\n"
+                    "  shard -. miss .-> store[(Store)]\n"
+                    "  store --> audit[Audit Log]"
+                ),
                 "caption": "Lookup flow",
             },
             {
@@ -1374,6 +1381,35 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         arch_tabs.nth(1).click()
         assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
         assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 2
+        flow_metrics = blocks_wrap.locator("figure[data-visual='mermaid'] .pb-diagram-stage").evaluate(
+            """stage => {
+              const svg = stage.querySelector('svg.pb-svg-diagram');
+              const vb = svg.viewBox.baseVal;
+              const svgRect = svg.getBoundingClientRect();
+              const stageRect = stage.getBoundingClientRect();
+              const scale = svgRect.width / vb.width;
+              const title = svg.querySelector('.pb-graph-node text');
+              const titleFontPx = parseFloat(title.getAttribute('font-size') || '0') * scale;
+              const titleHeight = title.getBoundingClientRect().height;
+              const scrollable = stage.scrollWidth > stage.clientWidth;
+              stage.scrollLeft = stage.scrollWidth;
+              const scrolled = stage.scrollLeft;
+              const lastRect = svg.querySelector(".pb-graph-node[data-node-id='audit']").getBoundingClientRect();
+              const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
+              stage.scrollLeft = 0;
+              return { scale, titleFontPx, titleHeight, scrollable, scrolled, lastVisible, stageRight: stageRect.right, innerWidth: window.innerWidth };
+            }"""
+        )
+        assert flow_metrics["scale"] >= 0.99, f"Flow diagram shrunk on {label}: {flow_metrics}"
+        assert flow_metrics["titleFontPx"] >= 12 and flow_metrics["titleHeight"] >= 11, (
+            f"Flow diagram text too small on {label}: {flow_metrics}"
+        )
+        assert flow_metrics["scrollable"] and flow_metrics["scrolled"] > 0 and flow_metrics["lastVisible"], (
+            f"Wide flow diagram not scrollable inside stage on {label}: {flow_metrics}"
+        )
+        assert flow_metrics["stageRight"] <= flow_metrics["innerWidth"] + 1, (
+            f"Flow diagram stage overflowed viewport on {label}: {flow_metrics}"
+        )
         assert "shard_for" in blocks_wrap.locator(".pb-code").inner_text()
 
         # Fold and group tabs

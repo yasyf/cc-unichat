@@ -980,6 +980,8 @@ function renderDirectedGraphSvg(nodes, edges, ariaLabel) {
   const markerId = `pb-arrow-${++frameSeq}`;
   const svg = svgEl("svg", {
     class: "pb-svg-diagram",
+    width,
+    height,
     viewBox: `0 0 ${width} ${height}`,
     role: "img",
     "aria-label": ariaLabel,
@@ -1110,6 +1112,14 @@ function renderDirectedGraphSvg(nodes, edges, ariaLabel) {
   return { svg, nodeEls, edgeEls };
 }
 
+function createDiagramStage(svg) {
+  const stage = document.createElement("div");
+  stage.className = "pb-diagram-stage";
+  stage.tabIndex = 0;
+  stage.appendChild(svg);
+  return stage;
+}
+
 function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram", links = null) {
   const wrap = document.createElement("div");
   wrap.className = "pb-arch";
@@ -1201,17 +1211,11 @@ function renderArchBlock(archDoc, fallbackTitle = "Architecture diagram", links 
     });
 
     wrap.appendChild(storyBar);
-    const stage = document.createElement("div");
-    stage.className = "pb-diagram-stage";
-    stage.appendChild(graph.svg);
-    wrap.appendChild(stage);
+    wrap.appendChild(createDiagramStage(graph.svg));
     wrap.appendChild(stepsList);
     selectStory(0);
   } else if (graph) {
-    const stage = document.createElement("div");
-    stage.className = "pb-diagram-stage";
-    stage.appendChild(graph.svg);
-    wrap.appendChild(stage);
+    wrap.appendChild(createDiagramStage(graph.svg));
   }
 
   const notes = Array.isArray(archDoc.notes)
@@ -1975,15 +1979,12 @@ function renderInner(rawBlock, links = null) {
       const source = typeof block.source === "string" ? block.source : "";
       const parsed = parseSimpleFlow(format, source);
       if (parsed) {
-        const stage = document.createElement("div");
-        stage.className = "pb-diagram-stage";
         const { svg } = renderDirectedGraphSvg(
           parsed.nodes,
           parsed.edges,
           nonEmptyText(block.title) || nonEmptyText(block.caption) || `${format} diagram`
         );
-        stage.appendChild(svg);
-        return wrapVisualFigure(stage, block.caption, format, links);
+        return wrapVisualFigure(createDiagramStage(svg), block.caption, format, links);
       }
       return wrapVisualFigure(renderCodeElement(source, format), block.caption, format, links);
     }
