@@ -145,15 +145,31 @@ import { renderBlocks } from "./page-blocks.js";
     );
   }
 
+  // The card's story, or else its first line, leads above the choices whether or not a page follows.
+  function pickLeadBlock(decision) {
+    const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
+    return card.find((b) => b && b.kind === "story") || card.find((b) => b && b.kind === "text") || null;
+  }
+
+  function blockKey(b) {
+    return JSON.stringify([b.kind, b.text, b.happened, b.matters, b.beats]);
+  }
+
   // The native daemon sends ordered card_blocks and page_blocks. The page is the
-  // interactive form, so it wins; the card is its summary and would only repeat it.
-  // Options blocks are dropped because the answer buttons are the choices.
-  function pickDecisionBlocks(decision) {
+  // interactive form, so it wins; the rest of the card is its summary and would only repeat it.
+  // Options blocks are dropped because the answer buttons are the choices, and the lead is not repeated.
+  function pickDecisionBlocks(decision, lead) {
+    const leadKey = lead ? blockKey(lead) : null;
     for (const source of ["page_blocks", "card_blocks", "blocks"]) {
       const raw = decision[source];
       const blocks = Array.isArray(raw)
         ? raw.filter(
-            (b) => b && typeof b === "object" && typeof b.kind === "string" && b.kind !== "options"
+            (b) =>
+              b &&
+              typeof b === "object" &&
+              typeof b.kind === "string" &&
+              b.kind !== "options" &&
+              blockKey(b) !== leadKey
           )
         : [];
       if (blocks.length > 0) return { source, blocks };
@@ -1054,6 +1070,14 @@ import { renderBlocks } from "./page-blocks.js";
       typeof decision.title === "string" && decision.title ? decision.title : decision.id;
     el.decisionContent.appendChild(title);
 
+    const lead = pickLeadBlock(decision);
+    if (lead) {
+      const leadEl = document.createElement("div");
+      leadEl.className = "decision-lead";
+      leadEl.appendChild(renderBlocks([lead]));
+      el.decisionContent.appendChild(leadEl);
+    }
+
     const optionsBlock = findOptionsBlock(decision);
     const recommended =
       typeof decision.recommended === "string" && decision.recommended.length > 0
@@ -1176,7 +1200,7 @@ import { renderBlocks } from "./page-blocks.js";
       el.decisionContent.appendChild(blockersEl);
     }
 
-    const picked = pickDecisionBlocks(decision);
+    const picked = pickDecisionBlocks(decision, lead);
     let blocksWrap = null;
     if (picked.blocks.length > 0) {
       const blocksFrag = renderBlocks(picked.blocks);
@@ -1189,7 +1213,8 @@ import { renderBlocks } from "./page-blocks.js";
     }
 
     // Rendered blocks carry the explanation and evidence; the legacy fields would repeat them.
-    const explanation = blocksWrap ? "" : nonEmptyText(decision.explanation);
+    const native = Boolean(blocksWrap || lead);
+    const explanation = native ? "" : nonEmptyText(decision.explanation);
     if (explanation) {
       const expEl = document.createElement("p");
       expEl.className = "decision-explanation";
@@ -1199,7 +1224,7 @@ import { renderBlocks } from "./page-blocks.js";
 
     if (blocksWrap) el.decisionContent.appendChild(blocksWrap);
 
-    const tables = blocksWrap ? [] : normalizeTables(decision.tables);
+    const tables = native ? [] : normalizeTables(decision.tables);
     if (tables.length > 0) {
       const tablesWrap = document.createElement("div");
       tablesWrap.className = "evidence-tables";

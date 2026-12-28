@@ -23,8 +23,8 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Phone and desktop browser check against invented fixtures
-        run: uv run --no-project --with playwright python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots
+      - name: Phone and desktop browser check and timings against invented fixtures
+        run: uv run --no-project --with playwright python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing
 
       - name: Upload screenshots for the visual review
         if: always()
