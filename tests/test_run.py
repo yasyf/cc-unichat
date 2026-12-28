@@ -8220,6 +8220,12 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
         monkeypatch.setenv("FAKE_DESTROY", "1")
         assert await run.kept(story.state, t2, resume_pi=True) is None
         assert story.state[r1].released is True
+
+        story.state = before
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is False
+        monkeypatch.delenv("FAKE_RECORDED")
     finally:
         run.EMIT.reset(tok)
     monkeypatch.delenv("FAKE_DESTROY")
