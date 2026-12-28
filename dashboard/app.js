@@ -170,7 +170,19 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
   }
 
   function normText(v) {
-    return nonEmptyText(v).replace(/\s+/g, " ");
+    return nonEmptyText(v)
+      .replace(/\{[^{}|\r\n\s]+\|([^{}|\r\n]+)\}/g, "$1")
+      .replace(/\s+/g, " ")
+      .toLowerCase();
+  }
+
+  function isRedundantText(candidate, seenTexts) {
+    const norm = normText(candidate);
+    if (!norm) return true;
+    for (const seen of seenTexts) {
+      if (seen === norm || (norm.length >= 24 && seen.includes(norm))) return true;
+    }
+    return false;
   }
 
   function storyBlockTexts(b) {
@@ -219,7 +231,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     if (storyBlock) {
       leadBlocks.push(storyBlock);
       for (const t of storyBlockTexts(storyBlock)) seenTexts.add(t);
-      if (summaryText && !seenTexts.has(normSummary)) {
+      if (summaryText && !isRedundantText(summaryText, seenTexts)) {
         leadBlocks.push({ kind: "text", text: summaryText });
         seenTexts.add(normSummary);
       }
@@ -286,8 +298,13 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       }
     }
 
-    if (status && seenTexts.has(normText(status))) status = "";
-    if (next && (seenTexts.has(normText(next)) || (status && normText(next) === normText(status)))) {
+    if (status && isRedundantText(status, seenTexts)) status = "";
+    const statusNorm = normText(status);
+    if (
+      next &&
+      (isRedundantText(next, seenTexts) ||
+        (statusNorm && isRedundantText(next, new Set([statusNorm]))))
+    ) {
       next = "";
     }
     if (!status && !next && !changed) return null;
@@ -300,7 +317,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       const texts = storyBlockTexts(b);
       if (texts.length > 0 && texts.every((t) => leadInfo.seenTexts.has(t))) return true;
     }
-    if (b.kind === "text" && leadInfo.seenTexts.has(normText(b.text))) return true;
+    if (b.kind === "text" && isRedundantText(b.text, leadInfo.seenTexts)) return true;
     if (glance && glance.hoistedStatusBlock && b === glance.hoistedStatusBlock) return true;
     if (
       b.kind === "status" &&
@@ -327,11 +344,106 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     return b.kind.replace(/_/g, " ");
   }
 
+  function tableFirstCol(b) {
+    if (!b || b.kind !== "table" || !Array.isArray(b.rows)) return [];
+    const out = [];
+    for (const row of b.rows) {
+      const cells = Array.isArray(row) ? row : row && Array.isArray(row.cells) ? row.cells : null;
+      if (!cells || cells.length === 0) continue;
+      const first = cells[0];
+      const text =
+        first && typeof first === "object" && !Array.isArray(first) ? first.text : first;
+      const norm = normText(typeof text === "string" ? text : String(text ?? ""));
+      if (norm) out.push(norm);
+    }
+    return out;
+  }
+
+  function sameList(a, b) {
+    return a.length > 0 && a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+
+  function pageCoversCardTable(pageBlocks, cardTable) {
+    const cardRows = tableFirstCol(cardTable);
+    const cardCols = Array.isArray(cardTable.columns)
+      ? cardTable.columns.map((c) => normText(String(c ?? "")))
+      : [];
+    return pageBlocks.some((b) => {
+      if (!b || typeof b !== "object") return false;
+      if (b.kind === "compare" || (b.kind === "visual" && b.visual === "compare")) return true;
+      if (b.kind !== "table") return false;
+      const pageRows = tableFirstCol(b);
+      if (cardRows.length >= 2 && sameList(cardRows, pageRows)) return true;
+      const pageCols = Array.isArray(b.columns)
+        ? b.columns.map((c) => normText(String(c ?? "")))
+        : [];
+      return sameList(cardCols, pageCols) && sameList(cardRows, pageRows);
+    });
+  }
+
+  // Keep the card's original comparison table and its qualifying intro once when the page does not replace them.
+  function pickCardComparison(decision, leadInfo, glance) {
+    const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
+    const tableIdx = card.findIndex(
+      (b) => b && typeof b === "object" && b.kind === "table" && Array.isArray(b.rows) && b.rows.length > 0
+    );
+    if (tableIdx === -1) {
+      return { hasTable: false, title: "", blocks: [], usedBlocks: new Set(), usedTexts: new Set() };
+    }
+    const cardTable = card[tableIdx];
+    const pageBlocks = Array.isArray(decision.page_blocks) ? decision.page_blocks : [];
+    if (pageBlocks.length > 0 && pageCoversCardTable(pageBlocks, cardTable)) {
+      return { hasTable: true, title: "", blocks: [], usedBlocks: new Set(), usedTexts: new Set() };
+    }
+
+    const usedBlocks = new Set([cardTable]);
+    const usedTexts = new Set();
+    const before = [];
+    const after = [];
+    const tableIntroNorm = normText(cardTable.text);
+    const seen = new Set(leadInfo.seenTexts);
+
+    for (let i = 0; i < card.length; i += 1) {
+      if (i === tableIdx) continue;
+      const b = card[i];
+      if (!b || typeof b !== "object" || b.kind !== "text") continue;
+      if (isDuplicateLeadBlock(b, leadInfo, glance)) continue;
+      const norm = normText(b.text);
+      if (!norm || isRedundantText(b.text, seen)) continue;
+      if (tableIntroNorm && isRedundantText(b.text, new Set([tableIntroNorm]))) {
+        usedBlocks.add(b);
+        continue;
+      }
+      usedBlocks.add(b);
+      usedTexts.add(norm);
+      seen.add(norm);
+      if (i < tableIdx) before.push(b);
+      else after.push(b);
+    }
+
+    const showTableText = Boolean(tableIntroNorm) && !isRedundantText(cardTable.text, seen);
+    if (showTableText) usedTexts.add(tableIntroNorm);
+    const tableBlock = {
+      ...cardTable,
+      title: "",
+      text: showTableText ? cardTable.text : "",
+      fold: false,
+    };
+
+    return {
+      hasTable: true,
+      title: nonEmptyText(cardTable.title) || "Compare options",
+      blocks: [...before, tableBlock, ...after],
+      usedBlocks,
+      usedTexts,
+    };
+  }
+
   // The native daemon sends ordered card_blocks and page_blocks. The page is the
   // interactive form, so it wins; the rest of the card is its summary and would only repeat it.
   // Interactive custom applets move ahead of the choices as a trial; repetitive supporting blocks
   // on a page with an interactive trial tuck into obvious folds.
-  function pickDecisionBlocks(decision, leadInfo, glance) {
+  function pickDecisionBlocks(decision, leadInfo, glance, cardComparison) {
     for (const source of ["page_blocks", "card_blocks", "blocks"]) {
       const raw = decision[source];
       if (!Array.isArray(raw) || raw.length === 0) continue;
@@ -341,7 +453,9 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
           typeof b === "object" &&
           typeof b.kind === "string" &&
           b.kind !== "options" &&
-          !isDuplicateLeadBlock(b, leadInfo, glance)
+          !isDuplicateLeadBlock(b, leadInfo, glance) &&
+          !(cardComparison && cardComparison.usedBlocks.has(b)) &&
+          !(cardComparison && b.kind === "text" && isRedundantText(b.text, cardComparison.usedTexts))
       );
       const trialBlocks = filtered.filter(
         (b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true
@@ -445,6 +559,24 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
     if (!map || typeof map !== "object" || Array.isArray(map)) return "";
     if (!Object.prototype.hasOwnProperty.call(map, option)) return "";
     return nonEmptyText(map[option]);
+  }
+
+  // When a card carries its own comparison table, read per-option notes from the options block
+  // rather than the legacy semicolon-flattened table rows in decision.consequences.
+  function getOptionNote(decision, option, optionsBlock, hideFlattenedTable) {
+    if (hideFlattenedTable && optionsBlock && Array.isArray(optionsBlock.options)) {
+      const entry = optionsBlock.options.find(
+        (o) => o && typeof o === "object" && o.label === option
+      );
+      if (!entry) return "";
+      const parts = [];
+      const detail = nonEmptyText(entry.detail);
+      if (detail) parts.push(detail);
+      const cost = nonEmptyText(entry.cost);
+      if (cost) parts.push(`Cost: ${cost}`);
+      return parts.join("; ");
+    }
+    return getConsequence(decision, option);
   }
 
   function normalizeTables(tables) {
@@ -1301,7 +1433,8 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       }
     }
 
-    const picked = pickDecisionBlocks(decision, leadInfo, glance);
+    const cardComparison = pickCardComparison(decision, leadInfo, glance);
+    const picked = pickDecisionBlocks(decision, leadInfo, glance, cardComparison);
     let trialWrap = null;
     if (picked.trialBlocks.length > 0) {
       const trialFrag = renderBlocks(picked.trialBlocks, blockOpts);
@@ -1453,7 +1586,7 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         btn.addEventListener("click", () => submitAnswer(decision, option));
         item.appendChild(btn);
 
-        const consequence = getConsequence(decision, option);
+        const consequence = getOptionNote(decision, option, optionsBlock, cardComparison.hasTable);
         if (consequence) {
           const cId = `option-consequence-${idx}`;
           btn.setAttribute("aria-describedby", cId);
@@ -1477,6 +1610,29 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
       el.decisionContent.appendChild(blockersEl);
     }
 
+    let comparisonWrap = null;
+    if (cardComparison.blocks.length > 0) {
+      const cmpFrag = renderBlocks(cardComparison.blocks, blockOpts);
+      if (cmpFrag && cmpFrag.childNodes.length > 0) {
+        comparisonWrap = document.createElement("section");
+        comparisonWrap.className = "decision-comparison";
+        comparisonWrap.setAttribute("aria-label", cardComparison.title);
+
+        const cmpHead = document.createElement("div");
+        cmpHead.className = "decision-comparison-head";
+        const cmpTag = document.createElement("span");
+        cmpTag.className = "pb-eyebrow decision-comparison-eyebrow";
+        cmpTag.textContent = "Card comparison";
+        const cmpTitle = document.createElement("h3");
+        cmpTitle.className = "pb-block-title";
+        cmpTitle.textContent = cardComparison.title;
+        cmpHead.append(cmpTag, cmpTitle);
+
+        comparisonWrap.append(cmpHead, cmpFrag);
+        el.decisionContent.appendChild(comparisonWrap);
+      }
+    }
+
     let blocksWrap = null;
     if (picked.blocks.length > 0) {
       const blocksFrag = renderBlocks(picked.blocks, blockOpts);
@@ -1484,12 +1640,20 @@ import { renderBlocks, resolveLinkTarget } from "./page-blocks.js";
         blocksWrap = document.createElement("div");
         blocksWrap.className = "decision-blocks";
         blocksWrap.dataset.source = picked.source;
+        if (comparisonWrap && picked.source === "page_blocks") {
+          const detailsTag = document.createElement("span");
+          detailsTag.className = "pb-eyebrow decision-details-eyebrow";
+          detailsTag.textContent = "Page details";
+          blocksWrap.appendChild(detailsTag);
+        }
         blocksWrap.appendChild(blocksFrag);
       }
     }
 
     // Rendered blocks carry the explanation and evidence; the legacy fields would repeat them.
-    const native = Boolean(blocksWrap || trialWrap || leadInfo.leadBlocks.length > 0 || glanceEl);
+    const native = Boolean(
+      blocksWrap || comparisonWrap || trialWrap || leadInfo.leadBlocks.length > 0 || glanceEl
+    );
     const explanation = native ? "" : nonEmptyText(decision.explanation);
     if (explanation) {
       const expEl = document.createElement("p");

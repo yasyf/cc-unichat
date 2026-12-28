@@ -10,7 +10,7 @@ REF = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}")
 # and pass whole. Supplied code stays data, and the dashboard's policy refuses any remote asset a block names.
 CARD_FIELDS = {
     "text": ("text",), "story": ("happened", "matters", "rulings"), "options": ("options", "recommended", "reason"),
-    "table": ("columns", "rows"), "visual": ("visual", "source", "caption"), "status": ("state", "text"), "change": ("change",),
+    "table": ("title", "text", "columns", "rows"), "visual": ("visual", "source", "caption"), "status": ("state", "text"), "change": ("change",),
 }
 _TONES = frozenset(("plain", "info", "good", "warn", "bad"))
 _CSS = (

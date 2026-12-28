@@ -1968,6 +1968,290 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         ctx.close()
 
 
+def _qualifiers_drive() -> dict:
+    """Invented drive shaped like a card with story, comparison table + intro, and separate custom page."""
+    sim_custom = {
+        "kind": "custom",
+        "title": "Simulate nightly burst volume",
+        "height": 140,
+        "html": (
+            '<div class="sim">'
+            '<button id="tier-res" class="kit-btn primary" type="button">Reserved pool</button>'
+            '<button id="tier-burst" class="kit-btn" type="button">On-demand burst</button>'
+            '<p id="sim-out">Reserved pool absorbs a 14,000-job spike at flat unit cost.</p>'
+            "</div>"
+        ),
+        "code": (
+            "const out = document.getElementById('sim-out');"
+            "document.getElementById('tier-res').onclick = () => { out.textContent = 'Reserved pool absorbs a 14,000-job spike at flat unit cost.'; };"
+            "document.getElementById('tier-burst').onclick = () => { out.textContent = 'On-demand burst clears the spike at $0.75 per 1,000 jobs.'; };"
+        ),
+    }
+    table_text_decision = {
+        "id": "q-table-text",
+        "title": "Choose synthetic batch billing tier",
+        "story": "Batch format stays unchanged; only billing units and burst handling change.",
+        "glance": {
+            "tone": "warn",
+            "status": "Waiting on your billing pick.",
+            "next": "Try the burst simulator below before choosing.",
+        },
+        "links": {"doc-rates": "https://docs.example/rates"},
+        "explanation": "",
+        "reason": "",
+        "tables": [],
+        "consequences": {
+            "Reserved pool": "Unit price: $0.40; Warm p95: 18 ms; Burst queue: absorbed",
+            "On-demand burst": "Unit price: $0.75; Warm p95: 22 ms; Burst queue: elastic",
+            "Nightly cap": "Unit price: $0.15; Warm p95: 90 ms; Burst queue: deferred",
+        },
+        "page_url": "/api/pages/page-dec-51",
+        "since": 1700001000,
+        "options": ["Reserved pool", "On-demand burst", "Nightly cap"],
+        "recommended": "Reserved pool",
+        "blocking": 2,
+        "bundle": None,
+        "revision": "rev-q1",
+        "card_blocks": [
+            {
+                "kind": "story",
+                "happened": "Synthetic batch jobs hit monthly quota spikes twice after larger nightly bundles landed.",
+                "matters": "The pick sets per-job billing units and whether burst queues spill to slower workers.",
+            },
+            {
+                "kind": "table",
+                "text": "All prices are per 1,000 synthetic jobs in USD, excluding cold-cache transfer; warm p95 covers two test zones ({doc-rates|rate card}).",
+                "columns": ["Option", "Unit price", "Warm p95", "Burst queue"],
+                "rows": [
+                    ["Reserved pool", "$0.40", "18 ms", "absorbed"],
+                    ["On-demand burst", "$0.75", "22 ms", "elastic"],
+                    ["Nightly cap", "$0.15", "90 ms", "deferred"],
+                ],
+            },
+            {
+                "kind": "options",
+                "options": [{"label": "Reserved pool"}, {"label": "On-demand burst"}, {"label": "Nightly cap"}],
+                "recommended": "Reserved pool",
+                "reason": "Keeps unit pricing predictable while clearing spikes within the window.",
+            },
+        ],
+        "page_blocks": [
+            sim_custom,
+            {
+                "kind": "risk",
+                "tone": "warn",
+                "title": "What would change this",
+                "text": "If nightly batches shrink below 2,000 jobs, Nightly cap clears everything before morning.",
+            },
+            {
+                "kind": "table",
+                "fold": True,
+                "title": "Where the numbers come from",
+                "text": "Synthetic replay over seven invented nights.",
+                "columns": ["Measure", "Value"],
+                "rows": [["Nightly peak", "14,000 jobs"], ["Warm cache hit", "94%"]],
+            },
+        ],
+    }
+    card_intro_decision = {
+        "id": "q-card-intro",
+        "title": "Pick synthetic archive storage class",
+        "story": "Archive retention doubled last month after nightly snapshots kept raw traces.",
+        "glance": {
+            "tone": "info",
+            "status": "Waiting on your storage class pick.",
+            "next": "Compare retrieval fees before tapping an option.",
+        },
+        "explanation": "",
+        "reason": "",
+        "tables": [],
+        "consequences": {
+            "Warm archive": "Storage: $0.012/GiB; Restore: instant",
+            "Deep archive": "Storage: $0.002/GiB; Restore: 6 hours",
+        },
+        "page_url": "/api/pages/page-dec-52",
+        "since": 1700002000,
+        "options": ["Warm archive", "Deep archive"],
+        "recommended": "Warm archive",
+        "blocking": 1,
+        "bundle": None,
+        "revision": "rev-q2",
+        "card_blocks": [
+            {
+                "kind": "story",
+                "happened": "Archive retention doubled last month after nightly snapshots kept raw traces.",
+                "matters": "Storage class sets monthly per-GiB pricing and restore delay during audits.",
+            },
+            {
+                "kind": "text",
+                "text": "Quoted storage rates are monthly per GiB in USD; restore fees apply per 100 GiB read.",
+            },
+            {
+                "kind": "table",
+                "columns": ["Option", "Storage", "Restore"],
+                "rows": [["Warm archive", "$0.012/GiB", "instant"], ["Deep archive", "$0.002/GiB", "6 hours"]],
+            },
+            {
+                "kind": "options",
+                "options": [{"label": "Warm archive"}, {"label": "Deep archive"}],
+                "recommended": "Warm archive",
+                "reason": "Avoids 6-hour audit waits for a small monthly difference.",
+            },
+        ],
+        "page_blocks": [
+            {
+                "kind": "custom",
+                "title": "Estimate monthly restore cost",
+                "height": 110,
+                "html": '<p id="arch-out">Warm archive restores immediately with no wait.</p>',
+                "code": "",
+            },
+            {
+                "kind": "risk",
+                "tone": "warn",
+                "title": "What would change this",
+                "text": "If audits drop to once a year, Deep archive saves 80% on storage.",
+            },
+            {
+                "kind": "table",
+                "fold": True,
+                "title": "Sample audit log",
+                "columns": ["Metric", "Figure"],
+                "rows": [["Monthly volume", "400 GiB"]],
+            },
+        ],
+    }
+    return {
+        "id": "pricing-sim",
+        "name": "Synthetic batch pricing",
+        "waiting": 2,
+        "active": True,
+        "state": "waiting on you",
+        "position": 14,
+        "decisions": [table_text_decision, card_intro_decision],
+        "counts": {"review": 2},
+        "running": [],
+        "spend": None,
+    }
+
+
+def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    """Card comparison table + qualifications intro stay intact and distinct from page details; trial stays in first phone viewport."""
+    for viewport, label, is_mobile in (
+        ({"width": 390, "height": 844}, "phone", True),
+        ({"width": 1280, "height": 800}, "desktop", False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items = {"pricing-sim": _qualifiers_drive()}
+
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+
+        page.goto(f"{origin}/", wait_until="networkidle")
+        page.locator(".decision-title", has_text="Choose synthetic batch billing tier").wait_for(timeout=5000)
+        page.wait_for_function(
+            "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+            timeout=5000,
+        )
+        _assert_layout_and_banner(page)
+
+        # Trial starts inside the first phone viewport (with its interactive frame visible)
+        trial_box = page.locator(".decision-trial").bounding_box()
+        frame_box = page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()
+        assert trial_box is not None and frame_box is not None
+        if is_mobile:
+            assert trial_box["y"] < 700 and frame_box["y"] < 844, (
+                f"Trial started too low on phone 390x844: trial={trial_box}, frame={frame_box}"
+            )
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / "phone-06b-qualifiers-viewport.png"), full_page=False)
+
+        # Trial-before-pick order preserved, followed by card comparison and then distinct page details
+        tops = [
+            page.locator(sel).bounding_box()["y"]
+            for sel in (
+                ".decision-title",
+                ".decision-lead",
+                ".decision-glance",
+                ".decision-trial",
+                ".decision-recommendation",
+                ".options-section",
+                ".decision-comparison",
+                ".decision-blocks",
+            )
+        ]
+        assert tops == sorted(tops), f"{label}: reading order broken {tops}"
+
+        # Comparison rows are NOT flattened into semicolon text under the option buttons
+        assert page.locator(".option-consequence").count() == 0
+        assert "Unit price: $0.40;" not in page.locator(".options-section").inner_text()
+
+        # Original card comparison table + units/pricing intro shown once, distinct from page details
+        cmp_el = page.locator(".decision-comparison")
+        cmp_text = cmp_el.inner_text()
+        assert "All prices are per 1,000 synthetic jobs in USD" in cmp_text
+        assert cmp_el.locator("a[href='https://docs.example/rates']").inner_text() == "rate card"
+        assert page.locator("#decision-content").inner_text().count("All prices are per 1,000 synthetic jobs in USD") == 1
+        assert cmp_el.locator("table.evidence-table thead th").all_inner_texts() == [
+            "Option", "Unit price", "Warm p95", "Burst queue"
+        ]
+        assert cmp_el.locator("table.evidence-table tbody tr").count() == 3
+        if is_mobile:
+            assert cmp_el.locator(".evidence-table-wrap").evaluate("el => el.scrollWidth <= el.clientWidth")
+        else:
+            assert cmp_el.locator("table.evidence-table thead").evaluate("el => getComputedStyle(el).display") == "table-header-group"
+
+        # Page details stay distinct with risk and its own folded table
+        details = page.locator(".decision-blocks[data-source='page_blocks']")
+        assert details.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)") == [
+            "risk", "table"
+        ]
+        assert "What would change this" in details.inner_text()
+        assert "All prices are per 1,000 synthetic jobs" not in details.inner_text()
+        page_fold = details.locator("details.pb-fold[data-block-kind='table']")
+        assert page_fold.count() == 1 and page_fold.evaluate("el => !el.open")
+        assert "Where the numbers come from" in page_fold.inner_text()
+        page_fold.locator("summary").click()
+        assert page_fold.evaluate("el => el.open") and "14,000 jobs" in page_fold.inner_text()
+
+        # Interactive trial works without submitting an answer
+        frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+        frame.locator("#tier-burst").click()
+        assert "$0.75 per 1,000 jobs" in frame.locator("#sim-out").inner_text()
+        assert len(store.calls) == 0
+
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-06b-qualifiers.png"), full_page=True)
+
+        # Answering advances to a card with a separate text intro block + plain table and redundant summary
+        page.locator(".option-btn[data-choice='Reserved pool']").click()
+        page.locator(".decision-title", has_text="Pick synthetic archive storage class").wait_for(timeout=5000)
+        page.wait_for_function(
+            "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+            timeout=5000,
+        )
+        assert page.locator(".decision-lead .pb-block[data-block-kind='text']").count() == 0
+        assert page.locator("#decision-content").inner_text().count("Archive retention doubled last month") == 1
+        if is_mobile:
+            trial2_frame = page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()
+            assert trial2_frame is not None and trial2_frame["y"] < 844, f"Second trial below phone viewport: {trial2_frame}"
+        assert page.locator(".option-consequence").count() == 0
+        cmp2 = page.locator(".decision-comparison")
+        assert "Quoted storage rates are monthly per GiB in USD" in cmp2.inner_text()
+        assert cmp2.locator("table.evidence-table thead th").all_inner_texts() == ["Option", "Storage", "Restore"]
+        assert cmp2.locator("table.evidence-table tbody tr").count() == 2
+        assert "Quoted storage rates" not in page.locator(".decision-blocks").inner_text()
+        assert page.locator(".decision-blocks details.pb-fold[data-block-kind='table']").evaluate("el => !el.open")
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+
+        assert not bad_requests, f"Forbidden requests on qualifiers {label}: {bad_requests}"
+        assert not page_errors, f"Page errors on qualifiers {label}: {page_errors}"
+        ctx.close()
+
+
 def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
     approve_api = "/api/drives/ask-1001/lanes/approve-lane/approval"
     for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
@@ -2170,6 +2454,7 @@ def main() -> int:
                 _run_drive_summary_flow(browser, origin, store, args.screenshots_dir)
                 _run_blocks_flow(browser, origin, store, args.screenshots_dir)
                 _run_native_blocks_flow(browser, origin, store, args.screenshots_dir)
+                _run_qualifiers_flow(browser, origin, store, args.screenshots_dir)
                 _run_approval_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
