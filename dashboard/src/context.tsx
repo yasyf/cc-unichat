@@ -148,7 +148,7 @@ function normalizeRunning(drive: DriveContextData | null | undefined) {
   return items;
 }
 
-export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { phase: "idle" | "retry" | "done"; message: string; stale?: boolean; approved?: boolean; held?: boolean; action?: ApprovalAction; receipt?: number | null; delivery?: "none" | "waiting" | "delivered" } {
+export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { phase: "idle" | "retry" | "done"; message: string; stale?: boolean; approved?: boolean; held?: boolean; receipt?: number | null; delivery?: "none" | "waiting" | "delivered" } {
   const isHold = payload.action === "hold";
   if (res.status === 409) return { phase: "idle", message: isHold ? STALE_HOLD_NOTICE : STALE_NOTICE, stale: true };
   const r = res.data;
@@ -156,7 +156,7 @@ export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveReque
   if (res.status === 200 && ok && r?.action === payload.action && r.request_id === payload.request_id && r.head === payload.head) {
     const h = payload.head.slice(0, 12), receipt = isPositiveInt(r.receipt) ? r.receipt : null, seq = receipt ? ` (receipt #${receipt})` : "";
     const verb = isHold ? "Held" : "Approved";
-    const base = { phase: "done" as const, action: payload.action, ...(isHold ? { held: true } : { approved: true }), receipt };
+    const base = { phase: "done" as const, ...(isHold ? { held: true } : { approved: true }), receipt };
     if (r.delivered) return { ...base, delivery: "delivered", message: `${verb} head ${h}. Delivered to run.${seq}` };
     if (r.waiting_for_run) return { ...base, delivery: "waiting", message: `${verb} head ${h}. Saved${seq} — waiting for run.` };
     return { ...base, delivery: "none", message: `${verb} head ${h}.${seq}` };

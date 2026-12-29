@@ -197,11 +197,11 @@ test("ApprovalView renders Hold beside Approve only when authorized and resolveA
 
   const req = { action: "hold" as const, head: base.head, request_id: "hold-req-1" };
   expect(resolveApprovalOutcome({ status: 200, data: { held: true, action: "hold", head: base.head, request_id: req.request_id, receipt: 12, waiting_for_run: true } }, req)).toEqual({
-    phase: "done", action: "hold", held: true, receipt: 12, delivery: "waiting",
+    phase: "done", held: true, receipt: 12, delivery: "waiting",
     message: "Held head 0123456789ab. Saved (receipt #12) — waiting for run.",
   });
   expect(resolveApprovalOutcome({ status: 200, data: { held: true, action: "hold", head: base.head, request_id: req.request_id, receipt: 12, delivered: true } }, req)).toEqual({
-    phase: "done", action: "hold", held: true, receipt: 12, delivery: "delivered",
+    phase: "done", held: true, receipt: 12, delivery: "delivered",
     message: "Held head 0123456789ab. Delivered to run. (receipt #12)",
   });
   // Never confirm a Hold request when server payload claims approved or mismatches action/request_id.
