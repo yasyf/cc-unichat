@@ -10,6 +10,7 @@ import {
   StandalonePageApp,
   toCcPageDoc,
 } from "./cc-page";
+import { LinkedPageView } from "./decision";
 
 function fakeDoc(scriptText: string | null, type = "application/json") {
   const scriptEl = scriptText === null
@@ -228,4 +229,32 @@ test("bundled app.js inlines cc-ui built-in flowchart renderer with zero runtime
   expect(js).toContain("cc-flow-svg");
   expect(js).not.toMatch(/\bimport\s*\(/);
   expect(js).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|esm\.sh|cdn\.jsdelivr\.net)/);
+});
+
+test("withdrawn card page renders one-line withdrawn_reason and never exposes withdrawn content", () => {
+  const payload = {
+    id: "page-dec-77",
+    title: "Withdrawn rollout",
+    story: "SECRET WITHDRAWN STORY",
+    glance: { tone: "warn", status: "SECRET GLANCE" },
+    page_blocks: [{ kind: "text", text: "SECRET WITHDRAWN BODY" }],
+    links: { "page-1": "/api/pages/page-1" },
+    withdrawn_reason: "Closed 2:15 PM: Superseded by plan B",
+  };
+  const parsed = readStandalonePage(fakeDoc(JSON.stringify(payload)));
+  expect(parsed.found).toBe(true);
+  if (!parsed.found || !parsed.page) throw new Error("expected parsed page");
+  expect(parsed.page.page_blocks).toEqual([]);
+  expect(parsed.page.story).toBeNull();
+  expect(parsed.page.withdrawn_reason).toBe("Closed 2:15 PM: Superseded by plan B");
+
+  const standaloneHtml = renderToStaticMarkup(<StandalonePageApp page={parsed.page} search="?drive=drive%3Aa" />);
+  expect(standaloneHtml).toContain("Closed 2:15 PM: Superseded by plan B");
+  expect(standaloneHtml).not.toContain("SECRET WITHDRAWN");
+
+  const linkedHtml = renderToStaticMarkup(
+    <LinkedPageView driveId="drive:a" driveName="Alpha" pageId="page-dec-77" page={parsed.page} />,
+  );
+  expect(linkedHtml).toContain("Closed 2:15 PM: Superseded by plan B");
+  expect(linkedHtml).not.toContain("SECRET WITHDRAWN");
 });

@@ -2,7 +2,7 @@ import * as React from "react";
 import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, normalizePastDecisions, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem, type PastDecision } from "./types";
 import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
-import { canUndoRetained, normalizeOptions, type AnswerPayload, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption, type InFlightAction, type LinkedPageData, type PendingRetry } from "./decision";
+import { canUndoRetained, normalizeOptions, type AnswerPayload, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption, type FocusedItem, type InFlightAction, type LinkedPageData, type PendingRetry } from "./decision";
 import { mergeLinkMaps, type LinkMap, type PageBlock } from "./cc-page";
 
 interface Decision extends DecisionItem {
@@ -26,6 +26,8 @@ interface RetainedAnswer {
 }
 type BoardRoute =
   | { kind: "drive"; driveId: string | null }
+  | { kind: "drives" }
+  | { kind: "resolve"; targetKind: "item" | "lane" | "queue"; targetId: string }
   | { kind: "approval"; drive: string; lane: string; id: string }
   | { kind: "page"; drive: string | null; pageId: string };
 interface ApprovalViewState {
@@ -36,6 +38,9 @@ interface LinkedPageViewState {
   driveId: string; pageId: string; loading: boolean; status: number | null;
   data: LinkedPageData | null; error: string | null;
 }
+interface ResolvedLinkViewState {
+  targetKind: "item" | "lane" | "queue"; targetId: string; loading: boolean; status: number | null; error: string | null;
+}
 interface PageContentPayload {
   page_blocks: PageBlock[]; story: string | null;
   glance: DecisionGlance | null; links: Record<string, string | null> | null;
@@ -45,7 +50,8 @@ interface BoardState {
   selectedDriveId: string | null; driveData: BoardDriveData | null; driveLoading: boolean; driveError: string | null;
   selectedDecisionId: string | null; retainedAnswer: RetainedAnswer | null; inFlight: InFlightAction | null;
   pendingRetry: PendingRetry | null; notice: DecisionNotice | null; approval: ApprovalViewState | null;
-  linkedPage: LinkedPageViewState | null; focusTitleSeq: number; scrollReceiptSeq: number;
+  linkedPage: LinkedPageViewState | null; resolvedLink: ResolvedLinkViewState | null; focusedItem: FocusedItem | null;
+  focusTitleSeq: number; scrollReceiptSeq: number;
 }
 
 interface InternalRefs {
@@ -54,6 +60,7 @@ interface InternalRefs {
   pageFetchSeq: number; pageAbort: AbortController | null;
   resolvedPages: Map<string, ResolvedPageRef>;
   linkedPageSeq: number; linkedPageAbort: AbortController | null;
+  resolveSeq: number; resolveAbort: AbortController | null;
   stream: EventSource | null; streamDriveId: string | null; streamSawSnapshot: boolean;
   streamLastEventId: string; streamPendingDriveId: string | null;
   approvalSeq: number;
@@ -76,8 +83,10 @@ let pendingBoot: BootState | null = null;
 
 const PAGE_CONTENT_URL_RE = /^\/api\/drives\/[^/?#]+\/pages\/[^/?#]+\/[0-9a-f]{64}$/;
 const APPROVAL_HASH_RE = /^#\/drives\/([^/?#]+)\/lanes\/([^/?#]+)\/approval\?id=([^&#]+)$/;
-const PAGE_HASH_RE = /^#\/drives\/([^/?#]+)\/pages\/([^/?#]+)\/?$/;
-const LEGACY_PAGE_HASH_RE = /^#\/page\/([^/?#]+)\/?$/;
+const PAGE_HASH_RE = /^#\/drives\/([^/?#]+)\/pages(?:\/([^?#]*))?$/;
+const LEGACY_LIST_HASH_RE = /^#\/(queue|now|page)\/?$/;
+const LEGACY_PAGE_HASH_RE = /^#\/page\/([^?#]+)$/;
+const LEGACY_RESOLVE_HASH_RE = /^#\/(item|lane|queue)(?:\/([^?#]*))?$/;
 const DRIVE_HASH_RE = /^#\/drives\/([^/?#]+)\/?$/;
 const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 
@@ -108,13 +117,17 @@ export function isValidPageContentUrl(url: unknown): url is string {
 }
 
 export function parseRoute(hash: string): BoardRoute {
-  const m = APPROVAL_HASH_RE.exec(hash || "");
+  const h = hash || "";
+  const m = APPROVAL_HASH_RE.exec(h);
   if (m) return { kind: "approval", drive: m[1], lane: m[2], id: m[3] };
-  const p = PAGE_HASH_RE.exec(hash || "");
-  if (p) return { kind: "page", drive: p[1], pageId: p[2] };
-  const lp = LEGACY_PAGE_HASH_RE.exec(hash || "");
-  if (lp) return { kind: "page", drive: null, pageId: lp[1] };
-  const d = DRIVE_HASH_RE.exec(hash || "");
+  const p = PAGE_HASH_RE.exec(h);
+  if (p) return { kind: "page", drive: p[1], pageId: (p[2] ?? "").replace(/\/+$/, "") };
+  if (LEGACY_LIST_HASH_RE.test(h)) return { kind: "drives" };
+  const lp = LEGACY_PAGE_HASH_RE.exec(h);
+  if (lp) return { kind: "page", drive: null, pageId: lp[1].replace(/\/+$/, "") };
+  const lr = LEGACY_RESOLVE_HASH_RE.exec(h);
+  if (lr) return { kind: "resolve", targetKind: lr[1] as "item" | "lane" | "queue", targetId: (lr[2] ?? "").replace(/\/+$/, "") };
+  const d = DRIVE_HASH_RE.exec(h);
   return { kind: "drive", driveId: d ? safeDecode(d[1]) : null };
 }
 
@@ -249,7 +262,7 @@ export function useBoard() {
       route, drives: [], drivesLoading: true, drivesError: null,
       selectedDriveId: null, driveData: null, driveLoading: false, driveError: null,
       selectedDecisionId: null, retainedAnswer: null, inFlight: null, pendingRetry: null, notice: null,
-      approval: null, linkedPage: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
+      approval: null, linkedPage: null, resolvedLink: null, focusedItem: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
     };
     let initRowOrder: string[] = [];
     let initBoot: BootState | null = boot;
@@ -289,6 +302,7 @@ export function useBoard() {
     rtRef.current = {
       mounted: true, rowOrder: initRowOrder, drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
       pageFetchSeq: 0, pageAbort: null, resolvedPages: new Map(), linkedPageSeq: 0, linkedPageAbort: null,
+      resolveSeq: 0, resolveAbort: null,
       stream: null, streamDriveId: null, streamSawSnapshot: false,
       streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0, approvalRoute: null,
       boot: initBoot, booted: initBooted,
@@ -304,6 +318,7 @@ export function useBoard() {
     const getRetained = (): RetainedAnswer | null => (s.retainedAnswer?.drive === s.selectedDriveId ? s.retainedAnswer : null);
     const cancelPageFetch = () => { rt.pageFetchSeq += 1; rt.pageAbort?.abort(); rt.pageAbort = null; };
     const cancelLinkedPage = () => { rt.linkedPageSeq += 1; rt.linkedPageAbort?.abort(); rt.linkedPageAbort = null; };
+    const cancelResolve = () => { rt.resolveSeq += 1; rt.resolveAbort?.abort(); rt.resolveAbort = null; };
     const closeStream = () => {
       rt.stream?.close();
       rt.stream = null; rt.streamDriveId = null; rt.streamSawSnapshot = false;
@@ -589,16 +604,17 @@ export function useBoard() {
       void ensurePageContent(getRetained()?.decision ?? getSelected());
     };
 
-    const selectDrive = async (driveId: string) => {
+    const selectDrive = async (driveId: string, opts: { keepDecisionId?: string | null; focusedItem?: FocusedItem | null } = {}) => {
       if (!driveId) return;
-      closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch(); cancelLinkedPage();
+      closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch(); cancelLinkedPage(); cancelResolve();
       rt.resolvedPages.clear();
       rt.approvalSeq += 1; rt.approvalRoute = null; rt.rowOrder = [];
-      if (typeof location !== "undefined" && typeof history !== "undefined" && (DRIVE_HASH_RE.test(location.hash) || PAGE_HASH_RE.test(location.hash) || LEGACY_PAGE_HASH_RE.test(location.hash) || APPROVAL_HASH_RE.test(location.hash))) {
+      if (typeof location !== "undefined" && typeof history !== "undefined" && (DRIVE_HASH_RE.test(location.hash) || PAGE_HASH_RE.test(location.hash) || LEGACY_LIST_HASH_RE.test(location.hash) || LEGACY_PAGE_HASH_RE.test(location.hash) || LEGACY_RESOLVE_HASH_RE.test(location.hash) || APPROVAL_HASH_RE.test(location.hash))) {
         history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
       }
-      patch({ route: { kind: "drive", driveId }, approval: null, linkedPage: null, selectedDriveId: driveId, driveData: null, driveError: null, driveLoading: true, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null });
-      await fetchDrive(driveId, { preserveOrder: false, preserveNotice: false });
+      patch({ route: { kind: "drive", driveId }, approval: null, linkedPage: null, resolvedLink: null, focusedItem: opts.focusedItem ?? null, selectedDriveId: driveId, driveData: null, driveError: null, driveLoading: true, selectedDecisionId: opts.keepDecisionId ?? null, retainedAnswer: null, pendingRetry: null, notice: null });
+      if (s.drives.length === 0) void loadDrivesList({ selectIfEmpty: false });
+      await fetchDrive(driveId, { preserveOrder: false, preserveNotice: false, keepDecisionId: opts.keepDecisionId ?? null });
     };
 
     const loadDrivesList = async ({ selectIfEmpty = false, preferredDriveId = null }: { selectIfEmpty?: boolean; preferredDriveId?: string | null } = {}) => {
@@ -836,18 +852,85 @@ export function useBoard() {
         history.replaceState(null, "", linkedPageRouteHref(resolvedDrive, id));
       }
       const d = result.data;
-      const data: LinkedPageData = {
-        id: nonEmptyText(d.id) || id,
-        title: nonEmptyText(d.title) || nonEmptyText(d.id) || id,
-        story: typeof d.story === "string" && d.story.trim() ? d.story : null,
-        glance: isRecord(d.glance) ? (d.glance as DecisionGlance) : null,
-        page_blocks: Array.isArray(d.page_blocks) ? (d.page_blocks as PageBlock[]) : [],
-        links: isRecord(d.links) ? (d.links as LinkMap) : {},
-      };
+      const withdrawnReason = nonEmptyText(d.withdrawn_reason) || null;
+      const data: LinkedPageData = withdrawnReason
+        ? { id: nonEmptyText(d.id) || id, title: nonEmptyText(d.title) || nonEmptyText(d.id) || id, story: null, glance: null, page_blocks: [], links: {}, withdrawn_reason: withdrawnReason }
+        : {
+          id: nonEmptyText(d.id) || id,
+          title: nonEmptyText(d.title) || nonEmptyText(d.id) || id,
+          story: typeof d.story === "string" && d.story.trim() ? d.story : null,
+          glance: isRecord(d.glance) ? (d.glance as DecisionGlance) : null,
+          page_blocks: Array.isArray(d.page_blocks) ? (d.page_blocks as PageBlock[]) : [],
+          links: isRecord(d.links) ? (d.links as LinkMap) : {},
+        };
       patch({
         ...(drive === null ? { route: { kind: "page" as const, drive: encodeURIComponent(resolvedDrive), pageId: encodeURIComponent(id) }, selectedDriveId: resolvedDrive } : {}),
         linkedPage: { driveId: resolvedDrive, pageId: id, loading: false, status: null, data, error: null },
       });
+    };
+
+    const loadResolvedLink = async (targetKind: "item" | "lane" | "queue", rawTargetId: string) => {
+      cancelResolve(); cancelLinkedPage();
+      closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch();
+      const seq = rt.resolveSeq;
+      const id = safeDecode(rawTargetId);
+      const reset = { selectedDriveId: null, driveData: null, driveError: null, driveLoading: false, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null, approval: null, linkedPage: null, focusedItem: null };
+      if (!id || id.includes("\0")) {
+        patch({ ...reset, resolvedLink: { targetKind, targetId: id, loading: false, status: 404, error: "This saved link could not be found." } });
+        return;
+      }
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      rt.resolveAbort = ac;
+      patch({ ...reset, resolvedLink: { targetKind, targetId: id, loading: true, status: null, error: null } });
+      let result: { ok: boolean; status: number; data: Record<string, unknown> | null };
+      try {
+        result = await fetchJson<Record<string, unknown>>(`/api/resolve?kind=${encodeURIComponent(targetKind)}&id=${encodeURIComponent(id)}`, { signal: ac?.signal });
+      } catch (err) {
+        if (isAbort(err) || !rt.mounted || seq !== rt.resolveSeq || s.route.kind !== "resolve") return;
+        patch({ resolvedLink: { targetKind, targetId: id, loading: false, status: 0, error: "Could not resolve this saved link. Check the server and try again." } });
+        return;
+      }
+      if (!rt.mounted || seq !== rt.resolveSeq || s.route.kind !== "resolve") return;
+      if (!result.ok || !isRecord(result.data) || !nonEmptyText(result.data.drive)) {
+        const error = result.status === 409
+          ? "This link matches multiple drives and cannot be opened without a drive."
+          : result.status === 404
+            ? "This saved link could not be found."
+            : `Could not resolve this saved link (HTTP ${result.status}).`;
+        patch({ resolvedLink: { targetKind, targetId: id, loading: false, status: result.status, error } });
+        return;
+      }
+      const d = result.data;
+      const driveId = nonEmptyText(d.drive), kind = nonEmptyText(d.kind), resolvedId = nonEmptyText(d.id) || id;
+      if (kind === "page") {
+        const hash = linkedPageRouteHref(driveId, resolvedId);
+        if (typeof location !== "undefined" && typeof history !== "undefined") history.replaceState(null, "", hash);
+        patch({ route: { kind: "page", drive: encodeURIComponent(driveId), pageId: encodeURIComponent(resolvedId) }, resolvedLink: null, selectedDriveId: driveId });
+        void loadLinkedPage(driveId, resolvedId);
+        return;
+      }
+      if (kind === "approval" && nonEmptyText(d.lane)) {
+        const lane = nonEmptyText(d.lane);
+        const hash = `#/drives/${encodeURIComponent(driveId)}/lanes/${encodeURIComponent(lane)}/approval?id=${encodeURIComponent(resolvedId)}`;
+        if (typeof location !== "undefined" && typeof history !== "undefined") history.replaceState(null, "", hash);
+        const nextRoute = { kind: "approval" as const, drive: encodeURIComponent(driveId), lane: encodeURIComponent(lane), id: encodeURIComponent(resolvedId) };
+        patch({ route: nextRoute, resolvedLink: null, selectedDriveId: driveId });
+        void loadApproval(nextRoute.drive, nextRoute.lane, nextRoute.id);
+        return;
+      }
+      if (kind === "decision") {
+        await selectDrive(driveId, { keepDecisionId: resolvedId });
+        return;
+      }
+      const focused: FocusedItem = {
+        driveId,
+        id: resolvedId,
+        kind: nonEmptyText(d.subject_kind) || kind || targetKind,
+        title: nonEmptyText(d.title) || resolvedId,
+        status: nonEmptyText(d.status) || null,
+        reason: nonEmptyText(d.reason) || null,
+      };
+      await selectDrive(driveId, { focusedItem: focused });
     };
 
     const openLinkedPage = (pageId: string) => {
@@ -868,12 +951,21 @@ export function useBoard() {
 
     const applyRoute = () => {
       const next = typeof location !== "undefined" ? parseRoute(location.hash) : { kind: "drive" as const, driveId: null };
-      if (next.kind === "approval") { cancelLinkedPage(); patch({ route: next, linkedPage: null }); void loadApproval(next.drive, next.lane, next.id); return; }
-      if (next.kind === "page") { rt.approvalSeq += 1; rt.approvalRoute = null; patch({ route: next, approval: null }); void loadLinkedPage(next.drive, next.pageId); return; }
-      cancelLinkedPage();
+      if (next.kind === "approval") { cancelLinkedPage(); cancelResolve(); patch({ route: next, linkedPage: null, resolvedLink: null, focusedItem: null }); void loadApproval(next.drive, next.lane, next.id); return; }
+      if (next.kind === "page") { cancelResolve(); rt.approvalSeq += 1; rt.approvalRoute = null; patch({ route: next, approval: null, resolvedLink: null, focusedItem: null }); void loadLinkedPage(next.drive, next.pageId); return; }
+      if (next.kind === "resolve") { rt.approvalSeq += 1; rt.approvalRoute = null; patch({ route: next, approval: null, linkedPage: null, focusedItem: null }); void loadResolvedLink(next.targetKind, next.targetId); return; }
+      if (next.kind === "drives") {
+        cancelLinkedPage(); cancelResolve(); closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch();
+        rt.approvalSeq += 1; rt.approvalRoute = null;
+        patch({ route: next, approval: null, linkedPage: null, resolvedLink: null, focusedItem: null, selectedDriveId: null, driveData: null, driveError: null, driveLoading: false, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null });
+        void loadDrivesList({ selectIfEmpty: false });
+        return;
+      }
+      cancelLinkedPage(); cancelResolve();
       rt.approvalSeq += 1; rt.approvalRoute = null;
       const keepDecision = next.driveId && next.driveId === s.selectedDriveId ? s.selectedDecisionId : null;
-      patch({ route: next, approval: null, linkedPage: null });
+      const keepFocused = next.driveId && s.focusedItem?.driveId === next.driveId ? s.focusedItem : null;
+      patch({ route: next, approval: null, linkedPage: null, resolvedLink: null, focusedItem: keepFocused });
       if (s.drives.length > 0) {
         const target = next.driveId && s.drives.some((d) => d.id === next.driveId) ? next.driveId : s.selectedDriveId ?? pickDefaultDriveId(s.drives);
         if (target) {
@@ -895,7 +987,7 @@ export function useBoard() {
     };
 
     return {
-      applyRoute, closeStream, cancelPageFetch, cancelLinkedPage,
+      applyRoute, closeStream, cancelPageFetch, cancelLinkedPage, cancelResolve,
       finishBoot: (driveId: string, pos: number | null) => {
         if (typeof location !== "undefined" && typeof history !== "undefined" && DRIVE_HASH_RE.test(location.hash) && safeDecode(DRIVE_HASH_RE.exec(location.hash)![1]) !== driveId) {
           history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
@@ -905,13 +997,17 @@ export function useBoard() {
       },
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval, openLinkedPage,
+        dismissFocusedItem: () => { patch({ focusedItem: null }); },
         retryLinkedPage: () => { if (s.route.kind === "page") void loadLinkedPage(s.route.drive, s.route.pageId); },
+        retryResolvedLink: () => { if (s.route.kind === "resolve") void loadResolvedLink(s.route.targetKind, s.route.targetId); },
         postAct: postScopedAct,
         refreshContext: () => { if (s.selectedDriveId && !s.inFlight) void refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }); },
-        reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
+        reloadDrives: () => loadDrivesList({ selectIfEmpty: s.route.kind !== "drives" }),
         refresh: async () => {
           if (s.inFlight) return;
           if (s.route.kind === "page") { await loadLinkedPage(s.route.drive, s.route.pageId); return; }
+          if (s.route.kind === "resolve") { await loadResolvedLink(s.route.targetKind, s.route.targetId); return; }
+          if (s.route.kind === "drives") { await loadDrivesList({ selectIfEmpty: false }); return; }
           if (!s.selectedDriveId) { await loadDrivesList({ selectIfEmpty: true }); return; }
           await refreshCurrentDrive(s.selectedDriveId, { preserveNotice: false });
         },
@@ -951,6 +1047,7 @@ export function useBoard() {
       rt.driveAbort?.abort();
       ctrl.cancelPageFetch();
       ctrl.cancelLinkedPage();
+      ctrl.cancelResolve();
       ctrl.closeStream();
     };
   }, [ctrl]);
@@ -970,10 +1067,14 @@ export function useBoard() {
     driveData: snap.driveData, busy: Boolean(snap.inFlight),
     titleOverride: snap.route.kind === "approval"
       ? snap.approval?.data?.lane_title || "Approval"
-      : snap.route.kind === "page" && snap.drives.length === 0
-        ? snap.linkedPage?.data?.title || snap.linkedPage?.driveId || "Page"
-        : null,
-    hideStatusBadges: snap.route.kind === "approval" || (snap.route.kind === "page" && snap.drives.length === 0),
+      : snap.route.kind === "drives"
+        ? "Drives"
+        : snap.route.kind === "resolve"
+          ? "Saved link"
+          : snap.route.kind === "page" && snap.drives.length === 0
+            ? snap.linkedPage?.data?.title || snap.linkedPage?.driveId || "Page"
+            : null,
+    hideStatusBadges: snap.route.kind === "approval" || snap.route.kind === "drives" || snap.route.kind === "resolve" || (snap.route.kind === "page" && snap.drives.length === 0),
     onSelectDrive: (id: string) => { void ctrl.actions.selectDrive(id); },
     onRefresh: () => { void ctrl.actions.refresh(); },
   };

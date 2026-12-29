@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
 import { ensureCcPageDefined, PageLinkProvider, readStandalonePage, StandalonePageApp } from "./cc-page";
 import { ApprovalView, DriveContext } from "./context";
-import { DecisionPanel, LinkedPageView, WaitingList } from "./decision";
+import { DecisionPanel, DriveListView, FocusedItemBanner, LinkedPageView, ResolvedLinkView, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
@@ -95,36 +95,67 @@ export function DashboardApp() {
             </section>
             <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
           </>
+        ) : board.route.kind === "drives" ? (
+          <>
+            <section id="decision-panel" className="panel decision-panel flex min-w-0 flex-col gap-1.5 sm:gap-2.5" aria-label="Drives">
+              <DriveListView
+                drives={board.drives}
+                loading={board.drivesLoading}
+                error={board.drivesError}
+                onSelectDrive={(id) => { void board.selectDrive(id); }}
+                onRetry={() => { void board.reloadDrives(); }}
+              />
+            </section>
+            <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
+          </>
+        ) : board.route.kind === "resolve" ? (
+          <>
+            <section id="decision-panel" className="panel decision-panel flex min-w-0 flex-col gap-1.5 sm:gap-2.5" aria-label="Saved link">
+              <ResolvedLinkView
+                loading={board.resolvedLink?.loading ?? true}
+                status={board.resolvedLink?.status ?? null}
+                error={board.resolvedLink?.error ?? null}
+                targetId={board.resolvedLink?.targetId ?? ""}
+                onRetry={board.retryResolvedLink}
+              />
+            </section>
+            <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
+          </>
         ) : (
           <>
-            <DecisionPanel
-              decision={board.activeDecision}
-              retainedAnswer={board.retainedAnswer}
-              notice={board.notice}
-              pendingRetry={board.pendingRetry}
-              inFlight={board.inFlight}
-              loading={board.drivesLoading || board.driveLoading}
-              hasDrives={board.drives.length > 0}
-              hasOtherWaitingDrives={hasOtherWaiting}
-              drivesError={board.drivesError}
-              driveError={board.driveError}
-              focusToken={board.focusTitleSeq}
-              receiptScrollToken={board.scrollReceiptSeq}
-              footer={activeItemId ? (
-                <ItemQuestionsSection
-                  driveId={driveId} itemId={activeItemId} itemTitle={activeItemTitle}
-                  questions={questions} controller={questionsCtrl}
-                />
-              ) : null}
-              onAnswer={(_id, _optId, opt) => { if (board.activeDecision) void board.submitAnswer(board.activeDecision, opt); }}
-              onUndo={() => { void board.undoAnswer(); }}
-              onRetry={() => { void board.retryAnswer(); }}
-              onRefreshDrive={() => { void board.dismissRetryAndRefresh(); }}
-              onRetryLoad={() => {
-                if (board.drivesError) void board.reloadDrives();
-                else if (board.selectedDriveId) void board.selectDrive(board.selectedDriveId);
-              }}
-            />
+            <div className="flex min-w-0 flex-col gap-1.5 sm:gap-2.5">
+              {board.focusedItem && board.focusedItem.driveId === driveId && (
+                <FocusedItemBanner item={board.focusedItem} onDismiss={board.dismissFocusedItem} />
+              )}
+              <DecisionPanel
+                decision={board.activeDecision}
+                retainedAnswer={board.retainedAnswer}
+                notice={board.notice}
+                pendingRetry={board.pendingRetry}
+                inFlight={board.inFlight}
+                loading={board.drivesLoading || board.driveLoading}
+                hasDrives={board.drives.length > 0}
+                hasOtherWaitingDrives={hasOtherWaiting}
+                drivesError={board.drivesError}
+                driveError={board.driveError}
+                focusToken={board.focusTitleSeq}
+                receiptScrollToken={board.scrollReceiptSeq}
+                footer={activeItemId ? (
+                  <ItemQuestionsSection
+                    driveId={driveId} itemId={activeItemId} itemTitle={activeItemTitle}
+                    questions={questions} controller={questionsCtrl}
+                  />
+                ) : null}
+                onAnswer={(_id, _optId, opt) => { if (board.activeDecision) void board.submitAnswer(board.activeDecision, opt); }}
+                onUndo={() => { void board.undoAnswer(); }}
+                onRetry={() => { void board.retryAnswer(); }}
+                onRefreshDrive={() => { void board.dismissRetryAndRefresh(); }}
+                onRetryLoad={() => {
+                  if (board.drivesError) void board.reloadDrives();
+                  else if (board.selectedDriveId) void board.selectDrive(board.selectedDriveId);
+                }}
+              />
+            </div>
             <aside id="rail" className="rail flex min-w-0 flex-col gap-2.5" aria-label="Waiting decisions and drive context">
               <WaitingList
                 decisions={board.waitingDecisions}
@@ -135,7 +166,7 @@ export function DashboardApp() {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.postAct} onStop={board.postAct} onAskItem={openItemQuestion} onRefreshDrive={board.refreshContext} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} highlightedItemId={board.focusedItem?.driveId === driveId ? board.focusedItem.id : null} onAsk={board.postAct} onStop={board.postAct} onAskItem={openItemQuestion} onRefreshDrive={board.refreshContext} />
               <QuestionsCard
                 driveId={driveId} driveName={driveName} activeItemId={activeItemId}
                 questions={questions} controller={questionsCtrl} resolveTitle={resolveTitle}

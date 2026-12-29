@@ -45,6 +45,7 @@ export interface DriveContextData extends DriveData {
 export interface DriveContextProps {
   drive: DriveContextData | null | undefined;
   loading?: boolean; error?: string | boolean | null;
+  highlightedItemId?: string | null;
   onAsk?: (payload: AskPayload) => Promise<ActionResult>;
   onStop?: (payload: StopPayload) => Promise<ActionResult>;
   onAskItem?: (target: QuestionTarget) => void;
@@ -134,7 +135,7 @@ function normalizeQueued(drive: DriveContextData | null | undefined, canStop: bo
     const task = nonEmptyText(w.id);
     if (!task || seen.has(task)) return [];
     seen.add(task);
-    return [{ task, title: runTitle(w) || task, stoppable: stopIds.has(task) }];
+    return [{ task, title: runTitle(w) || task, waitReason: nonEmptyText(w.wait_reason), stoppable: stopIds.has(task) }];
   });
 }
 
@@ -241,8 +242,9 @@ function RowAskLink({ about, title, onAskItem }: { about: string; title: string;
   );
 }
 
-export function DriveContext({ drive, loading = false, error = null, onAsk, onStop, onAskItem, onRefreshDrive }: DriveContextProps) {
+export function DriveContext({ drive, loading = false, error = null, highlightedItemId = null, onAsk, onStop, onAskItem, onRefreshDrive }: DriveContextProps) {
   const driveId = drive?.id ?? "";
+  const hi = nonEmptyText(highlightedItemId);
   const coordinator = nonEmptyText(drive?.coordinator);
   const ask = useDriveAsk(driveId, coordinator, onAsk, onRefreshDrive, drive);
   const stop = useDriveStop(driveId, onStop, onRefreshDrive, drive);
@@ -315,8 +317,9 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
                   const stopTask = canStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
                   const stepAge = item.progress ? formatStepElapsed(item.stepped, now) : "";
                   const stepIso = stepAge ? formatTimestampSec(item.stepped)?.iso : undefined;
+                  const isHi = Boolean(hi && (item.id === hi || item.about === hi));
                   return (
-                    <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}`} data-run-id={item.id || undefined} data-about={item.about || undefined}>
+                    <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}${isHi ? " ring-2 ring-primary/60" : ""}`} data-run-id={item.id || undefined} data-about={item.about || undefined} data-highlighted={isHi ? "true" : undefined}>
                       <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                       {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
                       <RowAskLink about={item.about} title={item.title} onAskItem={onAskItem} />
@@ -338,14 +341,18 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
           {queued.length > 0 && (
             <ContextGroup className="queued-group" label="Queued">
               <ul className={`queued-list ${LIST_CLS} gap-1.5`}>
-                {queued.map((item) => (
-                  <li key={item.task} className={`queued-item ${WORKER_ROW_CLS}`} data-task-id={item.task}>
+                {queued.map((item) => {
+                  const isHi = Boolean(hi && item.task === hi);
+                  return (
+                  <li key={item.task} className={`queued-item ${WORKER_ROW_CLS}${isHi ? " ring-2 ring-primary/60" : ""}`} data-task-id={item.task} data-highlighted={isHi ? "true" : undefined}>
                     <span className="queued-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                     <Badge variant="waiting" className="queued-badge">Queued</Badge>
                     <RowAskLink about={item.task} title={item.title} onAskItem={onAskItem} />
+                    {item.waitReason && <span className="queued-wait-reason w-full text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.waitReason}</span>}
                     {item.stoppable && <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             </ContextGroup>
           )}
@@ -372,8 +379,9 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
               <ul className={`approval-list ${LIST_CLS} gap-2`}>
                 {approvals.map((pr) => {
                   const href = pr.approval && pr.lane ? approvalRouteHref(drive.id, pr.lane, pr.approval) : "";
+                  const isHi = Boolean(hi && (pr.id === hi || pr.approval === hi));
                   return (
-                    <li key={pr.id} className={`approval-item ${ITEM_CLS}`} data-pr-id={pr.id}>
+                    <li key={pr.id} className={`approval-item ${ITEM_CLS}${isHi ? " ring-2 ring-primary/60" : ""}`} data-pr-id={pr.id} data-highlighted={isHi ? "true" : undefined}>
                       <div className={`approval-head-row ${ROW_CLS}`}>
                         <span className="approval-id min-w-0 flex-1 text-[0.8125rem] font-semibold text-foreground [overflow-wrap:anywhere]">{pr.title || pr.id}</span>
                         {pr.head && <code className="approval-head whitespace-nowrap rounded-sm border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground" data-head={pr.head} title={pr.head}>{shortHead(pr.head)}</code>}

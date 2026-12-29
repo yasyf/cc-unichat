@@ -3067,3 +3067,104 @@ async def test_running_step_progress_and_stepped_projection_redaction_and_same_s
             w.close()
         await channel.close()
         cleanup_drives(store, drives)
+
+
+@pytest.mark.anyio
+async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    now_t = 1_700_000_000.0
+    store, drives, da = make_drives(tmp_path, defaultdict(lambda: hang), drive="drive-a", now=lambda: now_t)
+    db = drives.open("drive-b")
+
+    # Seed drive-a with: lane-alpha, open decision, queued tasks (slotless, failed dep, next check time),
+    # published-then-withdrawn decision + page, rejected decision + page, and shared ambiguous ruling id.
+    da.submit("owner.said", "C1/1", {"text": "Alpha drive"})
+    ask_a = f"ask-{da.state.seq}"
+    da.submit("judge.answered", ask_a, {"question": "route", "lane": "lane-alpha", "channel": None})
+    run_busy = Run(id="run-busy-1", wait=Wait(deadline=now_t + 600.0), role="builder", about="task-busy", lane="lane-alpha", host="local")
+    t_busy = Task(id="task-busy", wait=until("run-busy-1"), ask=ask_a, lane="lane-alpha", role="builder", brief="Busy builder")
+    t_slot = Task(id="task-slot", wait=until("run-busy-1"), ask=ask_a, lane="lane-alpha", role="builder", brief="Waiting for slot", needs={"limits": {"workers": 1}})
+    t_fail = Task(id="task-fail", wait=None, ask=ask_a, lane="lane-alpha", role="builder", brief="Failed dep", outcome="failed", why="boom")
+    t_dep = Task(id="task-dep", wait=OWNER, ask=ask_a, lane="lane-alpha", role="builder", brief="Blocked on dep", after=("task-fail",))
+    t_due = Task(id="task-due", wait=Wait(deadline=now_t + 3600.0), ask=ask_a, lane="lane-alpha", role="builder", brief="Timer task")
+    dec_open = Decision(id="dec-open-a", wait=OWNER, ask=ask_a, lane="lane-alpha", doc={"title": "Open choice", "blocks": [{"kind": "options", "options": [{"label": "Go"}, {"label": "Stop"}]}]})
+    dec_wd = Decision(id="dec-wd-a", wait=None, ask=ask_a, lane="lane-alpha", doc={"title": "Withdrawn choice", "blocks": [{"kind": "text", "text": "SECRET_WITHDRAWN_DEC"}]}, closed="Superseded by plan B", closed_at=now_t - 600.0)
+    post_wd = Post(id="post-wd-a", wait=None, about="dec-wd-a", channel="C1", ref="C1/99", doc={"title": "Withdrawn choice"}, at=now_t - 1200.0)
+    page_wd = pages.Page(id="page-dec-wd-a", wait=None, about="dec-wd-a", lane="lane-alpha", title="Withdrawn choice", at=now_t - 1200.0, head={"summary": "SECRET_WITHDRAWN_STORY", "glance": {"status": "SECRET_GLANCE"}}, blocks=({"kind": "text", "text": "SECRET_WITHDRAWN_BODY"},))
+    dec_rej = Decision(id="dec-rej-a", wait=None, ask=ask_a, lane="lane-alpha", doc={"title": "Rejected choice", "blocks": []})
+    post_rej = Post(id="post-rej-a", wait=None, about="dec-rej-a", channel="C1", doc={"title": "Rejected choice"}, at=now_t - 1200.0, returned=("withdrawn",))
+    page_rej = pages.Page(id="page-dec-rej-a", wait=None, about="dec-rej-a", lane="lane-alpha", title="Rejected choice", at=now_t - 1200.0, blocks=({"kind": "text", "text": "SECRET_REJECTED"},))
+    shared_r = Ruling(id="ruling-dup", wait=None, scope="ops", words="shared", source="C1/1", at=now_t)
+    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, dec_wd, post_wd, page_wd, dec_rej, post_rej, page_rej, shared_r)
+    store.of("drive-a").persist(da.state, st_a, {})
+    da.state = st_a
+
+    # Seed drive-b with its own lane-beta and duplicate ruling-dup (ambiguous across drives).
+    db.submit("owner.said", "C2/1", {"text": "Beta drive"})
+    ask_b = f"ask-{db.state.seq}"
+    db.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-beta", "channel": None})
+    st_b = db.state.put(shared_r)
+    store.of("drive-b").persist(db.state, st_b, {})
+    db.state = st_b
+
+    channel = web.Web(drives)
+    [origin] = await channel.listen(0)
+    port = int(origin.rstrip("/").rsplit(":", 1)[1])
+
+    async def get_raw(path: str) -> tuple[int, dict[str, str], bytes]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        raw = await r.read()
+        w.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode().split("\r\n")
+        code = int(lines[0].split(" ", 2)[1])
+        hdrs = {k.lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:] if ":" in ln)}
+        return code, hdrs, body
+
+    try:
+        # 1. page.wait-reason: stored no slot, specific task dependency, and next check time.
+        code, _, body = await get_raw("/api/drives/drive-a")
+        assert code == 200
+        work = {w["id"]: w for w in json.loads(body)["work"]}
+        assert work["task-slot"]["wait_reason"] == "Waiting for an agent slot, all 1 in use"
+        assert work["task-dep"]["wait_reason"] == "Blocked by task-fail (failed)"
+        assert work["task-due"]["wait_reason"].startswith("looks again ")
+        assert "wait_reason" not in work["task-busy"]
+
+        # 2. page.withdrawn-reason: one line on withdrawn card page (JSON + HTML shell + scoped endpoint); no withdrawn content.
+        for p in ("/api/pages/page-dec-wd-a?format=json", "/api/pages/page-dec-wd-a?drive=drive-a&format=json", "/api/drives/drive-a/pages/page-dec-wd-a"):
+            code, _, body = await get_raw(p)
+            assert code == 200, p
+            payload = json.loads(body)
+            assert payload["withdrawn_reason"].startswith("Closed ") and "Superseded by plan B" in payload["withdrawn_reason"]
+            assert payload["page_blocks"] == [] and payload["story"] is None and payload["glance"] is None and payload["links"] == {}
+            assert "SECRET_WITHDRAWN" not in body.decode() and "SECRET_GLANCE" not in body.decode()
+        code, hdrs, body = await get_raw("/api/pages/page-dec-wd-a?drive=drive-a")
+        assert code == 200 and "default-src 'none'" in hdrs.get("content-security-policy", "")
+        html_txt = body.decode()
+        assert "Superseded by plan B" in html_txt and "SECRET_WITHDRAWN" not in html_txt and "SECRET_GLANCE" not in html_txt
+        # Rejected (unpublished) card page still fails closed with 404.
+        assert (await get_raw("/api/pages/page-dec-rej-a?drive=drive-a&format=json"))[0] == 404
+
+        # 3. page.old-links: /api/resolve safely resolves unique stored drive; refuses ambiguity (409) & unknown (404).
+        code, _, body = await get_raw("/api/resolve?kind=lane&id=lane-beta")
+        assert code == 200 and json.loads(body)["drive"] == "drive-b" and json.loads(body)["kind"] == "lane"
+        code, _, body = await get_raw("/api/resolve?kind=item&id=dec-open-a")
+        assert code == 200 and json.loads(body) == {"drive": "drive-a", "kind": "decision", "id": "dec-open-a"}
+        code, _, body = await get_raw("/api/resolve?kind=item&id=task-dep")
+        assert code == 200 and json.loads(body)["drive"] == "drive-a" and json.loads(body)["reason"] == "Blocked by task-fail (failed)"
+        code, _, body = await get_raw("/api/resolve?kind=item&id=dec-wd-a")
+        assert code == 200 and json.loads(body)["status"] == "withdrawn" and "Superseded by plan B" in json.loads(body)["reason"] and "SECRET_WITHDRAWN" not in body.decode()
+        code, _, body = await get_raw("/api/resolve?kind=item&id=ruling-dup")
+        assert code == 409 and json.loads(body) == {"error": "ambiguous"} and "drive-a" not in body.decode() and "drive-b" not in body.decode()
+        assert (await get_raw("/api/resolve?kind=item&id=nonexistent-id"))[0] == 404
+        assert (await get_raw("/api/resolve?kind=item&id=dec-rej-a"))[0] == 404
+    finally:
+        await channel.close()
+        cleanup_drives(store, drives)

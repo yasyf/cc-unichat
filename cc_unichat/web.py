@@ -402,9 +402,16 @@ def _load_posts(ro: Log, subs: dict[str, Subject], abouts: Iterable[str]) -> Non
 def _load_page_deps(ro: Log, subs: dict[str, Subject], pgs: Iterable[Subject]) -> None:
     if not (loaded := [p for p in pgs if isinstance(p, pages.Page)]):
         return
-    if targets := [x for p in loaded for x in (p.id.removeprefix("page-"), p.about) if x and x not in subs]:
+    targets = [x for p in loaded for x in (p.id.removeprefix("page-"), p.about) if x and x not in subs]
+    if spend.BUDGET not in subs:
+        targets.append(spend.BUDGET)
+    if targets:
         subs.update(ro.by_ids(targets))
+    if chs := [s.change for s in subs.values() if isinstance(s, Approval) and s.change and s.change not in subs]:
+        subs.update(ro.by_ids(chs))
     _load_posts(ro, subs, (x for p in loaded for x in (p.id, p.id.removeprefix("page-"), p.about)))
+    if any(isinstance(s, Decision) and not s.open and s.answer is None and s.closed is None for s in subs.values()):
+        subs.update(ro.by_kind("Post"))
 
 
 def _short_authored(val: Any) -> str | None:
@@ -589,7 +596,15 @@ def _page_content_bytes(
     archived: Mapping[str, tuple[str, Subject]] | None = None,
     drive_id: str | None = None,
     standalone: bool = False,
+    at: float = 0.0,
 ) -> tuple[bytes, str] | None:
+    dec_id = pg.id.removeprefix("page-") if pg.id.startswith("page-dec-") else pg.about
+    dec_sub = state.subjects.get(dec_id)
+    if isinstance(dec_sub, Decision) and (cl := pages.closed_line(state, dec_sub, at, posts)) is not None:
+        wbody: dict[str, Any] = {"page_blocks": [], "story": None, "glance": None, "links": {}, "withdrawn_reason": cl}
+        wpay = ({"id": pg.id, "title": pg.title or title(dec_sub.doc) or dec_sub.title or pg.id} | wbody) if standalone else wbody
+        raw = _redact(json.dumps(wpay, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
+        return raw, hashlib.sha256(raw).hexdigest()
     head = pg.head or {}
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
@@ -1029,8 +1044,14 @@ def drive_detail(
         for r in running_runs
     ]
     running_tasks = {r.about for r in running_runs}
+    runs_by_task = pages.grouped(state.live(Run), lambda r: r.about)
     work = [
-        {"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working" if t.id in running_tasks else "queued"}
+        {
+            "id": t.id,
+            "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120),
+            "status": "working" if t.id in running_tasks else "queued",
+            **({"wait_reason": wr} if t.id not in running_tasks and (wr := pages.wait_reason(state, t, runs_by_task.get(t.id, ()), at)) else {}),
+        }
         for t in open_tasks
     ]
     if counts is None:
@@ -1162,6 +1183,8 @@ def _load_drive_detail_at(
     _load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
     if run_abouts := [s.about for s in subs.values() if isinstance(s, Run) and s.about and s.about not in subs]:
         subs.update(ro.by_ids(run_abouts))
+    if task_deps := [dep for s in subs.values() if isinstance(s, Task) for dep in hosts.deps(s) if dep not in subs]:
+        subs.update(ro.by_ids(task_deps))
     _load_posts(ro, subs, (d.id for d in open_decs))
     base_state = _LiteState(ro.order_subs(subs), seq_n)
     posts = pages.posts_by(base_state)  # type: ignore[arg-type]
@@ -1262,8 +1285,10 @@ def _load_live_page(
         if not isinstance(pg := subs.get(page_id), pages.Page):
             return None
         _load_page_deps(ro, subs, (pg,))
+        dec_sub = subs.get(pg.id.removeprefix("page-") if pg.id.startswith("page-dec-") else pg.about)
+        closed_unanswered = isinstance(dec_sub, Decision) and not dec_sub.open and dec_sub.answer is None
         archived: dict[str, tuple[str, Subject]] = {}
-        if with_refs:
+        if with_refs and not closed_unanswered:
             _load_ref_pages(ro, subs, [pg.blocks, pg.head])
             archived = _load_archived_refs(ro, subs, [pg.blocks, pg.head])
         st = ro.state(subs, seq_n)
@@ -1271,9 +1296,9 @@ def _load_live_page(
         return None if pages.withdrawn(st, pg, posts) else (pg, st, posts, archived)
 
 
-def _load_page_content(ro: Log, drive_id: str, page_id: str) -> tuple[bytes, str] | None:
+def _load_page_content(ro: Log, drive_id: str, page_id: str, *, at: float = 0.0) -> tuple[bytes, str] | None:
     loaded = _load_live_page(ro, page_id, with_refs=True)
-    return None if loaded is None else _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id)
+    return None if loaded is None else _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, at=at)
 
 
 def _load_lane_approval(
@@ -1852,7 +1877,7 @@ class Web:
                 _, err = self._ready_drive(drive_id, ro_store)
                 if err:
                     return err
-                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id)
+                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id, at=self.daemon.now())
             if loaded is None:
                 return _json(404, {"error": "not_found"})
             page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(page_id, safe='')}/{loaded[1]}"
@@ -1866,7 +1891,7 @@ class Web:
                 _, err = self._ready_drive(drive_id, ro_store)
                 if err:
                     return err
-                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id)
+                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id, at=self.daemon.now())
             if loaded is None or loaded[1] != sha:
                 return _json(404, {"error": "not_found"})
             return response(200, loaded[0], "application/json", accept, cache="private, max-age=31536000, immutable", headers=NOSNIFF)
@@ -1918,7 +1943,7 @@ class Web:
                     return _json(503, {"error": STARTING})
             if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True)) is None:
                 return _json(404, {"error": "not_found"})
-            pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
+            pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True, at=self.daemon.now())
             if pg_bytes is None:
                 return _json(404, {"error": "not_found"})
             if as_json:
@@ -1927,6 +1952,103 @@ class Web:
                 return _json(404, {"error": "not_found"})
             body, hdrs = shell
         return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=hdrs)
+
+    def resolve_link_api(self, qs: Mapping[str, list[str]], accept: str = "") -> bytes:
+        kinds, ids = qs.get("kind", []), qs.get("id", [])
+        if len(kinds) != 1 or len(ids) != 1:
+            return _json(400, {"error": "invalid_query"})
+        raw_kind, raw_id = kinds[0], ids[0]
+        if raw_kind not in ("item", "lane", "queue") or not raw_id or "\x00" in raw_id or len(raw_id) > 256:
+            return _json(404, {"error": "not_found"})
+        with self._ro_drives() as ro_store:
+            archives = set(ro_store.archives())
+            sql = "select drive, kind from subjects where id = ? and kind = 'Lane'" if raw_kind == "lane" else "select drive, kind from subjects where id = ?"
+            rows = [(d, k) for d, k in ro_store.db.execute(sql, (raw_id,)).fetchall() if d not in archives]
+            if not rows:
+                return _json(404, {"error": "not_found"})
+            if len(rows) > 1:
+                return _json(409, {"error": "ambiguous"})
+            drive_id = rows[0][0]
+            if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
+                return _json(503, {"error": STARTING})
+            ro, at = ro_store.of(drive_id), self.daemon.now()
+            with ro.snapshot() as seq_n:
+                subs = ro.by_ids((raw_id, spend.BUDGET))
+                sub = subs.get(raw_id)
+                if sub is None:
+                    return _json(404, {"error": "not_found"})
+                if raw_kind == "lane" or isinstance(sub, Lane):
+                    st_l = "stopped" if sub.stopped else "paused" if sub.paused else "active"
+                    return _json(200, {"drive": drive_id, "kind": "lane", "id": sub.id, "title": sub.title or sub.id, "status": st_l}, accept=accept, redact=True)
+                if isinstance(sub, pages.Page):
+                    _load_page_deps(ro, subs, (sub,))
+                    st = ro.state(subs, seq_n)
+                    if pages.withdrawn(st, sub, pages.posts_by(st)):
+                        return _json(404, {"error": "not_found"})
+                    return _json(200, {"drive": drive_id, "kind": "page", "id": sub.id}, accept=accept, redact=True)
+                if isinstance(sub, Approval):
+                    if sub.change:
+                        subs.update(ro.by_ids((sub.change,)))
+                    _load_posts(ro, subs, (sub.id,))
+                    ch = subs.get(sub.change)
+                    if isinstance(ch, Change):
+                        _load_ask_chains(ro, subs, (ch.ask,))
+                    if not sub.open and sub.answer is None and sub.closed is None:
+                        subs.update(ro.by_kind("Post"))
+                    st = ro.state(subs, seq_n)
+                    posts = pages.posts_by(st)
+                    if pages.rejected(st, sub, posts):
+                        return _json(404, {"error": "not_found"})
+                    if isinstance(ch, Change) and _exact_approval(st, ch, posts) is not None and _in_drive_asks(st, ch.ask):
+                        return _json(200, {"drive": drive_id, "kind": "approval", "id": sub.id, "lane": ch.lane}, accept=accept, redact=True)
+                    cl = pages.closed_line(st, sub, at, posts)
+                    lbl = ch.title if isinstance(ch, Change) and ch.title else sub.id
+                    return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": "approval", "id": sub.id, "title": lbl, "status": "withdrawn" if cl else (pages.answer_label(sub) or "done"), **({"reason": cl} if cl else {})}, accept=accept, redact=True)
+                if isinstance(sub, Decision):
+                    _load_posts(ro, subs, (sub.id,))
+                    if not sub.open and sub.answer is None and sub.closed is None:
+                        subs.update(ro.by_kind("Post"))
+                    st = ro.state(subs, seq_n)
+                    posts = pages.posts_by(st)
+                    if pages.rejected(st, sub, posts):
+                        return _json(404, {"error": "not_found"})
+                    if sub.open and not isinstance(sub, PastQueue):
+                        return _json(200, {"drive": drive_id, "kind": "decision", "id": sub.id}, accept=accept, redact=True)
+                    cl = pages.closed_line(st, sub, at, posts)
+                    lbl = title(sub.doc) or sub.title or sub.id
+                    return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": "decision", "id": sub.id, "title": lbl, "status": "withdrawn" if cl else (pages.answer_label(sub) or "done"), **({"reason": cl} if cl else {})}, accept=accept, redact=True)
+                if isinstance(sub, Change):
+                    if sub.approval:
+                        subs.update(ro.by_ids((sub.approval,)))
+                        _load_posts(ro, subs, (sub.approval,))
+                    _load_ask_chains(ro, subs, (sub.ask,))
+                    st = ro.state(subs, seq_n)
+                    if _in_drive_asks(st, sub.ask) and (app := _exact_approval(st, sub, pages.posts_by(st))) is not None:
+                        return _json(200, {"drive": drive_id, "kind": "approval", "id": app.id, "lane": sub.lane}, accept=accept, redact=True)
+                    return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": "change", "id": sub.id, "title": sub.title or sub.id, "status": sub.status or "open"}, accept=accept, redact=True)
+                if isinstance(sub, Task):
+                    subs.update(ro.open_subjects())
+                    if deps := [dep for dep in hosts.deps(sub) if dep not in subs]:
+                        subs.update(ro.by_ids(deps))
+                    st = ro.state(subs, seq_n)
+                    runs = [r for r in st.live(Run) if r.about == sub.id]
+                    active_run = any(r.held is None for r in runs)
+                    st_t = ("working" if active_run else "queued") if sub.open else ("done" if sub.outcome in pages.OK else "stopped" if sub.outcome == "stopped" else "failed")
+                    why = pages.wait_reason(st, sub, runs, at) if sub.open and not active_run else (None if st_t == "done" else sub.why)
+                    lbl = pages.heading(sub.title, sub.advances or sub.needs.get("item") or sub.brief, 120)
+                    return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": "task", "id": sub.id, "title": lbl, "status": st_t, **({"reason": why} if why else {})}, accept=accept, redact=True)
+                if isinstance(sub, Run):
+                    subs.update(ro.open_subjects())
+                    if sub.about and sub.about not in subs:
+                        subs.update(ro.by_ids((sub.about,)))
+                    st = ro.state(subs, seq_n)
+                    st_r, _, why = pages.run_status(st, sub)
+                    return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": "run", "id": sub.id, "about": sub.about, "title": _run_label(st.subjects, sub), "status": st_r, **({"reason": why} if why else {})}, accept=accept, redact=True)
+                if isinstance(sub, Ask):
+                    st = ro.state(subs, seq_n)
+                    st_a = "stopped" if sub.stopped else "open" if sub.open else "done"
+                    return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": "ask", "id": sub.id, "title": pages.ask_heading(st, sub, 72), "status": st_a, **({"reason": sub.stopped} if sub.stopped else {})}, accept=accept, redact=True)
+                return _json(200, {"drive": drive_id, "kind": "item", "subject_kind": type(sub).__name__.lower(), "id": sub.id, "title": getattr(sub, "title", None) or sub.id}, accept=accept, redact=True)
 
     def _resolve_remote_worker(
         self, node: str | None, body: Mapping[str, Any], qdrive: str | None
@@ -2057,6 +2179,8 @@ class Web:
                 reply = self.drives_api(path, qs, headers.get("accept-encoding", ""), headers.get("x-ccu-defer", ""))
             elif method == "GET" and path.startswith("/api/pages/"):
                 reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""), as_json=qs.get("format") == ["json"])
+            elif method == "GET" and path == "/api/resolve":
+                reply = self.resolve_link_api(qs, headers.get("accept-encoding", ""))
             elif method == "GET" and path == "/stream":
                 assert qdrive is not None
                 raw_mode, raw_since = qs.get("mode", [""])[0], qs.get("since", [""])[0]

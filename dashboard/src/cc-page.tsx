@@ -28,7 +28,7 @@ export interface PageBlock {
 }
 export interface LinkedPageData {
   id: string; title: string; story: string | null; glance: DecisionGlance | null;
-  page_blocks: readonly PageBlock[]; links: LinkMap | null;
+  page_blocks: readonly PageBlock[]; links: LinkMap | null; withdrawn_reason?: string | null;
 }
 export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
 export interface BlocksProps {
@@ -600,7 +600,11 @@ export function Blocks({ blocks, story = null, glance = null, links = null, chan
 export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyText(raw.id), title = nonEmptyText(raw.title) || id;
-  if (!title && !Array.isArray(raw.page_blocks) && !Array.isArray(raw.blocks)) return null;
+  const withdrawnReason = nonEmptyText(raw.withdrawn_reason) || null;
+  if (!title && !withdrawnReason && !Array.isArray(raw.page_blocks) && !Array.isArray(raw.blocks)) return null;
+  if (withdrawnReason) {
+    return { id: id || "page", title: title || "Page", story: null, glance: null, page_blocks: [], links: {}, withdrawn_reason: withdrawnReason };
+  }
   const rawBlocks = Array.isArray(raw.page_blocks) ? raw.page_blocks : Array.isArray(raw.blocks) ? raw.blocks : [];
   return {
     id: id || "page",
@@ -633,7 +637,8 @@ export function readStandalonePage(
 }
 
 export function StandalonePageApp({ page, error = null, search }: { page: LinkedPageData | null; error?: string | null; search?: string }) {
-  const doc = React.useMemo(() => (page ? toCcPageDoc(page, { standalone: true }) : null), [page]);
+  const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
+  const doc = React.useMemo(() => (page && !withdrawnReason ? toCcPageDoc(page, { standalone: true }) : null), [page, withdrawnReason]);
   const driveId = readDriveFromSearch(search);
   return (
     <main id="standalone-page" className="standalone-page mx-auto flex w-full max-w-[56rem] flex-col gap-3 px-3 py-4 sm:px-5 sm:py-6" data-readonly-page="true" data-page-id={page?.id || undefined}>
@@ -642,7 +647,12 @@ export function StandalonePageApp({ page, error = null, search }: { page: Linked
           ← Back to drive
         </a>
       )}
-      {doc ? (
+      {withdrawnReason ? (
+        <section className="withdrawn-card-page rounded-lg border border-border bg-card p-5 text-card-foreground">
+          <h1 className="m-0 text-lg font-semibold [overflow-wrap:anywhere]">{nonEmptyText(page?.title) || nonEmptyText(page?.id) || "Withdrawn card"}</h1>
+          <p className="withdrawn-reason mt-1.5 mb-0 text-sm text-muted-foreground [overflow-wrap:anywhere]">{withdrawnReason}</p>
+        </section>
+      ) : doc ? (
         <CcPageView doc={doc} mode="standalone" />
       ) : (
         <section className="rounded-lg border border-border bg-card p-5 text-card-foreground">
