@@ -6615,7 +6615,7 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                     # 4b. With live updates enabled and a second card waiting, losing first answer and Undo responses after real commit recovers with no double write, correct drive, and second card intact.
                     d2_wait_seq = h.submit_da("decide", h.a1, {"doc": second_doc})
                     d2_wait = f"dec-{d2_wait_seq}"
-                    page.goto(f"{h.origin}/#/drives/drive-1", wait_until="load")
+                    page.reload(wait_until="load")
                     page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
                     page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
                     page.locator(f".waiting-item[data-decision-id='{d2_wait}']").wait_for(state="visible", timeout=10000)
