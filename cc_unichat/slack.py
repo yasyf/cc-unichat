@@ -191,6 +191,12 @@ async def reacted(id: str, effect: Effect, state: State) -> Outcome:
     return "reacted", effect.data["ref"], {"emoji": effect.data["emoji"]}
 
 
+@executor("slack.reply")
+async def replied(id: str, effect: Effect, state: State) -> Outcome:
+    await cc_slack("reply", "--url", effect.data["ref"], "--text", effect.data["text"], "--request-key", effect.data["key"])
+    return "slack.replied", effect.data["ref"], {"key": effect.data["key"]}
+
+
 @executor("hear")
 async def hear(id: str, effect: Effect, state: State) -> Outcome:
     cs = sorted({*effect.data["channels"], *(c for r in changes.REPOS.values() for c in r.config.get("hear", ()))})

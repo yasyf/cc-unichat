@@ -6461,3 +6461,277 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
                 t.cancel()
         store.db.close()
 
+
+@pytest.mark.anyio
+async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real intake.subscriber + fake Unix transport.sock + fake Slack react/reply:
+    stays silent where OLD stays silent, prompts once with one line listing open drives where owner addresses ccu
+    outside drive channels, handles ambiguous/closed picks, survives restart/duplicates, routes original message once
+    to chosen drive without hijacking channel or auto-creating projects, and binds follow-ups in that thread."""
+    from cc_unichat import changes, intake, threads  # noqa: F401
+    from cc_unichat.model import OWNER, Ask, Lane, State
+
+    at = 1_800_000_000.0
+    db_path = tmp_path / "slack-pick.db"
+    st0 = log.DriveLog(db_path)
+    st0.persist(
+        "ask-alpha",
+        State(),
+        State(seq=1).put(
+            Lane(id="lane-alpha", wait=OWNER, channel="web/lane-alpha", title="Alpha"),
+            Ask(id="ask-alpha", wait=OWNER, words="Alpha root", source="web/ask-alpha", lane="lane-alpha", title="Alpha"),
+        ),
+        {},
+        full=True,
+    )
+    st0.persist(
+        "ask-beta",
+        State(),
+        State(seq=1).put(
+            Lane(id="lane-beta", wait=OWNER, channel="C_BETA", title="Beta"),
+            Ask(id="ask-beta", wait=OWNER, words="Beta root", source="C_BETA/1", lane="lane-beta", title="Beta"),
+        ),
+        {},
+        full=True,
+    )
+    st0.persist(
+        "ask-paused",
+        State(),
+        State(seq=1).put(
+            Lane(id="lane-paused", wait=OWNER, channel="C_PAUSED", title="Paused", paused="paused"),
+            Ask(id="ask-paused", wait=OWNER, words="Paused root", source="C_PAUSED/1", lane="lane-paused", title="Paused"),
+        ),
+        {},
+        full=True,
+    )
+    st0.persist(
+        "ask-closed",
+        State(),
+        State(seq=1).put(
+            Lane(id="lane-closed", wait=None, channel="C_CLOSED", title="Closed", stopped="done"),
+            Ask(id="ask-closed", wait=None, words="Closed root", source="C_CLOSED/1", lane="lane-closed", title="Closed", stopped="done"),
+        ),
+        {},
+        full=True,
+    )
+    st0.db.close()
+
+    monkeypatch.setitem(changes.REPOS, "org/repo", changes.Repo("org/repo", {"hear": ["C_HEAR"]}, tmp_path))
+
+    pending_frames: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    acked: list[str] = []
+    drop_conn = asyncio.Event()
+
+    async def slack_sock(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            if not await reader.readline():
+                return
+            writer.write(b'{"ok":true}\n')
+            await writer.drain()
+
+            async def reader_loop() -> None:
+                while raw := await reader.readline():
+                    acked.append(json.loads(raw)["ack"])
+
+            async def writer_loop() -> None:
+                while True:
+                    fr = await pending_frames.get()
+                    writer.write((json.dumps(fr) + "\n").encode())
+                    await writer.drain()
+
+            rt, wt, dt = asyncio.create_task(reader_loop()), asyncio.create_task(writer_loop()), asyncio.create_task(drop_conn.wait())
+            _, rest = await asyncio.wait({rt, wt, dt}, return_when=asyncio.FIRST_COMPLETED)
+            for t in rest:
+                t.cancel()
+            await asyncio.gather(*rest, return_exceptions=True)
+            drop_conn.clear()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    sock_path = tmp_path / "transport.sock"
+    srv = await asyncio.start_unix_server(slack_sock, sock_path)
+    reacts: list[tuple[str, str]] = []
+    replies: list[tuple[str, str, str]] = []
+
+    async def fake_react(_oid: str, eff: Effect, _st: State) -> tuple[str, str, dict[str, Any]]:
+        reacts.append((eff.data["ref"], eff.data["emoji"]))
+        return "reacted", eff.data["ref"], {"emoji": eff.data["emoji"]}
+
+    async def fake_reply(_oid: str, eff: Effect, _st: State) -> tuple[str, str, dict[str, Any]]:
+        replies.append((eff.data["ref"], eff.data["text"], eff.data["key"]))
+        return "slack.replied", eff.data["ref"], {"key": eff.data["key"]}
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def wait_for(pred: Any, limit: float = 10.0) -> None:
+        deadline = asyncio.get_running_loop().time() + limit
+        while not pred():
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+
+    async def close_dr(dr: Drives, st_db: log.DriveLog) -> None:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        tasks = [*(t for d in dr.daemons.values() for t in list(d.running)), *list(dr.tasks)]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        st_db.db.close()
+
+    dm_link = "https://acme.slack.com/archives/D0OWNER01/p1800000000000100"
+    mention_link = "https://acme.slack.com/archives/C_OTHER/p1800000000000200"
+    hear_link = "https://acme.slack.com/archives/C_HEAR/p1800000000000300"
+    f_person = {"id": "f-person", "kind": "message", "user": "U2", "channel": "D0OWNER01", "ts": "1800000000.000010", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000010", "text": "hi from someone else"}
+    f_foreign = {"id": "f-foreign", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000020", "thread_ts": "1700050997.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000020?thread_ts=1700050997.000100&cid=D0OWNER01", "text": "reply to foreign card"}
+    f_chatter = {"id": "f-chatter", "kind": "message", "user": "U1", "channel": "C_RANDOM", "ts": "1800000000.000030", "link": "https://acme.slack.com/archives/C_RANDOM/p1800000000000030", "text": "just chatting"}
+    f_dm = {"id": "f-dm-1", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000100", "link": dm_link, "text": "check billing latency"}
+    f_mention = {"id": "f-mention-1", "kind": "message", "user": "U1", "channel": "C_OTHER", "ts": "1800000000.000200", "link": mention_link, "text": "<@U0BOT01> start a new project for billing"}
+    f_hear = {"id": "f-hear-1", "kind": "message", "user": "U1", "channel": "C_HEAR", "ts": "1800000000.000300", "link": hear_link, "text": "deploy status?"}
+    f_pick_closed = {"id": "f-pick-closed", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000110", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000110?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "lane-paused"}
+    f_pick_ambig = {"id": "f-pick-ambig", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000120", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000120?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "alpha or beta"}
+    f_pick_bad = {"id": "f-pick-bad", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000130", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000130?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "99"}
+    f_pick_ok = {"id": "f-pick-ok", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000140", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000140?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "1"}
+    f_pick_mention = {"id": "f-pick-mention", "kind": "message", "user": "U1", "channel": "C_OTHER", "ts": "1800000000.000210", "thread_ts": "1800000000.000200", "link": "https://acme.slack.com/archives/C_OTHER/p1800000000000210?thread_ts=1800000000.000200&cid=C_OTHER", "text": "beta"}
+    f_dm_follow = {"id": "f-dm-follow", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000150", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000150?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "also check EU latency"}
+
+    def make_execs() -> dict[str, Any]:
+        return dict.fromkeys(("hear", "cci.reads", "publish", "judge", "title", "status", "run.start", "operator.tell"), noop) | {
+            "react": fake_react,
+            "slack.reply": fake_reply,
+        }
+
+    try:
+        # Phase 1: Silent cases stay silent; DM, @mention, and repo-hear channel prompt once; closed/ambiguous/bad picks refuse safely.
+        st1 = log.DriveLog(db_path)
+        ex1 = make_execs()
+        dr1 = Drives(st1, ex1, now=lambda: at + 1.0, fault_mailbox="")
+        ex1["subscribe"] = intake.subscriber(dr1, "U1", sock_path)
+        try:
+            dr1.started()
+            dr1.resume()
+            dr1.daemons["ask-alpha"].submit("transport.start", intake.TRANSPORT, {})
+            for fr in (f_person, f_foreign, f_chatter, f_dm, f_mention, f_hear, f_pick_closed, f_pick_ambig, f_pick_bad):
+                pending_frames.put_nowait(fr)
+            await wait_for(lambda: len(replies) == 6 and len(reacts) == 3 and "f-pick-bad" in acked)
+            assert "f-person" in acked and "f-foreign" in acked and "f-chatter" not in acked
+            assert {r[0] for r in reacts} == {dm_link, mention_link, hear_link}
+            assert all(emoji == "eyes" for _, emoji in reacts)
+            init_replies = {ref: txt for ref, txt, key in replies if not key.startswith("pick-err-")}
+            assert set(init_replies) == {dm_link, mention_link, hear_link}
+            for txt in init_replies.values():
+                assert "\n" not in txt and "lane-alpha (Alpha)" in txt and "lane-beta (Beta)" in txt
+                assert "lane-paused" not in txt and "lane-closed" not in txt
+            err_txts = [txt for _, txt, key in replies if key.startswith("pick-err-")]
+            assert len(err_txts) == 3 and all("\n" not in t for t in err_txts)
+            assert any("closed or paused" in t for t in err_txts)
+            assert any("Ambiguous" in t for t in err_txts)
+            assert any("Couldn't match" in t for t in err_txts)
+            assert set(dr1.daemons) == {"ask-alpha", "ask-beta", "ask-paused", "ask-closed"}
+            assert all(len(list(d.state.of(Ask))) == 1 for d in dr1.daemons.values())
+        finally:
+            await close_dr(dr1, st1)
+
+        # Phase 2: Restart + redeliver all Phase-1 picker frames (ZERO duplicate reacts/replies!), then pick open drives!
+        reacts_before, replies_before = len(reacts), len(replies)
+        st2 = log.DriveLog(db_path)
+        ex2 = make_execs()
+        dr2 = Drives(st2, ex2, now=lambda: at + 10.0, fault_mailbox="")
+        ex2["subscribe"] = intake.subscriber(dr2, "U1", sock_path)
+        try:
+            dr2.started()
+            dr2.resume()
+            # Ensure shared transport connects on restart even if ask-alpha's outbox row wasn't left pending.
+            if dr2.daemons["ask-alpha"].state.subjects.get(intake.TRANSPORT) is None:
+                dr2.daemons["ask-alpha"].submit("transport.start", intake.TRANSPORT, {})
+            acked.clear()
+            for fr in (f_dm, f_mention, f_pick_closed, f_pick_ambig, f_pick_bad):
+                pending_frames.put_nowait(fr)
+            await wait_for(lambda: set(acked) >= {"f-dm-1", "f-mention-1", "f-pick-closed", "f-pick-ambig", "f-pick-bad"})
+            await asyncio.sleep(0.05)
+            assert len(reacts) == reacts_before and len(replies) == replies_before
+            pending_frames.put_nowait(f_pick_ok)
+            pending_frames.put_nowait(f_pick_mention)
+            await wait_for(
+                lambda: any(a.words == "check billing latency" for a in dr2.daemons["ask-alpha"].state.of(Ask))
+                and any(a.words == "<@U0BOT01> start a new project for billing" for a in dr2.daemons["ask-beta"].state.of(Ask))
+            )
+            alpha_asks = list(dr2.daemons["ask-alpha"].state.of(Ask))
+            beta_asks = list(dr2.daemons["ask-beta"].state.of(Ask))
+            assert [(a.words, a.source, a.lane) for a in alpha_asks if a.id != "ask-alpha"] == [
+                ("check billing latency", dm_link, "lane-alpha")
+            ]
+            assert [(a.words, a.source, a.lane) for a in beta_asks if a.id != "ask-beta"] == [
+                ("<@U0BOT01> start a new project for billing", mention_link, "lane-beta")
+            ]
+            assert dr2.daemons["ask-alpha"].state["lane-alpha"].channel == "web/lane-alpha"
+            assert set(dr2.daemons) == {"ask-alpha", "ask-beta", "ask-paused", "ask-closed"}
+            assert len(list(dr2.daemons["ask-paused"].state.of(Ask))) == 1
+            assert len(list(dr2.daemons["ask-closed"].state.of(Ask))) == 1
+        finally:
+            await close_dr(dr2, st2)
+
+        # Phase 3: Second restart + redelivery of original DM & pick reply (no duplicate Ask, "1" never leaks!) +
+        # new follow-up in the same DM thread routes straight to ask-alpha with NO picker prompt and ZERO cross-drive delivery!
+        replies_p2 = len(replies)
+        st3 = log.DriveLog(db_path)
+        ex3 = make_execs()
+        dr3 = Drives(st3, ex3, now=lambda: at + 20.0, fault_mailbox="")
+        ex3["subscribe"] = intake.subscriber(dr3, "U1", sock_path)
+        try:
+            dr3.started()
+            dr3.resume()
+            acked.clear()
+            for fr in (f_dm, f_pick_ok, f_dm_follow):
+                pending_frames.put_nowait(fr)
+            await wait_for(lambda: any(a.words == "also check EU latency" for a in dr3.daemons["ask-alpha"].state.of(Ask)))
+            assert len(replies) == replies_p2
+            alpha_words = [a.words for a in dr3.daemons["ask-alpha"].state.of(Ask)]
+            assert alpha_words.count("check billing latency") == 1
+            assert alpha_words.count("also check EU latency") == 1
+            assert "1" not in alpha_words
+            assert all(a.words != "also check EU latency" for a in dr3.daemons["ask-beta"].state.of(Ask))
+        finally:
+            await close_dr(dr3, st3)
+
+        # Phase 4: No open drives -> DM gets react + single-line "No open drives" reply, ZERO automatic new project!
+        empty_db = tmp_path / "no-open.db"
+        st_e0 = log.DriveLog(empty_db)
+        st_e0.persist(
+            "ask-done",
+            State(),
+            State(seq=1).put(
+                Lane(id="lane-done", wait=None, channel="C_DONE", stopped="done"),
+                Ask(id="ask-done", wait=None, words="Done", source="C_DONE/1", lane="lane-done", stopped="done"),
+                intake.Transport(id=intake.TRANSPORT, wait=None, attempt=1, up=at),
+            ),
+            {},
+            full=True,
+        )
+        st_e0.db.close()
+        st_e = log.DriveLog(empty_db)
+        ex_e = make_execs()
+        dr_e = Drives(st_e, ex_e, now=lambda: at + 30.0, fault_mailbox="")
+        ex_e["subscribe"] = intake.subscriber(dr_e, "U1", sock_path)
+        try:
+            dr_e.started()
+            dr_e.resume()
+            before_r = len(replies)
+            f_no_open = {"id": "f-no-open", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000900", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000900", "text": "start a new project"}
+            assert dr_e.route_event("owner.said", f_no_open["link"], {"frame": f_no_open["id"], "user": "U1", "channel": "D0OWNER01", "text": f_no_open["text"]})
+            await wait_for(lambda: len(replies) == before_r + 1)
+            assert "No open drives" in replies[-1][1] and "\n" not in replies[-1][1]
+            assert set(dr_e.daemons) == {"ask-done"}
+        finally:
+            await close_dr(dr_e, st_e)
+    finally:
+        drop_conn.set()
+        srv.close()
+        await srv.wait_closed()
+

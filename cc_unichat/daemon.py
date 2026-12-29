@@ -34,6 +34,14 @@ MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling",
 RETIRED = ("canvas", "rewrite")
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 ARCHIVE_CH = re.compile(r"/archives/([A-Za-z0-9_-]+)/")
+ADDRESSED = re.compile(r"<@[UW][A-Z0-9]+>|(?i)(?:^|[\s,:(])@?ccu\b|(?i)^\s*@?claude\b")
+NUM_PICK = re.compile(r"^#?(\d+)\s*[.)]?$")
+
+
+def _pick_prompt(options: Sequence[Mapping[str, Any]], prefix: str = "Which drive? Reply with a number or name: ") -> str:
+    if not options:
+        return "No open drives right now — open a drive first (no new project is created automatically)."
+    return prefix + " · ".join(f"{i}) {o['label']}" for i, o in enumerate(options, 1))
 
 
 def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any]]:
@@ -1093,7 +1101,7 @@ class Drives:
             store.fault_mailbox = fault_mailbox
         self._budget_config = dict(budget_config) if budget_config is not None else None
         self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
-        self.tasks, self._unclaimed_busy = set[asyncio.Task[Any]](), set[str]()
+        self.tasks, self._unclaimed_busy, self._pick_busy = set[asyncio.Task[Any]](), set[str](), set[str]()
         self.reader: Any = None
         [self.open(d) for d in store.drives()]
 
@@ -1162,7 +1170,9 @@ class Drives:
             ref = data.get("ref") if isinstance(data.get("ref"), str) and data.get("ref") else subject
             m = ARCHIVE_CH.search(ref) if isinstance(ref, str) else None
             ch = m.group(1) if m else ""
+        thread = data.get("thread") if isinstance(data.get("thread"), str) and data.get("thread") else ""
         from .intake import source
+        from .threads import bound
 
         return [
             dr
@@ -1170,7 +1180,176 @@ class Drives:
             if subject in dm.state.subjects
             or (ch and any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", "")))
             or (isinstance(subject, str) and source(dm.state, subject) is not None)
+            or (ch and thread and bound(dm.state, ch, thread) is not None)
         ]
+
+    def _drive_options(self) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        opened, closed = list[dict[str, str]](), list[dict[str, str]]()
+        for dr, dm in sorted(self.daemons.items()):
+            root = dm.state.subjects.get(dr)
+            lanes = sorted((dm.state[lid] for lid in dm.state.linked("lane", "")), key=lambda x: x.id)
+            open_lanes = [ln for ln in lanes if ln.stopped is None and ln.paused is None]
+            primary = dm.state.subjects.get(root.lane) if isinstance(root, Ask) and root.lane else None
+            ln = primary if isinstance(primary, Lane) and primary.stopped is None and primary.paused is None else (open_lanes[0] if open_lanes else (primary if isinstance(primary, Lane) else (lanes[0] if lanes else None)))
+            lane_id = ln.id if ln is not None else dr
+            raw_name = (ln.title if ln and ln.title else (root.title if isinstance(root, Ask) and root.title else "")) or ""
+            name = " ".join(raw_name.split())[:40]
+            label = f"{lane_id} ({name})" if name and name.casefold() != lane_id.casefold() else lane_id
+            asks = [a for a in dm.state.of(Ask) if not a.deleted]
+            is_open = not self.store.inert(dr) and not self.store.paused(dr) and bool(open_lanes) and (any(a.open for a in asks) if asks else True)
+            (opened if is_open else closed).append({"drive": dr, "lane": lane_id, "name": name, "label": label})
+        for dr in self.store.inert_drives():
+            if dr not in self.daemons:
+                closed.append({"drive": dr, "lane": dr, "name": "", "label": dr})
+        return opened, closed
+
+    @staticmethod
+    def _addressed_to_ccu(channel: str, text: str, data: Mapping[str, Any]) -> bool:
+        if channel.startswith("D") or data.get("mentioned") or ADDRESSED.search(text or ""):
+            return True
+        return any(channel in r.config.get("hear", ()) for r in changes.REPOS.values())
+
+    @staticmethod
+    def _match_pick(
+        text: str, saved_opts: Sequence[Mapping[str, Any]], open_opts: Sequence[Mapping[str, Any]], closed_opts: Sequence[Mapping[str, Any]]
+    ) -> tuple[str, dict[str, Any] | None]:
+        raw = re.sub(r"^\s*<@[UW][A-Z0-9]+>[,:\s]*", "", text or "").strip()
+        norm = raw.strip(" \t\r\n.,:;!?#()[]").casefold()
+        if not norm:
+            return "unrecognized", None
+        open_by_dr = {o["drive"]: dict(o) for o in open_opts}
+        if m := NUM_PICK.fullmatch(raw):
+            idx = int(m[1])
+            if 1 <= idx <= len(saved_opts):
+                chosen = dict(saved_opts[idx - 1])
+                return ("ok", open_by_dr[chosen["drive"]]) if chosen["drive"] in open_by_dr else ("closed", chosen)
+            return "unrecognized", None
+        for pool, check_open in ((saved_opts, True), (open_opts, True), (closed_opts, False)):
+            exact = [dict(o) for o in pool if norm in {v.casefold() for v in (o["drive"], o["lane"], o["name"], o["label"]) if v}]
+            if len(exact) == 1:
+                if not check_open:
+                    return "closed", exact[0]
+                return ("ok", open_by_dr[exact[0]["drive"]]) if exact[0]["drive"] in open_by_dr else ("closed", exact[0])
+            if len(exact) > 1:
+                return "ambiguous", None
+        fuzzy: list[dict[str, Any]] = []
+        for o in saved_opts or open_opts:
+            terms = {v.casefold() for v in (o["drive"], o["lane"], o["name"], o["lane"].removeprefix("lane-")) if v and len(v) >= 2}
+            if any(
+                norm == t
+                or re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", norm)
+                or (len(norm) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])", t))
+                for t in terms
+            ):
+                fuzzy.append(dict(o))
+        if len(fuzzy) == 1:
+            return ("ok", open_by_dr[fuzzy[0]["drive"]]) if fuzzy[0]["drive"] in open_by_dr else ("closed", fuzzy[0])
+        return ("ambiguous", None) if len(fuzzy) > 1 else ("unrecognized", None)
+
+    def _deliver_slack_picks(self) -> None:
+        if "react" not in self.executors and "slack.reply" not in self.executors:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for pick in self.store.pending_slack_picks():
+            tkey = pick["thread"]
+            if tkey in self._pick_busy:
+                continue
+            self._pick_busy.add(tkey)
+
+            async def run_one(thread_key: str = tkey) -> None:
+                try:
+                    while (cur := self.store.get_slack_pick(thread_key)) is not None:
+                        did = False
+                        if not cur["reacted"] and "react" in self.executors:
+                            await self.executors["react"](
+                                f"pick-react-{cur['frame']}", Effect("react", {"ref": cur["subject"], "emoji": "eyes"}), State()
+                            )
+                            self.store.update_slack_pick(thread_key, reacted=True)
+                            did = True
+                        if not cur["replied"] and "slack.reply" in self.executors:
+                            await self.executors["slack.reply"](
+                                f"pick-reply-{cur['frame']}",
+                                Effect("slack.reply", {"ref": cur["subject"], "text": _pick_prompt(cur["options"]), "key": f"pick-{cur['frame']}"}),
+                                State(),
+                            )
+                            self.store.update_slack_pick(thread_key, replied=True)
+                            did = True
+                        cur = self.store.get_slack_pick(thread_key)
+                        if cur is None or "slack.reply" not in self.executors:
+                            break
+                        seen = dict(cur["seen"])
+                        for rfid, entry in list(seen.items()):
+                            if entry.get("replied", True):
+                                continue
+                            await self.executors["slack.reply"](
+                                f"pick-err-{rfid}",
+                                Effect("slack.reply", {"ref": entry["ref"], "text": entry["text"], "key": f"pick-err-{rfid}"}),
+                                State(),
+                            )
+                            seen[rfid] = {**entry, "replied": True}
+                            self.store.update_slack_pick(thread_key, seen=seen)
+                            did = True
+                        if not did:
+                            break
+                finally:
+                    self._pick_busy.discard(thread_key)
+
+            task = asyncio.create_task(run_one(), name=f"slack_pick:{tkey}")
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    def _submit_to_drive(self, dr: str, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        dm = self.daemons[dr]
+        fid = data.get("frame") if isinstance(data.get("frame"), str) else ""
+        if self.store.paused(dr) or not dm.ready:
+            if not (fid and f"heard:{fid}" in dm.state.subjects):
+                dm.log.enqueue(kind, subject, data)
+            return
+        dm.submit(kind, subject, data)
+
+    def _handle_pick_root(self, fid: str, subject: str, ch: str, data: Mapping[str, Any]) -> bool:
+        tkey = reduce.permalink(subject, True) or subject
+        open_opts, _ = self._drive_options()
+        self.store.save_slack_pick(tkey, fid, subject, ch, data, open_opts, self.now())
+        self._deliver_slack_picks()
+        return True
+
+    def _handle_pick_reply(self, pick: dict[str, Any], fid: str, subject: str, data: Mapping[str, Any]) -> bool:
+        tkey = pick["thread"]
+        if (routed := pick["routed_drive"]) is not None:
+            if routed in self.daemons and not self.store.inert(routed) and not self.store.paused(routed):
+                self._submit_to_drive(routed, "owner.said", subject, data)
+                return True
+            seen = dict(pick["seen"])
+            seen[fid] = {"ref": subject, "text": f"{routed} is closed or paused.", "replied": False}
+            self.store.update_slack_pick(tkey, seen=seen)
+            self._deliver_slack_picks()
+            return True
+        open_opts, closed_opts = self._drive_options()
+        status, chosen = self._match_pick(str(data.get("text") or ""), pick["options"], open_opts, closed_opts)
+        seen = dict(pick["seen"])
+        if status == "ok" and chosen is not None and chosen["drive"] in self.daemons:
+            dr = chosen["drive"]
+            seen[fid] = {"replied": True, "drive": dr}
+            self.store.update_slack_pick(tkey, routed_drive=dr, seen=seen)
+            orig_data = dict(pick["data"]) | {"lane": chosen["lane"], "picked": True}
+            self._submit_to_drive(dr, "owner.said", pick["subject"], orig_data)
+            return True
+        if status == "closed" and chosen is not None:
+            msg = (
+                _pick_prompt(open_opts, f"{chosen['label']} is closed or paused. Reply with an open drive: ")
+                if open_opts
+                else f"{chosen['label']} is closed or paused, and no open drives remain."
+            )
+            self.store.update_slack_pick(tkey, options=open_opts, seen=seen | {fid: {"ref": subject, "text": msg, "replied": False}})
+        else:
+            prefix = "Ambiguous — reply with one open drive: " if status == "ambiguous" else "Couldn't match one open drive — reply with a number or name: "
+            self.store.update_slack_pick(tkey, options=open_opts, seen=seen | {fid: {"ref": subject, "text": _pick_prompt(open_opts, prefix), "replied": False}})
+        self._deliver_slack_picks()
+        return True
 
     def _deliver_unclaimed(self) -> None:
         mailbox = self._fault_mailbox()
@@ -1214,22 +1393,30 @@ class Drives:
             task.add_done_callback(self.tasks.discard)
 
     def route_event(self, kind: str, subject: str, data: Mapping[str, Any]) -> bool:
-        owners = self._frame_owners(kind, subject, data)
-        if len(owners) == 1:
-            dr = owners[0]
-            dm = self.daemons[dr]
-            fid = data.get("frame") if isinstance(data.get("frame"), str) else ""
-            if self.store.paused(dr) or not dm.ready:
-                if not (fid and f"heard:{fid}" in dm.state.subjects):
-                    dm.log.enqueue(kind, subject, data)
-                return True
-            dm.submit(kind, subject, data)
-            return True
         fid = (
             data["frame"]
             if isinstance(data.get("frame"), str) and data["frame"]
             else f"{kind}:{subject}:{hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]}"
         )
+        if self.store.find_slack_pick_by_frame(fid) is not None:
+            self._deliver_slack_picks()
+            return True
+        owners = self._frame_owners(kind, subject, data)
+        if len(owners) == 1:
+            self._submit_to_drive(owners[0], kind, subject, data)
+            return True
+        if not owners and kind == "person.said":
+            return True
+        if not owners and kind == "owner.said":
+            ch = data.get("channel") if isinstance(data.get("channel"), str) else ""
+            thread = data.get("thread") if isinstance(data.get("thread"), str) and data.get("thread") else ""
+            if thread:
+                tkey = f"{ch}/{thread.replace('.', '')}" if ch else thread
+                if (pick := self.store.get_slack_pick(tkey)) is not None:
+                    return self._handle_pick_reply(pick, fid, subject, data)
+                return True
+            if ch and self._addressed_to_ccu(ch, str(data.get("text") or ""), data):
+                return self._handle_pick_root(fid, subject, ch, data)
         self.store.save_unclaimed(fid, kind, subject, data, self.now())
         if not self._fault_mailbox():
             return False
@@ -1469,6 +1656,7 @@ class Drives:
         if self.store.has_deliveries():
             self.wake_inbox()
         self._deliver_unclaimed()
+        self._deliver_slack_picks()
 
     async def listen(self, socket: Path) -> asyncio.Server:
         socket.unlink(missing_ok=True)

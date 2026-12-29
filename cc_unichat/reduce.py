@@ -744,7 +744,7 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     up_f = {"parent": up.id, "context": up.context, "indexed": up.indexed} if up else {}
     ch, rk = up.channel if up else model.dashboard(lane_id), data.get("rank", up.rank if up else 2)
     lane = state.subjects.get(lane_id) or Lane(id=lane_id, wait=OWNER, channel=ch, rank=rk, **up_f)
-    if data.get("channel") and lane.channel.startswith(WEB):
+    if data.get("channel") and not data.get("picked") and lane.channel.startswith(WEB):
         lane = replace(lane, channel=data["channel"])
     ask = replace(ask, project=data.get("project"), priorities=tuple(data.get("priorities", ())))
     if lane.stopped is not None:

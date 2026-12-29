@@ -135,6 +135,9 @@ create table if not exists heard (drive text not null check (drive != ''), frame
     primary key (drive, frame)) without rowid;
 create table if not exists unclaimed (frame text primary key, kind text not null, subject text not null,
     data text not null, at real not null, sent integer not null default 0) without rowid;
+create table if not exists slack_picks (thread text primary key, frame text not null unique, subject text not null,
+    channel text not null, data text not null, options text not null, reacted integer not null default 0,
+    replied integer not null default 0, routed_drive text, seen text not null default '{{}}', at real not null) without rowid;
 create table if not exists refs (drive text not null check (drive != ''), subject text not null,
     kind text not null, target text not null, primary key (drive, subject, kind, target));
 create index if not exists refs_target on refs (kind, target, drive);
@@ -157,7 +160,7 @@ DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update 
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
 DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
-FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
+FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "slack_picks", "refs", "carried", "task_agg", "task_ask", "task_progress")
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
 ARCHIVE_REF = "archive"
@@ -1516,6 +1519,83 @@ class DriveLog:
     def mark_unclaimed_sent(self, frame: str) -> None:
         with self._tx():
             self.db.execute("update unclaimed set sent = 1 where frame = ?", (frame,))
+
+    @staticmethod
+    def _pick_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "thread": row[0], "frame": row[1], "subject": row[2], "channel": row[3],
+            "data": json.loads(row[4]), "options": json.loads(row[5]),
+            "reacted": bool(row[6]), "replied": bool(row[7]),
+            "routed_drive": row[8], "seen": json.loads(row[9]), "at": row[10],
+        }
+
+    def get_slack_pick(self, thread: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "select thread, frame, subject, channel, data, options, reacted, replied, routed_drive, seen, at from slack_picks where thread = ?",
+            (thread,),
+        ).fetchone()
+        return self._pick_row(row) if row is not None else None
+
+    def find_slack_pick_by_frame(self, frame: str) -> dict[str, Any] | None:
+        if not frame:
+            return None
+        rows = self.db.execute(
+            "select thread, frame, subject, channel, data, options, reacted, replied, routed_drive, seen, at from slack_picks where frame = ? or instr(seen, ?) > 0",
+            (frame, json.dumps(frame)),
+        ).fetchall()
+        for r in rows:
+            p = self._pick_row(r)
+            if p["frame"] == frame or frame in p["seen"]:
+                return p
+        return None
+
+    def save_slack_pick(
+        self, thread: str, frame: str, subject: str, channel: str,
+        data: Mapping[str, Any], options: Sequence[Mapping[str, Any]], at: float,
+    ) -> bool:
+        with self._tx():
+            return bool(
+                self.db.execute(
+                    "insert or ignore into slack_picks (thread, frame, subject, channel, data, options, at) values (?, ?, ?, ?, ?, ?, ?)",
+                    (thread, frame, subject, channel, json.dumps(data), json.dumps(list(options)), at),
+                ).rowcount
+            )
+
+    def update_slack_pick(
+        self, thread: str, *, reacted: bool | None = None, replied: bool | None = None,
+        routed_drive: str | None = None, options: Sequence[Mapping[str, Any]] | None = None,
+        seen: Mapping[str, Any] | None = None,
+    ) -> None:
+        sets, vals = [], []
+        if reacted is not None:
+            sets.append("reacted = ?")
+            vals.append(int(reacted))
+        if replied is not None:
+            sets.append("replied = ?")
+            vals.append(int(replied))
+        if routed_drive is not None:
+            sets.append("routed_drive = ?")
+            vals.append(routed_drive)
+        if options is not None:
+            sets.append("options = ?")
+            vals.append(json.dumps(list(options)))
+        if seen is not None:
+            sets.append("seen = ?")
+            vals.append(json.dumps(dict(seen)))
+        if sets:
+            with self._tx():
+                self.db.execute(f"update slack_picks set {', '.join(sets)} where thread = ?", (*vals, thread))
+
+    def pending_slack_picks(self) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "select thread, frame, subject, channel, data, options, reacted, replied, routed_drive, seen, at from slack_picks order by at, thread"
+        ).fetchall()
+        out = []
+        for r in rows:
+            p = self._pick_row(r)
+            if not p["reacted"] or not p["replied"] or any(not v.get("replied", True) for v in p["seen"].values()):
+                out.append(p)
+        return out
 
     def __getattr__(self, name: str) -> Any:
         if name in (

@@ -50,7 +50,12 @@ def said(state: State, event: Event) -> Result:
         return state, []
     state, effects = core_said(state, event)
     ask = state.subjects.get(f"ask-{event.seq}")
-    if found is None or ask is None:
+    if ask is None:
+        return state, effects
+    if found is None:
+        if (picked := event.data.get("lane")) and isinstance(state.subjects.get(picked), Lane):
+            state, more = route(state, placed(event, None), ask, picked)
+            return state, [*(e for e in effects if e.kind != "judge"), *more]
         return state, effects
     lane, by, card = found
     if card is not None:
