@@ -147,6 +147,7 @@ class Ask(Subject):
     operator: str | None = None
     operator_session: str | None = None
     mail_cursor: int = 0
+    mail_anchored: bool = False
 
     def edges(self) -> set[tuple[str, str]]:
         out = title_edges(self, None if self.title_digest == doc.MANUAL else self.words or None)

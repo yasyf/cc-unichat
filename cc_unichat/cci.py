@@ -61,13 +61,21 @@ def _seen(state: State, stream_id: str, seq_n: int) -> bool:
     return isinstance(fl := state.subjects.get(stream_id), Follower) and seq_n <= fl.cursor
 
 
-def _emit(daemon: Daemon, stream_id: str, seq_n: int | None, rows: list[tuple[str, str, Mapping[str, Any]]]) -> None:
+def _emit(
+    daemon: Daemon,
+    stream_id: str,
+    seq_n: int | None,
+    rows: list[tuple[str, str, Mapping[str, Any]]],
+    *,
+    advance_empty: bool = False,
+) -> None:
+    if not rows:
+        if seq_n is not None and advance_empty:
+            daemon.submit("cci.record", stream_id, {"seq": seq_n})
+        return
     if seq_n is None:
         for kind, sub, data in rows:
             daemon.submit(kind, sub, data)
-        return
-    if not rows:
-        daemon.submit("cci.record", stream_id, {"seq": seq_n})
         return
     k, s, d = rows[-1]
     tagged = [*rows[:-1], (k, s, dict(d) | {"_cci": [stream_id, seq_n]})]
@@ -119,19 +127,19 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         seq_n = _record_seq(record)
         if seq_n is not None and _seen(daemon.state, "cci:trunk", seq_n):
             return
-        name, _, num = record["refs"]["prs"][0].partition("#")
-        rows = [
-            ("change.landing", change.id, {"head": change.queued, "error": record["text"]})
-            for change in named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []})
-            if change.queued
-        ]
-        _emit(daemon, "cci:trunk", seq_n, rows)
+        if not (prs := (record.get("refs") or {}).get("prs") or ()):
+            return
+        name, _, num = prs[0].partition("#")
+        matched = named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []})
+        rows = [("change.landing", c.id, {"head": c.queued, "error": record["text"]}) for c in matched if c.queued]
+        _emit(daemon, "cci:trunk", seq_n, rows, advance_empty=bool(matched))
     elif record.get("drive") == "github" or "topic" in record:
         seq_n = _record_seq(record)
         if seq_n is not None and _seen(daemon.state, "cci:github", seq_n):
             return
-        found = github(record)
-        rows = deliveries(daemon.state, *found, isolated=bool(getattr(daemon, "drive", ""))) if found is not None else []
+        if (found := github(record)) is None:
+            return
+        rows = deliveries(daemon.state, *found, isolated=bool(getattr(daemon, "drive", "")))
         _emit(daemon, "cci:github", seq_n, rows)
 
 

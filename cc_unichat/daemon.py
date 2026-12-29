@@ -541,21 +541,24 @@ class Daemon:
             self.append("host.woke", "host", {}, None, None)
         self.drift = drift
 
-    def submit_batch(self, rows: Sequence[Row], *, cci_cursor: tuple[str, int] | None = None) -> State:
-        if not self.ready:
-            raise RuntimeError(STARTING)
-        self.drain()
+    def _commit(self, write: Callable[[State, float], tuple[State, list[tuple[str, Effect]], list[Event]]]) -> State:
         was_paused = self._is_paused()
         if not was_paused:
             self.wake()
         before, at = self.state, self.now()
         slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
         try:
-            self.state, outbox, evs = self.log.append_batch(before, at, rows, cci_cursor=cci_cursor)
+            self.state, outbox, evs = write(before, at)
         finally:
             if slot_tok is not None:
                 hosts.SLOT_COUNTS.reset(slot_tok)
         return self._finish_append(before, was_paused, at, outbox, evs) if evs else self.state
+
+    def submit_batch(self, rows: Sequence[Row], *, cci_cursor: tuple[str, int] | None = None) -> State:
+        if not self.ready:
+            raise RuntimeError(STARTING)
+        self.drain()
+        return self._commit(lambda before, at: self.log.append_batch(before, at, rows, cci_cursor=cci_cursor))
 
     def append(
         self,
@@ -567,24 +570,19 @@ class Daemon:
         *,
         build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> State:
-        was_paused = self._is_paused()
-        if not was_paused:
-            self.wake()
-        before, at, ev_data = self.state, self.now(), data
-        slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
-        try:
+        def write(before: State, at: float) -> tuple[State, list[tuple[str, Effect]], list[Event]]:
+            ev_data = data
             if build is not None:
                 def _capture(seq: int) -> Mapping[str, Any]:
                     nonlocal ev_data
                     ev_data = build(seq)
                     return ev_data
-                self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued, build=_capture)
+                after, outbox = self.log.append(before, at, kind, subject, data, done, queued, build=_capture)
             else:
-                self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
-        finally:
-            if slot_tok is not None:
-                hosts.SLOT_COUNTS.reset(slot_tok)
-        return self._finish_append(before, was_paused, at, outbox, [Event(self.state.seq, at, kind, subject, ev_data)])
+                after, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+            return after, outbox, [Event(after.seq, at, kind, subject, ev_data)]
+
+        return self._commit(write)
 
     def _finish_append(
         self, before: State, was_paused: bool, at: float, outbox: list[tuple[str, Effect]], evs: list[Event]

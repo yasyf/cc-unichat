@@ -219,15 +219,20 @@ def advance_follower(state: State, sid: str, seq: int) -> State | None:
 CCI_CURSOR.append(advance_follower)
 
 
+def _follower_init(active: dict[str, Ask], sid: str) -> Follower:
+    ask = active.get(sid)
+    cur = ask.mail_cursor if ask is not None else 0
+    return Follower(id=sid, wait=None, cursor=cur, anchored=cur > 0 or bool(ask and ask.mail_anchored))
+
+
 @on("cci.start")
 @on("transport.start")
 def start(state: State, event: Event) -> Result:
-    id, cls = (TRANSPORT, Transport) if event.kind == "transport.start" else (event.subject, Follower)
+    id = TRANSPORT if event.kind == "transport.start" else event.subject
     if id in state.subjects:
         return state, []
-    cur = active_drives(state)[id].mail_cursor if event.kind == "cci.start" and id in active_drives(state) else 0
-    extra = {"cursor": cur, "anchored": True} if cur else {}
-    return connecting(state, event, cls(id=id, wait=None, **extra))
+    sub = Transport(id=id, wait=None) if event.kind == "transport.start" else _follower_init(active_drives(state), id)
+    return connecting(state, event, sub)
 
 
 @on("cci.up")
@@ -245,8 +250,8 @@ def moved(state: State, event: Event) -> Result:
             drive = active_drives(state).get(event.subject)
             pos = max(was.cursor, drive.mail_cursor if drive is not None else 0, cur)
             extra |= {"cursor": pos, "anchored": True}
-            if drive is not None and drive.mail_cursor < pos:
-                puts.append(replace(drive, mail_cursor=pos))
+            if drive is not None and (drive.mail_cursor < pos or not drive.mail_anchored):
+                puts.append(replace(drive, mail_cursor=pos, mail_anchored=True))
         return state.put(replace(was, wait=None, up=event.at, **extra), *puts), []
     tries = 0 if was.up is not None and event.at - was.up >= HEALTHY else was.tries
     wait = Wait(deadline=event.at + min(60.0, 2.0 ** min(tries, 6)))
@@ -287,9 +292,13 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
         if not (a := after[i]).open
     }
     for sid in stale:
-        if isinstance(fl := after.subjects.get(sid), Follower) and (a := by_mail[sid]).mail_cursor < fl.cursor:
+        if isinstance(fl := after.subjects.get(sid), Follower) and (
+            (a := by_mail[sid]).mail_cursor < fl.cursor or ((fl.anchored or fl.cursor > 0) and not a.mail_anchored)
+        ):
             cur = saves.get(a.id, a)
-            saves[a.id] = replace(cur, mail_cursor=max(cur.mail_cursor, fl.cursor))
+            saves[a.id] = replace(
+                cur, mail_cursor=max(cur.mail_cursor, fl.cursor), mail_anchored=cur.mail_anchored or fl.anchored or fl.cursor > 0
+            )
     after = after.put(*saves.values()) if saves else after
     after = after.drop(*stale) if stale else after
     if not up:
@@ -299,8 +308,7 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
     if not (arrived or missing or stale or now != mailboxes(before)):
         return after, effects
     for stream in missing:
-        cur = active[stream].mail_cursor if stream in active else 0
-        after, more = connecting(after, event, Follower(id=stream, wait=None, cursor=cur, anchored=cur > 0))
+        after, more = connecting(after, event, _follower_init(active, stream))
         effects = [*effects, *more]
     return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
@@ -339,7 +347,7 @@ def cci_record(state: State, event: Event) -> Result:
         if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
             return state, []
         stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, cursor=rec_seq, anchored=True)
-        state = state.put(stream, replace(drive, mail_cursor=rec_seq))
+        state = state.put(stream, replace(drive, mail_cursor=rec_seq, mail_anchored=True))
     for target in targets:
         if target == drive.lane:
             state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)
