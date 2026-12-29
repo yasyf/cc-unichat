@@ -17,7 +17,7 @@ import tomllib
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
@@ -977,6 +977,7 @@ async def pi_rpc(
     boot: bool = False,
     stopped: Callable[[], str | None] | None = None,
     box: tuple[str, str] | None = None,
+    wake: Callable[[], Awaitable[None]] | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
     fifo, loop = out_file.with_suffix(".in"), asyncio.get_running_loop()
@@ -1006,7 +1007,7 @@ async def pi_rpc(
         step = min(step * 1.5, 0.05)
     if not out_file.is_file():
         return fail(pi.err_tail(out_file, f"{command} failed"))
-    with out_file.open("rb") as spool, watched(spool) as wake:
+    with out_file.open("rb") as spool, (nullcontext(wake) if wake else watched(spool)) as wait:
         spool.seek(pos)
         held = b""
         while True:
@@ -1027,7 +1028,7 @@ async def pi_rpc(
                 held += tail
                 continue
             with suppress(TimeoutError):
-                await asyncio.wait_for(wake(), min(rem, 0.05) if (pgid is not None or stopped) else rem)
+                await asyncio.wait_for(wait(), min(rem, 0.05) if (pgid is not None or stopped) else rem)
 
 
 async def pi_state(out_file: Path, *, timeout: float = 5.0, pgid: int | None = None) -> Mapping[str, Any] | None:
@@ -1326,6 +1327,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         pi_env, ef = PROFILES["pi"].get("env", {}), payload["env_file"]
                         extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
                         extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
+                        extra["CAPT_HOOK_PACKS"] = os.pathsep.join(PROFILES["session"]["pi_packs"])
                         sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
                         fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
                         argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []
@@ -1345,15 +1347,23 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     guard_stopped(state, cur)
                     if owner and current is not None:
                         SENT[data["about"]] = (data["run"], current)
-                    await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
+                    step_pid = await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
                     if is_pi:
-                        prompt = json.dumps({"type": "prompt", "message": body.decode("utf-8")}, ensure_ascii=False)
-                        init = f'{{"type":"get_state"}}\n{prompt}\n'.encode()
+                        check_stop, box = partial(stopped_reason, state, cur), (head["host"], fifo)
                         try:
-                            await remote_fifo_write(head["host"], fifo, init)
+                            entry = await WATCHER.add(head["host"], head["step"], step_pid, stream, 0)
+                            rpc = partial(pi_rpc, stream, stopped=check_stop, box=box, wake=entry.wake)
+                            if not (resp := await rpc("get_state", timeout=120.0)).get("success"):
+                                raise RuntimeError(str(resp.get("error") or "remote pi exited before get_state"))
+                            await pi.verify_packages(Path(got["agent_dir"]), profile, partial(box_run, head["host"]))
+                            guard_stopped(state, cur)
+                            msg = body.decode("utf-8")
+                            if not (resp := await rpc("prompt", message=msg, timeout=30.0)).get("success"):
+                                raise RuntimeError(str(resp.get("error") or "remote pi prompt failed"))
                         except BaseException:
                             with suppress(RuntimeError, TimeoutError, OSError):
                                 await BOX_HOST.stop(cur, stream, head, state)
+                            WATCHER.remove(head["host"], head["step"])
                             step_gate.unlink(missing_ok=True)
                             raise
             pid: int | None = read_pid(gate)
@@ -1606,6 +1616,13 @@ async def remote_fifo_write(host: str, fifo: str, data: bytes) -> None:
     await output(*cmd, stdin=data)
 
 
+async def box_run(host: str, *cmd: str) -> tuple[int, str]:
+    try:
+        return 0, (await output(*remote("step", host), "--", *cmd)).decode()
+    except RuntimeError:
+        return 1, ""
+
+
 def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
     if inspect_stream(stream)[3] is not None:
         return
@@ -1640,6 +1657,10 @@ class WatchEntry:
 
     def __init__(self, stream: Path, pid: str, offset: int) -> None:
         self.stream, self.pid, self.offset, self.changed = stream, pid, offset, asyncio.Event()
+
+    async def wake(self) -> None:
+        await self.changed.wait()
+        self.changed.clear()
 
 
 class StepWatcher:
@@ -1974,12 +1995,8 @@ class BoxHost(Host):
                 if (entry := WATCHER.entries.get(key)) is None:
                     return ended_from(run, inspect_stream(stream), stream)
 
-            async def wake() -> None:
-                await entry.changed.wait()
-                entry.changed.clear()
-
             with open(stream, "rb") as spool:
-                result = await appended(spool, run, offset, wake, head=head)
+                result = await appended(spool, run, offset, entry.wake, head=head)
             done_watching = result is None or result[0] == "run.ended"
             return result
         except asyncio.CancelledError:
