@@ -7,8 +7,6 @@ declare const __TRIAL_RUNTIME_MODE__: boolean | undefined, __TRIAL_CSS__: string
 
 /** Sandboxed trial document builder and frame exposing real `./ui` controls on `window.kit.ui`. */
 export interface TrialBlock { kind?: "custom"; title?: string; height?: number; html?: string; css?: string; code?: string; }
-export interface TrialAssets { css?: string; runtimeJs?: string; }
-export interface TrialFrameProps { block: TrialBlock; frameId?: string; assets?: TrialAssets; }
 export type TrialUiApi = Readonly<typeof UI & Pick<typeof React, "Fragment" | "useState" | "useEffect" | "useMemo">> & {
   readonly h: typeof React.createElement;
   readonly mount: (target: string | Element, view: React.ComponentType | React.ReactNode) => () => void;
@@ -30,9 +28,9 @@ const scopeUiTokens = (src: string) => safeStyle(src).replace(/(?<![\w-])--(mute
 const clampH = (v: number, minH: number) =>
   Math.max(Math.max(MIN_H, Math.min(MAX_H, minH)), Math.min(MAX_H, Math.ceil(v)));
 
-export function trialDocument(frameId: string, block: TrialBlock, assets?: TrialAssets): string {
-  const sharedCss = assets?.css ?? (typeof __TRIAL_CSS__ === "string" ? __TRIAL_CSS__ : "");
-  const runtimeJs = assets?.runtimeJs ?? (typeof __TRIAL_RUNTIME_JS__ === "string" ? __TRIAL_RUNTIME_JS__ : "");
+export function trialDocument(frameId: string, block: TrialBlock): string {
+  const sharedCss = typeof __TRIAL_CSS__ === "string" ? __TRIAL_CSS__ : "";
+  const runtimeJs = typeof __TRIAL_RUNTIME_JS__ === "string" ? __TRIAL_RUNTIME_JS__ : "";
   const css = [scopeUiTokens(sharedCss), KIT_COMPAT_CSS, safeStyle(block.css ?? "")].filter(Boolean).join("\n");
   const html = typeof block.html === "string" ? block.html : '<div id="app" data-kit-component="custom"></div>';
   const runtimeTag = runtimeJs
@@ -82,16 +80,16 @@ function handleFrameMessage(event: MessageEvent): void {
   }
 }
 
-export function TrialFrame({ block, frameId, assets }: TrialFrameProps) {
-  const id = frameId || `pb-frame-${React.useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+export function TrialFrame({ block }: { block: TrialBlock }) {
+  const id = `pb-frame-${React.useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
   const rawH = Number(block.height);
   const minHeight = Number.isFinite(rawH) && rawH > 0 ? clampH(rawH, MIN_H) : MIN_H;
   const initialHeight = Number.isFinite(rawH) && rawH > 0 ? minHeight : DEFAULT_H;
   const title = typeof block.title === "string" && block.title.trim() ? block.title.trim() : "Custom interactive view";
   const srcdoc = React.useMemo(
-    () => trialDocument(id, { html: block.html, css: block.css, code: block.code }, assets),
-    [id, block.html, block.css, block.code, assets?.css, assets?.runtimeJs],
+    () => trialDocument(id, { html: block.html, css: block.css, code: block.code }),
+    [id, block.html, block.css, block.code],
   );
 
   React.useEffect(() => {

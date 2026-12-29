@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Badge, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
 import { fetchJson, formatUsd, isPositiveInt, isPositiveSec, isRecord, nonEmptyText } from "./types";
-import { PagedDisclosure, useScopedPages, type PageResult } from "./run-steps";
+import { PagedDisclosure, useScopedPages } from "./run-steps";
 
 type OptStr = string | null | undefined;
 export interface ActivityMomentInput {
@@ -10,10 +10,8 @@ export interface ActivityMomentInput {
 }
 export type ActivityItem = ActivityMomentInput & { seq: number; label: string; text: string };
 export interface HistoryPage { history: readonly ActivityMomentInput[]; more: number | null; }
-export type FetchHistoryPage = (driveId: string, before: number, signal?: AbortSignal) => Promise<HistoryPage | null>;
 export interface ActivityProps {
-  driveId: string; history?: readonly ActivityMomentInput[] | null; historyMore?: number | null;
-  defaultOpen?: boolean; fetchPage?: FetchHistoryPage;
+  driveId: string; history?: readonly ActivityMomentInput[] | null; historyMore?: number | null; defaultOpen?: boolean;
 }
 
 export const historyUrl = (driveId: string, before: number): string =>
@@ -53,21 +51,21 @@ export async function fetchHistoryPage(driveId: string, before: number, signal?:
   return { history: res.data.history, more: isPositiveInt(res.data.more) ? res.data.more : null };
 }
 
-export function Activity({ driveId, history, historyMore, defaultOpen = false, fetchPage = fetchHistoryPage }: ActivityProps) {
+export function Activity({ driveId, history, historyMore, defaultOpen = false }: ActivityProps) {
   const fresh = React.useMemo(() => normalizeActivity(history), [history]);
-  const freshRef = React.useRef(fresh);
-  freshRef.current = fresh;
   const initialMore = isPositiveInt(historyMore) ? historyMore : null;
-
-  const loadPage = React.useCallback(async (cursor: number | null, signal?: AbortSignal): Promise<PageResult<ActivityItem, number>> => {
-    const page = cursor !== null && driveId ? await fetchPage(driveId, cursor, signal) : null;
-    return page
-      ? { ok: true, items: normalizeActivity(page.history), cursor: nextHistoryCursor(page.more, cursor!) }
-      : { ok: false, error: "Could not load earlier activity." };
-  }, [driveId, fetchPage]);
-
-  const mergeOlder = React.useCallback((prev: ActivityItem[], next: ActivityItem[]) => mergeActivity(prev.length ? prev : freshRef.current, next), []);
-  const st = useScopedPages({ scopeKey: driveId, fetchPage: loadPage, merge: mergeOlder, fallbackError: "Could not load earlier activity.", defaultOpen });
+  const st = useScopedPages<ActivityItem, number>({
+    scopeKey: driveId,
+    defaultOpen,
+    fallbackError: "Could not load earlier activity.",
+    merge: (prev, next) => mergeActivity(prev.length ? prev : fresh, next),
+    fetchPage: async (cursor, signal) => {
+      const page = cursor !== null && driveId ? await fetchHistoryPage(driveId, cursor, signal) : null;
+      return page
+        ? { ok: true, items: normalizeActivity(page.history), cursor: nextHistoryCursor(page.more, cursor!) }
+        : { ok: false, error: "Could not load earlier activity." };
+    },
+  });
   const items = React.useMemo(() => mergeActivity(fresh, st.items), [fresh, st.items]);
   const more = st.loaded ? st.cursor : initialMore;
   if (items.length === 0 && more === null) return null;

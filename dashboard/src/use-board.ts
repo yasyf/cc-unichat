@@ -5,22 +5,18 @@ import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } 
 import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
 
-type BoardNotice = DecisionNotice & { receipt?: number; option_id?: string; label?: string };
-
 interface Decision extends DecisionItem {
   page_content_url?: string | null;
-  bundle?: unknown;
 }
 
 interface BoardDriveData extends DriveContextData {
-  position?: number | null;
   decisions: readonly Decision[];
   past_decisions: readonly PastDecision[];
 }
 
 interface RetainedAnswer {
   drive: string; id: string; decision: Decision; title: string; label: string;
-  option_id: string | null; answer_seq: number; undo_until: number | null | undefined;
+  answer_seq: number; undo_until: number | null | undefined;
 }
 interface AnswerPayload {
   drive: string; id: string; option_id: string; revision: string; request_id: string;
@@ -29,7 +25,7 @@ interface PendingRetry { payload: AnswerPayload; label: string; }
 type InFlightAction =
   | { kind: "answer"; payload: AnswerPayload }
   | { kind: "undo"; drive: string; id: string; answer_seq: number }
-  | { kind: "approve"; url: string; head: string; request_id: string };
+  | { kind: "approve" };
 type BoardRoute =
   | { kind: "drive"; driveId: string | null }
   | { kind: "approval"; drive: string; lane: string; id: string };
@@ -45,13 +41,13 @@ interface BoardState {
   route: BoardRoute; drives: readonly DriveSummaryItem[]; drivesLoading: boolean; drivesError: string | null;
   selectedDriveId: string | null; driveData: BoardDriveData | null; driveLoading: boolean; driveError: string | null;
   selectedDecisionId: string | null; retainedAnswer: RetainedAnswer | null; inFlight: InFlightAction | null;
-  pendingRetry: PendingRetry | null; notice: BoardNotice | null; approval: ApprovalViewState | null;
+  pendingRetry: PendingRetry | null; notice: DecisionNotice | null; approval: ApprovalViewState | null;
   focusTitleSeq: number; scrollReceiptSeq: number;
 }
 export interface UseBoardOptions { initialApprovalToken?: string; }
 
 interface InternalRefs {
-  mounted: boolean; rowOrder: string[]; pageCacheVersion: number;
+  mounted: boolean; rowOrder: string[];
   drivesListSeq: number; driveFetchSeq: number; driveAbort: AbortController | null;
   pageFetchSeq: number; pageAbort: AbortController | null;
   stream: EventSource | null; streamDriveId: string | null; streamSawSnapshot: boolean;
@@ -131,13 +127,6 @@ function stabilizeOrder(decisions: readonly Decision[], prev: readonly string[])
   return { ordered, order: ordered.map((d) => d.id) };
 }
 
-function buildAuthJsonHeaders(explicitToken?: string): Record<string, string> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = readCcuToken(explicitToken);
-  if (token) headers["X-CCU-Token"] = token;
-  return headers;
-}
-
 export function streamMessageHasUpdate(msg: Record<string, unknown>): boolean {
   return (isRecord(msg.view) && Object.keys(msg.view).length > 0) || (Array.isArray(msg.moments) && msg.moments.length > 0);
 }
@@ -152,9 +141,12 @@ function takeTestApprovalToken(override?: string): string {
 }
 
 async function postJson(url: string, body: unknown, explicitToken?: string): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null } | null> {
+  const token = readCcuToken(explicitToken);
   try {
     return await fetchJson<Record<string, unknown>>(url, {
-      method: "POST", headers: buildAuthJsonHeaders(explicitToken), body: JSON.stringify(body),
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(token ? { "X-CCU-Token": token } : {}) },
+      body: JSON.stringify(body),
     });
   } catch {
     return null;
@@ -178,7 +170,7 @@ export function useBoard(options: UseBoardOptions = {}) {
   const rtRef = React.useRef<InternalRefs | null>(null);
   if (!rtRef.current) {
     rtRef.current = {
-      mounted: true, rowOrder: [], pageCacheVersion: 0, drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
+      mounted: true, rowOrder: [], drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
       pageFetchSeq: 0, pageAbort: null, stream: null, streamDriveId: null, streamSawSnapshot: false,
       streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0,
       approvalToken: takeTestApprovalToken(options.initialApprovalToken), approvalRoute: null,
@@ -218,8 +210,7 @@ export function useBoard(options: UseBoardOptions = {}) {
       });
       const current = getRetained()?.decision ?? getSelected();
       if (s.selectedDriveId === driveId && current && current.id === decision.id && current.page_content_url === url) {
-        rt.pageCacheVersion += 1;
-        setPageCacheVersion(rt.pageCacheVersion);
+        setPageCacheVersion((v) => v + 1);
       }
     };
 
@@ -352,7 +343,7 @@ export function useBoard(options: UseBoardOptions = {}) {
         } else if (recent && isPositiveInt(recent.answer_seq)) {
           next.retainedAnswer = {
             drive: driveId, id: recent.id, decision: { id: recent.id, title: recent.title },
-            title: recent.title, label: recent.answer, option_id: null, answer_seq: recent.answer_seq, undo_until: recent.undo_until,
+            title: recent.title, label: recent.answer, answer_seq: recent.answer_seq, undo_until: recent.undo_until,
           };
           next.selectedDecisionId = recent.id;
         } else {
@@ -420,15 +411,11 @@ export function useBoard(options: UseBoardOptions = {}) {
 
     const runAnswer = async (decision: Decision | null, option: DecisionOption | null, existingRetry: PendingRetry | null) => {
       if (s.inFlight) return;
-      const bound = existingRetry ? null : normalizeOptions(option ? [option] : [])[0] ?? null;
       const payload: AnswerPayload = existingRetry
         ? { ...existingRetry.payload }
-        : { drive: s.selectedDriveId ?? "", id: decision?.id ?? "", option_id: bound?.id ?? "", revision: decision?.revision ?? "", request_id: createRequestId() };
-      const label = existingRetry ? existingRetry.label : (bound?.label ?? "");
-      if (![payload.drive, payload.id, payload.option_id, payload.revision, payload.request_id].every((v) => typeof v === "string" && v.length > 0)) {
-        patch({ notice: { kind: "error", text: "Cannot submit this decision because required fields are missing." } });
-        return;
-      }
+        : { drive: s.selectedDriveId ?? "", id: decision?.id ?? "", option_id: option?.id ?? "", revision: decision?.revision ?? "", request_id: createRequestId() };
+      const label = existingRetry ? existingRetry.label : (option?.label ?? "");
+      if (!payload.drive || !payload.id || !payload.option_id || !payload.revision) return;
       const source = decision ?? s.driveData?.decisions.find((d) => d.id === payload.id) ?? null;
       const question = nonEmptyText(source?.title) || payload.id;
       const flight: InFlightAction = { kind: "answer", payload };
@@ -440,16 +427,16 @@ export function useBoard(options: UseBoardOptions = {}) {
         patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Could not confirm private save for “${label}”. Retry uses the same request ID so it will not double-save.` } });
       } else if (result.status === 200) {
         const d = result.data;
-        const serverLabel = d && typeof d.label === "string" && d.label.trim().length > 0 ? d.label : "";
-        if (d && d.saved === true && d.private === true && typeof d.receipt === "number" && Number.isInteger(d.receipt) && d.option_id === payload.option_id && serverLabel) {
+        const serverLabel = nonEmptyText(d?.label);
+        if (d?.saved === true && d.private === true && isPositiveInt(d.receipt) && d.option_id === payload.option_id && serverLabel) {
           rt.streamPendingDriveId = null;
           patch({
             pendingRetry: null, selectedDecisionId: payload.id, scrollReceiptSeq: s.scrollReceiptSeq + 1,
             retainedAnswer: {
               drive: payload.drive, id: payload.id, decision: source ? { ...source } : { id: payload.id, title: question },
-              title: question, label: serverLabel, option_id: payload.option_id, answer_seq: d.receipt, undo_until: undefined,
+              title: question, label: serverLabel, answer_seq: d.receipt, undo_until: undefined,
             },
-            notice: { kind: "saved", text: `Saved privately for “${question}” — “${serverLabel}” (receipt #${d.receipt})`, receipt: d.receipt, option_id: payload.option_id, label: serverLabel },
+            notice: { kind: "saved", text: `Saved privately for “${question}” — “${serverLabel}” (receipt #${d.receipt})` },
           });
           await refreshCurrentDrive(payload.drive, { preserveNotice: true, keepDecisionId: payload.id });
           finishSubmit(flight);
@@ -479,10 +466,6 @@ export function useBoard(options: UseBoardOptions = {}) {
     const undoAnswer = async () => {
       const retained = getRetained();
       if (s.inFlight || !retained) return;
-      if (!isPositiveInt(retained.answer_seq) || !retained.drive || !retained.id) {
-        patch({ notice: { kind: "error", text: "Cannot undo this decision because its receipt sequence is missing." } });
-        return;
-      }
       const flight: InFlightAction = { kind: "undo", drive: retained.drive, id: retained.id, answer_seq: retained.answer_seq };
       const title = retained.title || retained.id;
       patch({ inFlight: flight, pendingRetry: null, notice: { kind: "pending", text: `Undoing “${retained.label || title}”…` } });
@@ -557,10 +540,9 @@ export function useBoard(options: UseBoardOptions = {}) {
     const postApproval = async (payload: ApproveRequest): Promise<ApproveResult> => {
       const ar = rt.approvalRoute, token = rt.approvalToken;
       if (!ar || !token) return { status: 403, data: null };
-      const url = approvalUrl(ar.drive, ar.lane, ar.id);
-      const flight: InFlightAction = { kind: "approve", url, head: payload.head, request_id: payload.request_id };
+      const flight: InFlightAction = { kind: "approve" };
       patch({ inFlight: flight });
-      const res = await postJson(url, payload, token);
+      const res = await postJson(approvalUrl(ar.drive, ar.lane, ar.id), payload, token);
       finishSubmit(flight);
       return res ? { status: res.status, data: res.data } : { status: 0, data: null };
     };
@@ -644,20 +626,14 @@ export function useBoard(options: UseBoardOptions = {}) {
     return resolveDecisionForRender(rawActive);
   }, [rawActive, pageCacheVersion]);
 
-  const headerProps: DriveHeaderProps = React.useMemo(
-    () => ({
-      drives: snap.drives,
-      drivesLoading: snap.drivesLoading,
-      selectedDriveId: snap.selectedDriveId,
-      driveData: snap.driveData,
-      busy: Boolean(snap.inFlight),
-      titleOverride: snap.route.kind === "approval" ? snap.approval?.data?.lane_title || "Approval" : null,
-      hideStatusBadges: snap.route.kind === "approval",
-      onSelectDrive: (id: string) => { void ctrl.actions.selectDrive(id); },
-      onRefresh: () => { void ctrl.actions.refresh(); },
-    }),
-    [ctrl.actions, snap.approval?.data?.lane_title, snap.driveData, snap.drives, snap.drivesLoading, snap.inFlight, snap.route.kind, snap.selectedDriveId],
-  );
+  const headerProps: DriveHeaderProps = {
+    drives: snap.drives, drivesLoading: snap.drivesLoading, selectedDriveId: snap.selectedDriveId,
+    driveData: snap.driveData, busy: Boolean(snap.inFlight),
+    titleOverride: snap.route.kind === "approval" ? snap.approval?.data?.lane_title || "Approval" : null,
+    hideStatusBadges: snap.route.kind === "approval",
+    onSelectDrive: (id: string) => { void ctrl.actions.selectDrive(id); },
+    onRefresh: () => { void ctrl.actions.refresh(); },
+  };
 
   return {
     ...snap,
