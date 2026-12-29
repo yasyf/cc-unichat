@@ -1511,7 +1511,7 @@ async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daem
     queued_tasks = [
         *({"brief": f"r{i}", "role": "research"} for i in range(3)),
         {"brief": "lj", "role": "job", "repo": "o/r", "needs": {"command": "true", "host": "local"}},
-        *({"brief": f"b{i}", "role": "builder"} for i in range(2)),
+        *({"brief": f"b{i}", "role": "builder"} for i in range(6)),
         *({"brief": f"bj{i}", "role": "job", "needs": {"command": "true", "host": "box"}} for i in range(3)),
     ]
     for data in queued_tasks:
@@ -1568,11 +1568,11 @@ async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daem
 
             await asyncio.wait_for(spin(), 5.0)
 
-        await wait_for(lambda: owner_started.is_set() and active == {"checkout": START_PREP, "claim": START_PREP})
+        await wait_for(lambda: owner_started.is_set() and active == START_PREP)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        assert active == {"checkout": START_PREP, "claim": START_PREP}
-        assert peak == {"checkout": START_PREP, "claim": START_PREP}
+        assert active == START_PREP
+        assert peak == START_PREP
         assert daemon.answer({"kind": "show", "subject": ask_id})["words"] == "go"
 
         while len(following) < expected_starts:
@@ -1583,7 +1583,7 @@ async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daem
                 await wait_for(lambda: len(following) >= expected_starts or any(gates.values()))
 
         assert len(following) == expected_starts and not finish_jobs.is_set()
-        assert peak == {"checkout": START_PREP, "claim": START_PREP}
+        assert peak == START_PREP
         assert daemon.log.pending("run.start") == []
 
         finish_jobs.set()
