@@ -415,6 +415,8 @@ async def listen(daemon: Daemon | Drives, key: bytes, port: int = PORT) -> Serve
     def run() -> None:
         loop = asyncio.new_event_loop()
         intake: Any = (DriveLog(path) if multi else Log(path)) if path is not None else (daemon.store if multi else daemon.log)
+        if path is not None:
+            intake.db.execute("pragma wal_autocheckpoint = 0")
         asyncio.set_event_loop(loop)
         try:
             coro = asyncio.start_server(
