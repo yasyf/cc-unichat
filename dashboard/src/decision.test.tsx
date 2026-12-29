@@ -27,67 +27,64 @@ test("DecisionPanel keeps distinct card tables alongside compare/same-first-col 
   );
   expect(keptHtml).toContain("decision-comparison");
   expect(keptHtml).toContain("Regional pricing");
-  expect(keptHtml).toContain("Prices per 1k synthetic jobs.");
-  expect(keptHtml).toContain("$0.40");
-  expect(keptHtml).toContain("12 ms");
-  expect(keptHtml).toContain("Failover matrix");
-  expect(keptHtml).toContain("Across two test zones.");
-  expect(keptHtml).toContain("Active");
-  expect(keptHtml).toContain("Migration effort");
-  expect(keptHtml).toContain("Reindex");
-  expect(keptHtml.match(/data-visual="arch"/g)?.length).toBe(1);
   expect(keptHtml).toContain("<cc-page");
 
   const view = deriveDecisionView(keptDecision);
-  const archBlocks = toCcPageDoc({ page_blocks: view.detailBlocks }).blocks.filter((b) => b.kind === "diagram");
+  const compDoc = toCcPageDoc({ page_blocks: view.comparisonBlocks });
+  const compTable = compDoc.blocks.find((b) => b.kind === "table");
+  expect(compTable?.kind === "table" ? compTable.text : "").toBe("Prices per 1k synthetic jobs.");
+  expect(compTable?.kind === "table" ? JSON.stringify(compTable.rows) : "").toContain("$0.40");
+  expect(compTable?.kind === "table" ? JSON.stringify(compTable.rows) : "").toContain("12 ms");
+
+  const detailDoc = toCcPageDoc({ page_blocks: view.detailBlocks });
+  const detailTables = detailDoc.blocks.filter((b) => b.kind === "table");
+  expect(detailTables.map((t) => t.title)).toEqual(["Failover matrix", "Migration effort"]);
+  expect(detailTables[0]?.text).toBe("Across two test zones.");
+  expect(JSON.stringify(detailTables[0]?.kind === "table" ? detailTables[0].rows : [])).toContain("Active");
+  expect(JSON.stringify(detailTables[1]?.kind === "table" ? detailTables[1].rows : [])).toContain("Reindex");
+
+  const archBlocks = detailDoc.blocks.filter((b) => b.kind === "diagram");
   expect(archBlocks.length).toBe(1);
   expect(archBlocks[0]?.kind === "diagram" ? archBlocks[0].caption : "").toBe("Card architecture overview");
 
+  const dupDecision = {
+    id: "dec-dup-tbl",
+    title: "Pick synthetic pool?",
+    options: [{ id: "opt-a", label: "Alpha" }, { id: "opt-b", label: "Beta" }],
+    consequences: { Alpha: "Stays on existing pool.", Beta: "Moves to dedicated pool." },
+    card_blocks: [
+      { kind: "table", title: "Option metrics", text: "Measured in ms.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"], ["Beta", "4 ms"]] },
+      { kind: "options", options: [{ label: "Alpha" }, { label: "Beta" }] },
+    ],
+    page_blocks: [
+      { kind: "table", title: "Option metrics", text: "Measured in ms.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"], ["Beta", "4 ms"]] },
+    ],
+  };
   const dupHtml = renderToStaticMarkup(
-    <DecisionPanel
-      decision={{
-        id: "dec-dup-tbl",
-        title: "Pick synthetic pool?",
-        options: [{ id: "opt-a", label: "Alpha" }, { id: "opt-b", label: "Beta" }],
-        consequences: { Alpha: "Stays on existing pool.", Beta: "Moves to dedicated pool." },
-        card_blocks: [
-          { kind: "table", title: "Option metrics", text: "Measured in ms.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"], ["Beta", "4 ms"]] },
-          { kind: "options", options: [{ label: "Alpha" }, { label: "Beta" }] },
-        ],
-        page_blocks: [
-          { kind: "table", title: "Option metrics", text: "Measured in ms.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"], ["Beta", "4 ms"]] },
-        ],
-      }}
-      onAnswer={() => {}}
-      onUndo={() => {}}
-      onRetry={() => {}}
-    />,
+    <DecisionPanel decision={dupDecision} onAnswer={() => {}} onUndo={() => {}} onRetry={() => {}} />,
   );
   expect(dupHtml).not.toContain("decision-comparison");
-  expect(dupHtml.match(/12 ms/g)?.length).toBe(1);
   expect(dupHtml).toContain("Stays on existing pool.");
   expect(dupHtml).toContain("Moves to dedicated pool.");
+  const dupView = deriveDecisionView(dupDecision);
+  expect(dupView.comparisonBlocks.length).toBe(0);
+  expect(toCcPageDoc({ page_blocks: dupView.detailBlocks }).blocks.filter((b) => b.kind === "table").length).toBe(1);
 
-  const diffHeadHtml = renderToStaticMarkup(
-    <DecisionPanel
-      decision={{
-        id: "dec-diff-head",
-        title: "Compare cutover windows?",
-        options: [{ id: "opt-a", label: "Alpha" }],
-        card_blocks: [
-          { kind: "table", title: "Before cutover", text: "Baseline window.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"]] },
-        ],
-        page_blocks: [
-          { kind: "table", title: "After cutover", text: "Post-cutover window.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"]] },
-        ],
-      }}
-      onAnswer={() => {}}
-      onUndo={() => {}}
-      onRetry={() => {}}
-    />,
-  );
-  expect(diffHeadHtml).toContain("Before cutover");
-  expect(diffHeadHtml).toContain("Baseline window.");
-  expect(diffHeadHtml).toContain("After cutover");
-  expect(diffHeadHtml).toContain("Post-cutover window.");
+  const diffHeadDecision = {
+    id: "dec-diff-head",
+    title: "Compare cutover windows?",
+    options: [{ id: "opt-a", label: "Alpha" }],
+    card_blocks: [
+      { kind: "table", title: "Before cutover", text: "Baseline window.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"]] },
+    ],
+    page_blocks: [
+      { kind: "table", title: "After cutover", text: "Post-cutover window.", columns: ["Option", "p95"], rows: [["Alpha", "12 ms"]] },
+    ],
+  };
+  const diffView = deriveDecisionView(diffHeadDecision);
+  expect(diffView.comparisonTitle).toBe("Before cutover");
+  expect(toCcPageDoc({ page_blocks: diffView.comparisonBlocks }).blocks[0]?.text).toBe("Baseline window.");
+  const afterTbl = toCcPageDoc({ page_blocks: diffView.detailBlocks }).blocks.find((b) => b.kind === "table");
+  expect(afterTbl?.title).toBe("After cutover");
+  expect(afterTbl?.text).toBe("Post-cutover window.");
 });

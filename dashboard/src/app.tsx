@@ -2,28 +2,15 @@ import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
-import { Blocks, PageLinkProvider, type LinkMap, type PageBlock } from "./blocks";
-import { ensureCcPageDefined, readStandalonePage, StandalonePageApp } from "./cc-page";
+import { ensureCcPageDefined, PageLinkProvider, readStandalonePage, StandalonePageApp } from "./cc-page";
 import { ApprovalView, DriveContext } from "./context";
-import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from "./decision";
+import { DecisionPanel, LinkedPageView, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
 import { startBoardBoot, useBoard } from "./use-board";
 
 const APP_START_MS = typeof performance !== "undefined" ? performance.now() : 0;
-
-export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
-  const host = document.createElement("div");
-  const root = createRoot(host);
-  flushSync(() => {
-    root.render(<Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />);
-  });
-  const frag = document.createDocumentFragment();
-  for (const child of Array.from(host.childNodes)) frag.appendChild(child.cloneNode(true));
-  root.unmount();
-  return frag;
-}
 
 export function DashboardApp() {
   const board = useBoard();
@@ -164,7 +151,7 @@ export function DashboardApp() {
 }
 
 export function bootApp(
-  doc: Pick<Document, "getElementById"> & { title: string },
+  doc: Pick<Document, "getElementById">,
   mountNode: HTMLElement,
   opts: { startBoot?: typeof startBoardBoot; render?: (node: React.ReactElement) => void; ensurePage?: () => Promise<void> } = {},
 ): "standalone" | "dashboard" {
@@ -174,7 +161,6 @@ export function bootApp(
   });
   const embedded = readStandalonePage(doc);
   if (embedded.found) {
-    doc.title = embedded.page?.title || "Page unavailable";
     const ensure = opts.ensurePage ?? ensureCcPageDefined;
     void ensure().then(() => {
       renderInto(<StandalonePageApp page={embedded.page} error={embedded.error} />);

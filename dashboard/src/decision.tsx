@@ -1,7 +1,9 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
-import { Blocks, normalizeVisualBlock, RichText, type LinkMap, type PageBlock } from "./blocks";
-import { CcPageView, toCcPageDoc, type DecisionGlance, type LinkedPageData } from "./cc-page";
+import {
+  Blocks, normalizeVisualBlock, RichText, toCcPageDoc,
+  type DecisionGlance, type LinkedPageData, type LinkMap, type PageBlock,
+} from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
 import { TrialFrame, type TrialBlock } from "./trial";
 import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, revealElement } from "./types";
@@ -140,7 +142,7 @@ function pageCoversCardTable(pageBlocks: readonly PageBlock[], cardTable: PageBl
 }
 
 const normVisual = (b: PageBlock | null | undefined): PageBlock | null =>
-  !b || typeof b !== "object" ? null : b.kind === "visual" ? normalizeVisualBlock(b) : b;
+  !b || typeof b !== "object" ? null : normalizeVisualBlock(b);
 
 function visualSig(b: PageBlock | null | undefined): string | null {
   const n = normVisual(b);
@@ -155,7 +157,7 @@ function visualSig(b: PageBlock | null | undefined): string | null {
 
 const visualCaption = (b: PageBlock | null | undefined): string => nonEmptyText(normVisual(b)?.caption);
 
-export function deriveDecisionView(decision: DecisionItem, keepOptions = false, answered = false) {
+export function deriveDecisionView(decision: DecisionItem, answered = false) {
   const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
   const page = Array.isArray(decision.page_blocks) ? decision.page_blocks : [];
   const hasPage = page.length > 0;
@@ -268,7 +270,7 @@ export function deriveDecisionView(decision: DecisionItem, keepOptions = false, 
     })
     : [];
   const filtered = (hasPage ? page : card).filter(
-    (b) => b && typeof b.kind === "string" && (keepOptions || b.kind !== "options") && !isDupLead(b) && !usedCardBlocks.has(b) && !(b.kind === "text" && isRedundant(b.text, usedCardTexts)),
+    (b) => b && typeof b.kind === "string" && b.kind !== "options" && !isDupLead(b) && !usedCardBlocks.has(b) && !(b.kind === "text" && isRedundant(b.text, usedCardTexts)),
   );
   const trialBlocks = filtered.filter((b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true);
   const tuck = hasPage && trialBlocks.length > 0;
@@ -360,14 +362,14 @@ export function DecisionPanel({
   }, [receiptKey, receiptScrollToken, hasTitle]);
 
   const answered = Boolean(retainedAnswer);
-  const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision, false, answered) : null), [activeDecision, answered]);
+  const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision, answered) : null), [activeDecision, answered]);
   const slots = React.useMemo(() => {
     if (!view) return null;
     const changeCtx = { title: activeDecision?.title ?? null, recommended: view.recommended, reason: view.reason };
-    const run = (blocks: readonly PageBlock[]) =>
-      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} renderCustom={renderCustomTrial} /> : null;
-    const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
-    const trial = run(view.trialBlocks), comparison = run(view.comparisonBlocks), details = run(view.detailBlocks);
+    const run = (blocks: readonly PageBlock[], deferMount: boolean) =>
+      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} deferMount={deferMount} renderCustom={renderCustomTrial} /> : null;
+    const lead = run(view.leadBlocks, false), glance = view.glanceBlock ? run([view.glanceBlock], false) : null;
+    const trial = run(view.trialBlocks, false), comparison = run(view.comparisonBlocks, true), details = run(view.detailBlocks, true);
     return { lead, glance, trial, comparison, details };
   }, [view, activeDecision?.title]);
 
@@ -588,15 +590,21 @@ export function LinkedPageView({
     </div>
   ) : null;
 
-  const doc = React.useMemo(() => (page ? toCcPageDoc(page) : null), [page]);
-  const hasContent = Boolean(doc && (doc.summary || doc.glance || doc.blocks.length > 0));
+  const title = page ? nonEmptyText(page.title) || nonEmptyText(page.id) || "Page" : "";
+  const hasContent = React.useMemo(() => {
+    if (!page) return false;
+    const rawBlocks = Array.isArray(page.page_blocks) ? page.page_blocks : [];
+    if (rawBlocks.some((b) => b && typeof b === "object" && b.kind === "custom")) return true;
+    const doc = toCcPageDoc(page);
+    return Boolean(doc.summary || doc.glance || doc.blocks.length > 0);
+  }, [page]);
 
   return (
     <Card id="linked-page-content" className="decision-card linked-page-card min-w-0 gap-[0.55rem]! px-3 py-2.5! sm:gap-3! sm:px-5 sm:py-4! md:px-[1.375rem]" data-page-id={safeId || undefined} data-drive-id={driveId || undefined}>
       {backLink}
       {loading && !page ? (
         <p className="muted-state m-0 text-sm text-muted-foreground">Loading page…</p>
-      ) : !page || !doc ? (
+      ) : !page ? (
         <div className="empty-state flex flex-col items-start gap-2">
           <h2 className="state-title m-0 text-lg font-semibold">{errorStatus === 404 ? "Page not found" : "Could not load page"}</h2>
           <p className="muted-state m-0 text-sm text-muted-foreground">{error || (errorStatus === 404 ? "This page is not available in this drive." : `HTTP ${errorStatus || "unreachable"}`)}</p>
@@ -605,10 +613,10 @@ export function LinkedPageView({
         </div>
       ) : (
         <>
-          <h2 className={`${CLS.title} linked-page-title`}>{doc.title}</h2>
+          <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
           {hasContent ? (
-            <div className="decision-blocks linked-page-blocks min-w-0">
-              <CcPageView doc={doc} headless mode="dashboard" />
+            <div className="decision-blocks linked-page-blocks flex min-w-0 flex-col gap-3">
+              <Blocks story={page.story} glance={page.glance} blocks={page.page_blocks} links={page.links} deferMount={false} renderCustom={renderCustomTrial} />
             </div>
           ) : (
             <p className="muted-state m-0 text-sm text-muted-foreground">No additional details on this page.</p>

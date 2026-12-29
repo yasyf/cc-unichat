@@ -1,20 +1,8 @@
 import * as React from "react";
 import { cn } from "cn";
 import type {
-  ArchDoc,
-  BeforeAfterImage,
-  Block,
-  CompareOption,
-  DocOption,
-  Glance,
-  PageDoc,
-  PrSections,
-  StatusItem,
-  StatusState,
-  StoryBeat,
-  TableCell,
-  TableRow,
-  VisualRenderer,
+  ArchDoc, BeforeAfterImage, Block, CompareOption, DocOption, Glance, PageDoc,
+  PrSections, StatusItem, StatusState, StoryBeat, TableCell, TableRow,
 } from "cc-ui";
 import { isRecord, nonEmptyText } from "./types";
 
@@ -22,21 +10,19 @@ export type LinkMap = Readonly<Record<string, string | null | undefined>>;
 export type Tone = "plain" | "info" | "good" | "warn" | "bad";
 export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null }
 export interface ChangeDetailSections {
-  title?: string | null; description?: string | null;
-  summary?: string | null; refresher?: string | null; stored_data?: string | null; surprise?: string | null;
-  hate_most?: string | null; show_me?: string | null; plan?: string | null; port?: string | null;
+  title?: string | null; description?: string | null; summary?: string | null; refresher?: string | null;
+  stored_data?: string | null; surprise?: string | null; hate_most?: string | null; show_me?: string | null; plan?: string | null; port?: string | null;
 }
 export interface ChangeDetail {
-  title?: string | null; body?: string | null; sections?: ChangeDetailSections | null;
-  files?: readonly string[] | null; checks?: Readonly<Record<string, string>> | null;
-  base?: string | null; branch?: string | null; url?: string | null;
+  title?: string | null; body?: string | null; sections?: ChangeDetailSections | null; files?: readonly string[] | null;
+  checks?: Readonly<Record<string, string>> | null; base?: string | null; branch?: string | null; url?: string | null;
   recommended?: string | null; reason?: string | null;
 }
 export interface ChangeRenderContext { title?: string | null; recommended?: string | null; reason?: string | null; }
 export interface PageBlock {
   kind: string; id?: string | null; title?: string | null; text?: string | null; group?: string | null; tab?: string | null; fold?: boolean | null; visual?: string | null;
-  change?: string | null; change_detail?: ChangeDetail | null;
-  columns?: readonly unknown[] | null; rows?: readonly unknown[] | null; recommended?: string | null; reason?: string | null;
+  change?: string | null; change_detail?: ChangeDetail | null; columns?: readonly unknown[] | null; rows?: readonly unknown[] | null;
+  recommended?: string | null; reason?: string | null;
   options?: readonly { label?: string | null; detail?: string | null; cost?: string | null; [key: string]: unknown }[] | null;
   [key: string]: unknown;
 }
@@ -44,54 +30,59 @@ export interface LinkedPageData {
   id: string; title: string; story: string | null; glance: DecisionGlance | null;
   page_blocks: readonly PageBlock[]; links: LinkMap | null;
 }
+export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
+export interface BlocksProps {
+  blocks?: readonly PageBlock[] | null; story?: string | null; glance?: DecisionGlance | null;
+  links?: LinkMap | null; changeContext?: ChangeRenderContext | null; deferMount?: boolean;
+  renderCustom?: (block: PageBlock) => React.ReactNode;
+}
+export interface CcPageDocInput {
+  id?: string | null; title?: string | null; story?: string | null; glance?: DecisionGlance | null;
+  page_blocks?: readonly PageBlock[] | null; links?: LinkMap | null; changeContext?: ChangeRenderContext | null;
+}
 
 type Rec = Record<string, unknown>;
-type FlowDir = "LR" | "RL" | "TD" | "BT";
-type GraphGroup = { id: string; label: string; parentId?: string };
-type GraphNode = { id: string; label: string; shape?: "diamond" | "pill" | "cylinder"; group?: string };
-type GraphEdge = { from: string; to: string; label: string; dashed: boolean; thick?: boolean; directed?: boolean; bidir?: boolean; invisible?: boolean };
-type ParsedFlow = { direction: FlowDir; nodes: GraphNode[]; edges: GraphEdge[]; groups: Array<{ title: string; nodes: GraphNode[]; edges: GraphEdge[] }> | null; inlineGroups?: GraphGroup[] };
-type CcPageElement = HTMLElement & { doc: PageDoc | null; visualRenderer: VisualRenderer | null };
+type CcPageElement = HTMLElement & { doc: PageDoc | null };
 
 export const PageLinkContext = React.createContext<((pageId: string) => void) | null>(null);
 export function PageLinkProvider({ onOpenPage, children }: { onOpenPage: ((pageId: string) => void) | null; children: React.ReactNode }) {
   return <PageLinkContext.Provider value={onOpenPage}>{children}</PageLinkContext.Provider>;
 }
 
-export const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
-export const CHANGE_SECTIONS: ReadonlyArray<readonly [keyof ChangeDetailSections & keyof PrSections, string]> = [
-  ["summary", "Summary"], ["refresher", "Refresher"], ["stored_data", "Stored data"], ["surprise", "Biggest surprise"],
-  ["hate_most", "What you'll hate most"], ["show_me", "Show me"], ["plan", "Against the plan"], ["port", "Port"],
-];
+const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
 const VALID_STATUS_STATES = new Set<StatusState>(["todo", "pending", "working", "waiting", "blocked", "failed", "done", "skipped", "stopped"]);
 const ARCH_KINDS = new Set(["actor", "app", "service", "worker", "store", "log", "external", "artifact", "doc"]);
 const ARCH_MEDIA = new Set(["memory", "disk", "bucket", "keys", "pages"]);
 const ARCH_STORES = new Set(["store", "log"]);
+const ARCH_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
+const CHANGE_SECTION_KEYS: ReadonlyArray<keyof ChangeDetailSections & keyof PrSections> = [
+  "summary", "refresher", "stored_data", "surprise", "hate_most", "show_me", "plan", "port",
+];
 const PAGE_ID_RE = /^page-dec-([0-9]+)$/;
 const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif)(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*(?:;base64)?,/i;
-const SVG_NS = "http://www.w3.org/2000/svg";
-const NON_FLOW_RE = /^(?:sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|gantt|pie|journey|gitGraph|mindmap|timeline|quadrantChart|requirementDiagram|C4\w+|sankey-beta|xychart-beta|block-beta|packet-beta)\b/i;
-const FLOW_DIRECTIVE_RE = /^(?:flowchart|graph|direction|style|classDef|class|linkStyle|click|accTitle|accDescr)\b/i;
-const FLOW_SHAPES: ReadonlyArray<[string, readonly string[], GraphNode["shape"]]> = [
-  ["(((", [")))"], "pill"], ["((", ["))"], "pill"], ["([", ["])"], "pill"], ["[[", ["]]"], undefined],
-  ["[(", [")]"], "cylinder"], ["{{", ["}}"], undefined], ["[/", ["/]", "\\]"], undefined], ["[\\", ["\\]", "/]"], undefined],
-  ["[", ["]"], undefined], ["(", [")"], undefined], ["{", ["}"], "diamond"], [">", ["]"], undefined],
-];
+const PAGE_LINK_RE = /\{page-dec-([0-9]+)\|([^{}|\r\n]+)\}/g;
+const REF_LINK_RE = /\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}/g;
 const INLINE_REWRITE_RE = /`([^`\n]+)`|\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}|\[([^\]\r\n]+)\]\(([^\s)\r\n]+)\)|<(https?:\/\/[^|>\s]+)\|([^>\r\n]+)>|<(https?:\/\/[^|>\s]+)>/g;
+const LINK_CLS = "inline-page-link text-primary underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-xs";
 
-export const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
-export const normalizeTone = (v: unknown, fb: Tone = "plain"): Tone => (typeof v === "string" && VALID_TONES.has(v as Tone) ? (v as Tone) : fb);
+const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
+const normalizeTone = (v: unknown, fb: Tone = "plain"): Tone => (typeof v === "string" && VALID_TONES.has(v as Tone) ? (v as Tone) : fb);
 const normStatusState = (v: unknown, fb: StatusState = "waiting"): StatusState =>
   typeof v === "string" && VALID_STATUS_STATES.has(v as StatusState) ? (v as StatusState) : fb;
-const trunc = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
+const normEq = (a: unknown, b: unknown) => {
+  const l = nonEmptyText(a).replace(/\s+/g, " ").toLowerCase(), r = nonEmptyText(b).replace(/\s+/g, " ").toLowerCase();
+  return Boolean(l && r && l === r);
+};
 const escMd = (s: string) => s.replace(/[\[\]]/g, (c) => (c === "[" ? "(" : ")"));
 const safeSlug = (raw: string, fb: string): string => {
   const s = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 38);
   return /^[a-z]/.test(s) ? s : `${fb}-${s || "1"}`.slice(0, 40);
 };
+
+/* ---------- Scoped link helpers & inline RichText for DecisionPanel controls ---------- */
 
 export function resolveSafeHref(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -109,8 +100,7 @@ export function resolveSafeHref(raw: unknown): string | null {
 
 export function resolveLinkTarget(target: string, links: LinkMap | null = null): string | null {
   if (!isRecord(links)) return resolveSafeHref(target);
-  return Object.prototype.hasOwnProperty.call(links, target) && typeof links[target] === "string"
-    ? resolveSafeHref(links[target]) : null;
+  return Object.prototype.hasOwnProperty.call(links, target) && typeof links[target] === "string" ? resolveSafeHref(links[target]) : null;
 }
 
 export function mergeLinkMaps(cardLinks: unknown, pageLinks: unknown): LinkMap | null {
@@ -143,25 +133,36 @@ export function urlLabel(raw: string): string {
   try { return new URL(raw).hostname; } catch { return raw; }
 }
 
-export function normalizeTable(columns: unknown, rows: unknown) {
-  const cols = Array.isArray(columns) ? columns.map((c) => (typeof c === "string" ? c : String(c ?? ""))) : [];
-  const normRows: Array<{ cells: Array<{ text: string; tone: Tone | null }>; tone: Tone | null }> = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const isObj = isRecord(row);
-    const cells = Array.isArray(row) ? row : isObj && Array.isArray(row.cells) ? (row.cells as unknown[]) : null;
-    if (!cells) continue;
-    const tone = isObj && VALID_TONES.has(row.tone as Tone) ? (row.tone as Tone) : null;
-    const mapped = cells.map((cell) => {
-      if (isRecord(cell)) {
-        return { text: typeof cell.text === "string" ? cell.text : String(cell.text ?? ""), tone: VALID_TONES.has(cell.tone as Tone) ? (cell.tone as Tone) : null };
-      }
-      return { text: typeof cell === "string" ? cell : String(cell ?? ""), tone: null };
-    });
-    if (mapped.some((c) => c.text.trim())) normRows.push({ cells: mapped, tone });
+const SafeLink = ({ href, label }: { href: string; label: string }) => {
+  const onOpenPage = React.useContext(PageLinkContext), pageId = onOpenPage ? parseLinkedPageId(href) : null;
+  return (
+    <a className={LINK_CLS} href={href} target="_blank" rel="noopener noreferrer"
+      onClick={pageId ? (ev) => {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        ev.preventDefault();
+        onOpenPage!(pageId);
+      } : undefined}
+    >{label}</a>
+  );
+};
+
+export function RichText({ text, links = null }: RichTextProps) {
+  if (typeof text !== "string" || !text) return null;
+  const mapped = isRecord(links), re = new RegExp((mapped ? REF_LINK_RE : PAGE_LINK_RE).source, "g"), out: React.ReactNode[] = [];
+  let last = 0, m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const label = m[2].trim();
+    if (!label) continue;
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const href = mapped ? resolveLinkTarget(m[1], links) : `/api/pages/page-dec-${m[1]}`;
+    out.push(href ? <SafeLink key={m.index} href={href} label={label} /> : label);
+    last = m.index + m[0].length;
   }
-  const hasCols = cols.some((c) => c.trim()), colCount = Math.max(cols.length, ...normRows.map((r) => r.cells.length), 0);
-  return normRows.length > 0 && colCount > 0 ? { cols, normRows, hasCols, colCount } : null;
+  if (last < text.length) out.push(text.slice(last));
+  return <>{out}</>;
 }
+
+/* ---------- Card-to-block mapping into cc-ui PageDoc ---------- */
 
 export function rewriteLinksForCcPage(raw: unknown, links: LinkMap | null, opts: { plainOnly?: boolean } = {}): string {
   if (typeof raw !== "string" || !raw) return "";
@@ -193,50 +194,120 @@ export function rewriteLinksForCcPage(raw: unknown, links: LinkMap | null, opts:
 }
 
 export function normalizeVisualBlock(block: PageBlock): PageBlock {
+  if (block.kind !== "visual") return block;
   const visual = nonEmptyText(block.visual), source = typeof block.source === "string" ? block.source : "", caption = block.caption;
+  let norm: PageBlock = visual === "mermaid" || visual === "dot"
+    ? { kind: "diagram", format: visual, source, caption }
+    : visual === "code" || visual.startsWith("code:")
+      ? { kind: "code", language: visual.startsWith("code:") ? visual.slice(5) : "", source, caption }
+      : { kind: "code", language: visual, source, caption };
   if (visual === "chart" || visual === "compare" || visual === "arch") {
     try {
       const p = JSON.parse(source) as Rec;
       if (p && typeof p === "object") {
-        if (visual === "chart") return Array.isArray(p.data) ? { ...p, kind: "chart", caption: caption ?? p.caption } : { kind: "chart", spec: p, caption };
-        if (visual === "compare" && Array.isArray(p.options)) return { kind: "compare", options: p.options, caption };
-        if (visual === "arch") return { kind: "diagram", arch: p, caption };
-      }
-    } catch { return { kind: "code", language: "json", source, caption }; }
+        if (visual === "chart") norm = Array.isArray(p.data) ? { ...p, kind: "chart", caption: caption ?? p.caption } : { kind: "chart", spec: p, caption };
+        else if (visual === "compare" && Array.isArray(p.options)) norm = { kind: "compare", options: p.options, caption };
+        else if (visual === "arch") norm = { kind: "diagram", arch: p, caption };
+        else norm = { kind: "code", language: "json", source, caption };
+      } else norm = { kind: "code", language: "json", source, caption };
+    } catch { norm = { kind: "code", language: "json", source, caption }; }
   }
-  if (visual === "code" || visual.startsWith("code:")) return { kind: "code", language: visual.startsWith("code:") ? visual.slice(5) : "", source, caption };
-  return visual === "mermaid" || visual === "dot" ? { kind: "diagram", format: visual, source, caption } : { kind: "code", language: visual, source, caption };
+  return { ...block, ...norm };
 }
 
 export function normalizeArchDoc(raw: unknown): ArchDoc | null {
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !raw.nodes.length) return null;
   const title = nonEmptyText(raw.title) || nonEmptyText(raw.name) || "Architecture diagram";
   const name = nonEmptyText(raw.name) || safeSlug(title, "arch");
-  const normNodes = (list: unknown): Rec[] => asRecs(list).flatMap((n) => {
-    const id = nonEmptyText(n.id);
+  const used = new Set<string>(), gMap = new Map<string, string>(), nMap = new Map<string, string>(), sMap = new Map<string, string>();
+  const alloc = (rawId: string, prefix: string): string => {
+    const base = ARCH_ID_RE.test(rawId) ? rawId : safeSlug(rawId, prefix);
+    let cand = base, n = 2;
+    while (used.has(cand)) cand = `${base.slice(0, 35)}-${n++}`;
+    used.add(cand);
+    return cand;
+  };
+  const gKind = new Map<string, string>(), rawGroups = asRecs(raw.groups);
+  for (const g of rawGroups) { const r = nonEmptyText(g.id); if (r && !gMap.has(r)) gMap.set(r, alloc(r, "g")); }
+  const groups = rawGroups.flatMap((g) => {
+    const r = nonEmptyText(g.id), id = gMap.get(r);
     if (!id) return [];
+    const k = g.kind === "machine" || g.kind === "process" || g.kind === "zone" ? g.kind : "zone";
+    gKind.set(id, k);
+    return [{ ...g, id, label: nonEmptyText(g.label) || r, kind: k }];
+  }).map((g) => {
+    const c: Rec = { ...g };
+    const parent = g.kind === "process" ? gMap.get(nonEmptyText(g.in)) : undefined;
+    if (parent && gKind.get(parent) === "machine") c.in = parent;
+    else { if (g.kind === "process") c.kind = "zone"; delete c.in; }
+    return c;
+  });
+  const validGroups = new Set(groups.map((g) => g.id as string));
+
+  const normNodes = (list: unknown): Rec[] => asRecs(list).flatMap((n) => {
+    const rawId = nonEmptyText(n.id);
+    if (!rawId) return [];
+    const id = nMap.get(rawId) ?? alloc(rawId, "n");
+    nMap.set(rawId, id);
     const hasStore = n.medium != null || Array.isArray(n.holds) || nonEmptyText(n.tag) !== "";
     const kind = ARCH_KINDS.has(nonEmptyText(n.kind)) ? nonEmptyText(n.kind) : hasStore ? "store" : "service";
-    const isStore = ARCH_STORES.has(kind);
-    const medium = isStore ? (ARCH_MEDIA.has(nonEmptyText(n.medium)) ? nonEmptyText(n.medium) : "disk") : undefined;
-    const out: Rec = { ...n, id, kind, name: nonEmptyText(n.name) || id, role: nonEmptyText(n.role) || nonEmptyText(n.about) || (medium ?? nonEmptyText(n.name) ?? id) };
+    const isStore = ARCH_STORES.has(kind), medium = isStore ? (ARCH_MEDIA.has(nonEmptyText(n.medium)) ? nonEmptyText(n.medium) : "disk") : undefined;
+    const grp = n.group != null ? gMap.get(nonEmptyText(n.group)) : undefined;
+    const out: Rec = { ...n, id, kind, name: nonEmptyText(n.name) || rawId, role: nonEmptyText(n.role) || nonEmptyText(n.about) || medium || nonEmptyText(n.name) || rawId };
     if (isStore) out.medium = medium; else { delete out.medium; delete out.tag; delete out.holds; }
+    if (grp && validGroups.has(grp)) out.group = grp; else delete out.group;
     if (Array.isArray(n.nodes) && n.nodes.length) out.nodes = normNodes(n.nodes); else delete out.nodes;
     return [out];
   });
   const nodes = normNodes(raw.nodes);
   if (!nodes.length) return null;
+
   const out: Rec = { ...raw, arch: 1, name, title, nodes };
+  if (groups.length) out.groups = groups; else delete out.groups;
+  const mapN = (v: unknown) => nMap.get(nonEmptyText(v));
+  const edges = asRecs(raw.edges).flatMap((e) => { const from = mapN(e.from), to = mapN(e.to); return from && to && from !== to ? [{ ...e, from, to }] : []; });
+  if (edges.length) out.edges = edges; else delete out.edges;
+  const normSteps = (list: unknown, isPath: boolean) => asRecs(list).flatMap((s) => {
+    const from = mapN(s.from), to = mapN(s.to), say = nonEmptyText(s.say);
+    if (!from || !to || !say) return [];
+    const copy: Rec = { ...s, from, to, say };
+    if (!isPath) delete copy.waitsFor;
+    return [copy];
+  });
+  if (isRecord(raw.path)) {
+    const steps = normSteps(raw.path.steps, true);
+    if (steps.length) out.path = { ...raw.path, title: nonEmptyText(raw.path.title) || "Path", steps }; else delete out.path;
+  }
   if (Array.isArray(raw.stories)) {
-    const used = new Set<string>();
-    out.stories = asRecs(raw.stories).flatMap((s, i) => {
-      const label = nonEmptyText(s.label);
-      if (!label || !Array.isArray(s.steps) || !s.steps.length) return [];
-      let id = nonEmptyText(s.id) || safeSlug(label, `story-${i + 1}`);
-      if (used.has(id)) id = `${id}-${i + 1}`.slice(0, 40);
-      used.add(id);
-      return [{ ...s, id, label }];
+    const seen = new Set<string>();
+    const stories = asRecs(raw.stories).flatMap((s, i) => {
+      const label = nonEmptyText(s.label), steps = normSteps(s.steps, false);
+      if (!label || !steps.length || seen.has(label)) return [];
+      seen.add(label);
+      const rawId = nonEmptyText(s.id) || safeSlug(label, `story-${i + 1}`), id = alloc(rawId, `story-${i + 1}`);
+      sMap.set(rawId, id);
+      return [{ ...s, id, label, steps }];
     });
+    if (stories.length) out.stories = stories; else delete out.stories;
+  }
+  if (Array.isArray(raw.notes)) {
+    const notes = asRecs(raw.notes).flatMap((n) => {
+      const text = nonEmptyText(n.text);
+      if (!text) return [];
+      if (n.on != null) { const on = mapN(n.on); return on ? [{ on, text }] : []; }
+      if (isRecord(n.edge)) {
+        const from = mapN(n.edge.from), to = mapN(n.edge.to);
+        if (from && to && edges.some((e) => (e.from === from && e.to === to) || (e.from === to && e.to === from))) return [{ edge: { from, to }, text }];
+      }
+      return [];
+    });
+    if (notes.length) out.notes = notes; else delete out.notes;
+  }
+  if (isRecord(raw.start)) {
+    const start: Rec = {};
+    if (raw.start.node != null && mapN(raw.start.node)) start.node = mapN(raw.start.node);
+    if (raw.start.story != null && sMap.get(nonEmptyText(raw.start.story))) start.story = sMap.get(nonEmptyText(raw.start.story));
+    if (Object.keys(start).length) out.start = start; else delete out.start;
   }
   return out as unknown as ArchDoc;
 }
@@ -244,10 +315,27 @@ export function normalizeArchDoc(raw: unknown): ArchDoc | null {
 const normRec = (raw: unknown): string =>
   typeof raw === "string" ? raw.trim() : isRecord(raw) ? (nonEmptyText(raw.label) || nonEmptyText(raw.title) || nonEmptyText(raw.name)) : "";
 
-function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standalone?: boolean; onHoistGlance?: (g: Glance) => boolean } = {}): Block[] {
-  const b = rawBlock.kind === "visual" ? { ...rawBlock, ...normalizeVisualBlock(rawBlock) } : rawBlock;
-  const rw = (v: unknown) => rewriteLinksForCcPage(v, links);
-  const standalone = Boolean(opts.standalone);
+function normTableRows(rawRows: unknown, links: LinkMap | null): TableRow[] {
+  const cell = (c: unknown): TableCell => isRecord(c)
+    ? (typeof c.tone === "string" && VALID_TONES.has(c.tone as Tone)
+      ? { text: rewriteLinksForCcPage(typeof c.text === "string" ? c.text : String(c.text ?? ""), links), tone: c.tone as Tone }
+      : rewriteLinksForCcPage(typeof c.text === "string" ? c.text : String(c.text ?? ""), links))
+    : rewriteLinksForCcPage(typeof c === "string" ? c : String(c ?? ""), links);
+  return (Array.isArray(rawRows) ? rawRows : []).flatMap<TableRow>((row) => {
+    const rawCells = Array.isArray(row) ? row : isRecord(row) && Array.isArray(row.cells) ? row.cells : null;
+    if (!rawCells) return [];
+    const cells = rawCells.map(cell);
+    if (!cells.some((c) => (typeof c === "string" ? c : c.text).trim())) return [];
+    return isRecord(row) && typeof row.tone === "string" && VALID_TONES.has(row.tone as Tone) ? [{ cells, tone: row.tone as Tone }] : [cells];
+  });
+}
+
+function convertBlock(
+  rawBlock: PageBlock,
+  links: LinkMap | null,
+  opts: { standalone?: boolean; changeContext?: ChangeRenderContext | null; onHoistGlance?: (g: Glance) => boolean } = {},
+): Block[] {
+  const b = normalizeVisualBlock(rawBlock), rw = (v: unknown) => rewriteLinksForCcPage(v, links), standalone = Boolean(opts.standalone);
   const base: { id?: string; title?: string; tab?: string; text?: string; fold?: boolean; group?: string } = {};
   if (nonEmptyText(b.id)) base.id = nonEmptyText(b.id);
   if (nonEmptyText(b.title)) base.title = rewriteLinksForCcPage(b.title, links, { plainOnly: true });
@@ -267,18 +355,16 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
       const happened = rw(b.happened), matters = rw(b.matters);
       if (!happened && !matters) return [];
       const rulings = Array.isArray(b.rulings) ? b.rulings.map(rw).filter(Boolean) : [];
-      return [{ ...base, kind: "story", happened, matters, ...(rulings.length ? { rulings } : {}) }];
+      if (happened && matters) return [{ ...base, kind: "story", happened, matters, ...(rulings.length ? { rulings } : {}) }];
+      const parts = [happened && `**What happened:** ${happened}`, matters && `**Why it matters:** ${matters}`, ...rulings.map((r) => `> ${r}`)].filter(Boolean);
+      return [{ ...base, kind: "text", text: parts.join("\n\n") }];
     }
     case "table": {
-      const t = normalizeTable(b.columns, b.rows);
-      if (!t) return [];
-      const columns = Array.from({ length: t.colCount }, (_, i) => rw(t.cols[i] ?? ""));
-      const rows: TableRow[] = t.normRows.map((r) => {
-        const cells: TableCell[] = r.cells.map((c) => (c.tone ? { text: rw(c.text), tone: c.tone } : rw(c.text)));
-        return r.tone ? { cells, tone: r.tone } : cells;
-      });
+      const cols = Array.isArray(b.columns) ? b.columns.map((c) => rw(typeof c === "string" ? c : String(c ?? ""))) : [], rows = normTableRows(b.rows, links);
+      if (!rows.length) return [];
+      const n = Math.max(cols.length, ...rows.map((r) => (Array.isArray(r) ? r.length : r.cells.length)));
       const text = cap ? (base.text && !base.text.includes(cap) ? `${base.text} — ${cap}` : base.text || cap) : base.text;
-      return [{ ...base, ...(text ? { text } : {}), kind: "table", columns, rows }];
+      return [{ ...base, ...(text ? { text } : {}), kind: "table", columns: Array.from({ length: n }, (_, i) => cols[i] ?? ""), rows }];
     }
     case "options": {
       const recommended = normRec(b.recommended), reason = rw(b.reason);
@@ -292,9 +378,8 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
       });
       if (!options.length && !recommended && !reason) return [];
       const out: Block[] = [], recText = reason || (recommended && !options.some((o) => o.label === recommended) ? recommended : "");
-      if (recText && !base.group && !base.fold) {
-        out.push({ kind: "callout", tone: "info", title: recommended ? `Recommended: ${recommended}` : "Recommendation", text: recText });
-      } else if (recText) {
+      if (recText && !base.group && !base.fold) out.push({ kind: "callout", tone: "info", title: recommended ? `Recommended: ${recommended}` : "Recommendation", text: recText });
+      else if (recText) {
         const idx = options.findIndex((o) => o.label === recommended);
         if (idx >= 0) options[idx] = { ...options[idx], detail: options[idx].detail ? `${options[idx].detail} — ${recText}` : recText };
         else base.text = base.text ? `${base.text} — ${recText}` : recText;
@@ -321,10 +406,7 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
       const side = (s: unknown): string | BeforeAfterImage => {
         if (typeof s === "string") return rw(s);
         if (!isRecord(s)) return "";
-        if (standalone) {
-          const bits = [nonEmptyText(s.label) && `**${nonEmptyText(s.label)}**`, rw(s.alt), rw(s.caption)].filter(Boolean);
-          return bits.length ? bits.join("\n\n") : "Image available in the live dashboard.";
-        }
+        if (standalone) return [nonEmptyText(s.label) && `**${nonEmptyText(s.label)}**`, rw(s.alt), rw(s.caption)].filter(Boolean).join("\n\n") || "Image available in the live dashboard.";
         const src = resolveSafeImageSrc(s.src);
         return src ? { src, alt: typeof s.alt === "string" ? s.alt : "", ...(nonEmptyText(s.label) ? { label: nonEmptyText(s.label) } : {}), ...(nonEmptyText(s.caption) ? { caption: rw(s.caption) } : {}) } : "Unsupported image source.";
       };
@@ -337,11 +419,11 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
       });
       if (items.length) return [{ ...base, kind: "status", items }];
       const st = rewriteLinksForCcPage(b.status, links, { plainOnly: true }), ch = rw(b.changed), nx = rw(b.next), why = rw(b.why);
+      const note = base.text && !normEq(base.text, st) && !normEq(base.text, nx) && !normEq(base.text, ch) ? base.text : "";
       if (st || ch || nx) {
         const g: Glance = { tone: normalizeTone(b.tone, "info"), status: st, ...(ch ? { changed: ch } : {}), next: nx, ...(why ? { why } : {}) };
-        if (!base.group && !base.fold && opts.onHoistGlance?.(g)) return [];
-        const parts = [st && `**Status:** ${st}`, ch && `**What changed:** ${ch}`, nx && `**Next:** ${nx}${why ? ` — ${why}` : ""}`].filter(Boolean);
-        return [{ ...base, kind: "callout", tone: g.tone, text: parts.join("\n\n") }];
+        if (!base.group && !base.fold && opts.onHoistGlance?.(g)) return note ? [{ kind: "text", text: note }] : [];
+        return [{ ...base, kind: "callout", tone: g.tone, text: [st && `**Status:** ${st}`, ch && `**What changed:** ${ch}`, nx && `**Next:** ${nx}${why ? ` — ${why}` : ""}`, note].filter(Boolean).join("\n\n") }];
       }
       return nonEmptyText(b.state) || base.text ? [{ ...base, kind: "status", state: normStatusState(b.state), text: base.text ?? "" }] : [];
     }
@@ -350,7 +432,7 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
         const href = !it.href && !it.url && typeof it.target === "string" ? resolveLinkTarget(it.target, links) : resolveSafeHref(it.href || it.url || "");
         const label = nonEmptyText(it.label) || nonEmptyText(it.title) || (href ? urlLabel(href) : "");
         if (!label) return [];
-        const note = rw(it.note ?? it.description);
+        const note = rw(nonEmptyText(it.note) || nonEmptyText(it.description));
         return [`- ${href ? `[${escMd(label)}](${href})` : label}${note ? ` — ${note}` : ""}`];
       });
       return items.length ? [{ ...base, kind: "text", text: items.join("\n") }] : [];
@@ -370,33 +452,28 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
       return [{ ...base, kind: "chart", ...(data?.length ? { chartType: b.chartType === "line" || b.chartType === "area" ? b.chartType : "bar", data } : { spec }), ...(typeof b.xLabel === "string" ? { xLabel: b.xLabel } : {}), ...(typeof b.yLabel === "string" ? { yLabel: b.yLabel } : {}), ...(cap ? { caption: cap } : {}) }];
     }
     case "code": return [{ ...base, kind: "code", source: typeof b.source === "string" ? b.source : "", ...(typeof b.language === "string" ? { language: b.language } : {}), ...(cap ? { caption: cap } : {}) }];
-    case "image": {
-      if (standalone) {
-        const bits = [base.text, rw(b.alt), cap].filter((v, i, a): v is string => Boolean(v) && a.indexOf(v) === i);
-        return [{ ...base, kind: "callout", tone: "plain", title: base.title || "Image", text: bits.join("\n\n") || "Image available in the live dashboard." }];
-      }
-      const src = resolveSafeImageSrc(b.src);
-      return [src ? { ...base, kind: "image", src, alt: typeof b.alt === "string" ? b.alt : "", ...(cap ? { caption: cap } : {}) } : { ...base, kind: "text", text: "Unsupported image source." }];
-    }
+    case "image":
     case "video": {
       if (standalone) {
-        const chapters = asRecs(b.chapters).map((c) => nonEmptyText(c.label)).filter(Boolean);
+        const chapters = b.kind === "video" ? asRecs(b.chapters).map((c) => nonEmptyText(c.label)).filter(Boolean) : [];
         const bits = [base.text, rw(b.alt), cap, chapters.length ? `Chapters: ${chapters.join(", ")}` : ""].filter((v, i, a): v is string => Boolean(v) && a.indexOf(v) === i);
-        return [{ ...base, kind: "callout", tone: "plain", title: base.title || "Video", text: bits.join("\n\n") || "Video available in the live dashboard." }];
+        return [{ ...base, kind: "callout", tone: "plain", title: base.title || (b.kind === "video" ? "Video" : "Image"), text: bits.join("\n\n") || `${b.kind === "video" ? "Video" : "Image"} available in the live dashboard.` }];
       }
-      const src = resolveSafeImageSrc(b.src) || (typeof b.src === "string" && b.src.startsWith("/") ? b.src : null);
-      if (!src) return [{ ...base, kind: "text", text: "Unsupported video source." }];
-      const poster = b.poster ? resolveSafeImageSrc(b.poster) ?? undefined : undefined;
-      return [{ ...base, kind: "video", src, ...(poster ? { poster } : {}), ...(typeof b.alt === "string" ? { alt: b.alt } : {}), ...(cap ? { caption: cap } : {}), ...(Array.isArray(b.chapters) ? { chapters: b.chapters } : {}) }];
+      const src = resolveSafeImageSrc(b.src) || (b.kind === "video" && typeof b.src === "string" && b.src.startsWith("/") ? b.src : null);
+      if (!src) return [{ ...base, kind: "text", text: `Unsupported ${b.kind} source.` }];
+      const poster = b.kind === "video" && b.poster ? resolveSafeImageSrc(b.poster) ?? undefined : undefined;
+      return [b.kind === "video"
+        ? { ...base, kind: "video", src, ...(poster ? { poster } : {}), ...(typeof b.alt === "string" ? { alt: b.alt } : {}), ...(cap ? { caption: cap } : {}), ...(Array.isArray(b.chapters) ? { chapters: b.chapters } : {}) }
+        : { ...base, kind: "image", src, alt: typeof b.alt === "string" ? b.alt : "", ...(cap ? { caption: cap } : {}) }];
     }
     case "change": {
       const cid = nonEmptyText(b.change) || nonEmptyText(b.key), det = isRecord(b.change_detail) ? b.change_detail : null;
       const rawSec = isRecord(det?.sections) ? det!.sections : isRecord(b.sections) ? (b.sections as Rec) : null;
       const desc = rw(rawSec?.description ?? det?.body ?? rawSec?.body), sections: PrSections = {};
       if (desc) sections.body = desc;
-      if (rawSec) for (const [k] of CHANGE_SECTIONS) { const v = rw(rawSec[k]); if (v && (!desc || !desc.toLowerCase().includes(v.toLowerCase()))) sections[k] = v; }
+      if (rawSec) for (const k of CHANGE_SECTION_KEYS) { const v = rw(rawSec[k]); if (v && (!desc || !desc.toLowerCase().includes(v.toLowerCase()))) sections[k] = v; }
       const checks: Record<string, string> = {}, rawChecks = isRecord(det?.checks) ? det!.checks : isRecord(b.checks) ? (b.checks as Rec) : null;
-      if (rawChecks) for (const [k, v] of Object.entries(rawChecks)) if (nonEmptyText(k) && typeof v === "string" && v.trim()) checks[k] = v.trim();
+      if (rawChecks) for (const [k, v] of Object.entries(rawChecks)) if (nonEmptyText(k) && typeof v === "string" && v.trim()) checks[nonEmptyText(k)] = v.trim();
       const files = (Array.isArray(det?.files) ? det!.files : Array.isArray(b.files) ? (b.files as unknown[]) : []).map(nonEmptyText).filter(Boolean);
       const safeUrl = resolveSafeHref(det?.url ?? b.url), rec = normRec(det?.recommended ?? b.recommended), reason = rw(det?.reason ?? b.reason);
       const baseRef = nonEmptyText(det?.base ?? b.base), branchRef = nonEmptyText(det?.branch ?? b.branch);
@@ -406,38 +483,32 @@ function convertBlock(rawBlock: PageBlock, links: LinkMap | null, opts: { standa
         const bits = [cid && cid !== base.title ? `Change \`${cid}\`` : "", base.text || (b.change_detail === null ? "Change details unavailable." : "")].filter(Boolean);
         return [{ ...base, kind: "callout", tone: "plain", title: base.title || cid || "Change", text: bits.join("\n\n") || `Change \`${cid}\`` }];
       }
-      if (base.text && !sections.summary && (!desc || !desc.toLowerCase().includes(base.text.toLowerCase()))) sections.summary = base.text;
+      const ctx = opts.changeContext;
+      const showRec = Boolean((rec || reason) && !((!rec || normEq(rec, ctx?.recommended)) && (!reason || normEq(reason, ctx?.reason))));
+      const rawTitle = nonEmptyText(rawSec?.title) || nonEmptyText(det?.title) || base.title || cid || "Change";
       const out: Block[] = [];
-      if (rec || reason) out.push({ kind: "callout", tone: "info", title: rec ? `Recommended: ${rec}` : "Recommendation", text: reason || rec });
+      if (showRec) out.push({ kind: "callout", tone: "info", title: rec ? `Recommended: ${rec}` : "Recommendation", text: reason || rec });
       out.push({
-        ...base, kind: "change", key: cid || undefined, title: nonEmptyText(rawSec?.title) || nonEmptyText(det?.title) || base.title || cid || "Change",
+        ...base, kind: "change", key: cid || undefined, title: normEq(rawTitle, ctx?.title) ? (cid || "") : rawTitle,
         ...(baseRef ? { base: baseRef } : {}), ...(branchRef ? { branch: branchRef } : {}),
         ...(safeUrl ? { url: safeUrl } : {}), ...(Object.keys(checks).length ? { checks } : {}),
         ...(files.length ? { files } : {}), ...(Object.keys(sections).length ? { sections } : {}),
       });
       return out;
     }
-    case "custom": {
-      if (standalone) {
-        const text = base.text || "Interactive preview is available in the live dashboard.";
-        return [{ ...base, kind: "callout", tone: "plain", title: base.title || "Interactive preview", text }];
-      }
-      const copy = { ...b } as Rec;
-      delete copy.scope; delete copy.card;
-      return [{ ...(copy as unknown as Block), ...base }];
-    }
+    case "custom":
+      return standalone ? [{ ...base, kind: "callout", tone: "plain", title: base.title || "Interactive preview", text: base.text || "Interactive preview is available in the live dashboard." }] : [];
     case "tasks": case "progress": case "path": case "timeline": case "diff": case "run": {
-      const copy = { ...b } as Rec;
-      delete copy.scope; delete copy.card;
-      return [{ ...(copy as unknown as Block), ...base }];
+      const hasInline =
+        (b.kind === "tasks" && Array.isArray(b.tasks) && b.tasks.length > 0) ||
+        ((b.kind === "progress" || b.kind === "path") && Array.isArray(b.steps) && b.steps.length > 0) ||
+        (b.kind === "timeline" && Array.isArray(b.events) && b.events.length > 0) ||
+        (b.kind === "diff" && Array.isArray(b.files) && b.files.length > 0) ||
+        (b.kind === "run" && (b.result != null || b.status != null || (Array.isArray(b.steps) && b.steps.length > 0) || (Array.isArray(b.produced) && b.produced.length > 0)));
+      return hasInline ? [{ ...(b as unknown as Block), ...base, scope: undefined }] : [];
     }
     default: return [];
   }
-}
-
-export interface CcPageDocInput {
-  id?: string | null; title?: string | null; story?: string | null;
-  glance?: DecisionGlance | null; page_blocks?: readonly PageBlock[] | null; links?: LinkMap | null;
 }
 
 export function toCcPageDoc(input: CcPageDocInput, opts: { standalone?: boolean } = {}): PageDoc {
@@ -454,336 +525,15 @@ export function toCcPageDoc(input: CcPageDocInput, opts: { standalone?: boolean 
   const blocks: Block[] = [];
   for (const raw of Array.isArray(input.page_blocks) ? input.page_blocks : []) {
     if (raw && typeof raw === "object" && typeof raw.kind === "string") {
-      blocks.push(...convertBlock(raw, links, { standalone: opts.standalone, onHoistGlance: (g) => (glance ? false : ((glance = g), true)) }));
+      blocks.push(...convertBlock(raw, links, {
+        standalone: opts.standalone,
+        changeContext: input.changeContext,
+        onHoistGlance: (g) => (glance ? false : ((glance = g), true)),
+      }));
     }
   }
   return { title, ...(summary ? { summary } : {}), ...(glance ? { glance } : {}), blocks };
 }
-
-/* ---------- Mermaid flowchart / DOT SVG visualRenderer for <cc-page> ---------- */
-
-const cleanFlowLabel = (raw: string) => {
-  let t = raw.trim();
-  if (t.length >= 2 && ((t[0] === '"' && t.endsWith('"')) || (t[0] === "'" && t.endsWith("'")))) t = t.slice(1, -1).replace(/\\(["'])/g, "$1");
-  if (t.length >= 2 && t[0] === "`" && t.endsWith("`")) t = t.slice(1, -1);
-  return t.replace(/<br\s*\/?>|\\n/gi, "\n").replace(/#quot;/gi, '"').replace(/#amp;/gi, "&").replace(/#lt;/gi, "<").replace(/#gt;/gi, ">").replace(/#39;/gi, "'").trim();
-};
-
-function splitFlowLine(line: string): string[] {
-  let inQ = false, depth = 0, start = 0;
-  const out: string[] = [];
-  for (let i = 0; i < line.length; i += 1) {
-    const c = line[i];
-    if (c === '"' && line[i - 1] !== "\\") inQ = !inQ;
-    else if (!inQ) {
-      if (c === "%" && line[i + 1] === "%") { line = line.slice(0, i); break; }
-      if (c === "[" || c === "(" || c === "{") depth += 1;
-      else if ((c === "]" || c === ")" || c === "}") && depth > 0) depth -= 1;
-      else if (c === ";" && depth === 0) { const p = line.slice(start, i).trim(); if (p) out.push(p); start = i + 1; }
-    }
-  }
-  const tail = line.slice(start).trim();
-  if (tail) out.push(tail);
-  return out;
-}
-
-function readFlowNode(s: string, at: number) {
-  let i = at;
-  while (i < s.length && /\s/.test(s[i])) i += 1;
-  if (i >= s.length || !/[A-Za-z0-9_]/.test(s[i])) return null;
-  const id0 = i;
-  while (i < s.length && (/[A-Za-z0-9_]/.test(s[i]) || (((s[i] === "-" && s[i - 1] !== "-") || s[i] === ".") && i + 1 < s.length && /[A-Za-z0-9_]/.test(s[i + 1])))) i += 1;
-  const id = s.slice(id0, i);
-  let label = "", shape: GraphNode["shape"];
-  for (const [open, closes, sh] of FLOW_SHAPES) {
-    if (!s.startsWith(open, i)) continue;
-    let j = i + open.length, inQ = false, depth = 0;
-    const nest = open.length === 1 && open !== ">" ? open : "";
-    for (; j < s.length; j += 1) {
-      if (s[j] === '"' && s[j - 1] !== "\\") { inQ = !inQ; continue; }
-      if (inQ) continue;
-      if (depth === 0) { const hit = closes.find((c) => s.startsWith(c, j)); if (hit) { label = cleanFlowLabel(s.slice(i + open.length, j)); shape = sh; i = j + hit.length; break; } }
-      if (nest && s[j] === nest) depth += 1; else if (nest && s[j] === closes[0] && depth > 0) depth -= 1;
-    }
-    break;
-  }
-  const cls = s.slice(i).match(/^:::[A-Za-z0-9_-]+/);
-  if (cls) i += cls[0].length;
-  return { id, label, shape, next: i };
-}
-
-function readFlowNodes(s: string, at: number) {
-  const first = readFlowNode(s, at);
-  if (!first) return null;
-  const list = [first];
-  let pos = first.next;
-  for (let amp: RegExpMatchArray | null; (amp = s.slice(pos).match(/^\s*&\s*/)); ) {
-    const nxt = readFlowNode(s, pos + amp[0].length);
-    if (!nxt) break;
-    list.push(nxt); pos = nxt.next;
-  }
-  return { list, next: pos };
-}
-
-function wrapFlowLines(raw: string, max = 22): string[] {
-  const out: string[] = [];
-  for (const part of raw.split("\n")) {
-    const t = part.trim();
-    if (!t) continue;
-    let cur = "";
-    for (const word of t.split(/\s+/)) {
-      if (cur && cur.length + 1 + word.length <= max) { cur = `${cur} ${word}`; continue; }
-      if (cur) { out.push(cur); cur = ""; }
-      for (let i = 0; i < word.length; i += max) { const c = word.slice(i, i + max); if (i + max < word.length) out.push(c); else cur = c; }
-    }
-    if (cur) out.push(cur);
-  }
-  return out;
-}
-
-function readFlowArrow(s: string, at: number) {
-  let i = at;
-  while (i < s.length && /\s/.test(s[i])) i += 1;
-  const t = s.slice(i);
-  const dot = t.match(/^-\.\s+([\s\S]+?)\s+\.(->|-)/) ?? t.match(/^-\.([^.\n]+?)\.(->|-)/);
-  if (dot) return { label: cleanFlowLabel(dot[1]), dashed: true, thick: false, directed: dot[2] === "->", bidir: false, invisible: false, next: i + dot[0].length };
-  const thick = t.match(/^==\s+([\s\S]+?)\s+==+(>|=)/);
-  if (thick) return { label: cleanFlowLabel(thick[1]), dashed: false, thick: true, directed: thick[2] === ">", bidir: false, invisible: false, next: i + thick[0].length };
-  const solid = t.match(/^--\s+([\s\S]+?)\s+--+(>|-)/);
-  if (solid) return { label: cleanFlowLabel(solid[1]), dashed: false, thick: false, directed: solid[2] === ">", bidir: false, invisible: false, next: i + solid[0].length };
-  const opM = t.match(/^(<--+>|<-+\.+->|<==+>|o--+o|x--+x|-\.+->|--+>|==+>|-\.-|--+[ox]|---+|===+|~~~+)/);
-  if (!opM) return null;
-  let next = i + opM[1].length, label = "", p = next;
-  while (p < s.length && /\s/.test(s[p])) p += 1;
-  if (s[p] === "|") {
-    let j = p + 1, inQ = false;
-    while (j < s.length && (inQ || s[j] !== "|")) { if (s[j] === '"' && s[j - 1] !== "\\") inQ = !inQ; j += 1; }
-    if (s[j] === "|") { label = cleanFlowLabel(s.slice(p + 1, j)); next = j + 1; }
-  }
-  const op = opM[1], invisible = op.startsWith("~"), bidir = !invisible && /^[<ox]/.test(op);
-  return { label: invisible ? "" : label, dashed: op.includes("."), thick: op.includes("="), directed: !invisible && (op.endsWith(">") || bidir), bidir, invisible, next };
-}
-
-export function parseFlowDiagram(format: "mermaid" | "dot", source: string): ParsedFlow | null {
-  const nodes = new Map<string, GraphNode>(), edges: GraphEdge[] = [];
-  let direction: FlowDir = "LR";
-  const addNode = (t: Map<string, GraphNode>, id: string, lbl: string, shape?: GraphNode["shape"], group?: string) => {
-    const cid = id.trim(), cl = lbl.trim();
-    if (!cid) return;
-    const prev = t.get(cid);
-    if (!prev) t.set(cid, { id: cid, label: cl || cid, shape, group });
-    else { if (cl && prev.label === cid) prev.label = cl; if (shape && !prev.shape) prev.shape = shape; if (group && !prev.group) prev.group = group; }
-  };
-  const lines = String(source ?? "").replace(/\r/g, "").split("\n");
-  if (format === "dot") {
-    for (const raw of lines) {
-      const line = raw.trim().replace(/;$/, "");
-      if (!line || line.startsWith("//") || /^(?:di)?graph\b|\{|\}/i.test(line)) continue;
-      const em = line.match(/^([A-Za-z0-9_.-]+)\s*->\s*([A-Za-z0-9_.-]+)(?:\s*\[([^\]]*)\])?/);
-      if (em) { const at = em[3] || ""; addNode(nodes, em[1], ""); addNode(nodes, em[2], ""); edges.push({ from: em[1], to: em[2], label: at.match(/label\s*=\s*"([^"]*)"/)?.[1] || "", dashed: /style\s*=\s*"?dashed"?/i.test(at) }); continue; }
-      const nm = line.match(/^([A-Za-z0-9_.-]+)\s*\[([^\]]*)\]/);
-      if (nm) addNode(nodes, nm[1], nm[2].match(/label\s*=\s*"([^"]*)"/)?.[1] || "");
-    }
-    return nodes.size && edges.length ? { direction, nodes: Array.from(nodes.values()), edges, groups: null } : null;
-  }
-  type Sub = { id: string; title: string; parentId?: string; nodes: Map<string, GraphNode>; edges: GraphEdge[]; depth: number };
-  const stmts = lines.flatMap(splitFlowLine), declaredSubs = new Set<string>();
-  for (const stmt of stmts) {
-    const sm = stmt.match(/^subgraph\s+(.+)$/i);
-    if (!sm) continue;
-    const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), ref = bm ? bm[1] : cleanFlowLabel(sm[1]);
-    if (bm || /^[A-Za-z0-9_.-]+$/.test(ref)) declaredSubs.add(ref);
-  }
-  const allSubs: Sub[] = [], stack: Sub[] = [], subByRef = new Map<string, Sub>(), subOrder: Array<{ from: string; to: string }> = [];
-  let hasUngrouped = false, sawHead = false, hasNested = false;
-  for (const stmt of stmts) {
-    if (!sawHead) {
-      if (NON_FLOW_RE.test(stmt)) return null;
-      const hm = stmt.match(/^(?:flowchart|graph)(?:\s+(LR|RL|TD|TB|BT))?$/i);
-      sawHead = true;
-      if (hm) { const d = (hm[1] || "LR").toUpperCase(); direction = d === "TB" ? "TD" : (d as FlowDir); continue; }
-    }
-    const sm = stmt.match(/^subgraph\s+(.+)$/i);
-    if (sm) {
-      const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), parent = stack[stack.length - 1];
-      if (parent) hasNested = true;
-      const title = bm ? cleanFlowLabel(bm[2]) : cleanFlowLabel(sm[1]), id = bm ? bm[1] : `sub-${allSubs.length + 1}`;
-      const rec: Sub = { id, title: title || id, parentId: parent?.id, nodes: new Map(), edges: [], depth: stack.length };
-      allSubs.push(rec); stack.push(rec); subByRef.set(id, rec);
-      if (!bm && /^[A-Za-z0-9_.-]+$/.test(title)) subByRef.set(title, rec);
-      continue;
-    }
-    if (/^end$/i.test(stmt)) { if (stack.length) stack.pop(); continue; }
-    if (FLOW_DIRECTIVE_RE.test(stmt)) continue;
-    const cur = stack[stack.length - 1], top = stack[0];
-    const reg = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => {
-      addNode(nodes, tok.id, tok.label, tok.shape, cur?.id);
-      for (const s of stack) addNode(s.nodes, tok.id, tok.label, tok.shape, cur?.id);
-      if (!top && !nodes.get(tok.id)?.group) hasUngrouped = true;
-    };
-    const lhs0 = readFlowNodes(stmt, 0);
-    if (!lhs0) continue;
-    let pos = lhs0.next;
-    while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
-    if (pos >= stmt.length) { lhs0.list.forEach(reg); continue; }
-    let lhs = lhs0.list, ok = true;
-    const pNodes = [...lhs], pEdges: GraphEdge[] = [];
-    while (pos < stmt.length) {
-      const arr = readFlowArrow(stmt, pos), rhs = arr ? readFlowNodes(stmt, arr.next) : null;
-      if (!arr || !rhs) { ok = false; break; }
-      for (const a of lhs) for (const b of rhs.list) pEdges.push({ from: a.id, to: b.id, label: arr.label, dashed: arr.dashed, thick: arr.thick, directed: arr.directed, bidir: arr.bidir, invisible: arr.invisible });
-      pNodes.push(...rhs.list); lhs = rhs.list; pos = rhs.next;
-      while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
-    }
-    if (!ok || !pEdges.length) continue;
-    const isSubRef = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => !tok.label && !tok.shape && !nodes.has(tok.id) && declaredSubs.has(tok.id);
-    for (const tok of pNodes) if (!isSubRef(tok)) reg(tok);
-    for (const e of pEdges) {
-      if ((!nodes.has(e.from) && declaredSubs.has(e.from)) || (!nodes.has(e.to) && declaredSubs.has(e.to))) { if (e.invisible) subOrder.push({ from: e.from, to: e.to }); continue; }
-      edges.push(e); if (top) top.edges.push(e); else hasUngrouped = true;
-    }
-  }
-  const hasSubOrder = subOrder.some((o) => (nodes.has(o.from) || (subByRef.get(o.from)?.nodes.size ?? 0) > 0) && (nodes.has(o.to) || (subByRef.get(o.to)?.nodes.size ?? 0) > 0));
-  if (!nodes.size || (!edges.length && !hasSubOrder)) return null;
-  const topSubs = allSubs.filter((g) => g.depth === 0);
-  const cross = edges.some((e) => { const ga = nodes.get(e.from)?.group, gb = nodes.get(e.to)?.group; return ga && gb && ga !== gb; });
-  const validGroups = !hasUngrouped && !hasNested && !cross && topSubs.length >= 2 && topSubs.every((g) => g.title && g.nodes.size > 0 && (g.edges.length > 0 || hasSubOrder))
-    ? topSubs.map((g) => ({ title: g.title, nodes: Array.from(g.nodes.values()), edges: g.edges })) : null;
-  if (!validGroups && subOrder.length) {
-    for (const o of subOrder) {
-      const fromIds = nodes.has(o.from) ? [o.from] : Array.from(subByRef.get(o.from)?.nodes.keys() ?? []);
-      const toSub = !nodes.has(o.to) ? subByRef.get(o.to) : undefined;
-      let toIds = nodes.has(o.to) ? [o.to] : [];
-      if (toSub) {
-        const inner = new Set(toSub.nodes.keys()), entered = new Set(edges.filter((e) => inner.has(e.from) && inner.has(e.to)).map((e) => e.to));
-        const roots = Array.from(inner).filter((id) => !entered.has(id));
-        toIds = roots.length ? roots : Array.from(inner);
-      }
-      for (const f of fromIds) for (const t of toIds) if (f !== t) edges.push({ from: f, to: t, label: "", dashed: false, directed: false, invisible: true });
-    }
-  }
-  const inlineGroups = !validGroups && allSubs.some((g) => g.nodes.size > 0) ? allSubs.map((g) => ({ id: g.id, label: g.title, parentId: g.parentId })) : undefined;
-  return { direction, nodes: Array.from(nodes.values()), edges, groups: validGroups, inlineGroups };
-}
-
-let svgSeq = 0;
-const escXml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-
-function layoutGraphMarkup(nodes: GraphNode[], edges: GraphEdge[], direction: FlowDir, groups: readonly GraphGroup[] | undefined, markerId: string, startId: string) {
-  const vertical = direction === "TD" || direction === "BT", reverse = direction === "RL" || direction === "BT";
-  const idSet = new Set(nodes.map((n) => n.id)), inDeg = new Map(nodes.map((n) => [n.id, 0])), adj = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
-  for (const e of edges) if (idSet.has(e.from) && idSet.has(e.to)) { adj.get(e.from)!.push(e.to); inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1); }
-  const layer = new Map<string, number>(), queue = nodes.filter((n) => !inDeg.get(n.id)).map((n) => n.id);
-  if (!queue.length && nodes.length) queue.push(nodes[0].id);
-  queue.forEach((id) => layer.set(id, 0));
-  while (queue.length) {
-    const cur = queue.shift()!, nxtL = (layer.get(cur) || 0) + 1;
-    for (const nxt of adj.get(cur) || []) if (!layer.has(nxt) || (layer.get(nxt)! < nxtL && nxtL < nodes.length)) { layer.set(nxt, nxtL); queue.push(nxt); }
-  }
-  const gIdx = new Map((groups ?? []).map((g, i) => [g.id, i])), buckets = new Map<number, GraphNode[]>();
-  for (const n of nodes) { const c = layer.get(n.id) ?? 0; buckets.set(c, [...(buckets.get(c) ?? []), n]); }
-  const keys = Array.from(buckets.keys()).sort((a, b) => (reverse ? b - a : a - b));
-  for (const k of keys) buckets.get(k)!.sort((a, b) => (gIdx.get(a.group ?? "") ?? 999) - (gIdx.get(b.group ?? "") ?? 999));
-
-  const meta = new Map<string, { w: number; h: number; lines: string[] }>();
-  for (const n of nodes) {
-    const ls = wrapFlowLines(String(n.label || n.id)), lines = ls.length ? ls : wrapFlowLines(n.id);
-    if (!lines.length) lines.push(n.id);
-    meta.set(n.id, { w: Math.max(152, Math.min(224, Math.ceil(Math.max(...lines.map((l) => l.length)) * 8 + 28))), h: Math.max(54, 24 + lines.length * 17 + (n.shape === "diamond" ? 12 : 0)), lines });
-  }
-  const hasGroups = Boolean(groups?.length && nodes.some((n) => n.group && gIdx.has(n.group)));
-  const gapMain = vertical ? 54 : 84, gapCross = 26, gGap = 22, padX = hasGroups ? 34 : 18, padTop = hasGroups ? 44 : 18;
-  const pos = new Map<string, { x: number; y: number; w: number; h: number }>();
-  const stepGap = (list: GraphNode[], i: number) => gapCross + (list[i - 1].group !== list[i].group && (list[i - 1].group || list[i].group) ? gGap : 0);
-  const crossSpans = keys.map((k) => buckets.get(k)!.reduce((a, n, i) => a + (vertical ? meta.get(n.id)!.w : meta.get(n.id)!.h) + (i > 0 ? stepGap(buckets.get(k)!, i) : 0), 0));
-  const maxCross = Math.max(vertical ? 152 : 54, ...crossSpans);
-  let mainPos = vertical ? padTop : padX;
-  keys.forEach((k, li) => {
-    const list = buckets.get(k)!, mSize = Math.max(...list.map((n) => (vertical ? meta.get(n.id)!.h : meta.get(n.id)!.w)));
-    let cPos = (vertical ? padX : padTop) + (maxCross - crossSpans[li]) / 2;
-    list.forEach((n, ci) => {
-      if (ci > 0) cPos += stepGap(list, ci);
-      const m = meta.get(n.id)!;
-      pos.set(n.id, vertical ? { x: cPos, y: mainPos + (mSize - m.h) / 2, w: m.w, h: m.h } : { x: mainPos + (mSize - m.w) / 2, y: cPos, w: m.w, h: m.h });
-      cPos += vertical ? m.w : m.h;
-    });
-    mainPos += mSize + gapMain;
-  });
-
-  const gBoxes: Array<{ g: GraphGroup; x: number; y: number; w: number; h: number }> = [];
-  if (hasGroups && groups) {
-    const byId = new Map<string, { x: number; y: number; w: number; h: number }>();
-    for (const g of [...groups].reverse()) {
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const n of nodes) if (n.group === g.id) { const p = pos.get(n.id)!; x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x + p.w); y1 = Math.max(y1, p.y + p.h); }
-      for (const cg of groups) if (cg.parentId === g.id && byId.has(cg.id)) { const b = byId.get(cg.id)!; x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); }
-      if (x0 < Infinity) { const b = { x: x0 - 14, y: y0 - 26, w: Math.max(x1 - x0 + 28, g.label.length * 7.4 + 24), h: y1 - y0 + 40 }; byId.set(g.id, b); gBoxes.unshift({ g, ...b }); }
-    }
-  }
-  const allRects = [...pos.values(), ...gBoxes];
-  const shiftX = Math.max(0, 18 - Math.min(18, ...allRects.map((r) => r.x))), shiftY = Math.max(0, 18 - Math.min(18, ...allRects.map((r) => r.y)));
-  const width = Math.max(200, Math.ceil(Math.max(0, ...allRects.map((r) => r.x + r.w)) + shiftX + 18));
-  const height = Math.max(90, Math.ceil(Math.max(0, ...allRects.map((r) => r.y + r.h)) + shiftY + 18));
-
-  const parts: string[] = gBoxes.map(({ g, x, y, w, h }) =>
-    `<g data-group-id="${escXml(g.id)}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" fill="var(--cc-panel,#f3f5f1)" fill-opacity="0.7" stroke="var(--cc-line,#dfe4de)" stroke-width="1.3"/><text x="${x + 12}" y="${y + 17}" font-size="12" font-weight="600" fill="var(--cc-muted,#66706a)">${escXml(g.label)}</text></g>`,
-  );
-  for (const e of edges) {
-    if (e.invisible) continue;
-    const a = pos.get(e.from), b = pos.get(e.to);
-    if (!a || !b) continue;
-    let d: string, lx: number, ly: number;
-    if (e.from === e.to) { d = `M ${a.x + a.w / 2} ${a.y} C ${a.x + a.w / 2 - 22} ${a.y - 26}, ${a.x + a.w / 2 + 22} ${a.y - 26}, ${a.x + a.w / 2 + 6} ${a.y}`; lx = a.x + a.w / 2; ly = a.y - 18; }
-    else if (!vertical) { const fwd = b.x >= a.x, x1 = fwd ? a.x + a.w : a.x, y1 = a.y + a.h / 2, x2 = fwd ? b.x : b.x + b.w, y2 = b.y + b.h / 2, mx = (x1 + x2) / 2; d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`; lx = mx; ly = (y1 + y2) / 2 - 6; }
-    else { const down = b.y >= a.y, x1 = a.x + a.w / 2, y1 = down ? a.y + a.h : a.y, x2 = b.x + b.w / 2, y2 = down ? b.y : b.y + b.h, my = (y1 + y2) / 2; d = `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`; lx = (x1 + x2) / 2; ly = my - 4; }
-    const lbl = trunc(e.label.replace(/\n+/g, " "), 26), pillW = Math.max(32, lbl.length * 6.8 + 12);
-    parts.push(`<g class="cc-flow-edge" data-from="${escXml(e.from)}" data-to="${escXml(e.to)}"><path d="${d}" fill="none" stroke="var(--cc-muted,#66706a)" stroke-width="${e.thick ? 2.5 : 1.6}"${e.dashed ? ' stroke-dasharray="5 4"' : ""}${e.directed !== false ? ` marker-end="url(#${markerId})"` : ""}${e.bidir ? ` marker-start="url(#${startId})"` : ""}/>${lbl ? `<rect x="${lx - pillW / 2}" y="${ly - 10}" width="${pillW}" height="16" rx="4" fill="var(--cc-paper,#fff)"/><text x="${lx}" y="${ly + 2}" text-anchor="middle" font-size="11" fill="var(--cc-muted,#66706a)">${escXml(lbl)}</text>` : ""}</g>`);
-  }
-  for (const n of nodes) {
-    const p = pos.get(n.id), m = meta.get(n.id);
-    if (!p || !m) continue;
-    const cx = p.x + p.w / 2, y0 = p.y + (p.h - m.lines.length * 17) / 2 + 13;
-    const shape = n.shape === "diamond"
-      ? `<polygon points="${cx},${p.y} ${p.x + p.w},${p.y + p.h / 2} ${cx},${p.y + p.h} ${p.x},${p.y + p.h / 2}" fill="var(--cc-paper,#fff)" stroke="var(--cc-line,#dfe4de)" stroke-width="1.5"/>`
-      : `<rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="${n.shape === "pill" ? p.h / 2 : 10}" fill="var(--cc-paper,#fff)" stroke="var(--cc-line,#dfe4de)" stroke-width="1.5"/>${n.shape === "cylinder" ? `<ellipse cx="${cx}" cy="${p.y + 7}" rx="${p.w / 2 - 2}" ry="5" fill="var(--cc-panel,#f3f5f1)" stroke="var(--cc-line,#dfe4de)" stroke-width="1.2"/>` : ""}`;
-    parts.push(`<g data-node-id="${escXml(n.id)}">${shape}<text x="${cx}" y="${y0}" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--cc-ink,#1d2420)">${m.lines.map((ln, li) => `<tspan x="${cx}" dy="${li === 0 ? 0 : 17}">${escXml(ln)}</tspan>`).join("")}</text></g>`);
-  }
-  return { width, height, inner: `<g${shiftX || shiftY ? ` transform="translate(${shiftX},${shiftY})"` : ""}>${parts.join("")}</g>` };
-}
-
-export function buildFlowSvgMarkup(format: "mermaid" | "dot", source: string): string | null {
-  const parsed = parseFlowDiagram(format, source);
-  if (!parsed) return null;
-  const uid = ++svgSeq, markerId = `cc-arr-${uid}`, startId = `cc-arrs-${uid}`;
-  const defs = `<defs><marker id="${markerId}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--cc-muted,#66706a)"/></marker><marker id="${startId}" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="var(--cc-muted,#66706a)"/></marker></defs>`;
-  if (parsed.groups) {
-    const panels = parsed.groups.map((g) => ({ title: g.title, ...layoutGraphMarkup(g.nodes, g.edges, parsed.direction, undefined, markerId, startId) }));
-    const width = Math.max(...panels.map((p) => p.width));
-    let y = 0;
-    const rows = panels.map((p) => {
-      const box = `<g class="cc-flow-group" transform="translate(0,${y})"><text class="cc-flow-group-title" x="14" y="18" font-size="13" font-weight="600" fill="var(--cc-ink,#1d2420)">${escXml(p.title)}</text><g transform="translate(0,24)">${p.inner}</g></g>`;
-      y += p.height + 34;
-      return box;
-    });
-    return `<svg xmlns="${SVG_NS}" class="cc-flow-svg" width="${width}" height="${Math.max(100, y - 10)}" viewBox="0 0 ${width} ${Math.max(100, y - 10)}" role="img" aria-label="${escXml(panels.map((p) => p.title).join(" / "))}">${defs}${rows.join("")}</svg>`;
-  }
-  const laid = layoutGraphMarkup(parsed.nodes, parsed.edges, parsed.direction, parsed.inlineGroups, markerId, startId);
-  return `<svg xmlns="${SVG_NS}" class="cc-flow-svg" width="${laid.width}" height="${laid.height}" viewBox="0 0 ${laid.width} ${laid.height}" role="img" aria-label="${format} diagram">${defs}${laid.inner}</svg>`;
-}
-
-export const renderFlowVisual: VisualRenderer = (host, kind, source) => {
-  if (kind !== "mermaid" && kind !== "dot") return false;
-  const markup = buildFlowSvgMarkup(kind, source);
-  if (!markup || typeof DOMParser === "undefined") return false;
-  const svg = new DOMParser().parseFromString(markup, "image/svg+xml").documentElement;
-  if (!svg || svg.tagName.toLowerCase() !== "svg") return false;
-  const caption = host.querySelector(":scope > figcaption");
-  for (const child of Array.from(host.childNodes)) if (child !== caption) child.remove();
-  const imported = host.ownerDocument.importNode(svg, true);
-  if (caption) host.insertBefore(imported, caption);
-  else host.appendChild(imported);
-  return true;
-};
 
 /* ---------- Lazy browser-only <cc-page> registration, deferred mount & React host ---------- */
 
@@ -791,7 +541,7 @@ let ccPageReady: Promise<void> | null = null;
 export function ensureCcPageDefined(): Promise<void> {
   if (typeof HTMLElement === "undefined" || typeof customElements === "undefined") return Promise.resolve();
   if (customElements.get("cc-page")) return Promise.resolve();
-  return (ccPageReady ??= import("cc-ui").then((mod) => { mod.defineCcPage?.(); }));
+  return (ccPageReady ??= import("cc-ui").then(() => undefined));
 }
 
 export function scheduleAfterPaint(task: () => void): () => void {
@@ -808,23 +558,21 @@ export function scheduleAfterPaint(task: () => void): () => void {
 }
 
 export function archBlockKey(raw: PageBlock): string | null {
-  const b = raw.kind === "visual" ? { ...raw, ...normalizeVisualBlock(raw) } : raw;
+  const b = normalizeVisualBlock(raw);
   return b.kind === "diagram" && isRecord(b.arch) ? JSON.stringify(b.arch) : null;
 }
 
 export function mountCcPageAfterPaint(
   getEl: () => CcPageElement | null,
   getDoc: () => PageDoc,
-  opts: { defer?: boolean; ensureDefined?: () => Promise<void>; visualRenderer?: VisualRenderer } = {},
+  opts: { defer?: boolean; ensureDefined?: () => Promise<void> } = {},
 ): () => void {
-  let cancelled = false, applied = false;
+  let cancelled = false;
   const apply = () => {
     if (cancelled) return;
     const host = getEl();
     if (!host || !host.isConnected) return;
-    host.visualRenderer = opts.visualRenderer ?? renderFlowVisual;
     host.doc = getDoc();
-    applied = true;
   };
   const start = () => {
     if (cancelled) return;
@@ -833,12 +581,7 @@ export function mountCcPageAfterPaint(
     else void ensureCcPageDefined().then(apply);
   };
   const cancelSchedule = opts.defer === false ? (start(), () => {}) : scheduleAfterPaint(start);
-  return () => {
-    cancelled = true;
-    cancelSchedule();
-    const host = getEl();
-    if (applied && host) host.doc = null;
-  };
+  return () => { cancelled = true; cancelSchedule(); };
 }
 
 export function readDriveFromSearch(search = typeof window !== "undefined" ? window.location.search : ""): string | null {
@@ -848,15 +591,15 @@ export function readDriveFromSearch(search = typeof window !== "undefined" ? win
 }
 
 export function resolveStandaloneHref(href: string, search = typeof window !== "undefined" ? window.location.search : ""): string {
-  if (!parseLinkedPageId(href) || href.includes("?")) return href;
+  if (!parseLinkedPageId(href)) return href;
   const drive = readDriveFromSearch(search);
   return drive ? `${href}?drive=${encodeURIComponent(drive)}` : href;
 }
 
 export function CcPageView({
-  doc, headless = false, mode = "dashboard", deferMount = false, visualKind, className,
+  doc, headless = false, mode = "dashboard", deferMount = false, className,
 }: {
-  doc: PageDoc; headless?: boolean; mode?: "dashboard" | "standalone"; deferMount?: boolean; visualKind?: string; className?: string;
+  doc: PageDoc; headless?: boolean; mode?: "dashboard" | "standalone"; deferMount?: boolean; className?: string;
 }) {
   const ref = React.useRef<HTMLElement>(null), docRef = React.useRef(doc);
   docRef.current = doc;
@@ -867,7 +610,7 @@ export function CcPageView({
   React.useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const unmountDoc = mountCcPageAfterPaint(() => ref.current as CcPageElement | null, () => docRef.current, { defer: deferMount });
+    const cancelMount = mountCcPageAfterPaint(() => ref.current as CcPageElement | null, () => docRef.current, { defer: deferMount });
     const onOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<{ route?: unknown; fromCustom?: boolean }>).detail;
       if (!detail || (mode === "standalone" && detail.fromCustom)) return;
@@ -879,7 +622,7 @@ export function CcPageView({
       else window.open(href, "_blank", "noopener,noreferrer");
     };
     el.addEventListener("cc-open", onOpen);
-    return () => { unmountDoc(); el.removeEventListener("cc-open", onOpen); };
+    return () => { cancelMount(); el.removeEventListener("cc-open", onOpen); };
   }, [docKey, mode, deferMount]);
 
   return React.createElement("cc-page", {
@@ -887,9 +630,43 @@ export function CcPageView({
     className: cn("cc-page-host block min-w-0 max-w-full", className),
     headless: headless ? "" : undefined,
     "data-cc-page": mode,
-    "data-visual": visualKind || undefined,
-    "data-arch-engine": visualKind === "arch" ? "cc-ui" : undefined,
   });
+}
+
+export function Blocks({ blocks, story = null, glance = null, links = null, changeContext = null, deferMount = true, renderCustom }: BlocksProps) {
+  const rawList = Array.isArray(blocks) ? blocks : [];
+  if (!rawList.length && !story && !glance) return null;
+  const out: React.ReactNode[] = [];
+  let run: PageBlock[] = [], first = true, seg = 0;
+  const flush = () => {
+    if (!first && !run.length) return;
+    const doc = first
+      ? toCcPageDoc({ story, glance, page_blocks: run, links, changeContext })
+      : toCcPageDoc({ page_blocks: run, links, changeContext });
+    first = false;
+    run = [];
+    if (doc.summary || doc.glance || doc.blocks.length) out.push(<CcPageView key={`seg-${seg++}`} doc={doc} headless deferMount={deferMount} />);
+  };
+  for (let i = 0; i < rawList.length; i += 1) {
+    const b = rawList[i];
+    if (!b || typeof b !== "object" || typeof b.kind !== "string") continue;
+    if (b.kind === "custom") {
+      flush();
+      const rendered = renderCustom ? renderCustom(b) : null;
+      if (rendered !== null && rendered !== undefined && rendered !== false) {
+        out.push(
+          <section key={nonEmptyText(b.id) || `custom-${i}`} className="pb-block flex min-w-0 flex-col gap-1" data-block-kind="custom">
+            {nonEmptyText(b.title) && <h3 className="pb-block-title m-0 text-[0.9375rem] font-semibold leading-snug break-words">{b.title}</h3>}
+            {rendered}
+          </section>,
+        );
+      }
+      continue;
+    }
+    run.push(b);
+  }
+  flush();
+  return out.length ? <>{out}</> : null;
 }
 
 /* ---------- Standalone read-only page boot contract (<script id="ccu-page">) ---------- */
