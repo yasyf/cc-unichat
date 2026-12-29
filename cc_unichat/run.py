@@ -1357,7 +1357,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                                 raise RuntimeError(str(resp.get("error") or "remote pi exited before get_state"))
                             box_step = partial(spawned, *remote("step", host), "--")
                             await pi.verify_packages(Path(got["agent_dir"]), profile, box_step)
-                            guard_stopped(state, cur)
                             if not (resp := await rpc("prompt", message=body.decode(), timeout=30.0)).get("success"):
                                 raise RuntimeError(str(resp.get("error") or "remote pi prompt failed"))
                         except BaseException:
