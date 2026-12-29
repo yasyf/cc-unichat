@@ -2219,24 +2219,39 @@ async def test_api_steps_and_board_redact_tokens_and_query_secrets(tmp_path: Pat
         cleanup_drives(store, drives)
 
 
-def test_render_page_html_redacts_values_once_and_preserves_following_html() -> None:
+def test_render_page_shell_redacts_escapes_closing_tags_and_sets_nonce_csp() -> None:
+    import re
+
     pg = pages.Page(
         id="page-dec-1",
         wait=None,
         about="dec-1",
         lane=MAIN,
-        title="Signed URLs",
+        title="Signed URLs </title><script>alert(1)</script>",
         at=0.0,
         head={"summary": "Download https://example.com/item?token=topsecret123"},
         blocks=(
             {"kind": "text", "title": "First", "text": "Fetch https://s3.example.com/b/k?a=1&X-Amz-Signature=deadbeef0123456789"},
+            {"kind": "text", "title": "Breakout", "text": "</script><script>alert(2)</script></SCRIPT><!-- comment -->\u2028\u2029"},
             {"kind": "text", "title": "Following section", "text": "Still intact."},
         ),
     )
-    rendered = web._render_page_html(pg).decode()
-    assert "topsecret123" not in rendered and "deadbeef0123456789" not in rendered
-    assert "?token=…</p>" in rendered and "&amp;X-Amz-Signature=…</p>" in rendered
-    assert "<h2>Following section</h2><p>Still intact.</p></main></body></html>" in rendered
+    pg_bytes = web._page_content_bytes(State(), pg, {}, standalone=True)
+    assert pg_bytes is not None
+    shell = web._render_page_shell(pg_bytes[0])
+    assert shell is not None
+    rendered, hdrs = shell[0].decode("utf-8"), shell[1]
+    for bad in ("topsecret123", "deadbeef0123456789", "ccu-token", "{{token}}", "</script><script>", "</SCRIPT>", "<!--"):
+        assert bad not in rendered
+    assert 'src="/app.js"' in rendered and 'href="/styles.css"' in rendered
+    m = re.search(r'<script type="application/json" id="ccu-page">(.*?)</script>', rendered, re.S)
+    assert m is not None and json.loads(m[1]) == json.loads(pg_bytes[0])
+    nm = re.search(r'<script type="module" src="/app\.js" nonce="([^"]+)" fetchpriority="high"></script>', rendered)
+    assert nm is not None
+    assert hdrs["Content-Security-Policy"] == (
+        f"default-src 'none'; script-src 'nonce-{nm[1]}'; style-src 'self' 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
 
 
 @pytest.mark.anyio

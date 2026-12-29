@@ -58,6 +58,10 @@ PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form
 NOSNIFF = {"X-Content-Type-Options": "nosniff"}
 BOARD_HTML_HDRS = {"Content-Security-Policy": DASHBOARD_CSP, "Referrer-Policy": "no-referrer", **NOSNIFF}
 PAGE_HTML_HDRS = {"Content-Security-Policy": PAGE_CSP, "Referrer-Policy": "no-referrer", **NOSNIFF}
+_SHELL_TOKEN = '    <meta name="ccu-token" content="{{token}}">\n'
+_SHELL_TITLE = "<title>Private preview — one-drive dashboard</title>"
+_SHELL_SCRIPT = '<script type="module" src="app.js" fetchpriority="high"></script>'
+_SHELL_STYLE = '<link rel="stylesheet" href="styles.css" />'
 CARD_FIELDS = {
     "text": ("text",),
     "story": ("happened", "matters", "rulings"),
@@ -1281,20 +1285,41 @@ def _render_citation_html(target: str, arch: str, sub: Ruling | Record) -> bytes
     return doc.encode("utf-8")
 
 
-def _render_page_html(pg: pages.Page) -> bytes:
-    esc = lambda v: html.escape(SECRET.sub(r"\1…", REF.sub(r"\2", str(v))), quote=True)
-    head = pg.head or {}
-    parts = [f"<h1>{esc(pg.title or pg.id)}</h1>"]
-    if isinstance(s := head.get("summary"), str) and s.strip():
-        parts.append(f"<p>{esc(s.strip())}</p>")
-    for b in pg.blocks:
-        if isinstance(b, Mapping):
-            if isinstance(t := b.get("title"), str) and t.strip():
-                parts.append(f"<h2>{esc(t.strip())}</h2>")
-            if isinstance(tx := b.get("text"), str) and tx.strip():
-                parts.append(f"<p>{esc(tx.strip())}</p>")
-    doc = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(pg.title or pg.id)}</title></head><body><main>{"".join(parts)}</main></body></html>'
-    return doc.encode("utf-8")
+def _board_file(name: str) -> Path | None:
+    root = BOARD.resolve()
+    file = (root / name).resolve()
+    return file if file.parent == root and file.is_file() else None
+
+
+def _safe_embed_json(raw_json: bytes) -> str:
+    return (
+        raw_json.decode("utf-8")
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _render_page_shell(raw_json: bytes) -> tuple[bytes, dict[str, str]] | None:
+    if (index_file := _board_file("index.html")) is None or _board_file("app.js") is None:
+        return None
+    doc = index_file.read_text("utf-8")
+    if not all(tok in doc for tok in (_SHELL_TOKEN, _SHELL_SCRIPT, _SHELL_STYLE, "</body>")):
+        return None
+    nonce = secrets.token_urlsafe(18)
+    title = html.escape(REF.sub(r"\2", str(json.loads(raw_json).get("title") or "")), quote=True)
+    doc = doc.replace(_SHELL_TOKEN, "", 1).replace(_SHELL_STYLE, '<link rel="stylesheet" href="/styles.css" />', 1)
+    doc = doc.replace(_SHELL_SCRIPT, f'<script type="module" src="/app.js" nonce="{nonce}" fetchpriority="high"></script>', 1)
+    if title and _SHELL_TITLE in doc:
+        doc = doc.replace(_SHELL_TITLE, f"<title>{title}</title>", 1)
+    doc = doc.replace("</body>", f'    <script type="application/json" id="ccu-page">{_safe_embed_json(raw_json)}</script>\n  </body>', 1)
+    csp = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
+    return doc.encode("utf-8"), {"Content-Security-Policy": csp, "Referrer-Policy": "no-referrer", **NOSNIFF}
 
 
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -> dict[str, Any]:
@@ -1851,13 +1876,17 @@ class Web:
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
                     return _json(503, {"error": STARTING})
-            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=as_json)) is None:
+            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True)) is None:
+                return _json(404, {"error": "not_found"})
+            pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
+            if pg_bytes is None:
                 return _json(404, {"error": "not_found"})
             if as_json:
-                pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
-                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF) if pg_bytes else _json(404, {"error": "not_found"})
-            body = _render_page_html(loaded[0])
-        return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
+                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF)
+            if (shell := _render_page_shell(pg_bytes[0])) is None:
+                return _json(404, {"error": "not_found"})
+            body, hdrs = shell
+        return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=hdrs)
 
     def _resolve_remote_worker(
         self, node: str | None, body: Mapping[str, Any], qdrive: str | None
@@ -2349,9 +2378,7 @@ def served_board(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
     if (spec := BOARD_ASSETS.get(path)) is None:
         return 404, _json(404, {"error": "not_found"})
     name, ctype = spec
-    root = BOARD.resolve()
-    file = (root / name).resolve()
-    if file.parent != root or not file.is_file():
+    if (file := _board_file(name)) is None:
         return 404, _json(404, {"error": "not_found"})
     raw = file.read_bytes()
     is_html = name == "index.html"

@@ -422,7 +422,7 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
 
             for pid in (f"page-{inc_dec_id}", "page-dec-36"):
                 pg_res = await client.get(f"/api/pages/{pid}")
-                assert pg_res.status_code == 200 and "<h1>" in pg_res.text
+                assert pg_res.status_code == 200 and '<script type="application/json" id="ccu-page">' in pg_res.text
         assert list(prod_home.iterdir()) == []
     finally:
         t1.cancel()

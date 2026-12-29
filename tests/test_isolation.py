@@ -5953,3 +5953,195 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
                 t.cancel()
         store.db.close()
 
+
+@pytest.mark.anyio
+async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from html.parser import HTMLParser
+
+    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "effect.done", id, {}
+
+    store = log.DriveLog(tmp_path / "log.db")
+    drives = Drives(store, {"publish": noop, "react": noop}, now=lambda: 1_700_030_000.0)
+    da, db = drives.open("drive:a"), drives.open("drive-b")
+    ch = web.Web(drives, owner="owner@example.invalid")
+    reply_ref: list[str | None] = [None]
+
+    async def fake_run(*args: str) -> str | None:
+        return reply_ref[0] if args[:2] == ("tailscale", "whois") else None
+
+    monkeypatch.setattr(web, "run", fake_run)
+    tailnet: asyncio.Server | None = None
+    try:
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Root ask A"})
+        ask_a = f"ask-{da.state.seq}"
+        da.submit("decide", ask_a, {"doc": _choice_doc("Adopt shell?", [{"label": "Yes"}, {"label": "No"}])})
+        dec_id = f"dec-{da.state.seq}"
+        page_id = f"page-{dec_id}"
+
+        shell_page = pages.Page(
+            id=page_id,
+            wait=None,
+            about=dec_id,
+            lane="lane-a",
+            post="post-shell-secret",
+            title="Shell </title><script>alert(1)</script> proof",
+            at=101.0,
+            head={
+                "summary": "See {page-linked|Linked}, {ruling-arch-1|Rule}, {page-dec-withdrawn|Withdrawn}, {page-foreign|Foreign}, and Authorization: Bearer secretbearer999.",
+                "glance": {"tone": "info", "status": "Ready", "changed": "Embedded shell", "next": "Verify CSP", "secret_key": "DROP_GLANCE_SECRET"},
+                "internal": "DROP_HEAD_SECRET",
+            },
+            blocks=(
+                {"kind": "text", "title": "Secrets", "text": "Signed https://s3.example.test/obj?a=1&X-Amz-Signature=deadbeef0123456789 and ghp_1234567890abcdef and ?token=topsecret123"},
+                {"kind": "text", "title": "Closing tags", "text": "</script><script>window.__xss=1</script></ScRiPt><!-- comment -->\u2028\u2029"},
+            ),
+        )
+        linked_a = pages.Page(id="page-linked", wait=None, about=ask_a, lane="lane-a", title="Linked appendix", at=102.0, blocks=({"kind": "text", "text": "Alpha scoped body."},))
+        wd_dec = Decision(id="dec-withdrawn", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "Yes"}, {"label": "No"}]))
+        wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=99.0, returned=("withdrawn",))
+        wd_page = pages.Page(id="page-dec-withdrawn", wait=None, about="dec-withdrawn", lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
+        _persist_subjects(store, "drive:a", shell_page, linked_a, wd_dec, wd_post, wd_page)
+        da.state = store.load("drive:a")
+
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Root ask B"})
+        ask_b = f"ask-{db.state.seq}"
+        foreign_p = pages.Page(id="page-foreign", wait=None, about=ask_b, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign secret body."},))
+        _persist_subjects(store, "drive-b", foreign_p)
+        db.state = store.load("drive-b")
+
+        arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Archived rule text.", scope="shell", source="ask-0", at=50.0)
+        store.of("archive-r").persist(State(), State({arc_ruling.id: arc_ruling}, 2), {})
+        store.db.execute("insert or replace into state values('archive-r', 'inert', '1')")
+        store.db.execute("insert or replace into refs values('drive:a', ?, ?, ?)", (page_id, log.ARCHIVE_REF, "ruling-arch-1"))
+        store.db.commit()
+
+        [url] = await ch.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+        tailnet = await asyncio.start_server(lambda r, w: ch.handle(r, w, False), "127.0.0.1", 0)
+        tport = tailnet.sockets[0].getsockname()[1]
+
+        sql_log: list[str] = []
+        opened_drives: list[str] = []
+        writer_calls: list[Any] = []
+        assert ch._ro_store is not None and ch._loop is not None
+        orig_of = ch._ro_store.of
+        monkeypatch.setattr(ch._ro_store, "of", lambda did: (opened_drives.append(did), orig_of(did))[1])
+        orig_on_writer = ch._on_writer
+        monkeypatch.setattr(ch, "_on_writer", lambda coro: (writer_calls.append(coro), orig_on_writer(coro))[1])
+        done_trace = threading.Event()
+        ch._loop.call_soon_threadsafe(lambda: (ch._ro_store.db.set_trace_callback(sql_log.append), done_trace.set()))
+        assert await asyncio.to_thread(done_trace.wait, 5.0)
+
+        scoped_url = f"/api/pages/{page_id}?drive=drive%3Aa"
+        c_json, _, raw_json = await http_get_full(port, f"{scoped_url}&format=json")
+        assert c_json == 200
+        json_doc = json.loads(raw_json)
+
+        sql_log.clear()
+        opened_drives.clear()
+        writer_calls.clear()
+        c_html, h_html, raw_html = await http_get_full(port, scoped_url)
+        assert c_html == 200 and h_html["content-type"] == "text/html; charset=utf-8"
+        assert h_html["cache-control"] == "no-store" and h_html["referrer-policy"] == "no-referrer" and h_html["x-content-type-options"] == "nosniff"
+        assert writer_calls == [] and set(opened_drives) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        for q in (q for q in sql_log if q.lstrip().lower().startswith("select") and "from subjects" in q.lower()):
+            assert not any("SCAN " in r[3] for r in store.db.execute(f"explain query plan {q}")), q
+
+        html_text = raw_html.decode("utf-8")
+
+        class _ShellInspect(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scripts: list[tuple[dict[str, str | None], list[str]]] = []
+                self.links: list[dict[str, str | None]] = []
+                self.metas: list[dict[str, str | None]] = []
+                self._in_script = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                low, d = tag.lower(), {k.lower(): v for k, v in attrs}
+                if low == "script":
+                    self.scripts.append((d, []))
+                    self._in_script = True
+                elif low == "link":
+                    self.links.append(d)
+                elif low == "meta":
+                    self.metas.append(d)
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() == "script":
+                    self._in_script = False
+
+            def handle_data(self, data: str) -> None:
+                if self._in_script and self.scripts:
+                    self.scripts[-1][1].append(data)
+
+        insp = _ShellInspect()
+        insp.feed(html_text)
+        insp.close()
+
+        assert not any(m.get("name") == "ccu-token" for m in insp.metas)
+        assert ch.token not in html_text and "{{token}}" not in html_text
+        mod_scripts = [(a, "".join(b)) for a, b in insp.scripts if a.get("src")]
+        data_scripts = [(a, "".join(b)) for a, b in insp.scripts if not a.get("src")]
+        assert len(mod_scripts) == 1 and len(data_scripts) == 1
+        mod_attrs, mod_body = mod_scripts[0]
+        data_attrs, data_body = data_scripts[0]
+        assert mod_attrs.get("src") == "/app.js" and not mod_body.strip() and mod_attrs.get("nonce")
+        assert data_attrs.get("type") == "application/json" and data_attrs.get("id") == "ccu-page" and "nonce" not in data_attrs
+        assert any(lnk.get("rel") == "stylesheet" and lnk.get("href") == "/styles.css" for lnk in insp.links)
+        assert 'src="app.js"' not in html_text and 'href="styles.css"' not in html_text
+        assert (await http_get_full(port, "/app.js"))[0] == 200 and (await http_get_full(port, "/styles.css"))[0] == 200
+
+        csp = h_html["content-security-policy"]
+        assert csp == (
+            f"default-src 'none'; script-src 'nonce-{mod_attrs['nonce']}'; style-src 'self' 'unsafe-inline'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        )
+        c_html2, h_html2, _ = await http_get_full(port, scoped_url)
+        assert c_html2 == 200 and h_html2["content-security-policy"] != csp
+
+        embedded = json.loads(data_body)
+        assert embedded == json_doc
+        assert embedded["links"] == {
+            "page-linked": "/api/pages/page-linked",
+            "ruling-arch-1": "/api/drives/drive%3Aa/citations/ruling-arch-1",
+            "page-dec-withdrawn": None,
+            "page-foreign": None,
+        }
+        for bad in ("topsecret123", "deadbeef0123456789", "secretbearer999", "ghp_1234567890abcdef", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-shell-secret", "Foreign secret body", "</script><script>", "</ScRiPt>", "<!-- comment -->"):
+            assert bad not in html_text, bad
+        assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html_text
+
+        c_cit, h_cit, _ = await http_get_full(port, "/api/drives/drive%3Aa/citations/ruling-arch-1")
+        assert c_cit == 200 and h_cit["content-security-policy"] == web.PAGE_CSP
+
+        for bad_url in (
+            f"/api/pages/{page_id}?drive=drive-b",
+            "/api/pages/page-foreign?drive=drive%3Aa",
+            "/api/pages/page-dec-withdrawn?drive=drive%3Aa",
+            "/api/pages/page-missing-999?drive=drive%3Aa",
+        ):
+            c_b, h_b, b_b = await http_get_full(port, bad_url)
+            assert c_b == 404 and h_b["cache-control"] == "no-store" and b"ccu-page" not in b_b
+        reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "other@example.invalid"}})
+        c_deny, h_deny, b_deny = await http_get_full(tport, scoped_url)
+        assert c_deny == 403 and h_deny["cache-control"] == "no-store" and b"ccu-page" not in b_deny
+        reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "owner@example.invalid"}})
+        assert (await http_get_full(tport, scoped_url))[0] == 200
+    finally:
+        if tailnet is not None:
+            tailnet.close()
+            await tailnet.wait_closed()
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
