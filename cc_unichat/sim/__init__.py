@@ -137,7 +137,9 @@ async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor]
                     await asyncio.wait(pending)
     if daemon.timer:
         daemon.timer.cancel()
-    return Trace(daemon.state, daemon.log.events(), was, ids)
+    events = daemon.log.events()
+    daemon.log.db.close()
+    return Trace(daemon.state, events, was, ids)
 
 
 def preview_executors(scenario: Scenario) -> dict[str, Executor]:

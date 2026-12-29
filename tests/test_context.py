@@ -934,7 +934,7 @@ def test_context_page_shows_chunk_progress_qualifying_deviation_cards_and_open_e
     assert pages.page_title(state, state["page-lane-store"]) == "store-v2"
     assert state["store-v2/DV-lane-store-01"].open and not state["store-v2/DV-lane-store-02"].open
     assert state["store-v2/EC-parser-01"].status == "open"
-    assert (state["store-v2/CH01"].status, state["store-v2/CH02"].status) == ("working", "done")
+    assert (state["store-v2/CH01"].status, state["store-v2/CH02"].status) == ("open", "done")
 
     doc = {**DEC_DOC, "about": "store-v2/DV-lane-store-01"}
     state, _ = replay(

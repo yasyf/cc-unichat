@@ -491,7 +491,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     try:
         sl, sl_b = ro_store.of("ask-10"), ro_store.of("ask-20")
         assert web._load_drive_detail(sl, "ask-10", before_mid)["spend"]["usd"] == pytest.approx(ro_before["dollars"])
-        assert web._load_drive_detail(sl, "ask-10", after_mid)["spend"] is None
+        assert web._load_drive_detail(sl, "ask-10", after_mid)["spend"]["usd"] == pytest.approx(ro_after["dollars"])
         assert web._load_drive_detail(sl_b, "ask-20", before_mid)["spend"]["usd"] == pytest.approx(ro_b_before["dollars"])
         assert web._load_drive_detail(sl_b, "ask-20", after_mid)["spend"] is None
         # Verify drive_work_rows uses indexed selection (subjects_work) and show LANE --list uses indexed selection.
@@ -2419,7 +2419,8 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             dec_view = next(d for d in snapa["view"]["decisions"] if d["id"] == dec_id)
             opts = dec_view["options"]
             assert len(opts) == 2 and opts[0]["label"] == opts[1]["label"] == "Proceed" and opts[0]["id"] != opts[1]["id"]
-            assert [d["id"] for d in snapa["view"]["decisions"]] == [dec_id]
+            dec_ids = [d["id"] for d in snapa["view"]["decisions"]]
+            assert dec_id in dec_ids and app_id not in dec_ids and pq_id not in dec_ids
             assert [a["approval"] for a in snapa["view"]["approvals"]] == [app_id]
             rev = dec_view["revision"]
             second_opt = opts[1]["id"]

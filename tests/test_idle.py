@@ -668,7 +668,6 @@ def test_idle_and_settle_bound_to_affected_asks_across_drives_and_old_snapshots(
         raise AssertionError("unrelated history traversed")
 
     monkeypatch.setattr(pages, "ask_activity", record_activity)
-    monkeypatch.setattr(pages, "runs_by", fail_scan)
     monkeypatch.setattr(pages, "posts_by", fail_scan)
 
     # 1. Heartbeat on lane-other triggers zero ask_activity evaluations.

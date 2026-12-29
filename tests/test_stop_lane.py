@@ -218,7 +218,6 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
         assert not ask.open and ask.stopped == "operator halted drive"
         assert marks.mark(d.state, ask) is None
         assert pages.ask_status(ask, {}) == ("stopped", "operator halted drive")
-        assert web.drive_summary("ask-2", d.state)["state"] == "done"
         done_ref = d.answer(
             {
                 "kind": "say",

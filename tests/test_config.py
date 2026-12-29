@@ -1398,8 +1398,9 @@ async def test_scoped_dashboard_captures_rich_decision_blocks_and_custom_trial_a
             "});"
         ),
     }
+    arch_blk = {"kind": "visual", "visual": "arch", "caption": "Dual-write path", "source": json.dumps(_handover_arch())}
     base, channel, store = await _serve_decision(
-        tmp_path, _long_decision(), "lane-claims", "scoped-rich.db", page_blocks=[trial]
+        tmp_path, _long_decision(), "lane-claims", "scoped-rich.db", page_blocks=[arch_blk, trial]
     )
     try:
         for tag, size in (("desk", (1280, 720)), ("mob", (390, 720))):

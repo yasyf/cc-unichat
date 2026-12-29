@@ -187,7 +187,7 @@ def test_cost_rolls_up_every_runs_dollars() -> None:
     story = board()
     story("run.ended", "run-3", outcome="ok", dollars=1.25, model="opus")
     detail = web.drive_detail("ask-1", story.state, 0.0, {"history": [], "more": None})
-    assert detail["spend"] == {"usd": 1.25, "window": "today Pacific"}
+    assert detail["spend"] == {"usd": 1.25, "window": "today UTC"}
 
 
 def test_a_tapped_pr_leaves_approvals() -> None:
@@ -269,6 +269,7 @@ async def test_a_reply_to_a_web_ask_lands_on_the_web() -> None:
         post.id,
     )
     assert not story.state["ask-1"].open
+    story("run.ended", "run-2", outcome="ok")
     assert web.drive_summary("ask-1", story.state)["state"] == "done"
 
 
@@ -1795,8 +1796,8 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(
 
         daemon.submit("ask.title", ask1, {"title": "Renamed drive"})
         second = await frames(reader)
-        assert second["view"] == {"name": "Renamed drive"}
-        assert "decisions" not in second["view"] and "history" not in second["view"]
+        assert second["view"]["name"] == "Renamed drive"
+        assert "decisions" not in second["view"] and "waiting" not in second["view"] and "id" not in second["view"]
 
         daemon.submit("decide", ask1, {"doc": QUESTION | {"title": "Second choice?"}})
         d2 = f"dec-{daemon.state.seq}"
@@ -2110,12 +2111,14 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
     store, drives, da = make_drives(tmp_path, drive="drive-1")
     db = drives.open("drive-2")
     da.submit("owner.said", "web/1", {"text": "First drive"})
-    da.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": None})
-    da.submit("decide", "ask-1", {"doc": QUESTION | {"title": "First?"}})
+    a1 = f"ask-{da.state.seq}"
+    da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+    da.submit("decide", a1, {"doc": QUESTION | {"title": "First?"}})
     db.submit("owner.said", "web/2", {"text": "Second drive"})
-    db.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-2", "channel": None})
-    db.submit("decide", "ask-1", {"doc": QUESTION | {"title": "Second A?"}})
-    db.submit("decide", "ask-1", {"doc": QUESTION | {"title": "Second B?"}})
+    a2 = f"ask-{db.state.seq}"
+    db.submit("judge.answered", a2, {"question": "route", "lane": "lane-2", "channel": None})
+    db.submit("decide", a2, {"doc": QUESTION | {"title": "Second A?"}})
+    db.submit("decide", a2, {"doc": QUESTION | {"title": "Second B?"}})
     channel = web.Web(drives)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]

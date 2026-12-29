@@ -737,7 +737,7 @@ def _load_lane_approval(
 
 
 def _render_page_html(pg: pages.Page) -> bytes:
-    esc = lambda v: html.escape(REF.sub(r"\2", str(v)), quote=True)
+    esc = lambda v: html.escape(SECRET.sub(r"\1…", REF.sub(r"\2", str(v))), quote=True)
     head = pg.head or {}
     parts = [f"<h1>{esc(pg.title or pg.id)}</h1>"]
     if isinstance(s := head.get("summary"), str) and s.strip():

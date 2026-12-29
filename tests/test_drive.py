@@ -8476,7 +8476,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         assert len(claims) == 1 and not daemon.state.defects and daemon.state[w1].needs.get("reworks", 0) == 0
 
         t_why = pages.held_on(daemon.state, daemon.state[jbox].wait.until, now[0])
-        assert t_why and "limit 924" in t_why and "frees" in t_why and not jbox_runs
+        assert t_why and "limit 924" in t_why and "frees" in t_why and all(r.outcome == "held" for r in jbox_runs)
         live_text = spend.live(daemon.state, now[0])
         assert hosts.HOLD_BOX in live_text and "limit 924" in live_text and "frees" in live_text
         proj = run.projection(daemon.state, "lane-a")
