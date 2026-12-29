@@ -20,6 +20,10 @@ export interface BlockerInput { id?: OptStr; title?: OptStr; }
 export interface RunningInput extends WorkerMeta { started?: number | null; }
 export interface WorkInput extends WorkerMeta { status?: OptStr; }
 export interface QueuedStoppableInput { task?: OptStr; title?: OptStr; }
+export interface UndeliveredAlertInput {
+  id?: OptStr; category?: OptStr; summary?: OptStr; at?: number | null;
+  drive?: OptStr; lane?: OptStr; run?: OptStr; defect?: OptStr; seen?: number | null;
+}
 export interface DriveContextData extends DriveData {
   counts?: Record<string, number> | null;
   running?: readonly RunningInput[] | null;
@@ -30,6 +34,7 @@ export interface DriveContextData extends DriveData {
   history_more?: number | null;
   spend?: SpendValue | null;
   approvals?: readonly ApprovalSummaryInput[] | null;
+  alerts?: readonly UndeliveredAlertInput[] | null;
   progress?: DriveProgressInput | null;
   coordinator?: OptStr;
   stoppable?: Record<string, string> | null;
@@ -87,6 +92,18 @@ const normalizeApprovals = (raw: unknown) =>
   Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
     const id = nonEmptyText(e.id), head = nonEmptyText(e.head);
     return id || head ? [{ id: id || head, title: nonEmptyText(e.title), head, checks: nonEmptyText(e.checks), approval: nonEmptyText(e.approval), lane: nonEmptyText(e.lane) }] : [];
+  }) : [];
+const normalizeAlerts = (raw: unknown) =>
+  Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
+    const id = nonEmptyText(e.id), summary = nonEmptyText(e.summary);
+    if (!id || !summary) return [];
+    const refs = [
+      nonEmptyText(e.run) ? `run ${nonEmptyText(e.run)}` : "",
+      nonEmptyText(e.lane) ? `lane ${nonEmptyText(e.lane)}` : "",
+      nonEmptyText(e.defect) ? `defect ${nonEmptyText(e.defect)}` : "",
+      isPositiveInt(e.seen) ? `${e.seen}x` : "",
+    ].filter(Boolean);
+    return [{ id, category: nonEmptyText(e.category), summary, refs, at: isPositiveSec(e.at) ? e.at : null }];
   }) : [];
 const normalizeBlockers = (raw: unknown): { id: string; title: string }[] =>
   Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
@@ -219,11 +236,11 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
   const queued = normalizeQueued(drive, canStop);
   const running = normalizeRunning(drive);
   const past = normalizePastDecisions(drive?.past_decisions);
-  const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
+  const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), alerts = normalizeAlerts(drive?.alerts), progress = normalizeProgress(drive?.progress);
   const hasFinished = drive?.has_finished_runs === true;
   const activity = hasActivity(drive?.history, drive?.history_more);
   const stoppable = isRecord(drive?.stoppable) ? drive.stoppable : null;
-  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || queued.length || stop.status || past.length || spend || approvals.length || hasFinished || activity || ask.visible));
+  const show = Boolean(drive && !loading && !error && (alerts.length || progress || counts.length || running.length || queued.length || stop.status || past.length || spend || approvals.length || hasFinished || activity || ask.visible));
   const now = Date.now() / 1000;
   const stText = nonEmptyText(drive?.state), isAct = Boolean(drive && isDriveActive(drive)), baseSt = isAct ? "Active" : "Finished";
   const status = show && drive && (typeof drive.active === "boolean" || stText)
@@ -246,6 +263,22 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
               <span className={`summary-status-dot size-2 shrink-0 rounded-full ${status.active ? "bg-emerald-600 dark:bg-emerald-400" : "bg-muted-foreground"}`} aria-hidden="true" />
               <span className="summary-status-text min-w-0 [overflow-wrap:anywhere]">{status.text}</span>
             </div>
+          )}
+          {alerts.length > 0 && (
+            <ContextGroup className="alerts-group" label={`Undelivered alerts (${alerts.length})`}>
+              <ul className={`alerts-list ${LIST_CLS} gap-1.5`} role="status">
+                {alerts.map((al) => (
+                  <li key={al.id} className="alert-item flex flex-col gap-1 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-2 text-[0.8125rem] leading-snug text-[var(--warn-fg)]" data-alert-id={al.id} data-alert-category={al.category || undefined}>
+                    <div className={`alert-head ${ROW_CLS}`}>
+                      <span className="alert-summary min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{al.summary}</span>
+                      <Badge variant="outline" className="alert-undelivered border-[var(--warn-border)] text-[var(--warn-fg)]">Undelivered</Badge>
+                    </div>
+                    {al.refs.length > 0 && <span className="alert-refs text-xs opacity-90 [overflow-wrap:anywhere]">{al.refs.join(" · ")}</span>}
+                    <TimeNote sec={al.at} prefix="Refused" className="alert-at text-xs opacity-80 tabular-nums" />
+                  </li>
+                ))}
+              </ul>
+            </ContextGroup>
           )}
           <ContextGroup className="progress-group" label="Progress">
             {progress ? (

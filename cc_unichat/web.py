@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, unquote
 
 from ccu.ro import read_db
 
-from . import config, effects, hosts, pages, prcard, speak, spend, webhook
+from . import config, effects, hosts, meta, pages, prcard, speak, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives, _first, drive_ask
@@ -905,6 +905,16 @@ def drive_detail(
         for a in state.of(Approval)
         if not a.open and a.answer is not None and not pages.rejected(state, a, posts)
     }
+    alerts = [
+        {
+            "id": a.id,
+            "category": a.category,
+            "summary": meta.ALERT_SUMMARY[a.category],
+            "at": a.at,
+            **{k: v for k in ("drive", "lane", "run", "defect", "seen") if (v := a.fields.get(k)) not in ("", None)},
+        }
+        for a in sorted(state.of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id), reverse=True)
+    ]
     has_fin = bool(has_finished_runs) if has_finished_runs is not None else any(not r.open and r.finished is not None and r.role != "judge" for r in state.of(Run))
     return {
         "id": drive_id,
@@ -918,6 +928,7 @@ def drive_detail(
         "decisions": decisions,
         "approvals": approvals,
         "approval_delivery": approval_delivery,
+        "alerts": alerts,
         "running": running,
         "coordinator": _ask_coordinator(state, drive_id, writable=writable),
         "stoppable": {r.id: r.about for r in running_runs if _stop_eligible(state, r, writable=writable)},
@@ -956,7 +967,7 @@ def _load_drive_detail_at(
     include_history: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     subs: dict[str, Subject] = {}
-    subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget"))
+    subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget", "Alert"))
     plan = subs.get(spend.BUDGET)
     zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
     subs.update(ro.open_subjects(("Run", "Undo")))

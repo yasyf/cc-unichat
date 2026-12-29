@@ -1191,7 +1191,6 @@ class Drives:
                 try:
                     box = mailbox.partition("@")[2] or "ccu"
                     ch = ev_data.get("channel") or ""
-                    body = ev_data.get("text") or ev_data.get("error") or ""
                     eff = Effect(
                         "operator.tell",
                         {
@@ -1203,8 +1202,6 @@ class Drives:
                             "frame": frame,
                             "channel": ch,
                             "event_kind": ev_kind,
-                            "subject": ev_sub,
-                            "text": f"Unclaimed Slack frame {frame} ({ev_kind} on {ch or ev_sub}): {body}".strip(),
                         },
                     )
                     await self.executors["operator.tell"](f"unclaimed-{frame}", eff, State())

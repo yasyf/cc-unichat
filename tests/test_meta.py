@@ -677,3 +677,341 @@ def test_tallied_updates_across_interleaved_drives_and_over_eight_snapshots_with
     done, _ = meta.tallied(fresh, closed, Event(45, 45.0, "say", ask2, {}), [])
     assert (done["defect-40.0"].ask, done["defect-40.0"].tasked) == (None, 4)
 
+
+@pytest.mark.anyio
+async def test_operator_alert_kinds_post_supported_report_with_category_retry_and_distinct_drive_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from cc_unichat.daemon import Drives
+
+    attempts_log, stored_log, fake_cci = tmp_path / "attempts.jsonl", tmp_path / "stored.jsonl", tmp_path / "cci"
+    fake_cci.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"att_p, st_p = pathlib.Path({str(attempts_log)!r}), pathlib.Path({str(stored_log)!r})\n"
+        "args, body = sys.argv[1:], sys.stdin.read()\n"
+        "assert args[:1] == ['post'] and '--path' in args and args[args.index('--path') + 1] == '-'\n"
+        "flag = lambda k: args[args.index(k) + 1]\n"
+        "rec = {'drive': flag('--drive'), 'lane': flag('--lane'), 'kind': flag('--kind'), 'id': flag('--id'), 'to': flag('--to'), 'body': body, 'args': args}\n"
+        "if rec['kind'] not in {'report', 'owner', 'note'}:\n"
+        "    print(f\"cci: unknown kind {rec['kind']!r}\", file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "prev = [json.loads(l) for l in att_p.read_text().splitlines()] if att_p.exists() else []\n"
+        "with att_p.open('a') as f: f.write(json.dumps(rec) + '\\n')\n"
+        "key = (rec['drive'], rec['id'])\n"
+        "if not any((p['drive'], p['id']) == key for p in prev) and rec['kind'] == 'report':\n"
+        "    print('cci: the bus is down, this post was NOT stored', file=sys.stderr)\n"
+        "    sys.exit(75)\n"
+        "seen = [json.loads(l) for l in st_p.read_text().splitlines()] if st_p.exists() else []\n"
+        "if not any((s['drive'], s['id']) == key for s in seen):\n"
+        "    with st_p.open('a') as f: f.write(json.dumps(rec) + '\\n')\n"
+        "print('#1')\n"
+    )
+    fake_cci.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    waits: list[float] = []
+
+    async def fast_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(meta, "tell_wait", fast_wait)
+    started: list[dict[str, Any]] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def rec_start(_id: str, effect: Effect, _state: State) -> None:
+        started.append(dict(effect.data))
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"run.start": rec_start, "operator.tell": meta.tell}
+    db_path = tmp_path / "drives.db"
+
+    # 1. Pre-seed already-pending problem outbox row, repeated fault, and unsent unclaimed row, then resume across restart.
+    st1 = log.DriveLog(db_path)
+    try:
+        dr1 = Drives(st1, dict.fromkeys(effects.EXECUTORS, noop), now=lambda: 100.0, fault_mailbox="triage@ops")
+        da = dr1.open("drive-a")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("problem", "problem", {"words": "already pending alert", "run": "run-7"})
+        da.submit("no.such.kind", "x", {})
+        da.submit("no.such.kind", "x", {})
+        for t in list(da.running):
+            t.cancel()
+        await asyncio.gather(*list(da.running), return_exceptions=True)
+        if da.timer is not None:
+            da.timer.cancel()
+        pending_before = st1.pending("drive-a", "operator.tell")
+        assert [e.data["kind"] for _, e in pending_before] == ["problem", "fault"]
+        st1.save_unclaimed("f-99", "owner.said", "C99/1.0", {"channel": "C99", "text": "orphan msg"}, 101.0)
+    finally:
+        st1.db.close()
+
+    # 2. Restart with real meta.tell: all three (problem, fault, unclaimed) post --kind report with exit-75 retry and no repair starts.
+    st2 = log.DriveLog(db_path)
+    try:
+        dr2 = Drives(st2, execs, now=lambda: 110.0, fault_mailbox="triage@ops")
+        dr2.resume()
+        while tasks := [*(t for d in dr2.daemons.values() for t in list(d.running)), *list(dr2.tasks)]:
+            await asyncio.gather(*tasks)
+        assert st2.pending("drive-a", "operator.tell") == []
+        assert st2.db.execute("select frame, sent from unclaimed").fetchall() == [("f-99", 1)]
+        assert META not in dr2.daemons["drive-a"].state.subjects and started == []
+    finally:
+        for d in dr2.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        st2.db.close()
+
+    # 3. Distinct drives reusing the exact same effect id get distinct stable --id values; other kinds stay unchanged.
+    p_a = {"about": "problem-5", "lane": "lane-a", "kind": "problem", "drive": "drive-a", "mail": "ccu-drive-a", "operator": "triage@ops", "text": "Problem reported: a"}
+    p_b = {"about": "problem-5", "lane": "lane-b", "kind": "problem", "drive": "drive-b", "mail": "ccu-drive-b", "operator": "triage@ops", "text": "Problem reported: b"}
+    owner_msg = {"about": "ask-1", "lane": META, "kind": "owner", "mail": "ccu-ask-1", "operator": "operator@ccu-ask-1", "text": "Owner note"}
+    assert await meta.tell("5.0", Effect("operator.tell", p_a), State()) == ("operator.told", "problem-5", {})
+    assert await meta.tell("5.0", Effect("operator.tell", p_b), State()) == ("operator.told", "problem-5", {})
+    assert await meta.tell("7.0", Effect("operator.tell", owner_msg), State()) == ("operator.told", "ask-1", {})
+
+    attempts = [json.loads(line) for line in attempts_log.read_text().splitlines()]
+    stored = [json.loads(line) for line in stored_log.read_text().splitlines()]
+    assert len(stored) == 6  # 3 restarted alerts + 2 distinct-drive problems + 1 owner
+    assert len(waits) == 5  # all 5 report posts hit exit 75 once and retried under the same --id
+
+    def ttl_of(rec: dict[str, Any]) -> str | None:
+        return rec["args"][rec["args"].index("--ttl") + 1] if "--ttl" in rec["args"] else None
+
+    prob_r = next(r for r in stored if "run=run-7" in r["body"])
+    fault_r = next(r for r in stored if r["body"].startswith("[fault] Repeated fault"))
+    uncl_r = next(r for r in stored if "frame=f-99" in r["body"])
+    assert (prob_r["kind"], prob_r["drive"], prob_r["lane"], prob_r["to"], ttl_of(prob_r)) == ("report", "ccu-drive-a", "lane-a", "triage@ops", "336h")
+    assert prob_r["body"].startswith("[problem] Problem reported (") and "drive=drive-a" in prob_r["body"] and "already pending alert" not in prob_r["body"]
+    assert (fault_r["kind"], fault_r["drive"], fault_r["lane"], fault_r["to"], ttl_of(fault_r)) == ("report", "ccu-drive-a", "lane-a", "triage@ops", "336h")
+    assert "drive=drive-a" in fault_r["body"] and "no.such.kind" not in fault_r["body"]
+    assert (uncl_r["kind"], uncl_r["drive"], uncl_r["lane"], uncl_r["to"], ttl_of(uncl_r)) == ("report", "ops", "daemon", "triage@ops", "336h")
+    assert uncl_r["body"].startswith("[unclaimed] Unclaimed event (") and "orphan msg" not in uncl_r["body"] and uncl_r["id"] == "ccu-unclaimed-f-99"
+
+    # Every exit-75 retry used the exact same --id and --ttl 336h as its first attempt.
+    for r in (prob_r, fault_r, uncl_r):
+        matched = [a for a in attempts if a["id"] == r["id"]]
+        assert len(matched) == 2 and matched[0]["id"] == matched[1]["id"] == r["id"] and all(ttl_of(a) == "336h" for a in matched)
+
+    # Same effect id '5.0' on distinct drives produces distinct drive-scoped IDs and never quotes raw text.
+    rec_a = next(r for r in stored if r["id"] == "ccu-drive-a-5.0")
+    rec_b = next(r for r in stored if r["id"] == "ccu-drive-b-5.0")
+    assert rec_a["id"] != rec_b["id"] and ttl_of(rec_a) == ttl_of(rec_b) == "336h"
+    assert "Problem reported: a" not in rec_a["body"] and "Problem reported: b" not in rec_b["body"]
+
+    # Non-alert kinds remain completely untouched (no --ttl, no tag/id rewrite).
+    owner_r = next(r for r in stored if r["body"] == "Owner note")
+    assert (owner_r["kind"], owner_r["id"], owner_r["to"], ttl_of(owner_r)) == ("owner", "ccu-7.0", "operator@ccu-ask-1", None)
+
+
+@pytest.mark.anyio
+async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry_or_recursion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from cc_unichat import effects, log, spend, web
+    from cc_unichat.daemon import Drives
+
+    attempts_log = tmp_path / "refusal-attempts.jsonl"
+    fake_cci = tmp_path / "cci"
+    fake_cci.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"att_p = pathlib.Path({str(attempts_log)!r})\n"
+        "args, body = sys.argv[1:], sys.stdin.read()\n"
+        "flag = lambda k: args[args.index(k) + 1] if k in args else None\n"
+        "rec = {'drive': flag('--drive'), 'lane': flag('--lane'), 'kind': flag('--kind'), 'id': flag('--id'), 'ttl': flag('--ttl'), 'to': flag('--to'), 'body': body}\n"
+        "with att_p.open('a') as f: f.write(json.dumps(rec) + '\\n')\n"
+        "if rec['id'].startswith(('ccu-drive-a-', 'ccu-unclaimed-')):\n"
+        "    print('cci: refused protected text ECHO_STDERR_SECRET_995', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print('#1')\n"
+    )
+    fake_cci.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    started: list[dict[str, Any]] = []
+
+    async def rec_start(_id: str, effect: Effect, _state: State) -> None:
+        started.append(dict(effect.data))
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"run.start": rec_start, "operator.tell": meta.tell}
+    db_path = tmp_path / "refusal.db"
+    sentinels = ("SECRET_PROB_991", "SECRET_FAULT_992", "SECRET_UNCLAIMED_993", "SECRET_ERR_994", "ECHO_STDERR_SECRET_995")
+
+    # 1. Pre-seed legacy pending problem row with raw protected text + repeated fault + drive-b accepted + refused unclaimed.
+    # Also seed a closed ask linked to an answered card so Alert.fields['ask'] is verified never to enter of_ask or alter spend.
+    st1 = log.DriveLog(db_path)
+    try:
+        dr1 = Drives(st1, dict.fromkeys(effects.EXECUTORS, noop), now=lambda: 200.0, fault_mailbox="triage@ops")
+        da, db = dr1.open("drive-a"), dr1.open("drive-b")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        card = Decision(id="dec-1", wait=None, ask="drive-a", lane="lane-a", doc={"title": "Ship?"}, answer="Yes")
+        ask_card = Ask(id="ask-card", wait=None, about="dec-1", lane="lane-a", words="follow-up", source="C1/1", mail="ccu-drive-a")
+        da.state = da.state.put(card, ask_card)
+        st1.persist("drive-a", State(), da.state, {}, full=True)
+        card_before = spend.answered_card(da.state, ask_card)
+        spend_before = spend.summary(da.state, 210.0)
+        assert card_before == card
+        da.submit("problem", "problem", {"words": "SECRET_PROB_991", "run": "run-7"})
+        # Simulate a legacy pre-upgrade pending outbox row whose text quoted protected words.
+        st1.db.execute(
+            "update outbox set data = json_set(data, '$.text', 'Problem reported: SECRET_PROB_991 (drive=drive-a)') where drive = 'drive-a' and kind = 'operator.tell'"
+        )
+        st1.db.commit()
+        da.submit("tool.refused", "x", {"signature": "tool:SECRET_FAULT_992"})
+        da.submit("tool.refused", "x", {"signature": "tool:SECRET_FAULT_992"})
+        db.submit("problem", "problem", {"words": "SECRET_PROB_991", "run": "run-9"})
+        st1.save_unclaimed("f-refused", "owner.said", "C99/1.0", {"channel": "C99", "text": "SECRET_UNCLAIMED_993", "error": "SECRET_ERR_994"}, 201.0)
+        all_running = [t for d in dr1.daemons.values() for t in list(d.running)]
+        for t in all_running:
+            t.cancel()
+        await asyncio.gather(*all_running, return_exceptions=True)
+        for d in dr1.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        assert len(st1.pending("drive-a", "operator.tell")) == 2 and len(st1.pending("drive-b", "operator.tell")) == 1
+    finally:
+        st1.db.close()
+
+    # 2. Run real meta.tell across shared mailbox: drive-a & unclaimed permanently refused (exit 1); drive-b accepted.
+    st2 = log.DriveLog(db_path)
+    try:
+        dr2 = Drives(st2, execs, now=lambda: 210.0, fault_mailbox="triage@ops")
+        dr2.resume()
+        while tasks := [*(t for d in dr2.daemons.values() for t in list(d.running)), *list(dr2.tasks)]:
+            await asyncio.gather(*tasks)
+        assert st2.pending("drive-a", "operator.tell") == [] and st2.pending("drive-b", "operator.tell") == []
+        assert st2.pending_unclaimed() == []
+        assert st2.db.execute("select frame, sent from unclaimed").fetchall() == [("f-refused", 1)]
+        assert started == []
+        assert not any(e.kind == "effect.failed" for e in st2.of("drive-a").events(after=0))
+        da2_state = dr2.daemons["drive-a"].state
+        assert any(a.fields.get("ask") == "ask-card" for a in da2_state.of(meta.Alert))
+        assert not da2_state.linked("of_ask", "ask-card")
+        assert spend.answered_card(da2_state, da2_state["ask-card"]) == card_before
+        assert spend.summary(da2_state, 210.0) == spend_before
+        attempts_first = [json.loads(ln) for ln in attempts_log.read_text().splitlines()]
+        assert len(attempts_first) == 4  # 2 drive-a refused + 1 drive-b accepted + 1 unclaimed refused (each ONCE, no retry)
+        assert all(a["kind"] == "report" and a["ttl"] == "336h" for a in attempts_first)
+        for a in attempts_first:
+            for s in sentinels:
+                assert s not in a["body"], (s, a)
+        det_a = web._load_drive_detail(st2.of("drive-a"), "drive-a", 220.0, include_history=False)
+        det_b = web._load_drive_detail(st2.of("drive-b"), "drive-b", 220.0, include_history=False)
+        assert len(det_a["alerts"]) == 2 and det_b["alerts"] == []
+        by_cat = {al["category"]: al for al in det_a["alerts"]}
+        assert by_cat["problem"]["summary"] == "Problem reported" and by_cat["problem"]["drive"] == "drive-a" and by_cat["problem"]["run"] == "run-7"
+        assert by_cat["fault"]["summary"] == "Repeated fault" and by_cat["fault"]["drive"] == "drive-a" and "run" not in by_cat["fault"]
+        raw_det = json.dumps({"a": det_a, "b": det_b})
+        for s in sentinels:
+            assert s not in raw_det
+    finally:
+        for d in dr2.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        st2.db.close()
+
+    # 3. Restart: zero retries, refused alerts remain durably visible on drive-a only, spend stays unchanged, unclaimed stays terminal.
+    st3 = log.DriveLog(db_path)
+    try:
+        dr3 = Drives(st3, execs, now=lambda: 230.0, fault_mailbox="triage@ops")
+        dr3.resume()
+        while tasks := [*(t for d in dr3.daemons.values() for t in list(d.running)), *list(dr3.tasks)]:
+            await asyncio.gather(*tasks)
+        assert len(attempts_log.read_text().splitlines()) == 4  # zero retries after restart
+        da3_state = dr3.daemons["drive-a"].state
+        assert not da3_state.linked("of_ask", "ask-card")
+        assert spend.answered_card(da3_state, da3_state["ask-card"]) == card_before
+        assert spend.summary(da3_state, 210.0) == spend_before
+        det_a2 = web._load_drive_detail(st3.of("drive-a"), "drive-a", 240.0, include_history=False)
+        det_b2 = web._load_drive_detail(st3.of("drive-b"), "drive-b", 240.0, include_history=False)
+        assert len(det_a2["alerts"]) == 2 and det_b2["alerts"] == []
+        assert st3.pending_unclaimed() == []
+    finally:
+        for d in dr3.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        st3.db.close()
+
+
+@pytest.mark.anyio
+async def test_alert_launch_failure_records_same_undelivered_alert_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from cc_unichat import effects, log, web
+    from cc_unichat.daemon import Drives
+
+    bin_dir = tmp_path / "empty-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    waits: list[float] = []
+
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(meta, "tell_wait", no_wait)
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"operator.tell": meta.tell}
+    db_path = tmp_path / "launch-refused.db"
+
+    # Non-alert sends still raise FileNotFoundError when cci cannot launch.
+    owner_msg = {"about": "ask-1", "lane": META, "kind": "owner", "mail": "ccu-ask-1", "operator": "operator@ccu-ask-1", "text": "Owner note"}
+    with pytest.raises(FileNotFoundError):
+        await meta.tell("7.0", Effect("operator.tell", owner_msg), State())
+
+    # 1. With cci missing, problem & fault follow the same refusal branch: durable Alert on drive page, no retry, no effect.failed.
+    st1 = log.DriveLog(db_path)
+    try:
+        dr1 = Drives(st1, execs, now=lambda: 300.0, fault_mailbox="triage@ops")
+        da = dr1.open("drive-a")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("problem", "problem", {"words": "SECRET_LAUNCH_996", "run": "run-8"})
+        da.submit("tool.refused", "x", {"signature": "tool:SECRET_LAUNCH_997"})
+        da.submit("tool.refused", "x", {"signature": "tool:SECRET_LAUNCH_997"})
+        while tasks := [t for d in dr1.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+        assert waits == []
+        assert st1.pending("drive-a", "operator.tell") == []
+        assert not any(e.kind == "effect.failed" for e in st1.of("drive-a").events(after=0))
+        det1 = web._load_drive_detail(st1.of("drive-a"), "drive-a", 305.0, include_history=False)
+        assert {al["category"] for al in det1["alerts"]} == {"problem", "fault"}
+        raw1 = json.dumps(det1)
+        assert "SECRET_LAUNCH_996" not in raw1 and "SECRET_LAUNCH_997" not in raw1
+    finally:
+        for d in dr1.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        st1.db.close()
+
+    # 2. Restore a working cci and reopen: zero resends, both undelivered alerts remain on drive-a.
+    calls_log, fake_cci = tmp_path / "calls.log", bin_dir / "cci"
+    fake_cci.write_text(f"#!{sys.executable}\nimport pathlib, sys\npathlib.Path({str(calls_log)!r}).write_text('CALLED')\n")
+    fake_cci.chmod(0o755)
+    st2 = log.DriveLog(db_path)
+    try:
+        dr2 = Drives(st2, execs, now=lambda: 310.0, fault_mailbox="triage@ops")
+        dr2.resume()
+        while tasks := [t for d in dr2.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+        assert not calls_log.exists()
+        det2 = web._load_drive_detail(st2.of("drive-a"), "drive-a", 315.0, include_history=False)
+        assert {al["category"] for al in det2["alerts"]} == {"problem", "fault"}
+    finally:
+        for d in dr2.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        st2.db.close()
+
