@@ -1716,7 +1716,7 @@ def exit_code(ev: Mapping[str, Any], saved: int | None = None) -> int | None:
 
 
 async def remote_fifo_write(host: str, fifo: str, data: bytes) -> None:
-    cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", '[ -p "$1" ] || exit 69; exec cat > "$1"', "_", fifo)
+    cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", 'exec cat > "$1"', "_", fifo)
     await output(*cmd, stdin=data)
 
 
@@ -2295,42 +2295,25 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
-def _told_ui_requests(run_id: str, drive_id: str) -> set[str]:
-    path = LOG_PATH.get() or (HOME / "log.db")
-    if not path.is_file():
-        return set()
-    if drive_id or is_drive_log(path):
-        if not drive_id:
-            return set()
-        with closing((store := DriveLog(path, readonly=True)).db):
-            rows = store.db.execute(
-                "select data from events where drive = ? and subject = ? and kind = 'tell'", (drive_id, run_id)
-            ).fetchall()
-    else:
-        with closing((lg := Log(path, readonly=True)).db):
-            rows = lg.db.execute("select data from events where subject = ? and kind = 'tell'", (run_id,)).fetchall()
-    return {rid for (raw,) in rows if isinstance(rid := parse_json(raw).get("request_id"), str) and rid}
-
-
-def _tell_ui_requests(run: Run, pending: Sequence[Mapping[str, Any]], seen: set[str]) -> None:
-    if not pending or (answer := ANSWER.get()) is None or (get_state := CURRENT.get()) is None:
+def _forward_ui_ask(run: Run, raw_ev: Mapping[str, Any], seen: set[str]) -> None:
+    if raw_ev.get("type") != "extension_ui_request" or (method := raw_ev.get("method")) not in ("select", "input"):
+        return
+    key = str(raw_ev.get("id") or raw_ev.get("title") or "")
+    if not key or key in seen or (answer := ANSWER.get()) is None or (get_state := CURRENT.get()) is None:
         return
     cur = get_state()
-    if not (isinstance(live := cur.subjects.get(run.id), Run) and live.open and live.role != "owner" and not reduce.task_stopped(cur, live)):
+    if not (isinstance(live := cur.subjects.get(run.id), Run) and live.open and live.role != "owner"):
         return
-    if not (live.lane and live.lane in cur.subjects):
+    if reduce.task_stopped(cur, live) or not (live.lane and live.lane in cur.subjects):
         return
-    fresh = [ev for ev in pending if isinstance(rid := ev.get("id"), str) and rid not in seen]
-    if not fresh:
+    seen.add(key)
+    if isinstance(t := cur.subjects.get(live.about), Task) and t.needs.get("asked") == live.id:
         return
-    seen.update(_told_ui_requests(live.id, hosts.DRIVE.get()))
-    drive_id = reduce.drive_id_of(cur.subjects, live.id, getattr(cur.subjects.get(live.about), "ask", None))
-    for raw_ev in fresh:
-        built = pi.ui_request_tell(raw_ev, drive=drive_id, run=live.id, task=live.about)
-        if built is None or (req_id := built[0]) in seen:
-            continue
-        seen.add(req_id)
-        answer({"kind": "tell", "subject": live.id, "data": built[1]}, local=hosts.local(live))
+    q = str(raw_ev.get("title") or "").strip()
+    opts = [str(o) for o in raw] if method == "select" and isinstance(raw := raw_ev.get("options"), list) else []
+    choices = f" Options: {', '.join(repr(o) for o in opts)}." if opts else ""
+    msg = f'{live.about} asked: "{q}".{choices} Reply with: ccu reply {live.about} <answer>'
+    answer({"kind": "tell", "subject": live.id, "data": {"text": msg, "wake": True}}, local=hosts.local(live))
 
 
 async def appended(
@@ -2354,14 +2337,13 @@ async def appended(
     spool.seek(start_at)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
-        pending_ui: list[Mapping[str, Any]] = []
         for line in lines:
             pos += len(line) + 1
             raw_ev = parse_json(line.removesuffix(b"\r"))
             if is_pi:
                 consumed.update(pi.consumed_seqs(raw_ev))
-                if raw_ev.get("type") == "extension_ui_request" and raw_ev.get("method") in pi.UI_DIALOGS:
-                    pending_ui.append(raw_ev)
+                if pos > start:
+                    _forward_ui_ask(run, raw_ev, seen_ui)
             event = tr.translate(raw_ev)
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
@@ -2379,8 +2361,6 @@ async def appended(
                         break
                 case _ if pos > start:
                     progress = summary(event) or progress
-        if pending_ui and not exited and not result:
-            _tell_ui_requests(run, pending_ui, seen_ui)
         if result and not exited and not settled_sent and is_pi and not resident:
             settled_sent = True
             await host_driver(h, target := stream or Path(spool.name)).settle(target, h)
@@ -2550,56 +2530,6 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
                 rid = f"ccu-s{s}-{uuid.uuid4().hex[:8]}"
                 if not (await pi_rpc(out_file, mode, id=rid, message=payload, pgid=pgid, box=box)).get("success"):
                     break
-    return None
-
-
-@executor("deliver_answer")
-async def deliver_answer(id: str, effect: Effect, state: State) -> Outcome | None:
-    d = effect.data
-    drive_id, run_id, req_id, task_id, answer = d["drive"], d["run"], d["request_id"], d.get("task"), d["answer"]
-    if not task_id:
-        raise Refused("deliver_answer requires a task target")
-    async with STEERING.setdefault(_steer_key(run_id, drive_id), asyncio.Lock()):
-        cur = get() if (get := CURRENT.get()) is not None else state
-        if not isinstance(run := cur.subjects.get(run_id), Run):
-            raise Refused(f"{run_id} is not a run in this drive")
-        if not isinstance(task := cur.subjects.get(task_id), Task) or run.about != task.id:
-            raise Refused(f"{run_id} does not belong to {task_id}")
-        if why := reduce.expected_run_refusal(cur.subjects, task.id, {"expected_run": run_id}):
-            raise Refused(why)
-        if (active := hosts.DRIVE.get()) and drive_id != active:
-            raise Refused(f"{run.id} belongs to drive {active}, not {drive_id}")
-        if not active:
-            dd, rd = reduce.drive_of(cur.subjects, task.id), reduce.drive_of(cur.subjects, run.id)
-            if dd is not None and rd is not None and dd.id != rd.id:
-                raise Refused(f"{run.id} belongs to {rd.id}, not {dd.id}")
-            if (expected := reduce.drive_id_of(cur.subjects, task.id, task.ask)) and drive_id != expected:
-                raise Refused(f"{run.id} belongs to {expected}, not {drive_id}")
-        if not run.open or reduce.task_stopped(cur, run) or run.driver != pi.DRIVER or not run.stream:
-            raise Refused(f"{run_id} is no longer an active pi run")
-        stream = Path(run.stream)
-        head, _, res, exited, _, _, _ = inspect_stream(stream)
-        if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run.id:
-            raise Refused(f"{run.id} stream is no longer live")
-        if head.get("drive") and head["drive"] != drive_id:
-            raise Refused(f"{run.id} belongs to {head['drive']}, not {drive_id}")
-        if (ui_req := pi.ui_request_in_stream(stream, req_id)) is None:
-            raise Refused(f"{run.id} has no extension_ui_request {req_id} in stream")
-        payload = (json.dumps(pi.ui_response(ui_req, answer), ensure_ascii=False) + "\n").encode("utf-8")
-        if "step" in head:
-            if not isinstance(fifo := head.get("fifo"), str) or not fifo:
-                raise Refused(f"{run.id} has no live remote FIFO")
-            try:
-                await remote_fifo_write(head["host"], fifo, payload)
-            except (RuntimeError, TimeoutError, OSError) as err:
-                raise Refused(f"{run.id} remote delivery failed: {err}") from err
-        else:
-            _, out_file, pgid = PI_HOST._target(stream, head)
-            pi_pid = head.get("pi_pid") or pi.ccu_pid(out_file)
-            if not await ours(pgid, out_file) or (pi_pid is not None and not pi.alive(pi_pid)):
-                raise Refused(f"{run.id} is no longer running")
-            if not await pi.fifo_write(out_file.with_suffix(".in"), payload):
-                raise Refused(f"{run.id} is no longer accepting RPC input")
     return None
 
 

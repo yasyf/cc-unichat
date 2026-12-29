@@ -602,12 +602,9 @@ def stop_lane(lane: str, why: str, owner: str | None) -> None:
 @main.command()
 @click.argument("task")
 @click.argument("answer")
-@click.option("--expected-run", help="Deliver only to this exact live run id.")
-@click.option("--request-id", help="Respond to this raw pi extension_ui_request id instead of steering inbox.")
-def reply(task: str, answer: str, expected_run: str | None, request_id: str | None) -> None:
+def reply(task: str, answer: str) -> None:
     """Answer a child lane's ask-parent question, or a running worker of your lane at its next tool call."""
-    extra = {k: v for k, v in (("expected_run", expected_run), ("request_id", request_id)) if v is not None}
-    send("task.answered", task, text=answer, **extra)
+    send("task.answered", task, text=answer)
 
 
 @main.command("ask-parent")

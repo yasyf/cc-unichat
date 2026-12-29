@@ -271,12 +271,6 @@ def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
     return None
 
 
-def drive_id_of(subjects: Mapping[str, Subject], id: str | None, fallback: str | None = None) -> str:
-    if actual := hosts.DRIVE.get():
-        return actual
-    return drv.id if (drv := drive_of(subjects, id)) is not None else (fallback or "")
-
-
 def drive_named(subjects: Mapping[str, Subject], ref: str) -> Ask | None:
     if (found := drive_of(subjects, ref)) is not None:
         return found
@@ -915,10 +909,15 @@ def schedule(state: State, event: Event) -> Result:
             continue
         own = task.id == f"task-{event.seq}"
         h = "local" if task.role == JOB and task.needs.get("host") == "local" else None
-        run, effect = start(event, task.role, task.id, task.lane, None if own else f"run-{event.seq}-{task.id}", host=h)
+        evs = list(task.needs.get("reply_seqs") or ())
+        clean = {k: v for k, v in task.needs.items() if k != "reply_seqs"} if evs else task.needs
+        run, effect = start(
+            event, task.role, task.id, task.lane, None if own else f"run-{event.seq}-{task.id}",
+            host=h, **({"events": evs} if evs else {}),
+        )
         if capped(run.role):
             occ.setdefault(None if run.role == JOB else task.lane, []).append((run.id, task))
-        updates += [run, replace(task, wait=until(run.id))]
+        updates += [run, replace(task, wait=until(run.id), needs=clean)]
         effects.append(effect)
     return (state.put(*updates) if updates else state), effects
 
@@ -1010,10 +1009,18 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             fence = task.needs.get("fence_seq", 0)
             unread = run.inbox[run.read :]
             yielded = task.needs.get("yielded_run") == run.id and bool(blockers(state, task)[0] or unread)
+            asked = task.needs.get("asked") == run.id and outcome == "ok"
+            asked_unread = task.needs.get("asked_live") == run.id and outcome == "ok" and bool(unread)
             if task.open and seq(run.id) >= fence:
                 if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
                     state, _ = sync_waits(state.put(replace(task, wait=OWNER, needs=clean)))
+                elif asked:
+                    state = state.put(replace(task, wait=OWNER))
+                elif asked_unread:
+                    base = {k: v for k, v in task.needs.items() if k != "asked_live"}
+                    seqs = (*base.get("reply_seqs", ()), *unread)
+                    state = state.put(replace(task, wait=OWNER, needs=base | {"reply_seqs": seqs}))
                 elif holding:
                     state = state.put(replace(task, wait=until(hosts.HOLD_BOX)))
                 else:
@@ -1034,7 +1041,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 effects += told
             if (keep_ws := kept and not ls) or (run.stream is None and boxed(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
-            drain = not (retry or yielded or holding)
+            drain = not (retry or yielded or holding or asked or asked_unread)
             state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, drain)
             return state, [*effects, *more, *released]
 
@@ -1554,25 +1561,11 @@ def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str
         return why
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
         return f"{subject} is not an open task"
-    if "request_id" in data:
-        if not (isinstance(req := data.get("request_id"), str) and req.strip()):
-            return "request_id must be a non-empty string"
-        if not (isinstance(data.get("expected_run"), str) and data["expected_run"].strip()):
-            return "expected_run is required when answering a request_id"
-        if not isinstance(data.get("text"), str):
-            return "text must be a string"
-        if (cur := current_task_run(subjects, t)) is None or not pi_steerable(cur):
-            return f"{subject} has no live pi run for request_id {req}"
-        if (dr := data.get("drive")) is not None and (
-            not isinstance(dr, str) or dr != drive_id_of(subjects, cur.id, t.ask)
-        ):
-            return f"{cur.id} does not belong to drive {dr!r}"
-        return None
     if data.get("expected_run") is not None:
         ok = (cur := current_task_run(subjects, t)) is not None and reads_mail(cur, t)
     else:
         runs = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.about == t.id)
-        ok = t.role == "parent" or any(reads_mail(r, t) for r in runs)
+        ok = t.role == "parent" or bool(t.needs.get("asked")) or any(reads_mail(r, t) for r in runs)
     if ok:
         return None
     return f"{subject} has no run that reads mail mid-run; ccu stop it and queue the answer as a new task"
@@ -1584,25 +1577,21 @@ RULES["task.answered"] = answer_rule
 @on("task.answered")
 def answer_task(state: State, event: Event) -> Result:
     task = state[event.subject]
-    if req_id := event.data.get("request_id"):
-        cur = current_task_run(state.subjects, task)
-        if cur is None or cur.id != event.data.get("expected_run") or not pi_steerable(cur):
-            return state, []
-        drive_id = drive_id_of(state.subjects, cur.id, task.ask)
-        if (dr := event.data.get("drive")) and dr != drive_id:
-            return state, []
-        payload = {
-            "drive": drive_id, "run": cur.id, "request_id": req_id,
-            "task": task.id, "answer": event.data["text"], "answer_seq": event.seq,
-        }
-        return state, [Effect("deliver_answer", payload)]
     if (expected := event.data.get("expected_run")) is not None:
         if (cur := current_task_run(state.subjects, task)) is None or cur.id != expected or not reads_mail(cur, task):
             return state, []
         return state.put(replace(cur, inbox=(*cur.inbox, event.seq))), []
     if task.role != "parent":
-        run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r, task))
-        return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
+        run = next((r for r in state.live(Run) if r.about == task.id and reads_mail(r, task)), None)
+        clean = {k: v for k, v in task.needs.items() if k != "asked"}
+        if run is not None:
+            if task.needs.get("asked") == run.id:
+                state = state.put(replace(task, needs=clean | {"asked_live": run.id}))
+            return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
+        if task.needs.get("asked"):
+            seqs = (*clean.get("reply_seqs", ()), event.seq)
+            return schedule(state.put(replace(task, wait=OWNER, needs=clean | {"reply_seqs": seqs})), event)
+        return state, []
     state = state.put(replace(task, wait=None, outcome="answered", why=event.data["text"]))
     state, more = schedule(state, event)
     state, effects = settle(deliver(state, task.lane, event, task.ask), task.lane, event)
@@ -1626,10 +1615,12 @@ def tell(state: State, event: Event) -> Result:
     if event.data.get("operator") or "to" in event.data:
         to = {"to": event.data["to"]} if "to" in event.data else {}
         return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
-    if event.data.get("request_id"):
+    if event.data.get("wake"):
         run = state[event.subject]
-        about = state.subjects.get(run.about)
-        ask = getattr(about, "ask", None) or (about.id if isinstance(about, Ask) else None)
+        task = state.subjects.get(run.about)
+        if isinstance(task, Task) and task.open and run.role != "owner":
+            state = state.put(replace(task, needs={**task.needs, "asked": run.id}))
+        ask = task.ask if isinstance(task, Task) else None
         return settle(deliver(state, lane.id, event, ask, wake=True, live=True), lane.id, event)
     return deliver(state, lane.id, event, wake=False, live=True), []
 
@@ -1646,18 +1637,6 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
         return f"{to} reaches the owner, who hears a lane only through ccu say, decide and page"
     if (data.get("operator") or to is not None) and drive_of(subjects, subject) is None:
         return f"--operator and --to mail from a drive's own namespace, and {subject} works in no drive"
-    if "request_id" in data:
-        if not (isinstance(req := data.get("request_id"), str) and req.strip()):
-            return "request_id must be a non-empty string"
-        if not run.open or run.role == "owner" or run.lane not in subjects:
-            return f"{subject} cannot forward a dialog to its lane coordinator"
-        if data.get("operator") or to is not None:
-            return "raw dialogs must go to the asking lane coordinator first"
-        fallback = getattr(subjects.get(run.about), "ask", None)
-        if (dr := data.get("drive")) is not None and (
-            not isinstance(dr, str) or dr != drive_id_of(subjects, run.id, fallback)
-        ):
-            return f"{subject} does not belong to drive {dr!r}"
     return None
 
 

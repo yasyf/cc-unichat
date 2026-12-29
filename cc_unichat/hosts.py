@@ -157,7 +157,10 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    return (
+        task.open and task.wait.deadline is None and task.role != "parent"
+        and not task.needs.get("asked") and not any(blockers(state, task))
+    )
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:

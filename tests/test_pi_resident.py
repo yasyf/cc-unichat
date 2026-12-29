@@ -18,7 +18,7 @@ from click.testing import CliRunner
 
 from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
-from cc_unichat.effects import EXECUTORS, Refused
+from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Task
 from tests.test_run import ticking
@@ -152,7 +152,6 @@ ignore_abort = False
 turn_q = queue.Queue()
 steering_q = []
 followup_q = []
-pending_ui = {}
 idle_ev = threading.Event()
 idle_ev.set()
 stop_ev = threading.Event()
@@ -258,14 +257,6 @@ def stdin_loop():
                     "id": cid, "type": "response", "command": ctype,
                     "success": True, "data": {"disposition": "queued"},
                 })
-            elif ctype == "extension_ui_response":
-                rid = cmd.get("id")
-                record({"pid": os.getpid(), "sid": sid, "op": "ui_response", "id": rid, "resp": cmd})
-                with state_lock:
-                    slot = pending_ui.pop(rid, None)
-                if slot is not None:
-                    slot["resp"] = cmd
-                    slot["ev"].set()
 
 reader = threading.Thread(target=stdin_loop, daemon=True)
 reader.start()
@@ -285,12 +276,14 @@ while not stop_ev.is_set():
         "pid": os.getpid(), "sid": sid, "op": "turn", "run": run_id, "resumed": resumed,
         "history": len(history), "model": model_arg, "thinking": think_arg, "len": len(msg),
     })
+    prompt_ans = ""
     try:
-        parsed_msg = json.loads(msg)
-        if isinstance(parsed_msg, dict) and isinstance(evs := parsed_msg.get("events"), list):
-            tells = [e for e in evs if isinstance(e, dict) and e.get("kind") == "tell"]
-            if tells:
-                record({"pid": os.getpid(), "op": "coord_saw_tell", "run": run_id, "events": tells})
+        pm = json.loads(msg)
+        if isinstance(pm, dict) and isinstance(pevs := pm.get("events"), list) and pevs:
+            record({"pid": os.getpid(), "op": "prompt_events", "run": run_id, "events": pevs})
+            for pe in pevs:
+                if isinstance(pe, dict) and pe.get("kind") == "task.answered":
+                    prompt_ans = str((pe.get("data") or {}).get("text") or "")
     except Exception:
         pass
     emit({"type": "agent_start"})
@@ -323,22 +316,31 @@ while not stop_ev.is_set():
         pathlib.Path("work.txt").write_text("committed\n")
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "work.txt"], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"], check=True)
-    consumed_steers = []
-    ui_note = ""
-    if "UI_SELECT:" in msg:
-        req_id = msg.split("UI_SELECT:", 1)[1].split()[0].strip('",}]')
-        slot = {"ev": threading.Event(), "resp": None}
-        with state_lock:
-            pending_ui[req_id] = slot
-        emit({"type": "extension_ui_request", "id": f"{req_id}-note", "method": "notify", "message": "checking"})
+    if "ASK_SELECT" in msg and not resumed:
+        emit({"type": "extension_ui_request", "id": "n-1", "method": "notify", "message": "info"})
+        emit({"type": "extension_ui_request", "id": "c-1", "method": "confirm", "title": "Ignore confirm?", "message": "no"})
+        emit({"type": "extension_ui_request", "id": "e-1", "method": "editor", "title": "Ignore editor", "prefill": "x"})
         emit({
-            "type": "extension_ui_request", "id": req_id, "method": "select",
-            "title": "Choose deployment mode", "options": ["Canary", "Full"],
+            "type": "extension_ui_request", "id": "ask-sel-1", "method": "select",
+            "title": "Which cache backend?", "options": ["Redis", "SQLite"],
         })
-        while not slot["ev"].wait(0.005) and not aborted and not stop_ev.is_set():
-            pass
-        if (got := slot["resp"]) is not None:
-            ui_note = f" ui={got.get('id')}:{got.get('value')}"
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "toolResult", "toolCallId": call_id, "isError": False,
+                "content": [{"type": "text", "text": "asked"}],
+            },
+        })
+    elif "ASK_INPUT" in msg and not resumed:
+        emit({"type": "extension_ui_request", "id": "ask-inp-1", "method": "input", "title": "Which listen port?"})
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "toolResult", "toolCallId": call_id, "isError": False,
+                "content": [{"type": "text", "text": "asked"}],
+            },
+        })
+    consumed_steers = []
     if "HOLD:" in msg:
         tag = msg.split("HOLD:", 1)[1].split()[0].strip('",}]')
         write_gate(f"{tag}.ready", str(os.getpid()))
@@ -376,7 +378,8 @@ while not stop_ev.is_set():
         with sess_file.open("a") as f:
             f.write(json.dumps({"type": "turn", "msg": msg}) + "\n")
         extra = f" steered={len(consumed_steers)}" if consumed_steers else ""
-        extra += ui_note
+        if prompt_ans:
+            extra += f" answered={prompt_ans}"
         if "ECHO_META" in msg:
             extra += f" model={model_arg} think={think_arg} rules={sys_text[:40]}"
         if "ECHO_LEN" in msg:
@@ -2535,168 +2538,97 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
 
 
 @pytest.mark.anyio
-async def test_pi_extension_ui_coordinator_select_roundtrip_and_refusals(
+async def test_pi_ask_wakes_coordinator_ends_turn_and_delivers_plain_reply_to_next_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cc_unichat.daemon import Drives, PhysicalSlots
     from cc_unichat.log import DriveLog
 
-    home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
     monkeypatch.setitem(hosts.PROFILES["role"], "find", {**hosts.PROFILES["role"]["find"], "model": "pi:neon"})
 
     async def noop(_id: str, _effect: Effect, _state: State) -> None:
         return None
 
-    async def fake_judge(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
-        if effect.data.get("question") == "route":
-            return "judge.answered", effect.data["about"], {"question": "route", "lane": next(l.id for l in state.of(Lane))}
-        return None
-
     async def fake_title(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         return "titled", effect.data["about"], {"title": "pi lane"}
 
-    execs = dict(EXECUTORS) | {"judge": fake_judge, "title": fake_title, "publish": noop, "react": noop}
-    store = DriveLog(tmp_path / "ui-coord.db")
+    execs = dict(EXECUTORS) | {"judge": noop, "title": fake_title, "publish": noop, "react": noop}
+    store = DriveLog(tmp_path / "ask-drives.db")
     drives = Drives(store, execs, slots=PhysicalSlots(local=4, jobs=2))
-    da, db = drives.open("drive-alpha"), drives.open("drive-beta")
+    da = drives.open("drive-alpha")
     try:
-        for dm, lane_name, words in ((da, "lane-alpha", "alpha root"), (db, "lane-beta", "beta root")):
-            dm.submit("lane.configured", lane_name, {"model": "pi:neon", "driver": pi.DRIVER})
-            dm.submit("lane.asked", lane_name, {"text": words})
-            await wait_until(lambda d=dm: next((r for r in d.state.of(Run) if r.role == "owner" and not r.open), None))
-
-        c_a0 = next(r for r in da.state.of(Run) if r.role == "owner")
-        c_b0 = next(r for r in db.state.of(Run) if r.role == "owner")
+        da.submit("lane.configured", "lane-alpha", {"model": "pi:neon", "driver": pi.DRIVER})
+        da.submit("lane.asked", "lane-alpha", {"text": "alpha root"})
+        c0 = await wait_until(lambda: next((r for r in da.state.of(Run) if r.role == "owner" and not r.open), None))
         ask_a = next(a.id for a in da.state.of(Ask))
-        ask_b = next(a.id for a in db.state.of(Ask))
 
-        da.submit("task", ask_a, {"brief": "UI_SELECT:req-local-sel deploy choice", "role": "find"})
-        db.submit("task", ask_b, {"brief": "HOLD:other1 unrelated beta worker", "role": "find"})
-
-        w_a = await wait_until(
-            lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        # 1. Worker emits actual pi-harness ask (select) and ends its turn through agent_settled.
+        da.submit("task", ask_a, {"brief": "ASK_SELECT choose cache", "role": "find"})
+        t1 = f"task-{da.state.seq}"
+        w1 = await wait_until(
+            lambda: next((r for r in da.state.of(Run) if r.about == t1 and not r.open), None)
         )
-        pid_b = await wait_until(lambda: (p := gate_dir / "other1.ready").is_file() and int(p.read_text()))
-        w_b = await wait_until(
-            lambda: (r := next((x for x in db.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        c1 = await wait_until(
+            lambda: next((r for r in da.state.of(Run) if r.role == "owner" and r.id != c0.id and not r.open), None)
         )
-        assert w_b.pid == pid_b
-
-        # Raw dialog goes to asking lane coordinator via tell (through prepare), never a direct owner Decision card.
-        c_a1 = await wait_until(
-            lambda: next((r for r in da.state.of(Run) if r.role == "owner" and r.id != c_a0.id and not r.open), None)
-        )
-        assert list(da.state.of(Decision)) == [] and list(db.state.of(Decision)) == []
+        assert w1.outcome == "ok" and da.state[t1].open and list(da.state.of(Decision)) == []
+        # Exactly one waking coordinator tell (notify/confirm/editor ignored), no second worker run yet.
+        assert [r.id for r in da.state.of(Run) if r.about == t1] == [w1.id]
+        assert [r.id for r in da.state.of(Run) if r.role == "owner"] == [c0.id, c1.id]
         tells = [e for e in da.log.events() if e.kind == "tell"]
-        assert len(tells) == 1 and tells[0].subject == w_a.id
-        assert tells[0].data["drive"] == "drive-alpha" and tells[0].data["run"] == w_a.id
-        assert tells[0].data["task"] == w_a.about and tells[0].data["request_id"] == "req-local-sel"
-        assert tells[0].data["ui_request"]["method"] == "select"
-        want_cmd = f"ccu reply {w_a.about} <option|cancel> --expected-run {w_a.id} --request-id req-local-sel"
-        assert want_cmd in tells[0].data["text"] and 'options=["Canary", "Full"]' in tells[0].data["text"]
-        rows_mid = [json.loads(ln) for ln in log_file.read_text().splitlines()]
+        assert len(tells) == 1 and tells[0].subject == w1.id and tells[0].data.get("wake") is True
+        tell_txt = tells[0].data["text"]
+        assert '"Which cache backend?"' in tell_txt and "'Redis'" in tell_txt and "'SQLite'" in tell_txt
+        assert f"ccu reply {t1} <answer>" in tell_txt
+
+        # 2. Plain ccu reply after the worker turn ended spawns the next run with the answer in events.
+        ans = drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t1, "data": {"run": c1.id, "text": "Redis"}})
+        assert "seq" in ans
+        w2 = await wait_until(
+            lambda: next((r for r in da.state.of(Run) if r.about == t1 and r.id != w1.id and not r.open), None)
+        )
+        assert w2.outcome == "ok" and "resumed=True" in (w2.result or "") and "answered=Redis" in (w2.result or "")
+        assert not da.state[t1].open and da.state[t1].outcome == "ok"
+        assert "not an open task" in str(
+            drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t1, "data": {"run": c1.id, "text": "late"}}).get("refused")
+        )
+        rows = [json.loads(ln) for ln in log_file.read_text().splitlines()]
         assert any(
-            r.get("op") == "coord_saw_tell"
-            and r.get("run") == c_a1.id
-            and any(
-                e.get("data", {}).get("request_id") == "req-local-sel" and want_cmd in e.get("data", {}).get("text", "")
-                for e in r.get("events", ())
-            )
-            for r in rows_mid
+            r.get("op") == "prompt_events"
+            and r.get("run") == c1.id
+            and any(e.get("kind") == "tell" and f"ccu reply {t1} <answer>" in e.get("data", {}).get("text", "") for e in r["events"])
+            for r in rows
         )
-        quoted = pi.ui_request_tell(
-            {"type": "extension_ui_request", "id": "req 'a;b'", "method": "select", "options": ["A"]},
-            drive="d",
-            run="run 1",
-            task="task 1",
-        )
-        assert quoted is not None and (
-            "ccu reply 'task 1' <option|cancel> --expected-run 'run 1' --request-id 'req '\"'\"'a;b'\"'\"''"
-            in quoted[1]["text"]
+        assert any(
+            r.get("op") == "prompt_events"
+            and r.get("run") == w2.id
+            and any(e.get("kind") == "task.answered" and e.get("data", {}).get("text") == "Redis" for e in r["events"])
+            for r in rows
         )
 
-        # Reject missing expected_run, wrong run, wrong drive, cross-drive, and cross-lane coordinator calls.
-        assert "refused" in drives.answer(
-            {"drive": "drive-alpha", "kind": "task.answered", "subject": w_a.about, "data": {"run": c_a1.id, "request_id": "req-local-sel", "text": "Canary"}}
+        # 3. Input ask (no options) also forwards one waking tell and delivers plain reply after end.
+        c_done = await wait_until(
+            lambda: next((r for r in da.state.of(Run) if r.role == "owner" and r.id not in (c0.id, c1.id) and not r.open), None)
         )
-        assert "refused" in drives.answer(
-            {"drive": "drive-alpha", "kind": "task.answered", "subject": w_a.about, "data": {"run": c_a1.id, "expected_run": w_b.id, "request_id": "req-local-sel", "text": "Canary"}}
-        )
-        assert "refused" in drives.answer(
-            {"drive": "drive-alpha", "kind": "task.answered", "subject": w_a.about, "data": {"run": c_a1.id, "expected_run": w_a.id, "drive": "drive-beta", "request_id": "req-local-sel", "text": "Canary"}}
-        )
-        assert "refused" in drives.answer(
-            {"drive": "drive-beta", "kind": "task.answered", "subject": w_a.about, "data": {"run": c_b0.id, "expected_run": w_a.id, "request_id": "req-local-sel", "text": "Canary"}}
-        )
-        assert "refused" in drives.answer(
-            {"drive": "drive-alpha", "kind": "task.answered", "subject": w_a.about, "data": {"run": c_b0.id, "expected_run": w_a.id, "request_id": "req-local-sel", "text": "Canary"}}
-        )
-
-        # Actual coordinator response path: saved on commit, sent unconfirmed as extension_ui_response without inbox/steer.
-        ans = drives.answer(
-            {
-                "drive": "drive-alpha",
-                "kind": "task.answered",
-                "subject": w_a.about,
-                "data": {"run": c_a1.id, "expected_run": w_a.id, "drive": "drive-alpha", "request_id": "req-local-sel", "text": "Canary"},
-            }
-        )
-        assert "seq" in ans and da.state[w_a.id].inbox == ()
-        done_or_fail = await wait_until(
-            lambda: (not da.state[w_a.id].open and ("ended", da.state[w_a.id]))
-            or ((f := next((e for e in da.log.events() if e.kind == "effect.failed"), None)) and ("failed", f))
-        )
-        assert done_or_fail[0] == "ended", done_or_fail[1].data["error"]
-        done_a = da.state[w_a.id]
-        assert done_a.outcome == "ok" and "ui=req-local-sel:Canary" in (done_a.result or "") and done_a.read == 0
-        assert not any(e.kind == "effect.failed" for e in da.log.events())
-
-        # Gone local worker refused (never silent success); non-outstanding request_id on live beta worker refused.
-        assert "refused" in drives.answer(
-            {"drive": "drive-alpha", "kind": "task.answered", "subject": w_a.about, "data": {"run": c_a1.id, "expected_run": w_a.id, "request_id": "req-local-sel", "text": "Full"}}
-        )
-        tok_a = hosts.DRIVE.set("drive-alpha")
-        try:
-            stale_eff = Effect(
-                "deliver_answer",
-                {"drive": "drive-alpha", "run": w_a.id, "request_id": "req-local-sel", "task": w_a.about, "answer": "Canary", "answer_seq": ans["seq"]},
-            )
-            with pytest.raises(Refused, match="not an open task|no longer"):
-                await run.deliver_answer("d-gone", stale_eff, da.state)
-        finally:
-            hosts.DRIVE.reset(tok_a)
-
-        miss = drives.answer(
-            {
-                "drive": "drive-beta",
-                "kind": "task.answered",
-                "subject": w_b.about,
-                "data": {"run": c_b0.id, "expected_run": w_b.id, "drive": "drive-beta", "request_id": "req-missing", "text": "Canary"},
-            }
-        )
-        assert "seq" in miss
-        failed = await wait_until(
+        da.submit("task", ask_a, {"brief": "ASK_INPUT choose port", "role": "find"})
+        t2 = f"task-{da.state.seq}"
+        w3 = await wait_until(lambda: next((r for r in da.state.of(Run) if r.about == t2 and not r.open), None))
+        c2 = await wait_until(
             lambda: next(
-                (e for e in db.log.events() if e.kind == "effect.failed" and e.data.get("kind") == "deliver_answer"),
+                (r for r in da.state.of(Run) if r.role == "owner" and r.id not in (c0.id, c1.id, c_done.id) and not r.open),
                 None,
             )
         )
-        assert "no extension_ui_request req-missing in stream" in failed.data["error"]
-
-        # Ordinary task.answered without request_id still uses ordinary inbox/steer unchanged.
-        ord_ans = drives.answer(
-            {"drive": "drive-beta", "kind": "task.answered", "subject": w_b.about, "data": {"run": c_b0.id, "expected_run": w_b.id, "text": "ordinary steer"}}
+        inp_tells = [e for e in da.log.events() if e.kind == "tell" and e.subject == w3.id]
+        assert len(inp_tells) == 1 and '"Which listen port?"' in inp_tells[0].data["text"]
+        assert "Options:" not in inp_tells[0].data["text"] and f"ccu reply {t2} <answer>" in inp_tells[0].data["text"]
+        ans2 = drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t2, "data": {"run": c2.id, "text": "8080"}})
+        assert "seq" in ans2
+        w4 = await wait_until(
+            lambda: next((r for r in da.state.of(Run) if r.about == t2 and r.id != w3.id and not r.open), None)
         )
-        assert "seq" in ord_ans
-        await wait_until(lambda: db.state[w_b.id].read >= 1)
-        (gate_dir / "other1.go").write_text("go")
-        await wait_until(lambda: not db.state[w_b.id].open)
-        assert db.state[w_b.id].outcome == "ok" and "steered=1" in (db.state[w_b.id].result or "")
-
-        rows = [json.loads(ln) for ln in log_file.read_text().splitlines()]
-        ui_rows = [r for r in rows if r.get("op") == "ui_response"]
-        assert len(ui_rows) == 1 and ui_rows[0]["pid"] == w_a.pid
-        assert ui_rows[0]["resp"] == {"type": "extension_ui_response", "id": "req-local-sel", "value": "Canary"}
+        assert w4.outcome == "ok" and "answered=8080" in (w4.result or "") and not da.state[t2].open
     finally:
         pending = [t for dm in drives.daemons.values() for t in dm.running]
         for t in pending:
