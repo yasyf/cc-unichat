@@ -5,33 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="ccu-token" content="{{token}}">
     <title>Private preview — one-drive dashboard</title>
-    <script>
-      (() => {
-        const h = location.hash || "", q = { cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } };
-        if (/^#\/drives\/[^/?#]+\/(?:lanes\/[^/?#]+\/approval\?id=[^&#]+|pages\/[^/?#]+\/?)$/.test(h)) return;
-        const dec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
-        const m = /^#\/drives\/([^/?#]+)\/?$/.exec(h), hashId = m ? dec(m[1]) : null;
-        const pick = (ds) => (hashId && ds.some((d) => d && d.id === hashId) ? hashId : (ds.find((d) => d && d.id && Number.isInteger(d.waiting) && d.waiting > 0) || ds.find((d) => d && d.id && (typeof d.active === "boolean" ? d.active : true)) || ds.find((d) => d && d.id))?.id || null);
-        const oldest = (ds) => { let o = null; for (const d of ds) if (typeof d?.since === "number" && Number.isFinite(d.since) && d.since > 0 && (!o || d.since < o.since)) o = d; return o || ds[0] || null; };
-        const get = (u, o) => fetch(u, o).then(async (r) => { let d = null; try { d = await r.json(); } catch {} return { ok: r.ok, status: r.status, data: d }; }, () => null);
-        const b = { hash: h, t0: performance.now(), driveId: null, drives: null, detail: null, pageUrl: null, page: null, drivesP: null, detailP: null, pageP: null };
-        b.drivesP = get("/api/drives", q).then((r) => {
-          b.drives = r;
-          const id = r && r.ok && Array.isArray(r.data?.drives) ? pick(r.data.drives) : null;
-          if (!id) return r;
-          b.driveId = id;
-          b.detailP = get("/api/drives/" + encodeURIComponent(id), { ...q, headers: { Accept: "application/json", "X-CCU-Defer": "history" } }).then((dr) => {
-            b.detail = dr;
-            const d = dr && dr.ok && Array.isArray(dr.data?.decisions) ? oldest(dr.data.decisions) : null;
-            const u = d && typeof d.page_content_url === "string" && /^\/api\/drives\/[^/?#]+\/pages\/[^/?#]+\/[0-9a-f]{64}$/.test(d.page_content_url) && !d.page_content_url.split("/").includes("..") ? d.page_content_url : null;
-            if (u) { b.pageUrl = u; b.pageP = get(u, { cache: "force-cache", credentials: "same-origin", headers: { Accept: "application/json" } }).then((pr) => (b.page = pr)); }
-            return dr;
-          });
-          return r;
-        });
-        window.__ccuBoot = b;
-      })();
-    </script>
     <link rel="stylesheet" href="styles.css" />
     <script type="module" src="app.js" fetchpriority="high"></script>
   </head>

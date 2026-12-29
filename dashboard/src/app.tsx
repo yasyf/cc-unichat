@@ -8,7 +8,7 @@ import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from ".
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
-import { useBoard } from "./use-board";
+import { startBoardBoot, useBoard } from "./use-board";
 
 const APP_START_MS = typeof performance !== "undefined" ? performance.now() : 0;
 
@@ -165,7 +165,8 @@ export function DashboardApp() {
 if (typeof document !== "undefined") {
   const mountNode = document.getElementById("root");
   if (mountNode) {
-    if (typeof window !== "undefined") window.__ccuPerf = { bootMs: null, appStartMs: APP_START_MS, mountEndMs: 0 };
+    const bootMs = startBoardBoot();
+    if (typeof window !== "undefined") window.__ccuPerf = { bootMs, appStartMs: APP_START_MS, mountEndMs: 0 };
     const root = createRoot(mountNode);
     flushSync(() => { root.render(<DashboardApp />); });
     if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
