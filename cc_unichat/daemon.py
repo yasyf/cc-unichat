@@ -34,7 +34,7 @@ MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling",
 RETIRED = ("canvas", "rewrite")
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 ARCHIVE_CH = re.compile(r"/archives/([A-Za-z0-9_-]+)/")
-ADDRESSED = re.compile(r"<@[UW][A-Z0-9]+>|(?i)(?:^|[\s,:(])@?ccu\b|(?i)^\s*@?claude\b")
+ADDRESSED = re.compile(r"<@[UW][A-Z0-9]+>|(?i:(?:^|[\s,:(])@?ccu\b|^\s*@?claude\b)")
 NUM_PICK = re.compile(r"^#?(\d+)\s*[.)]?$")
 
 
