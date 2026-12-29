@@ -6652,7 +6652,7 @@ async def test_readonly_page_json_html_parity_redaction_escaping_and_phone_diagr
                 authored_tokens.append(clean_token(json_doc["glance"][k]))
 
         def collect_authored(node: Any) -> None:
-            if isinstance(node, Mapping):
+            if isinstance(node, dict):
                 if node.get("kind") == "visual" and node.get("visual") == "arch":
                     arch = json.loads(node["source"])
                     for tok in (
