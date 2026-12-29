@@ -1280,8 +1280,7 @@ class Drives:
                         cur = self.store.get_slack_pick(thread_key)
                         if cur is None or "slack.reply" not in self.executors:
                             break
-                        seen = dict(cur["seen"])
-                        for rfid, entry in list(seen.items()):
+                        for rfid, entry in list(cur["seen"].items()):
                             if entry.get("replied", True):
                                 continue
                             await self.executors["slack.reply"](
@@ -1289,8 +1288,7 @@ class Drives:
                                 Effect("slack.reply", {"ref": entry["ref"], "text": entry["text"], "key": f"pick-err-{rfid}"}),
                                 State(),
                             )
-                            seen[rfid] = {**entry, "replied": True}
-                            self.store.update_slack_pick(thread_key, seen=seen)
+                            self.store.mark_slack_pick_seen_replied(thread_key, rfid)
                             did = True
                         if not did:
                             break

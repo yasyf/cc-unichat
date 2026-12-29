@@ -1586,6 +1586,16 @@ class DriveLog:
             with self._tx():
                 self.db.execute(f"update slack_picks set {', '.join(sets)} where thread = ?", (*vals, thread))
 
+    def mark_slack_pick_seen_replied(self, thread: str, frame: str) -> None:
+        with self._tx():
+            row = self.db.execute("select seen from slack_picks where thread = ?", (thread,)).fetchone()
+            if row is None:
+                return
+            seen = json.loads(row[0])
+            if frame in seen and not seen[frame].get("replied", True):
+                seen[frame] = {**seen[frame], "replied": True}
+                self.db.execute("update slack_picks set seen = ? where thread = ?", (json.dumps(seen), thread))
+
     def pending_slack_picks(self) -> list[dict[str, Any]]:
         rows = self.db.execute(
             "select thread, frame, subject, channel, data, options, reacted, replied, routed_drive, seen, at from slack_picks order by at, thread"

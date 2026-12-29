@@ -6571,7 +6571,7 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
     async def wait_for(pred: Any, limit: float = 10.0) -> None:
         deadline = asyncio.get_running_loop().time() + limit
         while not pred():
-            assert asyncio.get_running_loop().time() < deadline
+            assert asyncio.get_running_loop().time() < deadline, f"reacts={reacts} replies={replies} acked={acked}"
             await asyncio.sleep(0.02)
 
     async def close_dr(dr: Drives, st_db: log.DriveLog) -> None:
