@@ -1953,9 +1953,9 @@ def carry_back(
     with WriterLock("carry_back", path=lock_path):
         is_log, out = isinstance(store, DriveLog), Path(dest)
         src = store.path if is_log else Path(store)
-        _fail(out.exists(), f"{out} already exists; reverse transfer writes a fresh file")
         _fail(not is_log and not src.exists(), f"{src} does not exist")
         _fail(src.resolve() == out.resolve(), f"{src} and {out} are the same file")
+        _fail(out.exists(), f"{out} already exists; reverse transfer writes a fresh file")
         with _open_drive_db(store) as db:
             tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
             _fail("deliveries" in tbls and db.execute("select 1 from deliveries limit 1").fetchone(), f"pending webhook deliveries must be drained before return to {OLD_RETURN_SHA}")

@@ -3234,9 +3234,9 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
     legacy.db.executemany(
         "insert into outbox values(?,?,?)",
         [
-            ("2.0", "publish", json.dumps({"post": "post-a", "ask": "ask-10", "lane": "lane-a"})),
-            ("2.1", "publish", json.dumps({"post": "post-b", "ask": "ask-20", "lane": "lane-b"})),
-            ("2.2", "context.read", json.dumps({"repo": "org/unmapped"})),
+            ("1.0", "publish", json.dumps({"post": "post-a", "ask": "ask-10", "lane": "lane-a"})),
+            ("1.1", "publish", json.dumps({"post": "post-b", "ask": "ask-20", "lane": "lane-b"})),
+            ("1.2", "context.read", json.dumps({"repo": "org/unmapped"})),
         ],
     )
     legacy.db.execute(log.UPSERT_META, ("defects", json.dumps({"minor": 1})))
@@ -3407,7 +3407,7 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
         assert summary["spent"]["meta"] == 20.0
         # All waiting non-listener outbox actions preserved + clean single legacy listeners.
         pend = {oid: eff for oid, eff in ro_log.pending()}
-        assert {"2.0", "2.1", "99.0", "120.0"} <= pend.keys()
+        assert {"1.0", "1.1", "99.0", "120.0"} <= pend.keys()
         assert "arch.cfg" not in pend
         assert pend["return:transport"].kind == "subscribe"
         assert pend["return:cci:ccu"].kind == "cci.follow" and pend["return:cci:ccu"].data["drive"] == "ccu"
