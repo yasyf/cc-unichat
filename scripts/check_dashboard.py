@@ -626,7 +626,8 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             path = self._check_origin()
             if path is None:
                 return
-            if self.headers.get_all("X-CCU-Token"):
+            is_steps = path.startswith("/api/run/") and path.endswith("/steps")
+            if not is_steps and self.headers.get_all("X-CCU-Token"):
                 self._send_json(400, {"error": "unexpected_token_header"})
                 return
             if path == "/stream":
