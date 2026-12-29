@@ -4201,7 +4201,7 @@ def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path:
         assert db_path.read_bytes() == before
 
     check_ho_manual("free-text-no-source", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"text": "drained by hand"}}}, "missing authoritative independent mail source", ms=None)
-    check_ho_manual("malformed-indep-still-reports-tail", {"independent": {"cci:ccu-ask-2": "not-an-object"}}, "independent follower cci:ccu-ask-2.*cursor=3.*missing unread independent mail cci:ccu-ask-2 seq=4")
+    check_ho_manual("malformed-indep-still-reports-tail", {"independent": {"cci:ccu-ask-2": "not-an-object"}}, r"(?s)independent follower cci:ccu-ask-2.*cursor=3.*missing unread independent mail cci:ccu-ask-2 seq=4")
     check_ho_manual("missing-one", {"independent": {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"]}}, "missing independent mailbox evidence for cci:ccu-ask-2")
     check_ho_manual("shared-in-indep", {"independent": valid_indep["independent"] | {"cci:ccu": {}}}, "must not contain shared cci:ccu")
     check_ho_manual("wrong-cursor-shared", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"cursor": 10, "since": 10, "through": 10}}}, "cursor 10 does not match saved cursor 55")
