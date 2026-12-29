@@ -725,7 +725,8 @@ def _msg_key(bucket: str, value: str) -> tuple[str, str, str]:
 
 def _ruling_keys(row: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
     keys: list[tuple[str, ...]] = [("id", str(row["id"]).strip().lower())]
-    for tag in row.get("tags") if isinstance(row.get("tags"), list) else ():
+    raw_tags = row.get("tags")
+    for tag in raw_tags if isinstance(raw_tags, list) else ():
         if isinstance(tag, str) and ":" in tag and (bucket := MSG_TAG_BUCKETS.get(tag.partition(":")[0].strip().lower())):
             if v := tag.partition(":")[2].strip():
                 keys.append(_msg_key(bucket, v))
@@ -754,9 +755,10 @@ def _merge_durable_answers(batches: Sequence[Sequence[Mapping[str, Any]]]) -> li
             if row.get("deleted") or row.get("stale_at") or _answer_ids(row.get("superseded_by")):
                 dead.add(aid)
             dead.update(_answer_ids(row.get("supersedes")))
+            raw_tags = row.get("tags")
             dead.update(
                 old
-                for tag in (row.get("tags") if isinstance(row.get("tags"), list) else ())
+                for tag in (raw_tags if isinstance(raw_tags, list) else ())
                 if isinstance(tag, str) and tag.lower().startswith("supersedes:") and (old := tag.partition(":")[2].strip().lower())
             )
     scored: list[tuple[float, float, int, str, Mapping[str, Any]]] = []

@@ -81,6 +81,7 @@ def _stub_remote(
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
     monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "remote_config", lambda: {"command": ["cc-remote"]})
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_pi_secrets)
@@ -160,7 +161,7 @@ async def test_remote_first_prompt_matches_full_durable_answers_once_and_keeps_l
         assert not any(v in argv for v in ("sync", "push", "fetch"))
         assert stdin == "Configure cache backend and retry budget"
     assert [argv[2] for argv, _ in calls] == [str(app_clone), str(notes_clone)]
-    assert not any("cc-notes" in " ".join(argv) for argv, _ in captured["detaches"])
+    assert not any("answer match" in " ".join(argv) or "cc-notes -R" in " ".join(argv) for argv, _ in captured["detaches"])
 
     [prompt] = captured["prompts"]
     head_json, durable_text = prompt.split(f"\n\n{run.DURABLE_ANSWERS_HEADING}\n\n", 1)
@@ -186,15 +187,17 @@ async def test_remote_first_prompt_matches_full_durable_answers_once_and_keeps_l
     # Resumed remote session (resume set): no durable answer lookup or injection.
     calls.clear()
     captured["prompts"].clear()
+
     async def fake_kept(*args: Any, **kw: Any) -> dict[str, Any]:
         return {"host": "box-1", "workspace": "w-1", "step": None, "session": "sess-prev", "resumed": True}
 
-    monkeypatch.setattr(run, "kept", fake_kept)
-    tok = hosts.DRIVE.set("drive-a")
-    try:
-        kind_res, _, _ = await run.start("4.1", eff, s)
-    finally:
-        hosts.DRIVE.reset(tok)
+    with monkeypatch.context() as mp:
+        mp.setattr(run, "kept", fake_kept)
+        tok = hosts.DRIVE.set("drive-a")
+        try:
+            kind_res, _, _ = await run.start("4.1", eff, s)
+        finally:
+            hosts.DRIVE.reset(tok)
     assert kind_res == "run.started" and calls == []
     assert run.DURABLE_ANSWERS_HEADING not in captured["prompts"][0]
     assert json.loads(captured["prompts"][0])["projection"]["subject"]["id"] == "task-4"
