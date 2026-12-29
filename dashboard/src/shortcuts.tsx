@@ -2,7 +2,9 @@ import * as React from "react";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
 import { canUndoRetained, normalizeOptions, type DecisionItem } from "./decision";
 import type { ApprovalDetail } from "./context";
-import type { UseBoardResult } from "./use-board";
+import type { useBoard } from "./use-board";
+
+type UseBoardResult = ReturnType<typeof useBoard>;
 
 export interface QuestionComposerHandle {
   open: () => boolean;
