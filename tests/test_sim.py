@@ -444,6 +444,7 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
                         "kind": "page",
                         "subject": "lane-notes",
                         "data": {
+                            "page": "page-lane-notes",
                             "title": "Rollout Notes",
                             "blocks": [{"kind": "text", "text": "Canary metrics are green."}],
                         },
@@ -463,6 +464,7 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
                                         "kind": "options",
                                         "options": [{"label": "Ship"}, {"label": "Hold"}],
                                         "recommended": "Ship",
+                                        "reason": "Canary metrics are green.",
                                     },
                                 ],
                             }
