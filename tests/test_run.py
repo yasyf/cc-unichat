@@ -8671,6 +8671,21 @@ async def test_remote_follower_eof_missing_exit_and_shutdown_race_never_synthesi
         assert '"ccu.exit"' not in s_mid.read_text() and run.read_step(s_mid, 0, 0)[1] == len(mid_bytes)
         assert '"ccu.exit"' in s_race.read_text()
 
+        adds_p = fakes / "watch-adds.jsonl"
+
+        def mid_adds() -> list[int]:
+            if not adds_p.is_file():
+                return []
+            return [
+                req["offset"]
+                for line in adds_p.read_text().splitlines()
+                if line.strip() and (req := json.loads(line)).get("op") == "add" and req.get("step") == step_mid
+            ]
+
+        pre_adds = mid_adds()
+        assert pre_adds and pre_adds[0] == 0
+        pre_count = len(pre_adds)
+
         bad_status, eof_watch = fakes / f"bad_status.{step_mid}", fakes / f"eof_watch.{step_mid}"
         bad_status.write_text("")
         eof_watch.write_text("")
@@ -8681,19 +8696,18 @@ async def test_remote_follower_eof_missing_exit_and_shutdown_race_never_synthesi
         second.resume()
 
         def reattached_mid() -> bool:
-            if second is None or second.state[r_race.id].open or bad_status.exists() or eof_watch.exists():
-                return False
-            adds_p = fakes / "watch-adds.jsonl"
-            if not adds_p.is_file():
-                return False
-            adds = [json.loads(line) for line in adds_p.read_text().splitlines() if line.strip()]
-            return len([a for a in adds if a.get("op") == "add" and a.get("step") == step_mid]) >= 3
+            return (
+                second is not None
+                and not second.state[r_race.id].open
+                and not bad_status.exists()
+                and not eof_watch.exists()
+                and len(mid_adds()) >= pre_count + 2
+            )
 
         await until_true(reattached_mid)
         assert second.state[r_mid.id].open and '"ccu.exit"' not in s_mid.read_text()
-        adds = [json.loads(line) for line in (fakes / "watch-adds.jsonl").read_text().splitlines() if line.strip()]
-        mid_adds = [a["offset"] for a in adds if a.get("op") == "add" and a.get("step") == step_mid]
-        assert mid_adds[0] == 0 and all(off == len(mid_bytes) for off in mid_adds[1:])
+        post_adds = mid_adds()[pre_count:]
+        assert len(post_adds) >= 2 and all(off == len(mid_bytes) for off in post_adds)
 
         go_mid.write_text("")
         await settle(second)

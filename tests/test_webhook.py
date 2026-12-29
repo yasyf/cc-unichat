@@ -9,7 +9,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -58,18 +58,35 @@ PULL = {
 }
 
 
-class Recorder:
-    def __init__(self, state: State) -> None:
-        self.state, self.submitted, self.log = state, [], self
+class Recorder(Daemon):
+    def __init__(self, state: State, drive: str = "") -> None:
+        self.state, self.drive = state, drive
+        self.log: Any = self
+        self.submitted: list[tuple[str, str, dict[str, Any]]] = []
+        self._heard, self._inbox, self._seq = set[str](), list[tuple[int, str, str, dict[str, Any]]](), 0
 
-    def submit(self, kind: str, subject: str, data: dict[str, Any]) -> None:
-        self.submitted.append((kind, subject, data))
+    def submit(
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+    ) -> State:
+        if queued is not None:
+            self.replace_queued(queued)
+        self.submitted.append((kind, subject, dict(data)))
+        return self.state
 
-    def receive(self, frame: str, rows: list[tuple[str, str, dict[str, Any]]]) -> None:
-        self.submitted += rows
+    def receive(self, frame: str, rows: Sequence[tuple[str, str, Mapping[str, Any]]]) -> None:
+        if rows and frame not in self._heard:
+            self._heard.add(frame)
+            self.replace_queued(-1, rows)
 
-    def flush(self) -> None:
-        pass
+    def queued(self, *, limit: int | None = None, skip: str = "") -> list[tuple[int, str, str, dict[str, Any]]]:
+        rows = [r for r in self._inbox if not skip or r[1] != skip]
+        return rows[:limit] if limit is not None else rows
+
+    def replace_queued(self, row_id: int, rows: Sequence[tuple[str, str, Mapping[str, Any]]] = ()) -> None:
+        self._inbox = [r for r in self._inbox if r[0] != row_id]
+        for k, s, d in rows:
+            self._seq += 1
+            self._inbox.append((self._seq, k, s, dict(d)))
 
 
 def headers(body: bytes, event: str = "pull_request", key: bytes = KEY, guid: str = "g1") -> dict[str, str]:
@@ -114,9 +131,12 @@ def test_an_unsigned_delivery_is_refused_and_one_naming_no_change_is_dropped() -
     ping_sig = f"sha256={hmac.new(KEY, ping, hashlib.sha256).hexdigest()}"
     assert take(daemon, KEY, {"x-github-event": "ping", "x-hub-signature-256": ping_sig}, ping) == 200
     other = json.dumps({**PULL, "pull_request": {**PULL["pull_request"], "number": 8}}).encode()
-    assert take(daemon, KEY, headers(other), other) == 200
+    assert take(daemon, KEY, headers(other, guid="g0"), other) == 200
+    daemon.flush()
     assert daemon.submitted == []
     assert take(daemon, KEY, headers(body), body) == 200
+    assert daemon.submitted == []
+    daemon.flush()
     assert daemon.submitted == [
         ("github", "o/r", {"guid": "g1", "event": "pull_request", **facts("pull_request", PULL)})
     ]
@@ -129,10 +149,12 @@ def test_an_unsigned_delivery_is_refused_and_one_naming_no_change_is_dropped() -
 def test_only_a_merge_into_the_config_repo_asks_for_its_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(webhook, "found", lambda: ("o/r", Path("/clone"), H1))
     daemon, shut = Recorder(built().state), {**PULL["pull_request"], "number": 8, "state": "closed"}
-    for repo, merged in (("o/r", True), ("o/other", True), ("o/r", False)):
+    for i, (repo, merged) in enumerate((("o/r", True), ("o/other", True), ("o/r", False))):
         pull = {"pull_request": shut | {"merged": merged}, "repository": {"full_name": repo}}
         body = json.dumps(PULL | pull).encode()
-        assert take(daemon, KEY, headers(body), body) == 200
+        assert take(daemon, KEY, headers(body, guid=f"g{i}"), body) == 200
+    assert daemon.submitted == []
+    daemon.flush()
     assert daemon.submitted == [("config.merged", "o/r", {"base": "main"})]
     merged = Event(seq=1, at=0.0, kind="config.merged", subject="o/r", data={"base": "main"})
     assert reduce(State(), merged)[1] == [Effect("config.fetch", {"base": "main"})]
@@ -550,39 +572,47 @@ async def test_a_signed_delivery_is_answered_before_it_applies_and_applies_once_
             await writer.wait_closed()
             return line
 
+    hung = asyncio.Event()
+
     async def hang(id: str, effect: Effect, state: State) -> None:
+        hung.set()
         await asyncio.Event().wait()
 
     async def fetch(id: str, effect: Effect, state: State) -> None:
         fetched.append(effect.data)
 
-    held, flushed = Daemon(Log(tmp_path / "log.db"), {}), []
-    monkeypatch.setattr(held, "flush", lambda: flushed.append(1))
+    held, woken = Daemon(Log(tmp_path / "log.db"), {}), []
+    monkeypatch.setattr(held, "wake_inbox", lambda: woken.append(1))
     assert (await post(held, sig_key=b"wrong")).startswith(b"HTTP/1.1 401")
     await asyncio.sleep(0)
-    assert flushed == [] and held.log.queued() == []
+    assert woken == [] and held.log.queued() == []
     assert (await post(held)).startswith(b"HTTP/1.1 200")
     assert (await post(held)).startswith(b"HTTP/1.1 200")
-    assert held.log.queued() == [(1, "config.merged", "o/r", {"base": "main"})]
+    assert (parsed := facts("pull_request", raw)) is not None
+    assert held.log.queued() == [(1, "github.delivery", "o/r", {"guid": "g1", "event": "pull_request", **parsed})]
     assert [e.kind for e in held.log.events()] == ["github.missed", "github.missed", "github.missed"]
     held.log.db.close()
 
     applied = Daemon(Log(tmp_path / "log.db"), {"config.fetch": hang})
     applied.resume()
+    await hung.wait()
     for task in list(applied.running):
         task.cancel()
     await asyncio.gather(*applied.running, return_exceptions=True)
+    assert [e.kind for e in applied.log.events()].count("config.merged") == 1 and applied.log.pending()
     applied.log.db.close()
 
     again = Daemon(Log(tmp_path / "log.db"), {"config.fetch": fetch})
     assert (await post(again)).startswith(b"HTTP/1.1 200")
     again.resume()
-    await asyncio.gather(*again.running)
+    while again.running:
+        await asyncio.gather(*list(again.running))
     assert [e.kind for e in again.log.events()].count("config.merged") == 1
     assert fetched == [{"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
     assert (await post(again, guid="g2")).startswith(b"HTTP/1.1 200")
     await asyncio.sleep(0)
-    await asyncio.gather(*again.running)
+    while again.running:
+        await asyncio.gather(*list(again.running))
     assert [e.kind for e in again.log.events()].count("config.merged") == 2
     assert fetched == [{"base": "main"}, {"base": "main"}] and again.log.queued() == [] and again.log.pending() == []
     assert "raw-only-marker" not in json.dumps([e.data for e in again.log.events()])
@@ -832,6 +862,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         st, _ = store.append(dr, State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
         st, _ = store.append(dr, st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
         ask_id = f"ask-{st.seq}"
+        st, _ = store.append(dr, st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
         st, _ = store.append(dr, st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
         run_id = f"run-{st.seq}"
         pr_id = f"acme/app#{pr_num}"
@@ -842,6 +873,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         }
         st, _ = store.append(dr, st, 14.0, "change.read", pr_id, read)
         st, _ = store.append(dr, st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        assert pr_id in st.subjects and st.defects == {}
         store.db.execute("delete from outbox where drive = ?", (dr,))
         store.db.commit()
 
@@ -890,38 +922,51 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         store = DriveLog(db_path)
         drives = Drives(store, {"change.grade": lambda *_: asyncio.sleep(0), "context.read": lambda *_: asyncio.sleep(0)}, now=lambda: 100.0)
         reconciler = Reconciler(fake, TARGET_URL, key)
-        loop.run_until_complete(reconciler.attach(drives, since=50.0))
-        # Both drives follow the same new repo -> reconciled exactly once.
-        drives.daemons["drive-a"].submit("lane.configured", "lane-a", {"channel": "C-drive-a", "context": "acme/follow:docs/a"})
-        drives.daemons["drive-b"].submit("lane.configured", "lane-b", {"channel": "C-drive-b", "context": "acme/follow:docs/b"})
-        loop.run_until_complete(asyncio.gather(*list(drives.tasks)))
-        orig_fan = store.fan_out_delivery
 
         def blocking_fan(ds: Any) -> bool:
             stalled.set()
             release.wait(15.0)
             return False
 
-        store.fan_out_delivery = blocking_fan  # type: ignore[method-assign]
-        srv = loop.run_until_complete(listen(drives, key, port=0))
-        ready_loop["port"] = srv.sockets[0].getsockname()[1]
-        ready_loop["loop"], ready_loop["srv"], ready_loop["drives"], ready_loop["store"] = loop, srv, drives, store
-        ready_loop["ready"].set()
+        async def setup() -> webhook.Server:
+            await reconciler.attach(drives, since=50.0)
+            # Both drives follow the same new repo -> reconciled exactly once.
+            drives.daemons["drive-a"].submit("lane.configured", "lane-a", {"channel": "C-drive-a", "context": "acme/follow:docs/a"})
+            drives.daemons["drive-b"].submit("lane.configured", "lane-b", {"channel": "C-drive-b", "context": "acme/follow:docs/b"})
+            await asyncio.gather(*list(drives.tasks), *(t for d in drives.daemons.values() for t in d.running))
+            store.fan_out_delivery = blocking_fan  # type: ignore[method-assign]
+            return await listen(drives, key, port=0)
+
+        srv: webhook.Server | None = None
         try:
+            srv = loop.run_until_complete(setup())
+            ready_loop["port"] = srv.sockets[0].getsockname()[1]
+            ready_loop["loop"], ready_loop["srv"], ready_loop["drives"], ready_loop["store"] = loop, srv, drives, store
+            ready_loop["ready"].set()
             loop.run_forever()
+        except BaseException as err:
+            ready_loop["error"] = err
+            ready_loop["ready"].set()
         finally:
-            store.fan_out_delivery = orig_fan  # type: ignore[method-assign]
-            loop.run_until_complete(srv.wait_closed())
-            for t in [*(t for d in drives.daemons.values() for t in d.running), *drives.tasks]:
+            store.fan_out_delivery = lambda _ds: False  # type: ignore[method-assign]
+            store.has_deliveries = lambda: False  # type: ignore[method-assign]
+            if srv is not None:
+                loop.run_until_complete(srv.wait_closed())
+            pending = [*(t for d in drives.daemons.values() for t in d.running), *drives.tasks]
+            for t in pending:
                 t.cancel()
-            loop.run_until_complete(asyncio.gather(*drives.tasks, return_exceptions=True))
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            for d in drives.daemons.values():
+                if d.timer:
+                    d.timer.cancel()
             store.db.close()
             loop.close()
 
     ready_loop["ready"] = threading.Event()
     th = threading.Thread(target=daemon_thread, daemon=True)
     th.start()
-    assert ready_loop["ready"].wait(10.0)
+    assert ready_loop["ready"].wait(10.0) and "error" not in ready_loop, ready_loop.get("error")
     port = ready_loop["port"]
     assert fake.calls == [
         ("list_hooks", "acme/app"),
@@ -943,8 +988,8 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
     results = await asyncio.gather(*(send_http(port, f) for f in frames_100))
     wall_ms = (time.perf_counter() - t_batch) * 1000
     assert all(code == 200 for code, _ in results) and wall_ms < 2000.0
-    release.set()
     ready_loop["loop"].call_soon_threadsafe(ready_loop["loop"].stop)
+    release.set()
     await asyncio.to_thread(th.join, 10.0)
 
     # Verify private durable persistence before application, zero github events applied yet, zero raw marker anywhere.
@@ -1003,6 +1048,12 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         assert raw_marker not in json.dumps([e.data for d in ("drive-a", "drive-b") for e in st2.events(d)])
         assert st2.db.execute("select count(*) from subjects where instr(data, ?) > 0", (raw_marker,)).fetchone()[0] == 0
     finally:
-        for t in [*(t for d in dr2.daemons.values() for t in d.running), *dr2.tasks]:
+        pending = [*(t for d in dr2.daemons.values() for t in d.running), *dr2.tasks]
+        for t in pending:
             t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for d in dr2.daemons.values():
+            if d.timer:
+                d.timer.cancel()
         st2.db.close()

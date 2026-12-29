@@ -331,18 +331,22 @@ def test_webhook_and_cci_submit_context_merged_for_context_repos(monkeypatch: py
     body = json.dumps(merged_docs).encode()
     recorder = Recorder(State())
     assert webhook.take(recorder, KEY, headers(body), body) == 200
+    assert recorder.submitted == []
+    recorder.flush()
     assert recorder.submitted == [("context.merged", "o/docs", {"commit": "deadbeef", "number": 7})]
 
     open_docs = {**PULL, "repository": {"full_name": "o/docs"}}
     open_body = json.dumps(open_docs).encode()
     recorder2 = Recorder(State())
     assert webhook.take(recorder2, KEY, headers(open_body), open_body) == 200
+    recorder2.flush()
     assert recorder2.submitted == []
 
     merged_other = {**merged_docs, "repository": {"full_name": "o/other"}}
     other_body = json.dumps(merged_other).encode()
     recorder3 = Recorder(State())
     assert webhook.take(recorder3, KEY, headers(other_body), other_body) == 200
+    recorder3.flush()
     assert recorder3.submitted == []
 
     cci_rec = Recorder(State())
@@ -1223,6 +1227,7 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
     green_hook = json.dumps({"repository": {"full_name": "o/docs"}, "check_run": green_run}).encode()
     rec_green = Recorder(state)
     assert webhook.take(rec_green, KEY, headers(green_hook, event="check_run"), green_hook) == 200
+    rec_green.flush()
     assert rec_green.submitted == []
 
     red_hook = json.dumps(
@@ -1230,6 +1235,8 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
     ).encode()
     rec_hook = Recorder(state)
     assert webhook.take(rec_hook, KEY, headers(red_hook, event="check_run"), red_hook) == 200
+    assert rec_hook.submitted == []
+    rec_hook.flush()
     assert len(rec_hook.submitted) == 1
     hk, hs, hd = rec_hook.submitted[0]
     assert (hk, hs, hd["id"], hd["path"], hd["pr"], hd["lane"]) == (
@@ -1792,6 +1799,7 @@ def test_check_failed_fires_only_for_required_non_cancelled_checks(
         ).encode()
         rec_hook, rec_cci = Recorder(state), Recorder(state)
         assert webhook.take(rec_hook, KEY, headers(hook_body, event="check_run"), hook_body) == 200
+        rec_hook.flush()
         cci.take(rec_cci, record("check", conclusion, {"check": name, "repo": "o/docs"}, prs=("o/docs#491",)))
         return rec_hook.submitted, rec_cci.submitted
 
@@ -3048,6 +3056,8 @@ def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
     ).encode()
     rec_hook = Recorder(state)
     assert webhook.take(rec_hook, KEY, headers(closed_body), closed_body) == 200
+    assert rec_hook.submitted == []
+    rec_hook.flush()
     assert len(rec_hook.submitted) == 1
     hk, hs, hd = rec_hook.submitted[0]
     assert (hk, hs, hd["op"], hd["pr"], hd["ids"]) == (
@@ -3074,6 +3084,7 @@ def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
 
     rec_again = Recorder(state)
     assert webhook.take(rec_again, KEY, headers(closed_body), closed_body) == 200
+    rec_again.flush()
     assert rec_again.submitted == []
 
 

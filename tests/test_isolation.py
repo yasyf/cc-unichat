@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from dataclasses import replace
 from datetime import datetime
@@ -2049,16 +2050,27 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                 from cc_unichat import cli, log, web
 
                 report_path = Path(sys.argv[1])
-                phases, ev_queries = {}, []
+                phases, ev_queries, db_ref = {}, [], []
                 t_start = time.perf_counter()
                 real_dl = cli.DriveLog
 
                 def traced_dl(path, *a, **kw):
                     t0 = time.perf_counter()
                     dl = real_dl(path, *a, **kw)
+                    db_ref.append(dl.db)
                     phases["open_store_ms"] = round((time.perf_counter() - t0) * 1000, 1)
                     dl.db.set_trace_callback(lambda sql: ev_queries.append(sql) if "from events" in sql.lower() else None)
                     return dl
+
+                def is_indexed_max_seq(db, sql):
+                    if " ".join(sql.lower().split()) not in {
+                        "select max(seq) from events",
+                        "select coalesce(max(seq), 0) from events",
+                    }:
+                        return False
+                    ops = [r[1] for r in db.execute("explain " + sql).fetchall()]
+                    plan = " ".join(r[3] for r in db.execute("explain query plan " + sql).fetchall())
+                    return "Last" in ops and "Rewind" not in ops and "Next" not in ops and "SCAN" not in plan.upper()
 
                 cli.DriveLog = traced_dl
                 cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
@@ -2075,7 +2087,13 @@ def test_scoped_serve_subprocess_startup_read_and_durable_write_timings_and_no_h
                     async def on_webhook(*_):
                         nonlocal stopper
                         phases["total_ready_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
-                        phases["startup_event_queries"] = len(ev_queries)
+                        db = db_ref[-1] if db_ref else None
+                        if db is not None:
+                            db.set_trace_callback(None)
+                        bad = [q for q in ev_queries if db is None or not is_indexed_max_seq(db, q)]
+                        phases["startup_event_queries"] = len(bad)
+                        if bad:
+                            phases["startup_bad_queries"] = bad
                         report_path.write_text(json.dumps(phases))
                         stopper = asyncio.create_task(asyncio.to_thread(sys.stdin.readline))
                         stopper.add_done_callback(lambda _: task.cancel())
@@ -2736,7 +2754,9 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
             if effect.data.get("role") == "job":
                 rid = effect.data["run"]
                 p = carried_home / f"{rid}.jsonl"
-                p.write_text('{"type":"ccu.start","host":"local"}\nremote-box-ok\n{"type":"ccu.exit","code":0}\n')
+                p.write_text(
+                    '{"type":"ccu.start","host":"local"}\n{"type":"job.out","text":"remote-box-ok"}\n{"type":"ccu.exit","code":0}\n'
+                )
                 return "run.started", rid, {"host": "local", "stream": str(p)}
             return await _effects.EXECUTORS["run.start"](eid, effect, state)
 
@@ -3304,7 +3324,9 @@ async def test_carry_transfers_committed_listener_checkpoints_and_single_transpo
                 done, pending = await asyncio.wait({read_t, drop_t}, return_when=asyncio.FIRST_COMPLETED)
                 for p in pending:
                     p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
                 if drop_t in done:
+                    drop_conn.clear()
                     break
                 raw_ack = read_t.result()
                 if not raw_ack:
@@ -3394,7 +3416,8 @@ async def test_carry_transfers_committed_listener_checkpoints_and_single_transpo
             ("hear", "cci.reads", "publish", "judge", "title", "react", "status", "run.start", "context.write", "context.read"),
             noop,
         ) | {"operator.tell": record_tell}
-        dr2 = Drives(st2, execs2, now=lambda: at + 20.0, fault_mailbox="ops@ccu-faults")
+        phase2_t0 = time.monotonic()
+        dr2 = Drives(st2, execs2, now=lambda: at + 20.0 + (time.monotonic() - phase2_t0), fault_mailbox="ops@ccu-faults")
         execs2["subscribe"] = intake.subscriber(dr2, "U1", sock_path)
         execs2["cci.follow"] = cci.follower(dr2)
         try:
@@ -3419,7 +3442,6 @@ async def test_carry_transfers_committed_listener_checkpoints_and_single_transpo
             # Force transport.sock disconnect + reconnect + full redelivery of all 5 frames -> NOTHING repeats!
             drop_conn.set()
             await wait_for(lambda: len(acked_by_conn) >= 3)
-            drop_conn.clear()
             await wait_for(lambda: len(acked_by_conn[2]) == 5)
             assert [a.words for a in dr2.daemons["ask-10"].state.of(Ask)].count("fresh alpha") == 1
             assert [a.words for a in dr2.daemons["ask-30"].state.of(Ask)].count("fresh gamma") == 1
@@ -3703,7 +3725,7 @@ def test_carry_keeps_search_fill_off_outage_path_and_search_is_exact_while_filli
         assert store.db.execute("select value from state where drive = ? and key = 'search.below'", (ask_a,)).fetchone() is not None
 
         def check_search(expected: list[int]) -> None:
-            sl_hits = [e.seq for e in store.search(ask_a, "needle-token", "1", 0, 10**9, 50)]
+            sl_hits = [e.seq for e in store.search(ask_a, ask_a, "needle-token", "1", 0, 10**9, 50)]
             ro_hits = [e["seq"] for e in ro.read_request(drives_path, "log", "", {"text": "needle-token"}, drive=ask_a)["events"]]
             lim_hits = [e["seq"] for e in ro.read_request(drives_path, "log", "", {"text": "needle-token", "limit": 3}, drive=ask_a)["events"]]
             case_miss = ro.read_request(drives_path, "log", "", {"text": "NEEDLE-TOKEN"}, drive=ask_a)["events"]
