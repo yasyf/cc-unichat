@@ -61,6 +61,11 @@ MAC_GIT = "/usr/bin/git"
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
+SECRET = re.compile(
+    r"(?i:((?:[?&]|\b)(?:access_token|token|sig(?:nature)?|x-amz-(?:signature|credential)|api[_-]?key|secret|"
+    r"password)=)[^&\s\"'\\]+)|(?i:\bbearer\s+\S+)"
+    r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
+)
 PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
     "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
@@ -1244,12 +1249,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
         )
-        root = not (bound and bound.parent)
+        root, resume_note = not (bound and bound.parent), list[str]()
         if sprite and not head and not fresh:
             if cur.host and cur.workspace:
                 found = {"host": cur.host, "workspace": cur.workspace, "step": None, "session": cur.session}
             else:
-                found = await kept(state, data["about"], resume_pi=is_pi and resuming)
+                found = await kept(
+                    state, data["about"], resume_pi=is_pi and resuming, run_id=data["run"], note=resume_note
+                )
+        if resume_note:
+            body = json.dumps(json.loads(body) | {"resume_note": resume_note[0]}, default=sorted).encode()
         if (found and not found["step"]) or (is_pi and head.get("kept") and head.get("session")):
             resume = found["session"] if found and not found["step"] else head["session"]
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
@@ -1810,7 +1819,9 @@ async def park_box(workspace: str, *, suspend: bool) -> None:
             return
 
 
-async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str, Any] | None:
+async def kept(
+    state: State, about: str, *, resume_pi: bool = False, run_id: str | None = None, note: list[str] | None = None
+) -> dict[str, Any] | None:
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
     if last and last.outcome == "lost" and last.host and last.stream and last.released is not True:
@@ -1843,14 +1854,17 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
         return None
     try:
         await output(*remote("resume", prior.workspace))
-    except RuntimeError:
-        try:
-            await output(*remote("destroy", prior.workspace))
-        except RuntimeError:
-            if any(w.get("name") == prior.workspace for w in await box_workspaces()):
-                return None
+    except RuntimeError as error:
+        with suppress(RuntimeError):
+            await output(*remote("suspend", prior.workspace))
+        why = " ".join(SECRET.sub(r"\1…", str(error)).split())[:200]
+        box = f"{prior.workspace} ({prior.host})" if prior.host and prior.host != prior.workspace else prior.workspace
         if emit := EMIT.get():
             emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
+            if run_id:
+                emit("run.alive", run_id, {"progress": f"resume {box} failed: {why}"})
+        if note is not None:
+            note.append(f"Previous box {box} failed to resume and was left stopped; any unpushed work is there.")
         return None
     return {"host": prior.host, "workspace": prior.workspace, "step": None, "session": prior.session, "resumed": True}
 
