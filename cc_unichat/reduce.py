@@ -72,15 +72,10 @@ def start(ev: Event, role: str, about: str, lane: str | None, name: str | None =
     return run, Effect("run.start", {"run": run.id, "role": role, "about": about, "lane": lane, **kw})
 
 
-def release(
-    state: State, event: Event, id: str, stream: str, tries: int = 0, after: float | None = None, suspend: bool = False
-) -> Result:
+def release(state: State, event: Event, id: str, stream: str, tries: int = 0, after: float | None = None) -> Result:
     due = Wait(deadline=event.at + RELEASE_LEASE if after is None else after)
-    held = model.Release(
-        id=f"release-{id}", wait=due, stream=stream, tries=tries, release_after=after, suspend_only=suspend
-    )
-    data = {"release": held.id, "stream": stream} | ({"suspend_only": True} if suspend else {})
-    return state.put(held), [Effect("host.release", data)] if after is None else []
+    held = model.Release(id=f"release-{id}", wait=due, stream=stream, tries=tries, release_after=after)
+    return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})] if after is None else []
 
 
 def workspace_held(state: State, ws: str | None) -> bool:
@@ -976,7 +971,7 @@ def fired(state: State, event: Event) -> Result:
         case model.Release():
             over, rid = subject.tries + 1 >= RELEASE_TRIES, subject.id.removeprefix("release-")
             state = state.defect("host.unreleased") if over else state
-            state, more = release(state, event, rid, subject.stream, subject.tries + 1, suspend=subject.suspend_only)
+            state, more = release(state, event, rid, subject.stream, subject.tries + 1)
             if (
                 over
                 and isinstance(r := state.subjects.get(rid), Run)
@@ -1673,12 +1668,6 @@ HANDLERS |= dict.fromkeys(
 def effect_failed(state: State, event: Event) -> Result:
     kind, refused = event.data["kind"], event.data.get("refused")
     state = state if kind in ("host.release", "run.check") else state.defect(f"effect.failed:{kind}")
-    if kind == "host.release" and event.data.get("suspend_only"):
-        if isinstance(r := state.subjects.get(event.subject.removeprefix("release-")), Run) and r.stream:
-            due = Wait(deadline=event.at + RELEASE_LEASE)
-            held = model.Release(id=event.subject, wait=due, stream=r.stream, tries=1, suspend_only=True)
-            return state.put(replace(r, released=False), held), []
-        return (state.put(replace(r, released=True)) if isinstance(r, Run) else state).defect("host.unreleased"), []
     if kind == "publish" and refused is not None and state[refused["post"]].open:
         why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
         return returned(state, event, state[refused["post"]], [why])

@@ -1962,7 +1962,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
 
     monkeypatch.setattr(run, "box_workspaces", fake_workspaces)
     monkeypatch.setattr(run, "step_status", fake_step_status)
-    assert await run.kept(State().put(lost_run), "task-3") == {
+    assert await run.kept(State().put(lost_run), "task-3", "run-4", []) == {
         "host": "box-1",
         "workspace": "w-1",
         "step": None,

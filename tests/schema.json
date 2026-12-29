@@ -1200,10 +1200,6 @@
       "default": false,
       "type": "str"
     },
-    "suspend_only": {
-      "default": true,
-      "type": "bool"
-    },
     "title": {
       "default": true,
       "type": "str | None"
