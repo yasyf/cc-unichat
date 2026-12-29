@@ -2928,7 +2928,9 @@ with sync_playwright() as p:
                 "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
                 timeout=10000,
             )
-            glance_open = page.locator(".decision-glance").inner_text()
+            glance_el = page.locator(".decision-glance .cc-glance, .decision-glance .pb-glance").first
+            glance_el.wait_for(state="visible", timeout=10000)
+            glance_open = glance_el.inner_text()
             assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
             assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "try the options"
             frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
