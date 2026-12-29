@@ -844,7 +844,7 @@ class Log:
         need, rows = list(dict.fromkeys(i for i in ids if i)), list[tuple[str, str, str]]()
         for off in range(0, len(need), 400):
             chunk = need[off : off + 400]
-            q = f"select id, kind, data from subjects where {on}id in ({','.join('?' * len(chunk))}) and kind = 'Run' and json_valid(data) and coalesce(json_extract(data, '$.read'), 0) > 0"
+            q = f"select id, kind, data from subjects where {on}id in ({','.join('?' * len(chunk))}) and +kind = 'Run' and json_valid(data) and coalesce(json_extract(data, '$.read'), 0) > 0"
             rows.extend(self.db.execute(q, (*d, *chunk)))
         return self.decode_rows(rows)
 

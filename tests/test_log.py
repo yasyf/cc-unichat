@@ -1975,6 +1975,99 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
     dstore.db.close()
 
 
+def test_read_runs_uses_primary_key_for_200_ids_under_10x_finished_history(tmp_path: Path) -> None:
+    db_path = tmp_path / "read-runs-pk.db"
+    store = log.DriveLog(db_path)
+    try:
+        # 200 target IDs: 150 drive-a Runs with read>0, 40 with read=0, 5 non-Run Tasks, 4 missing, 1 in drive-b.
+        target_read = [f"run-t-{i:03d}" for i in range(150)]
+        target_zero = [f"run-z-{i:03d}" for i in range(40)]
+        target_tasks = [f"task-t-{i:03d}" for i in range(5)]
+        target_missing = [f"run-miss-{i:03d}" for i in range(4)]
+        other_id = "run-other-drive"
+        ids_200 = [*target_read, *target_zero, *target_tasks, *target_missing, other_id]
+        assert len(ids_200) == 200
+
+        base_rows = [
+            ("drive-a", *log.row(Run(id=sid, wait=None, role="owner", about="lane-a", lane="lane-a", read=i + 1)))
+            for i, sid in enumerate(target_read)
+        ] + [
+            ("drive-a", *log.row(Run(id=sid, wait=None, role="owner", about="lane-a", lane="lane-a", read=0)))
+            for sid in target_zero
+        ] + [
+            ("drive-a", *log.row(Task(id=sid, wait=None, ask="drive-a", lane="lane-a", brief="x")))
+            for sid in target_tasks
+        ] + [
+            ("drive-b", *log.row(Run(id=other_id, wait=None, role="owner", about="lane-b", lane="lane-b", read=7))),
+        ]
+        with store._tx():
+            store.db.executemany(log.DRIVE_SUB, base_rows)
+            store.db.executemany(log.DRIVE_META, [("drive-a", "seq", "10"), ("drive-b", "seq", "10")])
+
+        def add_finished_runs(start: int, count: int) -> None:
+            rows_bg = [
+                (
+                    "drive-a",
+                    *log.row(
+                        Run(
+                            id=f"run-bg-{i:05d}",
+                            wait=None,
+                            role="builder",
+                            about="task-bg",
+                            lane="lane-a",
+                            finished=float(i),
+                            read=1,
+                        )
+                    ),
+                )
+                for i in range(start, start + count)
+            ]
+            with store._tx():
+                store.db.executemany(log.DRIVE_SUB, rows_bg)
+
+        def measure() -> tuple[dict[str, Subject], list[str], int]:
+            ro = log.DriveLog(db_path, readonly=True)
+            try:
+                seen_sql: list[str] = []
+                vm_steps = 0
+
+                def bump() -> int:
+                    nonlocal vm_steps
+                    vm_steps += 1
+                    return 0
+
+                ro.db.execute("select 1 from sqlite_schema limit 1").fetchall()
+                ro.db.set_trace_callback(seen_sql.append)
+                ro.db.set_progress_handler(bump, 1)
+                try:
+                    got = ro.of("drive-a").read_runs(ids_200)
+                finally:
+                    ro.db.set_progress_handler(None, 0)
+                    ro.db.set_trace_callback(None)
+                sel = next(s for s in seen_sql if " from subjects " in s.lower())
+                plan = [r[3] for r in ro.db.execute(f"explain query plan {sel}").fetchall()]
+                return got, plan, vm_steps
+            finally:
+                ro.db.close()
+
+        add_finished_runs(0, 1_000)
+        got_1x, plan_1x, steps_1x = measure()
+        assert list(got_1x) == target_read
+        assert other_id not in got_1x
+        assert all(got_1x[sid].read == i + 1 for i, sid in enumerate(target_read))
+        assert plan_1x == ["SEARCH subjects USING INDEX sqlite_autoindex_subjects_1 (drive=? AND id=?)"]
+
+        # 10x finished run history (+9,000 finished runs) + ANALYZE: exact keyed PK plan, same output, bounded VM work.
+        add_finished_runs(1_000, 9_000)
+        store.db.execute("analyze")
+        got_10x, plan_10x, steps_10x = measure()
+        assert list(got_10x) == list(got_1x) and got_10x == got_1x
+        assert plan_10x == plan_1x
+        assert steps_10x <= steps_1x + 50
+    finally:
+        store.db.close()
+
+
 def test_a_text_search_reads_one_drive_from_its_index_and_history_is_filled_offline(tmp_path: Path) -> None:
     db_path = tmp_path / "log.db"
     with sqlite3.connect(db_path) as raw:
