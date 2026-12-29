@@ -1312,7 +1312,8 @@ def drive_detail(
         {"id": r.id, "title": _run_label(state.subjects, r), "about": r.about, "role": r.role, "model": spend.model_of(r), "started": r.started if isinstance(r.started, int | float) and r.started > 0 else None}
         for r in running_runs
     ]
-    work = [{"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working"} for t in open_tasks]
+    running_tasks = {r.about for r in running_runs}
+    work = [{"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working" if t.id in running_tasks else "queued"} for t in open_tasks]
     counts: dict[str, int] = defaultdict(int)
     for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
         sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open

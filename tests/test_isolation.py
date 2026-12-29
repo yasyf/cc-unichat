@@ -3557,29 +3557,65 @@ async def test_scoped_board_queued_task_stop_atomic_race_isolation_and_reopen(
         )
         while da.running or db.running or dp.running:
             await asyncio.gather(*list(da.running), *list(db.running), *list(dp.running))
+        dpq = dr.open("drive-pq")
+        dpq.submit("lane.configured", "lane-pq", {"channel": "C4"})
+        _persist_subjects(
+            st,
+            "drive-pq",
+            Ask(id="ask-pq", wait=OWNER, words="Paused queued drive", source="C4/1.0", lane="lane-pq", title="Paused queued"),
+            Task(id="task-pq-1", wait=OWNER, ask="ask-pq", lane="lane-pq", brief="Wait while paused", title="Wait while paused"),
+        )
+        dpq.state = st.load("drive-pq")
         st.pause("drive-p")
+        st.pause("drive-pq")
 
         ask_a = next(a.id for a in da.state.live(Ask) if a.mail)
         task_run = next(t.id for t in da.state.live(Task) if t.needs.get("item") == "w1")
         task_q1 = next(t.id for t in da.state.live(Task) if t.needs.get("item") == "w2")
         task_q2 = next(t.id for t in da.state.live(Task) if t.needs.get("item") == "w3")
         run_live = next(r.id for r in da.state.live(Run) if r.about == task_run)
+        task_b_run = next(t.id for t in db.state.live(Task) if t.needs.get("item") == "b1")
         task_b_q = next(t.id for t in db.state.live(Task) if t.needs.get("item") == "b2")
+        task_p_run = next(t.id for t in dp.state.live(Task) if t.needs.get("item") == "p1")
         task_p_q = next(t.id for t in dp.state.live(Task) if t.needs.get("item") == "p2")
+        run_p = next(r.id for r in dp.state.live(Run) if r.about == task_p_run)
 
         _persist_subjects(
             st, "drive-a", Task(id="task-parent-a", wait=OWNER, ask=ask_a, lane="lane-a", brief="Parent ask", role="parent")
         )
         da.state = st.load("drive-a")
 
+        def assert_queued_work(row: dict[str, Any], tid: str) -> None:
+            assert set(row) == {"id", "title", "status"} and row["id"] == tid
+            assert isinstance(row["title"], str) and bool(row["title"].strip())
+            assert row["status"] == "queued" and row.get("live") is not True and row.get("running") is not True
+
         det_a = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
         det_b = json.loads((await http_get(port, "/api/drives/drive-b"))[1])
         det_p = json.loads((await http_get(port, "/api/drives/drive-p"))[1])
+        det_pq = json.loads((await http_get(port, "/api/drives/drive-pq"))[1])
         assert det_a["stoppable"] == {run_live: task_run}
         assert [q["task"] for q in det_a["queued_stoppable"]] == [task_q1, task_q2]
         assert all(q["title"] for q in det_a["queued_stoppable"])
         assert [q["task"] for q in det_b["queued_stoppable"]] == [task_b_q]
-        assert det_p["queued_stoppable"] == []
+        assert det_p["state"] == "paused" and det_p["queued_stoppable"] == [] and det_p["stoppable"] == {}
+        assert det_pq["state"] == "paused" and det_pq["running"] == [] and det_pq["running_count"] == 0
+        assert det_pq["queued_stoppable"] == [] and det_pq["stoppable"] == {}
+        assert any(r["id"] == run_live and r["about"] == task_run for r in det_a["running"])
+        assert any(r["id"] == run_p and r["about"] == task_p_run for r in det_p["running"])
+        work_a = {w["id"]: w for w in det_a["work"]}
+        work_b = {w["id"]: w for w in det_b["work"]}
+        work_p = {w["id"]: w for w in det_p["work"]}
+        work_pq = {w["id"]: w for w in det_pq["work"]}
+        assert work_a[task_run]["status"] == "working"
+        for tid in (task_q1, task_q2, "task-parent-a"):
+            assert_queued_work(work_a[tid], tid)
+        assert work_b[task_b_run]["status"] == "working"
+        assert_queued_work(work_b[task_b_q], task_b_q)
+        assert work_p[task_p_run]["status"] == "working"
+        assert_queued_work(work_p[task_p_q], task_p_q)
+        assert set(work_pq) == {"task-pq-1"}
+        assert_queued_work(work_pq["task-pq-1"], "task-pq-1")
 
         ra, wa, bufa, _ = await _open_sse(port, "/stream?drive=drive-a")
         rb, wb, bufb, _ = await _open_sse(port, "/stream?drive=drive-b")
@@ -3650,6 +3686,11 @@ async def test_scoped_board_queued_task_stop_atomic_race_isolation_and_reopen(
             run_q2 = next(r.id for r in da.state.live(Run) if r.about == task_q2)
             assert da.state[task_q2].open and da.state[run_q2].open and stopped == []
             assert not any(e.kind == "task.stopped" and e.subject == task_q2 for e in da.log.events())
+            det_a_run = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+            assert any(r["id"] == run_q2 and r["about"] == task_q2 for r in det_a_run["running"])
+            work_a_run = {w["id"]: w for w in det_a_run["work"]}
+            assert work_a_run[task_q2]["status"] == "working"
+            assert_queued_work(work_a_run["task-parent-a"], "task-parent-a")
 
             # Preserved exact worker stop still stops run_q2 when expected_run matches run_q2.
             wstop_body = {"drive": "drive-a", "action": f"stop:{task_q2}", "expected_run": run_q2, "value": "stop worker", "request_id": "wstop-1"}
