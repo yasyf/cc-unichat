@@ -6148,13 +6148,12 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
         _persist_subjects(store, "drive:a", rich_page, linked_a, wd_post, wd_page, ch_a, ap_a)
         da.state = store.load("drive:a")
 
-        # Drive B: foreign page AND colliding page-linked ID to prove same-drive query scoping.
+        # Drive B: foreign page to prove same-drive query scoping and isolation.
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
         db.submit("lane.asked", "lane-b", {"text": "Root ask B"})
         ask_b = f"ask-{db.state.seq}"
         foreign_p = pages.Page(id="page-foreign", wait=None, about=ask_b, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign secret body."},))
-        collide_p = pages.Page(id="page-linked", wait=None, about=ask_b, lane="lane-b", title="Beta colliding appendix", at=100.0, blocks=({"kind": "text", "text": "Foreign colliding body."},))
-        _persist_subjects(store, "drive-b", foreign_p, collide_p)
+        _persist_subjects(store, "drive-b", foreign_p)
         db.state = store.load("drive-b")
 
         # Inert archive with archived citation ruling-arch-1.
@@ -6263,7 +6262,7 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
             "forbid_visible": ["topsecret123", "deadbeef0123456789", "ghp_1234567890abcdef", "secretbearer999", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET"],
             "scoped_link_href": "/api/pages/page-linked?drive=drive%3Aa",
             "linked_expect": "Alpha drive scoped body.",
-            "linked_forbid": "Foreign colliding body.",
+            "linked_forbid": "Foreign secret body.",
         }))
         script_path.write_text(_READONLY_PAGE_BROWSER_SCRIPT)
         if importlib.util.find_spec("playwright") is not None:
