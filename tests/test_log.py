@@ -133,8 +133,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             (h / "config.toml").write_text('owner = "U1"\n')
         live, copy = home_old / "log.db", home_new / "log.db"
         with closing((store := log.DriveLog(live)).db):
-            store.append("ask-1", State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
-            store.db.execute("delete from outbox")
+            store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
 
         launcher = root / "entry.py"
         launcher.write_text(

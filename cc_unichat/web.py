@@ -1669,9 +1669,9 @@ class Web:
             and parts[3] == "approval"
         )
 
-    @staticmethod
-    def _approval_scope(path: str, qs: Mapping[str, list[str]]) -> tuple[str, str, str] | None:
-        if not Web._is_approval_path(path):
+    @classmethod
+    def _approval_scope(cls, path: str, qs: Mapping[str, list[str]]) -> tuple[str, str, str] | None:
+        if not cls._is_approval_path(path):
             return None
         parts = path[12:].split("/")
         drive_id, lane_id, ids = unquote(parts[0]), unquote(parts[2]), qs.get("id", [])
@@ -1696,7 +1696,7 @@ class Web:
             denied = not local and not worker and not (isinstance(p := (who or {}).get("UserProfile"), Mapping) and p.get("LoginName") == self.owner)
             ready = all(d.ready for d in self.daemon.daemons.values())
             _, err = self._dm(qdrive, read_only=True) if not denied and method == "GET" and (path in ("/stream", "/history") or is_steps or is_tx) else (None, b"")
-            if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu", "/box") or is_steps or is_tx or is_app_post)):
+            if denied or (not ready and (path in ("/stream", "/history", "/act", "/api/answers", "/ccu") or is_steps or is_tx or is_app_post)):
                 if not denied and path == "/stream":
                     return
                 if method == "POST":
@@ -1792,6 +1792,7 @@ class Web:
                         if err or dm is None:
                             reply = err
                         elif path == "/box":
+                            await self._on_writer(dm.wait_ready())
                             if dm._is_paused():
                                 reply = response(403, json.dumps({"refused": f"drive {dr} is paused"}).encode(), cache="no-store")
                             else:

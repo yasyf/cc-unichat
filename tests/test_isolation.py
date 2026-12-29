@@ -4633,8 +4633,8 @@ async def test_carry_cross_drive_ruling_citations_link_to_inert_archive_across_r
         # Scoped /stream emits drive_detail with archived citation links; legacy /api/item is retired.
         _, sse_a = await sse_first(port, "/stream?drive=ask-10")
         sse_dec = next(d for d in sse_a["view"]["decisions"] if d["id"] == "dec-10")
-        assert sse_dec["links"]["ruling-1"] == "/api/drives/ask-10/citations/ruling-1"
-        assert sse_dec["links"]["ruling-2"] == "/api/drives/ask-10/citations/ruling-2"
+        assert sse_dec["links"] == {"ruling-1": "/api/drives/ask-10/citations/ruling-1"}
+        assert sse_dec["page_content_url"] == page_url
         assert (await http_get(port, "/api/item/ruling-2?drive=ask-10", {"X-CCU-Token": channel.token}))[0] == 404
     finally:
         await channel.close()
@@ -4957,7 +4957,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
     )
     with contextlib.closing((arch_st := log.DriveLog(arch_home / "log.db")).db):
         arch_st.persist("archive", State(), State().put(Lane(id=spend.META, wait=None, channel="Cm")), {}, full=True)
-        arch_st.mark_inert("archive")
+        arch_st.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
     monkeypatch.setattr(cli, "HOME", arch_home)
     ta, dra = await run_entry()
     try:
