@@ -47,7 +47,8 @@ jobs:
             tests/test_isolation.py::test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_isolation \
             tests/test_isolation.py::test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing \
             tests/test_isolation.py::test_scoped_change_detail_cards_approvals_isolation_redaction_stale_and_auth \
-            tests/test_isolation.py::test_readonly_decision_page_html_complete_scoped_safe_and_rendered_proof
+            tests/test_isolation.py::test_readonly_decision_page_html_complete_scoped_safe_and_rendered_proof \
+            tests/test_isolation.py::test_readonly_page_json_html_parity_redaction_escaping_and_phone_diagrams
 
       - name: Upload read-only page phone and desktop captures
         if: always()

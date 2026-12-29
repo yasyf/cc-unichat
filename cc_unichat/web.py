@@ -577,7 +577,7 @@ def _page_content_bytes(
     links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
     body = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
     payload = ({"id": pg.id, "title": pg.title or pg.id} | body) if standalone else body
-    raw = SECRET.sub(r"\1…", json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
+    raw = pagehtml.redact_json_str(payload).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
 
@@ -602,21 +602,20 @@ def _exact_approval(state: State, ch: Change, posts: Mapping[str, Sequence[Post]
 
 
 def _change_detail(ch: Change, app: Approval | None = None) -> dict[str, Any]:
-    sub = lambda s: SECRET.sub(r"\1…", s)
     raw = prcard.row(ch.prs[0])
     rec, reason = _doc_recommendation(app)
-    return {
-        "title": sub(ch.title) if isinstance(ch.title, str) else "",
-        "body": sub(ch.body) if isinstance(ch.body, str) else "",
-        "sections": {k: sub(v) for k in ("title", "description") if isinstance(v := raw.get(k), str) and v},
-        "files": [sub(f) for f in ch.files if isinstance(f, str)],
-        "checks": {sub(k): sub(v) for k, v in ch.checks.items() if isinstance(k, str) and isinstance(v, str)},
-        "base": sub(ch.base) if isinstance(ch.base, str) else "",
-        "branch": sub(ch.branch) if isinstance(ch.branch, str) else "",
-        "url": sub(ch.url) if isinstance(ch.url, str) else "",
-        "recommended": sub(rec) if rec is not None else None,
-        "reason": sub(reason) if reason is not None else None,
-    }
+    return pagehtml.redact_json({
+        "title": ch.title if isinstance(ch.title, str) else "",
+        "body": ch.body if isinstance(ch.body, str) else "",
+        "sections": {k: v for k in ("title", "description") if isinstance(v := raw.get(k), str) and v},
+        "files": [f for f in ch.files if isinstance(f, str)],
+        "checks": {k: v for k, v in ch.checks.items() if isinstance(k, str) and isinstance(v, str)},
+        "base": ch.base if isinstance(ch.base, str) else "",
+        "branch": ch.branch if isinstance(ch.branch, str) else "",
+        "url": ch.url if isinstance(ch.url, str) else "",
+        "recommended": rec,
+        "reason": reason,
+    })
 
 
 def _decision_detail(
@@ -1035,7 +1034,7 @@ def _load_drive_spend(ro: Log, at: float) -> dict[str, Any]:
 
 
 def _load_live_page(
-    ro: Log, page_id: str, *, with_refs: bool = False
+    ro: Log, page_id: str, *, with_refs: bool = False, with_changes: bool = False
 ) -> tuple[pages.Page, State, Mapping[str, list[Post]], dict[str, tuple[str, Subject]]] | None:
     with ro.snapshot() as seq_n:
         subs = ro.by_ids((page_id,))
@@ -1048,11 +1047,14 @@ def _load_live_page(
             payload = [page_blks, story, glance]
             _load_ref_pages(ro, subs, payload)
             archived = _load_archived_refs(ro, subs, payload)
-            if cids := [
-                b["change"]
-                for b in page_blks
-                if isinstance(b, Mapping) and b.get("kind") == "change" and isinstance(b.get("change"), str) and b["change"] not in subs
-            ]:
+            if with_changes and (
+                cids := [
+                    cid
+                    for b in page_blks
+                    if isinstance(b, Mapping) and b.get("kind") == "change"
+                    and isinstance(cid := b.get("change") or b.get("key"), str) and cid not in subs
+                ]
+            ):
                 loaded_ch = ro.by_ids(cids)
                 subs.update(loaded_ch)
                 if ch_refs := [x for s in loaded_ch.values() if isinstance(s, Change) for x in (s.approval, s.ask) if x and x not in subs]:
@@ -1124,23 +1126,23 @@ def _render_page_html(
     drive_id: str | None = None,
     state: State | None = None,
     posts: Mapping[str, Sequence[Post]] | None = None,
+    redacted_payload: Mapping[str, Any] | None = None,
 ) -> bytes:
-    story, glance, page_blks = _page_parts(pg)
-
     def resolve_change(cid: str) -> Mapping[str, Any] | None:
         if state is None or not isinstance(ch := state.subjects.get(cid), Change) or not _in_drive_asks(state, ch.ask):
             return None
         return _change_detail(ch, _exact_approval(state, ch, posts or {}))
 
+    if redacted_payload is None:
+        story, glance, page_blks = _page_parts(pg)
+        payload: Mapping[str, Any] = {"id": pg.id, "title": pg.title, "story": story, "glance": glance, "page_blocks": page_blks, "links": links}
+    else:
+        payload = redacted_payload
     return pagehtml.render_page_html(
-        pg.id,
-        pg.title,
-        story,
-        glance,
-        page_blks,
-        links=links,
+        payload,
         drive_id=drive_id,
         resolve_change=resolve_change if state is not None else None,
+        pre_redacted=redacted_payload is not None,
     )
 
 
@@ -1640,14 +1642,13 @@ class Web:
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
                     return _json(503, {"error": STARTING})
-            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True)) is None:
+            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True, with_changes=not as_json)) is None:
                 return _json(404, {"error": "not_found"})
+            pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
             if as_json:
-                pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
                 return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF) if pg_bytes else _json(404, {"error": "not_found"})
-            story, glance, page_blks = _page_parts(loaded[0])
-            links = _scoped_links(loaded[1], loaded[2], [page_blks, story, glance], archived=loaded[3], drive_id=drive_id)
-            body = _render_page_html(loaded[0], links=links, drive_id=drive_id, state=loaded[1], posts=loaded[2])
+            redacted = json.loads(pg_bytes[0]) if pg_bytes else None
+            body = _render_page_html(loaded[0], drive_id=drive_id, state=loaded[1], posts=loaded[2], redacted_payload=redacted)
         return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
 
     def _resolve_remote_worker(

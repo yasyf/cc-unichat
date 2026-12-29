@@ -6296,3 +6296,473 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
         store.db.close()
 
 
+_READONLY_PARITY_BROWSER_SCRIPT = r"""
+import json, pathlib, shutil, sys
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright
+
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+shots = pathlib.Path(cfg["shots_dir"])
+shots.mkdir(parents=True, exist_ok=True)
+exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+launch_kwargs = {"headless": True}
+if exe:
+    launch_kwargs["executable_path"] = exe
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(**launch_kwargs)
+    try:
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        page_errors, console_errors, bad_resps = [], [], []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("response", lambda r: bad_resps.append((r.status, r.url)) if r.status >= 400 and urlsplit(r.url).path != "/favicon.ico" else None)
+
+        resp = page.goto(cfg["url"], wait_until="load")
+        assert resp is not None and resp.status == 200, resp and resp.status
+        assert page.evaluate("window.__xss === undefined"), "untrusted script executed"
+        assert page.locator("script, iframe, form, button, input, img").count() == 0
+
+        visible = page.locator("body").inner_text()
+        svg_texts = page.evaluate(
+            "() => Array.from(document.querySelectorAll('svg[role=\"img\"]')).map(s => "
+            "Array.from(s.querySelectorAll('text')).map(t => {"
+            "  const ts = Array.from(t.querySelectorAll('tspan'));"
+            "  return ts.length ? ts.map(x => x.textContent || '').join(' ') : (t.textContent || '');"
+            "}).join(' '))"
+        )
+        combined = visible + "\n" + "\n".join(svg_texts)
+        missing = [tok for tok in cfg["expect_visible"] if tok not in combined]
+        assert not missing, f"missing parity tokens: {missing}"
+        leaked = [tok for tok in cfg["forbid_visible"] if tok in combined]
+        assert not leaked, f"leaked forbidden tokens: {leaked}"
+        for tok in cfg["expect_once"]:
+            cnt = visible.count(tok)
+            assert cnt == 1, f"expected {tok!r} exactly once, got {cnt}"
+
+        captures = {}
+        min_fonts = {}
+        for label, vp, min_px in (("phone-390x844", {"width": 390, "height": 844}, 8.5), ("desktop-1280x800", {"width": 1280, "height": 800}, 10.0)):
+            page.set_viewport_size(vp)
+            page.evaluate("() => { window.scrollTo(0, 0); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+            check = page.evaluate(
+                "() => {"
+                " const vw = document.documentElement.clientWidth;"
+                " const docOverflow = document.documentElement.scrollWidth > vw;"
+                " const clippedStages = Array.from(document.querySelectorAll('.diagram-stage')).filter(el => el.scrollWidth > el.clientWidth + 1).length;"
+                " const svgs = Array.from(document.querySelectorAll('svg[role=\"img\"]')).map(s => {"
+                "   const sr = s.getBoundingClientRect();"
+                "   const vb = s.viewBox.baseVal;"
+                "   const scale = vb && vb.width ? sr.width / vb.width : 1;"
+                "   const texts = Array.from(s.querySelectorAll('text')).map(t => {"
+                "     const tr = t.getBoundingClientRect();"
+                "     const fs = parseFloat(getComputedStyle(t).fontSize) * scale;"
+                "     const clip = tr.left < sr.left - 2 || tr.right > sr.right + 2 || tr.top < sr.top - 2 || tr.bottom > sr.bottom + 2;"
+                "     return {txt: t.textContent || '', fs, clip, tr: [tr.left, tr.right, tr.top, tr.bottom], sr: [sr.left, sr.right, sr.top, sr.bottom]};"
+                "   });"
+                "   return {w: sr.width, h: sr.height, left: sr.left, right: sr.right, vw, aria: s.getAttribute('aria-label') || '', title: s.querySelector('title')?.textContent || '', desc: s.querySelector('desc')?.textContent || '', texts};"
+                " });"
+                " return {docOverflow, clippedStages, svgs};"
+                "}"
+            )
+            assert not check["docOverflow"], f"page horizontal overflow at {label}"
+            assert check["clippedStages"] == 0, f"diagram stage clipped at {label}: {check}"
+            assert len(check["svgs"]) >= 4, check["svgs"]
+            worst_fs = 999.0
+            for s in check["svgs"]:
+                assert s["w"] > 40 and s["h"] > 40 and s["left"] >= -1 and s["right"] <= s["vw"] + 1, (label, s)
+                assert s["aria"] and s["title"] and s["desc"], (label, s)
+                for t in s["texts"]:
+                    assert not t["clip"], f"clipped SVG text at {label}: {t}"
+                    assert t["fs"] >= min_px, f"unreadable SVG text ({t['fs']:.2f}px < {min_px}px) at {label}: {t}"
+                    worst_fs = min(worst_fs, t["fs"])
+            min_fonts[label] = round(worst_fs, 2)
+            out = shots / f"readonly-parity-{label}.png"
+            page.screenshot(path=str(out), full_page=True)
+            assert out.is_file() and out.stat().st_size > 1000
+            captures[label] = str(out)
+
+        assert not page_errors and not console_errors and not bad_resps, (page_errors, console_errors, bad_resps)
+        print(json.dumps({"parity_count": len(cfg["expect_visible"]), "min_fonts": min_fonts, "captures": captures}))
+    finally:
+        browser.close()
+"""
+
+
+@pytest.mark.anyio
+async def test_readonly_page_json_html_parity_redaction_escaping_and_phone_diagrams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import re
+    import shutil
+    from html.parser import HTMLParser
+
+    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "effect.done", id, {}
+
+    store = log.DriveLog(tmp_path / "log.db")
+    drives = Drives(store, {"publish": noop, "react": noop}, now=lambda: 1_700_020_000.0)
+    da, db = drives.open("drive:a"), drives.open("drive-b")
+    ch = web.Web(drives)
+    try:
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Parity root ask"})
+        ask_a = f"ask-{da.state.seq}"
+        da.submit("decide", ask_a, {"doc": _choice_doc("Parity decision?", [{"label": "Keep static"}, {"label": "Abort"}])})
+        dec_id = f"dec-{da.state.seq}"
+        page_id = f"page-{dec_id}"
+
+        head_a = "aaaaaaa111111122222223333333444444455555"
+        app_a = f"acme/synth#9@{head_a[:7]}"
+        ch_a = Change(
+            id="acme/synth#9",
+            wait=OWNER,
+            repo="acme/synth",
+            number=9,
+            ask=ask_a,
+            lane="lane-a",
+            head=head_a,
+            active=100.0,
+            read=head_a,
+            title="Add parity flag",
+            body="Preserves static read-only parity Authorization: Bearer change_secret_7.",
+            base="main",
+            branch="feat/parity",
+            checks={"parity": "pass"},
+            files=("src/parity.py",),
+            verdict="green",
+            approval=app_a,
+        )
+        ap_a = Approval(id=app_a, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/synth#9", doc=_choice_doc("Approve", [{"label": APPROVE}]))
+
+        nested_flow = (
+            "flowchart LR\n"
+            "  accTitle: Nested ingress flow\n"
+            "  accDescr: Checks signed url https://ops.example.test/flow?sig=acc_secret_5 cleanly.\n"
+            '  subgraph outer["Outer ingress zone"]\n'
+            '    subgraph inner["Inner edge zone"]\n'
+            '      gw["Gateway check Authorization: Bearer wrapped_diagram_secret_3"] --> gate{"Canary route?"}\n'
+            "    end\n"
+            "  end\n"
+            '  gate -->|X-Ccu-Token: edge_secret_4| shadow[("Shadow ledger")]\n'
+            '  gate -. fallback .-> primary[("Primary ledger")]\n'
+        )
+        wide_lr_flow = (
+            "flowchart LR\n"
+            '  s1["Stage one intake"] --> s2["Stage two validate"] --> s3["Stage three mirror"] --> s4["Stage four commit"]\n'
+        )
+        nested_arch = {
+            "arch": 1,
+            "name": "nested-arch",
+            "title": "Nested topology map",
+            "groups": [
+                {"id": "sub_zone", "label": "Child zone", "in": "root_zone"},
+                {"id": "root_zone", "label": "Root zone"},
+            ],
+            "nodes": [
+                {"id": "n1", "name": "Edge collector", "role": "Validates header", "kind": "proxy", "group": "sub_zone", "status": "live", "badges": [{"text": "Safe"}]},
+                {"id": "n2", "name": "Journal sink", "medium": "wal-disk", "status": "planned", "authorization": "Bearer nested_arch_kv_secret_8"},
+            ],
+            "edges": [{"from": "n1", "to": "n2", "label": "append ghp_1234567890abcdef"}],
+            "stories": [{"label": "Nested walkthrough", "steps": [{"say": "Replicates safely inside child zone."}]}],
+            "notes": [{"text": "All nested group labels stay visible."}],
+        }
+        multi_chart = {
+            "spec": {
+                "title": "Latency comparison spec",
+                "mark": "line",
+                "data": {
+                    "values": [
+                        {"phase": "P1", "ms": 48, "track": "Before"},
+                        {"phase": "P2", "ms": 36, "track": "Before"},
+                        {"phase": "P1", "ms": 14, "track": "After"},
+                        {"phase": "P2", "ms": 11, "track": "After"},
+                    ]
+                },
+                "encoding": {
+                    "x": {"field": "phase", "title": "Stage"},
+                    "y": {"field": "ms", "title": "Latency ms"},
+                    "color": {"field": "track"},
+                },
+            }
+        }
+        parity_page = pages.Page(
+            id=page_id,
+            wait=None,
+            about=dec_id,
+            lane="lane-a",
+            title="Read-only parity <script>window.__xss=1</script> proof",
+            at=101.0,
+            head={
+                "summary": "Check {https://docs.example.test/parity?token=tok_summary_secret_1|Parity external} and Authorization: Bearer **bold_bearer_secret_2**.",
+                "glance": {"tone": "info", "status": "Parity active", "changed": "Unified JSON redaction", "next": "Inspect mobile captures"},
+            },
+            blocks=(
+                {"kind": "visual", "visual": "mermaid", "title": "Nested mermaid graph", "source": nested_flow, "caption": "Nested mermaid caption."},
+                {"kind": "visual", "visual": "mermaid", "title": "Wide LR pipeline", "source": wide_lr_flow, "caption": "Auto-vertical phone caption."},
+                {"kind": "visual", "visual": "arch", "title": "Nested arch graph", "source": json.dumps(nested_arch), "caption": "Nested arch caption."},
+                {"kind": "chart", "title": "Multi-series latency", "caption": "Chart parity caption.", **multi_chart},
+                {
+                    "kind": "table",
+                    "group": "Parity group",
+                    "tab": "Metrics tab",
+                    "title": "Distinct grouped table title",
+                    "text": "Grouped table intro text preserved.",
+                    "caption": "Grouped table caption.",
+                    "columns": ["Metric", "Value"],
+                    "rows": [["P95 read", "11 ms"]],
+                },
+                {
+                    "kind": "text",
+                    "group": "Parity group",
+                    "tab": "Folded tab",
+                    "title": "Distinct folded tab title",
+                    "fold": True,
+                    "text": "Grouped folded body text preserved.",
+                },
+                {
+                    "kind": "tasks",
+                    "group": "Parity group",
+                    "tab": "Empty tasks tab",
+                    "title": "Empty tasks heading",
+                    "text": "Empty tasks intro appears once.",
+                    "tasks": [],
+                },
+                {"kind": "tasks", "title": "No tasks block", "text": "Empty standalone tasks text once.", "tasks": []},
+                {"kind": "unknown_widget", "title": "Unknown widget title", "text": "Unknown fallback text once.", "caption": "Unknown fallback caption."},
+                {"kind": "unknown_widget", "fold": True, "title": "Folded unknown title", "text": "Folded unknown text once."},
+                {
+                    "kind": "change",
+                    "title": "Escaped change card",
+                    "change": "acme/synth#9",
+                    "media": [
+                        {
+                            "kind": "<img src=x onerror=window.__xss=11>",
+                            "alt": "<svg onload=window.__xss=12>Safe media alt",
+                            "src": "https://docs.example.test/pic?token=media_secret_6",
+                            "caption": "<b>Escaped caption</b>",
+                        }
+                    ],
+                },
+            ),
+        )
+        _persist_subjects(store, "drive:a", parity_page, ch_a, ap_a)
+        da.state = store.load("drive:a")
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+
+        [url] = await ch.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+
+        sql_log: list[str] = []
+        opened_drives: list[str] = []
+        writer_calls: list[Any] = []
+        assert ch._ro_store is not None and ch._loop is not None
+        orig_of = ch._ro_store.of
+        monkeypatch.setattr(ch._ro_store, "of", lambda did: (opened_drives.append(did), orig_of(did))[1])
+        orig_on_writer = ch._on_writer
+        monkeypatch.setattr(ch, "_on_writer", lambda coro: (writer_calls.append(coro), orig_on_writer(coro))[1])
+        done_trace = threading.Event()
+        ch._loop.call_soon_threadsafe(lambda: (ch._ro_store.db.set_trace_callback(sql_log.append), done_trace.set()))
+        assert await asyncio.to_thread(done_trace.wait, 5.0)
+
+        # 1. JSON requests must NOT load HTML-only Change/Approval rows.
+        sql_log.clear()
+        c_json, _, raw_json = await http_get_full(port, f"/api/pages/{page_id}?drive=drive%3Aa&format=json")
+        assert c_json == 200
+        assert not any("acme/synth#9" in q for q in sql_log), f"JSON request loaded HTML-only change: {sql_log}"
+        json_text = raw_json.decode("utf-8")
+        json_doc = json.loads(json_text)
+
+        # 2. HTML request loads Change data on independent reader with strict CSP and scoping.
+        sql_log.clear()
+        opened_drives.clear()
+        writer_calls.clear()
+        scoped_url = f"/api/pages/{page_id}?drive=drive%3Aa"
+        c_html, h_html, raw_html = await http_get_full(port, scoped_url)
+        assert c_html == 200 and h_html["content-security-policy"] == web.PAGE_CSP
+        assert h_html["cache-control"] == "no-store" and h_html["referrer-policy"] == "no-referrer" and h_html["x-content-type-options"] == "nosniff"
+        assert writer_calls == [] and set(opened_drives) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        assert any("acme/synth#9" in q for q in sql_log), "HTML request did not load linked change"
+        assert (await http_get_full(port, f"/api/pages/{page_id}?drive=drive-b"))[0] == 404
+
+        html_text = raw_html.decode("utf-8")
+        secrets = (
+            "tok_summary_secret_1",
+            "bold_bearer_secret_2",
+            "wrapped_diagram_secret_3",
+            "edge_secret_4",
+            "acc_secret_5",
+            "media_secret_6",
+            "change_secret_7",
+            "nested_arch_kv_secret_8",
+            "ghp_1234567890abcdef",
+        )
+        for sec in secrets:
+            assert sec not in html_text, f"HTML leaked {sec}"
+            if sec != "change_secret_7":
+                assert sec not in json_text, f"JSON leaked {sec}"
+        assert 'href="https://docs.example.test/parity?token=…"' in html_text
+        assert 'href="https://docs.example.test/pic?token=…"' in html_text
+        assert "&lt;img src=x onerror=window.__xss=11&gt;" in html_text
+        assert "&lt;svg onload=window.__xss=12&gt;Safe media alt" in html_text
+        assert "&lt;b&gt;Escaped caption&lt;/b&gt;" in html_text
+        assert not re.search(r"<[^>]*\bon(?:error|load|click)=", html_text)
+        assert "<script" not in html_text and "<iframe" not in html_text and "<img " not in html_text
+
+        # 3. Programmatically extract every authored nonempty human-facing JSON text and assert HTML parity.
+        class _VisibleText(HTMLParser):
+            _BREAK = frozenset("tspan text title desc div p li td th dt dd h1 h2 h3 h4 h5 h6 br caption figcaption summary".split())
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.skip: list[str] = []
+                self.chunks: list[str] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                if (low := tag.lower()) in ("style", "script"):
+                    self.skip.append(low)
+                elif not self.skip and low in self._BREAK:
+                    self.chunks.append(" ")
+
+            def handle_endtag(self, tag: str) -> None:
+                if (low := tag.lower()) in ("style", "script") and self.skip and self.skip[-1] == low:
+                    self.skip.pop()
+                elif not self.skip and low in self._BREAK:
+                    self.chunks.append(" ")
+
+            def handle_data(self, data: str) -> None:
+                if not self.skip:
+                    self.chunks.append(data)
+
+        vp_parser = _VisibleText()
+        vp_parser.feed(html_text)
+        vp_parser.close()
+        parsed_html_text = " ".join("".join(vp_parser.chunks).split())
+
+        def clean_token(raw: str) -> str:
+            s = re.sub(r"\{[^{}|\r\n\s]+\|([^{}|\r\n]+)\}", r"\1", raw)
+            s = re.sub(r"\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|`([^`\n]+)`", lambda m: m[1] or m[2] or m[3], s)
+            return " ".join(s.split())
+
+        authored_tokens: list[str] = [clean_token(json_doc["title"]), clean_token(json_doc["story"])]
+        for k in ("status", "changed", "next"):
+            if json_doc["glance"].get(k):
+                authored_tokens.append(clean_token(json_doc["glance"][k]))
+
+        def collect_authored(node: Any) -> None:
+            if isinstance(node, Mapping):
+                if node.get("kind") == "visual" and node.get("visual") == "arch":
+                    arch = json.loads(node["source"])
+                    for tok in (
+                        arch["title"],
+                        *(g["label"] for g in arch["groups"]),
+                        *(n["name"] for n in arch["nodes"]),
+                        *(n.get("role", "") for n in arch["nodes"]),
+                        *(n.get("medium", "") for n in arch["nodes"]),
+                        *(n.get("kind", "") for n in arch["nodes"]),
+                        *(n.get("status", "") for n in arch["nodes"]),
+                        *(b["text"] for n in arch["nodes"] for b in n.get("badges", ())),
+                        *(e["label"] for e in arch["edges"]),
+                        *(s["label"] for s in arch["stories"]),
+                        *(st["say"] for s in arch["stories"] for st in s["steps"]),
+                        *(nt["text"] for nt in arch["notes"]),
+                    ):
+                        if tok.strip():
+                            authored_tokens.append(clean_token(tok))
+                for k, v in node.items():
+                    if k in ("kind", "visual", "tone", "fold", "src", "href", "url", "change", "source", "mark", "field", "color", "encoding", "id", "in", "group_id"):
+                        continue
+                    if isinstance(v, str) and v.strip():
+                        authored_tokens.append(clean_token(v))
+                    elif isinstance(v, list | dict):
+                        collect_authored(v)
+            elif isinstance(node, list):
+                for item in node:
+                    if isinstance(item, str) and item.strip():
+                        authored_tokens.append(clean_token(item))
+                    elif isinstance(item, list | dict):
+                        collect_authored(item)
+
+        collect_authored(json_doc["page_blocks"])
+        authored_tokens.extend([
+            "Nested ingress flow",
+            "Outer ingress zone",
+            "Inner edge zone",
+            "Gateway check Authorization: Bearer …",
+            "Canary route?",
+            "X-Ccu-Token: …",
+            "Shadow ledger",
+            "Primary ledger",
+            "fallback",
+            "Stage one intake",
+            "Stage two validate",
+            "Stage three mirror",
+            "Stage four commit",
+            "Add parity flag",
+            "feat/parity",
+            "src/parity.py",
+        ])
+        for tok in authored_tokens:
+            assert tok in parsed_html_text, f"authored JSON token missing from rendered HTML: {tok!r}"
+
+        expect_once = [
+            "Empty tasks intro appears once.",
+            "Empty standalone tasks text once.",
+            "Unknown fallback text once.",
+            "Folded unknown text once.",
+        ]
+        for tok in expect_once:
+            assert parsed_html_text.count(tok) == 1, f"expected {tok!r} once in HTML, got {parsed_html_text.count(tok)}"
+
+        # 4. Real mobile (390x844) + desktop (1280x800) Playwright proof: readability, zero clipping, parity, captures.
+        shots_dir = Path(env_shots) if (env_shots := os.environ.get("ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
+        cfg_path = tmp_path / "readonly-parity-cfg.json"
+        script_path = tmp_path / "readonly-parity-proof.py"
+        cfg_path.write_text(json.dumps({
+            "url": f"http://127.0.0.1:{port}{scoped_url}",
+            "shots_dir": str(shots_dir),
+            "expect_visible": [
+                "Parity external", "Parity active", "Unified JSON redaction", "Inspect mobile captures",
+                "Nested ingress flow", "Outer ingress zone", "Inner edge zone", "Canary route?", "Shadow ledger", "Primary ledger",
+                "Stage one intake", "Stage two validate", "Stage three mirror", "Stage four commit",
+                "Nested topology map", "Root zone", "Child zone", "Edge collector", "Journal sink", "Nested walkthrough", "All nested group labels stay visible.",
+                "Latency comparison spec", "Multi-series latency", "Before", "After", "Stage", "Latency ms",
+                "Parity group", "Metrics tab", "Distinct grouped table title", "Grouped table intro text preserved.", "Grouped table caption.",
+                "Folded tab", "Distinct folded tab title", "Grouped folded body text preserved.",
+                "Empty tasks tab", "Empty tasks heading", "Empty tasks intro appears once.",
+                "No tasks block", "Empty standalone tasks text once.",
+                "Unknown widget title", "Unknown fallback text once.", "Unknown fallback caption.",
+                "Folded unknown title", "Folded unknown text once.",
+                "Add parity flag", "feat/parity", "src/parity.py",
+                "<img src=x onerror=window.__xss=11>", "<svg onload=window.__xss=12>Safe media alt", "<b>Escaped caption</b>",
+            ],
+            "forbid_visible": list(secrets),
+            "expect_once": expect_once,
+        }))
+        script_path.write_text(_READONLY_PARITY_BROWSER_SCRIPT)
+        if importlib.util.find_spec("playwright") is not None:
+            cmd = [sys.executable, str(script_path), str(cfg_path)]
+        else:
+            uv = shutil.which("uv")
+            assert uv is not None, "playwright or uv is required for rendered proof"
+            cmd = [uv, "run", "--no-project", "--with", "playwright", "python", str(script_path), str(cfg_path)]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), 90.0)
+        assert proc.returncode == 0, f"parity browser proof failed ({proc.returncode}): {err_b.decode() or out_b.decode()}"
+        proof = json.loads(out_b.decode().strip().splitlines()[-1])
+        assert (shots_dir / "readonly-parity-phone-390x844.png").is_file()
+        assert (shots_dir / "readonly-parity-desktop-1280x800.png").is_file()
+        assert proof["min_fonts"]["phone-390x844"] >= 8.5 and proof["min_fonts"]["desktop-1280x800"] >= 10.0
+    finally:
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+

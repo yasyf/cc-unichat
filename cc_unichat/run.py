@@ -65,7 +65,7 @@ PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
 SECRET = re.compile(
     r"(?i:((?:[?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=|"
-    r"(?:authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+|x-ccu-token[\"']?\s*[:=]\s*[\"']?)))[^&\s\"'\\]+)"
+    r"(?:authorization(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?(?:bearer|basic)\s+|x-ccu-token(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)))[^&\s\"'\\|<>)\]}]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
 PUBLIC_ENV = (
