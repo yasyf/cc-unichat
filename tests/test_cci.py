@@ -933,28 +933,28 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             Lane(id=META, wait=None, channel="C_META"),
             Ask(id="ask-meta-1", wait=None, words="Live ccu fixes", source="C_META/1", lane=META, mail="ccu-ask-meta-1", operator="operator", mail_cursor=500),
             Task(id="task-hist-1", wait=None, ask="ask-meta-1", lane=META, brief="Past fix", outcome="ok"),
-            Follower(id="cci:ccu", wait=None, cursor=500, anchored=True),
-            Follower(id="cci:ccu-ask-meta-1", wait=None, cursor=500, anchored=True),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+            Follower(id="cci:ccu-ask-meta-1", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
         )
         # 2. Finished sibling drive for owned Slack reply + isolation.
         fin_st = State().put(
             Lane(id="lane-fin", wait=None, channel="C_FIN"),
             Ask(id="ask-fin", wait=None, words="Finished drive", source=fin_src, lane="lane-fin", mail="ccu-ask-fin", operator="operator", mail_cursor=500),
             Task(id="task-fin-hist", wait=None, ask="ask-fin", lane="lane-fin", brief="Old work", outcome="ok"),
-            Follower(id="cci:ccu", wait=None, cursor=500, anchored=True),
-            Follower(id="cci:ccu-ask-fin", wait=None, cursor=500, anchored=True),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+            Follower(id="cci:ccu-ask-fin", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
         )
         # 3. Explicitly stopped drive (must stay silent on mail & Slack reply).
         stop_st = State().put(
             Lane(id="lane-stop", wait=None, channel="C_STOP", stopped="owner stopped"),
             Ask(id="ask-stop", wait=None, words="Stopped drive", source=stop_src, lane="lane-stop", mail="ccu-ask-stop", operator="operator", stopped="owner stopped", mail_cursor=500),
-            Follower(id="cci:ccu", wait=None, cursor=500, anchored=True),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
         )
         # 4. Paused drive (zero starts on mail, Slack reply, and restart).
         paused_st = State().put(
             Lane(id="lane-paused", wait=None, channel="C_PAUSED", paused="holding"),
             Ask(id="ask-paused", wait=None, words="Paused drive", source=paused_src, lane="lane-paused", mail="ccu-ask-paused", operator="operator", mail_cursor=500),
-            Follower(id="cci:ccu", wait=None, cursor=500, anchored=True),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
         )
         # 5. Finished drive with active HOLD_BOX + held remote task (reopen preserves active Hold, zero blocked builder starts).
         hold_st = State().put(
@@ -962,8 +962,8 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             Ask(id="ask-hold", wait=None, words="Held drive", source="C_HOLD/1", lane="lane-hold", mail="ccu-ask-hold", operator="operator", mail_cursor=500),
             Task(id="task-held-box", wait=Wait(until=frozenset({HOLD_BOX})), ask="ask-hold", lane="lane-hold", brief="Held remote work", role="builder"),
             Hold(id=HOLD_BOX, wait=Wait(deadline=at + 3600.0), why="box outage"),
-            Follower(id="cci:ccu", wait=None, cursor=500, anchored=True),
-            Follower(id="cci:ccu-ask-hold", wait=None, cursor=500, anchored=True),
+            Follower(id="cci:ccu", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
+            Follower(id="cci:ccu-ask-hold", wait=None, attempt=1, up=at - 10.0, cursor=500, anchored=True),
         )
         for did, st in (("ask-meta-1", meta_st), ("ask-fin", fin_st), ("ask-stop", stop_st), ("ask-paused", paused_st), ("ask-hold", hold_st)):
             if did == "ask-paused":
@@ -974,6 +974,9 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             else:
                 st0.of(did).persist(State(), st, {}, full=True)
                 st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+            for sid in sorted(s for s in st.subjects if s.startswith("cci:")):
+                drv = sid.removeprefix("cci:")
+                st0.db.execute("insert into outbox values(?, ?, 'cci.follow', ?)", (did, f"init:{did}:{sid}", json.dumps({"drive": drv, "attempt": 1})))
     finally:
         st0.db.close()
 
