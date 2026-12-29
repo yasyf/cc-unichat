@@ -229,7 +229,7 @@ export function normalizeArchDoc(raw: unknown): ArchDoc | null {
   };
   const gKind = new Map<string, string>(), rawGroups = asRecs(raw.groups);
   for (const g of rawGroups) { const r = nonEmptyText(g.id); if (r && !gMap.has(r)) gMap.set(r, alloc(r, "g")); }
-  const groups = rawGroups.flatMap((g) => {
+  const groups = rawGroups.flatMap<Rec>((g) => {
     const r = nonEmptyText(g.id), id = gMap.get(r);
     if (!id) return [];
     const k = g.kind === "machine" || g.kind === "process" || g.kind === "zone" ? g.kind : "zone";
@@ -291,7 +291,7 @@ export function normalizeArchDoc(raw: unknown): ArchDoc | null {
     if (stories.length) out.stories = stories; else delete out.stories;
   }
   if (Array.isArray(raw.notes)) {
-    const notes = asRecs(raw.notes).flatMap((n) => {
+    const notes = asRecs(raw.notes).flatMap<Rec>((n) => {
       const text = nonEmptyText(n.text);
       if (!text) return [];
       if (n.on != null) { const on = mapN(n.on); return on ? [{ on, text }] : []; }
@@ -505,7 +505,11 @@ function convertBlock(
         (b.kind === "timeline" && Array.isArray(b.events) && b.events.length > 0) ||
         (b.kind === "diff" && Array.isArray(b.files) && b.files.length > 0) ||
         (b.kind === "run" && (b.result != null || b.status != null || (Array.isArray(b.steps) && b.steps.length > 0) || (Array.isArray(b.produced) && b.produced.length > 0)));
-      return hasInline ? [{ ...(b as unknown as Block), ...base, scope: undefined }] : [];
+      if (!hasInline) return [];
+      const copy: Rec = { ...b, ...base };
+      delete copy.scope;
+      delete copy.card;
+      return [copy as unknown as Block];
     }
     default: return [];
   }
