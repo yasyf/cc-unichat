@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import importlib.util
 import json
+import shutil
+import sys
 import time
 import weakref
 import zlib
@@ -2357,4 +2361,338 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
         assert [(d["id"], d["waiting"]) for d in rows] == [("drive-2", 2), ("drive-1", 1)]
     finally:
         server.close()
+        cleanup_drives(store, drives)
+
+
+_FIRST_OPEN_BROWSER_SCRIPT = """
+import json, shutil, sys, time
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+cfg = json.loads(Path(sys.argv[1]).read_text())
+origin, gate = cfg["origin"], Path(cfg["gate_dir"])
+dec0_id, dec15_id = cfg["dec0_id"], cfg["dec15_id"]
+drive2_title = cfg["drive2_title"]
+
+def wait_go(name: str, timeout: float = 20.0) -> None:
+    end = time.monotonic() + timeout
+    while not (gate / name).is_file():
+        if time.monotonic() > end:
+            raise TimeoutError(f"timed out waiting for {name}")
+        time.sleep(0.01)
+
+def signal(name: str, payload: dict) -> None:
+    tmp = gate / f".{name}.tmp"
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(gate / name)
+
+def measure_open(ctx, label: str, idx: int) -> dict:
+    signal(f"before_{label}_{idx}.json", {"label": label, "idx": idx})
+    wait_go(f"go_{label}_{idx}")
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    t0 = time.perf_counter()
+    page.goto(f"{origin}/", wait_until="commit")
+    drive_ms = round(page.wait_for_function(
+        "() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }",
+        polling="raf", timeout=15000,
+    ).json_value(), 1)
+    decision_ms = round(page.wait_for_function(
+        "() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }",
+        polling="raf", timeout=15000,
+    ).json_value(), 1)
+    page_ms = round(page.wait_for_function(
+        "() => document.querySelector('.decision-blocks')?.textContent?.includes('Detailed note 0') && performance.now()",
+        polling="raf", timeout=15000,
+    ).json_value(), 1)
+    wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    title = page.locator(".decision-title").inner_text()
+    assert not errors, errors
+    signal(f"after_{label}_{idx}.json", {
+        "drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms, "title": title,
+    })
+    wait_go(f"done_{label}_{idx}")
+    return page, {"drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms}
+
+exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+launch = {"headless": True, **({"executable_path": exe} if exe else {})}
+samples = {"cold": [], "warm": []}
+with sync_playwright() as p:
+    browser = p.chromium.launch(**launch)
+    try:
+        for i in range(3):
+            ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+            pg, timing = measure_open(ctx, "cold", i)
+            samples["cold"].append(timing)
+            pg.close()
+            ctx.close()
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        keep_page = None
+        for i in range(3):
+            pg, timing = measure_open(ctx, "warm", i)
+            samples["warm"].append(timing)
+            if i < 2:
+                pg.close()
+            else:
+                keep_page = pg
+
+        # Click deferred decision #15 -> on-demand page fetch renders blocks, link, and page_url
+        assert keep_page is not None
+        keep_page.locator(f".waiting-item[data-decision-id='{dec15_id}']").click()
+        keep_page.locator(".decision-blocks", has_text="Detailed note 15").wait_for(state="visible", timeout=10000)
+        assert keep_page.locator("a.decision-page-link").get_attribute("href") == f"/api/pages/page-{dec15_id}"
+        assert keep_page.locator(".decision-blocks a[href='https://docs.example/page-15']").inner_text() == "Note 15"
+
+        # Expand deferred Activity -> on-demand /history fetch renders history items
+        keep_page.locator(".activity-toggle").click()
+        keep_page.locator(".activity-item").first.wait_for(state="visible", timeout=10000)
+        signal("interactive_done.json", {"ok": True})
+        wait_go("go_live_update")
+
+        # Live update pushed via notify stream adds decision #26 without manual refresh
+        keep_page.locator(".waiting-item", has_text="Live follow-up decision?").wait_for(state="visible", timeout=10000)
+        signal("live_seen.json", {"ok": True})
+
+        # Switch to drive-2 -> single build renders drive-2 decision
+        wait_go("go_switch")
+        keep_page.locator("#drive-switcher").click()
+        keep_page.locator("#drive-switcher-menu .switcher-option[data-drive-id='drive-2']").click()
+        keep_page.locator(".decision-title", has_text=drive2_title).wait_for(state="visible", timeout=10000)
+        keep_page.locator(".decision-blocks", has_text="Second drive page body").wait_for(state="visible", timeout=10000)
+        signal("all_done.json", {"samples": samples})
+        keep_page.close()
+        ctx.close()
+    finally:
+        browser.close()
+"""
+
+
+@pytest.mark.anyio
+async def test_first_open_single_build_defers_unopened_pages_and_history_without_stale_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now_t = [1_700_010_000.0]
+    store, drives, da = make_drives(tmp_path, drive="drive-1", now=lambda: now_t[0])
+    db = drives.open("drive-2")
+    da.ready = db.ready = True
+
+    da.submit("owner.said", "web/d1", {"text": "Alpha drive"})
+    a1 = f"ask-{da.state.seq}"
+    da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+    da.submit("task", a1, {"brief": "Run synthetic worker"})
+    t1 = f"task-{da.state.seq}"
+    da.submit("run.started", f"run-{da.state.seq}", {"host": "local", "stream": ""})
+    da.submit("task", a1, {"brief": "Finished synthetic check"})
+    t2 = f"task-{da.state.seq}"
+    da.submit("run.ended", f"run-{t2.removeprefix('task-')}", {"outcome": "ok", "dollars": 0.25})
+    assert da.state[t1].open
+
+    dec_ids: list[str] = []
+    for i in range(25):
+        now_t[0] += 10.0
+        da.submit(
+            "decide",
+            a1,
+            {"doc": QUESTION | {"title": f"Synthetic choice {i}?"}},
+        )
+        did = f"dec-{da.state.seq}"
+        dec_ids.append(did)
+        da.submit("post.published", f"post-{did.removeprefix('dec-')}", {"ref": f"C1/{i}.0", "drawn": f"d{i}"})
+        pg = pages.Page(
+            id=f"page-{did}",
+            wait=None,
+            about=did,
+            lane="lane-1",
+            title=f"Page {i}",
+            at=now_t[0],
+            blocks=({"kind": "text", "text": f"Detailed note {i} with {{https://docs.example/page-{i}|Note {i}}}."},),
+            head={"summary": f"Summary {i}", "glance": {"status": "Ready", "next": f"Pick {i}"}},
+        )
+        st_next = da.state.put(pg)
+        store.of("drive-1").persist(da.state, st_next, {})
+        da.state = st_next
+
+    db.submit("owner.said", "web/d2", {"text": "Beta drive"})
+    a2 = f"ask-{db.state.seq}"
+    db.submit("judge.answered", a2, {"question": "route", "lane": "lane-2", "channel": None})
+    db.submit("decide", a2, {"doc": QUESTION | {"title": "Second drive choice?"}})
+    d2_id = f"dec-{db.state.seq}"
+    pg2 = pages.Page(
+        id=f"page-{d2_id}",
+        wait=None,
+        about=d2_id,
+        lane="lane-2",
+        title="Drive 2 Page",
+        at=now_t[0],
+        blocks=({"kind": "text", "text": "Second drive page body."},),
+    )
+    st2 = db.state.put(pg2)
+    store.of("drive-2").persist(db.state, st2, {})
+    db.state = st2
+
+    stats: dict[str, Any] = {"detail": [], "history": 0, "pages": []}
+    real_detail_at, real_page, real_page_bytes = web._load_drive_detail_at, web._load_page, web._page_content_bytes
+
+    def counted_detail_at(*args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        out = real_detail_at(*args, **kwargs)
+        stats["detail"].append({"drive": args[2], "ms": round((time.perf_counter() - t0) * 1000.0, 2)})
+        return out
+
+    def counted_history(*args: Any, **kwargs: Any) -> Any:
+        stats["history"] += 1
+        return real_page(*args, **kwargs)
+
+    def counted_page_bytes(*args: Any, **kwargs: Any) -> Any:
+        stats["pages"].append(args[1].id)
+        return real_page_bytes(*args, **kwargs)
+
+    monkeypatch.setattr(web, "_load_drive_detail_at", counted_detail_at)
+    monkeypatch.setattr(web, "_load_page", counted_history)
+    monkeypatch.setattr(web, "_page_content_bytes", counted_page_bytes)
+
+    channel = web.Web(drives)
+    [origin] = await channel.listen(0)
+    origin = origin.rstrip("/")
+    port = int(origin.rsplit(":", 1)[1])
+
+    async def raw_get(path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await r.read()
+        w.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        code = int(lines[0].split(" ", 2)[1])
+        hdrs = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:] if ln)}
+        return code, hdrs, body
+
+    try:
+        # 1. Protocol checks: deferred unopened page endpoint (auth/isolation/immutable SHA) & gap-free notify stream.
+        c_det, _, b_det = await raw_get("/api/drives/drive-1", {"X-CCU-Defer": "history"})
+        assert c_det == 200 and len(stats["detail"]) == 1 and stats["history"] == 0
+        det = json.loads(b_det)
+        assert len(det["decisions"]) == 25 and det["history"] == [] and isinstance(det["history_more"], int)
+        assert det["decisions"][0]["page_content_url"] and "page_deferred" not in det["decisions"][0]
+        assert all(d.get("page_deferred") is True and d["page_content_url"] is None for d in det["decisions"][1:])
+        assert stats["pages"] == [f"page-{dec_ids[0]}"]
+
+        c_def, h_def, b_def = await raw_get(f"/api/drives/drive-1/pages/page-{dec_ids[15]}")
+        assert c_def == 200 and h_def["cache-control"] == "no-store"
+        def_body = json.loads(b_def)
+        assert def_body["page_url"] == f"/api/pages/page-{dec_ids[15]}"
+        imm_url = def_body["page_content_url"]
+        c_imm, h_imm, b_imm = await raw_get(imm_url)
+        assert c_imm == 200 and h_imm["cache-control"] == "private, max-age=31536000, immutable"
+        assert hashlib.sha256(b_imm).hexdigest() == imm_url.rsplit("/", 1)[1]
+        c_cross, h_cross, _ = await raw_get(f"/api/drives/drive-2/pages/page-{dec_ids[15]}")
+        assert c_cross == 404 and h_cross["cache-control"] == "no-store"
+
+        # Stale gap proof: event committed after detail GET position is caught immediately by notify stream with 0 detail builds.
+        pos_before = det["position"]
+        da.submit("ask.title", a1, {"title": "Alpha drive updated"})
+        stats["detail"].clear()
+        sr, sw = await asyncio.open_connection("127.0.0.1", port)
+        sw.write(f"GET /stream?drive=drive-1&mode=notify&since={pos_before} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        first_notify = await frames(sr)
+        sw.close()
+        assert first_notify == {"seq": da.state.seq, "changed": True} and stats["detail"] == []
+
+        # Reconnect Last-Event-ID proof: same seq -> changed False; newer seq -> changed True; 0 detail builds.
+        cur_seq = da.state.seq
+        sr2, sw2 = await asyncio.open_connection("127.0.0.1", port)
+        sw2.write(
+            f"GET /stream?drive=drive-1&mode=notify&since={pos_before} HTTP/1.1\r\n"
+            f"Host: x\r\nLast-Event-ID: {cur_seq}\r\n\r\n".encode()
+        )
+        same_notify = await frames(sr2)
+        sw2.close()
+        assert same_notify == {"seq": cur_seq, "changed": False} and stats["detail"] == []
+
+        # 2. Real synthetic shipped browser path (Playwright Chromium) + per-sample cold/warm timings.
+        gate_dir = tmp_path / "gates"
+        gate_dir.mkdir()
+        cfg_path = tmp_path / "browser-cfg.json"
+        cfg_path.write_text(
+            json.dumps({
+                "origin": origin,
+                "gate_dir": str(gate_dir),
+                "dec0_id": dec_ids[0],
+                "dec15_id": dec_ids[15],
+                "drive2_title": "Second drive choice?",
+            })
+        )
+        script_path = tmp_path / "first-open-browser.py"
+        script_path.write_text(_FIRST_OPEN_BROWSER_SCRIPT)
+        if importlib.util.find_spec("playwright") is not None:
+            cmd = [sys.executable, str(script_path), str(cfg_path)]
+        else:
+            uv = shutil.which("uv")
+            assert uv is not None, "playwright or uv is required"
+            cmd = [uv, "run", "--no-project", "--with", "playwright", "python", str(script_path), str(cfg_path)]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+
+        async def wait_gate(name: str, timeout: float = 45.0) -> dict[str, Any]:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if (p := gate_dir / name).is_file():
+                    return json.loads(p.read_text())
+                if proc.returncode is not None:
+                    out_b, err_b = await proc.communicate()
+                    raise AssertionError(f"browser exited {proc.returncode}: {err_b.decode() or out_b.decode()}")
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"timed out waiting for {name}")
+
+        per_sample: list[dict[str, Any]] = []
+        for label in ("cold", "warm"):
+            for i in range(3):
+                await wait_gate(f"before_{label}_{i}.json")
+                stats["detail"].clear()
+                stats["history"] = 0
+                stats["pages"].clear()
+                (gate_dir / f"go_{label}_{i}").write_text("go")
+                res = await wait_gate(f"after_{label}_{i}.json")
+                deadline = time.monotonic() + 5.0
+                while not channel.notify_streams and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert len(stats["detail"]) == 1, (label, i, stats["detail"])
+                assert stats["history"] == 0, (label, i, stats["history"])
+                assert set(stats["pages"]) == {f"page-{dec_ids[0]}"}, (label, i, stats["pages"])
+                assert len(stats["pages"]) <= 2, (label, i, stats["pages"])
+                per_sample.append({
+                    "load": label,
+                    "sample": i + 1,
+                    "server_detail_ms": stats["detail"][0]["ms"],
+                    "detail_builds": len(stats["detail"]),
+                    "history_loads": stats["history"],
+                    "page_builds": len(stats["pages"]),
+                    **{k: res[k] for k in ("drive_ms", "decision_ms", "page_ms", "wall_ms")},
+                })
+                (gate_dir / f"done_{label}_{i}").write_text("done")
+
+        await wait_gate("interactive_done.json")
+        assert stats["history"] >= 1 and f"page-{dec_ids[15]}" in stats["pages"]
+
+        # Live update via notify stream: flush() does 0 detail builds; browser refetches once on notification.
+        stats["detail"].clear()
+        da.submit("decide", a1, {"doc": QUESTION | {"title": "Live follow-up decision?"}})
+        channel.flush()
+        (gate_dir / "go_live_update").write_text("go")
+        await wait_gate("live_seen.json")
+        assert len(stats["detail"]) == 1
+
+        # Drive switch: single build for drive-2.
+        stats["detail"].clear()
+        (gate_dir / "go_switch").write_text("go")
+        await wait_gate("all_done.json")
+        assert [d["drive"] for d in stats["detail"]] == ["drive-2"]
+        await asyncio.wait_for(proc.wait(), 15.0)
+        assert proc.returncode == 0
+
+        with capsys.disabled():
+            print("\nFIRST_OPEN_TIMINGS " + json.dumps(per_sample))
+    finally:
+        await channel.close()
         cleanup_drives(store, drives)

@@ -20,6 +20,7 @@ const SAMPLE: ActivityMomentInput[] = [
 
 test("activity pagination, merge deduplication, and /history API contract match server semantics", async () => {
   expect(historyUrl("drive:a", 7)).toBe("/history?drive=drive%3Aa&before=7");
+  expect(historyUrl("drive:a")).toBe("/history?drive=drive%3Aa");
   expect(nextHistoryCursor(5, 7)).toBe(5);
   expect(nextHistoryCursor(7, 7)).toBeNull();
   expect(nextHistoryCursor(null, 7)).toBeNull();
@@ -90,5 +91,7 @@ test("Activity wires into DriveContext as a compact cc-ui/shadcn disclosure with
   expect(emptyMore).toContain("Load earlier");
 
   expect(streamMessageHasUpdate({ view: {}, moments: [{ seq: 9, kind: "merged" }] })).toBe(true);
+  expect(streamMessageHasUpdate({ seq: 9, changed: true })).toBe(true);
+  expect(streamMessageHasUpdate({ seq: 9, changed: false })).toBe(false);
   expect(streamMessageHasUpdate({ view: {}, moments: [] })).toBe(false);
 });
