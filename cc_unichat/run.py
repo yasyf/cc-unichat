@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import select
@@ -20,7 +21,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator,
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
 from pathlib import Path
@@ -626,6 +627,183 @@ def prompt_body(
     now |= {"posting": posting} if posting is not None else {}
     head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
     return json.dumps(head | tail, default=sorted).encode()
+
+
+NOTES_MATCH_LIMIT, NOTES_MATCH_TIMEOUT = 8, 10.0
+DURABLE_ANSWERS_HEADING = (
+    "Durable answers already given on this branch or on what this prompt names; "
+    "honor them instead of asking again. `cc-notes answer show <id>` has the full record:"
+)
+MSG_TAG_BUCKETS = {
+    **dict.fromkeys(("message", "msg", "message_id", "message-id"), "message"),
+    **dict.fromkeys(("slack", "slack_ts", "slack-ts"), "slack"),
+    **{k: k for k in ("permalink", "ruling", "decision", "frame", "event")},
+}
+SLACK_MSG_RE = re.compile(r"/archives/([A-Za-z0-9_-]+)/p(\d+)")
+BODY_MSG_RE = re.compile(r"(?im)^(message(?:[_-]?id)?|msg|slack(?:[_-]?ts)?|permalink|ruling|decision)\s*:\s*(\S+)")
+
+
+def _notes_error(label: str, why: str) -> None:
+    s_label, s_why = " ".join(label.split())[:80], " ".join(why.split())[:80]
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: durable answers lookup failed ({s_label}): {s_why}", file=sys.stderr, flush=True)
+
+
+def _notes_stores(repo_name: str | None, drive_id: str) -> list[Path]:
+    cfg: Mapping[str, Any] = {}
+    if (cfg_path := HOME / "config.toml").is_file():
+        try:
+            cfg = raw if isinstance(raw := tomllib.loads(cfg_path.read_text()), Mapping) else {}
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            _notes_error("config", type(error).__name__)
+    cfg_repos = r if isinstance(r := cfg.get("repos"), Mapping) else {}
+
+    def resolve_repo(name: str) -> Path | None:
+        if (loaded := REPOS.get(name)) is not None and loaded.clone is not None:
+            return loaded.clone
+        return Path(p).expanduser() if isinstance(p := cfg_repos.get(name), str) and p.strip() else None
+
+    raw_paths = [c] if repo_name and (c := resolve_repo(repo_name)) is not None else []
+    notes = cfg.get("notes") if drive_id else None
+    drives = notes.get("drives") if isinstance(notes, Mapping) else None
+    if isinstance(drives, Mapping) and (configured := drives.get(drive_id)) is not None:
+        if not isinstance(configured, list):
+            _notes_error("config", "invalid drive notes")
+        else:
+            for entry in configured:
+                if isinstance(entry, str) and entry.strip():
+                    raw_paths.append(resolve_repo(entry) or Path(entry).expanduser())
+                else:
+                    _notes_error("config", "invalid store entry")
+    seen, stores = set[Path](), list[Path]()
+    for path in raw_paths:
+        if (key := path.expanduser().resolve(strict=False)) not in seen:
+            seen.add(key)
+            stores.append(path)
+    return stores
+
+
+async def _query_notes_store(idx: int, clone: Path, brief: str) -> list[dict[str, Any]]:
+    label = f"store[{idx}]"
+    argv = ("cc-notes", "-R", str(clone), "answer", "match", "--json", "--label", "scope:durable", "--limit", str(NOTES_MATCH_LIMIT), "-")
+    env = {k: v for k, v in os.environ.items() if k != "CCN_REPO"} if "CCN_REPO" in os.environ else None
+    try:
+        code, out = await asyncio.wait_for(spawned(*argv, stdin=brief, env=env), NOTES_MATCH_TIMEOUT)
+    except TimeoutError:
+        return _notes_error(label, "timeout") or []
+    except (OSError, UnicodeError) as error:
+        return _notes_error(label, type(error).__name__) or []
+    if code:
+        return _notes_error(label, f"exit {code}") or []
+    try:
+        parsed = json.loads(out) if out.strip() else []
+    except json.JSONDecodeError:
+        return _notes_error(label, "invalid json") or []
+    if not isinstance(parsed, list):
+        return _notes_error(label, "invalid payload") or []
+    return [row for row in parsed if isinstance(row, dict)]
+
+
+def _answer_ids(value: Any) -> list[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip().lower()]
+    return [s.strip().lower() for s in value if isinstance(s, str) and s.strip()] if isinstance(value, list) else []
+
+
+def _answer_ts(raw: Any) -> float:
+    if not isinstance(raw, str) or not raw.strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _msg_key(bucket: str, value: str) -> tuple[str, str, str]:
+    return ("msg", "slack", f"{m[1].lower()}/p{m[2]}") if (m := SLACK_MSG_RE.search(value)) else ("msg", bucket, value.strip().lower())
+
+
+def _ruling_keys(row: Mapping[str, Any]) -> tuple[tuple[str, ...], ...]:
+    keys: list[tuple[str, ...]] = [("id", str(row["id"]).strip().lower())]
+    for tag in row.get("tags") if isinstance(row.get("tags"), list) else ():
+        if isinstance(tag, str) and ":" in tag and (bucket := MSG_TAG_BUCKETS.get(tag.partition(":")[0].strip().lower())):
+            if v := tag.partition(":")[2].strip():
+                keys.append(_msg_key(bucket, v))
+    for field, bucket in (("message_id", "message"), ("permalink", "permalink")):
+        if isinstance(v := row.get(field), str) and v.strip():
+            keys.append(_msg_key(bucket, v))
+    title, body = str(row.get("title") or ""), str(row.get("body") or "")
+    keys.extend(("msg", "slack", f"{m[1].lower()}/p{m[2]}") for m in SLACK_MSG_RE.finditer(f"{title}\n{body}"))
+    keys.extend(_msg_key(MSG_TAG_BUCKETS[m[1].lower()], m[2]) for m in BODY_MSG_RE.finditer(body))
+    nt, nb = " ".join(title.split()), " ".join(body.split())
+    if nt or nb:
+        keys.append(("content", nt, nb))
+    return tuple(dict.fromkeys(keys))
+
+
+def _dead_id(aid: str, dead: set[str]) -> bool:
+    return aid in dead or any(min(len(aid), len(d)) >= 7 and (aid.startswith(d) or d.startswith(aid)) for d in dead)
+
+
+def _merge_durable_answers(batches: Sequence[Sequence[Mapping[str, Any]]]) -> list[Mapping[str, Any]]:
+    dead: set[str] = set()
+    for rows in batches:
+        for row in rows:
+            if not (isinstance(raw_id := row.get("id"), str) and (aid := raw_id.strip().lower())):
+                continue
+            if row.get("deleted") or row.get("stale_at") or _answer_ids(row.get("superseded_by")):
+                dead.add(aid)
+            dead.update(_answer_ids(row.get("supersedes")))
+            dead.update(
+                old
+                for tag in (row.get("tags") if isinstance(row.get("tags"), list) else ())
+                if isinstance(tag, str) and tag.lower().startswith("supersedes:") and (old := tag.partition(":")[2].strip().lower())
+            )
+    scored: list[tuple[float, float, int, str, Mapping[str, Any]]] = []
+    for store_idx, rows in enumerate(batches):
+        live = [
+            (aid, float(sc), row)
+            for row in rows
+            if isinstance(raw_id := row.get("id"), str)
+            and (aid := raw_id.strip().lower())
+            and not _dead_id(aid, dead)
+            and isinstance(sc := row.get("score"), (int, float))
+            and not isinstance(sc, bool)
+            and math.isfinite(sc)
+            and sc > 0
+        ]
+        if live:
+            best = max(sc for _, sc, _ in live)
+            scored.extend((-(sc / best), -_answer_ts(row.get("updated_at")), store_idx, aid, row) for aid, sc, row in live)
+    scored.sort(key=lambda item: item[:4])
+    seen, picked = set[tuple[str, ...]](), list[Mapping[str, Any]]()
+    for _, _, _, _, row in scored:
+        keys = _ruling_keys(row)
+        if any(k in seen for k in keys):
+            continue
+        seen.update(keys)
+        picked.append(row)
+        if len(picked) >= NOTES_MATCH_LIMIT:
+            break
+    return picked
+
+
+def _format_durable_answers(rows: Sequence[Mapping[str, Any]]) -> str:
+    if not rows:
+        return ""
+    parts = [
+        f"{h}\n{b}" if (b := str(r.get("body") or "").strip()) else h
+        for r in rows
+        for h in (f"{str(r.get('id') or '').strip()} {str(r.get('title') or '').strip()}".strip(),)
+    ]
+    return "\n\n".join([DURABLE_ANSWERS_HEADING, *parts])
+
+
+async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) -> str:
+    if not brief or not brief.strip() or not (stores := _notes_stores(repo_name, drive_id)):
+        return ""
+    batches = await asyncio.gather(*(_query_notes_store(idx, clone, brief) for idx, clone in enumerate(stores)))
+    return _format_durable_answers(_merge_durable_answers(batches))
 
 
 JOB_PY = (
@@ -1298,7 +1476,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
         resume, events_only, sent = prior.session if prior else None, False, None
-        drive_id = hosts.DRIVE.get()
+        drive_id = data.get("drive") if isinstance(data.get("drive"), str) and data.get("drive") else hosts.DRIVE.get()
         if owner and prior is not None:
             sent_run, prior_sent = _sent().get(data["about"], (None, {}))
             events_only, sent, resume = (True, prior_sent, resume) if sent_run == prior.id else (False, None, None)
@@ -1366,6 +1544,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     write_step(stream, str(found.get("pid") or ""), 0)
                     WATCHER.fresh.add((head["host"], head["step"]))
                 else:
+                    if isinstance(sub, Task) and not resume:
+                        if durable := await durable_answers_for(sub.brief, repo_name, drive_id):
+                            body += f"\n\n{durable}".encode()
                     extra = dict.fromkeys(("CCU_RUN", "HOOKS_CCU_RUN"), data["run"]) | identities()[1]
                     extra |= {"CCU_URL": effects.URL} if effects.URL else {}
                     extra |= {"CCU_DRIVE": drive_id} if drive_id else {}
