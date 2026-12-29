@@ -91,11 +91,17 @@ FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the pag
 CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
-ANSWER_FIELDS = frozenset("drive id option_id revision request_id".split())
-APPROVE_FIELDS = frozenset("action head request_id".split())
+ANSWER_FIELDS = ("drive", "id", "option_id", "revision", "request_id")
+APPROVE_FIELDS = ("action", "head", "request_id")
 
 
 class WebError(ValueError): ...
+
+
+def _json(code: int, payload: Any, *, accept: str = "", redact: bool = False) -> bytes:
+    raw = json.dumps(payload, default=sorted)
+    body = (SECRET.sub(r"\1…", raw) if redact else raw).encode()
+    return response(code, body, accept=accept, cache="no-store", headers=NOSNIFF)
 
 
 core_said = HANDLERS["owner.said"]
@@ -254,6 +260,12 @@ def _approval_delivery(state: State, app: Approval) -> dict[str, Any]:
     return {"delivered": True} if app.answer_seq in o.inbox[: o.read] else {"waiting_for_run": True} if o.open and app.answer_seq in o.inbox[o.read :] else {}
 
 
+def _decision_choices(d: Decision, *, isolated: bool = False) -> dict[str, Any]:
+    if isolated and not isinstance(d, Approval | PastQueue):
+        return {"options": decision_options(d), "revision": decision_revision(d)}
+    return {"options": pages.option_labels(d)}
+
+
 def decision_row(
     state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]], *, isolated: bool = False
 ) -> dict[str, Any]:
@@ -264,19 +276,15 @@ def decision_row(
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
-    opts = (
-        {"options": decision_options(d), "revision": decision_revision(d)}
-        if isolated and not isinstance(d, Approval | PastQueue)
-        else {"options": pages.option_labels(d)}
-    )
-    return row | closed | opts
+    return row | closed | _decision_choices(d, isolated=isolated)
 
 
-def replaced(state: State, id: str, log: Log | None) -> str:
+def replaced(state: State | None, id: str, log: Log | None) -> str:
     if log is None or not (id.startswith("dec-") or id.startswith("page-dec-")):
         return id
     prefix, did = ("page-", id[5:]) if id.startswith("page-dec-") else ("", id)
-    if isinstance(state.subjects.get(did), Decision) or not (n := did[4:]).isdigit():
+    lookup = state.subjects if state is not None else log.by_ids((did,))
+    if isinstance(lookup.get(did), Decision) or not (n := did[4:]).isdigit():
         return id
     events = log.events([int(n)])
     if not events or events[0].kind != "decide":
@@ -284,7 +292,8 @@ def replaced(state: State, id: str, log: Log | None) -> str:
     if not isinstance(target := events[0].data.get("correct") or events[0].data.get("replaces"), str):
         return id
     resolved = f"{prefix}{target}"
-    return resolved if isinstance(state.subjects.get(target), Decision) and resolved in state.subjects else id
+    got = state.subjects if state is not None else log.by_ids((target, resolved))
+    return resolved if isinstance(got.get(target), Decision) and resolved in got else id
 
 
 def item_row(
@@ -357,6 +366,49 @@ def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dic
     return homes, rows
 
 
+def _selected_drive(
+    state: State,
+    drive: str | None,
+    about: str | None,
+    works: set[str],
+    live_asks: Sequence[Ask],
+    homes: Mapping[str, str],
+    drive_rows: Sequence[Mapping[str, Any]],
+    all_posts: Mapping[str, Sequence[Post]],
+) -> str:
+    bare = about.removeprefix("page-") if about else ""
+    if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
+        return drive
+    if about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
+        return spend.ask_drive(state, works, aid) or ""
+    if about and isinstance(
+        ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
+    ):
+        on_lane = {homes[a.id] for a in live_asks if a.lane == ln.id and homes[a.id]}
+        return next((r["id"] for r in drive_rows if r["id"] in on_lane), "")
+    if about and (about in state.subjects or bare in state.subjects or about == pages.COST):
+        return ""
+    waiting = {homes.get(d.ask or "") for d in state.live(Decision) if not pages.rejected(state, d, all_posts)}
+    return next((r["id"] for r in drive_rows if r["id"] and r["id"] in waiting), drive_rows[0]["id"])
+
+
+def _scope_lanes(
+    state: State,
+    asks: Sequence[Ask],
+    tasks: Sequence[Task],
+    decs: Sequence[Decision],
+    chgs: Sequence[Change],
+    today: Sequence[Run],
+    selected: str,
+) -> set[str]:
+    return (
+        {s.lane for s in (*asks, *tasks, *decs, *chgs) if s.lane}
+        | {p for a in asks for p in a.priorities}
+        | {lid for r in today if (lid := r.lane or spend.lane_of(state, r.id))}
+        | ({META} if not selected and META in state.subjects else set())
+    )
+
+
 def project(
     state: State, at: float, drive: str | None = None, about: str | None = None, *, isolated: bool = False
 ) -> dict[str, Any]:
@@ -364,21 +416,7 @@ def project(
     all_posts, live_asks = pages.posts_by(state), list(state.live(Ask))
     all_tasks, works = list(state.of(Task)), live_drives(state)
     homes, drive_rows = drives(state, live_asks, works)
-    bare = about.removeprefix("page-") if about else ""
-    if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
-        selected = drive
-    elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = spend.ask_drive(state, works, aid) or ""
-    elif about and isinstance(
-        ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
-    ):
-        on_lane = {homes[a.id] for a in live_asks if a.lane == ln.id and homes[a.id]}
-        selected = next((r["id"] for r in drive_rows if r["id"] in on_lane), "")
-    elif about and (about in state.subjects or bare in state.subjects or about == pages.COST):
-        selected = ""
-    else:
-        waiting = {homes.get(d.ask or "") for d in state.live(Decision) if not pages.rejected(state, d, all_posts)}
-        selected = next((r["id"] for r in drive_rows if r["id"] and r["id"] in waiting), drive_rows[0]["id"])
+    selected = _selected_drive(state, drive, about, works, live_asks, homes, drive_rows, all_posts)
     if isolated:
         drive_rows = [{"id": selected, "title": pages.ask_heading(state, state[selected], 72)}] if selected in state.subjects else []
     held, asks = holders(state), [a for a in live_asks if homes[a.id] == selected]
@@ -395,12 +433,7 @@ def project(
     today_all = spent_today if isolated else [r for r in spent_today if run_home(state, works, r) == selected]
     cost, today = spend.summary(state, at, today_all), [r for r in today_all if r.role != "judge"]
     ids, today_ids = asked | {s.id for s in (*tasks, *decisions, *live_changes)}, {r.id for r in today}
-    lane_ids = (
-        {s.lane for s in (*asks, *tasks, *decisions, *live_changes) if s.lane}
-        | {p for a in asks for p in a.priorities}
-        | {lid for r in today if (lid := r.lane or spend.lane_of(state, r.id))}
-        | ({META} if not selected and META in state.subjects else set())
-    )
+    lane_ids = _scope_lanes(state, asks, tasks, decisions, live_changes, today, selected)
     scope = tasks if selected else [t for t in all_tasks if t.lane in lane_ids or t.id in ids]
     kept_all, absorbed = pages.units(state, [t.id for t in scope])
     kept = set(kept_all)
@@ -590,11 +623,7 @@ def item(
     project = project_name(state, ask, names) if ask else names.get(decision.lane)
     out |= {"project": project, "change": change.id if change else None}
     out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
-    out |= (
-        {"options": decision_options(decision), "revision": decision_revision(decision)}
-        if isolated and not isinstance(decision, Approval | PastQueue)
-        else {"options": pages.option_labels(decision)}
-    )
+    out |= _decision_choices(decision, isolated=isolated)
     if busy:
         return out | {"why": "Being answered: it ranks lower until the reply comes back"}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []
@@ -772,10 +801,19 @@ def _load_lane_names(ro: Log, subs: dict[str, Subject], lane_ids: Iterable[str])
         subs.update(ro.prioritized_asks())
 
 
-def _load_post_replies(ro: Log, subs: dict[str, Subject]) -> None:
-    refs = [s.ref for s in subs.values() if isinstance(s, Post) and s.ref]
-    if refs:
-        subs.update(ro.by_field("to", refs, ("Post",)))
+def _load_posts(ro: Log, subs: dict[str, Subject], abouts: Iterable[str]) -> None:
+    if ids := [a for a in abouts if a]:
+        subs.update(ro.by_field("about", ids, ("Post",)))
+        if refs := [s.ref for s in subs.values() if isinstance(s, Post) and s.ref]:
+            subs.update(ro.by_field("to", refs, ("Post",)))
+
+
+def _load_page_deps(ro: Log, subs: dict[str, Subject], pgs: Iterable[Subject]) -> None:
+    if not (loaded := [p for p in pgs if isinstance(p, pages.Page)]):
+        return
+    if targets := [x for p in loaded for x in (p.id.removeprefix("page-"), p.about) if x and x not in subs]:
+        subs.update(ro.by_ids(targets))
+    _load_posts(ro, subs, (x for p in loaded for x in (p.id, p.id.removeprefix("page-"), p.about)))
 
 
 def _load_spend(ro: Log, subs: dict[str, Subject], at: float) -> None:
@@ -794,24 +832,8 @@ def _load_spend(ro: Log, subs: dict[str, Subject], at: float) -> None:
     _walk_refs(ro, subs)
 
 
-def _resolve_replaced(ro: Log, sid: str) -> str:
-    if not (sid.startswith("dec-") or sid.startswith("page-dec-")):
-        return sid
-    prefix, did = ("page-", sid[5:]) if sid.startswith("page-dec-") else ("", sid)
-    if isinstance(ro.by_ids((did,)).get(did), Decision) or not (n := did[4:]).isdigit():
-        return sid
-    events = ro.events([int(n)])
-    if not events or events[0].kind != "decide":
-        return sid
-    if not isinstance(target := events[0].data.get("correct") or events[0].data.get("replaces"), str):
-        return sid
-    resolved = f"{prefix}{target}"
-    got = ro.by_ids((target, resolved))
-    return resolved if isinstance(got.get(target), Decision) and resolved in got else sid
-
-
 def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = False) -> dict[str, Any] | None:
-    sid = _resolve_replaced(ro, req_id)
+    sid = replaced(None, req_id, ro)
     subs: dict[str, Subject] = {}
     kw = {"isolated": True} if isolated else {}
     if sid == pages.COST:
@@ -868,9 +890,7 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = 
         subs.update(ro.by_field("about", t_ids, ("Run",)))
         r_ids = [x.id for x in subs.values() if isinstance(x, Run)]
         subs.update(ro.by_field("run", r_ids, ("Record", "Change")))
-        p_abouts = [x.id for x in subs.values() if isinstance(x, Ask | Decision)]
-        subs.update(ro.by_field("about", p_abouts, ("Post",)))
-        _load_post_replies(ro, subs)
+        _load_posts(ro, subs, (x.id for x in subs.values() if isinstance(x, Ask | Decision)))
         _walk_refs(ro, subs)
     elif isinstance(s, Ask):
         subs.update(ro.by_kind("Lane"))
@@ -880,9 +900,8 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = 
         subs.update(ro.by_field("about", (sid,), ("Page",)))
         d_ids = [x.id for x in subs.values() if isinstance(x, Decision) and x.ask == sid]
         t_ids = [x.id for x in subs.values() if isinstance(x, Task) and x.ask == sid]
-        subs.update(ro.by_field("about", [sid, *d_ids], ("Post",)))
         subs.update(ro.by_field("about", t_ids, ("Run",)))
-        _load_post_replies(ro, subs)
+        _load_posts(ro, subs, (sid, *d_ids))
         _walk_refs(ro, subs)
     elif isinstance(s, Task):
         subs.update(ro.open_subjects())
@@ -904,8 +923,7 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = 
     elif isinstance(s, Decision):
         subs.update(ro.open_subjects(("Undo",)))
         subs.update(ro.by_ids((spend.BUDGET,)))
-        subs.update(ro.by_field("about", (sid,), ("Post",)))
-        _load_post_replies(ro, subs)
+        _load_posts(ro, subs, (sid,))
         _walk_refs(ro, subs)
     return item_row(ro.state(subs, seq_n), req_id, at, ro, **kw)
 
@@ -1067,17 +1085,10 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
         for t in _collect_targets(payload)
         if not t.startswith("https://") and PAGE_REF_RE.fullmatch(pid := t if t.startswith("page-") else f"page-{t}") and pid not in subs
     ]
-    if not pids:
-        return
-    loaded = ro.by_ids(pids)
-    subs.update(loaded)
-    targets = [x for p in loaded.values() if isinstance(p, pages.Page) for x in (p.id.removeprefix("page-"), p.about) if x and x not in subs]
-    if targets:
-        subs.update(ro.by_ids(targets))
-    abouts = [x for p in loaded.values() if isinstance(p, pages.Page) for x in (p.id, p.id.removeprefix("page-"), p.about) if x]
-    if abouts:
-        subs.update(ro.by_field("about", abouts, ("Post",)))
-        _load_post_replies(ro, subs)
+    if pids:
+        loaded = ro.by_ids(pids)
+        subs.update(loaded)
+        _load_page_deps(ro, subs, loaded.values())
 
 
 def _page_content_bytes(
@@ -1280,13 +1291,9 @@ def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[
         subs: dict[str, Subject] = {}
         subs.update(ro.by_kind("Ask", "Lane"))
         subs.update(ro.open_subjects(("Decision", "Approval", "PastQueue", "Run", "Task", "Change")))
-        dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
-        if dec_ids:
-            subs.update(ro.by_field("about", dec_ids, ("Post",)))
-            _load_post_replies(ro, subs)
+        _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
         root = _drive_root(ro.state(subs, seq_n), drive_id)
-        tpages = [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]
-        if tpages:
+        if tpages := [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]:
             subs.update(ro.by_ids(tpages))
         return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert)
 
@@ -1301,20 +1308,14 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         subs.update(ro.runs_finished(spend.bounds(at, zone)[0]))
         if orig_runs := [d.run for d in subs.values() if isinstance(d, Decision) and not d.open and d.run and d.run not in subs]:
             subs.update(ro.by_ids(orig_runs))
-        dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
-        if dec_ids:
-            subs.update(ro.by_field("about", dec_ids, ("Post",)))
-            _load_post_replies(ro, subs)
+        _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
         root = _drive_root(ro.state(subs, seq_n), drive_id)
         open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open and not isinstance(s, Approval | PastQueue)]
         pids = [*(f"page-{d.id}" for d in open_decs), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
         if pids:
             loaded_p = ro.by_ids(pids)
             subs.update(loaded_p)
-            p_abouts = [x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about) if x]
-            if p_abouts:
-                subs.update(ro.by_field("about", p_abouts, ("Post",)))
-                _load_post_replies(ro, subs)
+            _load_posts(ro, subs, (x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about)))
         ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
         _load_ref_pages(ro, subs, ref_payload)
         archived = _load_archived_refs(ro, subs, ref_payload)
@@ -1322,22 +1323,26 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert, archived=archived)
 
 
-def _load_page_content(ro: Log, drive_id: str, page_id: str) -> tuple[bytes, str] | None:
+def _load_live_page(
+    ro: Log, page_id: str, *, with_refs: bool = False
+) -> tuple[pages.Page, State, Mapping[str, list[Post]], dict[str, tuple[str, Subject]]] | None:
     with ro.snapshot() as seq_n:
         subs = ro.by_ids((page_id,))
-        pg = subs.get(page_id)
-        if not isinstance(pg, pages.Page):
+        if not isinstance(pg := subs.get(page_id), pages.Page):
             return None
-        targets = [p for p in (pg.id.removeprefix("page-"), pg.about) if p and p not in subs]
-        if targets:
-            subs.update(ro.by_ids(targets))
-        subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
-        _load_post_replies(ro, subs)
-        _load_ref_pages(ro, subs, [pg.blocks, pg.head])
-        archived = _load_archived_refs(ro, subs, [pg.blocks, pg.head])
+        _load_page_deps(ro, subs, (pg,))
+        archived: dict[str, tuple[str, Subject]] = {}
+        if with_refs:
+            _load_ref_pages(ro, subs, [pg.blocks, pg.head])
+            archived = _load_archived_refs(ro, subs, [pg.blocks, pg.head])
         st = ro.state(subs, seq_n)
         posts = pages.posts_by(st)
-        return None if pages.withdrawn(st, pg, posts) else _page_content_bytes(st, pg, posts, archived=archived, drive_id=drive_id)
+        return None if pages.withdrawn(st, pg, posts) else (pg, st, posts, archived)
+
+
+def _load_page_content(ro: Log, drive_id: str, page_id: str) -> tuple[bytes, str] | None:
+    loaded = _load_live_page(ro, page_id, with_refs=True)
+    return None if loaded is None else _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id)
 
 
 def _load_lane_approval(
@@ -1353,8 +1358,7 @@ def _load_lane_approval(
         if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.lane != lane_id or ch.approval != approval_id or approval_id != f"{ch.id}@{ch.head[:7]}":
             return None
         subs.update(ro.by_kind("Ask"))
-        subs.update(ro.by_field("about", (approval_id,), ("Post",)))
-        _load_post_replies(ro, subs)
+        _load_posts(ro, subs, (approval_id,))
         st = ro.state(subs, seq_n)
         if not _in_drive_asks(st, ch.ask) or pages.rejected(st, app, pages.posts_by(st)):
             return None
@@ -1453,7 +1457,7 @@ def _load_page(
 def _load_project(
     ro: Log, seq_n: int, at: float, drive: str | None = None, about: str | None = None, *, isolated: bool = False
 ) -> dict[str, Any]:
-    about = _resolve_replaced(ro, about) if about else None
+    about = replaced(None, about, ro) if about else None
     bare = about.removeprefix("page-") if about else ""
     subs: dict[str, Subject] = {}
     _load_spend(ro, subs, at)
@@ -1467,20 +1471,7 @@ def _load_project(
     base = ro.state(subs, seq_n)
     all_posts, live_asks, works = pages.posts_by(base), list(base.live(Ask)), live_drives(base)
     homes, drive_rows = drives(base, live_asks, works)
-    if drive == "" or (drive and isinstance(base.subjects.get(drive), Ask)):
-        selected = drive
-    elif about and (aid := spend.ask_of(base, about) or spend.ask_of(base, bare)):
-        selected = spend.ask_drive(base, works, aid) or ""
-    elif about and isinstance(
-        ln := base.subjects.get(getattr(base.subjects.get(about), "about", None) or bare), Lane
-    ):
-        on_lane = {homes[a.id] for a in live_asks if a.lane == ln.id and homes[a.id]}
-        selected = next((r["id"] for r in drive_rows if r["id"] in on_lane), "")
-    elif about and (about in base.subjects or bare in base.subjects or about == pages.COST):
-        selected = ""
-    else:
-        waiting = {homes.get(d.ask or "") for d in base.live(Decision) if not pages.rejected(base, d, all_posts)}
-        selected = next((r["id"] for r in drive_rows if r["id"] and r["id"] in waiting), drive_rows[0]["id"])
+    selected = _selected_drive(base, drive, about, works, live_asks, homes, drive_rows, all_posts)
     asks = [a for a in live_asks if homes[a.id] == selected]
     asked = {a.id for a in asks}
     if asked:
@@ -1494,12 +1485,7 @@ def _load_project(
         for r in spend.spent(base, at, zone)
         if (isolated or run_home(base, works, r) == selected) and r.role != "judge"
     ]
-    lane_ids = (
-        {s.lane for s in (*asks, *tasks, *decs, *live_chgs) if s.lane}
-        | {p for a in asks for p in a.priorities}
-        | {lid for r in today if (lid := r.lane or spend.lane_of(base, r.id))}
-        | ({META} if not selected and META in subs else set())
-    )
+    lane_ids = _scope_lanes(base, asks, tasks, decs, live_chgs, today, selected)
     if not selected and lane_ids:
         subs.update(ro.by_field("lane", lane_ids, ("Task",)))
         tasks = [s for s in subs.values() if isinstance(s, Task) and (s.ask in asked or s.lane in lane_ids or (s.open and s.ask not in homes))]
@@ -1509,8 +1495,7 @@ def _load_project(
         subs.update(ro.latest_owner_run(lid, asked))
     if orig_runs := [d.run for d in decs if d.run and d.run not in subs]:
         subs.update(ro.by_ids(orig_runs))
-    subs.update(ro.by_field("about", asked | {d.id for d in decs}, ("Post",)))
-    _load_post_replies(ro, subs)
+    _load_posts(ro, subs, asked | {d.id for d in decs})
     if selected:
         subs.update(ro.by_field("about", ids | lane_ids, ("Page",)))
         subs.update(ro.by_ids(f"page-{i}" for i in ids | lane_ids))
@@ -1522,10 +1507,7 @@ def _load_project(
         if isinstance(p, pages.Page)
     ]
     subs.update(ro.by_ids(page_targets))
-    page_decs = [t for t in page_targets if isinstance(subs.get(t), Decision)]
-    if page_decs:
-        subs.update(ro.by_field("about", page_decs, ("Post",)))
-        _load_post_replies(ro, subs)
+    _load_posts(ro, subs, (t for t in page_targets if isinstance(subs.get(t), Decision)))
     run_ids = [s.id for s in subs.values() if isinstance(s, Run) and s.role != "judge"]
     if run_ids:
         subs.update(ro.by_field("run", run_ids, ("Record", "Change")))
@@ -1596,27 +1578,32 @@ class Web:
             db.execute(sql)
 
     def _is_inert(self, drive: str) -> bool:
-        if self._ro_store is not None and threading.current_thread() is self._thread:
-            return self._ro_store.inert(drive)
-        ro_store = DriveLog(self._db_path, readonly=True)
-        try:
+        with self._ro_drives() as ro_store:
             return ro_store.inert(drive)
-        finally:
-            ro_store.db.close()
 
-    def _dm(self, drive: str | None, *, read_only: bool = False) -> tuple[Daemon | None, bytes]:
+    def _dm(
+        self, drive: str | None, *, read_only: bool = False, ro_store: DriveLog | None = None
+    ) -> tuple[Daemon | None, bytes]:
         if not isinstance(self.daemon, Drives):
             return self.daemon, b""
         if not drive:
             return None, response(400, json.dumps({"error": "drive id is required"}).encode(), cache="no-store")
         if drive in self.daemon.daemons:
             return self.daemon.daemons[drive], b""
-        inert = self._is_inert(drive)
+        inert = ro_store.inert(drive) if ro_store is not None else self._is_inert(drive)
         if read_only and inert:
             return None, b""
         code = 409 if inert else 404
         msg = f"drive {drive} is inert" if code == 409 else f"unknown drive {drive}"
         return None, response(code, json.dumps({"error": msg}).encode(), cache="no-store")
+
+    def _ready_drive(self, drive_id: str, ro_store: DriveLog) -> tuple[Daemon | None, bytes]:
+        dm, err = self._dm(drive_id, read_only=True, ro_store=ro_store)
+        if err:
+            return None, err
+        if dm is not None and not dm.ready:
+            return None, _json(503, {"error": STARTING})
+        return dm, b""
 
     @contextmanager
     def _ro_drives(self) -> Iterator[DriveLog]:
@@ -1955,115 +1942,81 @@ class Web:
 
     def drives_api(self, path: str, qs: Mapping[str, list[str]], accept: str = "") -> bytes:
         assert isinstance(self.daemon, Drives)
-        no_store = lambda code, obj: response(code, json.dumps(obj).encode(), cache="no-store", headers=NOSNIFF)
         if path == "/api/drives":
             if not all(d.ready for d in self.daemon.daemons.values()):
-                return no_store(503, {"error": STARTING})
+                return _json(503, {"error": STARTING})
             with self._ro_drives() as ro_store:
                 archives = set(ro_store.archives())
                 ids = sorted((set(ro_store.drives()) | set(self.daemon.daemons)) - archives)
                 items = [_load_drive_summary(ro_store.of(did), did) for did in ids]
             items.sort(key=lambda d: (0 if d["waiting"] else 1 if d["running_count"] else 2, -d["waiting"], -d["running_count"], d["id"]))
-            body = SECRET.sub(r"\1…", json.dumps({"drives": items}, default=sorted)).encode()
-            return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
+            return _json(200, {"drives": items}, accept=accept, redact=True)
         parts = path[12:].split("/")
-        if len(parts) == 4 and parts[1] == "lanes" and parts[3] == "approval":
-            drive_id, lane_id, ids = unquote(parts[0]), unquote(parts[2]), qs.get("id", [])
-            pr_id = ids[0] if len(ids) == 1 else ""
-            if any(not v or "/" in v or "\x00" in v for v in (drive_id, lane_id)) or not pr_id or "\x00" in pr_id:
-                return no_store(404, {"error": "not_found"})
-            dm, err = self._dm(drive_id, read_only=True)
-            if err:
-                return err
-            if dm is not None and not dm.ready:
-                return no_store(503, {"error": STARTING})
+        if self._is_approval_path(path):
+            if (scope := self._approval_scope(path, qs)) is None:
+                return _json(404, {"error": "not_found"})
+            drive_id, lane_id, pr_id = scope
             with self._ro_drives() as ro_store:
+                dm, err = self._ready_drive(drive_id, ro_store)
+                if err:
+                    return err
                 writable = dm is not None and not ro_store.inert(drive_id) and not ro_store.paused(drive_id)
                 found = _load_lane_approval(ro_store.of(drive_id), drive_id, lane_id, pr_id, writable=writable)
-            if found is None:
-                return no_store(404, {"error": "not_found"})
-            body = SECRET.sub(r"\1…", json.dumps(found, default=sorted)).encode()
-            return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
+            return _json(404, {"error": "not_found"}) if found is None else _json(200, found, accept=accept, redact=True)
         if len(parts) == 3 and parts[1] == "citations":
             drive_id, target = unquote(parts[0]), unquote(parts[2])
             if any(not v or "/" in v or "\x00" in v for v in (drive_id, target)):
-                return no_store(404, {"error": "not_found"})
-            dm, err = self._dm(drive_id, read_only=True)
-            if err:
-                return err
-            if dm is not None and not dm.ready:
-                return no_store(503, {"error": STARTING})
-            with self._reader(drive_id) as ro:
-                found = ro.archived_citations((target,)).get(target)
+                return _json(404, {"error": "not_found"})
+            with self._ro_drives() as ro_store:
+                _, err = self._ready_drive(drive_id, ro_store)
+                if err:
+                    return err
+                found = ro_store.of(drive_id).archived_citations((target,)).get(target)
             if found is None or not isinstance(found[1], Ruling | Record):
-                return no_store(404, {"error": "not_found"})
+                return _json(404, {"error": "not_found"})
             return response(200, _render_citation_html(target, found[0], found[1]), "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
         if len(parts) == 4 and parts[1] == "pages":
             drive_id, page_id, sha = unquote(parts[0]), unquote(parts[2]), parts[3]
             if any(not v or "/" in v or "\x00" in v for v in (drive_id, page_id)) or not SHA256_RE.fullmatch(sha):
-                return no_store(404, {"error": "not_found"})
-            dm, err = self._dm(drive_id, read_only=True)
+                return _json(404, {"error": "not_found"})
+            with self._ro_drives() as ro_store:
+                _, err = self._ready_drive(drive_id, ro_store)
+                if err:
+                    return err
+                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id)
+            if loaded is None or loaded[1] != sha:
+                return _json(404, {"error": "not_found"})
+            return response(200, loaded[0], "application/json", accept, cache="private, max-age=31536000, immutable", headers=NOSNIFF)
+        if len(parts) != 1 or not (drive_id := unquote(parts[0])) or "/" in drive_id or "\x00" in drive_id:
+            return _json(404, {"error": "not_found"})
+        with self._ro_drives() as ro_store:
+            _, err = self._ready_drive(drive_id, ro_store)
             if err:
                 return err
-            if dm is not None and not dm.ready:
-                return no_store(503, {"error": STARTING})
-            with self._reader(drive_id) as ro:
-                loaded = _load_page_content(ro, drive_id, page_id)
-            if loaded is None or loaded[1] != sha:
-                return no_store(404, {"error": "not_found"})
-            return response(200, loaded[0], "application/json", accept, cache="private, max-age=31536000, immutable", headers=NOSNIFF)
-        if len(parts) != 1 or not parts[0]:
-            return no_store(404, {"error": "not_found"})
-        drive_id = unquote(parts[0])
-        if not drive_id or "/" in drive_id or "\x00" in drive_id:
-            return no_store(404, {"error": "not_found"})
-        dm, err = self._dm(drive_id, read_only=True)
-        if err:
-            return err
-        if dm is not None and not dm.ready:
-            return no_store(503, {"error": STARTING})
-        with self._ro_drives() as ro_store:
-            inert = ro_store.inert(drive_id)
-            detail = _load_drive_detail(ro_store.of(drive_id), drive_id, self.daemon.now(), inert=inert)
-        body = SECRET.sub(r"\1…", json.dumps(detail, default=sorted)).encode()
-        return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
+            detail = _load_drive_detail(ro_store.of(drive_id), drive_id, self.daemon.now(), inert=ro_store.inert(drive_id))
+        return _json(200, detail, accept=accept, redact=True)
 
     def page_html_api(self, path: str, qdrive: str | None, accept: str = "") -> bytes:
         assert isinstance(self.daemon, Drives)
-        no_store = lambda code, obj: response(code, json.dumps(obj).encode(), cache="no-store", headers=NOSNIFF)
         page_id = unquote(path[11:])
         if not PAGE_REF_RE.fullmatch(page_id):
-            return no_store(404, {"error": "not_found"})
+            return _json(404, {"error": "not_found"})
         with self._ro_drives() as ro_store:
             if qdrive is not None:
-                dm, err = self._dm(qdrive, read_only=True)
+                _, err = self._ready_drive(qdrive, ro_store)
                 if err:
                     return err
-                if dm is not None and not dm.ready:
-                    return no_store(503, {"error": STARTING})
                 drive_id = qdrive
             else:
                 rows = ro_store.db.execute("select drive from subjects where id = ? and kind = 'Page'", (page_id,)).fetchall()
                 if len(rows) != 1:
-                    return no_store(404, {"error": "not_found"})
+                    return _json(404, {"error": "not_found"})
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
-                    return no_store(503, {"error": STARTING})
-            ro = ro_store.of(drive_id)
-            with ro.snapshot() as seq_n:
-                subs = ro.by_ids((page_id,))
-                pg = subs.get(page_id)
-                if not isinstance(pg, pages.Page):
-                    return no_store(404, {"error": "not_found"})
-                targets = [p for p in (pg.id.removeprefix("page-"), pg.about) if p and p not in subs]
-                if targets:
-                    subs.update(ro.by_ids(targets))
-                subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
-                _load_post_replies(ro, subs)
-                st = ro.state(subs, seq_n)
-                if pages.withdrawn(st, pg, pages.posts_by(st)):
-                    return no_store(404, {"error": "not_found"})
-                body = _render_page_html(pg)
+                    return _json(503, {"error": STARTING})
+            if (loaded := _load_live_page(ro_store.of(drive_id), page_id)) is None:
+                return _json(404, {"error": "not_found"})
+            body = _render_page_html(loaded[0])
         return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
 
     def _resolve_remote_worker(
@@ -2108,12 +2061,19 @@ class Web:
             return owned_drive, auth_run, None
 
     @staticmethod
+    def _is_approval_path(path: str) -> bool:
+        return (
+            path.startswith("/api/drives/")
+            and len(parts := path[12:].split("/")) == 4
+            and parts[1] == "lanes"
+            and parts[3] == "approval"
+        )
+
+    @staticmethod
     def _approval_scope(path: str, qs: Mapping[str, list[str]]) -> tuple[str, str, str] | None:
-        if not path.startswith("/api/drives/"):
+        if not Web._is_approval_path(path):
             return None
         parts = path[12:].split("/")
-        if len(parts) != 4 or parts[1] != "lanes" or parts[3] != "approval":
-            return None
         drive_id, lane_id, ids = unquote(parts[0]), unquote(parts[2]), qs.get("id", [])
         pr_id = ids[0] if len(ids) == 1 else ""
         if any(not v or "/" in v or "\x00" in v for v in (drive_id, lane_id)) or not pr_id or "\x00" in pr_id:
@@ -2130,7 +2090,7 @@ class Web:
             qs, signed = parse_qs(query, keep_blank_values=True), secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             qdrive, same = qs.get("drive", [None])[0], bool(host := headers.get("host")) and headers.get("origin", "").partition("://")[2] == host
             is_tx = path.startswith("/api/run/") and path.endswith("/transcript")
-            is_app_post = method == "POST" and self.multi and path.startswith("/api/drives/") and len(path[12:].split("/")) == 4 and path[12:].split("/")[1] == "lanes" and path[12:].split("/")[3] == "approval"
+            is_app_post = method == "POST" and self.multi and self._is_approval_path(path)
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps")) or is_tx
             who = None if local or worker or not self.owner else await self._whois(writer)
             denied = not local and not worker and not (isinstance(p := (who or {}).get("UserProfile"), Mapping) and p.get("LoginName") == self.owner)
@@ -2217,7 +2177,7 @@ class Web:
             elif is_app_post:
                 raw_body = await reader.readexactly(int(headers.get("content-length", "0")))
                 if (scope := self._approval_scope(path, qs)) is None:
-                    reply = response(404, json.dumps({"error": "not_found"}).encode(), cache="no-store", headers=NOSNIFF)
+                    reply = _json(404, {"error": "not_found"})
                 else:
                     _, reply = await self._on_writer(self.approve_api(*scope, raw_body, same and signed))
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
@@ -2227,53 +2187,32 @@ class Web:
                     node = name.partition(".")[0] if isinstance(n := (who or {}).get("Node"), Mapping) and isinstance(name := n.get("Name"), str) else None
                     if self.multi:
                         dr, auth_run, why = self._resolve_remote_worker(node, body, qdrive)
-                        if why is not None or auth_run is None or dr is None:
-                            reply = response(403, json.dumps({"refused": why or "no open remote run"}).encode(), cache="no-store")
-                        else:
-                            dm, err = self._dm(dr)
-                            if err or dm is None:
-                                reply = err
-                            elif path == "/box":
-                                if dm._is_paused():
-                                    reply = response(403, json.dumps({"refused": f"drive {dr} is paused"}).encode(), cache="no-store")
-                                else:
-                                    cur = asyncio.get_running_loop()
-                                    out_w = writer if self._writer_loop in (None, cur) else _BridgeWriter(writer, cur)
-                                    return await self._on_writer(dm.box(out_w, auth_run, body, local=False))
-                            elif body.get("kind") in ("show", "spend", "log"):
-                                data = {**(body.get("data") or {}), "run": auth_run.id}
-                                with self._reader(dr) as ro:
-                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=dr, prof=config.settings())
-                                reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
-                            else:
-                                data = {**(body.get("data") or {}), "run": auth_run.id}
-                                ans = await self._on_writer(dm.respond({**body, "data": data}, local=False))
-                                reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                     else:
                         dr = body.get("drive") or qdrive
+                        with self._reader(dr) as ro, ro.snapshot():
+                            live = [s for s in ro.open_subjects(("Run",)).values() if isinstance(s, Run) and node and s.workspace == node and hosts.host(s) == "remote"]
+                        auth_run, why = (live[0], None) if len(live) == 1 else (None, f"no open remote run for {node or 'peer'}")
+                    if why is not None or auth_run is None or (self.multi and dr is None):
+                        reply = response(403, json.dumps({"refused": why or "no open remote run"}).encode(), cache="no-store")
+                    else:
                         dm, err = self._dm(dr)
                         if err or dm is None:
                             reply = err
-                        else:
-                            with self._reader(dr) as ro, ro.snapshot():
-                                runs = [s for s in ro.open_subjects(("Run",)).values() if isinstance(s, Run)]
-                            live = [r for r in runs if node and r.workspace == node and hosts.host(r) == "remote"]
-                            if len(live) != 1:
-                                err_b = {"refused": f"no open remote run for {node or 'peer'}"}
-                                reply = response(403, json.dumps(err_b).encode(), cache="no-store")
-                            elif path == "/box":
+                        elif path == "/box":
+                            if dm._is_paused():
+                                reply = response(403, json.dumps({"refused": f"drive {dr} is paused"}).encode(), cache="no-store")
+                            else:
                                 cur = asyncio.get_running_loop()
                                 out_w = writer if self._writer_loop in (None, cur) else _BridgeWriter(writer, cur)
-                                return await self._on_writer(dm.box(out_w, live[0], body, local=False))
-                            elif body.get("kind") in ("show", "spend", "log"):
-                                data = {**(body.get("data") or {}), "run": live[0].id}
+                                return await self._on_writer(dm.box(out_w, auth_run, body, local=False))
+                        else:
+                            data = {**(body.get("data") or {}), "run": auth_run.id}
+                            if body.get("kind") in ("show", "spend", "log"):
                                 with self._reader(dr) as ro:
-                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=None, prof=config.settings())
-                                reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
+                                    ans = read_db(ro.db, body["kind"], body.get("subject", ""), data, now=self.daemon.now(), local=False, drive=dr if self.multi else None, prof=config.settings())
                             else:
-                                data = {**(body.get("data") or {}), "run": live[0].id}
                                 ans = await self._on_writer(dm.respond({**body, "data": data}, local=False))
-                                reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
+                            reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                 else:
                     dr = body.get("drive") or qdrive
                     dm, err = self._dm(dr)
@@ -2282,7 +2221,7 @@ class Web:
                     else:
                         _, reply = await self._on_writer(self.act(body, same and signed, *((dm,) if self.multi else ())))
             elif self.multi:
-                _, reply = served_board(path, self.token, headers.get("accept-encoding", "")) if method == "GET" else (404, response(404, json.dumps({"error": "not_found"}).encode(), cache="no-store", headers=NOSNIFF))
+                _, reply = served_board(path, self.token, headers.get("accept-encoding", "")) if method == "GET" else (404, _json(404, {"error": "not_found"}))
             else:
                 _, reply = served(path, self.token, headers.get("accept-encoding", ""))
             writer.write(reply)
@@ -2292,103 +2231,74 @@ class Web:
         finally:
             writer.close()
 
-    async def answer_api(self, raw: bytes, allowed: bool) -> tuple[int, bytes]:
-        def out(code: int, payload: Mapping[str, Any]) -> tuple[int, bytes]:
-            return code, response(code, json.dumps(payload).encode(), cache="no-store", headers=NOSNIFF)
-
+    def _parse_write_api(
+        self, raw: bytes, allowed: bool, fields: tuple[str, ...], drive_id: str | None = None
+    ) -> tuple[dict[str, Any] | None, Daemon | None, tuple[int, bytes] | None]:
         if not allowed:
-            return out(403, {"error": FORBIDDEN})
+            return None, None, (403, _json(403, {"error": FORBIDDEN}))
         try:
             body = json.loads(raw)
         except json.JSONDecodeError:
-            return out(400, {"error": "invalid json"})
-        if not isinstance(body, dict) or (extra := sorted(set(body) - ANSWER_FIELDS)):
-            return out(400, {"error": f"unexpected fields: {', '.join(extra)}" if isinstance(body, dict) else "invalid body"})
-        if bad := next((k for k in ("drive", "id", "option_id", "revision", "request_id") if not (isinstance(v := body.get(k), str) and v.strip())), None):
-            return out(400, {"error": f"{bad} is required"})
-        dm, err = self._dm(body["drive"])
+            return None, None, (400, _json(400, {"error": "invalid json"}))
+        if not isinstance(body, dict) or (extra := sorted(set(body) - set(fields))):
+            return None, None, (400, _json(400, {"error": f"unexpected fields: {', '.join(extra)}" if isinstance(body, dict) else "invalid body"}))
+        if bad := next((k for k in fields if not (isinstance(v := body.get(k), str) and v.strip())), None):
+            return None, None, (400, _json(400, {"error": f"{bad} is required"}))
+        if drive_id is not None and body["action"] != "approve":
+            return None, None, (400, _json(400, {"error": "action must be approve"}))
+        dr = body["drive"] if drive_id is None else drive_id
+        dm, err = self._dm(dr)
         if err or dm is None:
-            return (409 if self.multi and self._is_inert(body["drive"]) else 404), err
+            return None, None, (int(err.split(b" ", 2)[1]) if err else 404, err)
         if dm._is_paused():
-            return out(409, {"error": f"drive {dm.drive} is paused"})
+            return None, None, (409, _json(409, {"error": f"drive {dm.drive} is paused"}))
         dm.flush(skip="github.delivery")
         dm.drain()
+        return body, dm, None
+
+    async def answer_api(self, raw: bytes, allowed: bool) -> tuple[int, bytes]:
+        body, dm, fail = self._parse_write_api(raw, allowed, ANSWER_FIELDS)
+        if fail is not None or body is None or dm is None:
+            return fail or (400, _json(400, {"error": "invalid body"}))
         dec_id, opt_id, rev, req_id = body["id"], body["option_id"], body["revision"], body["request_id"]
         dec = dm.state.subjects.get(dec_id)
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
             ok = (sub_p, dp.get("option_id"), dp.get("revision")) == (dec_id, opt_id, rev) and isinstance(dec, Decision) and dec.answer_seq == seq_p and dec.answer is not None
-            return out(200, {"saved": True, "private": True, "receipt": seq_p, "option_id": opt_id, "label": dec.answer}) if ok else out(409, {"error": "request_id already used for a different answer"})
+            return (200, _json(200, {"saved": True, "private": True, "receipt": seq_p, "option_id": opt_id, "label": dec.answer})) if ok else (409, _json(409, {"error": "request_id already used for a different answer"}))
         if isinstance(dec, Approval | PastQueue):
-            return out(400, {"error": "approvals require the head-bound approval path"})
+            return 400, _json(400, {"error": "approvals require the head-bound approval path"})
         if not isinstance(dec, Decision) or not dec.open or pages.rejected(dm.state, dec) or decision_revision(dec) != rev:
-            return out(409, {"error": STALE})
+            return 409, _json(409, {"error": STALE})
         if (label := {o["id"]: o["label"] for o in decision_options(dec)}.get(opt_id)) is None:
-            return out(409, {"error": f"unknown option_id {opt_id}"})
+            return 409, _json(409, {"error": f"unknown option_id {opt_id}"})
         committed = dm.submit("decision.answered", dec_id, {"answer": label, "source": "web", "option_id": opt_id, "revision": rev, "request_id": req_id})[dec_id]
         if committed.answer is None or committed.answer_seq is None:
-            return out(409, {"error": STALE})
-        return out(200, {"saved": True, "private": True, "receipt": committed.answer_seq, "option_id": opt_id, "label": committed.answer})
+            return 409, _json(409, {"error": STALE})
+        return 200, _json(200, {"saved": True, "private": True, "receipt": committed.answer_seq, "option_id": opt_id, "label": committed.answer})
 
     async def approve_api(
         self, drive_id: str, lane_id: str, approval_id: str, raw: bytes, allowed: bool
     ) -> tuple[int, bytes]:
-        def out(code: int, payload: Mapping[str, Any]) -> tuple[int, bytes]:
-            return code, response(code, json.dumps(payload).encode(), cache="no-store", headers=NOSNIFF)
-
-        if not allowed:
-            return out(403, {"error": FORBIDDEN})
-        try:
-            body = json.loads(raw)
-        except json.JSONDecodeError:
-            return out(400, {"error": "invalid json"})
-        if not isinstance(body, dict) or (extra := sorted(set(body) - APPROVE_FIELDS)):
-            return out(400, {"error": f"unexpected fields: {', '.join(extra)}" if isinstance(body, dict) else "invalid body"})
-        if bad := next((k for k in ("action", "head", "request_id") if not (isinstance(v := body.get(k), str) and v.strip())), None):
-            return out(400, {"error": f"{bad} is required"})
-        if body["action"] != "approve":
-            return out(400, {"error": "action must be approve"})
-        dm, err = self._dm(drive_id)
-        if err or dm is None:
-            return (409 if self.multi and self._is_inert(drive_id) else 404), err
-        if dm._is_paused():
-            return out(409, {"error": f"drive {drive_id} is paused"})
-        dm.flush(skip="github.delivery")
-        dm.drain()
+        body, dm, fail = self._parse_write_api(raw, allowed, APPROVE_FIELDS, drive_id)
+        if fail is not None or body is None or dm is None:
+            return fail or (400, _json(400, {"error": "invalid body"}))
         head, req_id = body["head"], body["request_id"]
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
             cur = dm.state.subjects.get(approval_id)
             ok = (sub_p, dp.get("answer"), dp.get("head"), dp.get("lane")) == (approval_id, APPROVE, head, lane_id) and isinstance(cur, Approval) and cur.answer_seq == seq_p and cur.answer == APPROVE
-            return out(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur)) if ok else out(409, {"error": "request_id already used for a different approval"})
+            return (200, _json(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur))) if ok else (409, _json(409, {"error": "request_id already used for a different approval"}))
         app, ln = dm.state.subjects.get(approval_id), dm.state.subjects.get(lane_id)
         ch = dm.state.subjects.get(app.change) if isinstance(app, Approval) else None
-        if (
-            not isinstance(app, Approval)
-            or not isinstance(ln, Lane)
-            or not isinstance(ch, Change)
-            or ch.lane != lane_id
-            or not _in_drive_asks(dm.state, ch.ask)
-            or not ch.open
-            or ch.status != "open"
-            or pages.rejected(dm.state, app)
-        ):
-            return out(404, {"error": "not_found"})
-        if (
-            not app.open
-            or ch.approval != approval_id
-            or approval_id != f"{ch.id}@{ch.head[:7]}"
-            or ch.head != head
-            or ch.read != head
-            or ln.stopped is not None
-            or ln.paused is not None
-            or stopped_msg(dm.state.subjects, approval_id)
-        ):
-            return out(409, {"error": STALE})
+        if not isinstance(app, Approval) or not isinstance(ln, Lane) or not isinstance(ch, Change) or ch.lane != lane_id or not _in_drive_asks(dm.state, ch.ask) or not ch.open or ch.status != "open" or pages.rejected(dm.state, app):
+            return 404, _json(404, {"error": "not_found"})
+        if not app.open or ch.head != head or not _approval_eligible(dm.state, ch, app, writable=True):
+            return 409, _json(409, {"error": STALE})
         committed = dm.submit("decision.answered", approval_id, {"answer": APPROVE, "source": "web", "head": head, "request_id": req_id, "lane": lane_id})[approval_id]
         if committed.answer != APPROVE or committed.answer_seq is None:
-            return out(409, {"error": STALE})
-        return out(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
+            return 409, _json(409, {"error": STALE})
+        return 200, _json(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
 
     async def act(self, body: Mapping[str, Any], allowed: bool, daemon: Daemon | None = None) -> tuple[int, bytes]:
         dm = daemon or self.daemon
@@ -2507,12 +2417,12 @@ def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
 
 def served_board(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
     if (spec := BOARD_ASSETS.get(path)) is None:
-        return 404, response(404, json.dumps({"error": "not_found"}).encode(), cache="no-store", headers=NOSNIFF)
+        return 404, _json(404, {"error": "not_found"})
     name, ctype = spec
     root = BOARD.resolve()
     file = (root / name).resolve()
     if file.parent != root or not file.is_file():
-        return 404, response(404, json.dumps({"error": "not_found"}).encode(), cache="no-store", headers=NOSNIFF)
+        return 404, _json(404, {"error": "not_found"})
     raw = file.read_bytes()
     is_html = name == "index.html"
     body = raw.replace(TOKEN, token.encode()) if is_html else raw
