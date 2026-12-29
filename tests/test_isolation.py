@@ -6284,7 +6284,11 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         ask_b = f"ask-{db.state.seq}"
         foreign_p = pages.Page(id="page-foreign", wait=None, about=ask_b, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign secret body."},))
         shared_b = pages.Page(id="page-shared", wait=None, about=ask_b, lane="lane-b", title="Shared B", at=103.0, blocks=({"kind": "text", "text": "Beta shared body."},))
-        _persist_subjects(store, "drive-b", foreign_p, shared_b)
+        store.db.execute("drop trigger if exists one_drive")
+        try:
+            _persist_subjects(store, "drive-b", foreign_p, shared_b)
+        finally:
+            store.db.executescript(log.DRIVES_SCHEMA)
         db.state = store.load("drive-b")
 
         arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Archived rule text.", scope="shell", source="ask-0", at=50.0)

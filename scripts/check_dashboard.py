@@ -5682,16 +5682,20 @@ class _ScopedLiveHarness:
             db.submit("decide", a2, {"doc": choice_doc | {"title": "Second drive choice?"}})
             d2 = f"dec-{db.state.seq}"
             self.d2_id = d2
-            # Duplicate page IDs across drive-1 and drive-2 prove ?drive= disambiguates collisions on card click.
+            # Duplicate page IDs across drive-1 and drive-2 (simulated bypassing one_drive) prove ?drive= disambiguates collisions on card click.
             d2_pages = [ccu_pages.Page(id=f"page-{d2}", wait=None, about=d2, lane="lane-2", title="Drive 2 Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Second drive page body."},))]
-            if len(self.dec_ids) > 15:
-                d2_pages.append(ccu_pages.Page(id=f"page-{self.dec_ids[15]}", wait=None, about=a2, lane="lane-2", title="Drive 2 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 2 colliding d15 body."},)))
-                st1_dup = da.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=a1, lane="lane-1", title="Drive 1 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 1 colliding dec-3 body."},)))
-                self.store.of("drive-1").persist(da.state, st1_dup, {})
-                da.state = st1_dup
-            st2 = db.state.put(*d2_pages)
-            self.store.of("drive-2").persist(db.state, st2, {})
-            db.state = st2
+            self.store.db.execute("drop trigger if exists one_drive")
+            try:
+                if len(self.dec_ids) > 15:
+                    d2_pages.append(ccu_pages.Page(id=f"page-{self.dec_ids[15]}", wait=None, about=a2, lane="lane-2", title="Drive 2 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 2 colliding d15 body."},)))
+                    st1_dup = da.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=a1, lane="lane-1", title="Drive 1 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 1 colliding dec-3 body."},)))
+                    self.store.of("drive-1").persist(da.state, st1_dup, {})
+                    da.state = st1_dup
+                st2 = db.state.put(*d2_pages)
+                self.store.of("drive-2").persist(db.state, st2, {})
+                db.state = st2
+            finally:
+                self.store.db.executescript(ccu_log.DRIVES_SCHEMA)
 
             self._orig = (ccu_web._load_drive_detail_at, ccu_web._load_page, ccu_web._page_content_bytes, ccu_web.COALESCE)
             def _det(*a, **kw):
