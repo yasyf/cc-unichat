@@ -277,7 +277,6 @@ test("withdrawn and answered card pages keep reason/answer first plus full origi
     card_blocks: cardBlocks,
     page_blocks: pageBlocks,
     links: { "page-1": "/api/pages/page-1?drive=drive%3Aa", "page-foreign": null },
-    live_decision_href: "/#/drives/drive%3Aa/decisions/dec-77",
   };
 
   for (const [kind, extra, cls, wantLine] of [
@@ -287,7 +286,6 @@ test("withdrawn and answered card pages keep reason/answer first plus full origi
     const parsed = readStandalonePage(fakeDoc(JSON.stringify({ ...base, ...extra })));
     expect(parsed.found).toBe(true);
     if (!parsed.found || !parsed.page) throw new Error(`expected parsed ${kind} page`);
-    expect(parsed.page.live_decision_href).toBeUndefined();
     expect(parsed.page.card_blocks?.length).toBe(3);
     expect(parsed.page.page_blocks.length).toBe(2);
 

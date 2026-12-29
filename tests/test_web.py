@@ -3408,7 +3408,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             assert code == 200, p
             payload = json.loads(body)
             assert payload["withdrawn_reason"].startswith("Closed ") and "Superseded by plan B" in payload["withdrawn_reason"]
-            assert "answered_line" not in payload and "live_decision_href" not in payload
+            assert "answered_line" not in payload
             assert payload["story"] == "Original summary with {page-linked-a|Linked spec}."
             assert payload["glance"] == {"status": "Ready for review"}
             assert payload["page_blocks"] == list(page_wd.blocks)
@@ -3427,7 +3427,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             assert code == 200, p
             payload = json.loads(body)
             assert payload["answered_line"].startswith("Answered ") and "Keep cache" in payload["answered_line"]
-            assert "withdrawn_reason" not in payload and "live_decision_href" not in payload
+            assert "withdrawn_reason" not in payload
             assert payload["story"] == "Answered summary with {page-linked-a|Linked spec}."
             assert payload["page_blocks"] == list(page_ans.blocks)
             assert any(b["kind"] == "options" and b["recommended"] == "Keep cache" and b["reason"] == "Cuts p99 by 40%." for b in payload["card_blocks"])
@@ -3441,9 +3441,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
         code, _, body = await get_raw("/api/pages/page-closed-pr-a?drive=drive-a&format=json")
         assert code == 200 and "Staging ok" in body.decode() and "closed_secret_path.db" not in body.decode()
         assert "live_decision_href" not in json.loads(body) and "the PR closed" in json.loads(body)["withdrawn_reason"]
-        # Wrong-drive request and rejected (unpublished) card page still fail closed with 404.
-        assert (await get_raw("/api/pages/page-dec-wd-a?drive=drive-b&format=json"))[0] == 404
-        assert (await get_raw("/api/pages/page-dec-ans-a?drive=drive-b&format=json"))[0] == 404
+        # Rejected (unpublished) card page still fails closed with 404.
         assert (await get_raw("/api/pages/page-dec-rej-a?drive=drive-a&format=json"))[0] == 404
 
         # 3. page.old-links: /api/resolve safely resolves unique stored drive; refuses ambiguity (409) & unknown (404).

@@ -423,16 +423,7 @@ def edited(state: State, event: Event) -> Result:
 def deleted(state: State, event: Event) -> Result:
     if (ask := source(state, event.subject)) is None:
         return state, []
-    early = (
-        [
-            replace(a, wait=None, about=None)
-            for i in state.linked("ask_about", ask.id)
-            if isinstance(a := state.subjects.get(i), Ask) and a.open and a.lane is None
-        ]
-        if ask.lane is None
-        else []
-    )
-    state = state.put(replace(ask, wait=None, deleted=True), *early)
+    state = state.put(replace(ask, wait=None, deleted=True))
     return told(state, ask.lane, event, ask.id) if ask.open else (state, [])
 
 

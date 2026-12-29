@@ -716,7 +716,7 @@ export function StandalonePageApp({ page, error = null, search }: { page: Linked
   const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
   const answeredLine = nonEmptyText(page?.answered_line);
   const doc = React.useMemo(() => (page ? toCcPageDoc(page, { standalone: true }) : null), [page]);
-  const liveDecisionHref = withdrawnReason || answeredLine ? null : resolveLiveDecisionHref(page?.live_decision_href);
+  const liveDecisionHref = resolveLiveDecisionHref(page?.live_decision_href);
   const driveId = readDriveFromSearch(search);
   return (
     <main id="standalone-page" className="standalone-page mx-auto flex w-full max-w-[56rem] flex-col gap-3 px-3 py-4 sm:px-5 sm:py-6" data-readonly-page="true" data-page-id={page?.id || undefined}>

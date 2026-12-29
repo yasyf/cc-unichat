@@ -684,7 +684,7 @@ def _page_content_bytes(
         **({"withdrawn_reason": withdrawn_reason} if withdrawn_reason else {}),
         **({"answered_line": answered_line} if answered_line else {}),
     }
-    live_href = _live_decision_href(state, pg, posts, drive_id) if standalone and not inert and not closed_card else None
+    live_href = _live_decision_href(state, pg, posts, drive_id) if standalone and not inert else None
     pg_title = pg.title or (title(dec_sub.doc) or dec_sub.title if isinstance(dec_sub, Decision) else "") or pg.id
     meta_top = {"id": pg.id, "title": pg_title} | ({"live_decision_href": live_href} if live_href else {})
     payload = (meta_top | body) if standalone else body

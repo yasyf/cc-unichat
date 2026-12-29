@@ -253,34 +253,3 @@ def test_his_reply_under_another_sessions_card_is_left_to_that_session() -> None
     effects = story(kind, subject, **data)
     assert f"ask-{story.state.seq}" not in story.state.subjects
     assert Effect("react", {"ref": frame["link"], "emoji": "eyes"}) not in effects
-
-
-def test_early_thread_reply_preserves_order_on_busy_and_stopped_lanes() -> None:
-    # Busy non-resident lane: root + early reply share one side run in order, and reopen in order if unanswered.
-    story = routed()
-    said(story, "1800000000.000200", text="second topic")
-    root = f"ask-{story.state.seq}"
-    e_reply = said(story, "1800000000.000250", thread="1800000000.000200", text="early detail")
-    reply = f"ask-{story.state.seq}"
-    assert "judge" not in story.kinds(e_reply) and story.state[reply].about == root
-    placed = story("judge.answered", root, question="route", lane="lane-launch", channel="C1")
-    starts = [e for e in placed if e.kind == "run.start"]
-    assert len(starts) == 1 and starts[0].data["role"] == "side"
-    want = [int(root.split("-")[1]), int(reply.split("-")[1])]
-    assert starts[0].data["events"] == want and story.state[reply].about is None
-    assert story.state[story.state["lane-launch"].run].inbox[-2:] == tuple(want)
-    story("run.ended", starts[0].data["run"], outcome="ok")
-    assert story.state["lane-launch"].pending[-2:] == tuple(want) and story.state[reply].front is None
-
-    # Stopped lane: fallback carries both root and early reply in order to surviving lane.
-    stopped = routed()
-    stopped("lane.stopped", "lane-launch", why="done")
-    said(stopped, "1800000000.000300", text="after stop")
-    s_root = f"ask-{stopped.state.seq}"
-    said(stopped, "1800000000.000350", thread="1800000000.000300", text="early after stop")
-    s_reply = f"ask-{stopped.state.seq}"
-    fb = stopped("judge.answered", s_root, question="route", lane="lane-launch", channel="C1")
-    fb_starts = [e for e in fb if e.kind == "run.start"]
-    assert len(fb_starts) == 1 and fb_starts[0].data["lane"] == "lane-main"
-    assert fb_starts[0].data["events"] == [int(s_root.split("-")[1]), int(s_reply.split("-")[1])]
-    assert (stopped.state[s_root].lane, stopped.state[s_reply].lane) == ("lane-main", "lane-main")
