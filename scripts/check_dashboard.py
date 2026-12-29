@@ -5593,7 +5593,7 @@ class _ScopedLiveHarness:
         import asyncio
         from dataclasses import replace as dc_replace
         from cc_unichat import log as ccu_log, pages as ccu_pages, web as ccu_web
-        from cc_unichat.changes import APPROVE, Approval, Change
+        from cc_unichat.changes import APPROVE, HOLD, Approval, Change, offer
         from cc_unichat.daemon import Drives
         from cc_unichat.model import OWNER, Decision, Effect, Post, Ruling, Run, State, Task, Wait, until
 
@@ -5606,6 +5606,7 @@ class _ScopedLiveHarness:
         self.app_ids: list[str] = []
         self._writers: set = set()
         h1, h2 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3"
+        self.heads = (h1, h2)
         choice_doc = {
             "title": "Synthetic rollout choice?",
             "blocks": [{
@@ -5621,16 +5622,20 @@ class _ScopedLiveHarness:
 
         async def _setup() -> None:
             async def noop(id: str, effect: Effect, state: State):
-                return "effect.done", id, {}
+                return None
 
             self.store = ccu_log.DriveLog(root / "drives.db")
-            self.drives = Drives(self.store, {"publish": noop, "react": noop}, now=lambda: self.now_t[0])
+            self.drives = Drives(
+                self.store,
+                dict.fromkeys(("publish", "react", "enqueue", "withdraw", "change.read", "run.start"), noop),
+                now=lambda: self.now_t[0],
+            )
             da, db = self.drives.open("drive-1"), self.drives.open("drive-2")
             self.da, self.db = da, db
             da.ready = db.ready = True
             da.submit("owner.said", "web/d1", {"text": "Alpha drive"})
             a1 = f"ask-{da.state.seq}"
-            self.a1_id = a1
+            self.a1 = self.a1_id = a1
             da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
             da.submit("task", a1, {"brief": "Run synthetic worker"})
             da.submit("run.started", f"run-{da.state.seq}", {"host": "local", "stream": ""})
@@ -5668,17 +5673,22 @@ class _ScopedLiveHarness:
                 wd_dec = Decision(id="dec-withdrawn", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn?"})
                 wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=self.now_t[0], returned=("withdrawn",))
                 wd_pg = ccu_pages.Page(id="page-withdrawn", wait=None, about="dec-withdrawn", lane="lane-1", post="post-wd", title="Withdrawn page", at=self.now_t[0], blocks=({"kind": "text", "text": "WITHDRAWN_SECRET_BODY"},))
-                r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
-                r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
-                r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
-                r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
-                r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 3600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
+                r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
+                r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 3600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
                 app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
                 self.app_ids = [app1, app2]
-                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", staging="Verified on staging copy\n0 errors", stored=("private/unrelated_migration.db",), checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
-                ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
-                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", staging="", stored=("private/omit_migration.db",), checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
-                ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
+                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, ready=True, graded=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", staging="Verified on staging copy\n0 errors", stored=("private/unrelated_migration.db",), checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
+                ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc=offer(ch1))
+                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, ready=True, graded=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", staging="", stored=("private/omit_migration.db",), checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
+                ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc=offer(ch2))
+                dec_runs = (
+                    (dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"))
+                    if len(self.dec_ids) > 16
+                    else ()
+                )
                 r_job = Run(id="run-job-busy", wait=Wait(deadline=wall_now + 3600.0), role="job", about="task-job-busy", lane="lane-1", host="local")
                 t_job_busy = Task(id="task-job-busy", wait=until("run-job-busy"), ask=a1, lane="lane-1", role="job", brief="Active job worker")
                 t_job_slot = Task(id="task-job-slot", wait=until("run-job-busy"), ask=a1, lane="lane-1", role="job", brief="Queued job waiting for slot", needs={"limits": {"jobs": 1}})
@@ -5688,7 +5698,7 @@ class _ScopedLiveHarness:
                 dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn rollout"}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
                 post_closed_wd = Post(id="post-closed-wd", wait=None, about="dec-closed-wd", channel="C1", ref="C1/999", doc={"title": "Withdrawn rollout"}, at=self.now_t[0] - 1200.0)
                 page_closed_wd = ccu_pages.Page(id="page-dec-closed-wd", wait=None, about="dec-closed-wd", lane="lane-1", title="Withdrawn rollout", at=self.now_t[0] - 1200.0, head={"summary": "CLOSED_WD_SECRET_STORY", "glance": {"status": "CLOSED_WD_SECRET_GLANCE"}}, blocks=({"kind": "text", "text": "CLOSED_WD_SECRET_BODY"},))
-                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd)
+                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, *dec_runs, ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
             db.submit("owner.said", "web/d2", {"text": "Beta drive"})
@@ -5760,6 +5770,21 @@ class _ScopedLiveHarness:
             self.now_t[0] += 1.0
             self.da.submit(kind, subject, data)
             return self.da.state.seq
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def drain_da(self) -> None:
+        async def _do() -> None:
+            self.da.drain()
+        self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def subject_of(self, sid: str):
+        async def _do():
+            return self.da.state.subjects.get(sid)
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def event_count(self, kind: str, subject: str) -> int:
+        async def _do() -> int:
+            return sum(1 for e in self.store.of("drive-1").events(after=0) if e.kind == kind and e.subject == subject)
         return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
 
     def answer_seq_of(self, sid: str) -> int | None:
@@ -6300,6 +6325,213 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 h.close()
 
 
+def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) -> None:
+    """Real Chromium + real scoped web.Web proof for page.undo parity and page.shortcuts 9-option 1 & 9."""
+    import tempfile
+    from cc_unichat import reduce as ccu_reduce
+
+    assert ccu_reduce.UNDO_WINDOW == 600.0, f"UNDO_WINDOW must stay 600.0, got {ccu_reduce.UNDO_WINDOW}"
+    nine_doc = {
+        "title": "Nine-option shortcut card?",
+        "blocks": [{
+            "kind": "options",
+            "options": [{"label": f"Choice {i}"} for i in range(1, 10)],
+        }],
+    }
+    for label, vp, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        with tempfile.TemporaryDirectory(prefix=f"scoped-undo-{label}-") as tmp:
+            h = _ScopedLiveHarness(Path(tmp), num_decisions=2, with_receipts=True)
+            try:
+                d0, d1 = h.dec_ids
+                app1 = h.app_ids[0]
+                h1 = h.heads[0]
+                ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    page = ctx.new_page()
+                    errors: list[str] = []
+                    page.on("pageerror", lambda e: errors.append(str(e)))
+
+                    def press(loc) -> None:
+                        loc.tap() if is_mobile else loc.click()
+
+                    # 1. Two cards: answer first, reload with second card waiting, undo first.
+                    page.goto(f"{h.origin}/", wait_until="load")
+                    page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
+                    press(page.locator(".option-btn", has_text="Stage shadow"))
+                    page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
+                    page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
+                    page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(d0).answer == "Stage shadow"
+
+                    page.reload(wait_until="load")
+                    page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
+                    page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
+                    undo_btn = page.locator(".decision-undo-btn:not(:disabled)")
+                    undo_btn.wait_for(state="visible", timeout=10000)
+                    if screenshots_dir is not None:
+                        page.screenshot(path=str(screenshots_dir / f"scoped-undo-reload-{label}.png"), full_page=True)
+                    press(undo_btn)
+                    page.locator(".option-btn", has_text="Stage shadow").wait_for(state="visible", timeout=10000)
+                    page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
+                    assert h.subject_of(d0).open and h.answer_seq_of(d0) is None
+
+                    # 2. Untouched 10-min expiry via controlled clock: still undoable at +599s, expired at +600s.
+                    t0 = h.now_t[0]
+                    press(page.locator(".option-btn", has_text="Cut over now"))
+                    page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
+                    d0_seq = h.answer_seq_of(d0)
+                    assert d0_seq is not None and h.subject_of(f"undo-{d0}").wait.deadline == t0 + 600.0
+                    h.now_t[0] = t0 + 599.0
+                    page.reload(wait_until="load")
+                    page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+
+                    h.now_t[0] = t0 + 600.0
+                    h.drain_da()
+                    page.reload(wait_until="load")
+                    page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
+                    assert page.locator("#decision-content .decision-undo-btn").count() == 0
+                    tok = page.locator('meta[name="ccu-token"]').get_attribute("content") or ""
+                    exp_res = ctx.request.post(
+                        f"{h.origin}/act",
+                        headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
+                        data=json.dumps({"drive": "drive-1", "action": f"undo:{d0}", "answer_seq": d0_seq}),
+                    )
+                    assert exp_res.status == 409 and "ten minutes" in exp_res.text().lower(), (exp_res.status, exp_res.text())
+                    assert not h.subject_of(d0).open
+
+                    # 3. PR Hold Undo, PR Merge Undo, and completed external merge refusal (never pretend to reverse).
+                    app_url = f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}"
+                    page.goto(app_url, wait_until="load")
+                    page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                    press(page.locator(".approval-hold"))
+                    page.locator(".approval-receipt[data-action='hold']").wait_for(state="visible", timeout=10000)
+                    assert "Held head" in page.locator(".approval-receipt").inner_text()
+                    assert h.subject_of(app1).answer == "Hold" and h.subject_of("acme/synth#7").approved is None
+                    app_undo = page.locator(".approval-undo-btn:not(:disabled)")
+                    app_undo.wait_for(state="visible", timeout=10000)
+                    if screenshots_dir is not None:
+                        page.screenshot(path=str(screenshots_dir / f"scoped-approval-hold-undo-{label}.png"), full_page=True)
+                    press(app_undo)
+                    page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(app1).open and h.subject_of("acme/synth#7").tap is None
+
+                    press(page.locator(".approval-approve"))
+                    page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
+                    assert "Approved head" in page.locator(".approval-receipt").inner_text()
+                    assert h.subject_of(app1).answer == "Merge" and h.subject_of("acme/synth#7").approved == h1
+                    app_undo.wait_for(state="visible", timeout=10000)
+                    if screenshots_dir is not None:
+                        page.screenshot(path=str(screenshots_dir / f"scoped-approval-merge-undo-{label}.png"), full_page=True)
+                    press(app_undo)
+                    page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(app1).open and h.subject_of("acme/synth#7").approved is None
+
+                    # External merge completes -> Undo button disappears and server refuses Undo with 409.
+                    press(page.locator(".approval-approve"))
+                    page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
+                    app1_seq = h.answer_seq_of(app1)
+                    assert app1_seq is not None
+                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} app1 undo notify")
+                    h.submit_da(
+                        "github",
+                        "acme/synth",
+                        {"guid": f"g-ext-merge-{label}", "event": "pull_request", "action": "closed", "state": "merged", "numbers": [7], "head": h1, "base": "main", "branch": "feat/shadow"},
+                    )
+                    ch_after = h.subject_of("acme/synth#7")
+                    assert ch_after.status == "merged" and not ch_after.open
+                    page.locator(".approval-undo-btn").wait_for(state="hidden", timeout=10000)
+                    ext_res = ctx.request.post(
+                        f"{h.origin}/act",
+                        headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
+                        data=json.dumps({"drive": "drive-1", "action": f"undo:{app1}", "answer_seq": app1_seq}),
+                    )
+                    assert ext_res.status == 409 and not h.subject_of(app1).open and h.subject_of("acme/synth#7").status == "merged"
+
+                    # 4. Lost answer and Undo responses AFTER real commit show saved state without repeat save on retry.
+                    page.goto(f"{h.origin}/#/drives/drive-1", wait_until="load")
+                    page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
+                    dropped = {"answer": False, "undo": False, "block_stream": False}
+                    seen_answer_reqs: list[str] = []
+
+                    def drop_after_real_commit(route) -> None:
+                        req = route.request
+                        p = urlsplit(req.url).path
+                        if dropped["block_stream"] and p == "/stream":
+                            route.abort("failed")
+                            return
+                        if req.method == "POST" and p == "/api/answers":
+                            body_obj = json.loads(req.post_data or "{}")
+                            if body_obj.get("id") == d1:
+                                seen_answer_reqs.append(str(body_obj.get("request_id") or ""))
+                                if not dropped["answer"]:
+                                    dropped["answer"] = True
+                                    real = route.fetch()
+                                    assert real.status == 200
+                                    route.abort("failed")
+                                    return
+                        if req.method == "POST" and p == "/act" and f'"undo:{d1}"' in (req.post_data or "") and not dropped["undo"]:
+                            dropped["undo"] = True
+                            real = route.fetch()
+                            assert real.status == 200
+                            route.abort("failed")
+                            return
+                        route.continue_()
+
+                    page.route("**/*", drop_after_real_commit)
+                    try:
+                        dropped["block_stream"] = True
+                        h.drop_streams()
+                        press(page.locator(".option-btn", has_text="Stage shadow"))
+                        page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=10000)
+                        assert h.event_count("decision.answered", d1) == 1 and h.subject_of(d1).answer == "Stage shadow"
+                        d1_seq = h.answer_seq_of(d1)
+                        assert d1_seq is not None
+
+                        press(page.get_by_role("button", name="Retry same answer"))
+                        rec1 = page.locator(f".decision-receipt[data-decision-id='{d1}']")
+                        rec1.wait_for(state="visible", timeout=10000)
+                        assert f"receipt #{d1_seq}" in rec1.inner_text() and "Stage shadow" in rec1.inner_text()
+                        assert len(seen_answer_reqs) == 2 and seen_answer_reqs[0] == seen_answer_reqs[1]
+                        assert h.event_count("decision.answered", d1) == 1, "Retry must not repeat-save"
+
+                        press(page.locator(".decision-undo-btn:not(:disabled)"))
+                        page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=10000)
+                        assert h.event_count("decision.undone", d1) == 1 and h.subject_of(d1).open
+
+                        press(page.locator(".decision-undo-btn:not(:disabled)"))
+                        page.locator(".option-btn", has_text="Stage shadow").wait_for(state="visible", timeout=10000)
+                        assert h.event_count("decision.undone", d1) == 1, "Undo retry must not repeat-save"
+                        assert h.subject_of(d1).open
+                    finally:
+                        dropped["block_stream"] = False
+                        page.unroute("**/*", drop_after_real_commit)
+
+                    # 5. page.shortcuts: real nine-option card saves Choice 1 on '1' and Choice 9 on '9'.
+                    d9_seq_ev = h.submit_da("decide", h.a1, {"doc": nine_doc})
+                    d9 = f"dec-{d9_seq_ev}"
+                    page.reload(wait_until="load")
+                    press(page.locator(f".waiting-item[data-decision-id='{d9}']"))
+                    page.locator(".decision-title", has_text="Nine-option shortcut card?").wait_for(state="visible", timeout=10000)
+                    assert page.locator("#decision-content .option-btn").count() == 9
+                    page.keyboard.press("1")
+                    rec9 = page.locator(f".decision-receipt[data-decision-id='{d9}']")
+                    rec9.wait_for(state="visible", timeout=10000)
+                    assert "Choice 1" in rec9.inner_text() and h.subject_of(d9).answer == "Choice 1"
+                    page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+                    page.keyboard.press("u")
+                    page.locator(".option-btn", has_text="Choice 9").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(d9).open
+                    page.keyboard.press("9")
+                    rec9.wait_for(state="visible", timeout=10000)
+                    assert "Choice 9" in rec9.inner_text() and h.subject_of(d9).answer == "Choice 9"
+                    assert not errors, errors
+                finally:
+                    ctx.close()
+            finally:
+                h.close()
+
+
 def _run_scoped_handler_timing(browser, screenshots_dir: Path | None) -> None:
     """Separate cold/warm measurement coverage against real scoped web.Web (25 open decisions)."""
     import tempfile
@@ -6418,6 +6650,7 @@ def main() -> int:
                 _run_undelivered_alerts_flow(browser, origin, store, args.screenshots_dir)
                 if args.scoped_proof:
                     _run_scoped_handler_proof(browser, args.screenshots_dir)
+                    _run_scoped_undo_and_shortcuts_proof(browser, args.screenshots_dir)
                     _run_scoped_handler_timing(browser, args.screenshots_dir)
                 if args.timing:
                     store.reset()

@@ -33,6 +33,7 @@ type BoardRoute =
 interface ApprovalViewState {
   loading: boolean; status: number | null; data: ApprovalDetail | null;
   notice: string | null; hasToken: boolean; driveId: string; deliveredAt?: number | null;
+  undoUntil?: number | null; serverNow?: number | null;
 }
 interface LinkedPageViewState {
   driveId: string; pageId: string; loading: boolean; status: number | null;
@@ -51,7 +52,7 @@ interface BoardState {
   selectedDecisionId: string | null; retainedAnswer: RetainedAnswer | null; inFlight: InFlightAction | null;
   pendingRetry: PendingRetry | null; notice: DecisionNotice | null; approval: ApprovalViewState | null;
   linkedPage: LinkedPageViewState | null; resolvedLink: ResolvedLinkViewState | null; focusedItem: FocusedItem | null;
-  focusTitleSeq: number; scrollReceiptSeq: number;
+  focusTitleSeq: number; scrollReceiptSeq: number; clockOffsetSec: number;
 }
 
 interface InternalRefs {
@@ -166,8 +167,7 @@ const sameOptions = (a: unknown, b: unknown): boolean => {
   return l.length === r.length && l.every((o, i) => o.id === r[i].id && o.label === r[i].label);
 };
 
-function pickRecentUndoablePast(past: readonly PastDecision[]): PastDecision | null {
-  const nowSec = Date.now() / 1000;
+function pickRecentUndoablePast(past: readonly PastDecision[], nowSec = Date.now() / 1000): PastDecision | null {
   let best: PastDecision | null = null;
   for (const p of past) {
     if (p.id && p.answer && isPositiveInt(p.answer_seq) && typeof p.undo_until === "number" && nowSec < p.undo_until && (!best || p.answer_seq >= (best.answer_seq ?? 0))) best = p;
@@ -266,7 +266,7 @@ export function useBoard() {
       route, drives: [], drivesLoading: true, drivesError: null,
       selectedDriveId: null, driveData: null, driveLoading: false, driveError: null,
       selectedDecisionId: null, retainedAnswer: null, inFlight: null, pendingRetry: null, notice: null,
-      approval: null, linkedPage: null, resolvedLink: null, focusedItem: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
+      approval: null, linkedPage: null, resolvedLink: null, focusedItem: null, focusTitleSeq: 0, scrollReceiptSeq: 0, clockOffsetSec: 0,
     };
     let initRowOrder: string[] = [];
     let initBoot: BootState | null = boot;
@@ -283,10 +283,13 @@ export function useBoard() {
         ...(typeof d.state === "string" ? { state: d.state } : {}),
         ...(typeof d.active === "boolean" ? { active: d.active } : {}),
       });
+      const serverNow = isPositiveSec(d.server_now) ? d.server_now : null;
+      const clockOffsetSec = serverNow !== null ? serverNow - Date.now() / 1000 : 0;
+      const nowSec = serverNow ?? Date.now() / 1000;
       const wanted = boot.decisionId && ordered.some((x) => x.id === boot.decisionId) ? boot.decisionId : null;
       const nextId = wanted ?? (ordered.length > 0 ? pickOldestKnownDecisionId(ordered) : null);
-      const recent = nextId ? null : pickRecentUndoablePast(past);
-      const retained: RetainedAnswer | null = !nextId && recent && isPositiveInt(recent.answer_seq) ? {
+      const recent = wanted ? null : pickRecentUndoablePast(past, nowSec);
+      const retained: RetainedAnswer | null = recent && isPositiveInt(recent.answer_seq) ? {
         drive: driveId, id: recent.id, decision: { id: recent.id, title: recent.title },
         title: recent.title, label: recent.answer, option_id: null, answer_seq: recent.answer_seq,
         undo_until: recent.undo_until, delivered_at: recent.delivered_at ?? null,
@@ -294,9 +297,9 @@ export function useBoard() {
       initRowOrder = ordered.map((x) => x.id);
       initState = {
         ...initState, route: { kind: "drive", driveId, decisionId: wanted }, drives: nextDrives, drivesLoading: false,
-        selectedDriveId: driveId,
+        selectedDriveId: driveId, clockOffsetSec,
         driveData: { ...(d as unknown as BoardDriveData), id: nonEmptyText(d.id) || driveId, decisions: ordered, past_decisions: past },
-        selectedDecisionId: nextId ?? retained?.id ?? null, retainedAnswer: retained,
+        selectedDecisionId: retained?.id ?? nextId ?? null, retainedAnswer: retained,
       };
       const pos = typeof d.position === "number" && Number.isInteger(d.position) && d.position >= 0 ? d.position : null;
       initBooted = { driveId, pos };
@@ -438,8 +441,13 @@ export function useBoard() {
       if (!rt.mounted || rt.stream !== source || s.route.kind !== "approval" || !res.ok || !isRecord(res.data)) return;
       const delivery = isRecord(res.data.approval_delivery) ? res.data.approval_delivery : null;
       const row = delivery && isRecord(delivery[approvalId]) ? delivery[approvalId] : null;
-      if (row && isPositiveSec(row.delivered_at) && s.approval && s.approval.deliveredAt !== row.delivered_at) {
-        patch({ approval: { ...s.approval, deliveredAt: row.delivered_at } });
+      const serverNow = isPositiveSec(res.data.server_now) ? res.data.server_now : null;
+      if (s.approval) {
+        const nextDelivered = row && isPositiveSec(row.delivered_at) ? row.delivered_at : s.approval.deliveredAt ?? null;
+        const nextUndo = row ? (isPositiveSec(row.undo_until) ? row.undo_until : null) : null;
+        if (nextDelivered !== (s.approval.deliveredAt ?? null) || nextUndo !== s.approval.undoUntil || serverNow !== (s.approval.serverNow ?? null)) {
+          patch({ approval: { ...s.approval, deliveredAt: nextDelivered, undoUntil: nextUndo, serverNow } });
+        }
       }
     };
 
@@ -456,9 +464,11 @@ export function useBoard() {
         if (!isRecord(msg)) return;
         const delivery = isRecord(msg.view) && isRecord(msg.view.approval_delivery) ? msg.view.approval_delivery : null;
         const row = delivery && isRecord(delivery[approvalId]) ? delivery[approvalId] : null;
-        if (row && isPositiveSec(row.delivered_at)) {
-          if (s.approval && s.approval.deliveredAt !== row.delivered_at) {
-            patch({ approval: { ...s.approval, deliveredAt: row.delivered_at } });
+        if (row && s.approval) {
+          const nextDelivered = isPositiveSec(row.delivered_at) ? row.delivered_at : s.approval.deliveredAt ?? null;
+          const nextUndo = "undo_until" in row ? (isPositiveSec(row.undo_until) ? row.undo_until : null) : s.approval.undoUntil;
+          if (nextDelivered !== (s.approval.deliveredAt ?? null) || nextUndo !== s.approval.undoUntil) {
+            patch({ approval: { ...s.approval, deliveredAt: nextDelivered, undoUntil: nextUndo } });
           }
           return;
         }
@@ -547,8 +557,11 @@ export function useBoard() {
         return;
       }
 
+      const serverNow = isPositiveSec(data.server_now) ? data.server_now : null;
+      const clockOffsetSec = serverNow !== null ? serverNow - Date.now() / 1000 : s.clockOffsetSec;
+      const nowSec = serverNow ?? (Date.now() / 1000 + clockOffsetSec);
       const next: Partial<BoardState> = {
-        driveLoading: false, driveError: null, drives: nextDrives, driveData: nextDriveData,
+        driveLoading: false, driveError: null, drives: nextDrives, driveData: nextDriveData, clockOffsetSec,
         ...(!preserveNotice && !fromStream ? { pendingRetry: null, notice: null } : {}),
       };
 
@@ -556,6 +569,7 @@ export function useBoard() {
         const reopened = ordered.find((d) => d.id === retained.id) ?? null;
         if (reopened) {
           next.retainedAnswer = null; next.selectedDecisionId = reopened.id;
+          if (s.notice?.kind === "error") next.notice = null;
         } else {
           const pm = hasPast ? pastDecisions.find((p) => p.id === retained.id) ?? null : null;
           const nextRet: RetainedAnswer = pm
@@ -564,7 +578,7 @@ export function useBoard() {
           const unchanged =
             nextRet.title === retained.title && nextRet.label === retained.label &&
             nextRet.answer_seq === retained.answer_seq && nextRet.undo_until === retained.undo_until &&
-            nextRet.delivered_at === retained.delivered_at && canUndoRetained(nextRet) === canUndoRetained(retained);
+            nextRet.delivered_at === retained.delivered_at && canUndoRetained(nextRet, nowSec) === canUndoRetained(retained, nowSec);
           next.retainedAnswer = unchanged ? retained : nextRet;
           next.selectedDecisionId = retained.id;
           if (!("notice" in next) && isPositiveSec(nextRet.delivered_at) && s.notice?.kind === "saved" && s.notice.receipt === nextRet.answer_seq) {
@@ -581,22 +595,27 @@ export function useBoard() {
           next.notice = { kind: "updated", text: "This decision updated on refresh — review the latest choices before answering." };
         }
       } else {
+        const retrySaved = s.pendingRetry ? pastDecisions.find((p) => p.id === s.pendingRetry!.payload.id && isPositiveInt(p.answer_seq)) ?? null : null;
         const nextId = ordered.length > 0 ? pickOldestKnownDecisionId(ordered) : null;
-        const recent = nextId ? null : pickRecentUndoablePast(pastDecisions);
-        if (nextId) {
-          next.selectedDecisionId = nextId;
-        } else if (recent && isPositiveInt(recent.answer_seq)) {
+        const recent = retrySaved ?? ((!fromStream || !nextId) ? pickRecentUndoablePast(pastDecisions, nowSec) : null);
+        if (recent && isPositiveInt(recent.answer_seq)) {
           next.retainedAnswer = {
             drive: driveId, id: recent.id, decision: { id: recent.id, title: recent.title },
             title: recent.title, label: recent.answer, option_id: null, answer_seq: recent.answer_seq,
             undo_until: recent.undo_until, delivered_at: recent.delivered_at ?? null,
           };
           next.selectedDecisionId = recent.id;
+          if (retrySaved) {
+            next.pendingRetry = null;
+            next.notice = { kind: "saved", text: `Saved privately for “${recent.title || recent.id}” — “${recent.answer}” (receipt #${recent.answer_seq})`, receipt: recent.answer_seq };
+          }
+        } else if (nextId) {
+          next.selectedDecisionId = nextId;
         } else {
           next.selectedDecisionId = null;
         }
         if (fromStream) {
-          if (s.pendingRetry && s.pendingRetry.payload.id !== next.selectedDecisionId) {
+          if (!retrySaved && s.pendingRetry && s.pendingRetry.payload.id !== next.selectedDecisionId) {
             next.pendingRetry = null;
             if (s.notice?.kind === "error") next.notice = null;
           }
@@ -788,7 +807,7 @@ export function useBoard() {
       closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch();
       rt.drivesListSeq += 1; rt.driveFetchSeq += 1; rt.approvalRoute = { drive, lane, id };
       const driveId = safeDecode(drive);
-      patch({ approval: { loading: true, status: null, data: null, notice: initialNotice, hasToken: Boolean(readCcuToken()), driveId, deliveredAt: null } });
+      patch({ approval: { loading: true, status: null, data: null, notice: initialNotice, hasToken: Boolean(readCcuToken()), driveId, deliveredAt: null, undoUntil: undefined, serverNow: null } });
 
       let result: { ok: boolean; status: number; data: ApprovalDetail | null };
       try { result = await fetchJson<ApprovalDetail>(approvalUrl(drive, lane, id)); } catch { result = { ok: false, status: 0, data: null }; }
@@ -802,6 +821,8 @@ export function useBoard() {
           hasToken: Boolean(readCcuToken()),
           driveId,
           deliveredAt: null,
+          undoUntil: undefined,
+          serverNow: null,
         },
       });
     };
@@ -814,9 +835,33 @@ export function useBoard() {
       const res = await postJson(approvalUrl(ar.drive, ar.lane, ar.id), payload);
       finishSubmit(flight);
       const confirmed = payload.action === "hold" ? res?.data?.held === true && res?.data?.approved !== true : res?.data?.approved === true && res?.data?.held !== true;
-      if (rt.mounted && res && res.status === 200 && confirmed && res.data?.action === payload.action && res.data?.waiting_for_run === true) {
+      if (rt.mounted && res && res.status === 200 && confirmed && res.data?.action === payload.action) {
         const receipt = isPositiveInt(res.data.receipt) ? res.data.receipt : null;
         connectApprovalStream(safeDecode(ar.drive), safeDecode(ar.id), receipt);
+      }
+      return res ? { status: res.status, data: res.data } : { status: 0, data: null };
+    };
+
+    const undoApproval = async (answerSeq: number): Promise<ApproveResult> => {
+      const ar = rt.approvalRoute;
+      if (!ar || !readCcuToken() || s.inFlight) return { status: 403, data: null };
+      const driveId = safeDecode(ar.drive), approvalId = safeDecode(ar.id);
+      const flight: InFlightAction = { kind: "undo", drive: driveId, id: approvalId, answer_seq: answerSeq };
+      patch({ inFlight: flight });
+      const res = await postJson("/act", { drive: driveId, action: `undo:${approvalId}`, answer_seq: answerSeq });
+      finishSubmit(flight);
+      if (!rt.mounted || rt.approvalRoute !== ar) return res ? { status: res.status, data: res.data } : { status: 0, data: null };
+      if (res && res.status === 200 && isPositiveInt(res.data?.seq)) {
+        await loadApproval(ar.drive, ar.lane, ar.id, "Undid — choose again.");
+        return { status: res.status, data: res.data };
+      }
+      if (res && res.status === 409) {
+        const d = isRecord(res.data) ? res.data : {};
+        if ("answer" in d && d.answer === null) {
+          await loadApproval(ar.drive, ar.lane, ar.id, "Already reopened — choose again.");
+          return { status: res.status, data: res.data };
+        }
+        if (s.approval) patch({ approval: { ...s.approval, undoUntil: null } });
       }
       return res ? { status: res.status, data: res.data } : { status: 0, data: null };
     };
@@ -1012,7 +1057,7 @@ export function useBoard() {
         void ensurePageContent(getRetained()?.decision ?? getSelected());
       },
       actions: {
-        selectDrive: (driveId: string) => selectDrive(driveId), undoAnswer, postApproval, reloadApproval, openLinkedPage,
+        selectDrive: (driveId: string) => selectDrive(driveId), undoAnswer, postApproval, undoApproval, reloadApproval, openLinkedPage,
         dismissFocusedItem: () => { patch({ focusedItem: null }); },
         retryLinkedPage: () => { if (s.route.kind === "page") void loadLinkedPage(s.route.drive, s.route.pageId); },
         retryResolvedLink: () => { if (s.route.kind === "resolve") void loadResolvedLink(s.route.targetKind, s.route.targetId); },
@@ -1101,6 +1146,7 @@ export function useBoard() {
   return {
     ...snap,
     ...ctrl.actions,
+    nowSec: Date.now() / 1000 + snap.clockOffsetSec,
     retainedAnswer: scopedRetained,
     pendingRetry: snap.pendingRetry?.payload.drive === snap.selectedDriveId ? snap.pendingRetry : null,
     waitingDecisions: snap.driveData?.decisions ?? [],

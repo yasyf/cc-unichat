@@ -52,17 +52,19 @@ export interface DriveContextProps {
   onRefreshDrive?: () => void;
 }
 export interface ApprovalDetail {
-  drive_id?: OptStr; lane_title?: OptStr;
+  drive_id?: OptStr; lane_title?: OptStr; approval?: OptStr;
   id: string; title: string; head: string; checks: string; actions?: readonly string[] | null;
   change_detail?: ChangeDetail | null; links?: LinkMap | null;
 }
 export type ApprovalAction = "approve" | "hold";
 export interface ApproveRequest { action: ApprovalAction; head: string; request_id: string; }
-export interface ApproveResult { status: number; data?: { approved?: boolean; held?: boolean; action?: string; request_id?: string; head?: string; receipt?: number | null; waiting_for_run?: boolean; delivered?: boolean } | null; }
+export interface ApproveResult { status: number; data?: { approved?: boolean; held?: boolean; action?: string; request_id?: string; head?: string; receipt?: number | null; waiting_for_run?: boolean; delivered?: boolean; error?: string; seq?: number | null; answer?: string | null } | null; }
 export interface ApprovalViewProps {
   driveId: string; approval: ApprovalDetail | null | undefined;
   loading?: boolean; errorStatus?: number | null; notice?: OptStr; authorized?: boolean; delivered?: boolean;
+  undoUntil?: number | null; nowSec?: number;
   onApprove?: (payload: ApproveRequest) => Promise<ApproveResult>;
+  onUndo?: (answerSeq: number) => Promise<ApproveResult>;
   onStale?: (notice: string) => void;
 }
 
@@ -442,12 +444,14 @@ export function DecisionBlockers({ decision }: { decision: { blocking?: unknown;
   );
 }
 
-export function ApprovalView({ driveId, approval, loading = false, errorStatus = null, notice = null, authorized, delivered = false, onApprove, onStale }: ApprovalViewProps) {
+export function ApprovalView({ driveId, approval, loading = false, errorStatus = null, notice = null, authorized, delivered = false, undoUntil, nowSec, onApprove, onUndo, onStale }: ApprovalViewProps) {
   const approvalId = approval?.id ?? "", head = approval?.head ?? "";
   const [phase, setPhase] = React.useState<"idle" | "submitting" | "retry" | "done">("idle");
   const [pendingAction, setPendingAction] = React.useState<ApprovalAction | null>(null);
   const [receipt, setReceipt] = React.useState<{ action: ApprovalAction | null; seq: number | null; delivery: "none" | "waiting" | "delivered" }>({ action: null, seq: null, delivery: "none" });
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
+  const [undoing, setUndoing] = React.useState(false);
+  const [undoErr, setUndoErr] = React.useState<string | null>(null);
   const reqRef = React.useRef<{ head: string; action: ApprovalAction | null; id: string }>({ head: "", action: null, id: "" }), headRef = React.useRef(head), prevIdRef = React.useRef(approvalId);
   headRef.current = head;
 
@@ -458,6 +462,8 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
     setPhase("idle");
     setPendingAction(null);
     setReceipt({ action: null, seq: null, delivery: "none" });
+    setUndoing(false);
+    setUndoErr(null);
     setStatusMsg((prev) => (samePr && (prev === STALE_NOTICE || prev === STALE_HOLD_NOTICE) ? prev : null));
   }, [approvalId, head]);
 
@@ -516,9 +522,24 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
   const isHoldReceipt = receipt.action === "hold";
   const isDelivered = showReceipt && (delivered || receipt.delivery === "delivered");
   const attrDelivered = !showReceipt ? undefined : isDelivered ? "true" : receipt.delivery === "waiting" ? "false" : undefined;
+  const effNow = nowSec ?? Date.now() / 1000;
+  const canUndoApproval = showReceipt && isAuthorized && Boolean(onUndo) && isPositiveInt(receipt.seq) && (undoUntil === undefined || (isPositiveSec(undoUntil) && effNow < undoUntil));
+  const handleUndo = async () => {
+    if (!onUndo || !isPositiveInt(receipt.seq) || undoing) return;
+    setUndoing(true);
+    setUndoErr(null);
+    let res: ApproveResult;
+    try { res = await onUndo(receipt.seq); } catch { res = { status: 0, data: null }; }
+    setUndoing(false);
+    if (res.status === 200 || (res.status === 409 && res.data && "answer" in res.data && res.data.answer === null)) return;
+    const err = nonEmptyText(res.data?.error);
+    if (res.status === 409) setUndoErr(err ? `Could not undo (${err}).` : "Undo is no longer available.");
+    else if (res.status === 401 || res.status === 403) setUndoErr("Undo was not authorized; state unchanged.");
+    else setUndoErr("Could not confirm undo. Try again or refresh.");
+  };
   const receiptCls = isHoldReceipt
-    ? "muted-state approval-receipt m-0 w-full rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-sm font-medium text-[var(--warn-fg)]"
-    : "muted-state approval-receipt m-0 w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100";
+    ? "muted-state approval-receipt m-0 flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-sm font-medium text-[var(--warn-fg)]"
+    : "muted-state approval-receipt m-0 flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100";
   return (
     <Card className="decision-card gap-4 p-5 shadow-xs">
       <div className="flex min-w-0 flex-col items-start gap-3">
@@ -542,7 +563,20 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
             {canHold && <Button type="button" variant="outline" className="option-btn approval-hold min-h-12 flex-1 justify-center text-[0.9375rem] font-semibold" disabled={phase === "submitting"} onClick={() => void handleAction("hold")}>{phase === "retry" && pendingAction === "hold" ? "Retry hold" : "Hold"}</Button>}
           </div>
         )}
-        <p className={showReceipt ? receiptCls : "muted-state m-0 text-sm text-muted-foreground"} role={isAuthorized ? "status" : undefined} data-action={showReceipt ? receipt.action ?? undefined : undefined} data-delivered={attrDelivered}>{isDelivered ? `${isHoldReceipt ? "Held" : "Approved"} head ${head.slice(0, 12)}. Delivered to run.${receipt.seq ? ` (receipt #${receipt.seq})` : ""}` : (statusMsg ?? fallbackMsg)}</p>
+        <div className={showReceipt ? receiptCls : "muted-state m-0 text-sm text-muted-foreground"} role={isAuthorized ? "status" : undefined} data-action={showReceipt ? receipt.action ?? undefined : undefined} data-delivered={attrDelivered}>
+          <span>{isDelivered ? `${isHoldReceipt ? "Held" : "Approved"} head ${head.slice(0, 12)}. Delivered to run.${receipt.seq ? ` (receipt #${receipt.seq})` : ""}` : (statusMsg ?? fallbackMsg)}</span>
+          {canUndoApproval && (
+            <Button
+              type="button" variant="outline" size="sm" className="approval-undo-btn shrink-0"
+              data-undo={approval.approval || approval.id} data-answer-seq={String(receipt.seq)}
+              data-pending={undoing ? "true" : undefined} disabled={undoing}
+              onClick={() => void handleUndo()}
+            >
+              {undoing ? "Undoing…" : "Undo"}
+            </Button>
+          )}
+        </div>
+        {undoErr && <p className="approval-undo-error m-0 text-sm font-medium text-destructive" role="alert">{undoErr}</p>}
       </div>
     </Card>
   );
