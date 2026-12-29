@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from .effects import HOME, Executor, Outcome
+from .hosts import seq
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait
-from .reduce import AFTER, CCI_CURSOR, WAKE, Result, deliver, on, permalink, schedule, settle
+from .reduce import AFTER, CCI_CURSOR, WAKE, Result, _reopen_drive, deliver, on, permalink, schedule, settle
 
 UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
 SOCKET = HOME.parent / "cc-slack/transport.sock"
@@ -189,11 +190,22 @@ def subscriber(submit: Any, owner: str, socket: Path | None = None) -> Executor:
 
 
 def active_drives(state: State) -> dict[str, Ask]:
-    return {
-        f"cci:{a.mail}": a
-        for aid in state.linked("ask_mail", "")
-        if (a := state[aid]).lane and isinstance(ln := state.subjects.get(a.lane), Lane) and not (ln.stopped or ln.paused)
-    }
+    by_lane: dict[str, Ask] = {}
+    for aid in state.linked("ask_mail_any", ""):
+        a = state[aid]
+        if a.deleted or a.stopped is not None or not a.lane:
+            continue
+        ln = state.subjects.get(a.lane)
+        if not isinstance(ln, Lane) or ln.stopped is not None or ln.paused is not None:
+            continue
+        prev = by_lane.get(a.lane)
+        if prev is None or (a.open, seq(a.id), -state.subjects.ordinal(a.id)) > (
+            prev.open,
+            seq(prev.id),
+            -state.subjects.ordinal(prev.id),
+        ):
+            by_lane[a.lane] = a
+    return {f"cci:{a.mail}": a for a in by_lane.values()}
 
 
 def connecting(state: State, event: Event, stream: Follower) -> Result:
@@ -332,7 +344,8 @@ def cci_record(state: State, event: Event) -> Result:
             state = nxt
         for target in targets:
             if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
-                state, more = settle(deliver(state, target, event, live=True), target, event)
+                state, reopened = _reopen_drive(state, target)
+                state, more = settle(deliver(state, target, event, reopened.id if reopened else None, live=True), target, event)
                 effects += more
         return state, effects
     if (drive := active_drives(state).get(event.subject)) is None:
@@ -343,12 +356,20 @@ def cci_record(state: State, event: Event) -> Result:
         if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
             return state, []
         stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, cursor=rec_seq, anchored=True)
-        state = state.put(stream, replace(drive, mail_cursor=rec_seq))
+        drive = replace(drive, mail_cursor=rec_seq)
+        state = state.put(stream, drive)
     for target in targets:
         if target == drive.lane:
-            state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)
+            reopened_id = drive.id if not drive.open else None
+            if not drive.open:
+                drive = replace(drive, front=None, wait=OWNER)
+                state = state.put(drive)
+            state, more = settle(deliver(state, drive.lane, event, reopened_id, live=True), drive.lane, event)
             effects += more
         elif drive.operator and target == drive.operator and not drive.operator_session:
+            if not drive.open:
+                drive = replace(drive, front=None, wait=OWNER)
+                state = state.put(drive)
             kind = f" ({event.data['kind']})" if event.data.get("kind") else ""
             brief = (
                 f"Operator mail on {drive.mail} from {event.data.get('lane') or 'unknown'}{kind}: "

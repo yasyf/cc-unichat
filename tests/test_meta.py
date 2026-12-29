@@ -550,19 +550,22 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
         await settle_io()
         assert len([e for e in starts if e.data["role"] == "operator" and e.data["lane"] == "lane-b"]) == 1
 
-        # 6. Archive closed Drive A without operator activity.
+        # 6. Finished Drive A stays idle without operator activity while keeping mailbox open for reopen; explicit stop drops listener.
         starts.clear()
         done_req = {"kind": "tell", "subject": coord_a, "data": {"run": coord_a, "text": "ok", "done": ask_a}}
         assert "seq" in d2b.answer(done_req)
         await settle_io()
         assert not d2b.state[ask_a].open and d2b.state[ask_a].operator_session is None
-        assert f"cci:{mail_a}" not in d2b.state.subjects
-        assert not any(e.data.get("drive") == mail_a for _, e in d2b.log.pending("cci.follow"))
-        assert not any(mail_a in box for box in mailboxes(d2b.state))
+        assert f"cci:{mail_a}" in d2b.state.subjects and f"lane-a@{mail_a}" in mailboxes(d2b.state)
         assert not [e for e in starts if e.data["role"] == "operator"]
         assert "closed" in d2b.answer(
             {"kind": "operator.bound", "subject": ask_a, "data": {"session": "sess-x"}}
         )["refused"]
+        assert "seq" in d2b.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "done"}})
+        await settle_io()
+        assert f"cci:{mail_a}" not in d2b.state.subjects
+        assert not any(e.data.get("drive") == mail_a for _, e in d2b.log.pending("cci.follow"))
+        assert not any(mail_a in box for box in mailboxes(d2b.state))
     finally:
         await close_daemon(d2b)
 

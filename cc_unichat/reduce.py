@@ -738,6 +738,16 @@ def mail_origin(state: State, d: Decision, event: Event, *, wake_owner: bool = T
     return (state if inbox == o.inbox and wakes == o.wakes else state.put(replace(o, inbox=inbox, wakes=wakes))), o
 
 
+def _reopen_drive(state: State, lane_id: str, *, skip: str = "") -> tuple[State, Ask | None]:
+    drv = drive_of(state.subjects, lane_id)
+    if drv is None and (dr := hosts.DRIVE.get()) and isinstance(root := state.subjects.get(dr), Ask) and root.lane == lane_id:
+        drv = root
+    if drv is None or drv.id == skip or drv.open or drv.stopped is not None or drv.deleted:
+        return state, None
+    reopened = replace(drv, front=None, wait=OWNER)
+    return state.put(reopened), reopened
+
+
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
@@ -750,9 +760,13 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     if lane.stopped is not None:
         if owner_ask(state, ask) and ask.source != ask.id:
             target = surviving_fallback(state, lane_id)
-            note = ask.brief or f"({lane_id} is stopped: {lane.stopped})"
-            return route(state, event, replace(ask, brief=note), target)
+            scoped = bool(hosts.DRIVE.get()) or getattr(state.subjects.get("budget"), "scoped", False)
+            if not scoped or (isinstance(tl := state.subjects.get(target), Lane) and tl.stopped is None and tl.paused is None):
+                note = ask.brief or f"({lane_id} is stopped: {lane.stopped})"
+                return route(state, event, replace(ask, brief=note), target)
         return state.put(lane, replace(ask, lane=lane_id, front=None, wait=None, stopped=lane.stopped)), []
+    if lane.paused is None:
+        state, _ = _reopen_drive(state, lane_id, skip=ask.id)
     if lane.run and ask.source != ask.id and ask.source not in state.subjects:
         live = state[lane.run]
         if resident_lane(lane, live):
