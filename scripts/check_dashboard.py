@@ -3849,7 +3849,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
         bad_requests, page_errors = _attach_guards(page, origin)
         try:
             page.goto(f"{origin}/", wait_until="load")
-            page.locator(".decision-title", has_text="Choose primary staging mirror").wait_for(timeout=5000)
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
             _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="shortcuts orbiter stream")
             _assert_layout_and_banner(page)
 
@@ -3863,7 +3863,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("1")
             page.keyboard.press("j")
             assert len(store.calls) == 0
-            assert "Choose primary staging mirror" in page.locator(".decision-title").inner_text()
+            assert "Pick staging region for synthetic rollout" in page.locator(".decision-title").inner_text()
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"shortcuts-help-{label}.png"), full_page=False)
@@ -3919,17 +3919,18 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             page.keyboard.press("q")
             assert page.evaluate("Boolean(document.activeElement?.closest('#waiting-card, #decision-content'))")
 
-            # 5. j / k move across waiting items; 1-9 disabled for >9 options; o opens full view page.
-            page.keyboard.press("j")
-            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            # 5. j / k move across waiting items ([d-unknown, d-region, d-ten]); 1-9 disabled for >9 options; o opens full view page.
             page.keyboard.press("j")
             page.locator(".decision-title", has_text="Pick synthetic shard bucket (10 options)").wait_for(timeout=5000)
             page.keyboard.press("1")
             page.keyboard.press("9")
             assert len(store.calls) == 0, "1-9 must not fire when decision has >9 options"
             page.keyboard.press("k")
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
             page.keyboard.press("k")
-            page.locator(".decision-title", has_text="Choose primary staging mirror").wait_for(timeout=5000)
+            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            page.keyboard.press("j")
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
             with page.expect_popup() as popup_info:
                 page.keyboard.press("o")
             popup = popup_info.value
@@ -3964,9 +3965,9 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
 
             # 7. Stream replacement removes focused decision -> 1 must not retarget to replacement without refocus.
             with store.lock:
-                store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] != "d-region"]
+                store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-unknown"]
                 store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
-            store.emit_stream("orbiter", {"decisions": {"d-region": None}})
+            store.emit_stream("orbiter", {"decisions": {"d-region": None, "d-ten": None}})
             page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
             calls_before = len(store.calls)
             page.keyboard.press("1")
