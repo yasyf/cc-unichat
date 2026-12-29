@@ -4557,7 +4557,7 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
 
 
 def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enforces_each_hard_stop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     now_ts = time.time()
     today_day = spend.today(now_ts, "UTC")
@@ -4731,15 +4731,40 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         log.carry_back(src_held, out_held, lock_path=tmp_path / "lk-held", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
     assert not out_held.exists() and not log.DriveLog(src_held, readonly=True).fenced()
 
+    # Fault reported once in each of two drives (1+1=2): retain BOTH reports, mark only newly combined count handled
+    # on return before OLD proof and fencing, and list adjustment explicitly in printed return output (no joint repair).
+    src_joint_def = tmp_path / "joint-defect-return.db"
+    shutil.copy2(src, src_joint_def)
+    with closing((sj := log.DriveLog(src_joint_def)).db):
+        sa_j = replace(sj.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sb_j = replace(sj.load("ask-2"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-2.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sj.persist("ask-1", sj.load("ask-1"), sa_j, {})
+        sj.persist("ask-2", sj.load("ask-2"), sb_j, {})
+    out_joint, ho_joint = tmp_path / "joint-defect-out.db", tmp_path / "joint-defect-ho.json"
+    capsys.readouterr()
+    log.carry_back(src_joint_def, out_joint, lock_path=tmp_path / "lk-joint", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src, report_path=ho_joint)
+    printed_joint = capsys.readouterr().out
+    saved_joint = json.loads(ho_joint.read_text())["formatted"]
+    for out_txt in (printed_joint, saved_joint):
+        assert "combined defect count marked handled on return: ask-1:defect-1.0 (signatures=effect.failed:publish, own=1, combined=2, tasked=0->2)" in out_txt
+        assert "combined defect count marked handled on return: ask-2:defect-2.0 (signatures=effect.failed:publish, own=1, combined=2, tasked=0->2)" in out_txt
+    with closing((ro_j := Log(out_joint, readonly=True)).db):
+        st_j = ro_j.replay()
+        assert st_j.defects["effect.failed:publish"] == 2
+        assert st_j["defect-1.0"].tasked == 2 and st_j["defect-2.0"].tasked == 2
+    with closing((ro_jsrc := log.DriveLog(src_joint_def, readonly=True)).db):
+        assert ro_jsrc.load("ask-1")["defect-1.0"].tasked == 0 and ro_jsrc.load("ask-2")["defect-2.0"].tasked == 0
+
+    # Genuine pending repair from ONE drive (count=2 on ask-1 alone) is NOT suppressed and still refuses before fence!
     src_rep = tmp_path / "hard-dup-repair.db"
     shutil.copy2(src, src_rep)
     with closing((sr := log.DriveLog(src_rep)).db):
-        sa_r = replace(sr.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sa_r = replace(sr.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 2})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
         sb_r = replace(sr.load("ask-2"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-2.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
         sr.persist("ask-1", sr.load("ask-1"), sa_r, {})
         sr.persist("ask-2", sr.load("ask-2"), sb_r, {})
     out_rep = tmp_path / "hard-dup-repair-out.db"
-    with pytest.raises(StateError, match=r"(?s)WOULD START:.*defect-1\.0.*\[repair\].*WOULD START:.*defect-2\.0.*\[repair\]"):
+    with pytest.raises(StateError, match=r"WOULD START:.*defect-1\.0.*\[repair\]"):
         log.carry_back(src_rep, out_rep, lock_path=tmp_path / "lk-rep", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
     assert not out_rep.exists() and not log.DriveLog(src_rep, readonly=True).fenced()
 

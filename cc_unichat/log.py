@@ -2030,7 +2030,7 @@ def _prove_old_startup(
                 if bad_pub:
                     problems.append(f"parked Post/Undo would auto-publish: {{sorted(set(bad_pub))}}")
                 if auto_pub:
-                    plines = [f"WOULD PUBLISH: post={{pid}} about={{getattr(dm.state.subjects.get(pid), 'about', '')}} [auto_card_edit]" for pid in auto_pub]
+                    plines = [f"WOULD PUBLISH: post={{pid}} about={{getattr(sched_state.subjects.get(pid), 'about', '')}} [auto_card_edit]" for pid in auto_pub]
                     problems.append(f"unexpected OLD automatic card edits ({{len(auto_pub)}}) until cleared on source:\\n" + "\\n".join(plines))
                 if starts:
                     lines = [f"WOULD START: run={{s['run']}} role={{s['role']}} lane={{s['lane']}} about={{s['about']}} [{{','.join(s['reasons'])}}]" for s in starts]
@@ -3077,6 +3077,20 @@ def _inspect_carry_back(
             manual.append(f"follower {fid} has skewed cursors across drives ({vals}); kept {kept_cur}")
         subs[fid] = Follower(id=fid, wait=None, attempt=att, tries=0, up=None, cursor=kept_cur)
         return_outbox.append((f"return:{fid}", "cci.follow", json.dumps({"drive": fid.removeprefix("cci:"), "attempt": att})))
+    defect_adjustments: list[str] = []
+    for sid, sub_v in sorted(subs.items()):
+        if not (isinstance(sub_v, Defect) and sub_v.signatures and not sub_v.open and sub_v.ask is None):
+            continue
+        if (own_d := owners.get(sid)) is None or own_d not in states:
+            continue
+        thresh = 1 if any(s.startswith(meta.BLOCKING) for s in sub_v.signatures) else 2
+        own_cnt = sum(states[own_d].defects.get(s, 0) for s in sub_v.signatures)
+        comb_cnt = sum(defects.get(s, 0) for s in sub_v.signatures)
+        if own_cnt - sub_v.tasked < thresh and comb_cnt > own_cnt and comb_cnt - sub_v.tasked >= thresh:
+            subs[sid] = dataclasses.replace(sub_v, tasked=comb_cnt)
+            adj = f"combined defect count marked handled on return: {own_d}:{sid} (signatures={', '.join(sub_v.signatures)}, own={own_cnt}, combined={comb_cnt}, tasked={sub_v.tasked}->{comb_cnt})"
+            defect_adjustments.append(adj)
+            manual.append(adj)
     spend_info = _spend_review(subs.get("budget"), config_path, manual, {d: states[d] for d in non_inert if d in states})
     preflight = ReturnPreflight(
         source=str(src), target_sha=OLD_RETURN_SHA, source_stamp=source_stamp,
@@ -3089,7 +3103,7 @@ def _inspect_carry_back(
         archive={"inert_drives": sorted(inerts), "carried_rows": len(crows), "carried": [{"drive": cdr, "row": crow, "why": cwhy} for cdr, crow, cwhy in crows], "duplicate_carried": dup_carried, "split_carried": bad_w, "queue_rows": arch_queues},
         queues={"deliveries": q_deliv, "unclaimed": q_uncl, "outbox": q_out, "inbox": q_in},
     )
-    return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox, "held_ids": held_ids, "parked_ids": parked_ids, "paused_lanes": sorted(paused_lanes), "dead_ids": [r["run"] for r in dead_local]}
+    return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox, "held_ids": held_ids, "parked_ids": parked_ids, "paused_lanes": sorted(paused_lanes), "dead_ids": [r["run"] for r in dead_local], "defect_adjustments": defect_adjustments}
 
 
 def carry_back_preflight(
@@ -3181,6 +3195,8 @@ def carry_back(
                 except BaseException:
                     _unfence_drive_db(store, src, tbls)
                     raise
+                for adj in plan["defect_adjustments"]:
+                    print(adj)
             except BaseException:
                 for p in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm")):
                     p.unlink(missing_ok=True)
