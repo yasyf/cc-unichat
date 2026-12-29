@@ -656,6 +656,7 @@ async def test_new_drive_anchors_shared_and_own_mail_against_newest_default_acro
         {},
         full=True,
     )
+    st0.db.execute("insert into outbox values('ask-old', 'old:cci:ccu', 'cci.follow', ?)", (json.dumps({"drive": "ccu", "attempt": 1}),))
     st0.db.close()
 
     srv = await asyncio.start_server(handle_cci, "127.0.0.1", 0)
@@ -723,6 +724,8 @@ async def test_new_drive_anchors_shared_and_own_mail_against_newest_default_acro
                 and fl.up is not None
                 and (om := d1.daemons["lane-new"].state.subjects.get(f"cci:{own_mail}")) is not None
                 and om.up is not None
+                and (old_fl := d1.daemons["ask-old"].state.subjects.get("cci:ccu")) is not None
+                and old_fl.up is not None
                 and bool(exposed_anchor)
             )
             assert exposed_anchor[0] == (200, True)
