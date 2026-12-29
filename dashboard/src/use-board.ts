@@ -674,7 +674,8 @@ export function useBoard() {
         patch({ drivesLoading: false, drivesError: null, drives: [], selectedDriveId: null, driveData: null, selectedDecisionId: null, retainedAnswer: null });
         return;
       }
-      if (selectIfEmpty && !s.selectedDriveId) {
+      const needDrive = !s.selectedDriveId || (s.route.kind === "drive" && s.driveData?.id !== (preferredDriveId || s.selectedDriveId));
+      if (selectIfEmpty && needDrive) {
         const nextId = preferredDriveId && list.some((d) => d.id === preferredDriveId) ? preferredDriveId : pickDefaultDriveId(list);
         if (nextId) {
           const keepDec = nextId === preferredDriveId ? preferredDecisionId : null;

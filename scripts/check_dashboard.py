@@ -6317,20 +6317,38 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                             pp.keyboard.press(k)
                         assert not closed_writes, (pid, closed_writes)
                         assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
-                    # Stored self-filling live list block renders a working link to owning drive's own list (linked & standalone) while preserving static tasks.
-                    for live_url, root_sel in (
-                        (f"{h.origin}/#/drives/drive-1/pages/page-live-stored", "#linked-page-content"),
-                        (f"{h.origin}/api/pages/page-live-stored?drive=drive-1", "#standalone-page"),
+                    # Stored self-filling live list block renders a working link to owning drive's own list (linked & standalone) while preserving static tasks,
+                    # and direct cold entry to a linked page followed by stored list link OR Back loads real scoped drive rows without refresh (1794549).
+                    for live_url, root_sel, click_back in (
+                        (f"{h.origin}/#/drives/drive-1/pages/page-live-stored", "#linked-page-content", False),
+                        (f"{h.origin}/#/drives/drive-1/pages/page-dec-closed-wd", "#linked-page-content", True),
+                        (f"{h.origin}/api/pages/page-live-stored?drive=drive-1", "#standalone-page", False),
                     ):
-                        pp.goto(live_url, wait_until="load")
-                        _wait_deep_text(pp, root_sel, "Static kept task", timeout=10000)
-                        live_txt = _deep_text(pp.locator(root_sel))
-                        assert "this drive's list" in live_txt and "drive-2" not in live_txt, (live_url, live_txt)
-                        drv_link = _link_loc(pp.locator(f"{root_sel} cc-page"), "/#/drives/drive-1")
-                        assert drv_link.count() == 1, live_url
-                        press(drv_link)
-                        pp.wait_for_function("() => location.hash === '#/drives/drive-1'", timeout=10000)
-                        assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                        cold_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                        try:
+                            cp = cold_ctx.new_page()
+                            cp_errs: list[str] = []
+                            cp.on("pageerror", lambda e: cp_errs.append(str(e)))
+                            cp.goto(live_url, wait_until="load")
+                            if click_back:
+                                cp.locator("#linked-page-content .withdrawn-reason", has_text="Superseded by plan B").wait_for(state="visible", timeout=10000)
+                                press(cp.locator("#linked-page-content .linked-page-back-link"))
+                            else:
+                                _wait_deep_text(cp, root_sel, "Static kept task", timeout=10000)
+                                live_txt = _deep_text(cp.locator(root_sel))
+                                assert "this drive's list" in live_txt and "drive-2" not in live_txt, (live_url, live_txt)
+                                drv_link = _link_loc(cp.locator(f"{root_sel} cc-page"), "/#/drives/drive-1")
+                                assert drv_link.count() == 1, live_url
+                                press(drv_link)
+                            cp.wait_for_function("() => location.hash === '#/drives/drive-1'", timeout=10000)
+                            cp.locator(".decision-title", has_text="Synthetic choice").wait_for(state="visible", timeout=10000)
+                            cp.locator("#waiting-list .waiting-item").first.wait_for(state="visible", timeout=10000)
+                            assert int(cp.locator("#waiting-count").inner_text().strip()) > 0
+                            assert "Second drive choice?" not in cp.locator("#workspace").inner_text()
+                            assert not cp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                            assert not cp_errs, (live_url, cp_errs)
+                        finally:
+                            cold_ctx.close()
                     # Closed PR card page keeps full PR card + staging + linked notes without private stored paths or action controls.
                     pr_resp = pp.goto(f"{h.origin}/api/pages/page-closed-pr?drive=drive-1", wait_until="load")
                     assert pr_resp is not None and pr_resp.status == 200

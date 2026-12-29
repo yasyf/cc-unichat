@@ -3465,12 +3465,12 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             assert lp["page_blocks"][2] == {"kind": "tasks", "title": "Static steps", "tasks": [{"title": "Keep static row", "state": "todo"}]}
             assert "drive-b" not in body.decode()
         assert (await get_raw("/api/pages/page-live-stored?drive=drive-b&format=json"))[0] == 404
-        # New self-filling list blocks are refused at the tool boundary (ccu page / daemon.refusal), while static tasks pass.
-        from cc_unichat.daemon import refusal as tool_refusal
+        # New self-filling list blocks are refused at the tool boundary (ccu page / daemon.prepare), while static tasks pass.
+        from cc_unichat.daemon import prepare as tool_prepare
 
-        ref_live = tool_refusal(da.state, "page", ask_a, {"title": "Live", "blocks": [{"kind": "cards", "scope": "all"}]})
+        ref_live = tool_prepare(da.state, "page", ask_a, {"title": "Live", "blocks": [{"kind": "cards", "scope": "all"}]})
         assert isinstance(ref_live, str) and "write static items or a link to the drive list instead" in ref_live
-        assert isinstance(tool_refusal(da.state, "page", ask_a, {"title": "Static", "blocks": [{"kind": "tasks", "tasks": [{"title": "One", "state": "todo"}]}]}), dict)
+        assert isinstance(tool_prepare(da.state, "page", ask_a, {"title": "Static", "blocks": [{"kind": "tasks", "tasks": [{"title": "One", "state": "todo"}]}]}), dict)
         # Rejected (unpublished) card page still fails closed with 404.
         assert (await get_raw("/api/pages/page-dec-rej-a?drive=drive-a&format=json"))[0] == 404
 

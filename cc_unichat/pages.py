@@ -425,7 +425,7 @@ def decision_numbers(raw: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     return entries
 
 
-def check(raw: Mapping[str, Any]) -> None:
+def check(raw: Mapping[str, Any], *, allow_live: bool = False) -> None:
     """Refuse a page document that neither cc-ui nor this drive's own kinds can draw, naming the first problem."""
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
         raise doc.DocError('a page is {"title": ..., "blocks": [...]} with at least one block')
@@ -447,7 +447,7 @@ def check(raw: Mapping[str, Any]) -> None:
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
         raise doc.DocError(f"duplicate block id {dup!r}")
-    if why := live_list_error(raw):
+    if not allow_live and (why := live_list_error(raw)):
         raise doc.DocError(why)
     decision_numbers(raw)
 
@@ -505,7 +505,7 @@ def rewritten(state: State, event: Event) -> Result:
         return state, []
     it = iter(kept)
     with contextlib.suppress(doc.DocError):
-        if (n := dict(n) | {"blocks": [next(it) if k else b for b, k in zip(bs, kinds)]}) != w and check(n) is None:
+        if (n := dict(n) | {"blocks": [next(it) if k else b for b, k in zip(bs, kinds)]}) != w and check(n, allow_live=True) is None:
             h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
             updated = replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h, edit=event.seq)
             return redraw(state.put(updated), event, p.id)
