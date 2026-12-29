@@ -62,9 +62,13 @@ const isOnScreen = (el: HTMLElement): boolean => {
 const queryVisible = <T extends HTMLElement>(sel: string, root: ParentNode = document): T[] => Array.from(root.querySelectorAll<T>(sel)).filter(isVisible);
 
 export function hasOpenModalDialog(root: ParentNode = document): boolean {
-  if (queryVisible(MODAL_DIALOG_SEL, root).length > 0) return true;
-  for (const host of Array.from(root.querySelectorAll("cc-page"))) {
-    if (host.shadowRoot && hasOpenModalDialog(host.shadowRoot)) return true;
+  const stack: ParentNode[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (queryVisible(MODAL_DIALOG_SEL, cur).length > 0) return true;
+    for (const el of cur.querySelectorAll("*")) {
+      if (el.shadowRoot) stack.push(el.shadowRoot);
+    }
   }
   return false;
 }
