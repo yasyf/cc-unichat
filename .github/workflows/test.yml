@@ -56,7 +56,17 @@ jobs:
 
       - name: Test (pytest)
         timeout-minutes: 10
+        env:
+          CCU_ARRIVAL_SCREENSHOTS_DIR: ${{ matrix.shard == 'rest' && 'arrival-screenshots' || '' }}
         run: uv run pytest ${{ matrix.paths }} --durations=25
+
+      - name: Upload answer-arrival screenshots
+        if: always() && matrix.shard == 'rest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: answer-arrival-screenshots-${{ matrix.python-version }}
+          path: arrival-screenshots/
+          if-no-files-found: ignore
 
       - name: Build + smoke-test wheel in a fresh venv
         if: matrix.shard == 'rest'

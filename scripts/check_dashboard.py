@@ -3031,12 +3031,13 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         )
         assert "Reserved pool" in page.locator("#status-banner").inner_text()
         _assert_retained_receipt_in_view(page, vh, "Choose synthetic batch billing tier", "Reserved pool", 1)
+        assert page.locator(".decision-glance").count() == 0
         retained_frame = page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()
         assert retained_frame is not None and 0 <= retained_frame["y"] and retained_frame["y"] + retained_frame["height"] <= vh, (
             f"Retained trial frame pushed outside {label} viewport ({vh}) with saved receipt: {retained_frame}"
         )
         if shot_dir:
-            page.screenshot(path=str(shot_dir / f"{label}-06d-retained-receipt.png"), full_page=False)
+            page.screenshot(path=str(shot_dir / f"{label}-06c2-first-retained-receipt.png"), full_page=False)
 
         page.locator(".waiting-item[data-decision-id='q-card-intro']").click()
         page.locator(".decision-title", has_text="Pick synthetic archive storage class").wait_for(timeout=5000)
@@ -3076,18 +3077,33 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         assert page.locator(".decision-blocks details.pb-fold[data-block-kind='table']").evaluate("el => !el.open")
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
-        # Answering the final decision clears stale "waiting on you" beside "0 waiting" and transitions receipt on delivery
+        # Answering the final decision clears stale "waiting on you" and pre-pick prompts and transitions receipt on delivery
         page.locator(".option-btn[data-option-id='opt-warm-archive']").click()
         page.locator("#decision-content .decision-receipt[data-decision-id='q-card-intro'][data-delivered='false']").wait_for(state="visible", timeout=5000)
         page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=5000)
+        page.locator("#waiting-count", has_text="0").wait_for(timeout=5000)
         assert page.locator("#drive-state").inner_text() != "waiting on you", page.locator("#drive-state").inner_text()
+        assert page.locator(".decision-glance").count() == 0
+        card_saved = page.locator("#decision-content").inner_text()
+        for stale in ("waiting on your", "compare retrieval fees", "try the options", "does not submit", "merged"):
+            assert stale not in card_saved.lower(), (stale, card_saved)
+        assert "Option preview" in card_saved and "Archive retention doubled" in card_saved
+        assert page.locator("#decision-content .decision-undo-btn").is_visible()
         assert "delivered" not in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        assert "delivered" not in page.locator("#status-banner").inner_text().lower()
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-06d-retained-receipt.png"), full_page=False)
         with store.lock:
             store.items["pricing-sim"]["past_decisions"][-1]["delivered_at"] = time.time()
             store._emit_stream_locked("pricing-sim", {"decisions": {"q-card-intro": {"delivered_at": time.time()}}})
         page.locator("#decision-content .decision-receipt[data-decision-id='q-card-intro'][data-delivered='true']").wait_for(state="visible", timeout=5000)
-        assert "delivered" in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        assert "delivered to run" in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        assert "delivered to run" in page.locator("#status-banner").inner_text().lower()
+        assert page.locator(".decision-glance").count() == 0
+        assert page.locator("#decision-content .decision-undo-btn").is_visible()
         if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(shot_dir / f"{label}-06e-delivered-receipt.png"), full_page=False)
 
         assert not bad_requests, f"Forbidden requests on qualifiers {label}: {bad_requests}"
@@ -3211,12 +3227,16 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         approve.click()
         status.filter(has_text="Approved head fedcba987654.").wait_for(timeout=5000)
         assert approve.count() == 0
-        assert status.get_attribute("data-delivered") == "false" and "delivered" not in status.inner_text().lower()
+        saved_status = status.inner_text()
+        assert status.get_attribute("data-delivered") == "false" and "Saved" in saved_status
+        assert "delivered" not in saved_status.lower() and "merged" not in saved_status.lower()
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09a-approval-saved.png"), full_page=True)
         _wait_until(lambda: any(r["drive"] == APPROVAL["drive_id"] for r in store.stream_requests), label="approval stream")
         with store.lock:
             store._emit_stream_locked(APPROVAL["drive_id"], {"decisions": {APPROVAL["approval"]: {"delivered_at": time.time()}}})
         page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=5000)
-        assert "Delivered to run." in status.inner_text()
+        assert "Delivered to run." in status.inner_text() and "merged" not in status.inner_text().lower()
         first, retry, fresh = store.approvals
         assert first == retry and first["head"] == APPROVAL["head"], store.approvals
         assert fresh["head"] == NEW_HEAD and fresh["request_id"] != first["request_id"], store.approvals

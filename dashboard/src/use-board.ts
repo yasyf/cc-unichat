@@ -365,6 +365,9 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
             nextRet.delivered_at === retained.delivered_at && canUndoRetained(nextRet) === canUndoRetained(retained);
           next.retainedAnswer = unchanged ? retained : nextRet;
           next.selectedDecisionId = retained.id;
+          if (!("notice" in next) && isPositiveSec(nextRet.delivered_at) && s.notice?.kind === "saved" && s.notice.receipt === nextRet.answer_seq) {
+            next.notice = { ...s.notice, text: `Delivered to run for “${nextRet.title || nextRet.id}” — “${nextRet.label}” (receipt #${nextRet.answer_seq})` };
+          }
           if (!fromStream) next.scrollReceiptSeq = s.scrollReceiptSeq + 1;
           if (fromStream && !hadError && !wasLoading && unchanged) { patch(next); return; }
         }

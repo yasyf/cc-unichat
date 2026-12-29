@@ -156,7 +156,7 @@ function pageCoversCardTable(pageBlocks: readonly PageBlock[], cardTable: PageBl
   });
 }
 
-function deriveDecisionView(decision: DecisionItem) {
+function deriveDecisionView(decision: DecisionItem, answered = false) {
   const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
   const page = Array.isArray(decision.page_blocks) ? decision.page_blocks : [];
   const generic = Array.isArray(decision.blocks) ? decision.blocks : [];
@@ -194,18 +194,21 @@ function deriveDecisionView(decision: DecisionItem) {
   if (gStatus && isRedundant(gStatus, seenTexts)) gStatus = "";
   const statusNorm = normText(gStatus);
   if (gNext && (isRedundant(gNext, seenTexts) || (statusNorm && isRedundant(gNext, new Set([statusNorm]))))) gNext = "";
-  const glanceBlock: PageBlock | null =
-    gStatus || gNext || gChanged ? { kind: "status", tone: gTone || "info", status: gStatus, changed: gChanged, next: gNext, why: gWhy } : null;
+  const glanceBlock: PageBlock | null = answered
+    ? gChanged ? { kind: "status", tone: "info", changed: gChanged } : null
+    : gStatus || gNext || gChanged ? { kind: "status", tone: gTone || "info", status: gStatus, changed: gChanged, next: gNext, why: gWhy } : null;
 
   const isDupLead = (b: PageBlock): boolean =>
     leadKeys.has(blockKey(b)) ||
     (b.kind === "story" && Boolean(storyBlock) && storyTexts(b).length > 0 && storyTexts(b).every((t) => seenTexts.has(t))) ||
     (b.kind === "text" && isRedundant(b.text, seenTexts)) ||
     (hoisted !== null && b === hoisted) ||
-    (b.kind === "status" && Boolean(glanceBlock) && !Array.isArray(b.items) &&
-      (!nonEmptyText(b.status) || normText(b.status) === statusNorm) &&
-      (!nonEmptyText(b.next) || normText(b.next) === normText(gNext)) &&
-      (!nonEmptyText(b.text) || normText(b.text) === statusNorm || normText(b.text) === normText(gNext)));
+    (b.kind === "status" && !Array.isArray(b.items) && (
+      answered || (Boolean(glanceBlock) &&
+        (!nonEmptyText(b.status) || normText(b.status) === statusNorm) &&
+        (!nonEmptyText(b.next) || normText(b.next) === normText(gNext)) &&
+        (!nonEmptyText(b.text) || normText(b.text) === statusNorm || normText(b.text) === normText(gNext)))
+    ));
 
   const tableIdx = card.findIndex((b) => b?.kind === "table" && Array.isArray(b.rows) && b.rows.length > 0);
   const usedCardBlocks = new Set<PageBlock>(), usedCardTexts = new Set<string>();
@@ -358,7 +361,8 @@ export function DecisionPanel({
     if (keyChanged || tokenBumped) revealEl(receiptRef.current, "nearest");
   }, [receiptKey, receiptScrollToken, hasTitle]);
 
-  const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision) : null), [activeDecision]);
+  const answered = Boolean(retainedAnswer);
+  const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision, answered) : null), [activeDecision, answered]);
   const slots = React.useMemo(() => {
     if (!view) return null;
     const run = (blocks: readonly PageBlock[], section: RenderBlocksOptions["section"]) => {
@@ -419,10 +423,10 @@ export function DecisionPanel({
         {slots.lead && <div className="decision-lead flex min-w-0 flex-col gap-[0.3rem] sm:gap-[0.45rem]">{slots.lead}</div>}
         {slots.glance && <div className="decision-glance min-w-0">{slots.glance}</div>}
         {slots.trial && (
-          <section className="decision-trial flex min-w-0 flex-col gap-1 rounded-lg border border-blue-200 bg-secondary px-2 py-1.5 sm:gap-1.5 sm:px-3 sm:py-2 dark:border-blue-800/70" aria-label="Interactive option trial">
+          <section className={`decision-trial flex min-w-0 flex-col gap-1 rounded-lg border bg-secondary px-2 py-1.5 sm:gap-1.5 sm:px-3 sm:py-2 ${answered ? "border-border" : "border-blue-200 dark:border-blue-800/70"}`} aria-label={answered ? "Option preview" : "Interactive option trial"}>
             <div className="decision-trial-head flex flex-wrap items-baseline justify-start gap-x-1.5 gap-y-0.5 sm:justify-between sm:gap-x-2.5">
-              <span className={`${CLS.eyebrow} decision-trial-eyebrow text-[0.6875rem] sm:text-xs`}>Try the options</span>
-              <span className="decision-trial-note text-[0.7rem] leading-tight text-muted-foreground sm:text-[0.78125rem]">Interactive trial — does not submit</span>
+              <span className={`${CLS.eyebrow} decision-trial-eyebrow text-[0.6875rem] sm:text-xs`}>{answered ? "Option preview" : "Try the options"}</span>
+              <span className="decision-trial-note text-[0.7rem] leading-tight text-muted-foreground sm:text-[0.78125rem]">{answered ? "Reference preview — already answered" : "Interactive trial — does not submit"}</span>
             </div>
             {slots.trial}
           </section>
@@ -514,7 +518,7 @@ export function DecisionPanel({
             </>
           )}
         </div>
-        <DecisionBlockers decision={activeDecision} />
+        {!answered && <DecisionBlockers decision={activeDecision} />}
         {slots.comparison && (
           <section className="decision-comparison flex min-w-0 flex-col gap-2 rounded-lg border border-border bg-secondary/40 p-3" aria-label={view.comparisonTitle}>
             <div className="decision-comparison-head flex flex-col gap-0.5">

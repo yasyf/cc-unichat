@@ -2531,6 +2531,8 @@ from playwright.sync_api import sync_playwright
 
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
 gate = pathlib.Path(cfg["gate_dir"])
+shots = pathlib.Path(cfg["shots_dir"])
+shots.mkdir(parents=True, exist_ok=True)
 spec = importlib.util.spec_from_file_location("eval_dashboard", cfg["eval_path"])
 assert spec is not None and spec.loader is not None
 ev = importlib.util.module_from_spec(spec)
@@ -2549,6 +2551,17 @@ def wait_gate(name, timeout=20.0):
             raise TimeoutError(f"timed out waiting for {name}")
         time.sleep(0.02)
 
+def capture_both(page, kind, stage, *, full_page=False):
+    names = []
+    for label, vp in (("phone-390x844", {"width": 390, "height": 844}), ("desktop-1280x800", {"width": 1280, "height": 800})):
+        page.set_viewport_size(vp)
+        page.evaluate("() => { window.scrollTo(0, 0); return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+        assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"), f"overflow at {label} {stage}"
+        name = f"{kind}-{label}-{stage}.png"
+        page.screenshot(path=str(shots / name), full_page=full_page)
+        names.append(name)
+    return names
+
 exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
 launch_kwargs = {"headless": True}
 if exe:
@@ -2566,6 +2579,9 @@ with sync_playwright() as p:
             page.locator(".decision-title", has_text=cfg["title"]).wait_for(timeout=10000)
             page.locator("#drive-state", has_text="waiting on you").wait_for(timeout=10000)
             page.locator("#drive-waiting", has_text="1 waiting").wait_for(timeout=10000)
+            glance_open = page.locator(".decision-glance").inner_text()
+            assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip() == "Try the options"
             page.wait_for_function(
                 "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
                 timeout=10000,
@@ -2579,42 +2595,76 @@ with sync_playwright() as p:
             state_after = page.locator("#drive-state").inner_text().strip()
             waiting_after = page.locator("#drive-waiting").inner_text().strip()
             summary_after = page.locator(".summary-status-text").inner_text().strip()
-            assert state_after != "waiting on you", state_after
-            assert "waiting on you" not in summary_after.lower(), summary_after
+            assert state_after not in ("waiting on you", "approval waiting"), state_after
+            assert "waiting on you" not in summary_after.lower() and "approval waiting" not in summary_after.lower(), summary_after
             receipt = page.locator("#decision-content .decision-receipt")
             assert receipt.get_attribute("data-delivered") == "false"
             assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            assert page.locator(".decision-glance").count() == 0
+            card_saved = page.locator("#decision-content").inner_text()
+            for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
+                assert stale not in card_saved.lower(), (stale, card_saved)
+            assert cfg["title"] in card_saved and "Interactive synthetic applet comparison." in card_saved
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip() == "Option preview"
+            assert page.locator("#decision-content .decision-undo-btn").is_visible()
             write_gate("browser_picked.json", {
                 "result": res, "state_after": state_after, "waiting_after": waiting_after, "summary_after": summary_after,
             })
             wait_gate("wait_checked.go")
             still_waiting = receipt.inner_text().strip()
             assert receipt.get_attribute("data-delivered") == "false", still_waiting
-            assert "delivered" not in still_waiting.lower(), still_waiting
-            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting})
+            assert "delivered" not in still_waiting.lower() and "merged" not in still_waiting.lower(), still_waiting
+            assert "delivered" not in page.locator("#status-banner").inner_text().lower()
+            saved_shots = capture_both(page, "decision", "saved", full_page=False)
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
             page.locator("#decision-content .decision-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
             delivered_text = receipt.inner_text().strip()
-            assert "delivered" in delivered_text.lower() and res["label"] in delivered_text and f"receipt #{res['receipt']}" in delivered_text, delivered_text
+            assert "delivered to run" in delivered_text.lower() and res["label"] in delivered_text and f"receipt #{res['receipt']}" in delivered_text, delivered_text
+            assert "delivered to run" in page.locator("#status-banner").inner_text().lower()
+            assert page.locator(".decision-glance").count() == 0
+            card_deliv = page.locator("#decision-content").inner_text()
+            for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
+                assert stale not in card_deliv.lower(), (stale, card_deliv)
+            assert page.locator("#decision-content .decision-undo-btn").is_visible()
+            assert page.locator("#drive-waiting").inner_text().strip() == "0 waiting"
+            assert page.locator("#waiting-count").inner_text().strip() == "0"
+            deliv_state = page.locator("#drive-state").inner_text().strip()
+            assert deliv_state not in ("waiting on you", "approval waiting"), deliv_state
+            deliv_shots = capture_both(page, "decision", "delivered", full_page=False)
             assert not page_errors, page_errors
-            write_gate("browser_done.json", {"visible_receipt_delivered": delivered_text})
+            write_gate("browser_done.json", {
+                "visible_receipt_delivered": delivered_text, "shots": deliv_shots,
+                "drive_state_after": deliv_state, "drive_waiting_after": "0 waiting",
+            })
         else:
             url = f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
             page.goto(url, wait_until="load")
             res = ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
             status_el = page.locator(".approval-title ~ [role=status]")
             assert status_el.get_attribute("data-delivered") == "false"
-            assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            assert "delivered" not in res["visible_receipt"].lower() and "merged" not in res["visible_receipt"].lower(), res["visible_receipt"]
             write_gate("browser_picked.json", {"result": res})
             wait_gate("wait_checked.go")
             still_waiting = status_el.inner_text().strip()
             assert status_el.get_attribute("data-delivered") == "false", still_waiting
-            assert "delivered" not in still_waiting.lower(), still_waiting
-            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting})
+            assert "saved" in still_waiting.lower() and "delivered" not in still_waiting.lower() and "merged" not in still_waiting.lower(), still_waiting
+            saved_shots = capture_both(page, "approval", "saved", full_page=True)
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
             page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=15000)
             delivered_text = status_el.inner_text().strip()
-            assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered" in delivered_text.lower(), delivered_text
+            assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered to run." in delivered_text.lower() and "merged" not in delivered_text.lower(), delivered_text
+            deliv_shots = capture_both(page, "approval", "delivered", full_page=True)
+            page.locator("a.approval-back-link").click()
+            page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
+            page.locator("#waiting-count", has_text="0").wait_for(timeout=10000)
+            state_after = page.locator("#drive-state").inner_text().strip()
+            assert state_after not in ("waiting on you", "approval waiting"), state_after
+            assert page.locator(".approval-item").count() == 0
             assert not page_errors, page_errors
-            write_gate("browser_done.json", {"visible_receipt_delivered": delivered_text})
+            write_gate("browser_done.json", {
+                "visible_receipt_delivered": delivered_text, "shots": deliv_shots,
+                "drive_state_after": state_after, "drive_waiting_after": "0 waiting",
+            })
         ctx.close()
     finally:
         browser.close()
@@ -2752,6 +2802,8 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         )
         assert asked["run"] == asking_run.id and asked["request_id"] == orig_req_id
 
+        shots_dir = Path(env_shots) if (env_shots := os.environ.get("CCU_ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
         if kind == "decision":
             target_id = asked["decision"]
             await wait_until(lambda: (p := da.state.subjects.get(f"page-{target_id}")) is not None and bool(p.blocks))
@@ -2764,18 +2816,18 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             assert dec_json["page_content_url"]
             browser_cfg = {
                 "kind": "decision", "origin": origin, "drive": drive_id, "title": dec_title,
-                "option_id": opaque_id, "gate_dir": str(gate_dir),
+                "option_id": opaque_id, "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
                 "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
             }
         else:
             target_id = f"acme/synth#42@{head_sha[:7]}"
             await wait_until(lambda: (a := da.state.subjects.get(target_id)) is not None and a.open and a.run == asking_run.id and a.request_id == orig_req_id)
             detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
-            assert detail["waiting"] == 0 and detail["state"] != "waiting on you", detail
+            assert detail["waiting"] == 0 and detail["state"] == "approval waiting", detail
             assert any(a["approval"] == target_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
             browser_cfg = {
                 "kind": "approval", "origin": origin, "drive": drive_id, "lane": lane_id,
-                "approval_id": target_id, "head": head_sha, "gate_dir": str(gate_dir),
+                "approval_id": target_id, "head": head_sha, "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
                 "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
             }
 
@@ -2845,11 +2897,28 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         assert f"ECHO={json.dumps(echo, sort_keys=True)}" in (done_run.result or ""), done_run.result
         assert echo["run"] == asking_run.id and echo["decision"] == target_id and echo["answer_seq"] == ans_seq
         assert echo["question_request_id"] == orig_req_id
+        assert f"receipt #{ans_seq}" in wait_conf["visible_receipt_waiting"], wait_conf
+        assert f"receipt #{ans_seq}" in done_browser["visible_receipt_delivered"], done_browser
+        final_detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+        final_drives = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives", timeout=5).read()))
+        final_summary = next(d for d in final_drives["drives"] if d["id"] == drive_id)
+        assert final_detail["waiting"] == 0 and final_detail["decisions"] == [] and final_detail["approvals"] == [], final_detail
+        assert final_detail["state"] not in ("waiting on you", "approval waiting"), final_detail
+        assert final_summary["waiting"] == 0 and final_summary["state"] not in ("waiting on you", "approval waiting"), final_summary
+        all_shots = [*wait_conf["shots"], *done_browser["shots"]]
+        assert all_shots == [
+            f"{kind}-phone-390x844-saved.png",
+            f"{kind}-desktop-1280x800-saved.png",
+            f"{kind}-phone-390x844-delivered.png",
+            f"{kind}-desktop-1280x800-delivered.png",
+        ], all_shots
+        for name in all_shots:
+            assert (shots_dir / name).is_file() and (shots_dir / name).stat().st_size > 0, name
         browser_res = picked_data["result"]
         if kind == "decision":
             assert echo["option_id"] == opaque_id and echo["answer"] == browser_res["label"] == "Update in place"
             assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
-            assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] != "waiting on you"
+            assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] not in ("waiting on you", "approval waiting")
         else:
             assert echo["head"] == head_sha and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
             assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
@@ -2861,6 +2930,10 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "approve"},
             "echo": echo,
             "original_correlation": orig_req_id,
+            "final_waiting": final_detail["waiting"],
+            "final_state": final_detail["state"],
+            "final_approvals": len(final_detail["approvals"]),
+            "screenshots": all_shots,
         }
         with capsys.disabled():
             print(f"ANSWER_ARRIVAL_PROOF {json.dumps(proof, sort_keys=True)}")
