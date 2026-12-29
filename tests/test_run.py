@@ -8252,12 +8252,14 @@ async def test_held_pi_followup_that_took_over_box_suspends_it_until_budget_rese
 
 
 async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
-    fakes: Path, monkeypatch: pytest.MonkeyPatch
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     story = routed()
     story("task", "ask-1", brief="first", role="implement")
     t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
-    story("run.started", r1, host="bx_1", workspace="w-1", stream="/s/1.jsonl", driver=pi.DRIVER)
+    s1 = tmp_path / "r1.jsonl"
+    s1.write_text(json.dumps({"host": "bx_1", "workspace": "w-1", "step": "ccu-1-0", "driver": pi.DRIVER}) + "\n")
+    story("run.started", r1, host="bx_1", workspace="w-1", stream=str(s1), driver=pi.DRIVER)
     story.at += 10.0
     story("run.ended", r1, outcome="ok", session="pi-sess-1")
     story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
@@ -8269,14 +8271,16 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     wrap_cc_remote(
         fakes,
         'if args[:1] == ["resume"]:\n'
-        '    sys.stderr.write("snapshot expired: Authorization: Bearer secret-bearer-123 "\n'
-        '                     "?token=secret-query ghp_1234567890abcdef\\n")\n'
+        '    sys.stderr.write("early-prefix-marker " + "progress-step " * 25\n'
+        '                     + "Authorization: Bearer secret-bearer-123 "\n'
+        '                     "?token=secret-query ghp_1234567890abcdef snapshot-expired-tail\\n")\n'
         "    sys.exit(1)\n"
         'if args[:2] == ["pool", "claim"]:\n'
         '    print(json.dumps({"workspace": "w-2", "machine": "bx_2", "allocation": "warm"}))\n'
         "    sys.exit(0)\n",
     )
     sent: list[bytes] = []
+    emitted: list[tuple[str, str, Mapping[str, Any]]] = []
 
     async def fake_detach(*_a: Any, **_kw: Any) -> None:
         return None
@@ -8284,10 +8288,15 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     async def fake_fifo(_host: str, _fifo: str, payload: bytes) -> None:
         sent.append(payload)
 
+    def record(kind: str, subject: str, data: Mapping[str, Any]) -> Any:
+        emitted.append((kind, subject, dict(data)))
+        return story(kind, subject, **data)
+
     monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
     monkeypatch.setattr(run, "detach_step", fake_detach)
     monkeypatch.setattr(run, "remote_fifo_write", fake_fifo)
-    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
+    tok = run.EMIT.set(record)
     try:
         k, _, d = await run.start("10.0", start2, story.state)
         assert (k, d["host"], d["workspace"]) == ("run.started", "bx_2", "w-2")
@@ -8295,16 +8304,47 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
         assert calls.count("resume w-1 --config c.yaml") == 1
         assert calls.count("suspend w-1 --config c.yaml") == 1
         assert not any(c.startswith("destroy ") for c in calls)
-        assert story.state[r1].released is True
+        assert story.state[r1].released is False
+        rel = story.state[f"release-{r1}"]
+        assert rel.open and rel.suspend_only is True and rel.release_after is None
+        assert any(
+            ek == "effect.failed"
+            and es == f"release-{r1}"
+            and ed.get("workspace") == "w-1"
+            and ed.get("host") == "bx_1"
+            and ed.get("suspend_only") is True
+            for ek, es, ed in emitted
+        )
         assert await run.kept(story.state, t2, resume_pi=True) is None
         assert (fakes / "cc-remote").read_text().splitlines().count("resume w-1 --config c.yaml") == 1
         prog = story.state[r2].progress or ""
-        assert "w-1" in prog and "bx_1" in prog and "snapshot expired" in prog
+        assert "w-1" in prog and "bx_1" in prog and "snapshot-expired-tail" in prog
+        assert "early-prefix-marker" not in prog
+        assert "suspend w-1 (bx_1) failed" in prog and "suspend failed" in prog
         assert all(s not in prog for s in leaks)
-        prompt_msg = json.loads(json.loads(sent[0].splitlines()[1])["message"])
-        note = prompt_msg["resume_note"]
-        assert "w-1" in note and "bx_1" in note and "unpushed" in note.lower()
+        note = json.loads(json.loads(sent[0].splitlines()[1])["message"])["resume_note"]
+        assert "w-1" in note and "bx_1" in note and "unpushed" in note.lower() and "stopped" not in note.lower()
         assert all(s not in note for s in leaks)
+
+        story("lane.stopped", "lane-a", why="done")
+        story.at = story.state[f"release-{r1}"].wait.deadline
+        [rel_eff] = [e for e in story("deadline.fired", f"release-{r1}") if e.kind == "host.release"]
+        assert rel_eff.data == {"release": f"release-{r1}", "stream": str(s1), "suspend_only": True}
+        with pytest.raises(RuntimeError, match="suspend failed"):
+            await run.release("10.1", rel_eff, story.state)
+        story.at = story.state[f"release-{r1}"].wait.deadline
+        [rel_eff2] = [e for e in story("deadline.fired", f"release-{r1}") if e.kind == "host.release"]
+        assert story.state.defects.get("host.unreleased", 0) >= 1 and rel_eff2.data["suspend_only"] is True
+
+        monkeypatch.delenv("FAKE_SUSPEND_FAIL")
+        done_rel = await run.release("10.2", rel_eff2, story.state)
+        assert done_rel == ("host.released", f"release-{r1}", {"host": "bx_1", "workspace": "w-1"})
+        story(done_rel[0], done_rel[1], **done_rel[2])
+        assert f"release-{r1}" not in story.state.subjects and story.state[r1].released is True
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        calls_end = (fakes / "cc-remote").read_text().splitlines()
+        assert calls_end.count("resume w-1 --config c.yaml") == 1
+        assert not any(c.startswith("destroy ") for c in calls_end)
     finally:
         run.EMIT.reset(tok)
 
