@@ -5025,6 +5025,7 @@ def test_carry_back_preflight_reports_pending_early_reply_ids_only_without_block
     reply_link = "https://acme.slack.com/archives/C1/p1700000000000200"
     secret_words = "PRIVATE-EARLY-REPLY-BODY-DO-NOT-LEAK"
 
+    now_ts = time.time() + 600.0
     store = log.DriveLog(db_path)
     st = State(seq=2).put(
         Lane(id="lane-a", wait=None, channel="C1", asks=frozenset({"ask-1"})),
@@ -5032,12 +5033,12 @@ def test_carry_back_preflight_reports_pending_early_reply_ids_only_without_block
         b,
     )
     store.persist("ask-1", State(), st, {}, full=True)
-    st, _ = store.append("ask-1", st, 100.0, "owner.said", root_link, {"text": "new root", "channel": "C1"})
+    st, _ = store.append("ask-1", st, now_ts, "owner.said", root_link, {"text": "new root", "channel": "C1"})
     root_id = f"ask-{st.seq}"
     st, _ = store.append(
         "ask-1",
         st,
-        101.0,
+        now_ts + 1.0,
         "owner.said",
         reply_link,
         {"text": secret_words, "channel": "C1", "thread": root_ts},
