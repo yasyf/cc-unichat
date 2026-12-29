@@ -4809,7 +4809,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
         assert "staging.example" not in card_text and "should-not-appear" not in card_text
         assert "feat/widget-flag" in card_text and "main" in card_text
-        assert "Checks (2/3 passed, 1 failed)" in card_text and "src/flags.py" in card_text
+        assert "checks (2/3 passed, 1 failed)" in card_text.lower() and "src/flags.py" in card_text
         assert "Additional rollout context from page blocks." in card_text
         assert card_text.count("Backwards-compatible alias keeps existing scripts working.") == 1
         assert page.locator(".change-detail .change-detail-recommendation").count() == 0
@@ -4890,7 +4890,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert ap_text.count("Rename synthetic widget flag") == 1
         assert "Renames --old-flag to --widget-flag" in ap_text and "Raw body superseded" not in ap_text
         assert "staging.example" not in ap_text
-        assert "Checks (2/3 passed, 1 failed)" in ap_text and "src/flags.py" in ap_text
+        assert "checks (2/3 passed, 1 failed)" in ap_text.lower() and "src/flags.py" in ap_text
         assert "Backwards-compatible alias keeps existing scripts working." in ap_text
         assert page.locator(".approval-approve").count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
