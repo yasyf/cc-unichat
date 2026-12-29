@@ -5287,6 +5287,9 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert "{page-report-1|" not in ap_text and "{page-withdrawn|" not in ap_text
         assert "Withdrawn note" in ap_text
         ap_change = page.locator("#decision-panel .change-detail, #decision-panel .approval-change-detail").first
+        raw_body_fold = ap_change.locator("details.cc-pr-raw-body").first
+        if raw_body_fold.count() > 0 and not raw_body_fold.evaluate("el => el.open"):
+            raw_body_fold.locator("summary").click()
         assert _link_loc(ap_change, "/api/pages/page-report-1").inner_text() == "Rich benchmark report"
         assert ap_change.locator("a[href*='page-withdrawn'], button[data-cc-open*='page-withdrawn']").count() == 0
         assert "staging.example" not in ap_text
@@ -5880,7 +5883,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert doc_resp is not None and doc_resp.status == 200
                     doc_hdrs = {k.lower(): v for k, v in doc_resp.headers.items()}
                     csp = doc_hdrs.get("content-security-policy", "")
-                    nonce_val = ro_page.evaluate("() => document.querySelector('script[src=\"/app.js\"]')?.getAttribute('nonce') || ''")
+                    nonce_val = ro_page.evaluate("() => document.querySelector('script[src=\"/app.js\"]')?.nonce || ''")
                     assert nonce_val and csp == (
                         f"default-src 'none'; script-src 'nonce-{nonce_val}'; style-src 'self' 'unsafe-inline'; "
                         "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
