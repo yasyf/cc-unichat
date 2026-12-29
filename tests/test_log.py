@@ -4884,3 +4884,149 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     assert out_clean.is_file()
 
 
+@pytest.mark.anyio
+async def test_carry_back_excludes_refused_alerts_with_lossless_handoff_reconciliation_and_old_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import effects, meta
+    from cc_unichat.daemon import Drives
+
+    cfg_path = tmp_path / "old-alerts.toml"
+    cfg_path.write_text(
+        'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 50.0\nzone = "UTC"\ndrive = 200.0\n'
+        '[budget.ceilings]\n0 = 400.0\n1 = 300.0\n2 = 150.0\nask-1 = 200.0\nask-2 = 200.0\n'
+    )
+
+    # 1. Prove failure before: OLD 04ee5bd6 rejects a legacy DB containing an Alert subject row (unknown-type rejection intact).
+    pre_fix_db = tmp_path / "pre-fix-old.db"
+    b_pre = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-1": 200.0}, meta=0.25, meta_base=50.0, zone="UTC", drive=200.0)
+    with closing((lg_pre := Log(pre_fix_db)).db):
+        lg_pre.persist(
+            State(),
+            State(seq=2).put(
+                Lane(id=META, wait=None, channel="C1"),
+                Ask(id="ask-1", wait=OWNER, words="drive a", source="C1/1", lane=META),
+                b_pre,
+                meta.Alert(id="ccu-ask-1-pre", wait=None, category="problem", at=10.0, fields={"drive": "ask-1", "lane": META}),
+            ),
+            {},
+            full=True,
+        )
+    with pytest.raises(StateError, match=r"saved state cannot load Alert \(ccu-ask-1-pre\): unknown subject class"):
+        log._prove_old_startup(pre_fix_db, config_path=cfg_path)
+
+    # Unknown non-Alert subject classes are still strictly rejected on DriveLog read (no weakening of unknown-type rejection).
+    bad_src = tmp_path / "unknown-class.db"
+    with closing((bad_dl := log.DriveLog(bad_src)).db):
+        bad_dl.persist("ask-1", State(), State(seq=1).put(Lane(id=META, wait=None, channel="C1")), {}, full=True)
+        bad_dl.db.execute("insert into subjects values('ask-1', 'future-1', 'FutureThing', '{}')")
+    with pytest.raises(StateError, match=r"saved state cannot load FutureThing \(future-1\): unknown subject class"):
+        log.carry_back_preflight(bad_src, config_path=cfg_path)
+
+    # 2. Seed two drives with real refused Alerts via both cci exit-1 refusal (ask-1: problem + fault) and cci launch OSError (ask-2: problem).
+    calls_log, bin_dir, empty_bin = tmp_path / "cci-calls.log", tmp_path / "bin", tmp_path / "empty-bin"
+    bin_dir.mkdir()
+    empty_bin.mkdir()
+    fake_cci = bin_dir / "cci"
+    fake_cci.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"with pathlib.Path({str(calls_log)!r}).open('a') as f: f.write('REFUSED\\n')\n"
+        "sys.stderr.write('denied\\n')\n"
+        "raise SystemExit(1)\n"
+    )
+    fake_cci.chmod(0o755)
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"operator.tell": meta.tell}
+    src = tmp_path / "drives-alerts.db"
+    b_a = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-1": 200.0}, meta=0.25, meta_base=50.0, zone="UTC", drive=200.0, scoped=True)
+    b_b = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-2": 200.0}, meta=0.0, zone="UTC", drive=200.0, scoped=True)
+    st_init = log.DriveLog(src)
+    st_init.persist("ask-1", State(), State(seq=1).put(Lane(id=META, wait=None, channel="C1"), Ask(id="ask-1", wait=OWNER, words="drive a", source="C1/1", lane=META), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_a), {}, full=True)
+    st_init.persist("ask-2", State(), State(seq=1).put(Lane(id="lane-b", wait=None, channel="C2"), Ask(id="ask-2", wait=OWNER, words="drive b", source="C2/1", lane="lane-b"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_b), {}, full=True)
+    st_init.db.close()
+
+    monkeypatch.setenv("PATH", str(bin_dir))
+    st_run = log.DriveLog(src)
+    try:
+        dr = Drives(st_run, execs, now=lambda: 200.0, fault_mailbox="triage@ops")
+        da, db = dr.open("ask-1"), dr.open("ask-2")
+        da.submit("problem", "problem", {"words": "SECRET_RET_PROB_1", "run": "run-a1"})
+        da.submit("tool.refused", "x", {"signature": "tool:SECRET_RET_FAULT_2"})
+        da.submit("tool.refused", "x", {"signature": "tool:SECRET_RET_FAULT_2"})
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+        monkeypatch.setenv("PATH", str(empty_bin))
+        db.submit("problem", "problem", {"words": "SECRET_RET_LAUNCH_3", "run": "run-b1"})
+        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+        assert st_run.pending("ask-1", "operator.tell") == [] and st_run.pending("ask-2", "operator.tell") == []
+        src_alerts_before = {
+            d: sorted(dr.daemons[d].state.of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id))
+            for d in ("ask-1", "ask-2")
+        }
+        assert len(src_alerts_before["ask-1"]) == 2 and len(src_alerts_before["ask-2"]) == 1
+    finally:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        st_run.db.close()
+
+    calls_before_return = len(calls_log.read_text().splitlines())
+    assert calls_before_return == 2  # only the two ask-1 refusal attempts; ask-2 failed to launch
+
+    # 3. Restore fake cci, run preflight + carry_back (proves real OLD 04ee5bd6 startup + exact counts + identical reports + no resend).
+    monkeypatch.setenv("PATH", str(bin_dir))
+    pre_report, act_report, dest = tmp_path / "pre-alerts.json", tmp_path / "act-alerts.json", tmp_path / "returned-old.db"
+    pre = log.carry_back_preflight(src, config_path=cfg_path, report_path=pre_report)
+    assert pre.ok
+    log.carry_back(src, dest, lock_path=tmp_path / "lk-alerts", config_path=cfg_path, expected_stamp=pre.source_stamp, report_path=act_report)
+
+    assert len(calls_log.read_text().splitlines()) == calls_before_return  # zero resends during return
+    assert dest.is_file() and act_report.is_file() and (act_report.stat().st_mode & 0o777) == 0o600
+    pre_doc, act_doc = json.loads(pre_report.read_text()), json.loads(act_report.read_text())
+    assert pre_doc == act_doc  # preflight and actual handoff report are identical
+
+    al = act_doc["alerts"]
+    assert al["total"] == al["excluded_from_old"] == al["preserved_in_source"] == al["preserved_in_handoff"] == 3
+    assert al["old_alert_count"] == 0 and al["resent"] == 0 and al["reconciled"] is True
+    assert al["by_drive_counts"] == {"ask-1": 2, "ask-2": 1}
+    assert al["old_subject_rows"] + al["excluded_from_old"] + len(al["excluded_other_ids"]) == al["source_unique_ids"]
+    for d in ("ask-1", "ask-2"):
+        got = al["by_drive"][d]
+        want = src_alerts_before[d]
+        assert [g["id"] for g in got] == [w.id for w in want]
+        assert [g["category"] for g in got] == [w.category for w in want]
+        assert [g["at"] for g in got] == [w.at for w in want]
+        assert [g["fields"] for g in got] == [dict(w.fields) for w in want]
+        assert all("BY HAND" in g["notice"] and "no resend" in g["notice"] for g in got)
+    assert any("BY HAND" in u and "no resend" in u and "Alert subjects (3 across 2 drive(s): ask-1=2, ask-2=1)" in u for u in act_doc["unrepresentable"])
+    assert sum("undelivered alert" in m and "BY HAND" in m and "no resend" in m for m in act_doc["manual"]) == 3
+    assert "BY HAND" in act_doc["formatted"] and "no resend" in act_doc["formatted"]
+
+    # Converted OLD DB has 0 Alert rows, 0 Alert schema entry, reconciled subject count, and no alert send/effect in outbox.
+    with closing(sqlite3.connect(dest)) as odb:
+        assert odb.execute("select count(*) from subjects where kind = 'Alert'").fetchone()[0] == 0
+        assert odb.execute("select count(*) from subjects").fetchone()[0] == al["old_subject_rows"]
+        assert "Alert" not in json.loads(odb.execute("select value from state where key = 'schema'").fetchone()[0])
+        outbox_kinds = [k for (k,) in odb.execute("select kind from outbox").fetchall()]
+        assert "operator.tell" not in outbox_kinds
+        assert set(outbox_kinds) <= {"cci.follow", "subscribe"}
+        old_dump = "\n".join(str(r) for r in odb.execute("select id, kind, data from subjects").fetchall())
+
+    # Retained source is fenced and preserves every Alert losslessly; no secret text leaked into handoff or OLD DB.
+    with closing((ro_src := log.DriveLog(src, readonly=True)).db):
+        assert ro_src.fenced()
+        for d in ("ask-1", "ask-2"):
+            retained = sorted(ro_src.load(d).of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id))
+            assert retained == src_alerts_before[d]
+    report_raw = act_report.read_text()
+    assert "SECRET_RET_FAULT_2" not in json.dumps(al)
+    for secret in ("SECRET_RET_PROB_1", "SECRET_RET_LAUNCH_3"):
+        assert secret not in report_raw and secret not in old_dump
+
+
+
