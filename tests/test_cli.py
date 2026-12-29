@@ -1012,7 +1012,7 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     monkeypatch.setattr(web, "tailscale", no_tailscale)
     monkeypatch.setattr(pages, "SITE", site)
     monkeypatch.setattr(pages, "MODULES", tmp_path / "ui/node_modules")
-    monkeypatch.setattr(pages.anyio, "run_process", missing_bun)
+    monkeypatch.setattr(pages, "_run_bun", missing_bun)
     monkeypatch.setattr(asyncio, "start_server", start_server)
     monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
