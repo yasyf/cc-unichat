@@ -39,6 +39,7 @@ args = [
 prelude = ["sh", "-c", 'f=$(mktemp) && trap "rm -f $f" 0 && trap "exit 143" HUP INT TERM && dd bs=$0 count=1 of="$f" 2>/dev/null && cat | "$@" --append-system-prompt-file "$f"']
 settings = { autoMemoryEnabled = false, skillListingMaxDescChars = 300, enabledPlugins = { "captain-hook@captain-hook" = true } }
 packs = ["cc-notes@cc-notes"]
+pi_packs = ["cc-notes@pi"]
 disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "ScheduleWakeup", "CronCreate"]
 denied = []
 
@@ -137,6 +138,7 @@ voice = ["voice/rules.md"]
 checkout = true
 strict_mcp = false
 plugin = true
+web = true
 effort = "medium"
 host = "local"
 help = "reading and checks, no code"
@@ -186,8 +188,26 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 "gpt-6.3-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
 
 [pi]
-args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools", "enter_plan_mode,exit_plan_mode,AskUserQuestion"]
+args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools", "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"]
 packages = []
+local_packages = [
+    { source = "git:github.com/yasyf/captain-hook@9fabd4661f5f4e5561c459cf2419bc562e8b40d6", skills = [] },
+    "git:github.com/yasyf/cc-notes@a30463d2ba69316f1cdc530cf2e2266d657d46e6",
+]
+local_plugin_packages = [
+    "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
+]
+local_web_packages = [
+    "npm:pi-web-access@0.49.0",
+]
+remote_packages = [
+    "git:github.com/yasyf/cc-notes@a30463d2ba69316f1cdc530cf2e2266d657d46e6",
+    "git:github.com/yasyf/cc-context@772015ec067adbc52d5dfabd3ea2f05818131bc7",
+    "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
+    { source = "git:github.com/yasyf/cc-ui@b0cf807a1633dc2a20c1e502e14ed34cdb6dd4de", extensions = [], skills = ["skills/cc-ui"] },
+    { source = "git:github.com/yasyf/captain-hook@9fabd4661f5f4e5561c459cf2419bc562e8b40d6", skills = [] },
+    "git:github.com/yasyf/pi-harness@c7a5ce9b7889bef0cd3bb1ec423df0a638d60e5d",
+]
 mcp = true
 exposure = "direct"
 

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -30,13 +30,10 @@ QUIET = frozenset(
 STEER_ID = re.compile(r"^ccu-s(\d+)-")
 NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 GIT_PIN = re.compile(
-    r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
+    r"^(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/|git:(?:git@([^:\s]+):|([^/:\s]+)/))"
+    r"([^/@\s#]+(?:/[^/@\s#]+)+)[@#](\S+)$"
 )
 PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
-PRELUDE = (
-    "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
-    'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
-)
 REMOTE_PREP = (
     "import json, os, shutil, sys, tempfile\nfrom pathlib import Path\nos.umask(0o077)\nd = json.load(sys.stdin)\n"
     "def put(p, s):\n"
@@ -52,6 +49,10 @@ REMOTE_PREP = (
     "    shutil.rmtree(gd)\n"
     "for k, v in d['files'].items(): (ad / k).unlink(missing_ok=True) if v is None else put(ad / k, v)\n"
     "if d['env_file']: put(Path(d['env_file']), d['env_body'])\n"
+    "rd = h / 'steps' / d['step']; rd.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
+    "for n in ('rpc', 'pid', 'sys.md', 'pi.err'): (rd / n).unlink(missing_ok=True)\n"
+    "os.mkfifo(rd / 'rpc', 0o600)\n"
+    "if d['rules']: put(rd / 'sys.md', d['rules'])\n"
     "print(json.dumps({'agent_dir': str(ad), 'sess_dir': str(sd)}))\n"
 )
 
@@ -124,10 +125,13 @@ def validate_package(entry: Any) -> str | dict[str, Any]:
 
 
 def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
-    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
+    cfg, raw, host = PROFILES.get("pi") or {}, profile.get("pi_packages"), profile.get("host")
+    extra = ("local_packages", *(f"local_{k}_packages" for k in ("plugin", "web") if profile.get(k)))
+    more = extra if host == "local" else ("remote_packages",) if host == "remote" and not cfg.get("packages") else ()
+    seqs = [raw] if raw is not None else [cfg.get(k, ()) for k in ("packages", *more)]
+    if any(isinstance(seq, str | bytes) or not isinstance(seq, Sequence) for seq in seqs):
         raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
+    items = [validate_package(entry) for seq in seqs for entry in seq]
     return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
 
 
@@ -153,24 +157,9 @@ def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
         raise
 
 
-def ccu_daemon_registered() -> bool:
-    tdir = Path(e) if (e := os.environ.get("AGENT_CORE_TOOLS_DIR")) else Path.home() / ".local/state/agent-core/tools"
-    if (tdir / "ccu.sock").exists():
-        return True
-    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == 1:
-        if row.get("name") == "ccu" and isinstance(sock := row.get("socket"), str) and sock:
-            return True
-    return any(
-        (s.partition("=")[0].strip() if "=" in s and not s.startswith("=") else Path(s).name.removesuffix(".sock"))
-        == "ccu"
-        for part in os.environ.get("AGENT_CORE_TOOL_SOCKETS", "").split(",")
-        if (s := part.strip())
-    )
-
-
 def mcp_flags(profile: Mapping[str, Any], *, local: bool = True) -> tuple[bool, bool]:
     want = bool(profile.get("pi_mcp", (PROFILES.get("pi") or {}).get("mcp", True)))
-    ccu = want and local and not ccu_daemon_registered()
+    ccu = want and local
     return want and (ccu or bool(profile.get("mcp"))), ccu
 
 
@@ -196,15 +185,18 @@ def remote_prepare(
     role: str,
     profile: Mapping[str, Any],
     *,
+    step: str,
     secrets: Mapping[str, str] | None = None,
     env_file: str = "",
     home: str = "~/.local/state/cc-unichat/pi",
+    rules: str = "",
 ) -> dict[str, Any]:
     files, sec = home_files(profile, local=False), dict(secrets or ())
     if bad := [k for k in sec if not (k.isidentifier() and k.isascii())]:
         raise ValueError(f"invalid secret {bad[0]!r}")
     env_body = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sec.items())
-    return {"home": home, "role": role, "files": files, "env_file": env_file if sec else "", "env_body": env_body}
+    out = {"home": home, "role": role, "files": files, "env_file": env_file if sec else "", "env_body": env_body}
+    return out | {"step": step, "rules": rules}
 
 
 def prepare_home(
@@ -228,6 +220,15 @@ def prepare_home(
     return agent_dir, sess_dir
 
 
+async def verify_packages(agent_dir: Path, profile: Mapping[str, Any], run: Callable[..., Any]) -> None:
+    for entry in resolve_packages(profile):
+        if m := GIT_PIN.fullmatch(src := entry if isinstance(entry, str) else entry["source"]):
+            repo = agent_dir / "git" / (m[1].lower() if m[1] else m[2] or m[3] or "") / m[4].removesuffix(".git")
+            code, out = await run("git", "--git-dir", str(repo / ".git"), "rev-parse", "HEAD", f"{m[5]}^{{commit}}")
+            if code or len(revs := out.splitlines()) != 2 or not revs[0] or revs[0] != revs[1]:
+                raise RuntimeError(f"missing or stale pi package checkout: {src}")
+
+
 def session_arg(sess_dir: Path, session_id: str) -> str:
     matches = sorted(sess_dir.glob(f"*_{session_id}.jsonl"))
     return str(matches[-1]) if matches else session_id
@@ -239,7 +240,6 @@ def pi_argv(
     effort: str,
     profile: Mapping[str, Any],
     *,
-    mode: str = "rpc",
     session_dir: Path | None = None,
     session_id: str | None = None,
     resume: str | None = None,
@@ -247,25 +247,11 @@ def pi_argv(
     local: bool = True,
 ) -> list[str]:
     base_flags, mcp = resolve_args(profile), mcp_flags(profile, local=local)[0]
-    cmd = [resolve_binary(local=local), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
+    cmd = [resolve_binary(local=local), "--mode", "rpc", *base_flags, *(["--provider", provider] if provider else [])]
     cmd += ["--model", model, "--thinking", effort, *(("--no-mcp",) if not mcp else ())]
     pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
     extra = profile.get("args", ())
     return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
-
-
-def argv(
-    provider: str | None,
-    model: str,
-    effort: str,
-    rules: str,
-    profile: Mapping[str, Any],
-    *,
-    resume: str | None = None,
-    local: bool = True,
-) -> tuple[list[str], bytes]:
-    cmd = pi_argv(provider, model, effort, profile, mode="json", resume=resume, local=local)
-    return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
 
 
 def consumed_seqs(event: Mapping[str, Any]) -> list[int]:

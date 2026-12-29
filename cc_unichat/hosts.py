@@ -6,13 +6,15 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
+from ccu.ro import BOX, JOB, META, dep_depths, role_host, seq
+from ccu.ro import HOLD_BOX as HOLD_BOX
+
 from . import config
 from .model import Decision, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, JOB, BOX, HOLD_BOX = "lane-meta", "job", "box", "hold-box"
 EVIDENCE_CHARS = 200_000
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
@@ -74,18 +76,12 @@ def deps(task: Task) -> tuple[str, ...]:
 
 
 def generations(state: State, tasks: Iterable[Task] | None = None) -> dict[str, int]:
-    memo: dict[str, int] = {}
-
-    def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
-        if tid in memo:
-            return memo[tid]
-        if not isinstance(t := state.subjects.get(tid), Task) or tid in stack:
-            return 0
-        nxt = stack | {tid}
-        g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
-        return memo.setdefault(tid, g)
-
-    return {t.id: depth(t.id) for t in (state.of(Task) if tasks is None else tasks)}
+    return dep_depths(
+        (t.id for t in (state.of(Task) if tasks is None else tasks)),
+        lambda tid: (d for d in deps(t) if isinstance(state.subjects.get(d), Task))
+        if isinstance(t := state.subjects.get(tid), Task)
+        else (),
+    )
 
 
 def run_fenced(state: State, run: Run) -> bool:
@@ -236,10 +232,6 @@ def dep_evidence(state: State, task: Task, *, inline: bool = True) -> list[dict[
     return rows
 
 
-def seq(id: str) -> int:
-    return int(head) if (head := id.split("-")[1].split(".")[0] if "-" in id else "").isdigit() else 0
-
-
 def pool_cap(state: State, task: Task, pool: str) -> int:
     budget, lane = state.subjects.get("budget"), state.subjects.get(task.lane)
     repo_name = task.repo or (lane.context.partition(":")[0] if isinstance(lane, Lane) and lane.context else None)
@@ -285,9 +277,7 @@ def capped(role: str) -> bool:
 
 
 def host(run: Run) -> str | None:
-    if run.role == JOB:
-        return "local" if run.host == "local" else BOX
-    return PROFILES["role"].get(run.role, {}).get("host")
+    return role_host(run.role, run.host, PROFILES["role"])
 
 
 def local(run: Run) -> bool:
@@ -295,11 +285,8 @@ def local(run: Run) -> bool:
 
 
 def boxed(subject: Task | Run) -> bool:
-    if isinstance(subject, Run):
-        return host(subject) in ("remote", BOX)
-    if subject.role == JOB:
-        return subject.needs.get("host") != "local"
-    return PROFILES["role"].get(subject.role, {}).get("host") == "remote"
+    run_host = subject.host if isinstance(subject, Run) else subject.needs.get("host")
+    return role_host(subject.role, run_host, PROFILES["role"]) in ("remote", BOX)
 
 
 def lane_caps(state: State, lane: Lane) -> dict[str, Any]:

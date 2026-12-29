@@ -9,7 +9,7 @@ import sqlite3
 import time
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from datetime import time as clock_time
@@ -30,15 +30,50 @@ RAISED = re.compile(r"Raise \$([\d,]+) today")
 PR_FIELDS = ("url", "title", "state")
 
 
-def _merge(base: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
-    deep = {k: _merge(base[k], v) for k, v in over.items() if isinstance(v, dict) and isinstance(base.get(k), dict)}
+def user_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "unichat"
+
+
+def merged(base: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
+    deep = {k: merged(base[k], v) for k, v in over.items() if isinstance(v, dict) and isinstance(base.get(k), dict)}
     return dict(base) | dict(over) | deep
+
+
+def _repo_config(machine: Mapping[str, Any]) -> dict[str, Any]:
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "cc-unichat/config.toml"
+    try:
+        repos = tomllib.loads(state.read_text()).get("repos") if state.is_file() else None
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    if not isinstance(repos, Mapping):
+        return {}
+    name = machine["repo"] if "repo" in machine else (next(iter(repos)) if len(repos) == 1 else None)
+    if not (isinstance(name, str) and isinstance(path := repos.get(name), str) and (clone := Path(path).expanduser()).is_dir()):
+        return {}
+    import subprocess
+
+    try:
+        shown = subprocess.run(
+            ["git", "-C", str(clone), "show", "origin/HEAD^{commit}:.claude/unichat/config.toml"],
+            capture_output=True, text=True, timeout=30,
+        )
+        repo = tomllib.loads(shown.stdout) if shown.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, tomllib.TOMLDecodeError):
+        return {}
+    return {k: v for k, v in repo.items() if k not in ("secrets", "webhook")}
 
 
 def profiles() -> dict[str, Any]:
     base = tomllib.loads((Path(__file__).resolve().parent.parent / "cc_unichat/profiles.toml").read_text())
-    cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "unichat/config.toml"
-    return _merge(base, tomllib.loads(cfg.read_text())) if cfg.is_file() else base
+    if not (cfg := user_dir() / "config.toml").is_file():
+        return merged(base, _repo_config({}))
+    try:
+        machine = tomllib.loads(cfg.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return base
+    repo = _repo_config(machine)
+    machine.pop("repo", None)
+    return merged(merged(base, repo), machine)
 
 
 def dec(v: Any) -> Any:
@@ -47,9 +82,7 @@ def dec(v: Any) -> Any:
             match next(iter(v.items())):
                 case ("~w", [list(u), d, bool(o)]):
                     return {"until": sorted(u), "deadline": d, "owner": o}
-                case ("~s", list(xs)):
-                    return [dec(x) for x in xs]
-                case ("~t", list(xs)):
+                case ("~s" | "~t", list(xs)):
                     return [dec(x) for x in xs]
                 case ("~d", dict(m)):
                     return {k: dec(x) for k, x in m.items()}
@@ -134,48 +167,39 @@ def _open(
     return {sid: _row(kind, data) for sid, kind, data in _open_rows(db, "id, kind, data", f"{tail} order by rowid", kinds, on, d)}
 
 
-def _budget(db: sqlite3.Connection, prof: Mapping[str, Any], on: str = "", d: tuple[str, ...] = ()) -> dict[str, Any]:
-    row = db.execute(f"select data from subjects where {on}id = ?", (*d, BUDGET)).fetchone()
-    if row is not None:
-        return dec(json.loads(row[0]))
-    b = prof["budget"]
+def default_budget(b: Mapping[str, Any]) -> dict[str, Any]:
     ceilings = {str(r): float(v) for r, v in b["ceilings"].items()}
     floats = {k: float(v) for k in ("drive", "meta_base") if (v := b.get(k)) is not None}
     return {"id": BUDGET, "ceilings": ceilings, "meta": b["meta"], "zone": b["zone"], **floats}
 
 
-def _bounds(at: float, zone: str) -> tuple[float, float]:
+def _budget(db: sqlite3.Connection, prof: Mapping[str, Any], on: str = "", d: tuple[str, ...] = ()) -> dict[str, Any]:
+    row = db.execute(f"select data from subjects where {on}id = ?", (*d, BUDGET)).fetchone()
+    return dec(json.loads(row[0])) if row is not None else default_budget(prof["budget"])
+
+
+def bounds(at: float, zone: str) -> tuple[float, float]:
     day = datetime.fromtimestamp(at, tz := ZoneInfo(zone)).date()
     return datetime.combine(day, clock_time(), tz).timestamp(), datetime.combine(day + timedelta(1), clock_time(), tz).timestamp()
 
 
-def _today(at: float, zone: str) -> str:
+def today(at: float, zone: str) -> str:
     return datetime.fromtimestamp(at, ZoneInfo(zone)).date().isoformat()
 
 
-def _clock(zone: str, ts: float, fmt: str = "%a %-I:%M %p %Z") -> str:
+def clock_in(zone: str, ts: float, fmt: str = "%a %-I:%M %p %Z") -> str:
     return datetime.fromtimestamp(ts, ZoneInfo(zone)).strftime(fmt)
 
 
-def _host(r: Mapping[str, Any], roles: Mapping[str, Any]) -> str | None:
-    if r["role"] == JOB:
-        return "local" if r.get("host") == "local" else BOX
-    return roles.get(r["role"], {}).get("host")
+def role_host(role: str, run_host: str | None, roles: Mapping[str, Any]) -> str | None:
+    return ("local" if run_host == "local" else BOX) if role == JOB else roles.get(role, {}).get("host")
 
 
-def _local(r: Mapping[str, Any], roles: Mapping[str, Any]) -> bool:
-    return _host(r, roles) == "local"
-
-
-def _boxed(r: Mapping[str, Any], roles: Mapping[str, Any]) -> bool:
-    return _host(r, roles) in ("remote", BOX)
-
-
-def _model_of(r: Mapping[str, Any]) -> str | None:
-    if r.get("model"):
-        return r["model"]
+def pick_model(model: str | None, tokens: Mapping[str, int] | None) -> str | None:
+    if model:
+        return model
     by: Counter[str] = Counter()
-    for k, n in (r.get("tokens") or {}).items():
+    for k, n in (tokens or {}).items():
         if m := k.partition("/")[0] if "/" in k else "":
             by[m] += n
     return max(by, key=by.__getitem__) if by else None
@@ -266,20 +290,27 @@ def _blocked_by(
     return out
 
 
-def _generations(subs: Mapping[str, tuple[str, dict[str, Any]]], tasks: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+def dep_depths(ids: Iterable[str], parents: Callable[[str], Iterable[str]]) -> dict[str, int]:
     memo: dict[str, int] = {}
 
     def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
         if tid in memo:
             return memo[tid]
-        entry = subs.get(tid)
-        if not entry or entry[0] != "Task" or tid in stack:
+        if tid in stack:
             return 0
         nxt = stack | {tid}
-        g = max((depth(dep, nxt) + 1 for dep in _deps(entry[1]) if (e := subs.get(dep)) and e[0] == "Task"), default=0)
-        return memo.setdefault(tid, g)
+        return memo.setdefault(tid, max((depth(d, nxt) + 1 for d in parents(tid)), default=0))
 
-    return {t["id"]: depth(t["id"]) for t in tasks}
+    return {tid: depth(tid) for tid in ids}
+
+
+def _generations(subs: Mapping[str, tuple[str, dict[str, Any]]], tasks: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    return dep_depths(
+        (t["id"] for t in tasks),
+        lambda tid: (dep for dep in _deps(e[1]) if (d := subs.get(dep)) and d[0] == "Task")
+        if (e := subs.get(tid)) and e[0] == "Task"
+        else (),
+    )
 
 
 def _flat(doc: Mapping[str, Any]) -> str:
@@ -384,17 +415,13 @@ def _ask_of(
     return None
 
 
-def _ask_drives(subs: Mapping[str, tuple[str, dict[str, Any]]], works: set[str], ids: Iterable[str | None]) -> dict[str | None, str | None]:
-    found: dict[str | None, str | None] = {}
-    for start in ids:
-        path, aid = [start], start
-        while aid not in found and (e := subs.get(aid or "")) and e[0] == "Ask" and aid not in works:
-            ask = e[1]
-            aid = ask.get("parent") or (subs[ask["about"]][1].get("ask") if ask.get("about") in subs else None)
-            path.append(aid)
-        hit = found[aid] if aid in found else aid if (e := subs.get(aid or "")) and e[0] == "Ask" else None
-        found |= dict.fromkeys(path, hit)
-    return found
+def _ask_drive(subs: Mapping[str, tuple[str, dict[str, Any]]], works: set[str], aid: str | None) -> str | None:
+    seen: set[str | None] = set()
+    while aid not in seen and (e := subs.get(aid or "")) and e[0] == "Ask" and aid not in works:
+        seen.add(aid)
+        ask = e[1]
+        aid = ask.get("parent") or (subs[ask["about"]][1].get("ask") if ask.get("about") in subs else None)
+    return aid if (e := subs.get(aid or "")) and e[0] == "Ask" else None
 
 
 def _rank(subs: Mapping[str, tuple[str, dict[str, Any]]], r: Mapping[str, Any]) -> str:
@@ -414,27 +441,31 @@ def _key_of(
     if (rk := _rank(subs, r)) != "2" or not works:
         return rk
     ids = r.get("asks") or () if (ab := subs.get(r.get("about") or "")) and ab[0] == "Lane" else (_ask_of(db, subs, r.get("about") or "", on, d),)
-    found = {dr for aid in ids if (dr := _ask_drives(subs, works, (aid,))[aid])}
+    found = {dr for aid in ids if (dr := _ask_drive(subs, works, aid))}
     return next(iter(found)) if len(found) == 1 else rk
 
 
-def _why_held(r: Mapping[str, Any]) -> str:
-    ids = (r.get("wait") or {}).get("until") or ()
+def held_reason(ids: Iterable[str]) -> str:
     return "spend" if BUDGET in ids else "quota" if HOLD_BOX in ids else "slot"
 
 
-def _age(started: float | None, at: float) -> str:
+def age(started: float | None, at: float) -> str:
     if started is None:
         return "starting"
     s = max(0, int(at - started))
     return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{(s % 3600) // 60}m"
 
 
-def _section(name: str, rows: list[str], total: int | None = None, top: int | None = None) -> str:
+def section(name: str, rows: list[str], total: int | None = None, top: int | None = None) -> str:
     if not rows:
         return f"{name}: none"
     more = [f"  +{len(rows) - top} more"] if top is not None and len(rows) > top else []
     return "\n".join([f"{name} ({len(rows) if total is None else total}):", *rows[:top], *more])
+
+
+def format_run(rid: str, role: str, lane: str | None, started: float | None, at: float, host: str | None, workspace: str | None) -> str:
+    box = f"{host} ({workspace})" if host and workspace and workspace != host else host or workspace
+    return f"  {rid}  {role}  {lane or '-'}  {age(started, at)}{f'  {box}' if box else ''}"
 
 
 def _card_row(subs: Mapping[str, tuple[str, dict[str, Any]]], kind: str, d: Mapping[str, Any]) -> str:
@@ -447,7 +478,7 @@ def _card_row(subs: Mapping[str, tuple[str, dict[str, Any]]], kind: str, d: Mapp
 
 def _hold_row(zone: str, h: Mapping[str, Any]) -> str:
     dl = (h.get("wait") or {}).get("deadline")
-    return f"  {h['id']}  {h['why']}" + (f", frees {_clock(zone, dl)}" if dl is not None else "")
+    return f"  {h['id']}  {h['why']}" + (f", frees {clock_in(zone, dl)}" if dl is not None else "")
 
 
 def _run_fenced(subs: Mapping[str, tuple[str, dict[str, Any]]], r: Mapping[str, Any]) -> bool:
@@ -493,19 +524,24 @@ def _runs_today(db: sqlite3.Connection, start: float, on: str = "", d: tuple[str
     return [dec(json.loads(data)) for _, data in rows]
 
 
-def _hosts(db: sqlite3.Connection, at: float, prof: Mapping[str, Any], on: str = "", d: tuple[str, ...] = ()) -> dict[str, Any]:
-    zone, roles = _budget(db, prof, on, d)["zone"], prof["role"]
-    start, end = _bounds(at, zone)
-    runs = _runs_today(db, start, on, d)
-    spent = [r for r in runs if ((r.get("wait") is not None and r.get("held") is None) or (r.get("finished") is not None and start <= r["finished"] < end))]
+def _spent_runs(runs: Sequence[Mapping[str, Any]], start: float, end: float) -> list[Mapping[str, Any]]:
+    return [r for r in runs if (r.get("wait") is not None and r.get("held") is None) or (r.get("finished") is not None and start <= r["finished"] < end)]
+
+
+def _hosts_of(runs: Sequence[Mapping[str, Any]], spent: Sequence[Mapping[str, Any]], start: float, end: float, roles: Mapping[str, Any]) -> dict[str, Any]:
     loc = [
         {"run": r["id"], "role": r["role"], "about": r["about"], "started": r.get("started"), "finished": r.get("finished")}
         for r in runs
-        if _local(r, roles) and r.get("started") is not None and r["started"] < end and (r.get("finished") or end) >= start
+        if role_host(r["role"], r.get("host"), roles) == "local" and r.get("started") is not None and r["started"] < end and (r.get("finished") or end) >= start
     ]
-    rel = sum(1 for r in spent if r.get("finished") is not None and r.get("stream") and _boxed(r, roles))
-    held = sorted(r["id"] for r in runs if r.get("wait") is not None and r.get("held") is not None)
-    return {"released": rel, "held": held, "local": loc}
+    rel = sum(1 for r in spent if r.get("finished") is not None and r.get("stream") and role_host(r["role"], r.get("host"), roles) in ("remote", BOX))
+    return {"released": rel, "held": sorted(r["id"] for r in runs if r.get("wait") is not None and r.get("held") is not None), "local": loc}
+
+
+def _hosts(db: sqlite3.Connection, at: float, prof: Mapping[str, Any], on: str = "", d: tuple[str, ...] = ()) -> dict[str, Any]:
+    start, end = bounds(at, _budget(db, prof, on, d)["zone"])
+    runs = _runs_today(db, start, on, d)
+    return _hosts_of(runs, _spent_runs(runs, start, end), start, end, prof["role"])
 
 
 def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any], on: str = "", d: tuple[str, ...] = ()) -> str:
@@ -535,11 +571,10 @@ def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any], on: str = 
         on_ids = list(dict.fromkeys([*on_ids, *kids, *(("owner",) if owner else ())]))
         if on_ids:
             lanes.append(f"  {ln['id']}  waiting: {', '.join(on_ids[:5])}" + (f" (+{len(on_ids) - 5})" if len(on_ids) > 5 else ""))
-    runs = []
-    for r in sorted((r for r in open_runs if r.get("held") is None), key=lambda r: (r.get("started") or at, r["id"])):
-        h, ws = r.get("host"), r.get("workspace")
-        box = f"{h} ({ws})" if h and ws and ws != h else h or ws
-        runs.append(f"  {r['id']}  {r['role']}  {r.get('lane') or _lane_of(subs, r['id']) or '-'}  {_age(r.get('started'), at)}{f'  {box}' if box else ''}")
+    runs = [
+        format_run(r["id"], r["role"], r.get("lane") or _lane_of(subs, r["id"]), r.get("started"), at, r.get("host"), r.get("workspace"))
+        for r in sorted((r for r in open_runs if r.get("held") is None), key=lambda r: (r.get("started") or at, r["id"]))
+    ]
     busy = {r["about"] for r in open_runs if r["role"] != "judge" and not _run_fenced(subs, r)}
     free = [t for t in tasks if t["id"] not in busy]
     _by_ids(db, (t["lane"] for t in free), subs, on, d)
@@ -563,7 +598,7 @@ def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any], on: str = 
         ),
     )
     queue = [f"  {t['id']}  {t['role']}  {t['lane']}  {(t.get('title') or t['brief'].strip().split('\n', 1)[0] or t['id'])[:60]}" for t in queued_tasks]
-    queue += [f"  {r['id']}  {r['role']}  {r.get('lane') or _lane_of(subs, r['id']) or '-'}  held ({_why_held(r)}, {r['about']})" for r in held_runs]
+    queue += [f"  {r['id']}  {r['role']}  {r.get('lane') or _lane_of(subs, r['id']) or '-'}  held ({held_reason((r.get('wait') or {}).get('until') or ())}, {r['about']})" for r in held_runs]
     holds = [_hold_row(zone, s) for s in sorted((s for k, s in opened if k == "Hold"), key=lambda h: h["id"]) if (s.get("wait") or {}).get("deadline")]
     blocked = [
         f"  {t['id']}  {t['role']}  {t['lane']}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
@@ -572,7 +607,7 @@ def _live(db: sqlite3.Connection, at: float, prof: Mapping[str, Any], on: str = 
     ]
     cards = [_card_row(subs, k, dec_s) for k, dec_s in sorted(open_decs, key=lambda kd: (kd[1]["lane"], kd[1]["id"]))]
     parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), *(("Holds", holds),) * bool(holds), *(("Blocked", blocked),) * bool(blocked), ("Open cards", cards))
-    return "\n".join(_section(name, rows) for name, rows in parts)
+    return "\n".join(section(name, rows) for name, rows in parts)
 
 
 def _attention(db: sqlite3.Connection, prof: Mapping[str, Any], top: int = 10, on: str = "", d: tuple[str, ...] = ()) -> str:
@@ -582,7 +617,7 @@ def _attention(db: sqlite3.Connection, prof: Mapping[str, Any], top: int = 10, o
     _load_deps(db, open_tasks, subs, on, d)
     _by_ids(db, (s["change"] for k, s in opened if k in ("Approval", "PastQueue")), subs, on, d)
     runs = [s for k, s in opened if k == "Run" and s["role"] != "judge"]
-    held = Counter(_why_held(r) for r in runs if r.get("held") is not None)
+    held = Counter(held_reason((r.get("wait") or {}).get("until") or ()) for r in runs if r.get("held") is not None)
     stops = sorted((why, n) for why, n in held.items() if why != "slot")
     tasks = [t for t in open_tasks if t["id"] not in {r["about"] for r in runs}]
     stuck = sorted(((t, f) for t in tasks if (f := _blockers(subs, t)[1])), key=lambda tf: (seq(tf[0]["id"]), tf[0]["id"]))
@@ -595,7 +630,7 @@ def _attention(db: sqlite3.Connection, prof: Mapping[str, Any], top: int = 10, o
     faults = [f"  {c['id']}  {c['lane']}  red: {', '.join(n for n, v in (c.get('checks') or {}).items() if v in RED)}" for c in red]
     parts = (("Waiting on you", cards, None), ("Holds", holds, len(pauses) + sum(n for _, n in stops)), ("Blocked", blocked, None), ("Faults", faults, None))
     quiet = f"{len(runs) - held.total()} running, {ready + held['slot']} ready to start, {len(tasks) - ready - len(stuck)} waiting on other work, {sum(k == 'Lane' for k, _ in opened)} open lanes"
-    return "\n".join([*(_section(n, r, t, top) for n, r, t in parts), f"Quiet: {quiet}; `ccu show --all` lists every row."])
+    return "\n".join([*(section(n, r, t, top) for n, r, t in parts), f"Quiet: {quiet}; `ccu show --all` lists every row."])
 
 
 def _open_ask_tasks(
@@ -680,15 +715,15 @@ def _ask_facts(
             row |= {"blocked_by": blk} if blk else {}
             if r is not None:
                 row |= {"run": r["id"]} | ({"host": r["host"]} if r.get("host") else {}) | ({"progress": r["progress"]} if r.get("progress") else {})
-                row |= {k: _clock(zone, v) for k in ("started", "stepped") if (v := r.get(k)) is not None}
+                row |= {k: clock_in(zone, v) for k in ("started", "stepped") if (v := r.get(k)) is not None}
             if isinstance(eta := (t.get("needs") or {}).get("eta"), int | float) and not isinstance(eta, bool):
-                row["lands"] = _clock(zone, float(eta))
+                row["lands"] = clock_in(zone, float(eta))
             rows.append(row)
     last = None
     if (p := _last_post(db, aid, [aid, *(cid for cid, _ in children)], on, d)) is not None:
-        last = {"post": p["id"], "at": _clock(zone, p["at"]), "summary": _flat(p["doc"])[:200]}
+        last = {"post": p["id"], "at": clock_in(zone, p["at"]), "summary": _flat(p["doc"])[:200]}
         if p.get("lands") is not None:
-            last["lands"] = _clock(zone, p["lands"])
+            last["lands"] = clock_in(zone, p["lands"])
     return {"running": rows, "last_told": last}
 
 
@@ -697,6 +732,17 @@ def _lane_box(db: sqlite3.Connection, lane_id: str, on: str = "", d: tuple[str, 
     asks = [dec(json.loads(raw)) for (raw,) in db.execute(q, (*d, lane_id))]
     drv = max(asks, key=lambda a: (a.get("wait") is not None, seq(a["id"])), default=None)
     return {"mail": drv["mail"], "operator": drv.get("operator") or "operator"} if drv and drv.get("mail") else {}
+
+
+def _archived_citation(db: sqlite3.Connection, drive: str, target: str) -> dict[str, Any] | None:
+    row = db.execute(
+        "select s.drive, s.kind, s.data from refs r "
+        "join state st on st.key = 'inert' "
+        "join subjects s on s.drive = st.drive and s.id = r.target "
+        "where r.kind = 'archive' and r.drive = ? and r.target = ? order by st.drive limit 1",
+        (drive, target),
+    ).fetchone()
+    return None if row is None else _row(row[1], row[2])[1] | {"archived": True, "archive": row[0], "inert": True}
 
 
 def read_show(
@@ -721,7 +767,8 @@ def read_show(
     if subject:
         row = db.execute(f"select kind, data from subjects where {on}id = ?", (*d, subject)).fetchone()
         if row is None:
-            return {"unknown": subject}
+            found = _archived_citation(db, d[0], subject) if d else None
+            return found if found is not None else {"unknown": subject}
         kind, found = _row(row[0], row[1])
         if kind == "Task":
             runs = [
@@ -733,7 +780,7 @@ def read_show(
             ]
             subs = {subject: (kind, found)}
             _load_deps(db, (found,), subs, on, d)
-            gen = _generations(subs, (found,)).get(subject, 0) if found.get("after") else 0
+            gen = _generations(subs, (found,))[subject] if found.get("after") else 0
             blk = {}
             if found.get("wait") is not None:
                 open_runs = _open(db, ("Run",), on, d)
@@ -764,9 +811,9 @@ def read_spend(
 ) -> dict[str, Any]:
     plan, roles = _budget(db, prof, on, d), prof["role"]
     zone = plan["zone"]
-    start, end = _bounds(at, zone)
+    start, end = bounds(at, zone)
     all_runs = _runs_today(db, start, on, d)
-    runs = [r for r in all_runs if (r.get("wait") is not None and r.get("held") is None) or (r.get("finished") is not None and start <= r["finished"] < end)]
+    runs = _spent_runs(all_runs, start, end)
     subs: dict[str, tuple[str, dict[str, Any]]] = {r["id"]: ("Run", r) for r in runs}
     need: set[str] = {META, *(k for k in plan["ceilings"] if k not in RANKS), *([subject] if subject else ())}
     for r in runs:
@@ -792,12 +839,12 @@ def read_spend(
             lane = _lane_of(subs, r["id"])
             for k in (_key_of(db, subs, r, works, on, d), *(("meta",) if lane == META else ())):
                 by_key[k] += usd
-            cols = {"lane": lane, "role": r["role"], "model": _model_of(r), "class": "meta" if lane == META else "product", "ask": _ask_of(db, subs, r["id"], on, d)}
+            cols = {"lane": lane, "role": r["role"], "model": pick_model(r.get("model"), r.get("tokens")), "class": "meta" if lane == META else "product", "ask": _ask_of(db, subs, r["id"], on, d)}
             for k, v in cols.items():
                 by[k][v or "unknown"] += usd
         for key, count in (r.get("tokens") or {}).items():
             kinds[key.rpartition("/")[2]] += count
-    day, adds = _today(at, zone), defaultdict(float)
+    day, adds = today(at, zone), defaultdict(float)
     for (raw,) in db.execute(f"select data from subjects where {on}kind = 'Raise'", d):
         r = dec(json.loads(raw))
         if r.get("day") == day and (m := RAISED.fullmatch(r.get("answer") or "")):
@@ -831,16 +878,9 @@ def read_spend(
         RANKS[k] if k in RANKS else f"drive {dname(k)} ({k})": [by_key[k], ceiling(k)]
         for k in (*plan["ceilings"], *sorted((k for k in by_key if k not in RANKS), key=seq), *meta_key)
     }
-    loc = [
-        {"run": r["id"], "role": r["role"], "about": r["about"], "started": r.get("started"), "finished": r.get("finished")}
-        for r in all_runs
-        if _local(r, roles) and r.get("started") is not None and r["started"] < end and (r.get("finished") or end) >= start
-    ]
-    rel = sum(1 for r in runs if r.get("finished") is not None and r.get("stream") and _boxed(r, roles))
-    held = sorted(r["id"] for r in all_runs if r.get("wait") is not None and r.get("held") is not None)
     out: dict[str, Any] = {"day": day, "dollars": total, "by": {k: dict(v) for k, v in by.items()}, "tokens": dict(kinds)}
     out |= {"ceilings": caps, "per_merged_change": product / merged if merged else None, "per_answered_ask": product / answered if answered else None}
-    return out | {"meta_share": meta / total if total else 0.0, "released": rel, "held": held, "local": loc}
+    return out | {"meta_share": meta / total if total else 0.0, **_hosts_of(all_runs, runs, start, end, roles)}
 
 
 def read_log(
@@ -893,59 +933,51 @@ def _caller_refused(
     if not local or not (rid := data.get("run")):
         return None
     row = db.execute(f"select kind, data from subjects where {on}id = ?", (*d, rid)).fetchone()
-    if row is not None and row[0] == "Run" and _host(dec(json.loads(row[1])), prof["role"]) == "remote":
+    if row is not None and row[0] == "Run" and role_host((r := dec(json.loads(row[1])))["role"], r.get("host"), prof["role"]) == "remote":
         return f"{rid} is a remote run and must call the daemon over the tailnet"
     return None
 
 
 def _resolve_drive(
-    db: sqlite3.Connection,
-    explicit: str | None,
-    run_id: object,
-    local: bool,
-) -> tuple[str | None, str | None]:
+    db: sqlite3.Connection, explicit: str | None, run_id: object, local: bool, prof: Mapping[str, Any] | None = None
+) -> tuple[str | None, str | None, Mapping[str, Any] | None]:
     rid = run_id if isinstance(run_id, str) and run_id else None
     rows = db.execute("select drive, data from subjects where id = ? and kind = 'Run'", (rid,)).fetchall() if rid else []
     if explicit:
         if len(rows) > 1:
-            return None, f"ambiguous drive for run {rid}"
+            return None, f"ambiguous drive for run {rid}", prof
         if rows and rows[0][0] != explicit:
-            return None, f"run {rid} belongs to {rows[0][0]}, not {explicit}"
-        return explicit, None
+            return None, f"run {rid} belongs to {rows[0][0]}, not {explicit}", prof
+        return explicit, None, prof
     if not rid:
-        return None, "drive id is required"
+        return None, "drive id is required", prof
     if not rows:
-        return None, f"unknown run {rid}; drive id is required"
+        return None, f"unknown run {rid}; drive id is required", prof
     if len(rows) > 1:
-        return None, f"ambiguous drive for run {rid}"
+        return None, f"ambiguous drive for run {rid}", prof
     owned_drive, raw_s = rows[0]
     raw = dec(json.loads(raw_s))
     if raw.get("wait") is None:
-        return None, f"run {rid} is closed; drive id is required"
-    if local and _host(raw, profiles()["role"]) == "remote":
-        return None, f"{rid} is a remote run and must call the daemon over the tailnet"
-    return owned_drive, None
+        return None, f"run {rid} is closed; drive id is required", prof
+    if local:
+        prof = prof or profiles()
+        if role_host(raw["role"], raw.get("host"), prof["role"]) == "remote":
+            return None, f"{rid} is a remote run and must call the daemon over the tailnet", prof
+    return owned_drive, None, prof
 
 
 def read_db(
-    db: sqlite3.Connection,
-    kind: str,
-    subject: str,
-    data: Mapping[str, Any],
-    *,
-    now: float | None = None,
-    local: bool = True,
-    drive: str | None = None,
+    db: sqlite3.Connection, kind: str, subject: str, data: Mapping[str, Any], *,
+    now: float | None = None, local: bool = True, drive: str | None = None, prof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     at = now_fn() if now is None else now
     try:
-        multi = _has_drive(db)
-        if multi:
+        if _has_drive(db):
+            top = drive if isinstance(drive, str) and drive else None
             data_dr = data.get("drive") if isinstance(data.get("drive"), str) and data.get("drive") else None
-            if drive and data_dr and drive != data_dr:
-                return {"refused": f"conflicting drive {drive} vs {data_dr}"}
-            explicit = drive if isinstance(drive, str) and drive else data_dr
-            dr, why = _resolve_drive(db, explicit, data.get("run"), local)
+            if top and data_dr and top != data_dr:
+                return {"refused": f"conflicting drive {top} vs {data_dr}"}
+            dr, why, prof = _resolve_drive(db, top or data_dr, data.get("run"), local, prof)
             if why is not None:
                 return {"refused": why}
             assert dr is not None
@@ -953,35 +985,30 @@ def read_db(
         else:
             on, d = "", ()
         with _snapshot(db, on, d) as saved_seq:
-            prof = profiles() if (local and data.get("run")) or kind == "spend" or (kind == "show" and not data.get("list")) else None
+            if prof is None and ((local and data.get("run")) or kind == "spend" or (kind == "show" and not data.get("list"))):
+                prof = profiles()
             if prof is not None and (why := _caller_refused(db, data, prof, local, on, d)):
                 return {"refused": why}
             if kind == "log":
                 return read_log(db, subject, data, saved_seq, on, d)
             if kind == "spend":
-                return read_spend(db, at, prof or profiles(), subject=subject, on=on, d=d)
+                assert prof is not None
+                return read_spend(db, at, prof, subject=subject, on=on, d=d)
             return read_show(db, subject, data, at, prof, on, d)
     except RuntimeError as error:
         return {"refused": str(error)}
 
 
 def read_request(
-    path: Path | str,
-    kind: str,
-    subject: str,
-    data: Mapping[str, Any],
-    *,
-    now: float | None = None,
-    local: bool = True,
-    drive: str | None = None,
+    path: Path | str, kind: str, subject: str, data: Mapping[str, Any], *,
+    now: float | None = None, local: bool = True, drive: str | None = None, prof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    db_path = Path(path)
-    if not db_path.is_file():
+    if not (db_path := Path(path)).is_file():
         return {"refused": f"no saved log at {db_path}"}
     escaped = os.path.realpath(db_path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
     uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
     try:
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)) as db:
-            return read_db(db, kind, subject, data, now=now, local=local, drive=drive)
+            return read_db(db, kind, subject, data, now=now, local=local, drive=drive, prof=prof)
     except sqlite3.Error as error:
         return {"refused": f"cannot read {db_path}: {error}"}

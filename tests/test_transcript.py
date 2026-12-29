@@ -481,8 +481,10 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
     executors = {k: noop for k in ("run.follow", "run.stop", "run.steer", "lane.stop", "publish", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell")} | {"run.start": start_run}
     store = log.DriveLog(tmp_path / "held.db")
     drives = Drives(store, executors, now=lambda: 100.0, slots=PhysicalSlots(local=4, boxes=2))
+    channel = web.Web(drives)
     sock = tmp_path / "held.sock"
     unix_srv = await drives.listen(sock)
+    await channel.listen(port=0)
 
     async def settle_all() -> None:
         while pending := [t for d in drives.daemons.values() for t in d.running if not t.done()]:
@@ -516,7 +518,7 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         with stream_a.open("ab") as f:
             f.write(line2[:c1])
         w_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": imm["next"], "wait": True}))
-        await wait_until(lambda: active_watches[0] == 1 and len(da.followers) == 1)
+        await wait_until(lambda: active_watches[0] == 1 and len(channel._tx_waiters.get("drive-a", ())) == 1)
         wakes_0, opens_0 = wake_count[0], watch_opens[0]
         await asyncio.sleep(0.05)
         assert not w_task.done() and wake_count[0] == wakes_0 and watch_opens[0] == opens_0
@@ -529,32 +531,32 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
             f.write(line2[c2:])
         got = await asyncio.wait_for(w_task, 2.0)
         assert got == {"entries": [{"cursor": imm["next"] + len(line2), "role": "assistant", "text": "after partial"}], "next": imm["next"] + len(line2), "ended": False}
-        assert active_watches[0] == 0 and not da.followers
+        assert active_watches[0] == 0 and not channel._tx_waiters and not da.followers
 
         # Worker wait:true returns immediately on run state change; ended worker does not hang on follow_turn.
         end_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": got["next"], "wait": True}))
-        await wait_until(lambda: active_watches[0] == 1 and len(da.followers) == 1)
+        await wait_until(lambda: active_watches[0] == 1 and len(channel._tx_waiters.get("drive-a", ())) == 1)
         da.submit("run.ended", run_a, {"outcome": "ok"})
         assert await asyncio.wait_for(end_task, 2.0) == {"entries": [], "next": got["next"], "ended": True}
-        assert active_watches[0] == 0 and not da.followers
+        assert active_watches[0] == 0 and not channel._tx_waiters
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": got["next"], "ended": True}
 
-        # Client disconnect releases both runner.watched and followers promptly.
+        # Client disconnect releases both runner.watched and waiters promptly.
         b0 = await unix_rpc(sock, {"drive": "drive-b", "kind": "transcript", "subject": run_b, "after": 0})
         _, w_disc = await asyncio.open_unix_connection(str(sock))
         w_disc.write(json.dumps({"drive": "drive-b", "kind": "transcript", "subject": run_b, "after": b0["next"], "wait": True}).encode() + b"\n")
         await w_disc.drain()
-        await wait_until(lambda: active_watches[0] == 1 and len(db.followers) == 1)
+        await wait_until(lambda: active_watches[0] == 1 and len(channel._tx_waiters.get("drive-b", ())) == 1)
         w_disc.close()
         await w_disc.wait_closed()
-        await wait_until(lambda: active_watches[0] == 0 and not db.followers)
+        await wait_until(lambda: active_watches[0] == 0 and not channel._tx_waiters)
 
         # Resident Pi coordinator wait:true, follow_turn across turns, drive isolation, and already-started next_run.
         await settle_all()
         t1 = da.state["lane-a"].run
         assert t1 is not None
         t1_wait = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": 0, "wait": True, "follow_turn": True}))
-        await wait_until(lambda: active_watches[0] == 1 and len(da.followers) == 1)
+        await wait_until(lambda: active_watches[0] == 1 and len(channel._tx_waiters.get("drive-a", ())) == 1)
         with res_a.open("ab") as f:
             f.write(
                 (
@@ -569,7 +571,7 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True}) == {"entries": [], "next": t1_got["next"], "ended": True}
 
         ft_task = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}))
-        await wait_until(lambda: len(da.followers) == 1)
+        await wait_until(lambda: len(channel._tx_waiters.get("drive-a", ())) == 1)
         assert active_watches[0] == 0
         await unix_rpc(sock, {"drive": "drive-b", "kind": "steer", "subject": "lane-b", "data": {"text": "other drive", "request_id": "ht-b1"}})
         await settle_all()
@@ -579,7 +581,7 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         ft_res = await asyncio.wait_for(ft_task, 2.0)
         t2 = da.state["lane-a"].run
         assert t2 is not None and t2 != t1
-        assert ft_res == {"entries": [], "next": t1_got["next"], "ended": True, "next_run": t2} and not da.followers
+        assert ft_res == {"entries": [], "next": t1_got["next"], "ended": True, "next_run": t2} and not channel._tx_waiters
 
         # Client resets cursor to 0 for next_run; already-started next_run also returns immediately from t1 EOF.
         t2_wait = asyncio.create_task(unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": 0, "wait": True, "follow_turn": True}))
@@ -595,18 +597,19 @@ async def test_held_transcript_wait_follow_turn_partial_and_disconnect(
         assert [(e["role"], e["text"]) for e in t2_got["entries"]] == [("assistant", "coord turn 2")] and t2_got["ended"] is False
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t1, "after": t1_got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": t1_got["next"], "ended": True, "next_run": t2}
 
-        # Disconnect while waiting for next coordinator turn releases followers; stopped lane returns immediately.
+        # Disconnect while waiting for next coordinator turn releases waiters; stopped lane returns immediately.
         da.submit("run.ended", t2, {"outcome": "ok"})
         _, w_ft = await asyncio.open_unix_connection(str(sock))
         w_ft.write(json.dumps({"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}).encode() + b"\n")
         await w_ft.drain()
-        await wait_until(lambda: len(da.followers) == 1)
+        await wait_until(lambda: len(channel._tx_waiters.get("drive-a", ())) == 1)
         w_ft.close()
         await w_ft.wait_closed()
-        await wait_until(lambda: not da.followers)
+        await wait_until(lambda: not channel._tx_waiters)
         da.submit("lane.stopped", "lane-a", {"why": "done"})
         assert await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": t2, "after": t2_got["next"], "wait": True, "follow_turn": True}) == {"entries": [], "next": t2_got["next"], "ended": True}
     finally:
+        await channel.close()
         unix_srv.close()
         for d in drives.daemons.values():
             if d.timer is not None:
@@ -645,7 +648,7 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
             active_watches -= 1
 
     monkeypatch.setattr(run, "watched", tracked_watched)
-    monkeypatch.setattr(web, "HOLD_WAIT", 0.25)
+    monkeypatch.setattr(web, "HOLD_WAIT", 2.0)
     monkeypatch.setattr(web, "MAX_HELD_TRANSCRIPTS", 2)
 
     async def noop(_id: str, _effect: Effect, _state: State) -> None:
@@ -691,14 +694,39 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
         assert got["ended"] is False and [e["text"] for e in got["entries"]] == ["from reader"]
         cur = got["next"]
 
-        # 2. Bounded timeout returns cleanly without hanging and releases watchers.
+        # 2. Shared MAX_HELD_TRANSCRIPTS cap across terminal and browser, plus browser disconnect cleanup.
+        _, w_sock = await asyncio.open_unix_connection(str(sock))
+        w_sock.write(json.dumps({"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True}).encode() + b"\n")
+        await w_sock.drain()
+        _, w_http = await asyncio.open_connection("127.0.0.1", http_port)
+        w_http.write(f"GET /api/run/{run_a}/transcript?drive=drive-a&after={cur}&wait=1 HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nX-CCU-Token: {channel.token}\r\n\r\n".encode())
+        await w_http.drain()
+        for _ in range(100):
+            if channel._held_tx == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert channel._held_tx == 2
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True})
+        assert (await http_get(http_port, f"/api/run/{run_a}/transcript?drive=drive-a&after={cur}&wait=1", {"X-CCU-Token": channel.token}))[0] == 429
+        w_sock.close()
+        w_http.close()
+        await asyncio.gather(w_sock.wait_closed(), w_http.wait_closed())
+        for _ in range(100):
+            if active_watches == 0 and channel._held_tx == 0 and not channel._tx_waiters:
+                break
+            await asyncio.sleep(0.01)
+        assert active_watches == 0 and channel._held_tx == 0 and not channel._tx_waiters
+
+        # 3. Bounded timeout returns cleanly without hanging and releases watchers.
+        monkeypatch.setattr(web, "HOLD_WAIT", 0.25)
         timed = await asyncio.wait_for(
             unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True}),
             timeout=2.0,
         )
         assert timed == {"entries": [], "next": cur, "ended": False} and active_watches == 0
 
-        # 3. HTTP held follow wakes on run.ended and runs on ccu-web-reader.
+        # 4. HTTP held follow wakes on run.ended and runs on ccu-web-reader; no-reader refuses held wait.
+        monkeypatch.setattr(web, "HOLD_WAIT", 2.0)
         watch_threads.clear()
         http_waiter = asyncio.create_task(
             http_get(http_port, f"/api/run/{run_a}/transcript?drive=drive-a&after={cur}&wait=1", {"X-CCU-Token": channel.token})
@@ -712,6 +740,8 @@ async def test_held_transcript_via_independent_dashboard_reader_and_bounds(
         code_h, body_h = await asyncio.wait_for(http_waiter, timeout=2.0)
         assert code_h == 200 and json.loads(body_h) == {"entries": [], "next": cur, "ended": True}
         assert active_watches == 0 and not channel._tx_waiters
+        drives.reader = None
+        assert "refused" in await unix_rpc(sock, {"drive": "drive-a", "kind": "transcript", "subject": run_a, "after": cur, "wait": True})
     finally:
         await channel.close()
         unix_srv.close()

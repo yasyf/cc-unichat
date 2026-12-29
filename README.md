@@ -39,7 +39,7 @@ Install the `ccu` plugin from this repository's marketplace in Claude Code (depe
 /plugin install ccu@cc-unichat
 ```
 
-Installing `ccu@cc-unichat` adds the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/` and the `ccu:starting-drives` skill under `cc_unichat/plugin/skills/`. Operator and research runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there. A coordinator's guidance is `cc_unichat/roles/owner.md` alone on every model: it is given no skill.
+Installing `ccu@cc-unichat` adds the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/` and the `ccu:starting-drives` and `ccu:authoring-decisions` skills under `cc_unichat/plugin/skills/`. Operator and research runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there. A coordinator's guidance is `cc_unichat/roles/owner.md` alone on every model: it is given no skill, and `voice/rules.md` has it hand a decision's card draft to a `research` worker, which loads `ccu:authoring-decisions`.
 
 The pack has one hook, `run_inbox` (`PostToolUse`): in a `ccu` run (`HOOKS_CCU_RUN` set), it runs `ccu inbox` after each tool call and injects any new mail for the run as context.
 
@@ -73,11 +73,11 @@ At start the daemon logs the layers in use, naming the repo, its clone and its c
 
 ccu reads the repo layer once, at start. After the target repo's `.claude/unichat/` changes, fetch its clone (`git -C <clone> fetch`), then restart the daemon.
 
-## Handover and writer lock
+## Writer lock
 
-`ccu daemon`, `ccu handover <live> <copy>`, and `ccu handover --back <copy> <live>` coordinate through the shared machine-level writer lock (`~/.local/state/cc-unichat/log.lock`, overridable via `CCU_LOG_LOCK`). Returning a copy stages the completed handover stamp (`handover` removed, `handover.gen` incremented) before publishing to the live log in a single atomic backup commit.
+`ccu daemon` and `cc_unichat.log.carry_back` coordinate through the shared machine-level writer lock (`~/.local/state/cc-unichat/log.lock`, overridable via `CCU_LOG_LOCK`). Reverse transfer stages into a fresh sibling file before publishing atomically.
 
-**Precondition before takeover:** stop any uncooperative old writers (pre-lock builds that do not acquire the writer lock) and disable their automatic relaunch before running `handover` or starting a replacement daemon, since only lock-aware builds exclude each other.
+**Precondition before takeover:** stop any uncooperative old writers (pre-lock builds that do not acquire the writer lock) and disable their automatic relaunch before transferring or starting a replacement daemon, since only lock-aware builds exclude each other.
 
 ## Get started
 

@@ -267,13 +267,15 @@ def cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
     monkeypatch.setattr(cli.cci, "drives", set)
     monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
     monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     @asynccontextmanager
-    async def served() -> AsyncIterator[cli.Daemon]:
-        up: asyncio.Future[cli.Daemon] = asyncio.get_running_loop().create_future()
+    async def served() -> AsyncIterator[cli.Drives]:
+        up: asyncio.Future[cli.Drives] = asyncio.get_running_loop().create_future()
 
-        async def on_webhook(d: cli.Daemon, *_: Any) -> AbstractAsyncContextManager[None]:
+        async def on_webhook(d: cli.Drives, *_: Any) -> AbstractAsyncContextManager[None]:
             return nullcontext(up.set_result(d))
 
         monkeypatch.setattr(cli.webhook, "listen", on_webhook)
@@ -285,11 +287,13 @@ def cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, An
             with suppress(asyncio.CancelledError):
                 await task
             if up.done() and not up.cancelled() and (d := up.result()):
-                for t in (pending := list(d.running)):
+                pending = [*(t for dm in d.daemons.values() for t in dm.running), *d.tasks]
+                for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-                d.timer and d.timer.cancel()
-                d.log.db.close()
+                for dm in d.daemons.values():
+                    dm.timer and dm.timer.cancel()
+                d.store.db.close()
 
     async def ccu(*args: str) -> bytes:
         res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))

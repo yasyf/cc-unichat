@@ -1,12 +1,26 @@
 import * as React from "react";
 import { cn } from "cn";
+import { mount as mountArchMap, validate as validateArchDoc, type ArchDoc } from "cc-ui/arch-map";
 import { isRecord, nonEmptyText } from "./types";
-import { Badge, Button, Card, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
+import { Badge, Button, Card, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
 
 export type LinkMap = Readonly<Record<string, string | null | undefined>>;
 export type Tone = "plain" | "info" | "good" | "warn" | "bad";
+export interface ChangeDetailSections {
+  title?: string | null; description?: string | null;
+  summary?: string | null; refresher?: string | null; stored_data?: string | null; surprise?: string | null;
+  hate_most?: string | null; show_me?: string | null; plan?: string | null; port?: string | null;
+}
+export interface ChangeDetail {
+  title?: string | null; body?: string | null; sections?: ChangeDetailSections | null;
+  files?: readonly string[] | null; checks?: Readonly<Record<string, string>> | null;
+  base?: string | null; branch?: string | null; url?: string | null;
+  recommended?: string | null; reason?: string | null;
+}
+export interface ChangeRenderContext { title?: string | null; recommended?: string | null; reason?: string | null; }
 export interface PageBlock {
   kind: string; id?: string | null; title?: string | null; text?: string | null; group?: string | null; tab?: string | null; fold?: boolean | null; visual?: string | null;
+  change?: string | null; change_detail?: ChangeDetail | null;
   columns?: readonly unknown[] | null; rows?: readonly unknown[] | null; recommended?: string | null; reason?: string | null;
   options?: readonly { label?: string | null; detail?: string | null; cost?: string | null; [key: string]: unknown }[] | null;
   [key: string]: unknown;
@@ -15,15 +29,24 @@ export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
 export interface BlocksProps {
   blocks?: readonly PageBlock[] | null;
   links?: LinkMap | null;
+  changeContext?: ChangeRenderContext | null;
   renderCustom?: (block: PageBlock) => React.ReactNode;
 }
 type Rec = Record<string, unknown>;
-type GraphNode = { id: string; label: string; sub?: string };
-type GraphEdge = { from: string; to: string; label: string; dashed: boolean };
+type FlowDir = "LR" | "RL" | "TD" | "BT";
+type GraphGroup = { id: string; label: string; parentId?: string };
+type GraphNode = { id: string; label: string; sub?: string; shape?: "diamond" | "pill" | "cylinder"; group?: string };
+type GraphEdge = { from: string; to: string; label: string; dashed: boolean; thick?: boolean; directed?: boolean; bidir?: boolean };
+
+const PageOpenContext = React.createContext<((pageId: string) => void) | null>(null);
+export function PageLinkProvider({ onOpenPage, children }: { onOpenPage: ((pageId: string) => void) | null; children: React.ReactNode }) {
+  return <PageOpenContext.Provider value={onOpenPage}>{children}</PageOpenContext.Provider>;
+}
 
 const PALETTE = ["#266b5c", "#2a78d6", "#eb6834", "#d99200", "#6250d6", "#d94645", "#1baf7a", "#c85b8e"];
 const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
 const PAGE_ID_RE = /^page-dec-([0-9]+)$/;
+const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif)(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*(?:;base64)?,/i;
@@ -58,14 +81,21 @@ const TITLE_CLS = "pb-block-title m-0 text-[0.9375rem] font-semibold leading-snu
 const TABLE_WRAP_CLS = "evidence-table-wrap relative w-full max-w-full overflow-x-visible border-0 bg-transparent sm:overflow-x-auto sm:rounded-lg sm:border sm:border-border sm:bg-card focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2";
 const TABLE_ROW_CLS = "flex flex-col gap-1.5 rounded-lg border border-border bg-secondary p-3 sm:table-row sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0 sm:last:[&>td]:border-b-0";
 const TABLE_CELL_CLS = "flex min-w-0 flex-col gap-0.5 p-0 [overflow-wrap:anywhere] [&+td]:border-t [&+td]:border-border [&+td]:pt-1.5 sm:table-cell sm:border-b sm:border-border sm:px-3 sm:py-2 sm:align-top sm:break-words sm:[&+td]:border-t-0 sm:[&+td]:pt-2";
-const STAGE_CLS = "pb-diagram-stage w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border bg-card focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 [&_.pb-graph-edge.is-active_path]:stroke-primary [&_.pb-graph-edge.is-active_path]:stroke-[2.4] [&_.pb-graph-node.is-active_rect]:stroke-primary [&_.pb-graph-node.is-active_rect]:stroke-[2.2]";
+const STAGE_CLS = "pb-diagram-stage w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border bg-card focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 [&_.pb-graph-edge.is-active_path]:stroke-primary [&_.pb-graph-edge.is-active_path]:stroke-[2.4] [&_.pb-graph-node.is-active_rect]:stroke-primary [&_.pb-graph-node.is-active_rect]:stroke-[2.2] [&_.pb-graph-node.is-active_polygon]:stroke-primary [&_.pb-graph-node.is-active_polygon]:stroke-[2.2]";
+const NON_FLOW_RE = /^(?:sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|gantt|pie|journey|gitGraph|mindmap|timeline|quadrantChart|requirementDiagram|C4\w+|sankey-beta|xychart-beta|block-beta|packet-beta)\b/i;
+const FLOW_DIRECTIVE_RE = /^(?:flowchart|graph|direction|style|classDef|class|linkStyle|click|accTitle|accDescr)\b/i;
+const FLOW_SHAPES: ReadonlyArray<[string, readonly string[], GraphNode["shape"]]> = [
+  ["(((", [")))"], "pill"], ["((", ["))"], "pill"], ["([", ["])"], "pill"], ["[[", ["]]"], undefined],
+  ["[(", [")]"], "cylinder"], ["{{", ["}}"], undefined], ["[/", ["/]", "\\]"], undefined], ["[\\", ["\\]", "/]"], undefined],
+  ["[", ["]"], undefined], ["(", [")"], undefined], ["{", ["}"], "diamond"], [">", ["]"], undefined],
+];
+const CHANGE_SECTIONS: ReadonlyArray<readonly [keyof ChangeDetailSections, string]> = [
+  ["summary", "Summary"], ["refresher", "Refresher"], ["stored_data", "Stored data"], ["surprise", "Biggest surprise"],
+  ["hate_most", "What you'll hate most"], ["show_me", "Show me"], ["plan", "Against the plan"], ["port", "Port"],
+];
 const FOLD_SUMMARY_CLS = "pb-fold-summary flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 text-[0.9375rem] select-none hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px] [&::-webkit-details-marker]:hidden";
 const trunc = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
-
-export function hasLinkMap(links: unknown): links is LinkMap {
-  return isRecord(links);
-}
 
 export function resolveSafeHref(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -82,15 +112,15 @@ export function resolveSafeHref(raw: unknown): string | null {
 }
 
 export function resolveLinkTarget(target: string, links: LinkMap | null = null): string | null {
-  if (!hasLinkMap(links)) return resolveSafeHref(target);
+  if (!isRecord(links)) return resolveSafeHref(target);
   return Object.prototype.hasOwnProperty.call(links, target) && typeof links[target] === "string"
     ? resolveSafeHref(links[target]) : null;
 }
 
 export function mergeLinkMaps(cardLinks: unknown, pageLinks: unknown): LinkMap | null {
-  const hasCard = hasLinkMap(cardLinks), hasPage = hasLinkMap(pageLinks);
+  const hasCard = isRecord(cardLinks), hasPage = isRecord(pageLinks);
   const pageNonEmpty = hasPage && Object.keys(pageLinks).length > 0;
-  return hasCard || pageNonEmpty ? { ...(hasCard ? cardLinks : {}), ...(hasPage ? pageLinks : {}) } : null;
+  return hasCard || pageNonEmpty ? { ...(hasCard ? (cardLinks as LinkMap) : {}), ...(hasPage ? (pageLinks as LinkMap) : {}) } : null;
 }
 
 function resolveSafeImageSrc(raw: unknown): string | null {
@@ -136,13 +166,36 @@ function tokenize(
   return out;
 }
 
-const SafeLink = ({ href, label }: { href: string; label: string }) => (
-  <a className={LINK_CLS} href={href} target="_blank" rel="noopener noreferrer">{label}</a>
-);
+export function parseLinkedPageId(href: unknown): string | null {
+  if (typeof href !== "string") return null;
+  const m = /^\/api\/pages\/([^/?#]+)$/.exec(href.trim());
+  if (!m) return null;
+  let decoded: string;
+  try { decoded = decodeURIComponent(m[1]); } catch { return null; }
+  return LINKED_PAGE_ID_RE.test(decoded) && !decoded.includes("..") ? decoded : null;
+}
+
+const SafeLink = ({ href, label }: { href: string; label: string }) => {
+  const onOpenPage = React.useContext(PageOpenContext);
+  const pageId = onOpenPage ? parseLinkedPageId(href) : null;
+  return (
+    <a
+      className={LINK_CLS}
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={pageId ? (ev) => {
+        if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        ev.preventDefault();
+        onOpenPage!(pageId);
+      } : undefined}
+    >{label}</a>
+  );
+};
 
 export function RichText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
-  const mapped = hasLinkMap(links);
+  const mapped = isRecord(links);
   return <>{tokenize(text, mapped ? REF_LINK_RE : PAGE_LINK_RE, (m) => {
     const label = m[2].trim();
     if (!label) return null;
@@ -161,7 +214,7 @@ const emphasisNodes = (text: string, at: number): React.ReactNode => (
 
 function InlineText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
-  const mapped = hasLinkMap(links);
+  const mapped = isRecord(links);
   return <>{tokenize(text, INLINE_TOKEN_RE, (m) => {
     if (m[1] !== undefined) return <code key={m.index} className="pb-inline-code rounded bg-secondary px-1 py-0.5 font-mono text-[0.85em]">{m[1]}</code>;
     if (m[2] !== undefined && m[3] !== undefined) {
@@ -377,23 +430,105 @@ function ChartSvg({ block }: { block: PageBlock }) {
   );
 }
 
+function cleanFlowLabel(raw: string): string {
+  let t = raw.trim();
+  if (t.length >= 2 && ((t[0] === '"' && t.endsWith('"')) || (t[0] === "'" && t.endsWith("'")))) t = t.slice(1, -1).replace(/\\(["'])/g, "$1");
+  if (t.length >= 2 && t[0] === "`" && t.endsWith("`")) t = t.slice(1, -1);
+  return t.replace(/<br\s*\/?>|\\n/gi, "\n").replace(/#quot;/gi, '"').replace(/#amp;/gi, "&").replace(/#lt;/gi, "<").replace(/#gt;/gi, ">").replace(/#39;/gi, "'").trim();
+}
+
+function splitFlowLine(line: string): string[] {
+  let inQ = false, depth = 0, start = 0;
+  const out: string[] = [];
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    if (c === '"' && line[i - 1] !== "\\") inQ = !inQ;
+    else if (!inQ) {
+      if (c === "%" && line[i + 1] === "%") { line = line.slice(0, i); break; }
+      if (c === "[" || c === "(" || c === "{") depth += 1;
+      else if ((c === "]" || c === ")" || c === "}") && depth > 0) depth -= 1;
+      else if (c === ";" && depth === 0) { const p = line.slice(start, i).trim(); if (p) out.push(p); start = i + 1; }
+    }
+  }
+  const tail = line.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function readFlowNode(s: string, at: number) {
+  let i = at;
+  while (i < s.length && /\s/.test(s[i])) i += 1;
+  if (i >= s.length || !/[A-Za-z0-9_]/.test(s[i])) return null;
+  const id0 = i;
+  while (i < s.length && (/[A-Za-z0-9_]/.test(s[i]) || ((s[i] === "-" && s[i - 1] !== "-" || s[i] === ".") && i + 1 < s.length && /[A-Za-z0-9_]/.test(s[i + 1])))) i += 1;
+  const id = s.slice(id0, i);
+  let label = "", shape: GraphNode["shape"];
+  for (const [open, closes, sh] of FLOW_SHAPES) {
+    if (!s.startsWith(open, i)) continue;
+    let j = i + open.length, inQ = false, depth = 0;
+    const nest = open.length === 1 && open !== ">" ? open : "";
+    for (; j < s.length; j += 1) {
+      if (s[j] === '"' && s[j - 1] !== "\\") { inQ = !inQ; continue; }
+      if (inQ) continue;
+      if (depth === 0) {
+        const hit = closes.find((c) => s.startsWith(c, j));
+        if (hit) { label = cleanFlowLabel(s.slice(i + open.length, j)); shape = sh; i = j + hit.length; break; }
+      }
+      if (nest && s[j] === nest) depth += 1;
+      else if (nest && s[j] === closes[0] && depth > 0) depth -= 1;
+    }
+    break;
+  }
+  const cls = s.slice(i).match(/^:::[A-Za-z0-9_-]+/);
+  if (cls) i += cls[0].length;
+  return { id, label, shape, next: i };
+}
+
+function readFlowNodes(s: string, at: number) {
+  const first = readFlowNode(s, at);
+  if (!first) return null;
+  const list = [first];
+  let pos = first.next;
+  for (let amp: RegExpMatchArray | null; (amp = s.slice(pos).match(/^\s*&\s*/)); ) {
+    const nxt = readFlowNode(s, pos + amp[0].length);
+    if (!nxt) break;
+    list.push(nxt); pos = nxt.next;
+  }
+  return { list, next: pos };
+}
+
+function readFlowArrow(s: string, at: number) {
+  let i = at;
+  while (i < s.length && /\s/.test(s[i])) i += 1;
+  const t = s.slice(i);
+  const dot = t.match(/^-\.\s+([\s\S]+?)\s+\.(->|-)/) ?? t.match(/^-\.([^.\n]+?)\.(->|-)/);
+  if (dot) return { label: cleanFlowLabel(dot[1]), dashed: true, thick: false, directed: dot[2] === "->", bidir: false, next: i + dot[0].length };
+  const thick = t.match(/^==\s+([\s\S]+?)\s+==+(>|=)/);
+  if (thick) return { label: cleanFlowLabel(thick[1]), dashed: false, thick: true, directed: thick[2] === ">", bidir: false, next: i + thick[0].length };
+  const solid = t.match(/^--\s+([\s\S]+?)\s+--+(>|-)/);
+  if (solid) return { label: cleanFlowLabel(solid[1]), dashed: false, thick: false, directed: solid[2] === ">", bidir: false, next: i + solid[0].length };
+  const opM = t.match(/^(<--+>|<-+\.+->|<==+>|o--+o|x--+x|-\.+->|--+>|==+>|-\.-|--+[ox]|---+|===+)/);
+  if (!opM) return null;
+  let next = i + opM[1].length, label = "", p = next;
+  while (p < s.length && /\s/.test(s[p])) p += 1;
+  if (s[p] === "|") {
+    let j = p + 1, inQ = false;
+    while (j < s.length && (inQ || s[j] !== "|")) { if (s[j] === '"' && s[j - 1] !== "\\") inQ = !inQ; j += 1; }
+    if (s[j] === "|") { label = cleanFlowLabel(s.slice(p + 1, j)); next = j + 1; }
+  }
+  const op = opM[1], bidir = /^[<ox]/.test(op);
+  return { label, dashed: op.includes("."), thick: op.includes("="), directed: op.endsWith(">") || bidir, bidir, next };
+}
+
 function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
   const nodes = new Map<string, GraphNode>(), edges: GraphEdge[] = [];
-  const groups: Array<{ title: string; nodes: Map<string, GraphNode>; edges: GraphEdge[] }> = [];
-  let activeGroup: (typeof groups)[number] | null = null, depth = 0, hasUngrouped = false;
-  const addNode = (t: Map<string, GraphNode>, id: string, lbl: string) => {
-    const cid = id.trim(), cl = lbl.trim().replace(/^["']|["']$/g, "");
+  let direction: FlowDir = "LR";
+  const addNode = (t: Map<string, GraphNode>, id: string, lbl: string, shape?: GraphNode["shape"], group?: string) => {
+    const cid = id.trim(), cl = lbl.trim();
     if (!cid) return;
     const prev = t.get(cid);
-    if (!prev) t.set(cid, { id: cid, label: cl || cid });
-    else if (cl && prev.label === cid) prev.label = cl;
-  };
-  const addEdge = (a: string, al: string, b: string, bl: string, label: string, dashed: boolean) => {
-    addNode(nodes, a, al); addNode(nodes, b, bl);
-    const e = { from: a, to: b, label, dashed };
-    edges.push(e);
-    if (activeGroup) { addNode(activeGroup.nodes, a, al); addNode(activeGroup.nodes, b, bl); activeGroup.edges.push(e); }
-    else hasUngrouped = true;
+    if (!prev) t.set(cid, { id: cid, label: cl || cid, shape, group });
+    else { if (cl && prev.label === cid) prev.label = cl; if (shape && !prev.shape) prev.shape = shape; if (group && !prev.group) prev.group = group; }
   };
   const lines = String(source ?? "").replace(/\r/g, "").split("\n");
   if (format === "dot") {
@@ -401,45 +536,77 @@ function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
       const line = raw.trim().replace(/;$/, "");
       if (!line || line.startsWith("//") || /^(?:di)?graph\b|\{|\}/i.test(line)) continue;
       const em = line.match(/^([A-Za-z0-9_.-]+)\s*->\s*([A-Za-z0-9_.-]+)(?:\s*\[([^\]]*)\])?/);
-      if (em) { const at = em[3] || ""; addEdge(em[1], "", em[2], "", at.match(/label\s*=\s*"([^"]*)"/)?.[1] || "", /style\s*=\s*"?dashed"?/i.test(at)); continue; }
+      if (em) { const at = em[3] || ""; addNode(nodes, em[1], ""); addNode(nodes, em[2], ""); edges.push({ from: em[1], to: em[2], label: at.match(/label\s*=\s*"([^"]*)"/)?.[1] || "", dashed: /style\s*=\s*"?dashed"?/i.test(at) }); continue; }
       const nm = line.match(/^([A-Za-z0-9_.-]+)\s*\[([^\]]*)\]/);
       if (nm) addNode(nodes, nm[1], nm[2].match(/label\s*=\s*"([^"]*)"/)?.[1] || "");
     }
-  } else {
-    const nt = /([A-Za-z0-9_.-]+)(?:\[\(([^)]+)\)\]|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})?/;
-    const edgeRe = new RegExp(`^${nt.source}\\s*(-->|-.->|---|-\\.\\s*([^.]+?)\\s*\\.->|-->\\|([^|]+)\\|)\\s*(?:\\|([^|]+)\\|\\s*)?${nt.source}$`);
-    const apply = (m: RegExpMatchArray) =>
-      addEdge(m[1], m[2] || m[3] || m[4] || m[5] || "", m[10], m[11] || m[12] || m[13] || m[14] || "", (m[7] || m[8] || m[9] || "").trim(), m[6].startsWith("-."));
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (!line || line.startsWith("%%")) continue;
-      const sm = line.match(/^subgraph\s+(.+)$/i);
+    return nodes.size && edges.length ? { direction, nodes: Array.from(nodes.values()), edges, groups: null, inlineGroups: undefined as GraphGroup[] | undefined } : null;
+  }
+
+  type Sub = { id: string; title: string; parentId?: string; nodes: Map<string, GraphNode>; edges: GraphEdge[]; hasNodes: boolean; depth: number };
+  const allSubs: Sub[] = [], stack: Sub[] = [];
+  let hasUngrouped = false, sawHead = false, hasNested = false;
+  for (const raw of lines) {
+    for (const stmt of splitFlowLine(raw)) {
+      if (!sawHead) {
+        if (NON_FLOW_RE.test(stmt)) return null;
+        const hm = stmt.match(/^(?:flowchart|graph)(?:\s+(LR|RL|TD|TB|BT))?$/i);
+        sawHead = true;
+        if (hm) { const d = (hm[1] || "LR").toUpperCase(); direction = d === "TB" ? "TD" : (d as FlowDir); continue; }
+      }
+      const sm = stmt.match(/^subgraph\s+(.+)$/i);
       if (sm) {
-        if (depth++ === 0) {
-          const r = sm[1].trim(), title = (r.match(/^[A-Za-z0-9_.-]+\s*\[([^\]]+)\]$/)?.[1] ?? r).trim().replace(/^["']|["']$/g, "");
-          groups.push(activeGroup = { title, nodes: new Map(), edges: [] });
-        }
+        const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), parent = stack[stack.length - 1];
+        if (parent) hasNested = true;
+        const title = bm ? cleanFlowLabel(bm[2]) : cleanFlowLabel(sm[1]), id = bm ? bm[1] : `sub-${allSubs.length + 1}`;
+        const rec: Sub = { id, title: title || id, parentId: parent?.id, nodes: new Map(), edges: [], hasNodes: false, depth: stack.length };
+        allSubs.push(rec); stack.push(rec);
         continue;
       }
-      if (/^end$/i.test(line)) { if (depth > 0 && --depth === 0) activeGroup = null; continue; }
-      if (/^(?:flowchart|graph|direction|style|classDef|class)\b/i.test(line) || line.includes("~~~")) continue;
-      const parts = line.split(/\s+(?=-->|-.->|-\.\s*[^.]+?\s*\.->)/);
-      if (parts.length > 2) {
-        let prev = parts[0];
-        for (let idx = 1; idx < parts.length; idx += 1) { const m = `${prev} ${parts[idx]}`.match(edgeRe); if (!m) break; apply(m); prev = m[10]; }
-      } else { const m = line.match(edgeRe); if (m) apply(m); }
+      if (/^end$/i.test(stmt)) { if (stack.length) stack.pop(); continue; }
+      if (FLOW_DIRECTIVE_RE.test(stmt) || stmt.includes("~~~")) continue;
+      const cur = stack[stack.length - 1], top = stack[0];
+      const reg = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => {
+        addNode(nodes, tok.id, tok.label, tok.shape, cur?.id);
+        if (cur) cur.hasNodes = true;
+        if (top) addNode(top.nodes, tok.id, tok.label, tok.shape, cur?.id);
+      };
+      const lhs0 = readFlowNodes(stmt, 0);
+      if (!lhs0) continue;
+      let pos = lhs0.next;
+      while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
+      if (pos >= stmt.length) { lhs0.list.forEach(reg); continue; }
+      let lhs = lhs0.list, ok = true;
+      const pNodes = [...lhs], pEdges: GraphEdge[] = [];
+      while (pos < stmt.length) {
+        const arr = readFlowArrow(stmt, pos), rhs = arr ? readFlowNodes(stmt, arr.next) : null;
+        if (!arr || !rhs) { ok = false; break; }
+        for (const a of lhs) for (const b of rhs.list) pEdges.push({ from: a.id, to: b.id, label: arr.label, dashed: arr.dashed, thick: arr.thick, directed: arr.directed, bidir: arr.bidir });
+        pNodes.push(...rhs.list); lhs = rhs.list; pos = rhs.next;
+        while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
+      }
+      if (!ok || !pEdges.length) continue;
+      pNodes.forEach(reg);
+      for (const e of pEdges) { edges.push(e); if (top) top.edges.push(e); else hasUngrouped = true; }
     }
   }
   if (!nodes.size || !edges.length) return null;
-  const validGroups = !hasUngrouped && groups.length >= 2 && groups.every((g) => g.title && g.nodes.size > 0 && g.edges.length > 0)
-    ? groups.map((g) => ({ title: g.title, nodes: Array.from(g.nodes.values()), edges: g.edges })) : null;
-  return { nodes: Array.from(nodes.values()), edges, groups: validGroups };
+  const topSubs = allSubs.filter((g) => g.depth === 0);
+  const cross = edges.some((e) => { const ga = nodes.get(e.from)?.group, gb = nodes.get(e.to)?.group; return ga && gb && ga !== gb; });
+  const validGroups = !hasUngrouped && !hasNested && !cross && topSubs.length >= 2 && topSubs.every((g) => g.title && g.nodes.size > 0 && g.edges.length > 0)
+    ? topSubs.map((g) => ({ title: g.title, nodes: Array.from(g.nodes.values()), edges: g.edges })) : null;
+  const inlineGroups = !validGroups && allSubs.some((g) => g.hasNodes) ? allSubs.map((g) => ({ id: g.id, label: g.title, parentId: g.parentId })) : undefined;
+  return { direction, nodes: Array.from(nodes.values()), edges, groups: validGroups, inlineGroups };
 }
 
-function DirectedGraphSvg({ nodes, edges, ariaLabel, activeNodes, activeEdges }: {
-  nodes: GraphNode[]; edges: GraphEdge[]; ariaLabel: string; activeNodes?: ReadonlySet<string>; activeEdges?: ReadonlySet<string>;
+function DirectedGraphSvg({ nodes, edges, ariaLabel, direction = "LR", groups, activeNodes, activeEdges }: {
+  nodes: GraphNode[]; edges: GraphEdge[]; ariaLabel: string; direction?: FlowDir; groups?: readonly GraphGroup[]; activeNodes?: ReadonlySet<string>; activeEdges?: ReadonlySet<string>;
 }) {
-  const markerId = `pb-arrow-${React.useId().replace(/:/g, "")}`;
+  const uid = React.useId().replace(/:/g, ""), markerId = `pb-arrow-${uid}`, startMarkerId = `pb-arrow-s-${uid}`;
+  const stageRef = React.useRef<HTMLDivElement>(null);
+  const [hasMoreScroll, setHasMoreScroll] = React.useState(false);
+  const vertical = direction === "TD" || direction === "BT", reverse = direction === "RL" || direction === "BT";
+
   const idSet = new Set(nodes.map((n) => n.id)), inDeg = new Map(nodes.map((n) => [n.id, 0])), adj = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
   for (const e of edges) if (idSet.has(e.from) && idSet.has(e.to)) { adj.get(e.from)!.push(e.to); inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1); }
   const layer = new Map<string, number>(), queue = nodes.filter((n) => !inDeg.get(n.id)).map((n) => n.id);
@@ -449,49 +616,154 @@ function DirectedGraphSvg({ nodes, edges, ariaLabel, activeNodes, activeEdges }:
     const cur = queue.shift()!, nxtL = (layer.get(cur) || 0) + 1;
     for (const nxt of adj.get(cur) || []) if (!layer.has(nxt) || (layer.get(nxt)! < nxtL && nxtL < nodes.length)) { layer.set(nxt, nxtL); queue.push(nxt); }
   }
-  const cols = new Map<number, GraphNode[]>();
-  for (const n of nodes) { const c = layer.get(n.id) ?? 0; cols.set(c, [...(cols.get(c) ?? []), n]); }
-  const colKeys = Array.from(cols.keys()).sort((a, b) => a - b), nodeW = 148, nodeH = 54, gapX = 84, gapY = 26, pad = 18;
-  const maxRows = Math.max(1, ...colKeys.map((k) => cols.get(k)!.length));
-  const width = pad * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * gapX;
-  const height = pad * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY;
-  const pos = new Map<string, { x: number; y: number }>();
-  colKeys.forEach((ck, ci) => {
-    const list = cols.get(ck)!, startY = (height - (list.length * nodeH + Math.max(0, list.length - 1) * gapY)) / 2;
-    list.forEach((n, ri) => pos.set(n.id, { x: pad + ci * (nodeW + gapX), y: startY + ri * (nodeH + gapY) }));
+  const gIdx = new Map((groups ?? []).map((g, i) => [g.id, i]));
+  const buckets = new Map<number, GraphNode[]>();
+  for (const n of nodes) { const c = layer.get(n.id) ?? 0; buckets.set(c, [...(buckets.get(c) ?? []), n]); }
+  const keys = Array.from(buckets.keys()).sort((a, b) => (reverse ? b - a : a - b));
+  for (const k of keys) buckets.get(k)!.sort((a, b) => (gIdx.get(a.group ?? "") ?? 999) - (gIdx.get(b.group ?? "") ?? 999));
+
+  const meta = new Map<string, { w: number; h: number; lines: string[] }>();
+  for (const n of nodes) {
+    const ls = String(n.label || n.id).split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 3);
+    const lines = ls.length ? ls.map((l) => trunc(l, 22)) : [trunc(n.id, 22)];
+    const w = Math.max(148, Math.min(220, Math.ceil(Math.max(...lines.map((l) => l.length), n.sub ? Math.min(24, n.sub.length) * 0.85 : 0) * 7.5 + 26)));
+    const h = Math.max(54, 24 + lines.length * 16 + (n.sub ? 15 : 0) + (n.shape === "diamond" ? 12 : 0));
+    meta.set(n.id, { w, h, lines });
+  }
+
+  const hasGroups = Boolean(groups?.length && nodes.some((n) => n.group && gIdx.has(n.group)));
+  const gapMain = vertical ? 54 : 84, gapCross = 26, gGap = 22, padX = hasGroups ? 34 : 18, padTop = hasGroups ? 44 : 18;
+  const pos = new Map<string, { x: number; y: number; w: number; h: number }>();
+  const stepGap = (list: GraphNode[], i: number) =>
+    gapCross + (list[i - 1].group !== list[i].group && (list[i - 1].group || list[i].group) ? gGap : 0);
+  const mainSpan = (k: number) => Math.max(...buckets.get(k)!.map((n) => (vertical ? meta.get(n.id)!.h : meta.get(n.id)!.w)));
+  const crossSpan = (k: number) => {
+    const list = buckets.get(k)!;
+    return list.reduce((a, n, i) => a + (vertical ? meta.get(n.id)!.w : meta.get(n.id)!.h) + (i > 0 ? stepGap(list, i) : 0), 0);
+  };
+  const crossSpans = keys.map(crossSpan);
+  const maxCross = Math.max(vertical ? 148 : 54, ...crossSpans);
+  let mainPos = vertical ? padTop : padX;
+  keys.forEach((k, li) => {
+    const list = buckets.get(k)!, mSize = mainSpan(k);
+    let cPos = (vertical ? padX : padTop) + (maxCross - crossSpans[li]) / 2;
+    list.forEach((n, ci) => {
+      if (ci > 0) cPos += stepGap(list, ci);
+      const m = meta.get(n.id)!;
+      pos.set(
+        n.id,
+        vertical
+          ? { x: cPos, y: mainPos + (mSize - m.h) / 2, w: m.w, h: m.h }
+          : { x: mainPos + (mSize - m.w) / 2, y: cPos, w: m.w, h: m.h },
+      );
+      cPos += vertical ? m.w : m.h;
+    });
+    mainPos += mSize + gapMain;
   });
+
+  const gBoxes: Array<{ g: GraphGroup; x: number; y: number; w: number; h: number }> = [];
+  if (hasGroups && groups) {
+    const byId = new Map<string, { x: number; y: number; w: number; h: number }>();
+    for (const g of [...groups].reverse()) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const n of nodes) { if (n.group === g.id) { const p = pos.get(n.id)!; x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x + p.w); y1 = Math.max(y1, p.y + p.h); } }
+      for (const cg of groups) { if (cg.parentId === g.id && byId.has(cg.id)) { const b = byId.get(cg.id)!; x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h); } }
+      if (x0 < Infinity) { const b = { x: x0 - 14, y: y0 - 26, w: Math.max(x1 - x0 + 28, g.label.length * 7.2 + 24), h: y1 - y0 + 40 }; byId.set(g.id, b); gBoxes.unshift({ g, ...b }); }
+    }
+  }
+  const allRects = [...pos.values(), ...gBoxes];
+  const shiftX = Math.max(0, 18 - Math.min(18, ...allRects.map((r) => r.x)));
+  const shiftY = Math.max(0, 18 - Math.min(18, ...allRects.map((r) => r.y)));
+  const width = Math.max(200, Math.ceil(Math.max(0, ...allRects.map((r) => r.x + r.w)) + shiftX + 18));
+  const height = Math.max(90, Math.ceil(Math.max(0, ...allRects.map((r) => r.y + r.h)) + shiftY + 18));
+
+  React.useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => setHasMoreScroll(el.scrollWidth - el.clientWidth > 2 && el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
+    update();
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(update) : 0;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    el.addEventListener("scroll", update, { passive: true });
+    return () => { if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf); ro?.disconnect(); el.removeEventListener("scroll", update); };
+  }, [width, height]);
+
   return (
-    <div className={STAGE_CLS} tabIndex={0}>
-      <svg className="pb-svg-diagram mx-auto block max-w-none" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
-        <defs><marker id={markerId} viewBox="0 0 10 10" refX={8} refY={5} markerWidth={6} markerHeight={6} orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" /></marker></defs>
-        {edges.map((e, idx) => {
-          const a = pos.get(e.from), b = pos.get(e.to);
-          if (!a || !b) return null;
-          const fwd = b.x >= a.x, x1 = fwd ? a.x + nodeW : a.x, y1 = a.y + nodeH / 2, x2 = fwd ? b.x : b.x + nodeW, y2 = b.y + nodeH / 2, mx = (x1 + x2) / 2;
-          const d = e.from === e.to ? `M ${a.x + nodeW / 2} ${a.y} C ${a.x + nodeW / 2 - 22} ${a.y - 26}, ${a.x + nodeW / 2 + 22} ${a.y - 26}, ${a.x + nodeW / 2 + 6} ${a.y}` : `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
-          const lx = e.from === e.to ? a.x + nodeW / 2 : mx, ly = e.from === e.to ? a.y - 18 : (y1 + y2) / 2 - 6;
-          const lbl = trunc(e.label, 26), pillW = Math.max(32, lbl.length * 6.4 + 12);
-          return (
-            <g key={idx} className={cn("pb-graph-edge", activeEdges?.has(`${e.from}->${e.to}`) && "is-active")} data-from={e.from} data-to={e.to}>
-              <path d={d} fill="none" stroke="var(--muted-foreground)" strokeWidth={1.6} strokeDasharray={e.dashed ? "5 4" : undefined} markerEnd={`url(#${markerId})`} />
-              {lbl && <><rect x={lx - pillW / 2} y={ly - 10} width={pillW} height={15} rx={4} fill="var(--card)" /><text x={lx} y={ly + 1} textAnchor="middle" fontSize={10.5} fill="var(--muted-foreground)">{lbl}</text></>}
+    <div className="pb-diagram-wrap flex min-w-0 max-w-full flex-col gap-1">
+      <div className="relative min-w-0 max-w-full">
+        <div ref={stageRef} className={STAGE_CLS} tabIndex={0}>
+          <svg className="pb-svg-diagram mx-auto block max-w-none" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
+            <defs>
+              <marker id={markerId} viewBox="0 0 10 10" refX={8} refY={5} markerWidth={6} markerHeight={6} orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" /></marker>
+              <marker id={startMarkerId} viewBox="0 0 10 10" refX={2} refY={5} markerWidth={6} markerHeight={6} orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="var(--muted-foreground)" /></marker>
+            </defs>
+            <g transform={shiftX || shiftY ? `translate(${shiftX},${shiftY})` : undefined}>
+              {gBoxes.map(({ g, x, y, w, h }) => (
+                <g key={g.id} className="pb-graph-group" data-group-id={g.id}>
+                  <rect x={x} y={y} width={w} height={h} rx={12} fill="var(--secondary)" fillOpacity={0.55} stroke="var(--border)" strokeWidth={1.3} />
+                  <text x={x + 12} y={y + 17} fontSize={11.5} fontWeight={600} fill="var(--muted-foreground)">{g.label}</text>
+                </g>
+              ))}
+              {edges.map((e, idx) => {
+                const a = pos.get(e.from), b = pos.get(e.to);
+                if (!a || !b) return null;
+                let d: string, lx: number, ly: number;
+                if (e.from === e.to) {
+                  d = `M ${a.x + a.w / 2} ${a.y} C ${a.x + a.w / 2 - 22} ${a.y - 26}, ${a.x + a.w / 2 + 22} ${a.y - 26}, ${a.x + a.w / 2 + 6} ${a.y}`;
+                  lx = a.x + a.w / 2; ly = a.y - 18;
+                } else if (!vertical) {
+                  const fwd = b.x >= a.x, x1 = fwd ? a.x + a.w : a.x, y1 = a.y + a.h / 2, x2 = fwd ? b.x : b.x + b.w, y2 = b.y + b.h / 2, mx = (x1 + x2) / 2;
+                  d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`; lx = mx; ly = (y1 + y2) / 2 - 6;
+                } else {
+                  const down = b.y >= a.y, x1 = a.x + a.w / 2, y1 = down ? a.y + a.h : a.y, x2 = b.x + b.w / 2, y2 = down ? b.y : b.y + b.h, my = (y1 + y2) / 2;
+                  d = `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`; lx = (x1 + x2) / 2; ly = my - 4;
+                }
+                const lbl = trunc(e.label.replace(/\n+/g, " "), 26), pillW = Math.max(32, lbl.length * 6.4 + 12);
+                return (
+                  <g key={idx} className={cn("pb-graph-edge", activeEdges?.has(`${e.from}->${e.to}`) && "is-active")} data-from={e.from} data-to={e.to}>
+                    <path d={d} fill="none" stroke="var(--muted-foreground)" strokeWidth={e.thick ? 2.5 : 1.6} strokeDasharray={e.dashed ? "5 4" : undefined} markerEnd={e.directed !== false ? `url(#${markerId})` : undefined} markerStart={e.bidir ? `url(#${startMarkerId})` : undefined} />
+                    {lbl && <><rect x={lx - pillW / 2} y={ly - 10} width={pillW} height={15} rx={4} fill="var(--card)" /><text x={lx} y={ly + 1} textAnchor="middle" fontSize={10.5} fill="var(--muted-foreground)">{lbl}</text></>}
+                  </g>
+                );
+              })}
+              {nodes.map((n) => {
+                const p = pos.get(n.id), m = meta.get(n.id);
+                if (!p || !m) return null;
+                const cx = p.x + p.w / 2, blkH = m.lines.length * 16 + (n.sub ? 15 : 0), y0 = p.y + (p.h - blkH) / 2 + 12;
+                return (
+                  <g key={n.id} className={cn("pb-graph-node", activeNodes?.has(n.id) && "is-active")} data-node-id={n.id}>
+                    {n.shape === "diamond"
+                      ? <polygon points={`${cx},${p.y} ${p.x + p.w},${p.y + p.h / 2} ${cx},${p.y + p.h} ${p.x},${p.y + p.h / 2}`} fill="var(--card)" stroke="var(--border)" strokeWidth={1.5} />
+                      : <><rect x={p.x} y={p.y} width={p.w} height={p.h} rx={n.shape === "pill" ? p.h / 2 : 10} fill="var(--card)" stroke="var(--border)" strokeWidth={1.5} />{n.shape === "cylinder" && <ellipse cx={cx} cy={p.y + 7} rx={p.w / 2 - 2} ry={5} fill="var(--secondary)" stroke="var(--border)" strokeWidth={1.2} />}</>}
+                    <text x={cx} y={y0} textAnchor="middle" fontSize={12.5} fontWeight={600} fill="var(--foreground)">{m.lines.map((ln, li) => <tspan key={li} x={cx} dy={li === 0 ? 0 : 16}>{ln}</tspan>)}</text>
+                    {n.sub && <text x={cx} y={y0 + (m.lines.length - 1) * 16 + 16} textAnchor="middle" fontSize={10} fill="var(--muted-foreground)">{trunc(n.sub, 24)}</text>}
+                  </g>
+                );
+              })}
             </g>
-          );
-        })}
-        {nodes.map((n) => {
-          const p = pos.get(n.id);
-          if (!p) return null;
-          return (
-            <g key={n.id} className={cn("pb-graph-node", activeNodes?.has(n.id) && "is-active")} data-node-id={n.id}>
-              <rect x={p.x} y={p.y} width={nodeW} height={nodeH} rx={10} fill="var(--card)" stroke="var(--border)" strokeWidth={1.5} />
-              <text x={p.x + nodeW / 2} y={p.y + (n.sub ? 22 : 31)} textAnchor="middle" fontSize={12.5} fontWeight={600} fill="var(--foreground)">{trunc(String(n.label || n.id), 20)}</text>
-              {n.sub && <text x={p.x + nodeW / 2} y={p.y + 39} textAnchor="middle" fontSize={10} fill="var(--muted-foreground)">{trunc(n.sub, 24)}</text>}
-            </g>
-          );
-        })}
-      </svg>
+          </svg>
+        </div>
+        {hasMoreScroll && <div className="pb-diagram-scroll-fade pointer-events-none absolute inset-y-px right-px w-8 rounded-r-lg bg-gradient-to-l from-card to-transparent" aria-hidden="true" />}
+      </div>
+      {hasMoreScroll && <div className="flex justify-end"><span className="pb-diagram-scroll-cue inline-flex items-center rounded-full border border-border bg-secondary px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground" aria-hidden="true">Scroll →</span></div>}
     </div>
   );
+}
+
+function ArchMapView({ doc, onError }: { doc: ArchDoc; onError: () => void }) {
+  const ref = React.useRef<HTMLDivElement>(null), errRef = React.useRef(onError);
+  errRef.current = onError;
+  React.useEffect(() => {
+    const el = ref.current;
+    if (!el || !el.isConnected) return;
+    try {
+      const handle = mountArchMap(el, doc, { key: false, compact: false });
+      if (handle.problems.length) { handle.destroy(); errRef.current(); return; }
+      return () => handle.destroy();
+    } catch { errRef.current(); }
+  }, [doc]);
+  return <div ref={ref} className="pb-arch-map w-full min-w-0 max-w-full overflow-hidden" data-arch-engine="cc-ui" />;
 }
 
 const TabStrip = ({ labels, active, onPick, className, ariaLabel }: { labels: string[]; active: number; onPick: (i: number) => void; className?: string; ariaLabel?: string }) => (
@@ -503,7 +775,11 @@ const TabStrip = ({ labels, active, onPick, className, ariaLabel }: { labels: st
 );
 
 function ArchView({ doc, fallbackTitle, links }: { doc: Rec; fallbackTitle: string; links: LinkMap | null }) {
+  const [archErr, setArchErr] = React.useState(false);
+  const validCcUi = React.useMemo(() => validateArchDoc(doc).length === 0, [doc]);
+  React.useEffect(() => { setArchErr(false); }, [doc]);
   const [storyIdx, setStoryIdx] = React.useState(0), heading = nonEmptyText(doc.title) || nonEmptyText(doc.name);
+  if (validCcUi && !archErr && typeof window !== "undefined") return <ArchMapView doc={doc as unknown as ArchDoc} onError={() => setArchErr(true)} />;
   const nodes: GraphNode[] = asRecs(doc.nodes).filter((n) => typeof n.id === "string")
     .map((n) => ({ id: n.id as string, label: nonEmptyText(n.name) || (n.id as string), sub: nonEmptyText(n.medium) || nonEmptyText(n.role) || nonEmptyText(n.kind) || undefined }));
   const edges: GraphEdge[] = asRecs(doc.edges).filter((e) => typeof e.from === "string" && typeof e.to === "string")
@@ -542,7 +818,7 @@ function FoldBlock({ title, sub, blockKind, blockId, className, children }: { ti
             <span className="pb-fold-head flex min-w-0 flex-col gap-0.5"><strong>{title}</strong>{sub && <span className="pb-fold-sub text-[0.8125rem] text-muted-foreground">{sub}</span>}</span>
             <Badge variant="outline" className="pb-fold-cue gap-1 bg-card text-primary" aria-hidden="true">
               {open ? "Hide" : "Show"}
-              <svg className={cn("pb-fold-chevron size-3.5 transition-transform", open && "rotate-180")} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round"><path d="M4 6l4 4 4-4" /></svg>
+              <ChevronIcon expanded={open} className="pb-fold-chevron size-3.5" />
             </Badge>
           </summary>
         </CollapsibleTrigger>
@@ -585,7 +861,7 @@ function StoryStepper({ beats, links }: { beats: Array<{ label: string; text: st
   );
 }
 
-function normalizeVisualBlock(block: PageBlock): PageBlock {
+export function normalizeVisualBlock(block: PageBlock): PageBlock {
   const visual = nonEmptyText(block.visual), source = typeof block.source === "string" ? block.source : "", caption = block.caption;
   if (visual === "chart" || visual === "compare" || visual === "arch") {
     try {
@@ -601,10 +877,223 @@ function normalizeVisualBlock(block: PageBlock): PageBlock {
   return visual === "mermaid" || visual === "dot" ? { kind: "diagram", format: visual, source, caption } : { kind: "code", language: visual, source, caption };
 }
 
-function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"]): React.ReactNode | null {
+const normEq = (a: unknown, b: unknown) => {
+  const l = nonEmptyText(a).replace(/\s+/g, " ").toLowerCase(), r = nonEmptyText(b).replace(/\s+/g, " ").toLowerCase();
+  return Boolean(l && r && l === r);
+};
+
+function checkTone(state: string): Tone {
+  const s = state.toLowerCase();
+  if (/^(?:success|pass|passed|green|ok|skipped|neutral)$/.test(s)) return "good";
+  if (/^(?:failure|fail|failed|error|red|bad|timed_out|action_required|cancelled|canceled)$/.test(s)) return "bad";
+  return /^(?:pending|queued|in_progress|running|working|waiting|expected)$/.test(s) ? "warn" : "plain";
+}
+
+export function normalizeChangeDetail(raw: unknown): ChangeDetail | null {
+  if (!isRecord(raw)) return null;
+  const sec = isRecord(raw.sections) ? raw.sections : null;
+  const sections: ChangeDetailSections = {};
+  if (sec) {
+    if (nonEmptyText(sec.title)) sections.title = nonEmptyText(sec.title);
+    if (nonEmptyText(sec.description)) sections.description = nonEmptyText(sec.description);
+    for (const [k] of CHANGE_SECTIONS) {
+      const v = nonEmptyText(sec[k]);
+      if (v) sections[k] = v;
+    }
+  }
+  const checks: Record<string, string> = {};
+  if (isRecord(raw.checks)) {
+    for (const [k, v] of Object.entries(raw.checks)) {
+      const name = nonEmptyText(k), st = typeof v === "string" ? v.trim() : "";
+      if (name && st) checks[name] = st;
+    }
+  }
+  const files = Array.isArray(raw.files) ? raw.files.map(nonEmptyText).filter(Boolean) : [];
+  return {
+    title: nonEmptyText(raw.title),
+    body: nonEmptyText(raw.body),
+    sections,
+    files,
+    checks,
+    base: nonEmptyText(raw.base),
+    branch: nonEmptyText(raw.branch),
+    url: nonEmptyText(raw.url),
+    recommended: nonEmptyText(raw.recommended) || null,
+    reason: nonEmptyText(raw.reason) || null,
+  };
+}
+
+export function ChangeDetailView({
+  changeId, detail, showChangeId = true, outerTitle = null, outerRecommended = null, outerReason = null, links = null,
+}: {
+  changeId?: string | null; detail: ChangeDetail | null; showChangeId?: boolean;
+  outerTitle?: string | null; outerRecommended?: string | null; outerReason?: string | null; links?: LinkMap | null;
+}) {
+  const cid = nonEmptyText(changeId);
+  if (!detail) {
+    return (
+      <Card className="change-detail gap-2 p-3 shadow-none" data-change-id={cid || undefined} data-change-detail="unavailable">
+        {showChangeId && cid && (
+          <div className="change-detail-head flex flex-wrap items-center gap-2">
+            <code className="change-detail-id rounded-sm border border-border bg-secondary px-1.5 py-0.5 font-mono text-xs font-semibold text-foreground">{cid}</code>
+          </div>
+        )}
+        <p className="muted-state change-detail-unavailable m-0 text-sm text-muted-foreground">Change details unavailable.</p>
+      </Card>
+    );
+  }
+  const title = nonEmptyText(detail.sections?.title) || nonEmptyText(detail.title);
+  const showTitle = Boolean(title) && !normEq(title, outerTitle) && (!showChangeId || !normEq(title, cid));
+  const description = nonEmptyText(detail.sections?.description) || nonEmptyText(detail.body);
+  const normDesc = description.replace(/\s+/g, " ").toLowerCase();
+  const extraSections = CHANGE_SECTIONS.flatMap(([k, label]) => {
+    const text = nonEmptyText(detail.sections?.[k]);
+    return text && !normDesc.includes(text.replace(/\s+/g, " ").toLowerCase()) ? [{ key: k, label, text }] : [];
+  });
+  const branch = nonEmptyText(detail.branch), base = nonEmptyText(detail.base);
+  const safeUrl = resolveSafeHref(detail.url);
+  const checks = isRecord(detail.checks) ? Object.entries(detail.checks).filter(([k, v]) => nonEmptyText(k) && typeof v === "string" && v.trim()) : [];
+  const passedCount = checks.filter(([, v]) => checkTone(v) === "good").length;
+  const failedCount = checks.filter(([, v]) => checkTone(v) === "bad").length;
+  const files = Array.isArray(detail.files) ? detail.files.map(nonEmptyText).filter(Boolean) : [];
+  const rec = nonEmptyText(detail.recommended), reason = nonEmptyText(detail.reason);
+  const recMatches = !rec || normEq(rec, outerRecommended);
+  const reasonMatches = !reason || normEq(reason, outerReason);
+  const showRecBox = Boolean((rec || reason) && !(recMatches && reasonMatches));
+  const pv = (t: Tone) => (t === "good" ? "ok" : t === "warn" ? "waiting" : t === "bad" ? "destructive" : "secondary");
+  const fileList = (
+    <ul className="change-detail-file-list m-0 flex list-none flex-col gap-1 p-0">
+      {files.map((f, i) => <li key={i} className="change-detail-file font-mono text-xs text-foreground [overflow-wrap:anywhere]">{f}</li>)}
+    </ul>
+  );
+
+  const showHead = Boolean((showChangeId && cid) || showTitle);
+  const showMeta = Boolean(branch || base || safeUrl);
+  if (!showHead && !showMeta && !showRecBox && !description && !extraSections.length && !checks.length && !files.length) return null;
+
+  return (
+    <Card className="change-detail w-full min-w-0 gap-2.5 p-3 shadow-none" data-change-id={cid || undefined} data-change-detail="ready">
+      {showHead && (
+        <div className="change-detail-head flex min-w-0 flex-wrap items-baseline gap-2">
+          {showChangeId && cid && <code className="change-detail-id shrink-0 rounded-sm border border-border bg-secondary px-1.5 py-0.5 font-mono text-xs font-semibold text-foreground">{cid}</code>}
+          {showTitle && <p className="change-detail-title m-0 min-w-0 flex-1 text-sm font-semibold leading-snug text-foreground [overflow-wrap:anywhere]">{title}</p>}
+        </div>
+      )}
+      {showMeta && (
+        <div className="change-detail-meta flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+          {(branch || base) && (
+            <span className="change-detail-refs inline-flex min-w-0 flex-wrap items-center gap-1 [overflow-wrap:anywhere]">
+              {branch && <code className="rounded-sm bg-secondary px-1.5 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">{branch}</code>}
+              {branch && base && <span aria-hidden="true">→</span>}
+              {base && <code className="rounded-sm bg-secondary px-1.5 py-0.5 font-mono text-foreground [overflow-wrap:anywhere]">{base}</code>}
+            </span>
+          )}
+          {safeUrl && <a className={`change-detail-url ${LINK_CLS} font-medium`} href={safeUrl} target="_blank" rel="noopener noreferrer">View pull request</a>}
+        </div>
+      )}
+      {showRecBox && (
+        <div className={`change-detail-recommendation flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 ${TONE_BOX.info}`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="badge badge-recommended">Recommended</Badge>
+            {rec && <span className="text-sm font-semibold">{rec}</span>}
+          </div>
+          {reason && <p className="m-0 text-sm leading-snug [overflow-wrap:anywhere]"><InlineMultiline text={reason} links={links} /></p>}
+        </div>
+      )}
+      {description && <div className="change-detail-body min-w-0"><Prose text={description} links={links} /></div>}
+      {extraSections.map((s) => (
+        <div key={s.key} className="change-detail-section flex min-w-0 flex-col gap-0.5" data-section={s.key}>
+          <span className={EYEBROW_CLS}>{s.label}</span>
+          <Prose text={s.text} links={links} />
+        </div>
+      ))}
+      {checks.length > 0 && (
+        <div className="change-detail-checks flex min-w-0 flex-col gap-1.5">
+          <span className={EYEBROW_CLS}>
+            {`Checks (${passedCount}/${checks.length} passed${failedCount > 0 ? `, ${failedCount} failed` : ""})`}
+          </span>
+          <ul className="change-detail-check-list m-0 flex list-none flex-wrap gap-1.5 p-0">
+            {checks.map(([name, st]) => {
+              const t = checkTone(st);
+              return (
+                <li key={name} className="change-detail-check inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-secondary px-2 py-0.5 text-xs" data-check-name={name} data-tone={t}>
+                  <span className="font-medium text-foreground [overflow-wrap:anywhere]">{name}</span>
+                  <Badge variant={pv(t)} className="badge px-1.5 py-0 text-[0.6875rem]" data-tone={t}>{st}</Badge>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      {files.length > 0 && (
+        files.length > 8 ? (
+          <FoldBlock className="change-detail-files" title={`Files changed (${files.length})`}>{fileList}</FoldBlock>
+        ) : (
+          <div className="change-detail-files flex min-w-0 flex-col gap-1">
+            <span className={EYEBROW_CLS}>{`Files changed (${files.length})`}</span>
+            {fileList}
+          </div>
+        )
+      )}
+    </Card>
+  );
+}
+
+function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
   const block = rawBlock.kind === "visual" ? { ...rawBlock, ...normalizeVisualBlock(rawBlock) } : rawBlock;
   switch (block.kind) {
+    case "change": {
+      const cid = nonEmptyText(block.change), detail = normalizeChangeDetail(block.change_detail);
+      if (!cid && !detail) return null;
+      return (
+        <ChangeDetailView
+          changeId={cid}
+          detail={detail}
+          showChangeId
+          outerTitle={changeContext?.title}
+          outerRecommended={changeContext?.recommended}
+          outerReason={changeContext?.reason}
+          links={links}
+        />
+      );
+    }
     case "text": return nonEmptyText(block.text) ? <Prose text={block.text} links={links} /> : null;
+    case "options": {
+      const opts = Array.isArray(block.options) ? block.options.filter((o) => o && typeof o === "object" && nonEmptyText(o.label)) : [];
+      const rec = nonEmptyText(block.recommended), reason = nonEmptyText(block.reason);
+      if (!opts.length && !rec && !reason) return null;
+      return (
+        <div className="pb-readonly-options flex min-w-0 flex-col gap-2" data-readonly-options="true">
+          {(rec || reason) && (
+            <div className={cn("pb-readonly-options-rec flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5", TONE_BOX.info)}>
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="outline" className="badge badge-recommended">Recommended</Badge>
+                {rec && <span className="text-sm font-semibold">{rec}</span>}
+              </div>
+              {reason && <p className="m-0 text-sm leading-snug [overflow-wrap:anywhere]"><InlineMultiline text={reason} links={links} /></p>}
+            </div>
+          )}
+          {opts.length > 0 && (
+            <ul className="pb-readonly-options-list m-0 flex list-none flex-col gap-1.5 p-0">
+              {opts.map((opt, i) => {
+                const label = nonEmptyText(opt.label), detail = nonEmptyText(opt.detail), cost = nonEmptyText(opt.cost);
+                const isRec = Boolean(rec && label === rec);
+                return (
+                  <li key={i} className={cn("pb-readonly-option flex flex-col gap-0.5 rounded-md border border-border bg-secondary px-3 py-2 text-sm", isRec && "border-primary/50")} data-recommended={isRec ? "true" : undefined}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-foreground [overflow-wrap:anywhere]">{label}</span>
+                      {isRec && <Badge variant="outline" className="badge badge-recommended">Recommended</Badge>}
+                    </div>
+                    {detail && <div className="text-muted-foreground"><InlineMultiline text={detail} links={links} /></div>}
+                    {cost && <p className="m-0 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">Cost: <InlineText text={cost} links={links} /></p>}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      );
+    }
     case "links": {
       const items = asRecs(Array.isArray(block.items) ? block.items : block.links).flatMap((it, i) => {
         const href = !it.href && !it.url && typeof it.target === "string" ? resolveLinkTarget(it.target, links) : resolveSafeHref(it.href || it.url || "");
@@ -728,23 +1217,6 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
       const lbl = state || "waiting", tone = statusTone(lbl);
       return <p className="pb-status-line m-0 flex flex-wrap items-center gap-2 text-sm" data-tone={tone}><Badge variant={pv(tone)} className="badge pb-status-pill" data-tone={tone}>{lbl}</Badge>{pt && <span><InlineText text={pt} links={links} /></span>}</p>;
     }
-    case "options": {
-      const opts = asRecs(block.options).filter((o) => Boolean(nonEmptyText(o.label)));
-      return opts.length ? (
-        <div className="pb-static-options flex flex-col gap-2">
-          {opts.map((opt, i) => {
-            const isRec = Boolean(block.recommended && opt.label === block.recommended);
-            return (
-              <Card key={i} className="pb-static-option gap-1.5 p-3 shadow-none" data-recommended={isRec ? "true" : undefined}>
-                <div className="pb-compare-header flex items-center justify-between gap-2"><strong className="text-sm font-semibold">{opt.label as string}</strong>{isRec && <Badge className="badge badge-recommended">Recommended</Badge>}</div>
-                {nonEmptyText(opt.detail) && <p className="pb-compare-text m-0 text-sm text-muted-foreground"><InlineText text={opt.detail as string} links={links} /></p>}
-                {nonEmptyText(opt.cost) && <p className="pb-static-cost m-0 text-xs text-muted-foreground"><InlineText text={opt.cost as string} links={links} /></p>}
-              </Card>
-            );
-          })}
-        </div>
-      ) : null;
-    }
     case "chart": return <VisualFigure caption={block.caption} visual="chart" links={links}><ChartSvg block={block} /></VisualFigure>;
     case "diagram": {
       if (block.arch && typeof block.arch === "object") {
@@ -758,14 +1230,14 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
               {parsed.groups.map((g, i) => (
                 <div key={i} className="pb-diagram-group flex min-w-0 flex-col gap-1.5">
                   <h4 className="pb-diagram-group-title m-0 text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{g.title}</h4>
-                  <DirectedGraphSvg nodes={g.nodes} edges={g.edges} ariaLabel={g.title} />
+                  <DirectedGraphSvg nodes={g.nodes} edges={g.edges} direction={parsed.direction} ariaLabel={g.title} />
                 </div>
               ))}
             </div>
           </VisualFigure>
         );
       }
-      if (parsed) return <VisualFigure caption={block.caption} visual={fmt} links={links}><DirectedGraphSvg nodes={parsed.nodes} edges={parsed.edges} ariaLabel={nonEmptyText(block.title) || nonEmptyText(block.caption) || `${fmt} diagram`} /></VisualFigure>;
+      if (parsed) return <VisualFigure caption={block.caption} visual={fmt} links={links}><DirectedGraphSvg nodes={parsed.nodes} edges={parsed.edges} direction={parsed.direction} groups={parsed.inlineGroups} ariaLabel={nonEmptyText(block.title) || nonEmptyText(block.caption) || `${fmt} diagram`} /></VisualFigure>;
       return <VisualFigure caption={block.caption} visual={fmt} links={links}><CodeView source={src} language={fmt} /></VisualFigure>;
     }
     case "code": return <VisualFigure caption={block.caption} visual="code" links={links}><CodeView source={block.source || ""} language={typeof block.language === "string" ? block.language : ""} /></VisualFigure>;
@@ -778,8 +1250,8 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
   }
 }
 
-function renderBlockCard(block: PageBlock, index: number, bare: boolean, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"]): React.ReactNode | null {
-  const inner = renderInnerNode(block, links, renderCustom);
+function renderBlockCard(block: PageBlock, index: number, bare: boolean, links: LinkMap | null, renderCustom?: BlocksProps["renderCustom"], changeContext?: ChangeRenderContext | null): React.ReactNode | null {
+  const inner = renderInnerNode(block, links, renderCustom, changeContext);
   if (inner === null) return null;
   const Tag = bare ? "div" : "section", blockId = typeof block.id === "string" && block.id ? block.id : undefined;
   const cls = bare ? "pb-tab-inner flex min-w-0 flex-col gap-2" : block.kind === "custom" ? "pb-block flex min-w-0 flex-col gap-1" : "pb-block flex min-w-0 flex-col gap-2";
@@ -807,9 +1279,9 @@ function GroupTabs({ name, members }: { name: string; members: Array<{ label: st
   );
 }
 
-export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
+export function Blocks({ blocks, links = null, changeContext = null, renderCustom }: BlocksProps) {
   if (!Array.isArray(blocks) || !blocks.length) return null;
-  const linkMap = hasLinkMap(links) ? links : null, seenGroups = new Set<string>(), out: React.ReactNode[] = [];
+  const linkMap = isRecord(links) ? (links as LinkMap) : null, seenGroups = new Set<string>(), out: React.ReactNode[] = [];
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     if (!block || typeof block !== "object" || typeof block.kind !== "string") continue;
@@ -819,14 +1291,14 @@ export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
       seenGroups.add(groupName);
       const members = blocks.flatMap((m, mi) => {
         if (!m || typeof m !== "object" || nonEmptyText(m.group) !== groupName) return [];
-        const node = renderBlockCard(m, mi, true, linkMap, renderCustom);
+        const node = renderBlockCard(m, mi, true, linkMap, renderCustom, changeContext);
         return node ? [{ label: nonEmptyText(m.tab) || nonEmptyText(m.title) || m.kind.replace(/_/g, " "), node }] : [];
       });
       if (members.length) out.push(<GroupTabs key={`group-${groupName}`} name={groupName} members={members} />);
       continue;
     }
     if (block.fold === true) {
-      const inner = renderBlockCard(block, i, true, linkMap, renderCustom);
+      const inner = renderBlockCard(block, i, true, linkMap, renderCustom, changeContext);
       if (!inner) continue;
       const sub = nonEmptyText(block.text) && !["text", "callout", "risk", "status"].includes(block.kind) ? (block.text ?? "") : "";
       const id = typeof block.id === "string" && block.id ? block.id : undefined;
@@ -834,7 +1306,7 @@ export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
       out.push(<FoldBlock key={id ?? `${i}-${block.kind}-${title}`} className="pb-block" blockKind={block.kind} blockId={id} title={title} sub={sub}>{inner}</FoldBlock>);
       continue;
     }
-    const card = renderBlockCard(block, i, false, linkMap, renderCustom);
+    const card = renderBlockCard(block, i, false, linkMap, renderCustom, changeContext);
     if (card) out.push(card);
   }
   return <>{out}</>;

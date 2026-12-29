@@ -78,13 +78,13 @@ test("trialDocument bundles local cc-ui/shadcn controls and CSS into opaque sand
   expect(head.match(/<\/style>/gi)?.length).toBe(1);
 
   // TrialFrame enforces opaque sandbox attributes and exact DOM contract
-  const frameHtml = renderToStaticMarkup(<TrialFrame block={block} frameId="pb-frame-1" assets={{ css, runtimeJs }} />);
+  const frameHtml = renderToStaticMarkup(<TrialFrame block={block} />);
   expect(frameHtml).toContain('class="pb-custom-host"');
   expect(frameHtml).toContain('class="pb-custom-frame"');
   expect(frameHtml).toContain('sandbox="allow-scripts"');
   expect(frameHtml).toMatch(/referrerpolicy="no-referrer"/i);
   expect(frameHtml).toContain('data-kit-state="loading"');
-  expect(frameHtml).toContain('data-cc-frame="pb-frame-1"');
+  expect(frameHtml).toMatch(/data-cc-frame="pb-frame-[a-zA-Z0-9_-]+"/);
   expect(frameHtml).toContain("height:160px");
 
   // Execute the actual built sandbox runtime scripts and verify real controls + strict isolation

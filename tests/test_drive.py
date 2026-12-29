@@ -17,7 +17,7 @@ from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
-from tests.test_run import prompt
+from tests.test_run import prompt, stub_remote_rpc
 
 
 def refuse_start(state: State, subject: str, raw: dict[str, Any]) -> str | None:
@@ -4512,9 +4512,14 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
+    ack = stub_remote_rpc(monkeypatch)
+
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            ack(stdin)
+            return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append(list(argv))
             return json.dumps({"pid": "42"}).encode()
@@ -8284,7 +8289,7 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             return json.dumps({"card": card, "page": page})
 
         expect_routes = (
-            f"ccu decide {ask_id} --item ITEM [--replace DEC]",
+            f"ccu decide {ask_id} --item ITEM",
             "ccu ask lane-a WORDS then ccu decide NEW_ASK DOC",
         )
 
@@ -8347,18 +8352,20 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             dec_id = json.loads(posted.output)["decision"]
             assert daemon.state[dec_id].doc == card_v1
 
-            # Freehand replace rewrite is refused even after pass; --item --replace updates in place with c2's JSON.
-            bad_rep = await asyncio.to_thread(
-                runner.invoke, cli.main, ["decide", ask_id, json.dumps(rewrite), "--replace", dec_id]
+            # Full replacement is refused (--replace dropped on CLI and replaces refused on RPC);
+            # single-field --correct updates only the named field in place.
+            assert runner.invoke(cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]).exit_code == 2
+            assert "full replacement" in daemon.answer(
+                {"kind": "decide", "subject": ask_id, "data": {"item": "c2", "replaces": dec_id}}
+            )["refused"]
+            corrected = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", ask_id, json.dumps("Aligned card v1 (fixed)?"), "--correct", dec_id, "--field", "/title"],
             )
-            assert bad_rep.exit_code != 0
-            check_two_line_refusal(bad_rep.output.removeprefix("Error: "))
-
-            replaced = await asyncio.to_thread(
-                runner.invoke, cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]
-            )
-            assert replaced.exit_code == 0, replaced.output
-            assert json.loads(replaced.output)["decision"] == dec_id and daemon.state[dec_id].doc == card_v2
+            assert corrected.exit_code == 0, corrected.output
+            assert json.loads(corrected.output)["decision"] == dec_id
+            assert daemon.state[dec_id].doc == card_v1 | {"title": "Aligned card v1 (fixed)?"}
     finally:
         for t in list(daemon.running):
             t.cancel()
@@ -8394,8 +8401,9 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
     monkeypatch.setattr(run, "pi_secrets", fake_pi_secrets)
     claims: list[str] = []
     hold_until, hold_iso = [frees_at], [frees_iso]
+    ack = stub_remote_rpc(monkeypatch)
 
-    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if argv[:3] == ("cc-remote", "pool", "claim"):
             claims.append(argv[3])
             if now[0] < hold_until[0]:
@@ -8403,6 +8411,9 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
+        if argv[:3] == ("cc-remote", "step", "--stdin") and "sh" in argv:
+            ack(stdin, argv[3])
+            return 0, ""
         if argv[:3] == ("cc-remote", "step", "--detach"):
             return 0, json.dumps({"pid": "42"})
         return 0, ""
@@ -8475,8 +8486,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         await settle_running(daemon)
         assert len(claims) == 1 and not daemon.state.defects and daemon.state[w1].needs.get("reworks", 0) == 0
 
-        t_st, t_why, _, t_att = pages.task_info(daemon.state, daemon.state[jbox], jbox_runs, at=now[0])
-        assert t_st == "held" and t_why and "limit 924" in t_why and "frees" in t_why and not t_att
+        t_why = pages.held_on(daemon.state, daemon.state[jbox].wait.until, now[0])
+        assert t_why and "limit 924" in t_why and "frees" in t_why and all(r.outcome == "held" for r in jbox_runs)
         live_text = spend.live(daemon.state, now[0])
         assert hosts.HOLD_BOX in live_text and "limit 924" in live_text and "frees" in live_text
         proj = run.projection(daemon.state, "lane-a")
@@ -8487,7 +8498,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         while owner_run := daemon.state["lane-a"].run:
             daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
             await settle_running(daemon)
-        summaries = pages.ask_summaries(daemon.state, pages.runs_by(daemon.state), now[0])
+        summaries = pages.ask_summaries(daemon.state, None, now[0])
         ask_st, ask_why = pages.ask_status(daemon.state[ask_id], summaries)
         assert ask_st == "held" and ask_why and "limit 924" in ask_why and "frees" in ask_why
 

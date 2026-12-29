@@ -1057,3 +1057,165 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
             if d.timer:
                 d.timer.cancel()
         st2.db.close()
+
+
+@pytest.mark.anyio
+async def test_ordered_status_behind_queued_synchronize_preserves_attribution_across_reopen_and_redelivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status without PR numbers arriving behind an unapplied synchronize preserves checks and Change.heard
+    once across live drain, reopen, and redelivery without remote refresh, while caught-up drives stay filtered."""
+    h3, h4, h5 = "3" * 40, "4" * 40, "5" * 40
+    db_path = tmp_path / "ordered.db"
+    monkeypatch.setattr(webhook, "REPOS", {"acme/app": Repo("acme/app", {"follow": ["github"]})})
+    monkeypatch.setattr(webhook, "found", lambda: None)
+
+    def seed(store: DriveLog, dr: str, lane: str, num: int, sha: str) -> None:
+        st, _ = store.append(dr, State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
+        st, _ = store.append(dr, st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
+        ask_id = f"ask-{st.seq}"
+        st, _ = store.append(dr, st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
+        st, _ = store.append(dr, st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
+        pr_id = f"acme/app#{num}"
+        st, _ = store.append(dr, st, 13.0, "change.reported", pr_id, {"run": f"run-{st.seq}", "head": sha})
+        read = {"asked": sha, "head": sha, "title": dr, "body": "", "state": "open", "base": "main", "branch": dr, "files": ["a.py"], "comments": [], "checks": {}}
+        st, _ = store.append(dr, st, 14.0, "change.read", pr_id, read)
+        st, _ = store.append(dr, st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        store.db.execute("delete from outbox where drive = ?", (dr,))
+        store.db.commit()
+
+    init = DriveLog(db_path)
+    for dr, lane, num, sha in (("drive-a", "lane-a", 10, H1), ("drive-b", "lane-b", 20, h3), ("drive-paused", "lane-p", 30, h3), ("drive-unready", "lane-u", 40, h3)):
+        seed(init, dr, lane, num, sha)
+    init.pause("drive-paused")
+    init.db.close()
+
+    reads: list[str] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def record_read(_oid: str, effect: Effect, _state: State) -> None:
+        reads.append(str(effect.data["head"]))
+
+    execs: dict[str, Any] = dict.fromkeys(
+        (*EXECUTORS, "publish", "withdraw", "status", "react", "title", "judge", "run.start", "change.grade", "context.read"),
+        noop,
+    ) | {"change.read": record_read}
+
+    def deliver_signed(target: Drives, event: str, guid: str, payload: Mapping[str, Any]) -> None:
+        raw = json.dumps(payload).encode()
+        assert take(target, KEY, headers(raw, event=event, key=KEY, guid=guid), raw) == 200
+
+    def sync_body(sha: str) -> dict[str, Any]:
+        return {
+            "action": "synchronize",
+            "pull_request": {"number": 10, "merged": False, "state": "open", "title": "drive-a", "body": "", "head": {"sha": sha, "ref": "drive-a"}, "base": {"ref": "main"}},
+            "repository": {"full_name": "acme/app"},
+        }
+
+    def status_body(sha: str, ctx: str) -> dict[str, Any]:
+        return {"sha": sha, "context": ctx, "state": "success", "repository": {"full_name": "acme/app"}}
+
+    def comment_body(text: str) -> dict[str, Any]:
+        return {"issue": {"number": 10, "pull_request": {}}, "comment": {"body": text}, "repository": {"full_name": "acme/app"}}
+
+    def inbox_guids(st: DriveLog, dr: str) -> set[str]:
+        return {json.loads(d)["guid"] for (d,) in st.db.execute("select data from inbox where drive = ?", (dr,))}
+
+    async def drain(dr: Drives, st: DriveLog) -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            rem = st.db.execute("select count(*) from deliveries").fetchone()[0]
+            act = st.db.execute("select count(*) from inbox where drive in ('drive-a', 'drive-b')").fetchone()[0]
+            busy = any(not t.done() for t in (*dr.tasks, *(t for d in dr.daemons.values() for t in d.running)))
+            if rem == 0 and act == 0 and not busy:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out draining deliveries")
+
+    async def close(dr: Drives, st: DriveLog) -> None:
+        pending = [*(t for d in dr.daemons.values() for t in d.running), *dr.tasks]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for d in dr.daemons.values():
+            if d.timer:
+                d.timer.cancel()
+        st.db.close()
+
+    # Phase 1: live drain with queued synchronize (H1 -> H2) unapplied when status(H2) without PR numbers arrives.
+    st1 = DriveLog(db_path)
+    dr1 = Drives(st1, execs, now=lambda: 100.0)
+    dr1.daemons["drive-unready"].ready = False
+    try:
+        deliver_signed(dr1, "pull_request", "g-sync-1", sync_body(H2))
+        assert st1.fan_out_delivery(["drive-a"])
+        assert dr1.daemons["drive-a"].state["acme/app#10"].head == H1
+        deliver_signed(dr1, "status", "g-status-1", status_body(H2, "buildkite"))
+        dr1.wake_inbox()
+        await drain(dr1, st1)
+
+        ch1 = dr1.daemons["drive-a"].state["acme/app#10"]
+        assert ch1.head == H2 and ch1.read == H1
+        assert ch1.checks == {"buildkite": "success"}
+        assert {"g-sync-1", "g-status-1"} <= ch1.heard
+        assert [e.data["guid"] for e in st1.events("drive-a") if e.kind == "github"] == ["g-sync-1", "g-status-1"]
+        assert reads == [H2] and dr1.daemons["drive-a"].state.defects == {}
+        assert not [e for e in st1.events("drive-b") if e.kind == "github"]
+        assert st1.db.execute("select count(*) from heard where drive = 'drive-b'").fetchone()[0] == 0
+        for held in ("drive-paused", "drive-unready"):
+            assert "g-status-1" in inbox_guids(st1, held)
+            assert not [e for e in st1.events(held) if e.kind == "github"]
+
+        # Queue backlog ([g-comment, g-sync-2]) in drive-a inbox + status(H4) in deliveries, then reopen before drain.
+        deliver_signed(dr1, "issue_comment", "g-comment", comment_body("ahead"))
+        assert st1.fan_out_delivery(["drive-a"])
+        deliver_signed(dr1, "pull_request", "g-sync-2", sync_body(h4))
+        assert st1.fan_out_delivery(["drive-a"])
+        deliver_signed(dr1, "status", "g-status-2", status_body(h4, "ci-h4"))
+    finally:
+        await close(dr1, st1)
+
+    # Phase 2: reopen and run actual Drives.resume() drain, then redeliver and test fast filtering on caught-up drives.
+    st2 = DriveLog(db_path)
+    dr2 = Drives(st2, execs, now=lambda: 200.0)
+    dr2.daemons["drive-unready"].ready = False
+    try:
+        dr2.resume()
+        await drain(dr2, st2)
+
+        want = ["g-sync-1", "g-status-1", "g-comment", "g-sync-2", "g-status-2"]
+        ch2 = dr2.daemons["drive-a"].state["acme/app#10"]
+        assert ch2.head == h4 and ch2.read == H1
+        assert ch2.checks == {"ci-h4": "success"}
+        assert set(want) <= ch2.heard
+        assert [e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"] == want
+        assert reads == [H2, h4] and dr2.daemons["drive-a"].state.defects == {}
+        assert st2.db.execute("select count(*) from heard where drive = 'drive-b'").fetchone()[0] == 0
+
+        # Redeliver earlier synchronize + status deliveries: exact-once attribution, no duplicate effects.
+        for ev, gid, body in (
+            ("pull_request", "g-sync-1", sync_body(H2)),
+            ("status", "g-status-1", status_body(H2, "buildkite")),
+            ("pull_request", "g-sync-2", sync_body(h4)),
+            ("status", "g-status-2", status_body(h4, "ci-h4")),
+        ):
+            deliver_signed(dr2, ev, gid, body)
+        dr2.wake_inbox()
+        await drain(dr2, st2)
+        assert [e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"] == want
+        assert reads == [H2, h4]
+
+        # Caught-up drives fast-filter unrelated status(H5); paused and not-ready drives still queue it without applying.
+        deliver_signed(dr2, "status", "g-other", status_body(h5, "other-ci"))
+        dr2.wake_inbox()
+        await drain(dr2, st2)
+        for active in ("drive-a", "drive-b"):
+            assert st2.db.execute("select 1 from heard where drive = ? and frame = ?", (active, "github:acme/app:g-other")).fetchone() is None
+        for held in ("drive-paused", "drive-unready"):
+            assert {"g-status-1", "g-status-2", "g-other"} <= inbox_guids(st2, held)
+            assert not [e for e in st2.events(held) if e.kind == "github"]
+    finally:
+        await close(dr2, st2)

@@ -11,8 +11,9 @@ from spawnllm import Label, LabelAnswer
 
 type Row = dict[str, Any]
 LEDE = (
-    "That post or task is live; if it contradicts the owner's standing word below, fix it now with `--replace <id>`, "
-    "a retraction or `ccu stop <task>`, passing on his words, never your framing. `ccu show <id>` reads it whole:"
+    "That post or task is live; if it contradicts the owner's standing word below, fix it now with "
+    "`--correct DECISION --field POINTER`, a retraction or `ccu stop <task>`, passing on his words, never your "
+    "framing. `ccu show <id>` reads it whole:"
 )
 PICK_Q = (
     "The state is what a ccu command just posted. Each non-none option is an owner standing word or answered "

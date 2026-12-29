@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import functools
 import itertools
 import json
@@ -15,7 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 
@@ -25,15 +24,15 @@ import httpx
 import ccu
 
 from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
-from .daemon import Daemon, Drives
+from .daemon import Drives
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over, is_drive_log
+from .log import DriveLog, StateError, WriterLock, carry_back_preflight
 from .model import Effect
 from .run import WATCHER, remember_secrets, replay_remembering_sent
-from .sim import Scenario, play, scripted
+from .sim import Scenario, play, preview_executors, scoped_store
 from .sim.grade import grade, latency
 from .sim.live import prefix_tokens, run, unready
 from .speak import ROLES
@@ -45,23 +44,6 @@ DEFAULT_VERBS = (
     *"reply change show log ruling page check spend problem tell title".split(),
     *"context put|drive check|drive start|drive revise|drive stop".split("|"),
 )
-MCP_VERBS = (*DEFAULT_VERBS, "steer")
-CALL_CTX: contextvars.ContextVar[Any] = contextvars.ContextVar("ccu_call_ctx", default=None)
-
-
-def call_env() -> Mapping[str, str]:
-    return ctx.env if (ctx := CALL_CTX.get()) is not None else os.environ
-
-
-def run_cmd(
-    argv: Sequence[str], *, check: bool = False, capture_output: bool = False
-) -> subprocess.CompletedProcess[str]:
-    if (ctx := CALL_CTX.get()) is not None:
-        return ctx.run_cmd(argv, check=check, capture_output=capture_output)
-    kw = ({"check": True} if check else {}) | ({"capture_output": True, "text": True} if capture_output else {})
-    return subprocess.run(argv, **kw)
-
-
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
 
@@ -109,19 +91,12 @@ class Eta(click.ParamType):
 
 
 def current_run() -> str | None:
-    return ccu.current_run(call_env(), ctx.cwd if (ctx := CALL_CTX.get()) is not None else None)
+    return ccu.current_run(os.environ, None)
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    d = call_env().get("CCU_DRIVE")
-    body = {k: v for k, v in data.items() if k != "drive" or v}
-    env_drive = {"drive": d} if d and not isinstance(body.get("drive"), Mapping) else {}
-    req: dict[str, Any] = {"kind": kind, "subject": subject, "data": {"run": current_run(), **env_drive, **body}}
-    if d:
-        req["drive"] = d
-    if (ctx := CALL_CTX.get()) is not None:
-        got, why = ccu.reply(ctx.rpc(req))
-    elif kind in ccu.LOCAL_READS and not os.environ.get("CCU_URL"):
+    req = ccu.build_request(kind, subject, data, run=current_run(), drive=os.environ.get("CCU_DRIVE"))
+    if kind in ccu.LOCAL_READS and not os.environ.get("CCU_URL"):
         got, why = ccu.local_read(req, HOME)
     else:
         got, why = ccu.reply(ccu.wire(req, HOME, os.environ.get("CCU_URL")))
@@ -218,27 +193,35 @@ def daemon(check: bool) -> None:
         raise click.ClickException(str(error)) from None
 
 
-@main.command(hidden=True)
+@main.command("return-preflight", hidden=True)
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.argument("target", type=click.Path(dir_okay=False, path_type=Path))
-@click.option("--back", is_flag=True, help="Return a handed-over copy's work to the log it came from.")
-def handover(source: Path, target: Path, back: bool) -> None:
-    """Copy a log whole into a fresh file for another build, or return it with --back.
-
-    Before takeover, stop any uncooperative old writer and disable its automatic relaunch:
-    only lock-aware builds exclude each other through the shared writer lock.
-    """
+@click.option("--handoff", type=click.Path(dir_okay=False, path_type=Path), default=None)
+@click.option("--config", "config_path", type=click.Path(dir_okay=False, path_type=Path), default=None)
+@click.option("--home", type=click.Path(file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def return_preflight(
+    source: Path, handoff: Path | None, config_path: Path | None, home: Path | None, as_json: bool
+) -> None:
+    """Read-only preflight before stopping the daemon or returning a DriveLog to OLD_RETURN_SHA."""
     try:
-        click.echo(f"{target} holds seq {(give_back if back else hand_over)(source, target)}")
+        rep = carry_back_preflight(source, handoff=handoff, config_path=config_path, home=home)
     except StateError as error:
         raise click.ClickException(str(error)) from None
+    click.echo(json.dumps(rep.to_dict(), indent=2, sort_keys=True) if as_json else rep.format(), nl=as_json)
+    if not rep.ok:
+        raise SystemExit(1)
 
 
-async def install_ui(daemon: Daemon) -> None:
+async def install_ui(running: Drives) -> None:
     try:
         await pages.install()
     except Exception as error:
-        daemon.submit("effect.failed", "ui.install", {"kind": "ui.install", "error": repr(error)})
+        data = {"kind": "ui.install", "error": repr(error)}
+        for dr, d in running.daemons.items():
+            if d.ready and not running.store.paused(dr):
+                d.submit("effect.failed", "ui.install", data)
+                return
+        click.echo(f"ui.install failed: {error!r}", err=True)
 
 
 def _fault_mailbox(cfg: Mapping[str, Any]) -> str:
@@ -252,131 +235,92 @@ def _fault_mailbox(cfg: Mapping[str, Any]) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
-async def _serve_drives(db_path: Path) -> None:
-    await changes.load(HOME / "config.toml")
-    key, reconciler = await webhook.configure(HOME)
-    raw = tomllib.loads((HOME / "config.toml").read_text())
-    mailbox = _fault_mailbox(raw)
-    table = dict(EXECUTORS)
-    store = DriveLog(db_path)
-    running = Drives(store, table, replay=replay_remembering_sent, fault_mailbox=mailbox)
-    dashboard = web.Web(running)
-    try:
-        table["subscribe"] = intake.subscriber(running, raw["owner"])
-        table["cci.follow"] = cci.follower(running)
-        if (base_hear := table.get("hear")) is not None:
-            table["hear"] = lambda id, eff, st, fn=base_hear: fn(
-                id,
-                Effect(
-                    "hear",
-                    {
-                        "channels": sorted(
-                            {
-                                *(eff.data.get("channels") or ()),
-                                *(
-                                    d.state[lid].channel
-                                    for d in running.daemons.values()
-                                    for lid in d.state.linked("lane", "")
-                                    if d.state[lid].channel
-                                ),
-                            }
-                        )
-                    },
-                ),
-                st,
-            )
-        if (base_reads := table.get("cci.reads")) is not None:
-            table["cci.reads"] = lambda id, eff, st, fn=base_reads: fn(
-                id,
-                Effect(
-                    "cci.reads",
-                    {
-                        "lanes": sorted(
-                            {
-                                *(eff.data.get("lanes") or ()),
-                                *(
-                                    b
-                                    for dr, d in running.daemons.items()
-                                    if not store.paused(dr)
-                                    for b in intake.mailboxes(d.state)
-                                ),
-                            }
-                        )
-                    },
-                ),
-                st,
-            )
-        running.started()
-        async with await running.listen(HOME / "ccu.sock") as server:
-            click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
-            async with await webhook.listen(running, key):
-                if reconciler is not None:
-                    row = store.db.execute("select at from events order by seq desc limit 1").fetchone()
-                    reconciler.attach(running, since=row[0] if row else None)
-                await server.serve_forever()
-    finally:
-        tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        for d in running.daemons.values():
-            if d.timer is not None:
-                d.timer.cancel()
-        await dashboard.close()
-        await WATCHER.close()
-        store.db.close()
-
-
 async def serve() -> None:
     with WriterLock("daemon"):
-        db_path = HOME / "log.db"
-        if is_drive_log(db_path):
-            await _serve_drives(db_path)
-            return
         await changes.load(HOME / "config.toml")
         key, reconciler = await webhook.configure(HOME)
         raw = tomllib.loads((HOME / "config.toml").read_text())
+        mailbox = _fault_mailbox(raw)
         table = dict(EXECUTORS)
-        running = Daemon(Log(db_path), table, replay=replay_remembering_sent, defer=True)
-        pre: asyncio.Task[str] | None = None
+        store = DriveLog(HOME / "log.db")
+        try:
+            running = Drives(
+                store,
+                table,
+                replay=replay_remembering_sent,
+                fault_mailbox=mailbox,
+                budget_config=spend.config_data(raw, scoped=True),
+            )
+        except BaseException:
+            store.db.close()
+            raise
         dashboard = web.Web(running)
         try:
-            table["subscribe"] = intake.subscriber(running.submit, raw["owner"])
+            table["subscribe"] = intake.subscriber(running, raw["owner"])
             table["cci.follow"] = cci.follower(running)
-            pre = asyncio.create_task(
-                intake.connect(intake.SOCKET, running.log.enqueue, raw["owner"], lambda: None)
-            )
+            if (base_hear := table.get("hear")) is not None:
+                table["hear"] = lambda id, eff, st, fn=base_hear: fn(
+                    id,
+                    Effect(
+                        "hear",
+                        {
+                            "channels": sorted(
+                                {
+                                    *(eff.data.get("channels") or ()),
+                                    *(
+                                        d.state[lid].channel
+                                        for d in running.daemons.values()
+                                        for lid in d.state.linked("lane", "")
+                                        if d.state[lid].channel
+                                    ),
+                                }
+                            )
+                        },
+                    ),
+                    st,
+                )
+            if (base_reads := table.get("cci.reads")) is not None:
+                table["cci.reads"] = lambda id, eff, st, fn=base_reads: fn(
+                    id,
+                    Effect(
+                        "cci.reads",
+                        {
+                            "lanes": sorted(
+                                {
+                                    *(eff.data.get("lanes") or ()),
+                                    *(
+                                        b
+                                        for dr, d in running.daemons.items()
+                                        if not store.paused(dr)
+                                        for b in intake.mailboxes(d.state)
+                                    ),
+                                }
+                            )
+                        },
+                    ),
+                    st,
+                )
+            click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
+            running.started()
             async with await running.listen(HOME / "ccu.sock") as server:
-                click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
-                state = await running.replay()
-                pre.cancel()
-                await asyncio.gather(pre, return_exceptions=True)
-                running.finish(state)
-                rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-                cfg = spend.DEFAULT | raw.get("budget", {}) | ({"repo_caps": rc} if rc else {})
-                running.started()
-                running.submit("budget.configured", spend.BUDGET, cfg)
-                running.resume()
-                running.submit("transport.start", intake.TRANSPORT, {})
-                for drive in cci.drives():
-                    running.submit("cci.start", f"cci:{drive}", {})
                 async with await webhook.listen(running, key):
                     if reconciler is not None:
-                        row = running.log.db.execute("select at from events order by seq desc limit 1").fetchone()
+                        row = store.db.execute("select at from events order by seq desc limit 1").fetchone()
                         reconciler.attach(running, since=row[0] if row else None)
-                    running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
-                    task.add_done_callback(running.running.discard)
+                    running.tasks.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
+                    task.add_done_callback(running.tasks.discard)
                     await server.serve_forever()
         finally:
-            tasks: list[asyncio.Task[Any]] = [*((pre,) if pre is not None else ()), *running.running]
+            tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if running.timer is not None:
-                running.timer.cancel()
+            for d in running.daemons.values():
+                if d.timer is not None:
+                    d.timer.cancel()
             await dashboard.close()
             await WATCHER.close()
-            running.log.db.close()
+            store.db.close()
 
 
 @main.command()
@@ -418,12 +362,16 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
 
 @main.command()
 @click.argument("ask")
-@click.argument("doc", required=False, type=lambda v: check_doc("decide", v))
+@click.argument("doc", required=False)
 @click.option("--item", metavar="ITEM", help="Passed card-producing drive item whose JSON card to post.")
-@click.option("--replace", "replaces", metavar="DECISION", help="An open decision to correct and redraw in place.")
+@click.option("--correct", metavar="DECISION", help="An open decision to correct one field on in place.")
+@click.option("--field", "pointer", metavar="POINTER", help="JSON Pointer to one existing field (with --correct).")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bool, ledger: str | None) -> None:
+def decide(
+    ask: str, doc: str | None, item: str | None, correct: str | None, pointer: str | None, apart: bool,
+    ledger: str | None,
+) -> None:
     """Put a decision to the owner as DOC: the question as title, a short lede, any table or visual, one options block.
 
     The lede is a story block, {"kind": "story", "happened", "matters"}: a sentence on what changed and one on what
@@ -432,14 +380,27 @@ def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bo
     each option a short label and a line of cost, with detail only when the label needs it. Mark an option "quiet":
     true when its tap needs no follow-up from you, so it redraws the card without waking you. Its page,
     page-<decision>, draws this card with its buttons at the top on the dashboard: tell the story behind the pick under
-    it with `ccu page <lane> DOC --page page-<decision>`.
+    it with `ccu page <lane> DOC --page page-<decision>`. To fix one field on an open card in place without resending
+    it, pass JSON_VALUE with --correct DECISION --field POINTER (e.g. /blocks/1/text).
     """
+    extra = {"ledger": ledger} if ledger is not None else {}
+    if (correct is not None) != (pointer is not None):
+        raise click.UsageError("--correct and --field must be used together")
+    if correct is not None:
+        if doc is None or item is not None or apart:
+            raise click.UsageError("--correct takes JSON_VALUE and --field (not --item or --apart)")
+        try:
+            value = json.loads(doc)
+        except ValueError:
+            raise click.BadParameter("must be valid JSON", param_hint="JSON_VALUE") from None
+        said = rpc("decide", ask, correct=correct, field=pointer, value=value, **extra)
+        click.echo(json.dumps(said | {"decision": correct}, default=sorted))
+        return
     if (doc is None) == (item is None):
         raise click.UsageError("pass DOC, or --item ITEM (not both)")
-    placed = ({"apart": True} if apart else {}) | ({"ledger": ledger} if ledger is not None else {})
-    placed |= {"replaces": replaces} if replaces is not None else {"opens": True}
-    said = rpc("decide", ask, **({"item": item} if item is not None else {"doc": doc}), **placed)
-    click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
+    body = {"item": item} if item is not None else {"doc": check_doc("decide", doc)}
+    said = rpc("decide", ask, **body, **({"apart": True} if apart else {}), opens=True, **extra)
+    click.echo(json.dumps(said | {"decision": f"dec-{said['seq']}"}, default=sorted))
 
 
 @main.command(context_settings={"allow_interspersed_args": False})
@@ -459,7 +420,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
     body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
-    who = ({"run": r} if (r := current_run()) else {}) | ({"drive": d} if (d := call_env().get("CCU_DRIVE")) else {})
+    who = ({"run": r} if (r := current_run()) else {}) | ({"drive": d} if (d := os.environ.get("CCU_DRIVE")) else {})
     base, lines, url = os.environ.get("CCU_URL"), 0, ""
     url = f"{base.rstrip('/')}/box" if base else "http://localhost/box"
     via = httpx.HTTPTransport(retries=BOX_CONNECTS, **({} if base else {"uds": str(HOME / "ccu.sock")}))
@@ -684,7 +645,7 @@ def steer(lane: str, text: str, **kw: Any) -> None:
     if cfg := lane_data(kw, auto_fresh=True):
         rpc("lane.configured", target, **cfg)
     note = ["--drive", box, "--lane", op, "--kind", "note", "--to", f"{target}@{box}", text]
-    run_cmd(["cci", "post", *note], check=True)
+    subprocess.run(["cci", "post", *note], check=True)
 
 
 @main.command()
@@ -720,8 +681,9 @@ def check(kind: str, doc: str) -> None:
 
     Reuses the exact parser, schema and limit checks with no daemon, events, judges or Slack posts; pass `-` for stdin.
     """
-    check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
-    click.echo(json.dumps({"ok": True, "kind": kind}))
+    raw = check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
+    nums = pages.decision_numbers(raw) if kind == "page" else None
+    click.echo(json.dumps({"ok": True, "kind": kind} | ({"numbers": nums} if nums is not None else {})))
 
 
 @main.group(name="drive")
@@ -764,7 +726,7 @@ drive_group.add_command(stop_lane, name="stop")
 @click.option("--unbind", is_flag=True, help="Unbind this drive's operator session.")
 def drive_operator(drive: str, session: str | None, unbind: bool) -> None:
     """Bind or unbind a session as DRIVE's operator."""
-    sid = None if unbind else (session or call_env().get("CCI_SESSION_ID"))
+    sid = None if unbind else (session or os.environ.get("CCI_SESSION_ID"))
     if not unbind and not sid:
         raise click.UsageError("pass --session ID, set CCI_SESSION_ID, or pass --unbind")
     send("operator.bound", drive, session=sid)
@@ -815,7 +777,7 @@ def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, 
     items = [{"name": name if f.name == "<stdin>" else Path(f.name).name, "text": f.read()} for f in files]
     if not read and files[0].name != "<stdin>":
         cmd = ("git", "-C", str(Path(files[0].name).resolve().parent), "rev-parse", "HEAD")
-        read = run_cmd(cmd, capture_output=True).stdout.strip()
+        read = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
     extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
     send("context.put", lane_id, read=read, **extra)
 
@@ -856,7 +818,7 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.option("--json", "raw", is_flag=True, help="Print raw JSON instead of the live summary.")
 @click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
 def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
-    """Print waiting work, or one subject as JSON."""
+    """Waiting work, or one subject as JSON."""
     if subject or listed or raw:
         send("show", subject, list=listed, **({"json": True} if raw else {}))
     else:
@@ -872,13 +834,13 @@ def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
     """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any
     other lane, such as a background session's, whose reply comes back to your lane."""
     to = {"operator": True} if operator else {"to": lane} if lane else {}
-    send("tell", current_run() or call_env()["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
+    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
 
 
 @main.command()
 def inbox() -> None:
     """Print what reached this run since its last check, one `kind: text` line each, and mark it read."""
-    echo_read("inbox", current_run() or call_env()["CCU_RUN"], {})
+    echo_read("inbox", current_run() or os.environ["CCU_RUN"], {})
 
 
 @main.command()
@@ -950,23 +912,25 @@ def mcp(verbs: tuple[str, ...]) -> None:
     """Serve ccu's verbs as MCP tools on stdio: every verb its usage lists, steer and change, or only VERBS."""
     from . import mcp as server
 
-    server.serve(verbs or MCP_VERBS)
-
-
-@main.command(name="serve")
-@click.option("--socket", "socket_path", default="", help="Unix domain socket path (default: <tools-dir>/ccu.sock).")
-@click.option("--tools-dir", default="", help="Tools discovery directory (default: $AGENT_CORE_TOOLS_DIR).")
-@click.argument("verbs", nargs=-1)
-def serve_tools(socket_path: str, tools_dir: str, verbs: tuple[str, ...]) -> None:
-    """Serve ccu's verbs over Agent Core Protocol v1 on a Unix domain socket."""
-    from . import toolserver
-
-    asyncio.run(toolserver.serve_uds(verbs or MCP_VERBS, socket_path=socket_path, tools_dir=tools_dir))
+    server.serve(verbs or (*DEFAULT_VERBS, "steer"))
 
 
 async def shown(scenario: Scenario, home: Path, port: int) -> None:
     await play(scenario, home)
-    running = Daemon(Log(home / "log.db"), {})
-    running.executors = {k: v for k, v in scripted(scenario, running, {}, {}).items() if k != "run.start"}
-    click.echo(f"dashboard: {' '.join(await web.Web(running).listen(port))}")
-    await asyncio.Event().wait()
+    store = scoped_store(home / "log.db", home / "drives.db")
+    running = Drives(store, preview_executors(scenario))
+    dashboard = web.Web(running)
+    try:
+        click.echo(f"dashboard: {' '.join(await dashboard.listen(port))}")
+        await asyncio.Event().wait()
+    finally:
+        for d in running.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await dashboard.close()
+        store.db.close()

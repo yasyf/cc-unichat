@@ -458,6 +458,10 @@
       "default": false,
       "type": "str"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
     "reviewed": {
       "default": true,
       "type": "tuple[Mapping[str, str], ...]"
@@ -715,6 +719,10 @@
     "lane": {
       "default": false,
       "type": "str"
+    },
+    "notified": {
+      "default": true,
+      "type": "bool"
     },
     "reported": {
       "default": true,
@@ -1387,6 +1395,10 @@
     "read": {
       "default": true,
       "type": "int"
+    },
+    "read_at": {
+      "default": true,
+      "type": "Mapping[str, float]"
     },
     "released": {
       "default": true,

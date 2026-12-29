@@ -26,9 +26,9 @@ from ccu import ro
 from cc_unichat import changes, cli, config, drive, effects, intake, pages, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
-from cc_unichat.daemon import NAMELESS, STARTING, Daemon
+from cc_unichat.daemon import NAMELESS, STARTING, Daemon, Drives
 from cc_unichat.effects import Outcome
-from cc_unichat.log import Log
+from cc_unichat.log import DriveLog, Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Subject, Task, Wait, until
 from tests.test_reduce import Story
 from tests.test_spend import lane
@@ -98,13 +98,16 @@ def test_owner_usage_page_line_states_the_glance_and_scope_shapes_the_validator_
             pages.check(bad)
 
 
-def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_decide_correct_sends_field_correction_and_drops_replace(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 9})
     doc = {"title": "Which?", "blocks": [{"kind": "options", "options": [{"label": "a"}, {"label": "b"}]}]}
-    result = CliRunner().invoke(main, ["decide", "ask-1", json.dumps(doc), "--replace", "dec-3"])
+    args = ["decide", "ask-1", json.dumps("Fixed."), "--correct", "dec-3", "--field", "/blocks/1/text"]
+    result = CliRunner().invoke(main, args)
     assert result.exit_code == 0 and json.loads(result.output) == {"seq": 9, "decision": "dec-3"}
-    assert sent == [("decide", "ask-1", {"doc": doc, "replaces": "dec-3"})]
+    assert sent == [("decide", "ask-1", {"correct": "dec-3", "field": "/blocks/1/text", "value": "Fixed."})]
+    assert CliRunner().invoke(main, ["decide", "ask-1", json.dumps(doc), "--replace", "dec-3"]).exit_code == 2
+    assert CliRunner().invoke(main, ["decide", "ask-1", json.dumps("x"), "--correct", "dec-3"]).exit_code == 2
     opened = CliRunner().invoke(main, ["decide", "lane-a", json.dumps(doc)])
     assert opened.exit_code == 0 and json.loads(opened.output) == {"seq": 9, "decision": "dec-9"}
     assert sent[-1] == ("decide", "lane-a", {"doc": doc, "opens": True})
@@ -450,29 +453,26 @@ def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: py
 async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    log = Log(tmp_path / "log.db")
-    state, now = State(), time.time()
+    store = DriveLog(tmp_path / "log.db")
+    events, state, now = store.of("ask-2"), State(), time.time()
     for kind, subject, data in (
-        ("budget.configured", spend.BUDGET, spend.DEFAULT | {"ceilings": {"0": 10.0, "1": 10.0, "2": 1.0}}),
+        ("budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True}),
         ("owner.said", "C1/1.0", {"text": "build it", "channel": "C1"}),
         ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
-        ("run.alive", "run-3", {"dollars": 1.0}),
         ("task", "ask-2", {"brief": "ship it"}),
     ):
-        state, _ = log.append(state, now, kind, subject, data)
-    assert [r.id for r in state.live(Run) if r.held is not None] == ["run-5"]
-    log.db.execute("delete from outbox")
-    log.db.close()
+        state, _ = events.append(state, now, kind, subject, data)
+    run_id = next(r.id for r in state.live(Run) if r.about == "task-4")
+    store.db.execute("delete from outbox where kind != 'run.start' or json_extract(data, '$.run') != ?", (run_id,))
+    store.db.close()
 
-    (tmp_path / "config.toml").write_text(
-        'owner = "U1"\n[remote]\ncommand = ["cc-remote"]\n[budget.ceilings]\n"0" = 10.0\n"1" = 10.0\n"2" = 100.0\n'
-    )
+    (tmp_path / "config.toml").write_text('owner = "U1"\n[remote]\ncommand = ["cc-remote"]\n')
 
     seen: list[list[str]] = []
     launched = asyncio.Event()
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
-    real_start, real_daemon = asyncio.start_server, cli.Daemon
+    hosts_list: list[Drives] = []
+    real_start, real_drives = asyncio.start_server, cli.Drives
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -487,7 +487,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
         if argv[1:3] == ("pool", "claim"):
             return json.dumps({"workspace": "w-1", "machine": "m-1"}).encode()
         if argv[1:3] == ("step", "--detach"):
-            if "CCU_RUN=run-5" in argv:
+            if f"CCU_RUN={run_id}" in argv:
                 seen.append(list(argv))
                 launched.set()
             return json.dumps({"pid": "12345"}).encode()
@@ -496,7 +496,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     def fake_detach(
         argv: list[str], stream: Path, body: bytes, gate: Path, env: Any, trees: Any, record: Any = None
     ) -> int:
-        if "CCU_RUN=run-5" in argv:
+        if f"CCU_RUN={run_id}" in argv:
             seen.append(argv)
             launched.set()
         return 12345
@@ -504,15 +504,16 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
+        hosts_list.append(drives)
+        return drives
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", {"run.start": run.start})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(effects, "URL", None)
     monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
@@ -521,6 +522,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
     monkeypatch.setattr(run, "detach", fake_detach)
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     task = asyncio.create_task(cli.serve())
     try:
@@ -529,18 +531,19 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
 
-    assert {"CCU_RUN=run-5", f"CCU_URL=http://box:{web.PORT}/"} <= set(seen[0])
+    assert {f"CCU_RUN={run_id}", "CCU_DRIVE=ask-2", f"CCU_URL=http://box:{web.PORT}/"} <= set(seen[0])
 
 
 @pytest.mark.anyio
@@ -958,6 +961,9 @@ async def test_cli_task_and_say_validate_and_pass_eta(tmp_path: Path, monkeypatc
 async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    store = DriveLog(tmp_path / "log.db")
+    store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     site = tmp_path / "site"
     site.mkdir()
@@ -965,9 +971,9 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     (site / "bun.lock").write_text("")
 
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
+    hosts_list: list[Drives] = []
     defect_seen = asyncio.Event()
-    real_start, real_daemon = asyncio.start_server, cli.Daemon
+    real_start, real_drives = asyncio.start_server, cli.Drives
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -987,20 +993,20 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
         assert len(servers) >= 2 and (tmp_path / "ccu.sock").exists()
         raise FileNotFoundError("bun")
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
 
-        def watch(before: State, after: State, event: Any) -> None:
+        def watch(_dr: str, before: State, after: State, event: Any) -> None:
             if "effect.failed:ui.install" in after.defects:
                 defect_seen.set()
 
-        daemon.watchers.append(watch)
-        daemons.append(daemon)
-        return daemon
+        drives.watchers.append(watch)
+        hosts_list.append(drives)
+        return drives
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", {"judge": fake_judge})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
     monkeypatch.setattr(web, "tailscale", no_tailscale)
@@ -1008,12 +1014,14 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     monkeypatch.setattr(pages, "MODULES", tmp_path / "ui/node_modules")
     monkeypatch.setattr(pages.anyio, "run_process", missing_bun)
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     task = asyncio.create_task(cli.serve())
     try:
         await asyncio.wait_for(defect_seen.wait(), 5.0)
-        assert daemons[0].state.defects["effect.failed:ui.install"] == 1
-        failed = [e.data["error"] for e in daemons[0].log.events() if e.subject == "ui.install"]
+        dm = hosts_list[0].daemons["ask-1"]
+        assert dm.state.defects["effect.failed:ui.install"] == 1
+        failed = [e.data["error"] for e in dm.log.events() if e.subject == "ui.install"]
         assert failed == ["FileNotFoundError('bun')"]
         port = servers[0].sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -1022,20 +1030,21 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
         raw = await reader.read()
         writer.close()
         assert raw.startswith(b"HTTP/1.1 200 OK")
-        shown = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+        shown = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"], env={"CCU_DRIVE": "ask-1"})
         assert shown.exit_code == 0
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
 
@@ -1142,11 +1151,12 @@ async def test_cli_show_returns_full_task_brief_and_run_result(tmp_path: Path, m
 async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_while_refusing_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    log = Log(tmp_path / "log.db")
-    state, _ = log.append(State(), 1.0, "owner.said", "https://acme.slack.com/archives/C1/p0", {"text": "before"})
-    log.db.execute("delete from outbox")
-    log.db.execute("delete from state")
-    log.db.close()
+    store = DriveLog(tmp_path / "log.db")
+    sa, _ = store.append("ask-a", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.append("ask-a", sa, 1.1, "transport.start", intake.TRANSPORT, {})
+    sb, _ = store.append("ask-b", State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
+    store.append("ask-b", sb, 1.3, "transport.start", intake.TRANSPORT, {})
+    store.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     sock_path = tmp_path / "t.sock"
@@ -1205,34 +1215,22 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 
     slack_server = await asyncio.start_unix_server(slack_handle, sock_path)
 
-    replay_entered, release_replay = threading.Event(), threading.Event()
-    real_replay, real_start, real_daemon = cli.replay_remembering_sent, asyncio.start_server, cli.Daemon
+    real_start, real_drives = asyncio.start_server, cli.Drives
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
-    transport_up, f4_applied = asyncio.Event(), asyncio.Event()
-
-    def slow_replay(replay_log: Log) -> State:
-        replay_entered.set()
-        release_replay.wait(timeout=10.0)
-        return real_replay(replay_log)
+    hosts_list: list[Drives] = []
+    f4_applied = asyncio.Event()
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
         servers.append(server)
         return server
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
-
-        def watch(before: State, after: State, event: Any) -> None:
-            if event.kind == "transport.up":
-                transport_up.set()
-            if event.data.get("frame") == "f-4":
-                f4_applied.set()
-
-        daemon.watchers.append(watch)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
+        drives.daemons["ask-a"].ready = False
+        drives.watchers.append(lambda dr, _b, _a, ev: f4_applied.set() if dr == "ask-a" and ev.data.get("frame") == "f-4" else None)
+        hosts_list.append(drives)
+        return drives
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
         if effect.kind == "react":
@@ -1244,13 +1242,14 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
         return "run.ended", effect.data["run"], {"outcome": "ok"}
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "replay_remembering_sent", slow_replay)
     monkeypatch.setattr(cli, "EXECUTORS", {"react": noop, "title": noop, "judge": noop, "run.start": noop})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "SOCKET", sock_path)
     monkeypatch.setattr(web, "tailscale", lambda: asyncio.sleep(0, result=None))
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     async def call_sock(request: dict[str, Any]) -> dict[str, Any]:
         reader, writer = await asyncio.open_unix_connection(str(tmp_path / "ccu.sock"))
@@ -1262,28 +1261,31 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 
     task = asyncio.create_task(cli.serve())
     try:
-        # All three frames are acked while replay is still blocked.
+        # All three frames are acked into ask-a's inbox while ask-a is not ready.
         await asyncio.wait_for(batch_acked.wait(), 5.0)
-        assert await asyncio.to_thread(replay_entered.wait, 5.0)
-        assert not release_replay.is_set()
         assert acks == ["f-1", "f-2", "f-3"]
-        assert daemons and not daemons[0].ready
+        dm_a = hosts_list[0].daemons["ask-a"]
+        assert not dm_a.ready
 
-        # Mid-replay tool calls over both ccu.sock and HTTP /ccu get a clear starting-up refusal.
-        assert await call_sock({"kind": "show", "subject": "", "data": {}}) == {"refused": STARTING}
-        assert await call_sock({"kind": "ruling", "subject": "x", "data": {"words": "y"}}) == {"refused": STARTING}
+        # While ask-a is not ready, tool calls over ccu.sock and HTTP get a clear starting-up refusal.
+        assert await call_sock({"drive": "ask-a", "kind": "show", "subject": "", "data": {}}) == {"refused": STARTING}
+        assert await call_sock({"drive": "ask-a", "kind": "ruling", "subject": "x", "data": {"words": "y"}}) == {"refused": STARTING}
         web_port = servers[0].sockets[0].getsockname()[1]
         async with httpx.AsyncClient() as client:
-            r = await client.post(f"http://127.0.0.1:{web_port}/ccu", json={"kind": "show", "subject": "", "data": {}})
+            r = await client.post(
+                f"http://127.0.0.1:{web_port}/ccu",
+                json={"drive": "ask-a", "kind": "show", "subject": "", "data": {}},
+            )
             assert r.status_code == 403 and r.json() == {"refused": STARTING}
-            r = await client.get(f"http://127.0.0.1:{web_port}/history?before=0")
+            r = await client.get(f"http://127.0.0.1:{web_port}/history?drive=ask-a&before=0")
             assert r.status_code == 503 and r.json() == {"error": STARTING}
             with pytest.raises(httpx.RemoteProtocolError):
-                await client.get(f"http://127.0.0.1:{web_port}/stream")
+                await client.get(f"http://127.0.0.1:{web_port}/stream?drive=ask-a")
 
-        # Release replay, wait for post-replay transport, then deliver a fourth frame.
-        release_replay.set()
-        await asyncio.wait_for(transport_up.wait(), 5.0)
+        # Mark ask-a ready, flush queued frames, then deliver a fourth frame.
+        dm_a.ready = True
+        dm_a.started()
+        dm_a.resume()
         frames.append(
             {
                 "id": "f-4",
@@ -1298,36 +1300,35 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
         more.set()
         await asyncio.wait_for(after_acked.wait(), 5.0)
         await asyncio.wait_for(f4_applied.wait(), 5.0)
-        daemon = daemons[0]
-        assert daemon.ready
-        assert daemon.log.queued() == []
+        assert dm_a.ready
+        assert dm_a.log.queued() == []
 
-        # Verify queued events were applied exactly once, in order, after replay.
-        framed = [(e.kind, e.data["frame"]) for e in daemon.log.events() if "frame" in e.data]
+        # Verify queued events were applied exactly once, in order, after becoming ready.
+        framed = [(e.kind, e.data["frame"]) for e in dm_a.log.events() if "frame" in e.data]
         assert framed == [
             ("owner.said", "f-1"),
             ("owner.said", "f-2"),
             ("owner.edited", "f-3"),
             ("owner.said", "f-4"),
         ]
-        by_src = {a.source: a.words for a in daemon.state.of(Ask)}
+        by_src = {a.source: a.words for a in dm_a.state.of(Ask)}
         assert by_src[link1] == "first edited"
         assert by_src[link2] == "second"
         assert by_src[link4] == "after replay"
-        assert "seq" in await call_sock({"kind": "ruling", "subject": "x", "data": {"words": "y"}})
+        assert "seq" in await call_sock({"drive": "ask-a", "kind": "ruling", "subject": "x", "data": {"words": "y"}})
     finally:
-        release_replay.set()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
         slack_server.close()
@@ -1338,6 +1339,13 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss_or_duplication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    store = DriveLog(tmp_path / "log.db")
+    sa, _ = store.append("ask-a", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    store.append("ask-a", sa, 1.1, "transport.start", intake.TRANSPORT, {})
+    sb, _ = store.append("ask-b", State(), 1.2, "lane.configured", "lane-b", {"channel": "C2"})
+    store.append("ask-b", sb, 1.3, "transport.start", intake.TRANSPORT, {})
+    store.db.close()
+
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
     sock_path = tmp_path / "t.sock"
     link1 = "https://acme.slack.com/archives/C1/p1100000"
@@ -1376,26 +1384,24 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
 
     slack_server = await asyncio.start_unix_server(slack_handle, sock_path)
 
-    release_first = threading.Event()
-    real_replay, real_start, real_daemon = cli.replay_remembering_sent, asyncio.start_server, cli.Daemon
+    hold_a = True
+    real_start, real_drives = asyncio.start_server, cli.Drives
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
+    hosts_list: list[Drives] = []
     c3_applied = asyncio.Event()
-
-    def blocking_replay(replay_log: Log) -> State:
-        release_first.wait(timeout=10.0)
-        return real_replay(replay_log)
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
         servers.append(server)
         return server
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, **kw)
-        daemon.watchers.append(lambda _b, _a, ev: c3_applied.set() if ev.data.get("frame") == "c-3" else None)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, **kw)
+        if hold_a:
+            drives.daemons["ask-a"].ready = False
+        drives.watchers.append(lambda dr, _b, _a, ev: c3_applied.set() if dr == "ask-a" and ev.data.get("frame") == "c-3" else None)
+        hosts_list.append(drives)
+        return drives
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
         if effect.kind == "react":
@@ -1408,14 +1414,15 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", {"react": noop, "title": noop, "judge": noop, "run.start": noop})
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
+    monkeypatch.setattr(cli, "install_ui", lambda *_: asyncio.sleep(0))
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "SOCKET", sock_path)
     monkeypatch.setattr(web, "tailscale", lambda: asyncio.sleep(0, result=None))
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
-    # First run: ack c-1 and c-2 during replay, then crash before replay finishes.
-    monkeypatch.setattr(cli, "replay_remembering_sent", blocking_replay)
+    # First run: ack c-1 and c-2 into ask-a's durable inbox while not ready, then crash before applying.
     first = asyncio.create_task(cli.serve())
     try:
         await asyncio.wait_for(first_acked.wait(), 5.0)
@@ -1424,31 +1431,30 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
         first.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await first
-        release_first.set()
-        for d in daemons:
-            d.log.db.close()
-        daemons.clear()
+        for dr in hosts_list:
+            dr.store.db.close()
+        hosts_list.clear()
         for s in servers:
             s.close()
         servers.clear()
 
-    # Verify durability: c-1 and c-2 are in inbox on disk and not yet in events.
-    probe = Log(tmp_path / "log.db")
-    assert [data["frame"] for *_, data in probe.queued()] == ["c-1", "c-2"]
-    assert probe.events() == []
+    # Verify durability: c-1 and c-2 are in ask-a's inbox on disk and not yet in events.
+    probe = DriveLog(tmp_path / "log.db")
+    assert [data["frame"] for *_, data in probe.of("ask-a").queued()] == ["c-1", "c-2"]
+    assert [e for e in probe.events("ask-a") if e.kind == "owner.said"] == []
     probe.db.close()
 
-    # Second run: simulate c-2 redelivered (unacked at crash) + new c-3; replay completes normally.
+    # Second run: simulate c-2 redelivered (unacked at crash) + new c-3; ask-a starts ready and drains once.
+    hold_a = False
     acks.remove("c-2")
     frames.append(
         {"id": "c-3", "kind": "message", "user": "U1", "channel": "C1", "ts": "3.0", "link": link3, "text": "three"}
     )
-    monkeypatch.setattr(cli, "replay_remembering_sent", real_replay)
     second = asyncio.create_task(cli.serve())
     try:
         await asyncio.wait_for(second_acked.wait(), 5.0)
         await asyncio.wait_for(c3_applied.wait(), 5.0)
-        daemon = daemons[0]
+        daemon = hosts_list[0].daemons["ask-a"]
         assert daemon.ready
         assert daemon.log.queued() == []
         asks = [(a.source, a.words) for a in daemon.state.of(Ask)]
@@ -1457,14 +1463,15 @@ async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss
         second.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await second
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
         slack_server.close()
@@ -1753,26 +1760,34 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = tmp_path / "log.db"
-    seed = Log(db)
-    old_cfg = {"ceilings": {"2": 3500.0}, "meta": 0.15, "zone": "UTC", "caps": 10}
-    seed.append(State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
-    raw_row = json.loads(seed.db.execute("select data from subjects where id = ?", (spend.BUDGET,)).fetchone()[0])
+    seed = DriveLog(db)
+    old_cfg = {"ceilings": {"2": 3500.0}, "meta": 0.15, "zone": "UTC", "caps": 10, "scoped": True}
+    seed.append("drive-old", State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
+    raw_row = json.loads(
+        seed.db.execute("select data from subjects where drive = 'drive-old' and id = ?", (spend.BUDGET,)).fetchone()[0]
+    )
     raw_row.pop("drive", None)
     raw_row.pop("meta_base", None)
-    saved_schema = json.loads(seed.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema = json.loads(
+        seed.db.execute("select value from state where drive = 'drive-old' and key = 'schema'").fetchone()[0]
+    )
     saved_schema["Budget"].pop("drive", None)
     saved_schema["Budget"].pop("meta_base", None)
     with seed.db:
-        seed.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_row), spend.BUDGET))
-        seed.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema),))
+        seed.db.execute(
+            "update subjects set data = ? where drive = 'drive-old' and id = ?", (json.dumps(raw_row), spend.BUDGET)
+        )
+        seed.db.execute(
+            "update state set value = ? where drive = 'drive-old' and key = 'schema'", (json.dumps(saved_schema),)
+        )
     seed.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n\n[budget]\nceilings = { "2" = 3500 }\n')
 
     servers: list[asyncio.Server] = []
-    daemons: list[Daemon] = []
-    transport_up = asyncio.Event()
-    real_start, real_daemon = asyncio.start_server, cli.Daemon
+    hosts_list: list[Drives] = []
+    ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+    real_start, real_drives = asyncio.start_server, cli.Drives
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -1782,35 +1797,40 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
     async def no_tailscale() -> None:
         return None
 
-    async def no_ui(daemon: Daemon) -> None:
+    async def no_ui(drives: Drives) -> None:
         return None
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
 
-    async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
-        return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+    async def on_webhook(d: Drives, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        if not ready.done():
+            ready.set_result(d)
+        return contextlib.nullcontext()
 
-    def make_daemon(*args: Any, **kw: Any) -> Daemon:
-        daemon = real_daemon(*args, now=lambda: 100.0, **kw)
-        daemon.watchers.append(lambda _b, _a, ev: transport_up.set() if ev.kind == "transport.up" else None)
-        daemons.append(daemon)
-        return daemon
+    def make_drives(*args: Any, **kw: Any) -> Drives:
+        drives = real_drives(*args, now=lambda: 100.0, **kw)
+        hosts_list.append(drives)
+        return drives
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
-    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "Drives", make_drives)
     monkeypatch.setattr(cli, "install_ui", no_ui)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
     monkeypatch.setattr(changes, "REPOS", {})
     monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
-    monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
     monkeypatch.setattr(web, "tailscale", no_tailscale)
     monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
     task = asyncio.create_task(cli.serve())
     try:
-        await asyncio.wait_for(transport_up.wait(), 5.0)
-        daemon = daemons[0]
+        drives = await asyncio.wait_for(ready, 5.0)
+        assert drives.daemons["drive-old"].state[spend.BUDGET].ceilings == {"2": 3500.0}
+        assert drives.answer({"kind": "lane.configured", "subject": "lane-a", "data": {"channel": "C0"}}).get("drive") == "lane-a"
+        daemon = drives.daemons["lane-a"]
         plan = daemon.state[spend.BUDGET]
         assert plan.ceilings == {"2": 3500.0} and plan.drive is None and plan.meta_base is None
 
@@ -1840,28 +1860,45 @@ async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_
         raise_pri = next(r for r in daemon.state.live(spend.Raise) if r.key == "1")
         assert raise_pri.amount == 3500.0 and raise_pri.label == "Raise $3,500 today"
 
-        while pending := [t for t in daemon.running if not t.done()]:
+        while pending := [*(t for dm in drives.daemons.values() for t in dm.running if not t.done()), *(t for t in drives.tasks if not t.done())]:
             await asyncio.gather(*pending)
         assert not daemon.state.defects
-        reopened = Log(db)
+        reopened = DriveLog(db)
         try:
-            assert reopened.replay() == daemon.state
+            assert reopened.load("lane-a") == daemon.state
         finally:
             reopened.db.close()
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        for daemon in daemons:
-            pending = list(daemon.running)
+        for drives in hosts_list:
+            pending = [*(t for dm in drives.daemons.values() for t in dm.running), *drives.tasks]
             for running_task in pending:
                 running_task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            if daemon.timer:
-                daemon.timer.cancel()
-            daemon.log.db.close()
+            for dm in drives.daemons.values():
+                if dm.timer:
+                    dm.timer.cancel()
+            drives.store.db.close()
         for server in servers:
             server.close()
+
+
+def test_scoped_cli_daemon_refuses_legacy_single_log_without_index_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy = tmp_path / "log.db"
+    with contextlib.closing((db := Log(legacy)).db):
+        db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "legacy", "channel": "C1"})
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "remember_secrets", lambda: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    assert "index" not in cli.main.commands
+    bad_daemon = CliRunner().invoke(cli.main, ["daemon"])
+    assert bad_daemon.exit_code == 1 and "legacy single-log DB" in bad_daemon.output
 
 
 @pytest.mark.anyio
@@ -1877,8 +1914,10 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
         return None
 
-    daemon = Daemon(Log(home / "log.db"), dict.fromkeys(("run.start", "title", "publish", "judge", "react"), noop))
-    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+    store = DriveLog(home / "log.db")
+    drives = Drives(store, dict.fromkeys(("run.start", "title", "publish", "judge", "react"), noop))
+    daemon = drives.open("drive-a")
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True})
     daemon.submit("lane.configured", "lane-a", {"model": "opus"})
     daemon.submit("lane.asked", "lane-a", {"text": "wal reader check"})
     ask_id = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
@@ -1888,7 +1927,10 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         await asyncio.gather(*pending)
 
     assert not (home / "ccu.sock").exists()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"XDG_STATE_HOME": str(tmp_path)}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {
+        "XDG_STATE_HOME": str(tmp_path),
+        "CCU_DRIVE": "drive-a",
+    }
 
     def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1908,16 +1950,16 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         ("spend",),
         ("spend", "--json"),
         ("log", "--kind", "ruling"),
-        ("log", "--text", "wal-probe-token", "--drive", "lane-a"),
+        ("log", "--text", "wal-probe-token"),
     ):
         res = await asyncio.to_thread(run_cli, *argv)
         assert res.returncode == 0, (argv, res.stderr)
     assert json.loads((await asyncio.to_thread(run_cli, "show", ask_id)).stdout)["title"] == "Before paused writer"
     assert json.loads((await asyncio.to_thread(run_cli, "show", "--list")).stdout)["lane-a"] == "Lane open"
-    assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token", "--drive", "lane-a")).stdout
+    assert "wal-probe-token" in (await asyncio.to_thread(run_cli, "log", "--text", "wal-probe-token")).stdout
 
     # 2. Dashboard worker serves reads while writer event loop is stalled in BEGIN IMMEDIATE.
-    channel = web.Web(daemon)
+    channel = web.Web(drives)
     urls = await channel.listen(port=0)
     base = urls[0].rstrip("/")
 
@@ -1928,7 +1970,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
             return json.loads(resp.read().decode())
 
     def get_stream_snapshot() -> dict[str, Any]:
-        req = urllib.request.Request(f"{base}/stream", headers={"X-CCU-Token": channel.token})
+        req = urllib.request.Request(f"{base}/stream?drive=drive-a", headers={"X-CCU-Token": channel.token})
         with urllib.request.urlopen(req, timeout=10.0) as resp:
             assert resp.status == 200
             gz, buf = zlib.decompressobj(31), bytearray()
@@ -1941,7 +1983,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
             return json.loads(line.removeprefix(b"data: "))
 
     try:
-        assert get_json(f"/api/item/{ask_id}")["title"] == "Before paused writer"
+        assert get_json("/api/drives/drive-a")["name"] == "Before paused writer"
 
         locked_ev, writer_entering, release_ev = threading.Event(), threading.Event(), threading.Event()
         loop_unblocked = threading.Event()
@@ -1969,10 +2011,10 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
                 cli_res = run_cli("show", ask_id)
                 assert cli_res.returncode == 0, cli_res.stderr
                 probe_info["cli_title"] = json.loads(cli_res.stdout)["title"]
-                probe_info["item_title"] = get_json(f"/api/item/{ask_id}")["title"]
-                probe_info["history_ok"] = isinstance(get_json("/history").get("history"), list)
+                probe_info["drive_name"] = get_json("/api/drives/drive-a")["name"]
+                probe_info["history_ok"] = isinstance(get_json("/history?drive=drive-a").get("history"), list)
                 snap = get_stream_snapshot()
-                probe_info["stream_title"] = snap["view"]["asks"][ask_id]["title"]
+                probe_info["stream_name"] = snap["view"]["name"]
                 probe_info["reads_end"] = time.perf_counter()
                 probe_info["loop_still_blocked"] = not loop_unblocked.is_set()
             except BaseException as exc:
@@ -1995,16 +2037,16 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         assert probe_info["loop_still_blocked"] is True
         assert probe_info["reads_end"] < holder_info["released_at"]
         assert probe_info["cli_title"] == "Before paused writer"
-        assert probe_info["item_title"] == "Before paused writer"
+        assert probe_info["drive_name"] == "Before paused writer"
         assert probe_info["history_ok"] is True
-        assert probe_info["stream_title"] == "Before paused writer"
+        assert probe_info["stream_name"] == "Before paused writer"
 
         # Immediately after writer commits and releases, both CLI and dashboard see fresh committed state.
         after_cli = await asyncio.to_thread(run_cli, "show", ask_id)
         assert after_cli.returncode == 0 and json.loads(after_cli.stdout)["title"] == "After paused writer"
-        assert (await asyncio.to_thread(get_json, f"/api/item/{ask_id}"))["title"] == "After paused writer"
+        assert (await asyncio.to_thread(get_json, "/api/drives/drive-a"))["name"] == "After paused writer"
         after_snap = await asyncio.to_thread(get_stream_snapshot)
-        assert after_snap["view"]["asks"][ask_id]["title"] == "After paused writer"
+        assert after_snap["view"]["name"] == "After paused writer"
     finally:
         await channel.close()
         for running_task in (pending := list(daemon.running)):
@@ -2012,7 +2054,7 @@ async def test_local_cli_without_socket_and_dashboard_read_committed_state_while
         await asyncio.gather(*pending, return_exceptions=True)
         if daemon.timer is not None:
             daemon.timer.cancel()
-        daemon.log.db.close()
+        store.db.close()
 
 
 @pytest.mark.anyio

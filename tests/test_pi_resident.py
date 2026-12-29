@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -21,7 +22,7 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
-from tests.test_run import ticking
+from tests.test_run import stub_remote_rpc, ticking
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +38,7 @@ def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 FAKE_PI = r"""
-import json, os, pathlib, queue, signal, subprocess, sys, threading, time, uuid
+import json, os, pathlib, queue, re, signal, subprocess, sys, threading, time, uuid
 
 args = sys.argv[1:]
 mode_arg = sess_dir = sess_id = resume_arg = model_arg = think_arg = sys_prompt_arg = None
@@ -116,6 +117,23 @@ if boot_tag := os.environ.get("FAKE_PI_HOLD_BOOT"):
     write_gate(f"{boot_tag}.boot", str(os.getpid()))
     while not (gate_dir / f"{boot_tag}.bootgo").exists():
         time.sleep(0.005)
+
+if ad and (mirror := os.environ.get("FAKE_PI_GIT_MIRROR")):
+    skip = {x for x in os.environ.get("FAKE_PI_SKIP_GIT", "").split(",") if x}
+    git_re = re.compile(
+        r"(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/|git:(?:git@([^:\s]+):|([^/:\s]+)/))"
+        r"([^/@\s#]+(?:/[^/@\s#]+)+)[@#](\S+)"
+    )
+    for entry in pkgs:
+        src = entry if isinstance(entry, str) else entry.get("source", "")
+        if not (m := git_re.fullmatch(src)) or src in skip:
+            continue
+        host = m[1].lower() if m[1] else (m[2] or m[3])
+        dst = pathlib.Path(ad) / "git" / host / m[4].removesuffix(".git")
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", mirror, str(dst)], check=True)
+            subprocess.run(["git", "-C", str(dst), "checkout", "-q", m[5]], check=True)
 
 sess_dir = sess_dir or pathlib.Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR", "."))
 sess_dir.mkdir(parents=True, exist_ok=True)
@@ -307,6 +325,50 @@ while not stop_ev.is_set():
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "work.txt"], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"], check=True)
     consumed_steers = []
+    ask_echo = None
+    if "ASK_ARRIVAL:" in msg:
+        spec_path = msg.split("ASK_ARRIVAL:", 1)[1].split()[0].strip('",}]')
+        spec = json.loads(pathlib.Path(spec_path).read_text())
+        drive = os.environ.get("CCU_DRIVE", "")
+        if spec["kind"] == "decision":
+            proc = subprocess.run([*spec["ccu_cmd"], "decide", spec["subject"], json.dumps(spec["doc"])], capture_output=True, text=True)
+            if proc.returncode != 0:
+                write_gate("ask_err.json", json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}))
+                raise RuntimeError(f"ccu decide failed: {proc.stderr or proc.stdout}")
+            res_ask = json.loads(proc.stdout)
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "decision": res_ask["decision"], "seq": res_ask["seq"]}))
+        else:
+            proc = subprocess.run([*spec["ccu_cmd"], "change", spec["subject"], "--head", spec["head"], "--ready"], capture_output=True, text=True)
+            if proc.returncode != 0:
+                write_gate("ask_err.json", json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}))
+                raise RuntimeError(f"ccu change failed: {proc.stderr or proc.stdout}")
+            res_ask = json.loads(proc.stdout)
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "change": spec["subject"], "head": spec["head"], "seq": res_ask["seq"]}))
+        while not (gate_dir / "ack.go").exists() and not aborted and not stop_ev.is_set():
+            time.sleep(0.005)
+        while not aborted and not stop_ev.is_set():
+            with state_lock:
+                batch = list(steering_q) + list(followup_q)
+                steering_q.clear()
+                followup_q.clear()
+            if batch:
+                for m in batch:
+                    consumed_steers.append(m)
+                    emit({"type": "message_end", "message": {"role": "user", "content": m}})
+                    evs = json.loads(m).get("events") or []
+                    if evs and evs[0].get("kind") == "decision.answered":
+                        ev0 = evs[0]
+                        d0 = ev0.get("data") or {}
+                        ask_echo = {
+                            "run": run_id, "drive": drive, "decision": ev0.get("subject"),
+                            "answer": d0.get("answer"), "answer_seq": ev0.get("seq"),
+                            "post_request_id": d0.get("request_id"),
+                            **({k: d0[k] for k in ("option_id", "head") if k in d0}),
+                            **({"change": ev0["change"]} if "change" in ev0 else {}),
+                        }
+                        write_gate("echo.json", json.dumps(ask_echo, sort_keys=True))
+                break
+            time.sleep(0.005)
     if "HOLD:" in msg:
         tag = msg.split("HOLD:", 1)[1].split()[0].strip('",}]')
         write_gate(f"{tag}.ready", str(os.getpid()))
@@ -351,6 +413,8 @@ while not stop_ev.is_set():
         if "ECHO_HEAD" in msg:
             out = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
             extra += f" head={out.stdout.strip()}"
+        if ask_echo is not None:
+            extra += f" ECHO={json.dumps(ask_echo, sort_keys=True)}"
         reply = f"done turn {turn_no} resumed={resumed} hist={len(history)}{extra}"
         emit({
             "type": "message_end",
@@ -396,7 +460,9 @@ async def wait_until(pred: Any, *, timeout: float = 15.0) -> Any:
         await asyncio.sleep(0.005)
 
 
-def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
+def setup_fake_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, clear_packages: bool = True
+) -> tuple[Path, Path, Path, Path]:
     home = tmp_path / "ccu"
     home.mkdir(mode=0o700, exist_ok=True)
     reg_dir = tmp_path / "r"
@@ -409,20 +475,26 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(cli, "HOME", home)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    monkeypatch.setenv("AGENT_CORE_TOOLS_DIR", str(tmp_path / "tools"))
-    monkeypatch.delenv("AGENT_CORE_TOOL_SOCKETS", raising=False)
     monkeypatch.setenv("FAKE_PI_LOG", str(log_file))
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
-    monkeypatch.setitem(
-        hosts.PROFILES,
-        "pi",
-        {
-            **hosts.PROFILES["pi"],
-            "binary": str(fake_bin),
-            "mcp": False,
-            "packages": [],
-        },
-    )
+    monkeypatch.delenv("FAKE_PI_GIT_MIRROR", raising=False)
+    monkeypatch.delenv("FAKE_PI_SKIP_GIT", raising=False)
+    if clear_packages:
+        monkeypatch.setitem(
+            hosts.PROFILES,
+            "pi",
+            {
+                **hosts.PROFILES["pi"],
+                "binary": str(fake_bin),
+                "mcp": False,
+                "packages": [],
+                "local_packages": [],
+                "local_plugin_packages": [],
+                "remote_packages": [],
+            },
+        )
+    else:
+        monkeypatch.setattr(pi, "resolve_binary", lambda *, local=True: str(fake_bin))
     return home, reg_dir, log_file, gate_dir
 
 
@@ -1095,7 +1167,7 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
 
     cmd, _ = run.command("owner", None, True, "pi:anthropic/claude-haiku-5-5", "", root=True)
     assert "--no-approve" in cmd
-    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion"
+    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"
     assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
 
@@ -1127,7 +1199,9 @@ async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
     (clone / "a.txt").write_text("base\n")
     git("-C", str(clone), "add", "a.txt")
     git("-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base")
-    git("-C", str(clone), "push", "-u", "origin", "main")
+    git("-C", str(clone), "tag", "v1.0.0")
+    git("-C", str(clone), "push", "-u", "origin", "main", "--tags")
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
     monkeypatch.setitem(run.REPOS, "o/r", changes.Repo("o/r", {}, clone=clone))
 
     d = make_test_daemon(home)
@@ -1250,7 +1324,7 @@ async def test_resident_and_oneshot_pi_lanes_write_settings_packages(
 
     agent_dir, _ = pi.prepare_home(home / "pi", "owner", {}, ())
     cached = agent_dir / "git" / "github.com" / "org" / "repo"
-    cached.mkdir(parents=True)
+    assert cached.is_dir()
     marker = cached / "marker"
     marker.write_text("v1\n")
     pi.prepare_home(home / "pi", "owner", {}, ())
@@ -1407,7 +1481,23 @@ async def test_resident_relaunches_on_config_fingerprint_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["git:github.com/org/repo@1111111"]})
+    origin, work = tmp_path / "pkg-origin.git", tmp_path / "pkg-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "pkg.txt").write_text("v1\n")
+    git("-C", str(work), "add", "pkg.txt")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1")
+    c1 = git("-C", str(work), "rev-parse", "HEAD")
+    (work / "pkg.txt").write_text("v2\n")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", "v2")
+    c2 = git("-C", str(work), "rev-parse", "HEAD")
+    git("-C", str(work), "push", "-u", "origin", "main")
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": [f"git:github.com/org/repo@{c1}"]})
     d = make_test_daemon(home)
     lane_id = "lane-pi"
     try:
@@ -1422,10 +1512,9 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         fp1 = meta1["config"]
 
         stale_git = home / "pi" / "agents" / "owner" / "git" / "github.com" / "org" / "repo"
-        stale_git.mkdir(parents=True)
-        (stale_git / "old").write_text("1111111\n")
+        (stale_git / "old").write_text("stale\n")
         monkeypatch.setitem(
-            hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ["git:github.com/org/repo@2222222"]}
+            hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": [f"git:github.com/org/repo@{c2}"]}
         )
         d.submit("lane.asked", lane_id, {"text": "ECHO_META second"})
         r2 = await wait_until(
@@ -1436,7 +1525,7 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         assert "resumed=True" in (r2.result or "")
         meta2 = pi.read_meta(home, lane_id)
         assert meta2.get("config") != fp1
-        assert not (home / "pi" / "agents" / "owner" / "git").exists()
+        assert not (stale_git / "old").exists() and git("-C", str(stale_git), "rev-parse", "HEAD") == c2
 
         pid2 = r2.pid
         assert run.living(pid2)
@@ -1490,84 +1579,8 @@ def test_prepare_home_replaces_symlinked_destinations_without_following(
     assert stat.S_IMODE((agent_dir / "settings.json").stat().st_mode) == 0o600
 
 
-def test_prepare_home_skips_ccu_mcp_when_native_daemon_registered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "mcp": True})
-
-    agent_dir, _ = pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert pi.mcp_flags({}) == (True, True)
-    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
-
-    sock = tools_dir / "ccu.sock"
-    sock.touch()
-    assert pi.mcp_flags({}) == (False, False)
-    pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert not (agent_dir / "mcp.json").exists()
-
-    extra = {"mcp": {"search": {"url": "https://example.invalid"}}}
-    assert pi.mcp_flags(extra) == (True, False)
-    pi.prepare_home(home / "pi", "owner", extra, ("show",))
-    assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["search"]
-
-    sock.unlink()
-    ptr = tools_dir / "ccu.json"
-    ptr.write_text(json.dumps({"v": 1, "name": "ccu", "socket": str(tmp_path / "short.sock")}))
-    assert pi.mcp_flags({}) == (False, False)
-    pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert not (agent_dir / "mcp.json").exists()
-
-    ptr.unlink()
-    monkeypatch.setenv("AGENT_CORE_TOOL_SOCKETS", f"ccu={tmp_path / 'env.sock'}")
-    assert pi.mcp_flags({}) == (False, False)
-    pi.prepare_home(home / "pi", "owner", {}, ("show",))
-    assert not (agent_dir / "mcp.json").exists()
-
-
-@pytest.mark.anyio
-async def test_resident_relaunches_without_ccu_mcp_when_native_daemon_registers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "mcp": True})
-    d = make_test_daemon(home)
-    lane_id = "lane-pi"
-    try:
-        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
-        d.submit("lane.asked", lane_id, {"text": "ECHO_META before daemon"})
-        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
-        assert r1.outcome == "ok"
-        launches1 = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
-        assert len(launches1) == 1
-        assert "--no-mcp" not in launches1[0]["argv"]
-        agent_dir = Path(launches1[0]["agent_dir"])
-        assert list(json.loads((agent_dir / "mcp.json").read_text())["mcpServers"]) == ["ccu"]
-
-        (tools_dir / "ccu.sock").touch()
-        d.submit("lane.asked", lane_id, {"text": "ECHO_META after daemon"})
-        r2 = await wait_until(
-            lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id != r1.id and not x.open), None)
-        )
-        assert r2.outcome == "ok" and r2.pid != r1.pid and r2.session == r1.session
-        assert "resumed=True" in (r2.result or "")
-        launches2 = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
-        assert len(launches2) == 2
-        assert "--no-mcp" in launches2[1]["argv"]
-        assert not (agent_dir / "mcp.json").exists()
-    finally:
-        await cleanup_daemon(d, home, lane_id)
-
-
 def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     setup_fake_env(tmp_path, monkeypatch)
-    tools_dir = tmp_path / "tools"
-    tools_dir.mkdir()
-    (tools_dir / "ccu.sock").touch()
     pkgs = ["git:github.com/org/repo@abc1234", "npm:pi-notify@1.5.0", "~/box-pkg"]
     monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": pkgs, "mcp": True})
 
@@ -1599,7 +1612,7 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     assert pi.resolve_binary(local=False) == "pi"
     assert pi.resolve_packages({}) == tuple(pkgs)
     assert pi.resolve_packages({"pi_packages": ["npm:pi-notify@1.5.0"]}) == ("npm:pi-notify@1.5.0",)
-    assert pi.mcp_flags({}, local=True) == (False, False)
+    assert pi.mcp_flags({}, local=True) == (True, True)
     assert pi.mcp_flags({}, local=False) == (False, False)
     with_mcp = {"mcp": {"search": {"url": "https://example.invalid"}}}
     assert pi.mcp_flags(with_mcp, local=False) == (True, False)
@@ -1608,13 +1621,12 @@ def test_pi_role_host_and_model_placement_decisions(tmp_path: Path, monkeypatch:
     builder_pi = {**claude_builder, "model": "pi:google/gemini-4-neon"}
     monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
     cmd, lead = run.command("builder", "sess-9", False, None, "", root=True)
-    assert lead and cmd[0] == "sh"
-    tail = cmd[cmd.index("pi") :]
-    assert tail[tail.index("--provider") + 1] == "google"
-    assert tail[tail.index("--model") + 1] == "gemini-4-neon"
-    assert tail[tail.index("--session") + 1] == "sess-9"
-    assert "--no-mcp" in tail and "--no-approve" in tail
-    assert "--no-extensions" not in tail and "--offline" not in tail and "-e" not in tail
+    assert lead and cmd[0] == "pi" and cmd[cmd.index("--mode") + 1] == "rpc" and "-p" not in cmd
+    assert cmd[cmd.index("--provider") + 1] == "google"
+    assert cmd[cmd.index("--model") + 1] == "gemini-4-neon"
+    assert cmd[cmd.index("--session") + 1] == "sess-9"
+    assert "--no-mcp" in cmd and "--no-approve" in cmd
+    assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
     for bad_cfg, want_msg in (
         ({**hosts.PROFILES["pi"], "packages": "npm:a@1.0.0"}, "pi packages must be a list"),
@@ -1658,10 +1670,11 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
     payload = pi.remote_prepare(
         "builder",
         profile,
+        step="ccu-3-0",
         secrets={"ANTHROPIC_API_KEY": "a'b$c d"},
         env_file=str(env_path),
     )
-    assert set(payload) == {"home", "role", "files", "env_file", "env_body"}
+    assert set(payload) == {"home", "role", "files", "env_file", "env_body", "step", "rules"}
 
     def run_prep(body: dict[str, Any]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1706,16 +1719,58 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
     marker.write_text("v1\n")
     assert run_prep(payload).returncode == 0 and marker.is_file()
 
-    updated = pi.remote_prepare("builder", {"pi_packages": ["git:github.com/org/repo@2222222"]})
+    step_dir = pi_home / "steps" / "ccu-3-0"
+    assert stat.S_ISFIFO((step_dir / "rpc").stat().st_mode) and stat.S_IMODE((step_dir / "rpc").stat().st_mode) == 0o600
+    (step_dir / "pi.err").write_text("stale\n")
+    (step_dir / "sys.md").write_text("stale\n")
+    updated = pi.remote_prepare("builder", {"pi_packages": ["git:github.com/org/repo@2222222"]}, step="ccu-3-0")
     assert updated["env_file"] == "" and updated["env_body"] == ""
     res_clean = run_prep(updated)
     assert res_clean.returncode == 0, res_clean.stderr
     assert not (agent_dir / "mcp.json").exists()
     assert not (agent_dir / "git").exists()
+    assert not (step_dir / "pi.err").exists() and not (step_dir / "sys.md").exists()
     assert json.loads((agent_dir / "settings.json").read_text())["packages"] == ["git:github.com/org/repo@2222222"]
 
     with pytest.raises(ValueError, match="invalid secret"):
-        pi.remote_prepare("builder", {}, secrets={"BAD-KEY": "x"}, env_file=str(env_path))
+        pi.remote_prepare("builder", {}, step="ccu-3-0", secrets={"BAD-KEY": "x"}, env_file=str(env_path))
+
+
+def test_pi_package_role_defaults_overrides_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    roles, pi_cfg = hosts.PROFILES["role"], hosts.PROFILES["pi"]
+    impl, res = roles["implement"], roles["research"]
+    local, plugin, web, remote = (
+        tuple(pi_cfg[k]) for k in ("local_packages", "local_plugin_packages", "local_web_packages", "remote_packages")
+    )
+    want = {
+        "owner": (*local, *plugin),
+        "operator": (*local, *plugin),
+        "research": (*local, *plugin, *web),
+        "find": local,
+        "review": local,
+        "side": local,
+        "implement": remote,
+        "builder": remote,
+        "rote": remote,
+    }
+    assert web == ("npm:pi-web-access@0.49.0",)
+    assert {r: pi.resolve_packages(p) for r, p in roles.items()} == want
+    assert not any("pi-subagents" in json.dumps(pkgs) for pkgs in want.values())
+    res_json = pi.home_files(res)["settings.json"]
+    assert isinstance(res_json, str) and json.loads(res_json)["packages"] == list(want["research"])
+    assert json.loads(pi.remote_prepare("implement", impl, step="ccu-1-0")["files"]["settings.json"])[
+        "packages"
+    ] == list(remote)
+    assert pi.resolve_packages({**res, "host": "remote"}) == remote
+    assert pi.resolve_packages({**impl, "pi_packages": []}) == ()
+    assert pi.resolve_packages({**res, "pi_packages": []}) == ()
+    existing = ["npm:pi-notify@1.5.0"]
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "packages": existing})
+    assert (
+        json.loads(pi.remote_prepare("implement", impl, step="ccu-1-0")["files"]["settings.json"])["packages"]
+        == existing
+    )
+    assert pi.resolve_packages(res) == (*existing, *want["research"])
 
 
 @pytest.mark.anyio
@@ -1797,11 +1852,14 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     shm_dir = tmp_path / "box-shm"
 
     launched: list[tuple[list[str], bytes]] = []
+    fifo_writes: list[tuple[list[str], list[dict[str, Any]]]] = []
+    git_checks: list[list[str]] = []
+    ack = stub_remote_rpc(monkeypatch, clear_packages=False)
 
-    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if "destroy" in argv:
             destroyed.append(argv[-1])
-            return b""
+            return 0, ""
         if "python3" in argv and pi.REMOTE_PREP in argv:
             assert stdin is not None
             if fail_prep:
@@ -1819,15 +1877,22 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             )
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
-            return proc.stdout.encode()
+            return 0, proc.stdout
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            fifo_writes.append((list(argv), ack(stdin)))
+            return 0, ""
+        if "git" in argv and "rev-parse" in argv:
+            git_checks.append(list(argv))
+            sha = argv[-1].removesuffix("^{commit}")
+            return 0, f"{sha}\n{sha}\n"
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
-            return json.dumps({"pid": "4242"}).encode()
-        return b""
+            return 0, json.dumps({"pid": "4242"})
+        return 0, ""
 
     monkeypatch.setattr(run, "remember_secrets", no_secrets)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
 
@@ -1841,6 +1906,14 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     head = run.header(stream)[0]
     assert head["driver"] == pi.DRIVER and head["step"] == "ccu-3-1"
     assert run.host_driver(head) is run.BOX_HOST
+    assert not fed and "--stdin" not in argv and "-p" not in argv and argv[argv.index("--mode") + 1] == "rpc"
+    fifo_path = Path(head["fifo"])
+    assert stat.S_ISFIFO(fifo_path.stat().st_mode) and stat.S_IMODE(fifo_path.stat().st_mode) == 0o600
+    assert (fifo_path.with_name("sys.md")).is_file()
+    assert len(fifo_writes) == 2 and all("sk-ant-box-secret" not in json.dumps(w[1]) for w in fifo_writes)
+    assert [[r["type"] for r in w[1]] for w in fifo_writes] == [["get_state"], ["prompt"]]
+    assert len(git_checks) == 1 and "0123456789abcdef0123456789abcdef01234567^{commit}" in git_checks[0]
+    assert "CAPT_HOOK_PACKS=cc-notes@pi" in argv
 
     assert len(prep_seen) == 1
     assert prep_seen[0]["env_file"] == "/dev/shm/ccu-3-1.env"
@@ -1849,8 +1922,8 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     for hidden in ("OPENAI_API_KEY", "EXA_API_KEY", "CEREBRAS_API_KEY", "NON_INHERIT"):
         assert hidden not in prep_seen[0]["env_body"]
     assert "ANTHROPIC_API_KEY" not in os.environ
-    assert "sk-ant-box-secret" not in " ".join(argv) and b"sk-ant-box-secret" not in fed
-    assert f"CCU_RUN={eff.data['run']}" in argv
+    assert "sk-ant-box-secret" not in " ".join(argv)
+    assert f"CCU_RUN={eff.data['run']}" in argv and f"HOOKS_CCU_RUN={eff.data['run']}" in argv
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in argv
     assert f"PI_CODING_AGENT_DIR={box_home}/.local/state/cc-unichat/pi/agents/builder" in argv
     assert f"PI_CODING_AGENT_SESSION_DIR={box_home}/.local/state/cc-unichat/pi/sessions" in argv
@@ -1876,7 +1949,15 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
     lost_stream.write_text(
         json.dumps({"type": "ccu.start", "driver": pi.DRIVER, "host": "box-1", "workspace": "w-1", "step": "ccu-3-1"})
         + "\n"
-        + json.dumps({"type": "session", "id": "pi-sess-42"})
+        + json.dumps(
+            {
+                "id": "ccu-1",
+                "type": "response",
+                "command": "get_state",
+                "success": True,
+                "data": {"sessionId": "pi-sess-42"},
+            }
+        )
         + "\n"
     )
     lost_run = Run(
@@ -1901,7 +1982,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
 
     monkeypatch.setattr(run, "box_workspaces", fake_workspaces)
     monkeypatch.setattr(run, "step_status", fake_step_status)
-    assert await run.kept(State().put(lost_run), "task-3") == {
+    assert await run.kept(State().put(lost_run), "task-3", "run-4", []) == {
         "host": "box-1",
         "workspace": "w-1",
         "step": None,
@@ -2065,6 +2146,7 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     prep_seen: list[dict[str, Any]] = []
     shell_cmds: list[str] = []
     launched: list[tuple[list[str], bytes]] = []
+    ack = stub_remote_rpc(monkeypatch)
 
     async def fake_claim(*args: Any, **kwargs: Any) -> dict[str, Any]:
         claims.append((args, kwargs))
@@ -2090,6 +2172,9 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
             return proc.stdout.encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            ack(stdin)
+            return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
             return json.dumps({"pid": "4242"}).encode()
@@ -2120,7 +2205,10 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
     argv = launched[-1][0]
     default_model = argv[argv.index("--model") + 1]
     sh_script = argv[argv.index("-c") + 1]
+    w_pid = Path(argv[argv.index("-c") + 2])
+    fifo = w_pid.with_name("rpc")
     assert 'cd "$HOME/"box/r' in sh_script and "refs/heads/ccu/4.0" in sh_script and "ccu.head" in sh_script
+    assert "-p" not in argv and argv[argv.index("--mode") + 1] == "rpc"
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run([*git, "init", "-q", str(tree := box_home / "box" / "r")], check=True)
     subprocess.run([*git, "-C", str(tree), "commit", "-q", "--allow-empty", "-m", "base"], check=True)
@@ -2128,13 +2216,17 @@ async def test_remote_pi_implement_start_model_overrides_and_drive_propagation(
 
     def finish(*work: str) -> int:
         (shm_dir / "ccu-4-0.env").write_text("")
-        return subprocess.run(["sh", "-c", script, "_", *work], env=env, capture_output=True).returncode
+        fifo.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not fifo.exists():
+            os.mkfifo(fifo, 0o600)
+        return subprocess.run(["sh", "-c", script, str(w_pid), *work], env=env, capture_output=True).returncode
 
     commit = (*git, "commit", "-q", "--allow-empty", "-m", "change")
     rcs = [finish("true"), finish(*commit)]
     subprocess.run(["git", "init", "-q", "--bare", str(bare := box_home / "origin.git")], check=True)
     subprocess.run(["git", "-C", str(tree), "remote", "add", "origin", str(bare)], check=True)
     assert (rcs, finish(*commit)) == ([1, 1], 0)
+    assert tree.is_dir() and not fifo.parent.exists()
     pushed = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "ccu/4.0"])
     assert pushed == subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"])
 
@@ -2224,7 +2316,47 @@ def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest
         assert "--no-skills" not in over and "--no-approve" in over
         assert over[-2:] == ["--skill", "/skills/demo"]
         assert "--no-skills" in sibling
+        assert sibling[sibling.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"
     assert pi.resolve_args({"pi_args": []}) == ()
+
+
+@pytest.mark.skipif(shutil.which("pi") is None, reason="needs the pi CLI, which CI installs")
+@pytest.mark.anyio
+async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def skill(root: Path, name: str) -> Path:
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}\n---\n")
+        return root / name
+
+    user_home = tmp_path / "user-home"
+    skill(user_home / ".agents" / "skills", "home-user")
+    monkeypatch.setenv("HOME", str(user_home))
+    work = tmp_path / "work"
+    work.mkdir()
+
+    async def loaded(role: str) -> list[str]:
+        env = await run.environment(f"run-{role}", role, task_model="pi:neon")
+        skill(Path(env["PI_CODING_AGENT_DIR"]) / "skills", f"{role}-user")
+        argv, _ = run.command(role, None, True, task_model="pi:neon")
+        ask = b'{"id": "c", "type": "get_commands"}\n'
+        out = subprocess.run(argv, input=ask, capture_output=True, cwd=work, env=env, timeout=60, check=False)
+        reply = next(ev for ev in pi.iter_ndjson(out.stdout) if ev.get("id") == "c")
+        return sorted(c["name"] for c in reply["data"]["commands"] if c["source"] == "skill")
+
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+    skill(tmp_path / "pkg" / "skills", "pkg")
+    pkgs = {"packages": [{"source": str(tmp_path / "pkg"), "skills": ["skills/pkg"]}]}
+    no_local = dict.fromkeys(("local_packages", "local_plugin_packages", "local_web_packages"), [])
+    monkeypatch.setitem(hosts.PROFILES, "pi", hosts.PROFILES["pi"] | pkgs | no_local)
+    find = {"pi_args": [a for a in hosts.PROFILES["pi"]["args"] if a != "--no-skills"]}
+    find["args"] = ["--skill", str(skill(tmp_path, "explicit"))]
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", hosts.PROFILES["role"]["find"] | find)
+
+    assert await loaded("builder") == []
+    assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:home-user", "skill:pkg"]
 
 
 @pytest.mark.skipif(
@@ -2303,7 +2435,7 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
     s_ref, _ = step(
         s_ref, 5, "run.started", "run-4", {"stream": "/tmp/rem.jsonl", "host": "box-1", "driver": pi.DRIVER}
     )
-    assert "no run that reads mail mid-run" in (reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) or "")
+    assert reduce.answer_rule(s_ref.subjects, "task-4", {"text": "hi"}) is None
     assert s_ref["task-4"].open and s_ref["run-4"].open
     s_ref, _ = step(
         s_ref, 6, "run.started", "run-3", {"stream": "/tmp/loc.jsonl", "host": "local", "driver": pi.DRIVER}
@@ -2313,6 +2445,10 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
     assert [e.kind for e in effs] == ["run.steer"]
     assert (effs[0].data["run"], effs[0].data["lane"], effs[0].data["seqs"]) == ("run-3", "lane-pi", [7])
     assert s_ref["task-3"].open and s_ref["run-3"].open and not s_ref["run-3"].wakes
+    s_ref, rem_effs = step(s_ref, 8, "task.answered", "task-4", {"text": "hi remote"})
+    assert [e.kind for e in rem_effs] == ["run.steer"]
+    assert (rem_effs[0].data["run"], rem_effs[0].data["lane"], rem_effs[0].data["seqs"]) == ("run-4", "lane-pi", [8])
+    assert s_ref["task-4"].open and s_ref["run-4"].open and not s_ref["run-4"].wakes
 
     d = make_test_daemon(home)
     lane_id = "lane-pi"
@@ -2465,3 +2601,976 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(run.read_pid(p))
         st1.db.close()
+
+
+@pytest.mark.anyio
+async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+    local_pkgs = hosts.PROFILES["pi"]["local_packages"]
+    plugin_pkgs = hosts.PROFILES["pi"]["local_plugin_packages"]
+    remote_pkgs = hosts.PROFILES["pi"]["remote_packages"]
+    ch_pkg, notes_pkg = local_pkgs
+    (ccu_pkg,) = plugin_pkgs
+    pin_of = lambda p: (p if isinstance(p, str) else p["source"]).rsplit("@", 1)[1]
+
+    def read_pkgs(env: dict[str, str]) -> list[Any]:
+        return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
+
+    find_pi = await run.environment("run-find-pi", "find", task_model="pi:neon")
+    op_pi = await run.environment("run-op-pi", "operator", task_model="pi:neon")
+    owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
+    assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
+    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+    assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
+    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
+    impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
+    assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == list(remote_pkgs)
+
+    checked: list[tuple[str, str]] = []
+
+    async def fake_git(*argv: str) -> tuple[int, str]:
+        pin = argv[-1].removesuffix("^{commit}")
+        checked.append((argv[2], pin))
+        return 0, f"{pin}\n{pin}\n"
+
+    op_dir, find_dir = Path(op_pi["PI_CODING_AGENT_DIR"]), Path(find_pi["PI_CODING_AGENT_DIR"])
+    await pi.verify_packages(find_dir, hosts.PROFILES["role"]["find"], fake_git)
+    assert checked == [
+        (str(find_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
+        (str(find_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+    ]
+    checked.clear()
+    await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], fake_git)
+    assert checked == [
+        (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), pin_of(ch_pkg)),
+        (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), pin_of(notes_pkg)),
+        (str(op_dir / "git/github.com/yasyf/cc-unichat/.git"), pin_of(ccu_pkg)),
+    ]
+
+    async def stale_plugin(*argv: str) -> tuple[int, str]:
+        pin = argv[-1].removesuffix("^{commit}")
+        return (0, f"deadbeef\n{pin}\n") if "cc-unichat" in argv[2] else (0, f"{pin}\n{pin}\n")
+
+    with pytest.raises(RuntimeError, match="missing or stale pi package checkout") as exc:
+        await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], stale_plugin)
+    assert ccu_pkg in str(exc.value)
+
+    monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
+    find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
+    op_extra = await run.environment("run-op-x", "operator", task_model="pi:neon")
+    assert find_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
+    assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
+
+    existing = ["npm:pi-notify@1.5.0"]
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
+    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [*existing, *local_pkgs]
+    assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [
+        *existing,
+        *local_pkgs,
+        *plugin_pkgs,
+    ]
+    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-1")
+    assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
+
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})
+    assert read_pkgs(await run.environment("run-op-over", "operator", task_model="pi:neon")) == []
+
+
+@pytest.mark.anyio
+async def test_shipped_pi_defaults_refuse_missing_and_stale_checkouts_without_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch, clear_packages=False)
+    origin, work = tmp_path / "stale-origin.git", tmp_path / "stale-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "ext.ts").write_text("stale\n")
+    git("-C", str(work), "add", "ext.ts")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "stale")
+    git("-C", str(work), "push", "-u", "origin", "main")
+
+    want_ch = hosts.PROFILES["pi"]["local_packages"][0]["source"]
+    want_local = list(hosts.PROFILES["pi"]["local_packages"])
+    want_plugin = [*want_local, *hosts.PROFILES["pi"]["local_plugin_packages"]]
+
+    def log_rows() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
+
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check shipped", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s1, effs1 = step(s, 3, "task", "ask-1", {"brief": "find miss", "role": "find", "model": "pi:neon"})
+    eff1 = next(e for e in effs1 if e.kind == "run.start" and e.data["role"] == "find")
+    k1, _, d1 = await run.start("3.0", eff1, s1)
+    assert k1 == "run.ended" and d1["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {want_ch}" in d1["result"]
+    rows1 = log_rows()
+    assert len(rows1) == 1 and rows1[0]["op"] == "launch" and rows1[0]["packages"] == want_local
+    await wait_until(lambda: not run.living(rows1[0]["pid"]))
+
+    ch_dir = home / "pi" / "agents" / "find" / "git" / "github.com" / "yasyf" / "captain-hook"
+    git("clone", "-q", str(origin), str(ch_dir))
+    s2, effs2 = step(s, 4, "task", "ask-1", {"brief": "find stale", "role": "find", "model": "pi:neon"})
+    eff2 = next(e for e in effs2 if e.kind == "run.start" and e.data["role"] == "find")
+    k2, _, d2 = await run.start("4.0", eff2, s2)
+    assert k2 == "run.ended" and d2["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {want_ch}" in d2["result"]
+    rows2 = log_rows()
+    assert len(rows2) == 2 and all(r["op"] == "launch" for r in rows2)
+    await wait_until(lambda: not run.living(rows2[-1]["pid"]))
+
+    tok = hosts.DRIVE.set("drive-guard")
+    try:
+        so, effso = step(setup_pi_lane(model="pi:neon"), 2, "lane.asked", "lane-pi", {"text": "owner miss"})
+        effo = next(e for e in effso if e.kind == "run.start")
+        ko, _, do = await run.start("2.0", effo, so)
+        assert ko == "run.ended" and do["outcome"] == "unstarted"
+        assert f"missing or stale pi package checkout: {want_ch}" in do["result"]
+        assert not pi.meta_path(home, "lane-pi", "drive-guard").exists()
+        rows3 = log_rows()
+        assert len(rows3) == 3 and rows3[-1]["packages"] == want_plugin and rows3[-1]["drive"] == "drive-guard"
+        assert not any(r["op"] == "turn" for r in rows3)
+        await wait_until(lambda: not run.living(rows3[-1]["pid"]))
+    finally:
+        hosts.DRIVE.reset(tok)
+
+
+@pytest.mark.anyio
+async def test_local_pi_verifies_git_package_checkouts_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+
+    origin, work = tmp_path / "pkg-origin.git", tmp_path / "pkg-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "ext.ts").write_text("v1\n")
+    git("-C", str(work), "add", "ext.ts")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "old")
+    old_sha = git("-C", str(work), "rev-parse", "HEAD")
+    (work / "ext.ts").write_text("v2\n")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", "new")
+    new_sha = git("-C", str(work), "rev-parse", "HEAD")
+    git("-C", str(work), "push", "-u", "origin", "main")
+
+    ch_src = f"git:github.com/org/captain-hook@{new_sha}"
+    notes_src = f"git:github.com/org/cc-notes@{new_sha}"
+    plugin_src = f"git:github.com/org/cc-unichat@{new_sha}"
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {
+            **hosts.PROFILES["pi"],
+            "local_packages": [{"source": ch_src, "skills": []}, notes_src],
+            "local_plugin_packages": [plugin_src],
+        },
+    )
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "checkout": False})
+    monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))
+
+    def make_start(seq: int, role: str) -> tuple[State, Effect]:
+        s = State()
+        s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check pins", "channel": "C1"})
+        s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+        s, effs = step(s, seq, "task", "ask-1", {"brief": f"run {seq}", "role": role, "model": "pi:neon"})
+        return s, next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+
+    def log_rows() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
+
+    agent_dir = home / "pi" / "agents" / "operator"
+    git("clone", "-q", str(origin), str(agent_dir))
+    monkeypatch.setenv("FAKE_PI_SKIP_GIT", ch_src)
+    s_miss, eff_miss = make_start(3, "operator")
+    k_miss, _, d_miss = await run.start("3.0", eff_miss, s_miss)
+    assert k_miss == "run.ended" and d_miss["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {ch_src}" in d_miss["result"]
+    assert str(home) not in d_miss["result"]
+    rows_miss = log_rows()
+    assert len([r for r in rows_miss if r["op"] == "launch"]) == 1
+    assert not any(r["op"] == "turn" for r in rows_miss)
+    await wait_until(lambda: not run.living(rows_miss[-1]["pid"]))
+
+    ch_dir = agent_dir / "git" / "github.com" / "org" / "captain-hook"
+    ch_dir.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="missing or stale pi package checkout"):
+        await pi.verify_packages(agent_dir, hosts.PROFILES["role"]["operator"], changes.spawned)
+    ch_dir.rmdir()
+
+    git("clone", "-q", str(origin), str(ch_dir))
+    git("-C", str(ch_dir), "checkout", "-q", old_sha)
+    monkeypatch.delenv("FAKE_PI_SKIP_GIT")
+    s_stale, eff_stale = make_start(4, "operator")
+    k_stale, _, d_stale = await run.start("4.0", eff_stale, s_stale)
+    assert k_stale == "run.ended" and d_stale["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {ch_src}" in d_stale["result"]
+    rows_stale = log_rows()
+    assert len([r for r in rows_stale if r["op"] == "launch"]) == 2
+    assert not any(r["op"] == "turn" for r in rows_stale)
+    await wait_until(lambda: not run.living(rows_stale[-1]["pid"]))
+
+    git_root = agent_dir / "git"
+    shutil.rmtree(git_root)
+    assert not git_root.exists()
+    s_ok, eff_ok = make_start(5, "operator")
+    k_ok, _, d_ok = await run.start("5.0", eff_ok, s_ok)
+    assert k_ok == "run.started" and d_ok["driver"] == pi.DRIVER
+    r_ok = replace(
+        s_ok[eff_ok.data["run"]],
+        stream=d_ok["stream"],
+        pid=d_ok["pid"],
+        host="local",
+        driver=pi.DRIVER,
+        session=d_ok["session"],
+    )
+    ek_ok, _, ed_ok = await follow_end("5.1", r_ok.id, d_ok["stream"], s_ok.put(r_ok))
+    assert ek_ok == "run.ended" and ed_ok["outcome"] == "ok"
+    await wait_until(lambda: not run.living(d_ok["pid"]))
+    for name in ("captain-hook", "cc-notes", "cc-unichat"):
+        dst = agent_dir / "git" / "github.com" / "org" / name
+        assert git("-C", str(dst), "rev-parse", "HEAD") == new_sha
+    assert len([r for r in log_rows() if r["op"] == "turn"]) == 1
+
+    monkeypatch.setenv("FAKE_PI_SKIP_GIT", ch_src)
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:neon", "driver": pi.DRIVER})
+        d.submit("lane.asked", lane_id, {"text": "missing guard on resident"})
+        await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and not d.running
+                and (runs := [x for x in d.state.of(Run) if x.lane == lane_id])
+                and all(not x.open for x in runs)
+            )
+        )
+        runs = [x for x in d.state.of(Run) if x.lane == lane_id]
+        assert runs and all(
+            r.outcome == "unstarted" and f"missing or stale pi package checkout: {ch_src}" in (r.result or "")
+            for r in runs
+        )
+        assert not pi.meta_path(home, lane_id).exists()
+        rows_res = log_rows()
+        assert len([r for r in rows_res if r["op"] == "turn"]) == 1
+        await wait_until(lambda: not run.living(rows_res[-1]["pid"]))
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+
+_BROWSER_ARRIVAL_SCRIPT = r"""
+import importlib.util, json, pathlib, re, shutil, sys, time
+from urllib.parse import quote, urlsplit
+from playwright.sync_api import sync_playwright
+
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+gate = pathlib.Path(cfg["gate_dir"])
+shots = pathlib.Path(cfg["shots_dir"])
+shots.mkdir(parents=True, exist_ok=True)
+spec = importlib.util.spec_from_file_location("eval_dashboard", cfg["eval_path"])
+assert spec is not None and spec.loader is not None
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+
+def write_gate(name, obj):
+    tmp = gate / f".{name}.tmp"
+    tmp.write_text(json.dumps(obj, sort_keys=True))
+    tmp.replace(gate / name)
+
+def wait_gate(name, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    p = gate / name
+    while not p.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out waiting for {name}")
+        time.sleep(0.02)
+
+def capture_both(page, kind, stage, *, full_page=False):
+    names = []
+    for label, vp in (("phone-390x844", {"width": 390, "height": 844}), ("desktop-1280x800", {"width": 1280, "height": 800})):
+        page.set_viewport_size(vp)
+        page.evaluate("() => { window.scrollTo(0, 0); return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+        assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"), f"overflow at {label} {stage}"
+        name = f"{kind}-{label}-{stage}.png"
+        page.screenshot(path=str(shots / name), full_page=full_page)
+        names.append(name)
+    return names
+
+exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+launch_kwargs = {"headless": True}
+if exe:
+    launch_kwargs["executable_path"] = exe
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(**launch_kwargs)
+    try:
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        if cfg["kind"] == "decision":
+            page.goto(f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}", wait_until="load")
+            page.locator(".decision-title", has_text=cfg["title"]).wait_for(timeout=10000)
+            page.locator("#drive-state", has_text="waiting on you").wait_for(timeout=10000)
+            page.locator("#drive-waiting", has_text="1 waiting").wait_for(timeout=10000)
+            page.wait_for_function(
+                "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+                timeout=10000,
+            )
+            glance_open = page.locator(".decision-glance").inner_text()
+            assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "try the options"
+            frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+            try_mark = "try-frame-1"
+            page.evaluate(
+                "(m) => { const el = document.querySelector('.decision-trial iframe.pb-custom-frame'); "
+                "if (!el) throw new Error('missing trial iframe'); "
+                "window.__tryFrame = { el, m, ccFrame: el.dataset.ccFrame ?? null }; }",
+                try_mark,
+            )
+
+            def read_try_state(hovers, probe_ready=True):
+                parent = page.evaluate(
+                    "() => { const o = window.__tryFrame, els = document.querySelectorAll('.decision-trial iframe.pb-custom-frame'), cur = els[0] ?? null; "
+                    "return { count: els.length, origConnected: Boolean(o?.el?.isConnected), "
+                    "sameIframeEl: Boolean(els.length === 1 && cur && o?.el === cur), "
+                    "origCcFrame: o?.ccFrame ?? null, curCcFrame: cur?.dataset.ccFrame ?? null, "
+                    "kitState: cur?.dataset.kitState ?? null, kitError: cur?.dataset.kitError ?? null }; }"
+                )
+                inner, inner_err = None, None
+                if parent["count"] == 1:
+                    try:
+                        inner = frame.locator(":root").evaluate(
+                            "(_el, m) => { const p = window.__tryProbe ?? null, btn = document.getElementById('sim-btn'), out = document.getElementById('sim-out'); "
+                            "return { sameDoc: Boolean(p && p.m === m), probe: p, hasBtn: Boolean(btn), "
+                            "onclickBoundNow: Boolean(btn && typeof btn.onclick === 'function'), "
+                            "simOut: out ? out.textContent : null, frameErrors: Array.isArray(window.pageErrors) ? [...window.pageErrors] : [] }; }",
+                            try_mark,
+                            timeout=3000,
+                        )
+                    except Exception as exc:
+                        inner_err = str(exc)
+                probe = (inner or {}).get("probe") or {}
+                same_el = bool(parent["origConnected"] and parent["sameIframeEl"])
+                same_frame = bool(same_el and (not probe_ready or (inner and inner.get("sameDoc"))))
+                return {
+                    "same_frame": same_frame, "hovers": hovers, "parent": parent, "inner": inner, "inner_err": inner_err,
+                    "trusted_moves": int(probe.get("trustedMoves", 0)), "trusted_clicks": int(probe.get("trustedClicks", 0)),
+                    "sim_out": (inner or {}).get("simOut"), "page_errors": list(page_errors),
+                }
+
+            def fail_try_exc(stage, hovers, exc, probe_ready=True):
+                diag = read_try_state(hovers, probe_ready=probe_ready)
+                kind_err = "input never arriving" if diag["same_frame"] else "frame replacement"
+                raise AssertionError(f"try-input {kind_err} during {stage}: {diag} (exc={exc})") from exc
+
+            sim_btn, probe_ready = frame.locator("#sim-btn"), False
+            try:
+                sim_btn.wait_for(state="visible", timeout=5000)
+                sim_btn.evaluate(
+                    "(btn, m) => { const p = { m, trustedMoves: 0, untrustedMoves: 0, trustedClicks: 0, untrustedClicks: 0, "
+                    "onclickBound: typeof btn.onclick === 'function', errors: [] }; window.__tryProbe = p; "
+                    "btn.addEventListener('pointermove', (e) => { p[e.isTrusted ? 'trustedMoves' : 'untrustedMoves'] += 1; }, true); "
+                    "btn.addEventListener('click', (e) => { p[e.isTrusted ? 'trustedClicks' : 'untrustedClicks'] += 1; }, true); "
+                    "window.addEventListener('error', (e) => p.errors.push(e.message || String(e.error))); }",
+                    try_mark,
+                )
+                probe_ready = True
+                box = sim_btn.bounding_box(timeout=5000)
+            except Exception as exc:
+                fail_try_exc("setup", 0, exc, probe_ready=probe_ready)
+            hover_deadline, hovers = time.monotonic() + 5.0, 0
+            for attempt in range(20):
+                rem_ms = int((hover_deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0:
+                    break
+                hovers += 1
+                pos = {"x": max(1.0, box["width"] * (0.35 if attempt % 2 == 0 else 0.65)), "y": max(1.0, box["height"] * 0.5)} if box and box["width"] > 2 and box["height"] > 2 else None
+                try:
+                    sim_btn.hover(position=pos, timeout=rem_ms) if pos is not None else sim_btn.hover(timeout=rem_ms)
+                    moves = frame.locator(":root").evaluate(
+                        "(_el, m) => new Promise((r) => { const f = () => (window.__tryProbe?.m === m ? window.__tryProbe.trustedMoves : -1); "
+                        "const n = f(); if (n !== 0) { r(n); return; } requestAnimationFrame(() => requestAnimationFrame(() => r(f()))); })",
+                        try_mark,
+                        timeout=min(2000, max(200, rem_ms)),
+                    )
+                except Exception as exc:
+                    fail_try_exc("hover", hovers, exc)
+                if moves != 0:
+                    break
+            pre_diag = read_try_state(hovers)
+            assert pre_diag["same_frame"], f"try-input frame replacement before click: {pre_diag}"
+            assert pre_diag["trusted_moves"] >= 1, f"try-input input never arriving (no trusted pointermove on #sim-btn): {pre_diag}"
+            assert pre_diag["trusted_clicks"] == 0, f"try-input unexpected click before single click: {pre_diag}"
+            try:
+                sim_btn.click(timeout=5000)
+            except Exception as exc:
+                fail_try_exc("click", hovers, exc)
+            post_diag = read_try_state(hovers)
+            assert post_diag["same_frame"], f"try-input frame replacement after click: {post_diag}"
+            if post_diag["trusted_clicks"] == 0:
+                raise AssertionError(f"try-input input never arriving (click did not reach #sim-btn): {post_diag}")
+            assert post_diag["trusted_clicks"] == 1, f"try-input unexpected trusted click count: {post_diag}"
+            if "previewed" not in (post_diag["sim_out"] or ""):
+                raise AssertionError(f"try-input handler failure (#sim-out={post_diag['sim_out']!r}): {post_diag}")
+            assert "previewed" in frame.locator("#sim-out").inner_text()
+            res = ev.pick_native_decision(page, option_id=cfg["option_id"], timeout_ms=10000)
+            page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
+            page.locator("#waiting-count", has_text="0").wait_for(timeout=10000)
+            state_after = page.locator("#drive-state").inner_text().strip()
+            waiting_after = page.locator("#drive-waiting").inner_text().strip()
+            summary_after = page.locator(".summary-status-text").inner_text().strip()
+            assert state_after not in ("waiting on you", "approval waiting"), state_after
+            assert "waiting on you" not in summary_after.lower() and "approval waiting" not in summary_after.lower(), summary_after
+            receipt = page.locator("#decision-content .decision-receipt")
+            assert receipt.get_attribute("data-delivered") == "false"
+            assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            assert page.locator(".decision-glance").count() == 0
+            card_saved = page.locator("#decision-content").inner_text()
+            for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
+                assert stale not in card_saved.lower(), (stale, card_saved)
+            assert cfg["title"] in card_saved and "Interactive synthetic applet comparison." in card_saved
+            assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "option preview"
+            assert page.locator("#decision-content .decision-undo-btn").is_visible()
+            write_gate("browser_picked.json", {
+                "result": res, "state_after": state_after, "waiting_after": waiting_after, "summary_after": summary_after,
+            })
+            wait_gate("wait_checked.go")
+            still_waiting = receipt.inner_text().strip()
+            assert receipt.get_attribute("data-delivered") == "false", still_waiting
+            assert "delivered" not in still_waiting.lower() and "merged" not in still_waiting.lower(), still_waiting
+            assert "delivered" not in page.locator("#status-banner").inner_text().lower()
+            saved_shots = capture_both(page, "decision", "saved", full_page=False)
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
+            page.locator("#decision-content .decision-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
+            delivered_text = receipt.inner_text().strip()
+            assert "delivered to run" in delivered_text.lower() and res["label"] in delivered_text and f"receipt #{res['receipt']}" in delivered_text, delivered_text
+            assert "delivered to run" in page.locator("#status-banner").inner_text().lower()
+            assert page.locator(".decision-glance").count() == 0
+            card_deliv = page.locator("#decision-content").inner_text()
+            for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
+                assert stale not in card_deliv.lower(), (stale, card_deliv)
+            assert page.locator("#decision-content .decision-undo-btn").is_visible()
+            assert page.locator("#drive-waiting").inner_text().strip() == "0 waiting"
+            assert page.locator("#waiting-count").inner_text().strip() == "0"
+            deliv_state = page.locator("#drive-state").inner_text().strip()
+            assert deliv_state not in ("waiting on you", "approval waiting"), deliv_state
+            deliv_shots = capture_both(page, "decision", "delivered", full_page=False)
+            assert not page_errors, page_errors
+            write_gate("browser_done.json", {
+                "visible_receipt_delivered": delivered_text, "shots": deliv_shots,
+                "drive_state_after": deliv_state, "drive_waiting_after": "0 waiting",
+            })
+        else:
+            def app_url(aid):
+                return f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(aid, safe='')}"
+
+            def is_app_post(r):
+                return r.request.method == "POST" and urlsplit(r.url).path.startswith("/api/drives/") and urlsplit(r.url).path.endswith("/approval")
+
+            def track_approval_posts(p_obj):
+                posts = []
+                p_obj.on("request", lambda r: r.method == "POST" and urlsplit(r.url).path.endswith("/approval") and posts.append(urlsplit(r.url).path))
+                return posts
+
+            def assert_no_approval_post(p_obj, posts, action, *, probe):
+                before = len(posts)
+                action()
+                target = f"/styles.css?no-post={probe}"
+                with p_obj.expect_response(lambda r: r.url.endswith(target) and r.status == 200, timeout=10000):
+                    p_obj.evaluate(
+                        "(url) => new Promise((resolve, reject) => { const ch = new MessageChannel(); ch.port1.onmessage = () => requestAnimationFrame(() => requestAnimationFrame(() => { fetch(url, { cache: 'no-store' }).then(() => resolve(true), reject); })); ch.port2.postMessage(null); })",
+                        target,
+                    )
+                assert len(posts) == before, f"Unexpected approval POST after {probe}: {posts[before:]}"
+
+            status_el = page.locator(".approval-title ~ [role=status]")
+            if cfg["approval_via"] == "key":
+                app_posts = track_approval_posts(page)
+
+                # 1. Stale head opened before PR moves -> pressing 'a' is refused (409), reloads to 404, and never approves stale head.
+                page.goto(app_url(cfg["stale_approval_id"]), wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                assert cfg["stale_head"][:12] in page.locator(".approval-facts").inner_text()
+                write_gate("stale_open.json", {"approval_id": cfg["stale_approval_id"], "head": cfg["stale_head"]})
+                wait_gate("stale_moved.go")
+                with page.expect_response(is_app_post, timeout=10000) as stale_info:
+                    page.keyboard.press("a")
+                stale_resp = stale_info.value
+                stale_req = json.loads(stale_resp.request.post_data or "{}")
+                assert stale_resp.status == 409 and stale_req.get("head") == cfg["stale_head"], (stale_resp.status, stale_req)
+                page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=10000)
+                assert page.locator(".approval-approve").count() == 0
+                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="stale-gone")
+
+                # 2. Missing owner token -> no approve control, 'a' sends zero POSTs, and direct POST without X-CCU-Token is refused (403).
+                no_tok_page = ctx.new_page()
+                no_tok_page.on("pageerror", lambda err: page_errors.append(str(err)))
+                no_tok_posts = track_approval_posts(no_tok_page)
+                def strip_token(route):
+                    resp = route.fetch()
+                    body = re.sub(r'(<meta name="ccu-token" content=")[^"]*(")', r"\1{{token}}\2", resp.text(), count=1)
+                    assert "{{token}}" in body
+                    hdrs = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-encoding", "content-length")}
+                    route.fulfill(status=resp.status, headers=hdrs, body=body)
+                no_tok_page.route(f"{cfg['origin']}/", strip_token)
+                no_tok_page.goto(app_url(cfg["approval_id"]), wait_until="load")
+                no_tok_page.locator(".approval-title").wait_for(state="visible", timeout=10000)
+                assert no_tok_page.locator(".approval-approve").count() == 0
+                assert "approval authorization is required" in no_tok_page.locator("#decision-panel").inner_text().lower()
+                assert_no_approval_post(no_tok_page, no_tok_posts, lambda: no_tok_page.keyboard.press("a"), probe="missing-token")
+                target_api = f"/api/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
+                with no_tok_page.expect_response(is_app_post, timeout=10000) as unauth_info:
+                    unauth_status = no_tok_page.evaluate(
+                        'async ([url, head]) => (await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "approve", head, request_id: "req-missing-token"})})).status',
+                        [target_api, cfg["head"]],
+                    )
+                assert unauth_status == 403 and unauth_info.value.status == 403 and len(no_tok_posts) == 1, (unauth_status, no_tok_posts)
+                no_tok_page.close()
+
+                # 3. Real served approval view with shipped owner token (no injection): modal blocks 'a', then 'a' approves focused current head once.
+                page.goto("about:blank")
+                page.goto(app_url(cfg["approval_id"]), wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                assert cfg["head"][:12] in page.locator(".approval-facts").inner_text()
+                page.keyboard.press("?")
+                page.locator("#keys-dialog").wait_for(state="visible", timeout=5000)
+                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="keys-dialog")
+                page.keyboard.press("Escape")
+                page.locator("#keys-dialog").wait_for(state="hidden", timeout=5000)
+                with page.expect_response(is_app_post, timeout=10000) as resp_info:
+                    page.keyboard.press("a")
+                resp = resp_info.value
+                req_body = json.loads(resp.request.post_data or "{}")
+                assert resp.status == 200, f"Approval POST returned HTTP {resp.status}"
+                resp_body = resp.json()
+                assert req_body.get("action") == "approve" and req_body.get("head") == cfg["head"] and req_body.get("request_id"), req_body
+                assert (
+                    resp_body.get("approved") is True
+                    and resp_body.get("action") == "approve"
+                    and resp_body.get("request_id") == req_body["request_id"]
+                    and resp_body.get("head") == cfg["head"]
+                ), resp_body
+                status_el.filter(has_text=f"Approved head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                assert page.locator(".approval-approve").count() == 0
+                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="already-approved")
+                res = {
+                    "action": "approve", "head": req_body["head"], "request_id": req_body["request_id"],
+                    "approved": True, "visible_receipt": status_el.inner_text().strip(),
+                }
+                picked_extra = {"stale_status": stale_resp.status, "unauth_status": unauth_status}
+            else:
+                # Real served approval view with shipped owner token (no injection): real pointer click on correlated approval.
+                page.goto(app_url(cfg["approval_id"]), wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                assert cfg["head"][:12] in page.locator(".approval-facts").inner_text()
+                res = ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+                picked_extra = {}
+            assert status_el.get_attribute("data-delivered") == "false"
+            assert "delivered" not in res["visible_receipt"].lower() and "merged" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            write_gate("browser_picked.json", {"result": res, **picked_extra})
+            wait_gate("wait_checked.go")
+            still_waiting = status_el.inner_text().strip()
+            assert status_el.get_attribute("data-delivered") == "false", still_waiting
+            assert "saved" in still_waiting.lower() and "delivered" not in still_waiting.lower() and "merged" not in still_waiting.lower(), still_waiting
+            saved_shots = capture_both(page, cfg["shot_prefix"], "saved", full_page=True)
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
+            page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=15000)
+            delivered_text = status_el.inner_text().strip()
+            assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered to run." in delivered_text.lower() and "merged" not in delivered_text.lower(), delivered_text
+            deliv_shots = capture_both(page, cfg["shot_prefix"], "delivered", full_page=True)
+            uncorr_text = None
+            if cfg.get("uncorr_approval_id"):
+                page.goto(app_url(cfg["uncorr_approval_id"]), wait_until="load")
+                ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+                uncorr_text = status_el.inner_text().strip()
+                assert "waiting for run" not in uncorr_text.lower() and "delivered" not in uncorr_text.lower() and "merged" not in uncorr_text.lower(), uncorr_text
+                assert status_el.get_attribute("data-delivered") is None, status_el.get_attribute("data-delivered")
+            page.locator("a.approval-back-link").click()
+            page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
+            page.locator("#waiting-count", has_text="0").wait_for(timeout=10000)
+            state_after = page.locator("#drive-state").inner_text().strip()
+            assert state_after not in ("waiting on you", "approval waiting"), state_after
+            assert page.locator(".approval-item").count() == 0
+            assert not page_errors, page_errors
+            write_gate("browser_done.json", {
+                "visible_receipt_delivered": delivered_text, "uncorr_receipt": uncorr_text,
+                "shots": deliv_shots, "drive_state_after": state_after, "drive_waiting_after": "0 waiting",
+            })
+        ctx.close()
+    finally:
+        browser.close()
+"""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("kind", "approval_via"),
+    [
+        pytest.param("decision", None, id="decision"),
+        pytest.param("approval", "click", id="approval-click"),
+        pytest.param("approval", "key", id="approval-key"),
+    ],
+)
+async def test_joined_browser_answer_arrival_decision_and_approval(
+    kind: str,
+    approval_via: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """End-to-end browser answer arrival via shipped ccu decide / ccu change and existing run inbox/steer_live/advance_read.
+
+    Synthetic Pi limits: uses local Python fake-pi JSON-RPC subprocess (not a real LLM/live Pi binary), inert external
+    adapters (publish/change.read/change.grade/enqueue/withdraw), synthetic local git repo, and deterministic ack.go
+    gating to separate pi_rpc dispatch from turn consumption.
+    """
+    import importlib.util
+    from urllib.request import urlopen
+
+    import ccu
+    from cc_unichat import web
+    from cc_unichat.daemon import Drives, PhysicalSlots
+    from cc_unichat.log import DriveLog
+
+    _, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    home = tmp_path / "cc-unichat"
+    home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(cli, "HOME", home)
+    monkeypatch.setattr(effects, "HOME", home)
+    monkeypatch.setattr(ccu, "HOME", home)
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", {**hosts.PROFILES["role"]["find"], "model": "pi:neon"})
+    ccu_exe = Path(sys.executable).with_name("ccu")
+    ccu_cmd = [str(ccu_exe)] if ccu_exe.is_file() else [sys.executable, "-c", "import ccu; ccu.main()"]
+
+    # Synthetic local git repo (no live repo or remote writes).
+    synth_repo = tmp_path / "synth-repo"
+    synth_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=synth_repo, check=True)
+    (synth_repo / "flag.txt").write_text("synthetic v1\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd=synth_repo, check=True)
+    stale_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
+    (synth_repo / "flag.txt").write_text("synthetic v2\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "update"], cwd=synth_repo, check=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
+    assert len(stale_head) == 40 and len(head_sha) == 40 and stale_head[:7] != head_sha[:7]
+
+    external_writes: list[str] = []
+
+    async def fake_publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        pid = effect.data["post"]
+        return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
+
+    async def fake_change_read(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "change.read", effect.data["change"], {
+            "asked": effect.data["head"], "head": effect.data["head"], "title": "Synthetic flag cleanup",
+            "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
+            "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
+        }
+
+    async def fake_change_grade(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "change.graded", effect.data["change"], {
+            "head": effect.data["head"], "read": effect.data["head"], "verdict": "green",
+        }
+
+    async def fake_judge(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-pi"}
+
+    async def fake_title(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "titled", effect.data["about"], {"title": "Synthetic arrival drive"}
+
+    async def fake_noop(_id: str, effect: Effect, _state: State) -> None:
+        if effect.kind in ("enqueue", "withdraw"):
+            external_writes.append(effect.kind)
+        return None
+
+    inert = ("react", "cci.follow", "cci.reads", "operator.tell", "enqueue", "withdraw")
+    execs = dict(EXECUTORS) | {
+        "publish": fake_publish, "change.read": fake_change_read, "change.grade": fake_change_grade,
+        "judge": fake_judge, "title": fake_title, **{k: fake_noop for k in inert},
+    }
+
+    store = DriveLog(home / "log.db")
+    drives = Drives(store, execs, slots=PhysicalSlots(local=4, jobs=2))
+    channel = web.Web(drives)
+    sock = home / "ccu.sock"
+    unix_srv = await drives.listen(sock)
+    urls = await channel.listen(port=0)
+    origin = urls[0].rstrip("/")
+    drive_id, lane_id = "drive-arrival", "lane-pi"
+    browser_proc: asyncio.subprocess.Process | None = None
+    try:
+        da = drives.open(drive_id)
+        da.submit("lane.configured", lane_id, {"model": "pi:neon", "driver": pi.DRIVER})
+        da.submit("lane.asked", lane_id, {"text": "Synthetic answer arrival drive"})
+        await wait_until(lambda: next((x for x in da.state.of(Run) if x.role == "owner" and not x.open), None))
+        ask_id = next(a.id for a in da.state.of(Ask))
+
+        spec_path = tmp_path / "ask-spec.json"
+        page_doc: dict[str, Any] = {}
+        use_stale = approval_via == "key"
+        shot_prefix = kind if approval_via is None else f"{kind}-{approval_via}"
+        if kind == "decision":
+            dec_title = "Pick synthetic rollout strategy?"
+            spec_obj: dict[str, Any] = {
+                "kind": "decision", "ccu_cmd": ccu_cmd, "subject": ask_id,
+                "doc": {
+                    "title": dec_title,
+                    "blocks": [
+                        {"kind": "text", "text": "Compare shadow staging vs direct rollout before choosing."},
+                        {
+                            "kind": "options", "recommended": "Stage shadow copy", "reason": "Reversible dry run first.",
+                            "options": [
+                                {"label": "Stage shadow copy", "detail": "Safe shadow path"},
+                                {"label": "Update in place", "detail": "Immediate rollout"},
+                            ],
+                        },
+                    ],
+                },
+            }
+            page_doc = {
+                "title": dec_title, "summary": "Interactive synthetic applet comparison.",
+                "glance": {"tone": "warn", "status": "1 waiting on you", "next": "Choose rollout strategy"},
+                "blocks": [{
+                    "kind": "custom", "title": "Preview rollout mode", "height": 110,
+                    "html": '<button id="sim-btn" type="button">Try mode</button><span id="sim-out">idle</span>',
+                    "code": 'document.getElementById("sim-btn").onclick=()=>{document.getElementById("sim-out").textContent="previewed";};',
+                }],
+            }
+        else:
+            spec_obj = {"kind": "approval", "ccu_cmd": ccu_cmd, "subject": "acme/synth#42", "head": stale_head if use_stale else head_sha}
+        spec_path.write_text(json.dumps(spec_obj))
+
+        da.submit("task", ask_id, {"brief": f"ASK_ARRIVAL:{spec_path} wait for browser answer", "role": "find"})
+        asked = await wait_until(
+            lambda: (
+                (_ for _ in ()).throw(AssertionError(f"asking run error: {(gate_dir / 'ask_err.json').read_text()}"))
+                if (gate_dir / "ask_err.json").is_file()
+                else json.loads((gate_dir / "asked.json").read_text())
+                if (gate_dir / "asked.json").is_file()
+                else None
+            )
+        )
+        asking_run = await wait_until(
+            lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        assert asked["run"] == asking_run.id and asked["drive"] == drive_id
+
+        shots_dir = Path(env_shots) if (env_shots := os.environ.get("ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        if kind == "decision":
+            target_id = asked["decision"]
+            assert da.state[target_id].run == asking_run.id and da.state[target_id].request_id is None
+            da.submit("page", target_id, page_doc)
+            await wait_until(lambda: (p := da.state.subjects.get(f"page-{target_id}")) is not None and bool(p.blocks))
+            detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+            dec_json = next(d for d in detail["decisions"] if d["id"] == target_id)
+            assert dec_json["recommended"] == "Stage shadow copy"  # display label, not opaque ID
+            picked_opt = next(o for o in dec_json["options"] if o["label"] == "Update in place")
+            opaque_id = picked_opt["id"]
+            assert opaque_id.startswith("opt-") and opaque_id != picked_opt["label"]
+            assert dec_json["page_content_url"]
+            browser_cfg = {
+                "kind": "decision", "origin": origin, "drive": drive_id, "title": dec_title,
+                "option_id": opaque_id, "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
+                "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
+            }
+        else:
+            stale_id = f"acme/synth#42@{stale_head[:7]}"
+            target_id = f"acme/synth#42@{head_sha[:7]}"
+            init_id = stale_id if use_stale else target_id
+            await wait_until(lambda: (a := da.state.subjects.get(init_id)) is not None and a.open and a.run == asking_run.id and a.request_id is None)
+            uncorr_id = f"acme/synth#43@{head_sha[:7]}"
+            if not use_stale:
+                st_u = da.state.put(
+                    changes.Change(id="acme/synth#43", wait=OWNER, repo="acme/synth", number=43, ask=ask_id, lane=lane_id, head=head_sha, active=100.0, read=head_sha, title="Ordinary uncorrelated PR", verdict="green", fresh=True, ready=True, approval=uncorr_id),
+                    changes.Approval(id=uncorr_id, wait=OWNER, ask=ask_id, lane=lane_id, change="acme/synth#43", doc={"blocks": [{"kind": "options", "options": [{"label": changes.APPROVE}]}]}),
+                )
+                store.of(drive_id).persist(da.state, st_u, {})
+                da.state = st_u
+            detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+            assert detail["waiting"] == 0 and detail["state"] == "approval waiting", detail
+            assert any(a["approval"] == init_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
+            browser_cfg = {
+                "kind": "approval", "approval_via": approval_via, "shot_prefix": shot_prefix,
+                "origin": origin, "drive": drive_id, "lane": lane_id,
+                "approval_id": target_id, "head": head_sha,
+                "gate_dir": str(gate_dir), "shots_dir": str(shots_dir),
+                "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
+            }
+            if use_stale:
+                browser_cfg |= {"stale_approval_id": stale_id, "stale_head": stale_head}
+            else:
+                browser_cfg["uncorr_approval_id"] = uncorr_id
+
+        cfg_path = tmp_path / "browser-cfg.json"
+        cfg_path.write_text(json.dumps(browser_cfg))
+        script_path = tmp_path / "browser-driver.py"
+        script_path.write_text(_BROWSER_ARRIVAL_SCRIPT)
+        if importlib.util.find_spec("playwright") is not None:
+            cmd = [sys.executable, str(script_path), str(cfg_path)]
+        else:
+            uv = shutil.which("uv")
+            assert uv is not None, "playwright or uv is required for browser arrival proof"
+            cmd = [uv, "run", "--no-project", "--with", "playwright", "python", str(script_path), str(cfg_path)]
+        browser_proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+
+        # Wait for real browser click + saved receipt (while asking run is STILL waiting before ack).
+        async def wait_browser_gate(name: str, *, timeout: float) -> dict[str, Any]:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if (p := gate_dir / name).is_file():
+                    return json.loads(p.read_text())
+                if browser_proc.returncode is not None:
+                    out_e, err_e = await browser_proc.communicate()
+                    raise AssertionError(f"browser exited early ({browser_proc.returncode}): {err_e.decode() or out_e.decode()}")
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timed out waiting for {name}")
+
+        if use_stale:
+            await wait_browser_gate("stale_open.json", timeout=45.0)
+            da.submit("change.read", "acme/synth#42", {
+                "asked": stale_head, "head": head_sha, "title": "Synthetic flag cleanup",
+                "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
+                "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
+            })
+            await wait_until(
+                lambda: (a := da.state.subjects.get(target_id)) is not None
+                and a.open and a.run == asking_run.id and a.request_id is None
+                and (ch := da.state.subjects.get("acme/synth#42")) is not None
+                and ch.head == head_sha and ch.read == head_sha and ch.graded == head_sha and ch.verdict == "green"
+                and not da.state[stale_id].open
+            )
+            (gate_dir / "stale_moved.go").write_text("go")
+
+        picked_data = await wait_browser_gate("browser_picked.json", timeout=45.0)
+        if kind == "approval":
+            if use_stale:
+                assert picked_data["stale_status"] == 409 and picked_data["unauth_status"] == 403, picked_data
+                assert da.state[stale_id].answer is None
+            assert da.state["acme/synth#42"].approved == head_sha
+            app_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered" and e.subject.startswith("acme/synth#42@")]
+            assert len(app_answers) == 1 and app_answers[0].subject == target_id and app_answers[0].data["head"] == head_sha and app_answers[0].data["answer"] == changes.APPROVE, app_answers
+        ans_seq = da.state[target_id].answer_seq
+        assert isinstance(ans_seq, int)
+        assert da.state[asking_run.id].inbox.count(ans_seq) == 1 and ans_seq in da.state[asking_run.id].wakes
+
+        # Prove run.steer + load_events + pi_rpc dispatch ran, yet receipt is STILL NOT delivered before consumption!
+        await wait_until(
+            lambda: log_file.is_file()
+            and any(
+                (row := json.loads(ln)).get("op") == "steer" and row.get("pid") == asking_run.pid and row.get("seq") == ans_seq
+                for ln in log_file.read_text().splitlines()
+                if ln.strip()
+            )
+            and ans_seq in pi.acked_seqs(Path(asking_run.stream)),
+            timeout=15.0,
+        )
+        if kind == "decision":
+            # Negative check: coordinator turn (other reader) finishes processing ans_seq, yet asking_run has not consumed it.
+            await wait_until(lambda: any(r.role == "owner" and not r.open and hosts.seq(r.id) >= ans_seq for r in da.state.of(Run)))
+        assert ans_seq not in da.state[asking_run.id].inbox[: da.state[asking_run.id].read]
+        assert web.delivered_at(da.state, da.state[target_id]) is None
+        channel.flush()
+        (gate_dir / "wait_checked.go").write_text("go")
+        wait_conf = await wait_until(lambda: (p := gate_dir / "wait_confirmed.json").is_file() and json.loads(p.read_text()))
+        assert web.delivered_at(da.state, da.state[target_id]) is None
+
+        # Release asking run so it wakes through normal delivery, consumes logged event, and echoes from inside the run!
+        (gate_dir / "ack.go").write_text("go")
+        done_browser = await wait_browser_gate("browser_done.json", timeout=30.0)
+        out_b, err_b = await asyncio.wait_for(browser_proc.communicate(), timeout=15.0)
+        assert browser_proc.returncode == 0, (out_b.decode(), err_b.decode())
+
+        await wait_until(lambda: not da.state[asking_run.id].open, timeout=15.0)
+        done_run = da.state[asking_run.id]
+        assert done_run.outcome == "ok" and ans_seq in done_run.inbox[: done_run.read]
+        assert web.delivered_at(da.state, da.state[target_id]) is not None
+        echo = json.loads((gate_dir / "echo.json").read_text())
+        assert f"ECHO={json.dumps(echo, sort_keys=True)}" in (done_run.result or ""), done_run.result
+        browser_res = picked_data["result"]
+        assert echo["run"] == asking_run.id and echo["decision"] == target_id and echo["answer_seq"] == ans_seq
+        assert echo["post_request_id"] == browser_res["request_id"]
+        assert f"receipt #{ans_seq}" in wait_conf["visible_receipt_waiting"], wait_conf
+        assert f"receipt #{ans_seq}" in done_browser["visible_receipt_delivered"], done_browser
+        final_detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+        final_drives = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives", timeout=5).read()))
+        final_summary = next(d for d in final_drives["drives"] if d["id"] == drive_id)
+        assert final_detail["waiting"] == 0 and final_detail["decisions"] == [] and final_detail["approvals"] == [], final_detail
+        assert final_detail["state"] not in ("waiting on you", "approval waiting"), final_detail
+        assert final_summary["waiting"] == 0 and final_summary["state"] not in ("waiting on you", "approval waiting"), final_summary
+        all_shots = [*wait_conf["shots"], *done_browser["shots"]]
+        assert all_shots == [
+            f"{shot_prefix}-phone-390x844-saved.png",
+            f"{shot_prefix}-desktop-1280x800-saved.png",
+            f"{shot_prefix}-phone-390x844-delivered.png",
+            f"{shot_prefix}-desktop-1280x800-delivered.png",
+        ], all_shots
+        for name in all_shots:
+            assert (shots_dir / name).is_file() and (shots_dir / name).stat().st_size > 0, name
+        if kind == "decision":
+            assert echo["option_id"] == opaque_id and echo["answer"] == browser_res["label"] == "Update in place"
+            assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
+            assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] not in ("waiting on you", "approval waiting")
+        else:
+            assert echo["head"] == head_sha and echo["change"] == "acme/synth#42" and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
+            expected_answers = [(target_id, head_sha, changes.APPROVE)]
+            if use_stale:
+                assert da.state[stale_id].answer is None
+            else:
+                expected_answers.append((uncorr_id, head_sha, changes.APPROVE))
+                assert "waiting for run" not in done_browser["uncorr_receipt"].lower()
+            all_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered"]
+            assert [(e.subject, e.data.get("head"), e.data.get("answer")) for e in all_answers] == expected_answers, all_answers
+            assert "waiting for run" in wait_conf["visible_receipt_waiting"].lower()
+            assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
+        proof = {
+            "kind": kind,
+            **({"approval_via": approval_via} if approval_via is not None else {}),
+            "request_id": browser_res["request_id"],
+            "visible_receipt_waiting": wait_conf["visible_receipt_waiting"],
+            "visible_receipt_delivered": done_browser["visible_receipt_delivered"],
+            "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "approve"},
+            "echo": echo,
+            "cli_run_identity": asking_run.id,
+            "final_waiting": final_detail["waiting"],
+            "final_state": final_detail["state"],
+            "final_approvals": len(final_detail["approvals"]),
+            "screenshots": all_shots,
+        }
+        with capsys.disabled():
+            print(f"ANSWER_ARRIVAL_PROOF {json.dumps(proof, sort_keys=True)}")
+    finally:
+        if browser_proc is not None and browser_proc.returncode is None:
+            browser_proc.kill()
+            await browser_proc.communicate()
+        await channel.close()
+        unix_srv.close()
+        pending = [t for dm in drives.daemons.values() for t in dm.running]
+        for t in pending:
+            t.cancel()
+        for dm in drives.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await pi.terminate_residents(home)
+        for p in (home / "runs").glob("*.pid"):
+            await pi.terminate_group(run.read_pid(p))
+        store.db.close()

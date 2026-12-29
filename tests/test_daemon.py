@@ -12,9 +12,9 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, picture, reduce
-from cc_unichat.daemon import START_PREP, STARTING, Daemon, start_prep
+from cc_unichat.daemon import START_PREP, STARTING, Daemon, Drives, start_prep
 from cc_unichat.effects import Outcome, Refused
-from cc_unichat.log import Log
+from cc_unichat.log import DriveLog, Log
 from cc_unichat.model import Ask, Effect, Post, Run, State
 from cc_unichat.pages import NO_PAGE
 from cc_unichat.reduce import JUDGE_LEASE
@@ -646,26 +646,30 @@ async def test_a_frame_redelivered_into_the_inbox_during_replay_is_dropped_by_th
     tmp_path: Path,
 ) -> None:
     link, now, base = "https://acme.slack.com/archives/C1/p1000000", time.time(), {"user": "U1", "channel": "C1"}
-    log = Log(tmp_path / "log.db")
-    state, _ = log.append(State(), now, "owner.said", link, base | {"frame": "m-1", "text": "v0"})
-    state, _ = log.append(state, now, "owner.edited", link, base | {"frame": "e-1", "text": "v1"})
-    state, _ = log.append(state, now, "owner.edited", link, base | {"frame": "e-2", "text": "v2"})
-    log.db.execute("delete from outbox")
-    log.enqueue("owner.edited", link, base | {"frame": "e-1", "text": "v1"})
-    log.db.close()
+    store = DriveLog(tmp_path / "log.db")
+    slice_ = store.of("drive-a")
+    state, _ = slice_.append(State(), now, "owner.said", link, base | {"frame": "m-1", "text": "v0"})
+    state, _ = slice_.append(state, now, "owner.edited", link, base | {"frame": "e-1", "text": "v1"})
+    state, _ = slice_.append(state, now, "owner.edited", link, base | {"frame": "e-2", "text": "v2"})
+    store.db.execute("delete from outbox")
+    slice_.enqueue("owner.edited", link, base | {"frame": "e-1", "text": "v1"})
+    store.db.close()
 
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now + 1.0, defer=True)
-    assert not daemon.ready and daemon.answer({"kind": "show", "subject": ""}) == {"refused": STARTING}
-    daemon.finish(await daemon.replay())
+    reopened = DriveLog(tmp_path / "log.db")
+    drives = Drives(reopened, {}, now=lambda: now + 1.0)
+    daemon = drives.daemons["drive-a"]
+    daemon.ready = False
+    assert daemon.answer({"kind": "show", "subject": ""}) == {"refused": STARTING}
+    daemon.ready = True
     seen = daemon.state.seq
-    daemon.resume()
+    drives.resume()
 
     assert daemon.log.queued() == [] and daemon.log.pending() == []
     assert [e.data["frame"] for e in daemon.log.events(after=seen)] == ["e-1"]
     assert [a.words for a in daemon.state.of(Ask) if a.source == link] == ["v2"]
     if daemon.timer:
         daemon.timer.cancel()
-    daemon.log.db.close()
+    reopened.db.close()
 
 
 async def test_execute_reclassifies_lost_on_stopped_task_and_drops_second_run_ended(tmp_path: Path) -> None:
@@ -1590,6 +1594,97 @@ async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daem
         for pending_gates in gates.values():
             for gate in pending_gates:
                 gate.set()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+async def test_decide_field_correction_updates_only_named_field_in_place_and_refuses_full_replace_and_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import web
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    sent: list[tuple[str, ...]] = []
+
+    async def fake_slack(*args: str) -> dict[str, Any]:
+        sent.append(args)
+        return {"permalink": f"https://acme.slack.com/archives/C1/p{len(sent)}"} if args[0] == "send" else {"ok": True}
+
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        return await Slack(fake_slack, tmp_path).publish(state[effect.data["post"]], state)
+
+    daemon = Fakes().daemon(tmp_path, publish=publish)
+    daemon.submit("owner.said", "C1/1.0", {"text": "pick store", "channel": "C1"})
+    await settle(daemon)
+    card = {
+        "title": "Which store?",
+        "blocks": [
+            {"kind": "story", "happened": "Benchmarks finished.", "matters": "Picks the log engine."},
+            {"kind": "text", "text": "Old detail."},
+            {"kind": "options", "options": [{"label": "A", "cost": "$1"}, {"label": "B", "cost": "$2"}]},
+        ],
+    }
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            runner = CliRunner()
+            opened = await asyncio.to_thread(runner.invoke, cli.main, ["decide", "ask-1", json.dumps(card)])
+            assert opened.exit_code == 0, opened.output
+            dec_id = json.loads(opened.output)["decision"]
+            post_id = f"post-{dec_id.removeprefix('dec-')}"
+            await settle(daemon)
+            orig_ref = daemon.state[post_id].ref
+            orig_rev = web.decision_revision(daemon.state[dec_id])
+            assert [c[0] for c in sent] == ["send"]
+
+            fixed = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", "ask-1", json.dumps("New detail."), "--correct", dec_id, "--field", "/blocks/1/text"],
+            )
+            assert fixed.exit_code == 0, fixed.output
+            assert json.loads(fixed.output)["decision"] == dec_id
+            await settle(daemon)
+
+            assert [d.id for d in daemon.state.of(reduce.Decision)] == [dec_id]
+            assert [p.id for p in daemon.state.of(Post)] == [post_id]
+            assert daemon.state[post_id].ref == orig_ref
+            assert web.decision_revision(daemon.state[dec_id]) != orig_rev
+            assert [c[0] for c in sent] == ["send", "edit"] and sent[1][2] == orig_ref
+            want = {**card, "blocks": [card["blocks"][0], {"kind": "text", "text": "New detail."}, card["blocks"][2]]}
+            assert daemon.state[dec_id].doc == want and daemon.state[post_id].doc == want
+
+            assert runner.invoke(cli.main, ["decide", "ask-1", json.dumps(card), "--replace", dec_id]).exit_code == 2
+            full_rep = {"kind": "decide", "subject": "ask-1", "data": {"doc": card, "replaces": dec_id}}
+            assert "full replacement" in daemon.answer(full_rep)["refused"]
+            for bad_field, bad_val in (
+                ("/blocks/1/missing", "x"),
+                ("/blocks/9/text", "x"),
+                ("/blocks/-/text", "x"),
+                ("", card),
+                ("/blocks", card["blocks"]),
+                ("/blocks/1/text", ""),
+                ("/blocks/2/options/0/label", "B"),
+                ("/blocks/2", {"kind": "text", "text": "No options"}),
+            ):
+                bad = await asyncio.to_thread(
+                    runner.invoke,
+                    cli.main,
+                    ["decide", "ask-1", json.dumps(bad_val), "--correct", dec_id, "--field", bad_field],
+                )
+                assert bad.exit_code != 0, (bad_field, bad_val)
+            assert daemon.state[dec_id].doc == want
+
+            daemon.submit("decision.answered", dec_id, {"answer": "A"})
+            await settle(daemon)
+            ans_bad = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["decide", "ask-1", json.dumps("Late edit."), "--correct", dec_id, "--field", "/blocks/1/text"],
+            )
+            assert ans_bad.exit_code != 0 and f"{dec_id} is already answered" in ans_bad.output
+            assert daemon.state[dec_id].doc == want
+    finally:
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
