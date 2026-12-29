@@ -350,8 +350,8 @@ async def _load_drive_notes(
 ) -> dict[str, tuple[tuple[Path, ...], tuple[str, ...]]]:
     if notes is None:
         return {}
-    if not isinstance(notes, Mapping) or (extra := set(notes) - {"drives"}):
-        raise ValueError(f"[notes] invalid config{f': unexpected keys {sorted(extra)}' if extra else ''}")
+    if not isinstance(notes, Mapping) or set(notes) - {"drives"}:
+        raise ValueError("[notes] invalid config")
     if (drives := notes.get("drives")) is None:
         return {}
     if not isinstance(drives, Mapping):
@@ -360,8 +360,8 @@ async def _load_drive_notes(
     for drive_id, cfg in drives.items():
         if not isinstance(drive_id, str) or not drive_id.strip():
             raise ValueError("[notes.drives] drive key must be a nonblank string")
-        if not isinstance(cfg, Mapping) or (bad := set(cfg) - {"repos", "standing"}):
-            raise ValueError(f"[notes.drives.{drive_id}] invalid config{f': unexpected keys {sorted(bad)}' if bad else ''}")
+        if not isinstance(cfg, Mapping) or set(cfg) - {"repos", "standing"}:
+            raise ValueError(f"[notes.drives.{drive_id}] invalid config")
         raw_repos, raw_standing = cfg.get("repos", []), cfg.get("standing", [])
         if not isinstance(raw_repos, list) or not isinstance(raw_standing, list):
             raise ValueError(f"[notes.drives.{drive_id}] repos and standing must be lists")
