@@ -366,3 +366,74 @@ test("DecisionPanel keeps card change block and distinct extra card text with pa
   expect(emptyHtml).toContain("Appendix");
   expect(emptyHtml).toContain("No additional details on this page.");
 });
+
+test("Blocks renders invisible-link flowcharts in reading order without edges and wraps long node labels without truncation", () => {
+  const rectOf = (markup: string, id: string) => {
+    const m = markup.match(new RegExp(`data-node-id="${id}"><rect x="([\\d.]+)" y="([\\d.]+)" width="([\\d.]+)" height="([\\d.]+)"`));
+    return m ? { x: +m[1], y: +m[2], w: +m[3], h: +m[4] } : null;
+  };
+
+  const flat = renderToStaticMarkup(
+    <Blocks blocks={[{ kind: "visual", visual: "mermaid", source: "flowchart LR\n  first[Collect] ~~~ second[Sort] ~~~ third[Archive]" }]} />,
+  );
+  expect(flat).toContain("pb-svg-diagram");
+  expect(flat).not.toContain("pb-code-wrap");
+  expect(flat).not.toContain('class="pb-graph-edge');
+  const r1 = rectOf(flat, "first"), r2 = rectOf(flat, "second"), r3 = rectOf(flat, "third");
+  expect(r1 && r2 && r3 && r1.x + r1.w < r2.x && r2.x + r2.w < r3.x).toBe(true);
+
+  const grouped = renderToStaticMarkup(
+    <Blocks
+      blocks={[{
+        kind: "visual",
+        visual: "mermaid",
+        source: [
+          "flowchart TD",
+          '  subgraph S1["Stage one"]',
+          "    a[Draft] ~~~ b[Check]",
+          "  end",
+          '  subgraph S2["Stage two"]',
+          "    c[Pack]",
+          "  end",
+          "  S1 ~~~ S2",
+        ].join("\n"),
+      }]}
+    />,
+  );
+  expect(grouped).toContain("pb-diagram-group-title");
+  expect(grouped).toContain("Stage one");
+  expect(grouped).toContain("Stage two");
+  expect(grouped).not.toContain("pb-code-wrap");
+  expect(grouped).not.toContain('class="pb-graph-edge');
+  const ra = rectOf(grouped, "a"), rb = rectOf(grouped, "b");
+  expect(ra && rb && ra.y + ra.h < rb.y).toBe(true);
+
+  const inline = renderToStaticMarkup(
+    <Blocks
+      blocks={[
+        {
+          kind: "visual",
+          visual: "mermaid",
+          source: "flowchart LR\n  lead[Start]\n  subgraph G[\"Workers\"]\n    w1[First] ~~~ w2[Second]\n  end\n  lead ~~~ G",
+        },
+        { kind: "visual", visual: "mermaid", source: "flowchart TD\n  A ~~~ ~~~ [" },
+      ]}
+    />,
+  );
+  expect(inline).toContain('data-group-id="G"');
+  expect(inline).not.toContain('class="pb-graph-edge');
+  const rl = rectOf(inline, "lead"), rw1 = rectOf(inline, "w1"), rw2 = rectOf(inline, "w2");
+  expect(rl && rw1 && rw2 && rl.x + rl.w < rw1.x && rw1.x + rw1.w < rw2.x).toBe(true);
+  expect(inline.match(/pb-code-wrap/g)?.length).toBe(1);
+
+  const wrapped = renderToStaticMarkup(
+    <Blocks blocks={[{ kind: "visual", visual: "mermaid", source: "flowchart LR\n  a[Collect every blue ticket] --> b[Sort]" }]} />,
+  );
+  expect(wrapped).toContain("pb-svg-diagram");
+  expect(wrapped).toContain("Collect every blue");
+  expect(wrapped).toContain(">ticket</tspan>");
+  expect(wrapped).toContain(">Sort</tspan>");
+  expect(wrapped).not.toContain("…");
+  const wrA = rectOf(wrapped, "a"), wrB = rectOf(wrapped, "b");
+  expect(wrA && wrB && wrA.x + wrA.w < wrB.x && wrA.h >= 56).toBe(true);
+});

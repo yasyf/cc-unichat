@@ -36,7 +36,7 @@ type Rec = Record<string, unknown>;
 type FlowDir = "LR" | "RL" | "TD" | "BT";
 type GraphGroup = { id: string; label: string; parentId?: string };
 type GraphNode = { id: string; label: string; sub?: string; shape?: "diamond" | "pill" | "cylinder"; group?: string };
-type GraphEdge = { from: string; to: string; label: string; dashed: boolean; thick?: boolean; directed?: boolean; bidir?: boolean };
+type GraphEdge = { from: string; to: string; label: string; dashed: boolean; thick?: boolean; directed?: boolean; bidir?: boolean; invisible?: boolean };
 
 const PageOpenContext = React.createContext<((pageId: string) => void) | null>(null);
 export function PageLinkProvider({ onOpenPage, children }: { onOpenPage: ((pageId: string) => void) | null; children: React.ReactNode }) {
@@ -497,17 +497,37 @@ function readFlowNodes(s: string, at: number) {
   return { list, next: pos };
 }
 
+function wrapFlowLines(raw: string, max = 22): string[] {
+  const out: string[] = [];
+  for (const part of raw.split("\n")) {
+    const t = part.trim();
+    if (!t) continue;
+    let cur = "";
+    for (const word of t.split(/\s+/)) {
+      if (cur && cur.length + 1 + word.length <= max) { cur = `${cur} ${word}`; continue; }
+      if (cur) { out.push(cur); cur = ""; }
+      for (let i = 0; i < word.length; i += max) {
+        const chunk = word.slice(i, i + max);
+        if (i + max < word.length) out.push(chunk);
+        else cur = chunk;
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
 function readFlowArrow(s: string, at: number) {
   let i = at;
   while (i < s.length && /\s/.test(s[i])) i += 1;
   const t = s.slice(i);
   const dot = t.match(/^-\.\s+([\s\S]+?)\s+\.(->|-)/) ?? t.match(/^-\.([^.\n]+?)\.(->|-)/);
-  if (dot) return { label: cleanFlowLabel(dot[1]), dashed: true, thick: false, directed: dot[2] === "->", bidir: false, next: i + dot[0].length };
+  if (dot) return { label: cleanFlowLabel(dot[1]), dashed: true, thick: false, directed: dot[2] === "->", bidir: false, invisible: false, next: i + dot[0].length };
   const thick = t.match(/^==\s+([\s\S]+?)\s+==+(>|=)/);
-  if (thick) return { label: cleanFlowLabel(thick[1]), dashed: false, thick: true, directed: thick[2] === ">", bidir: false, next: i + thick[0].length };
+  if (thick) return { label: cleanFlowLabel(thick[1]), dashed: false, thick: true, directed: thick[2] === ">", bidir: false, invisible: false, next: i + thick[0].length };
   const solid = t.match(/^--\s+([\s\S]+?)\s+--+(>|-)/);
-  if (solid) return { label: cleanFlowLabel(solid[1]), dashed: false, thick: false, directed: solid[2] === ">", bidir: false, next: i + solid[0].length };
-  const opM = t.match(/^(<--+>|<-+\.+->|<==+>|o--+o|x--+x|-\.+->|--+>|==+>|-\.-|--+[ox]|---+|===+)/);
+  if (solid) return { label: cleanFlowLabel(solid[1]), dashed: false, thick: false, directed: solid[2] === ">", bidir: false, invisible: false, next: i + solid[0].length };
+  const opM = t.match(/^(<--+>|<-+\.+->|<==+>|o--+o|x--+x|-\.+->|--+>|==+>|-\.-|--+[ox]|---+|===+|~~~+)/);
   if (!opM) return null;
   let next = i + opM[1].length, label = "", p = next;
   while (p < s.length && /\s/.test(s[p])) p += 1;
@@ -516,8 +536,8 @@ function readFlowArrow(s: string, at: number) {
     while (j < s.length && (inQ || s[j] !== "|")) { if (s[j] === '"' && s[j - 1] !== "\\") inQ = !inQ; j += 1; }
     if (s[j] === "|") { label = cleanFlowLabel(s.slice(p + 1, j)); next = j + 1; }
   }
-  const op = opM[1], bidir = /^[<ox]/.test(op);
-  return { label, dashed: op.includes("."), thick: op.includes("="), directed: op.endsWith(">") || bidir, bidir, next };
+  const op = opM[1], invisible = op.startsWith("~"), bidir = !invisible && /^[<ox]/.test(op);
+  return { label: invisible ? "" : label, dashed: op.includes("."), thick: op.includes("="), directed: !invisible && (op.endsWith(">") || bidir), bidir, invisible, next };
 }
 
 function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
@@ -543,8 +563,8 @@ function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
     return nodes.size && edges.length ? { direction, nodes: Array.from(nodes.values()), edges, groups: null, inlineGroups: undefined as GraphGroup[] | undefined } : null;
   }
 
-  type Sub = { id: string; title: string; parentId?: string; nodes: Map<string, GraphNode>; edges: GraphEdge[]; hasNodes: boolean; depth: number };
-  const allSubs: Sub[] = [], stack: Sub[] = [];
+  type Sub = { id: string; title: string; parentId?: string; nodes: Map<string, GraphNode>; edges: GraphEdge[]; depth: number };
+  const allSubs: Sub[] = [], stack: Sub[] = [], subByRef = new Map<string, Sub>(), subOrder: Array<{ from: string; to: string }> = [];
   let hasUngrouped = false, sawHead = false, hasNested = false;
   for (const raw of lines) {
     for (const stmt of splitFlowLine(raw)) {
@@ -559,17 +579,18 @@ function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
         const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), parent = stack[stack.length - 1];
         if (parent) hasNested = true;
         const title = bm ? cleanFlowLabel(bm[2]) : cleanFlowLabel(sm[1]), id = bm ? bm[1] : `sub-${allSubs.length + 1}`;
-        const rec: Sub = { id, title: title || id, parentId: parent?.id, nodes: new Map(), edges: [], hasNodes: false, depth: stack.length };
-        allSubs.push(rec); stack.push(rec);
+        const rec: Sub = { id, title: title || id, parentId: parent?.id, nodes: new Map(), edges: [], depth: stack.length };
+        allSubs.push(rec); stack.push(rec); subByRef.set(id, rec);
+        if (!bm && /^[A-Za-z0-9_.-]+$/.test(title)) subByRef.set(title, rec);
         continue;
       }
       if (/^end$/i.test(stmt)) { if (stack.length) stack.pop(); continue; }
-      if (FLOW_DIRECTIVE_RE.test(stmt) || stmt.includes("~~~")) continue;
+      if (FLOW_DIRECTIVE_RE.test(stmt)) continue;
       const cur = stack[stack.length - 1], top = stack[0];
       const reg = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => {
         addNode(nodes, tok.id, tok.label, tok.shape, cur?.id);
-        if (cur) cur.hasNodes = true;
-        if (top) addNode(top.nodes, tok.id, tok.label, tok.shape, cur?.id);
+        for (const s of stack) addNode(s.nodes, tok.id, tok.label, tok.shape, cur?.id);
+        if (!top && !nodes.get(tok.id)?.group) hasUngrouped = true;
       };
       const lhs0 = readFlowNodes(stmt, 0);
       if (!lhs0) continue;
@@ -581,21 +602,40 @@ function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
       while (pos < stmt.length) {
         const arr = readFlowArrow(stmt, pos), rhs = arr ? readFlowNodes(stmt, arr.next) : null;
         if (!arr || !rhs) { ok = false; break; }
-        for (const a of lhs) for (const b of rhs.list) pEdges.push({ from: a.id, to: b.id, label: arr.label, dashed: arr.dashed, thick: arr.thick, directed: arr.directed, bidir: arr.bidir });
+        for (const a of lhs) for (const b of rhs.list) pEdges.push({ from: a.id, to: b.id, label: arr.label, dashed: arr.dashed, thick: arr.thick, directed: arr.directed, bidir: arr.bidir, invisible: arr.invisible });
         pNodes.push(...rhs.list); lhs = rhs.list; pos = rhs.next;
         while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
       }
       if (!ok || !pEdges.length) continue;
-      pNodes.forEach(reg);
-      for (const e of pEdges) { edges.push(e); if (top) top.edges.push(e); else hasUngrouped = true; }
+      const isSubRef = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => !tok.label && !tok.shape && !nodes.has(tok.id) && subByRef.has(tok.id);
+      for (const tok of pNodes) if (!isSubRef(tok)) reg(tok);
+      for (const e of pEdges) {
+        const subRef = (!nodes.has(e.from) && subByRef.has(e.from)) || (!nodes.has(e.to) && subByRef.has(e.to));
+        if (subRef) { if (e.invisible) subOrder.push({ from: e.from, to: e.to }); continue; }
+        edges.push(e); if (top) top.edges.push(e); else hasUngrouped = true;
+      }
     }
   }
-  if (!nodes.size || !edges.length) return null;
+  const hasSubOrder = subOrder.some((o) => (nodes.has(o.from) || (subByRef.get(o.from)?.nodes.size ?? 0) > 0) && (nodes.has(o.to) || (subByRef.get(o.to)?.nodes.size ?? 0) > 0));
+  if (!nodes.size || (!edges.length && !hasSubOrder)) return null;
   const topSubs = allSubs.filter((g) => g.depth === 0);
   const cross = edges.some((e) => { const ga = nodes.get(e.from)?.group, gb = nodes.get(e.to)?.group; return ga && gb && ga !== gb; });
-  const validGroups = !hasUngrouped && !hasNested && !cross && topSubs.length >= 2 && topSubs.every((g) => g.title && g.nodes.size > 0 && g.edges.length > 0)
+  const validGroups = !hasUngrouped && !hasNested && !cross && topSubs.length >= 2 && topSubs.every((g) => g.title && g.nodes.size > 0 && (g.edges.length > 0 || hasSubOrder))
     ? topSubs.map((g) => ({ title: g.title, nodes: Array.from(g.nodes.values()), edges: g.edges })) : null;
-  const inlineGroups = !validGroups && allSubs.some((g) => g.hasNodes) ? allSubs.map((g) => ({ id: g.id, label: g.title, parentId: g.parentId })) : undefined;
+  if (!validGroups && subOrder.length) {
+    for (const o of subOrder) {
+      const fromIds = nodes.has(o.from) ? [o.from] : Array.from(subByRef.get(o.from)?.nodes.keys() ?? []);
+      const toSub = !nodes.has(o.to) ? subByRef.get(o.to) : undefined;
+      let toIds = nodes.has(o.to) ? [o.to] : [];
+      if (toSub) {
+        const inner = new Set(toSub.nodes.keys()), entered = new Set(edges.filter((e) => inner.has(e.from) && inner.has(e.to)).map((e) => e.to));
+        const roots = Array.from(inner).filter((id) => !entered.has(id));
+        toIds = roots.length ? roots : Array.from(inner);
+      }
+      for (const f of fromIds) for (const t of toIds) if (f !== t) edges.push({ from: f, to: t, label: "", dashed: false, directed: false, invisible: true });
+    }
+  }
+  const inlineGroups = !validGroups && allSubs.some((g) => g.nodes.size > 0) ? allSubs.map((g) => ({ id: g.id, label: g.title, parentId: g.parentId })) : undefined;
   return { direction, nodes: Array.from(nodes.values()), edges, groups: validGroups, inlineGroups };
 }
 
@@ -624,8 +664,8 @@ function DirectedGraphSvg({ nodes, edges, ariaLabel, direction = "LR", groups, a
 
   const meta = new Map<string, { w: number; h: number; lines: string[] }>();
   for (const n of nodes) {
-    const ls = String(n.label || n.id).split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 3);
-    const lines = ls.length ? ls.map((l) => trunc(l, 22)) : [trunc(n.id, 22)];
+    const ls = wrapFlowLines(String(n.label || n.id)), lines = ls.length ? ls : wrapFlowLines(n.id);
+    if (!lines.length) lines.push(n.id);
     const w = Math.max(148, Math.min(220, Math.ceil(Math.max(...lines.map((l) => l.length), n.sub ? Math.min(24, n.sub.length) * 0.85 : 0) * 7.5 + 26)));
     const h = Math.max(54, 24 + lines.length * 16 + (n.sub ? 15 : 0) + (n.shape === "diamond" ? 12 : 0));
     meta.set(n.id, { w, h, lines });
@@ -706,6 +746,7 @@ function DirectedGraphSvg({ nodes, edges, ariaLabel, direction = "LR", groups, a
                 </g>
               ))}
               {edges.map((e, idx) => {
+                if (e.invisible) return null;
                 const a = pos.get(e.from), b = pos.get(e.to);
                 if (!a || !b) return null;
                 let d: string, lx: number, ly: number;
