@@ -249,7 +249,9 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
             assert ev is not None
             assert dr_down.route_event(*ev) is True
     assert dr_down.daemons["ask-a"].state["dec-opt-ask-a"].open is True
-    assert len(dr_down.daemons["ask-a"].log.queued(limit=20)) == 8
+    queued_a = dr_down.daemons["ask-a"].log.queued(limit=20)
+    assert len(queued_a) == 4
+    assert [row[3]["frame"] for row in queued_a] == ["fr-opt-a", "fr-undo-a", "fr-merge-a", "fr-hold-a"]
     assert dr_down.daemons["ask-b"].log.queued(limit=20) == []
     await _stop_drives(dr_down)
 
@@ -705,22 +707,29 @@ async def test_command_change_hold_beats_ready_staging_stored_persist_across_reo
             "change.read",
             eff.data["change"],
             {
+                "asked": eff.data["head"],
                 "head": H1,
                 "base": "main",
                 "branch": "feat/staging-proof",
                 "title": "Add staging migration",
                 "body": "## Summary\nAdds migration and verifies staging.\n",
                 "state": "open",
-                "verdict": "green",
-                "fresh": True,
                 "files": list(stored_paths),
+                "comments": [],
+                "node": "PR_42",
+                "home": "acme/app",
+                "checks": {"ci": "success"},
             },
         )
 
     async def fake_enqueue(_id: str, eff: Effect, _st: State) -> None:
         enqueued.append((eff.data["change"], eff.data["head"]))
 
-    execs = dict.fromkeys(effects.EXECUTORS, _noop) | {"change.read": fake_read, "enqueue": fake_enqueue}
+    execs = dict.fromkeys(effects.EXECUTORS, _noop) | {
+        "change.read": fake_read,
+        "change.grade": effects.EXECUTORS["change.grade"],
+        "enqueue": fake_enqueue,
+    }
     dr1 = Drives(store0, execs, now=lambda: now)
     server1 = None
     try:
@@ -757,6 +766,7 @@ async def test_command_change_hold_beats_ready_staging_stored_persist_across_reo
         assert ch1.refused == "waiting on DB backup"
         assert ch1.staging == staging_note
         assert ch1.stored == stored_paths
+        assert ch1.graded == H1 and ch1.verdict == "green"
         assert ch1.approval is None and ch1.queued is None and enqueued == []
     finally:
         await _stop_drives(dr1, server1)
