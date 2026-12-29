@@ -1,0 +1,469 @@
+name: joined-search-diag
+
+on:
+  push:
+    branches: [daemon-joined-search]
+  workflow_dispatch:
+
+concurrency:
+  group: joined-search-diag-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_FIXTURE_SHA: d22feaba2250ce693d81033ca0d6a63e6210c909
+  JOINED_SHA: 0ed4f8d6499cb3ff999e0e399927504d825a6113
+  GCFREEZE_SHA: c656a85ea25a067d214b028502a2e6910ea08a74
+  PREJOIN_SHA: 02126407f888c3c1f431dd05b46d3be53a64d0cd
+
+jobs:
+  compare-three-arms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Build isolated venvs for fixture base and all three comparison arms
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/wt-base" "$BASE_FIXTURE_SHA"
+          uv venv "$RUNNER_TEMP/env-base"
+          uv pip install --python "$RUNNER_TEMP/env-base/bin/python" "$RUNNER_TEMP/wt-base"
+          for spec in \
+            "joined:$JOINED_SHA" \
+            "c656a85e:$GCFREEZE_SHA" \
+            "02126407:$PREJOIN_SHA"; do
+            name="${spec%%:*}" sha="${spec#*:}"
+            git worktree add --detach "$RUNNER_TEMP/wt-$name" "$sha"
+            uv venv "$RUNNER_TEMP/env-$name"
+            uv pip install --python "$RUNNER_TEMP/env-$name/bin/python" "$RUNNER_TEMP/wt-$name"
+          done
+
+      - name: Compare joined (0ed4f8d) vs c656a85e vs 02126407 under identical 820003-event load with GC/IO/lock/startup tracing
+        run: |
+          cat > "$RUNNER_TEMP/diag_compare.py" <<'PY'
+          from __future__ import annotations
+
+          import asyncio
+          import importlib.util
+          import json
+          import os
+          import platform
+          import re
+          import shutil
+          import sqlite3
+          import statistics
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import time
+          from contextlib import closing, suppress
+          from pathlib import Path
+          from typing import Any
+
+          spec = importlib.util.spec_from_file_location("delivery_eval", Path("evals/delivery.py"))
+          assert spec and spec.loader
+          delivery = importlib.util.module_from_spec(spec)
+          sys.modules["delivery_eval"] = delivery
+          spec.loader.exec_module(delivery)
+
+          delivery.ensure_isolated(sys.argv)
+          perf = delivery.load_perf()
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          fix = tmp / "shared-delivery-1.db"
+
+          print(f"Runner: {platform.platform()} python={sys.version.split()[0]} cpus={os.cpu_count()}")
+          print(f"[{time.strftime('%H:%M:%S', time.gmtime())}] Building shared 1x fixture via {os.environ['BASE_FIXTURE_SHA'][:12]}...")
+          t_fix = time.perf_counter()
+          subprocess.run(
+              [str(tmp / "env-base/bin/python"), "evals/delivery.py", "fixture", str(fix), "--scale", "1"],
+              check=True,
+          )
+          with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
+              ev_total = db.execute("select max(seq) from events").fetchone()[0]
+          print(f"Fixture ready: events={ev_total} size={fix.stat().st_size / 1e6:.1f} MB built={time.perf_counter() - t_fix:.1f}s\n")
+
+          SITE_PY = r"""
+          import os, sys
+          _diag = os.environ.get("DELIVERY_DIAG_DIR")
+          if _diag and "daemon" in sys.argv:
+              import gc, json, threading, time
+              _gc_path = os.path.join(_diag, "gc.jsonl")
+              _ro_path = os.path.join(_diag, "ro.jsonl")
+              _lock = threading.Lock()
+              _st = {}
+              def _gc_cb(phase, info):
+                  now = time.monotonic()
+                  gen = info.get("generation", -1)
+                  if phase == "start":
+                      _st[gen] = now
+                  elif (t0 := _st.pop(gen, None)) is not None:
+                      ms = (now - t0) * 1000.0
+                      if ms >= 2.0 or gen >= 2:
+                          rec = {
+                              "pid": os.getpid(), "t0": round(t0, 6), "t1": round(now, 6),
+                              "ms": round(ms, 2), "gen": gen,
+                              "col": info.get("collected", 0), "uncol": info.get("uncollectable", 0),
+                              "freeze": gc.get_freeze_count(),
+                          }
+                          with _lock:
+                              with open(_gc_path, "a") as f:
+                                  f.write(json.dumps(rec) + "\n")
+              gc.callbacks.append(_gc_cb)
+              try:
+                  import ccu.ro as _ro
+                  _orig_req = _ro.read_request
+                  _orig_db = _ro.read_db
+                  _tls = threading.local()
+                  def _wrapped_db(*a, **kw):
+                      t0 = time.monotonic()
+                      try:
+                          return _orig_db(*a, **kw)
+                      finally:
+                          _tls.db_t0, _tls.db_t1 = t0, time.monotonic()
+                  def _wrapped_req(path, kind, *a, **kw):
+                      if kind != "log":
+                          return _orig_req(path, kind, *a, **kw)
+                      _tls.db_t0 = _tls.db_t1 = None
+                      t0 = time.monotonic()
+                      try:
+                          return _orig_req(path, kind, *a, **kw)
+                      finally:
+                          t1 = time.monotonic()
+                          db_t0, db_t1 = _tls.db_t0, _tls.db_t1
+                          rec = {
+                              "pid": os.getpid(), "t0": round(t0, 6), "t1": round(t1, 6),
+                              "total_ms": round((t1 - t0) * 1000.0, 2),
+                              "conn_ms": round((db_t0 - t0) * 1000.0, 2) if db_t0 else None,
+                              "query_ms": round((db_t1 - db_t0) * 1000.0, 2) if (db_t0 and db_t1) else None,
+                              "close_ms": round((t1 - db_t1) * 1000.0, 2) if db_t1 else None,
+                              "freeze": gc.get_freeze_count(),
+                          }
+                          with _lock:
+                              with open(_ro_path, "a") as f:
+                                  f.write(json.dumps(rec) + "\n")
+                  _ro.read_db = _wrapped_db
+                  _ro.read_request = _wrapped_req
+              except Exception:
+                  pass
+          """
+
+          class ProcSampler:
+              def __init__(self, pid: int, wal_path: Path) -> None:
+                  self.pid, self.wal_path = pid, wal_path
+                  self.stop_ev = threading.Event()
+                  self.rows: list[dict[str, Any]] = []
+                  self.thread = threading.Thread(target=self._run, daemon=True)
+
+              def start(self) -> None:
+                  self.thread.start()
+
+              def stop(self) -> None:
+                  self.stop_ev.set()
+                  self.thread.join(timeout=5.0)
+
+              def _run(self) -> None:
+                  stat_p = Path(f"/proc/{self.pid}/stat")
+                  status_p = Path(f"/proc/{self.pid}/status")
+                  io_p = Path(f"/proc/{self.pid}/io")
+                  task_d = Path(f"/proc/{self.pid}/task")
+                  while not self.stop_ev.is_set():
+                      now = time.monotonic()
+                      wal_kb = round(self.wal_path.stat().st_size / 1024, 1) if self.wal_path.exists() else 0.0
+                      ut = st = vcs = nvcs = r_b = w_b = 0
+                      rss_mb = 0.0
+                      wchans = ""
+                      with suppress(OSError, IndexError, ValueError):
+                          parts = stat_p.read_text().rpartition(")")[2].split()
+                          ut, st = int(parts[11]), int(parts[12])
+                          txt = status_p.read_text()
+                          if m := re.search(r"VmRSS:\s+(\d+)", txt):
+                              rss_mb = round(int(m[1]) / 1024, 1)
+                          if m := re.search(r"voluntary_ctxt_switches:\s+(\d+)", txt):
+                              vcs = int(m[1])
+                          if m := re.search(r"nonvoluntary_ctxt_switches:\s+(\d+)", txt):
+                              nvcs = int(m[1])
+                          with suppress(OSError):
+                              iot = io_p.read_text()
+                              if m := re.search(r"read_bytes:\s+(\d+)", iot):
+                                  r_b = int(m[1])
+                              if m := re.search(r"write_bytes:\s+(\d+)", iot):
+                                  w_b = int(m[1])
+                          ws = []
+                          for td in sorted(task_d.iterdir()):
+                              with suppress(OSError):
+                                  w = (td / "wchan").read_text().strip()
+                                  ws.append("RUN" if w == "0" else (w or "?"))
+                          wchans = ",".join(ws)
+                      self.rows.append({
+                          "t": round(now, 4), "wal_kb": wal_kb, "ut": ut, "st": st,
+                          "rss_mb": rss_mb, "vcs": vcs, "nvcs": nvcs, "r_b": r_b, "w_b": w_b, "wchans": wchans,
+                      })
+                      self.stop_ev.wait(0.1)
+
+          class TracedSearchWorker(delivery.SearchWorker):
+              def __init__(self, *a: Any, **kw: Any) -> None:
+                  super().__init__(*a, **kw)
+                  self.phase = "init"
+                  self.records: list[dict[str, Any]] = []
+
+              def _run(self) -> None:
+                  while not self.stop_ev.is_set():
+                      if self.pause_ev.is_set():
+                          self.idle_ev.set()
+                          time.sleep(0.02)
+                          continue
+                      self.idle_ev.clear()
+                      ph = self.phase
+                      t0 = time.monotonic()
+                      res = delivery.call_sock(
+                          self.sock, "log", "", scope=self.scope, text=self.absent, drive=self.drive, limit=5, timeout=30.0
+                      )
+                      t1 = time.monotonic()
+                      ms = (t1 - t0) * 1000.0
+                      self.idle_ev.set()
+                      if self.stop_ev.is_set() or self.pause_ev.is_set():
+                          continue
+                      if isinstance(res, dict) and "events" in res and "refused" not in res:
+                          self.latencies.append(ms)
+                          self.records.append({"t0": round(t0, 6), "t1": round(t1, 6), "ms": round(ms, 2), "phase": ph})
+                      else:
+                          self.errors.append(f"{res!r}"[:120])
+                      self.stop_ev.wait(0.05)
+
+          def run_arm(name: str, sha: str, ccu: Path) -> dict[str, Any]:
+              print(f"==================== ARM {name} ({sha[:12]}) ====================")
+              metrics: dict[str, float] = {}
+              errors: dict[str, str] = {}
+              procs: list[subprocess.Popen[bytes]] = []
+              samplers: list[ProcSampler] = []
+              search: TracedSearchWorker | None = None
+              peak_mb = 0.0
+              gc_events: list[dict[str, Any]] = []
+              ro_events: list[dict[str, Any]] = []
+              proc_rows: list[dict[str, Any]] = []
+
+              with tempfile.TemporaryDirectory(prefix=f"ccu-diag-{name}-") as td:
+                  root = Path(td)
+                  (stubs := root / "stubs").mkdir()
+                  (diag_dir := root / "diag").mkdir()
+                  (site_dir := root / "site").mkdir()
+                  (site_dir / "sitecustomize.py").write_text(SITE_PY)
+                  for sname, body in [
+                      ("gh", delivery.STUB_GH), ("cc-slack", delivery.STUB_SLACK), ("cci", delivery.STUB_CCI),
+                      *((n, "#!/bin/sh\nexit 1\n") for n in delivery.INERT_STUBS),
+                  ]:
+                      (p := stubs / sname).write_text(body)
+                      p.chmod(0o755)
+                  (home := root / "state" / "cc-unichat").mkdir(parents=True)
+                  db_path = home / "log.db"
+                  (home / "config.toml").write_text(perf.CONFIG)
+                  with os.fdopen(os.open(home / "webhook-secret", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fp:
+                      fp.write(delivery.SYNTH_SECRET)
+                  sock, closed = home / "ccu.sock", "http://127.0.0.1:9"
+                  env = {
+                      "PATH": f"{stubs}:{ccu.parent}:/usr/bin:/bin",
+                      "HOME": str(root),
+                      "LANG": "C.UTF-8",
+                      "XDG_STATE_HOME": str(root / "state"),
+                      "XDG_CONFIG_HOME": str(root / "config"),
+                      "DELIVERY_RECEIVER_LOG": str(root / "receivers.log"),
+                      "DELIVERY_DIAG_DIR": str(diag_dir),
+                      "PYTHONPATH": str(site_dir),
+                  }
+                  env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
+                  scoped_drive = delivery.prepare_db(ccu, fix, db_path, root, env)
+                  if subprocess.run([ccu, "index", "--help"], env=env, capture_output=True, timeout=30).returncode == 0:
+                      idx = subprocess.run([ccu, "index", str(db_path)], env=env, capture_output=True, text=True, timeout=180)
+                      assert idx.returncode == 0, idx.stderr
+
+                  def start_daemon() -> tuple[subprocess.Popen[bytes], float, ProcSampler]:
+                      t0 = time.perf_counter()
+                      with (said := root / "daemon.log").open("ab") as into:
+                          proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
+                          procs.append(proc)
+                      deadline = time.monotonic() + delivery.START_TIMEOUT
+                      while time.monotonic() < deadline:
+                          if proc.poll() is not None:
+                              raise RuntimeError(f"daemon exited {proc.returncode}: {said.read_text()[-400:]}")
+                          res = delivery.call_sock(sock, delivery.DRIVE if False else "show", delivery.DRIVE, scope=scoped_drive, timeout=5.0, list=True)
+                          if isinstance(res, dict) and "refused" not in res and delivery.listening(delivery.WEBHOOK_PORT):
+                              smp = ProcSampler(proc.pid, db_path.with_name("log.db-wal"))
+                              smp.start()
+                              samplers.append(smp)
+                              return proc, (time.perf_counter() - t0) * 1000.0, smp
+                          time.sleep(0.01)
+                      delivery.stop_proc(proc)
+                      raise RuntimeError("daemon start timeout")
+
+                  pad = " ".join(perf.VOCAB * 40)
+                  def mk(tag: str, n: int) -> list[tuple[str, bytes]]:
+                      return [
+                          (g := f"synth-{tag}-{i:04d}", delivery.signed_frame(delivery.SYNTH_SECRET, g, f"ci-{tag}-{i:04d}", pad))
+                          for i in range(n)
+                      ]
+                  burst_frames = mk("burst", int(delivery.BURST_HZ * delivery.BURST_SECONDS))
+                  pre_frames = mk("pre", delivery.PRE_RESTART)
+                  restart_frame = mk("restart", 1)
+                  sustained_frames = mk("sustained", int(delivery.SUSTAINED_HZ * delivery.SUSTAINED_SECONDS))
+
+                  try:
+                      proc1, start1_ms, smp1 = start_daemon()
+                      delivery.drain(db_path, proc1, timeout=delivery.SETTLE_TIMEOUT)
+                      with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+                          seq0 = db.execute("select max(seq) from events").fetchone()[0] or 0
+
+                      search = TracedSearchWorker(sock, perf.ABSENT, scoped_drive or delivery.DRIVE, scope=scoped_drive)
+                      search.start()
+                      search.phase = "burst"
+                      search.resume()
+                      burst = asyncio.run(delivery.run_paced(burst_frames, rate_hz=delivery.BURST_HZ))
+                      search.pause()
+
+                      pre = asyncio.run(delivery.run_paced(pre_frames, rate_hz=None))
+                      peak_mb = max(peak_mb, delivery.memory(proc1.pid, "VmHWM"))
+                      smp1.stop()
+                      delivery.stop_proc(proc1)
+
+                      proc2, restart_ms, smp2 = start_daemon()
+                      restart_cold = asyncio.run(delivery.run_paced(restart_frame, rate_hz=None))
+                      acked_pre = set(pre.acked_guids)
+                      redelivery = asyncio.run(delivery.run_paced([(g, f) for g, f in pre_frames if g in acked_pre], rate_hz=None))
+
+                      search.phase = "sustained"
+                      search.resume()
+                      sustained = asyncio.run(delivery.run_paced(sustained_frames, rate_hz=delivery.SUSTAINED_HZ))
+                      search.pause()
+
+                      delivery.drain(db_path, proc2, timeout=delivery.DRAIN_TIMEOUT)
+                      peak_mb = max(peak_mb, delivery.memory(proc2.pid, "VmHWM"))
+                      smp2.stop()
+                      delivery.stop_proc(proc2)
+
+                      phases = (("burst", burst), ("pre-restart", pre), ("restart-cold", restart_cold), ("redelivery", redelivery), ("sustained", sustained))
+                      all_lat = [ms for _, p in phases for ms in p.latencies]
+                      metrics = {
+                          "start1 ms": start1_ms,
+                          "burst cold ms": burst.cold_ms or 0.0,
+                          "burst median ms": statistics.median(burst.latencies),
+                          "burst max ms": max(burst.latencies),
+                          "pre-restart max ms": max(pre.latencies),
+                          "restart cold ms": restart_cold.cold_ms or 0.0,
+                          "redelivery max ms": max(redelivery.latencies),
+                          "sustained cold ms": sustained.cold_ms or 0.0,
+                          "sustained median ms": statistics.median(sustained.latencies),
+                          "sustained max ms": max(sustained.latencies),
+                          "response median ms": statistics.median(all_lat),
+                          "response max ms": max(all_lat),
+                          "search median ms": statistics.median(search.latencies),
+                          "search max ms": max(search.latencies),
+                          "burst scheduled": float(burst.scheduled),
+                          "burst measured": float(len(burst.latencies)),
+                          "sustained scheduled": float(sustained.scheduled),
+                          "sustained measured": float(len(sustained.latencies)),
+                          "missing samples": float(sum(p.missing for _, p in phases)),
+                          "skipped samples": float(burst.skipped + sustained.skipped),
+                          "restart ms": restart_ms,
+                          "search count": float(len(search.latencies)),
+                          "search errors": float(len(search.errors)),
+                          "memory peak MB": peak_mb,
+                      }
+                      expected = set(burst.acked_guids + pre.acked_guids + restart_cold.acked_guids + sustained.acked_guids)
+                      metrics |= delivery.audit_db(db_path, seq0, expected)
+
+                      if (p := diag_dir / "gc.jsonl").exists():
+                          gc_events = [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
+                      if (p := diag_dir / "ro.jsonl").exists():
+                          ro_events = [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
+                      proc_rows = smp1.rows + smp2.rows
+                      recs = search.records
+                  finally:
+                      if search is not None:
+                          search.close()
+                      for s in samplers:
+                          s.stop()
+                      for proc in procs:
+                          delivery.stop_proc(proc)
+
+              cand = {"build": f"{name}:{sha[:12]}", "events": ev_total, "metrics": metrics, "errors": errors}
+              rows, failures = delivery.accept(cand)
+              print("\n".join(rows))
+              print(f"ACCEPT: {'PASS' if not failures else 'FAIL: ' + '; '.join(failures)}")
+
+              # Search distribution by phase
+              for ph in ("burst", "sustained"):
+                  xs = sorted(r["ms"] for r in recs if r["phase"] == ph)
+                  if xs:
+                      p95 = xs[int(0.95 * (len(xs) - 1))]
+                      p99 = xs[int(0.99 * (len(xs) - 1))]
+                      o20 = sum(1 for x in xs if x > 20)
+                      o50 = sum(1 for x in xs if x > 50)
+                      o100 = sum(1 for x in xs if x > 100)
+                      print(f"  search[{ph:9s}]: n={len(xs):4d} med={statistics.median(xs):5.2f} p95={p95:6.2f} p99={p99:6.2f} max={xs[-1]:7.2f} >20ms={o20} >50ms={o50} >100ms={o100}")
+
+              # GC summary
+              gen2 = [g for g in gc_events if g["gen"] >= 2]
+              over20 = [g for g in gc_events if g["ms"] >= 20.0]
+              over100 = [g for g in gc_events if g["ms"] >= 100.0]
+              max_gc = max((g["ms"] for g in gc_events), default=0.0)
+              freezes = sorted({g["freeze"] for g in gc_events})
+              print(f"  gc: logged={len(gc_events)} gen2={len(gen2)} >=20ms={len(over20)} >=100ms={len(over100)} max_ms={max_gc:.2f} freeze_counts={freezes[:5]}")
+
+              # Correlate top 10 slowest searches with GC, daemon ro.jsonl, and /proc snapshots
+              top_s = sorted(recs, key=lambda r: -r["ms"])[:10]
+              gc_correlated_over50 = 0
+              total_over50 = sum(1 for r in recs if r["ms"] > 50.0)
+              print("  top 10 slowest searches (client vs daemon ro vs overlapping GC vs /proc):")
+              for r in top_s:
+                  t0, t1 = r["t0"], r["t1"]
+                  ov_gc = [g for g in gc_events if g["t1"] >= t0 - 0.005 and g["t0"] <= t1 + 0.005]
+                  ov_ro = [o for o in ro_events if o["t1"] >= t0 - 0.005 and o["t0"] <= t1 + 0.005]
+                  gc_sum = sum(g["ms"] for g in ov_gc)
+                  if r["ms"] > 50.0 and gc_sum >= 20.0:
+                      gc_correlated_over50 += 1
+                  gc_desc = ",".join(f"gen{g['gen']}:{g['ms']}ms(frz={g['freeze']})" for g in ov_gc) or "none"
+                  if ov_ro:
+                      o = max(ov_ro, key=lambda x: x["total_ms"])
+                      disp = round((o["t0"] - t0) * 1000.0, 2)
+                      rep = round((t1 - o["t1"]) * 1000.0, 2)
+                      ro_desc = f"disp={disp}ms conn={o['conn_ms']}ms query={o['query_ms']}ms close={o['close_ms']}ms tot={o['total_ms']}ms rep={rep}ms"
+                  else:
+                      ro_desc = "no-ro-match"
+                  # nearest /proc delta
+                  snaps = [i for i, pr in enumerate(proc_rows) if t0 - 0.15 <= pr["t"] <= t1 + 0.15]
+                  if snaps:
+                      i0, i1 = max(0, snaps[0] - 1), snaps[-1]
+                      p0, p1 = proc_rows[i0], proc_rows[i1]
+                      wset = sorted({w for idx in snaps for w in proc_rows[idx]["wchans"].split(",") if w})
+                      proc_desc = f"wal={p1['wal_kb']}KB cpu_u={p1['ut']-p0['ut']} cpu_s={p1['st']-p0['st']} io_r={(p1['r_b']-p0['r_b'])//1024}KB io_w={(p1['w_b']-p0['w_b'])//1024}KB rss={p1['rss_mb']}MB wchan={','.join(wset[:4])}"
+                  else:
+                      proc_desc = "no-proc"
+                  print(f"    [{r['phase']:9s}] client={r['ms']:7.2f}ms | gc=[{gc_desc}] | ro=[{ro_desc}] | {proc_desc}")
+              print(f"  correlation: {gc_correlated_over50}/{total_over50} searches >50ms overlapped GC >=20ms")
+              print()
+              return {"name": name, "sha": sha, "metrics": metrics, "failures": failures, "max_gc": max_gc, "gc_over100": len(over100)}
+
+          arms = [
+              ("joined", os.environ["JOINED_SHA"], tmp / "env-joined/bin/ccu"),
+              ("c656a85e", os.environ["GCFREEZE_SHA"], tmp / "env-c656a85e/bin/ccu"),
+              ("02126407", os.environ["PREJOIN_SHA"], tmp / "env-02126407/bin/ccu"),
+          ]
+          summary = [run_arm(*a) for a in arms]
+          print("=== THREE-ARM SIDE-BY-SIDE SUMMARY ===")
+          print(f"{'arm':10s} {'sha':10s} {'burst_max':>10s} {'resp_max':>10s} {'srch_med':>10s} {'srch_max':>10s} {'max_gc':>10s} {'gc>=100':>8s} {'restart':>9s} {'peak_MB':>8s}  status")
+          for s in summary:
+              m = s["metrics"]
+              st = "PASS" if not s["failures"] else "FAIL"
+              print(
+                  f"{s['name']:10s} {s['sha'][:10]:10s} {m['burst max ms']:10.1f} {m['response max ms']:10.1f} "
+                  f"{m['search median ms']:10.1f} {m['search max ms']:10.1f} {s['max_gc']:10.1f} {s['gc_over100']:8d} "
+                  f"{m['restart ms']:9.1f} {m['memory peak MB']:8.1f}  {st}"
+              )
+          PY
+          python3 "$RUNNER_TEMP/diag_compare.py"
