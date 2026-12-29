@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Private non-shipping SQLite row-count harness (1x vs 10x) for constant-work verification.
+"""Private non-shipping SQLite row-count harness (1x vs 10x) for strict constant-work verification.
 
 Measures ACTUAL rows read and written inside SQLite per event and per dashboard page at 1x and 10x
 with identical target operations and growing background data (both hot-drive history and unrelated
 drives/history), without modifying the candidate checkout or relying on wall-clock timings.
 
-Counter implementation:
-  - Compiles official SQLite amalgamation into a temporary shared library under --work-dir with
-    SQLITE_ENABLE_STMT_SCANSTATUS, SQLITE_ENABLE_FTS5, SQLITE_ENABLE_DBSTAT_VTAB,
-    SQLITE_ENABLE_PREUPDATE_HOOK.
-  - Intercepts sqlite3.connect in-process during each target operation via a ctypes DB-API wrapper.
-  - Actual rows read: sum of SQLITE_SCANSTAT_NVISIT across all table/index/vtab loops from
-    sqlite3_stmt_scanstatus_v2(..., SQLITE_SCANSTAT_NVISIT, SQLITE_SCANSTAT_COMPLEX), plus
-    SQLITE_STMTSTATUS_FULLSCAN_STEP, VM_STEP, SORT, AUTOINDEX, and DBSTATUS CACHE_HIT/MISS.
-  - Actual rows written: every insert/update/delete callback from sqlite3_update_hook across both
-    explicit tables and implicit FTS5 shadow tables (search_*), plus autoindex_rows.
-  - Fail-closed uncounted-case guard: sqlite3_set_authorizer tracks table reads (SQLITE_READ) and
-    sqlite3_total_changes64 tracks DML row changes. Any read statement touching non-sqlite_* tables
-    with vm_steps > 0 and zero real scanstatus loops, or any write with total_changes delta > 0 and
-    zero update_hook callbacks, fails explicitly as uncounted.
+Gate rules (1793816 / 894349 / 894733):
+  - Equal absolute rows_read, rows_written, btree_reads, trigger_reads, and write breakdown per
+    same event and page (strict ==, never <= and never per-drive normalization).
+  - Two explicit 10x comparisons against 1x:
+      1. 1x vs 10x_history (same 24 drives, 10x history growth): ALL 23 operations INCLUDING
+         GET /api/drives return identical list sizes and logical payloads and must match ==.
+      2. 1x vs 10x_full (240 drives, evals/perf.py 10x + 10x hot-drive history): ALL 22 per-drive
+         operations must match ==; GET /api/drives (24 -> 240 drives) is reported separately as
+         raw actual totals with zero normalization or disguised differences.
+  - No silent skips, no action fallbacks (Hold only), and no implicit DML blind spots:
+      * Actual rows written via sqlite3_preupdate_hook (captures regular tables, WITHOUT ROWID
+        tables including task_agg/task_ask/task_progress/heard/unclaimed, INSERT OR REPLACE
+        implicit delete+insert pairs, ON CONFLICT upserts, and ALL FTS5 shadow tables including
+        WITHOUT ROWID search_idx/search_config).
+      * Actual rows read via SQLITE_SCANSTAT_NVISIT (top-level query loops) PLUS verified C-level
+        SQLite B-tree/trigger instrumentation (captures BEFORE/AFTER trigger reads such as
+        one_drive, WITHOUT ROWID seeks, ON CONFLICT probes, and FTS5 shadow-table reads).
+      * Fail-closed uncounted guards on BOTH reads (all statements) and writes.
+  - SQLite 3.55.0 amalgamation SHA-256 is verified BEFORE compiling in `prepare`; `run` performs
+    zero downloads at measurement time.
 
 Not shipping. Synthetic data only. No timings, no 100x run, no candidate edits.
 """
@@ -28,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ctypes
+import hashlib
 import importlib.util
 import io
 import json
@@ -48,9 +55,13 @@ from typing import Any
 from urllib.parse import quote
 
 AMALGAMATION_URL = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
-MIN_FREE_BYTES_10X = int(7.0 * 1e9)  # 894309: >=6.6 GB free for 10x fixture + copy
+AMALGAMATION_ZIP_SHA256 = "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
+SQLITE_C_SHA256 = "d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a"
+MIN_FREE_BYTES_10X = int(7.0 * 1e9)  # 894309: >=6.6 GB free for 10x fixture + working copy
 HOT_GROWTH_EVENTS_PER_UNIT = 30_000  # extra closed history rows on hot_drive per (scale - 1)
-HOT_GROWTH_SUBJECTS_PER_UNIT = 2_000  # extra closed historical runs/asks on hot_drive per (scale - 1)
+HOT_GROWTH_SUBJECTS_PER_UNIT = 2_000  # extra closed historical runs on hot_drive per (scale - 1)
+OTHER_DRIVE_EVENTS_PER_UNIT = 3_000  # extra closed history rows per unrelated drive in 10x_history
+OTHER_DRIVE_SUBJECTS_PER_UNIT = 100  # extra closed runs per unrelated drive in 10x_history
 
 # SQLite C constants
 SQLITE_OK = 0
@@ -74,7 +85,21 @@ SQLITE_SCANSTAT_COMPLEX = 0x0001
 SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS = 7, 8
 
 EXPLICIT_TABLES = frozenset(
-    ("events", "subjects", "outbox", "inbox", "state", "refs", "deliveries", "heard", "unclaimed", "carried")
+    (
+        "events",
+        "subjects",
+        "outbox",
+        "inbox",
+        "state",
+        "refs",
+        "deliveries",
+        "heard",
+        "unclaimed",
+        "carried",
+        "task_agg",
+        "task_ask",
+        "task_progress",
+    )
 )
 EXCLUSIONS: tuple[dict[str, str], ...] = (
     {
@@ -82,16 +107,12 @@ EXCLUSIONS: tuple[dict[str, str], ...] = (
         "reason": "Served from packaged files with zero SQLite access.",
     },
     {
-        "item": "GET /api/run/{id}/steps",
-        "reason": "Reads JSONL transcript file on disk after 1 subject PK lookup; file I/O is outside SQLite.",
-    },
-    {
         "item": "Browser rendering / wall-clock timings",
-        "reason": "Excluded per 1793816/894322 (row counts only, no timings).",
+        "reason": "Excluded per 1793816/894322 (exact SQLite row counts only, no timings).",
     },
     {
         "item": "100x scale",
-        "reason": "Excluded per 894449 (box run limited to 1x and 10x).",
+        "reason": "Excluded per 894449 (box run bounded to 1x and 10x).",
     },
     {
         "item": "External adapters (Slack/GitHub/CCI/agent CLIs)",
@@ -99,14 +120,47 @@ EXCLUSIONS: tuple[dict[str, str], ...] = (
     },
     {
         "item": "SQLite B-tree depth (O(log N) pages)",
-        "reason": "Reported separately via pages_hit/pages_miss; rows_read counts visited rows via SCANSTAT_NVISIT.",
+        "reason": "Reported separately via pages_hit/pages_miss; rows_read counts visited rows + trigger reads.",
     },
+)
+
+C_INSTRUMENTATION_HEADER = """
+static _Thread_local long long ccu_btree_reads = 0;
+static _Thread_local long long ccu_trigger_reads = 0;
+static _Thread_local int ccu_trigger_depth = 0;
+SQLITE_API void ccu_reset_counters(void){
+  ccu_btree_reads = 0;
+  ccu_trigger_reads = 0;
+  ccu_trigger_depth = 0;
+}
+SQLITE_API long long ccu_get_btree_reads(void){ return ccu_btree_reads; }
+SQLITE_API long long ccu_get_trigger_reads(void){ return ccu_trigger_reads; }
+#define CCU_COUNT_BTREE_READ(pCur) do { \\
+  if((pCur) && (pCur)->pBtree && (pCur)->pBtree->db && (pCur)->pBtree == (pCur)->pBtree->db->aDb[0].pBt){ \\
+    ccu_btree_reads++; \\
+    if(ccu_trigger_depth > 0) ccu_trigger_reads++; \\
+  } \\
+} while(0)
+"""
+
+C_INSTRUMENTATION_ANCHORS: tuple[tuple[str, str], ...] = (
+    ("SQLITE_PRIVATE int sqlite3BtreeNext(BtCursor *pCur, int flags){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
+    ("SQLITE_PRIVATE int sqlite3BtreePrevious(BtCursor *pCur, int flags){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
+    ("SQLITE_PRIVATE int sqlite3BtreeFirst(BtCursor *pCur, int *pRes){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
+    ("SQLITE_PRIVATE int sqlite3BtreeLast(BtCursor *pCur, int *pRes){\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
+    ("  assert( pCur->eState!=CURSOR_VALID || pCur->curIntKey!=0 );\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
+    ("  assert( pCur->pKeyInfo!=0 );\n", "  CCU_COUNT_BTREE_READ(pCur);\n"),
+    ("  p->nFrame++;\n", "  ccu_trigger_depth++;\n"),
+    ("  p->nFrame--;\n", "  if( ccu_trigger_depth > 0 ) ccu_trigger_depth--;\n"),
 )
 
 
 @dataclass
 class OpCounts:
     rows_read: int = 0
+    scanstat_rows_read: int = 0
+    trigger_reads: int = 0
+    btree_reads: int = 0
     rows_written: int = 0
     inserts: int = 0
     updates: int = 0
@@ -129,6 +183,9 @@ class OpCounts:
     def to_dict(self) -> dict[str, Any]:
         return {
             "rows_read": self.rows_read,
+            "scanstat_rows_read": self.scanstat_rows_read,
+            "trigger_reads": self.trigger_reads,
+            "btree_reads": self.btree_reads,
             "rows_written": self.rows_written,
             "inserts": self.inserts,
             "updates": self.updates,
@@ -150,31 +207,98 @@ class OpCounts:
         }
 
 
-def _load_scanstat_lib(work_dir: Path, sqlite_c: Path | None = None) -> ctypes.CDLL:
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _instrument_sqlite_c(c_bytes: bytes) -> str:
+    got_sha = _sha256_bytes(c_bytes)
+    if got_sha != SQLITE_C_SHA256:
+        raise RuntimeError(f"sqlite3.c SHA-256 mismatch: got {got_sha}, expected {SQLITE_C_SHA256}")
+    c_text = c_bytes.decode("utf-8")
+    for old, add in C_INSTRUMENTATION_ANCHORS:
+        cnt = c_text.count(old)
+        if cnt != 1:
+            raise RuntimeError(f"expected unique instrumentation anchor (count={cnt}): {old.strip()!r}")
+        c_text = c_text.replace(old, old + add, 1)
+    marker = "SQLITE_API const char sqlite3_version[]"
+    pos = c_text.find(marker)
+    if pos < 0:
+        raise RuntimeError("failed to locate SQLITE_API version marker in sqlite3.c")
+    return c_text[:pos] + C_INSTRUMENTATION_HEADER + "\n" + c_text[pos:]
+
+
+def prepare_scanstat_lib(
+    work_dir: Path, *, sqlite_c: Path | None = None, sqlite_zip: Path | None = None
+) -> dict[str, Any]:
+    """Verify pinned SQLite 3.55.0 source SHA-256 and compile libsqlite3_scanstat.so (setup phase only)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
     so = work_dir / "libsqlite3_scanstat.so"
-    if not so.is_file():
-        src = sqlite_c
-        if src is None:
-            src = work_dir / "sqlite3.c"
-            if not src.is_file():
-                data = urllib.request.urlopen(AMALGAMATION_URL, timeout=60).read()
-                with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                    member = next(n for n in zf.namelist() if n.endswith("/sqlite3.c"))
-                    src.write_bytes(zf.read(member))
-        tmp_so = work_dir / f".libsqlite3_scanstat.{os.getpid()}.so"
-        subprocess.run(
-            [
-                "gcc", "-O2", "-shared", "-fPIC",
-                "-DSQLITE_ENABLE_STMT_SCANSTATUS",
-                "-DSQLITE_ENABLE_FTS5",
-                "-DSQLITE_ENABLE_DBSTAT_VTAB",
-                "-DSQLITE_ENABLE_PREUPDATE_HOOK",
-                "-DSQLITE_THREADSAFE=1",
-                str(src), "-lpthread", "-ldl", "-lm", "-o", str(tmp_so),
-            ],
-            check=True,
+    manifest = work_dir / "libsqlite3_scanstat.sha256"
+
+    if sqlite_c is not None:
+        c_bytes = sqlite_c.read_bytes()
+    else:
+        if sqlite_zip is not None:
+            z_bytes = sqlite_zip.read_bytes()
+        else:
+            z_bytes = urllib.request.urlopen(AMALGAMATION_URL, timeout=60).read()
+        z_sha = _sha256_bytes(z_bytes)
+        if z_sha != AMALGAMATION_ZIP_SHA256:
+            raise RuntimeError(
+                f"SQLite amalgamation zip SHA-256 mismatch: got {z_sha}, expected {AMALGAMATION_ZIP_SHA256}"
+            )
+        with zipfile.ZipFile(io.BytesIO(z_bytes)) as zf:
+            member = next(n for n in zf.namelist() if n.endswith("/sqlite3.c"))
+            c_bytes = zf.read(member)
+
+    inst_text = _instrument_sqlite_c(c_bytes)
+    inst_c = work_dir / "sqlite3_inst.c"
+    inst_c.write_text(inst_text, encoding="utf-8")
+    tmp_so = work_dir / f".libsqlite3_scanstat.{os.getpid()}.so"
+    subprocess.run(
+        [
+            "gcc",
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-DSQLITE_ENABLE_STMT_SCANSTATUS",
+            "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_ENABLE_DBSTAT_VTAB",
+            "-DSQLITE_ENABLE_PREUPDATE_HOOK",
+            "-DSQLITE_THREADSAFE=1",
+            str(inst_c),
+            "-lpthread",
+            "-ldl",
+            "-lm",
+            "-o",
+            str(tmp_so),
+        ],
+        check=True,
+    )
+    tmp_so.replace(so)
+    so_sha = _sha256_bytes(so.read_bytes())
+    manifest.write_text(json.dumps({"sqlite_c_sha256": SQLITE_C_SHA256, "so_sha256": so_sha}, indent=2) + "\n")
+    lib = _open_prepared_lib(work_dir)
+    st = verify_counter_self_test(CounterHarness(lib))
+    return {"so": str(so), "so_sha256": so_sha, "sqlite_c_sha256": SQLITE_C_SHA256, "self_test": st}
+
+
+def _open_prepared_lib(work_dir: Path) -> ctypes.CDLL:
+    """Load pre-compiled libsqlite3_scanstat.so during measurement with ZERO downloads."""
+    so = work_dir / "libsqlite3_scanstat.so"
+    manifest = work_dir / "libsqlite3_scanstat.sha256"
+    if not so.is_file() or not manifest.is_file():
+        raise RuntimeError(
+            f"Prepared SQLite library missing under {work_dir}; run `rows.py prepare --work-dir {work_dir}` first "
+            "(downloads are forbidden at measurement time)."
         )
-        tmp_so.replace(so)
+    meta = json.loads(manifest.read_text())
+    if meta.get("sqlite_c_sha256") != SQLITE_C_SHA256:
+        raise RuntimeError("libsqlite3_scanstat.sha256 source hash does not match pinned SQLITE_C_SHA256")
+    got_so_sha = _sha256_bytes(so.read_bytes())
+    if got_so_sha != meta.get("so_sha256"):
+        raise RuntimeError(f"libsqlite3_scanstat.so integrity mismatch: {got_so_sha} != {meta.get('so_sha256')}")
     lib = ctypes.CDLL(str(so))
     c_vp = ctypes.c_void_p
     c_pvp = ctypes.POINTER(ctypes.c_void_p)
@@ -184,7 +308,7 @@ def _load_scanstat_lib(work_dir: Path, sqlite_c: Path | None = None) -> ctypes.C
     c_pi = ctypes.POINTER(ctypes.c_int)
     c_i64 = ctypes.c_int64
     c_d = ctypes.c_double
-    sigs = {
+    sigs: dict[str, tuple[list[Any], Any]] = {
         "sqlite3_open_v2": ([c_cp, c_pvp, c_i, c_cp], c_i),
         "sqlite3_close_v2": ([c_vp], c_i),
         "sqlite3_busy_timeout": ([c_vp, c_i], c_i),
@@ -217,6 +341,9 @@ def _load_scanstat_lib(work_dir: Path, sqlite_c: Path | None = None) -> ctypes.C
         "sqlite3_stmt_scanstatus_v2": ([c_vp, c_i, c_i, c_i, c_vp], c_i),
         "sqlite3_db_status": ([c_vp, c_i, c_pi, c_pi, c_i], c_i),
         "sqlite3_libversion": ([], c_cp),
+        "ccu_reset_counters": ([], None),
+        "ccu_get_btree_reads": ([], ctypes.c_longlong),
+        "ccu_get_trigger_reads": ([], ctypes.c_longlong),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
@@ -224,7 +351,16 @@ def _load_scanstat_lib(work_dir: Path, sqlite_c: Path | None = None) -> ctypes.C
     return lib
 
 
-UPDATE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64)
+PREUPDATE_CB = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_int64,
+    ctypes.c_int64,
+)
 AUTH_CB = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p
 )
@@ -255,7 +391,7 @@ class _ScanstatCursor:
 
 
 class _ScanstatConn:
-    """Drop-in sqlite3.Connection wrapper backed by SQLITE_ENABLE_STMT_SCANSTATUS."""
+    """Drop-in sqlite3.Connection wrapper backed by scanstatus + preupdate_hook + trigger/btree counters."""
 
     def __init__(
         self,
@@ -280,16 +416,25 @@ class _ScanstatConn:
         lib.sqlite3_busy_timeout(self._db, max(0, int(timeout * 1000)))
         self._step_writes: list[tuple[int, str]] = []
         self._prep_reads: set[str] = set()
-        self._update_cb = UPDATE_CB(self._on_update)
+        self._pre_cb = PREUPDATE_CB(self._on_preupdate)
         self._auth_cb = AUTH_CB(self._on_auth)
-        lib.sqlite3_update_hook.argtypes = [ctypes.c_void_p, UPDATE_CB, ctypes.c_void_p]
-        lib.sqlite3_update_hook.restype = ctypes.c_void_p
+        lib.sqlite3_preupdate_hook.argtypes = [ctypes.c_void_p, PREUPDATE_CB, ctypes.c_void_p]
+        lib.sqlite3_preupdate_hook.restype = ctypes.c_void_p
         lib.sqlite3_set_authorizer.argtypes = [ctypes.c_void_p, AUTH_CB, ctypes.c_void_p]
         lib.sqlite3_set_authorizer.restype = ctypes.c_int
-        lib.sqlite3_update_hook(self._db, self._update_cb, None)
+        lib.sqlite3_preupdate_hook(self._db, self._pre_cb, None)
         lib.sqlite3_set_authorizer(self._db, self._auth_cb, None)
 
-    def _on_update(self, _u: Any, op: int, _db: bytes | None, tbl: bytes | None, _rid: int) -> None:
+    def _on_preupdate(
+        self,
+        _u: Any,
+        _db: Any,
+        op: int,
+        _db_name: bytes | None,
+        tbl: bytes | None,
+        _r1: int,
+        _r2: int,
+    ) -> None:
         self._step_writes.append((op, tbl.decode("utf-8", "replace") if tbl else ""))
 
     def _on_auth(
@@ -406,6 +551,7 @@ class _ScanstatConn:
         miss0 = self._db_status(SQLITE_DBSTATUS_CACHE_MISS) if counts is not None else 0
         chg0 = int(lib.sqlite3_total_changes64(self._db))
         self._step_writes.clear()
+        lib.ccu_reset_counters()
         try:
             for params in param_sets:
                 if params:
@@ -421,6 +567,8 @@ class _ScanstatConn:
                     lib.sqlite3_reset(stmt)
                     lib.sqlite3_clear_bindings(stmt)
             if counts is not None:
+                bt_reads = int(lib.ccu_get_btree_reads())
+                tr_reads = int(lib.ccu_get_trigger_reads())
                 counts.sql_calls += len(param_sets)
                 counts.result_rows += len(rows)
                 counts.pages_hit += self._db_status(SQLITE_DBSTATUS_CACHE_HIT) - hit0
@@ -433,7 +581,9 @@ class _ScanstatConn:
                 counts.sorts += sorts
                 counts.autoindex_rows += aidx
                 counts.vm_steps += vm
-                # Scanstatus loops (actual rows visited inside SQLite).
+                counts.btree_reads += bt_reads
+                counts.trigger_reads += tr_reads
+                # Scanstatus loops (actual rows visited in top-level SQLite loops).
                 real_loops, stmt_visits, idx = 0, 0, 0
                 while True:
                     nv = ctypes.c_int64()
@@ -455,8 +605,9 @@ class _ScanstatConn:
                                 {"nvisit": nv.value, "explain": expl, "sql": " ".join(sql.split())[:140]}
                             )
                     idx += 1
-                counts.rows_read += stmt_visits
-                # Update hook writes (explicit + implicit FTS5 shadow tables).
+                counts.scanstat_rows_read += stmt_visits
+                counts.rows_read += stmt_visits + tr_reads
+                # Preupdate hook writes (regular, WITHOUT ROWID, INSERT OR REPLACE delete+insert, FTS5 shadow tables).
                 hook_writes = list(self._step_writes)
                 for op, tbl in hook_writes:
                     counts.rows_written += 1
@@ -476,20 +627,33 @@ class _ScanstatConn:
                         counts.implicit_writes += 1
                 if aidx > 0:
                     counts.implicit_writes += aidx
-                # Fail-closed uncounted guards.
+                # Fail-closed uncounted guards across BOTH reads (all statements!) and writes.
                 delta_chg = int(lib.sqlite3_total_changes64(self._db)) - chg0
-                if ro and read_tables and vm > 0 and real_loops == 0:
-                    counts.uncounted_reads.append(
-                        {
-                            "sql": " ".join(sql.split())[:180],
-                            "tables": read_tables,
-                            "vm_steps": vm,
-                            "result_rows": len(rows),
-                        }
-                    )
+                if read_tables and vm > 0:
+                    if ro and real_loops == 0:
+                        counts.uncounted_reads.append(
+                            {
+                                "sql": " ".join(sql.split())[:180],
+                                "tables": read_tables,
+                                "vm_steps": vm,
+                                "result_rows": len(rows),
+                                "why": "read-only table access without scanstatus loop",
+                            }
+                        )
+                    elif not ro and real_loops == 0 and tr_reads == 0 and bt_reads == 0:
+                        counts.uncounted_reads.append(
+                            {
+                                "sql": " ".join(sql.split())[:180],
+                                "tables": read_tables,
+                                "vm_steps": vm,
+                                "result_rows": len(rows),
+                                "why": "DML table read without scanstatus, trigger, or btree read count",
+                            }
+                        )
                 if not ro and delta_chg > 0 and not hook_writes:
                     counts.uncounted_writes.append({"sql": " ".join(sql.split())[:180], "changes": delta_chg})
         finally:
+            lib.ccu_reset_counters()
             lib.sqlite3_finalize(stmt)
         return _ScanstatCursor(rows, -1 if ro else total_rowcount, desc)
 
@@ -574,33 +738,57 @@ class CounterHarness:
 
 
 def verify_counter_self_test(harness: CounterHarness) -> dict[str, Any]:
-    """Fail early if scanstatus or update_hook does not count internal SQLite reads/writes accurately."""
+    """Verify scanstatus, trigger reads, WITHOUT ROWID + REPLACE writes, FTS5 shadow writes, and uncounted guard."""
     with harness.patched():
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
             opts = {r[0] for r in db.execute("pragma compile_options")}
-            if "ENABLE_STMT_SCANSTATUS" not in opts:
-                raise RuntimeError("libsqlite3_scanstat missing ENABLE_STMT_SCANSTATUS")
+            for need in ("ENABLE_STMT_SCANSTATUS", "ENABLE_PREUPDATE_HOOK", "ENABLE_FTS5"):
+                if need not in opts:
+                    raise RuntimeError(f"libsqlite3_scanstat missing {need}")
             db.execute("create table t(id integer primary key, k text, v text)")
             db.execute("create index t_k on t(k)")
-            db.execute("create virtual table s using fts5(data, tokenize='trigram')")
+            db.execute("create table s(drive text, id text, data text, primary key(drive, id))")
+            db.execute("create index s_id on s(id)")
+            db.execute(
+                "create trigger one_drive before insert on s "
+                "when exists (select 1 from s where id = new.id and drive != new.drive) "
+                "begin select raise(abort, 'dup'); end"
+            )
+            db.execute("create table wr(drive text, k text, v int, primary key(drive, k)) without rowid")
+            db.execute("create virtual table fts using fts5(drive, data, content='', tokenize='trigram')")
             db.executemany("insert into t values(?,?,?)", [(i, f"k{i % 5}", f"v{i}") for i in range(1, 201)])
             with harness.measure() as m_idx:
                 got = db.execute("select count(*) from t where k = 'k1'").fetchone()[0]
             with harness.measure() as m_full:
                 got_f = db.execute("select count(*) from t where v like '%9'").fetchone()[0]
+            with harness.measure() as m_trig:
+                db.execute("insert into s values('d1', 'a1', '{}')")
+            with harness.measure() as m_rep:
+                db.execute("insert or replace into s values('d1', 'a1', '{\"x\":1}')")
+            with harness.measure() as m_wr_ins:
+                db.execute("insert into wr values('d1', 'k1', 1)")
+            with harness.measure() as m_wr_rep:
+                db.execute("insert or replace into wr values('d1', 'k1', 2)")
             with harness.measure() as m_fts:
-                db.execute("insert into s(rowid, data) values(1, 'hello progress world')")
+                db.execute("insert into fts(rowid, drive, data) values(1, 'd1', 'hello progress world')")
             with harness.measure() as m_unc:
                 _ = db.execute("select count(*) from t").fetchone()[0]
     assert got == 40 and m_idx.rows_read == 40 and not m_idx.uncounted_reads, m_idx
     assert got_f == 20 and m_full.rows_read == 200 and m_full.fullscan_steps >= 199, m_full
-    assert m_fts.rows_written >= 2 and m_fts.implicit_writes >= 2 and not m_fts.uncounted_writes, m_fts
+    assert m_trig.trigger_reads >= 1 and m_trig.rows_read == m_trig.trigger_reads and m_trig.rows_written == 1, m_trig
+    assert m_rep.trigger_reads >= 1 and m_rep.deletes == 1 and m_rep.inserts == 1 and m_rep.rows_written == 2, m_rep
+    assert m_wr_ins.rows_written == 1 and m_wr_ins.inserts == 1 and m_wr_ins.btree_reads >= 1, m_wr_ins
+    assert m_wr_rep.rows_written == 2 and m_wr_rep.deletes == 1 and m_wr_rep.inserts == 1, m_wr_rep
+    assert m_fts.rows_written >= 6 and "fts_idx" in m_fts.writes_by_table and not m_fts.uncounted_writes, m_fts
     assert len(m_unc.uncounted_reads) == 1, f"expected fail-closed uncounted guard on bare count(*): {m_unc}"
     return {
         "sqlite_version": harness.lib.sqlite3_libversion().decode(),
         "indexed_count_rows_read": m_idx.rows_read,
         "fullscan_rows_read": m_full.rows_read,
-        "fts_implicit_writes": m_fts.implicit_writes,
+        "trigger_insert_reads": m_trig.trigger_reads,
+        "replace_writes": m_rep.rows_written,
+        "without_rowid_replace_writes": m_wr_rep.rows_written,
+        "fts_shadow_writes": m_fts.rows_written,
         "uncounted_guard_verified": True,
     }
 
@@ -629,8 +817,8 @@ def preflight(work_dir: Path, scales: Sequence[float]) -> dict[str, Any]:
         "cpus": os.cpu_count() or 1,
         "disk_free_gb": round(disk.free / 1e9, 2),
         "disk_total_gb": round(disk.total / 1e9, 2),
-        "mem_total_gb": round(mem.get("MemTotal", 0) / (1024 ** 3), 2),
-        "mem_avail_gb": round(mem.get("MemAvailable", 0) / (1024 ** 3), 2),
+        "mem_total_gb": round(mem.get("MemTotal", 0) / (1024**3), 2),
+        "mem_avail_gb": round(mem.get("MemAvailable", 0) / (1024**3), 2),
         "gcc": gcc,
     }
 
@@ -643,10 +831,26 @@ def _load_perf_module(candidate_dir: Path) -> Any:
     return mod
 
 
-def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
-    """Add identical canonical target items on hot_drive + scale-dependent hot-drive history growth."""
+def _write_synthetic_stream(stream_path: Path) -> None:
+    lines = [
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "step 1: inspect"}]}}),
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "step 2: verify"}]}}),
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "step 3: finish"}]}}),
+    ]
+    stream_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _augment_fixture(
+    db_path: Path,
+    *,
+    hot_growth_units: int,
+    other_growth_units: int,
+    stream_path: Path,
+) -> dict[str, Any]:
+    """Seed canonical active working set on hot_drive + deterministic historical growth on hot and unrelated drives."""
     import cc_unichat  # noqa: F401
-    from cc_unichat import changes, intake, log as log_mod, pages
+    from cc_unichat import changes, intake, pages
+    from cc_unichat import log as log_mod
     from cc_unichat.model import OWNER, Ask, Decision, Lane, Post, Run, Task
 
     store = log_mod.DriveLog(db_path)
@@ -663,28 +867,26 @@ def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
         lane = next(ln for ln in state.of(Lane) if ln.stopped is None)
         root_ask = next(a for a in state.of(Ask) if a.id == hot_drive or a.lane == lane.id)
 
-        # Anchor measurement clock 3 days AFTER background fixture events so all background runs are strictly
-        # older than today's spend window, making active working set + today window bit-identical at 1x and 10x.
         max_at = float(store.db.execute("select coalesce(max(at), 1700000000.0) from events").fetchone()[0])
         min_at = float(store.db.execute("select coalesce(min(at), 1700000000.0) from events").fetchone()[0])
         now_ts = max_at + 3 * 86400.0
         old_base = min_at - 5 * 86400.0
 
-        # 1. Grow hot_drive's OWN historical events, closed subjects, and FTS5 rows proportionally to (scale - 1).
-        extra_units = max(0, round(scale) - 1)
-        hot_extra_events = extra_units * HOT_GROWTH_EVENTS_PER_UNIT
-        hot_extra_subjects = extra_units * HOT_GROWTH_SUBJECTS_PER_UNIT
         cur_max_seq = int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
-        if hot_extra_events or hot_extra_subjects:
+
+        def _append_closed_history(drv: str, ln_id: str, n_ev: int, n_sub: int, prefix: str) -> None:
+            nonlocal cur_max_seq
+            if not n_ev and not n_sub:
+                return
             store.db.execute("begin immediate")
             with store.db:
-                ev_rows = []
-                fts_rows = []
-                for i in range(1, hot_extra_events + 1):
+                ev_rows: list[tuple[Any, ...]] = []
+                fts_rows: list[tuple[Any, ...]] = []
+                for i in range(1, n_ev + 1):
                     seq_n = cur_max_seq + i
-                    data_s = f'{{"progress":"background hot history step {i}"}}'
-                    ev_rows.append((seq_n, hot_drive, old_base + i * 0.01, "run.alive", f"run-bg-{i}", data_s))
-                    fts_rows.append((seq_n, f"\x1f{hot_drive}\x1f", data_s))
+                    data_s = f'{{"progress":"background {prefix} history step {i}"}}'
+                    ev_rows.append((seq_n, drv, old_base + i * 0.01, "run.alive", f"run-{prefix}-{i}", data_s))
+                    fts_rows.append((seq_n, f"\x1f{drv}\x1f", data_s))
                     if len(ev_rows) >= 25_000:
                         store.db.executemany("insert into events values(?,?,?,?,?,?)", ev_rows)
                         store.db.executemany("insert into search(rowid, drive, data) values(?,?,?)", fts_rows)
@@ -693,46 +895,66 @@ def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
                 if ev_rows:
                     store.db.executemany("insert into events values(?,?,?,?,?,?)", ev_rows)
                     store.db.executemany("insert into search(rowid, drive, data) values(?,?,?)", fts_rows)
-                cur_max_seq += hot_extra_events
+                cur_max_seq += n_ev
 
-                sub_rows = []
-                for j in range(1, hot_extra_subjects + 1):
+                sub_rows: list[tuple[Any, ...]] = []
+                for j in range(1, n_sub + 1):
                     r_bg = Run(
-                        id=f"run-hotbg-{j}",
+                        id=f"run-{prefix}-{drv}-{j}",
                         wait=None,
                         role="builder",
-                        about=f"task-hotbg-{j}",
-                        lane=lane.id,
+                        about=f"task-{prefix}-{drv}-{j}",
+                        lane=ln_id,
                         outcome="ok",
-                        dollars=0.05,
+                        dollars=0.0,
                         started=old_base + j,
                         finished=old_base + j + 10.0,
                     )
                     sid, skind, sdata = log_mod.row(r_bg)
-                    sub_rows.append((hot_drive, sid, skind, sdata))
+                    sub_rows.append((drv, sid, skind, sdata))
                     if len(sub_rows) >= 10_000:
                         store.db.executemany(log_mod.DRIVE_SUB, sub_rows)
                         sub_rows.clear()
                 if sub_rows:
                     store.db.executemany(log_mod.DRIVE_SUB, sub_rows)
-                store.db.execute(log_mod.DRIVE_META, (hot_drive, "seq", json.dumps(cur_max_seq)))
+                store.db.execute(log_mod.DRIVE_META, (drv, "seq", json.dumps(cur_max_seq)))
 
-        # Seed identical today finished runs + recent moments on hot_drive at both 1x and 10x.
+        if hot_growth_units > 0:
+            _append_closed_history(
+                hot_drive,
+                lane.id,
+                hot_growth_units * HOT_GROWTH_EVENTS_PER_UNIT,
+                hot_growth_units * HOT_GROWTH_SUBJECTS_PER_UNIT,
+                "hotbg",
+            )
+        if other_growth_units > 0:
+            for other_drv in drives[1:]:
+                ost = store.load(other_drv)
+                oln = next((ln for ln in ost.of(Lane) if ln.stopped is None), None)
+                oln_id = oln.id if oln else f"lane-{other_drv}"
+                _append_closed_history(
+                    other_drv,
+                    oln_id,
+                    other_growth_units * OTHER_DRIVE_EVENTS_PER_UNIT,
+                    other_growth_units * OTHER_DRIVE_SUBJECTS_PER_UNIT,
+                    "othbg",
+                )
+
         state = store.load(hot_drive)
         base_seq = max(state.seq, int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]))
         today_runs = [
             Run(
-                id=f"run-today-{k}",
+                id=f"run-today-{k:02d}",
                 wait=None,
                 role="builder",
-                about=f"task-today-{k}",
+                about=f"task-today-{k:02d}",
                 lane=lane.id,
                 outcome="ok",
                 dollars=0.50,
-                started=now_ts - 600.0 + k * 20.0,
-                finished=now_ts - 590.0 + k * 20.0,
+                started=now_ts - 900.0 + k * 20.0,
+                finished=now_ts - 890.0 + k * 20.0,
             )
-            for k in range(1, 6)
+            for k in range(1, 26)
         ]
         head1 = "1111111122222222333333334444444455555555"
         pr_id = "acme/target#77"
@@ -779,6 +1001,7 @@ def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
                 about="task-target-run",
                 lane=lane.id,
                 started=now_ts - 60.0,
+                stream=str(stream_path),
             ),
             Decision(id=dec1_id, wait=OWNER, ask=root_ask.id, lane=lane.id, doc=doc1),
             Post(
@@ -853,7 +1076,6 @@ def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
             intake.Follower(id="cci:github", wait=None, attempt=1, cursor=100, **f_kw),
             intake.Follower(id="cci:trunk", wait=None, attempt=1, cursor=100, **f_kw),
         ]
-        # Keep only the 2 target open decisions on hot_drive so open-set size is IDENTICAL at 1x and 10x.
         trimmed = state
         for d in list(state.of(Decision)):
             if d.open and d.id not in (dec1_id, dec2_id, app_id):
@@ -863,7 +1085,7 @@ def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
         with store.db:
             store.persist(hot_drive, state, updated, {})
         store.db.execute("pragma wal_checkpoint(truncate)")
-        totals = {
+        return {
             "drives": len(drives),
             "total_events": int(store.db.execute("select count(*) from events").fetchone()[0]),
             "total_subjects": int(store.db.execute("select count(*) from subjects").fetchone()[0]),
@@ -885,7 +1107,6 @@ def _augment_fixture(db_path: Path, scale: float) -> dict[str, Any]:
             "position": base_seq,
             "now_ts": now_ts,
         }
-        return totals
     finally:
         store.db.close()
 
@@ -898,12 +1119,65 @@ def _parse_http_reply(raw: bytes) -> tuple[int, dict[str, str], bytes]:
     return code, hdrs, body
 
 
-async def _measure_scale(
+class _MemWriter:
+    def __init__(
+        self,
+        *,
+        peer: tuple[str, int] = ("127.0.0.1", 55555),
+        close_reader: asyncio.StreamReader | None = None,
+    ) -> None:
+        self.buf = bytearray()
+        self._peer = peer
+        self._close_reader = close_reader
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        return self._peer if name == "peername" else default
+
+    def write(self, data: bytes) -> None:
+        self.buf.extend(data)
+
+    async def drain(self) -> None:
+        if self._close_reader is not None:
+            self._close_reader.feed_eof()
+
+    def close(self) -> None:
+        return None
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+def _norm_detail(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": payload["id"],
+        "decisions": [
+            {
+                "id": d["id"],
+                "title": d.get("title"),
+                "options": [o["label"] for o in d.get("options", [])],
+                "has_page_url": bool(d.get("page_content_url")),
+            }
+            for d in payload["decisions"]
+        ],
+        "approvals": [{"approval": a["approval"], "head": a.get("head")} for a in payload["approvals"]],
+        "running": [r["id"] for r in payload["running"]],
+        "history_len": len(payload["history"]),
+        "history_more_present": payload.get("history_more") is not None,
+    }
+
+
+def _norm_drive_summary(item: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    out.pop("position", None)
+    return out
+
+
+async def _measure_fixture(
     harness: CounterHarness,
     base_db: Path,
     meta_info: Mapping[str, Any],
     work_dir: Path,
-    scale: float,
+    tag: str,
     *,
     now_ts: float,
 ) -> dict[str, Any]:
@@ -924,31 +1198,28 @@ async def _measure_scale(
     pr_id, app_id, head1 = meta_info["pr_id"], meta_info["app_id"], meta_info["head"]
     changes.REPOS["acme/target"] = changes.Repo("acme/target", {"follow": ["github", "trunk"], "context": "ctx"})
 
-    # Prepare one clean copy for all READS (read-only operations do not mutate DB).
-    read_db = work_dir / f"run-{scale:g}x-reads.db"
+    read_db = work_dir / f"run-{tag}-reads.db"
     for ext in ("", "-wal", "-shm"):
         Path(f"{read_db}{ext}").unlink(missing_ok=True)
     shutil.copy2(base_db, read_db)
 
     results: dict[str, dict[str, Any]] = {}
 
-    def record_op(name: str, category: str, complexity: str, counts: OpCounts, output_sig: Any) -> None:
+    def record_op(name: str, category: str, counts: OpCounts, output_sig: Any) -> None:
         results[name] = {
             "category": category,
-            "complexity": complexity,
             "counts": counts.to_dict(),
             "output_sig": output_sig,
         }
 
     with harness.patched():
-        # --- PART A: DASHBOARD / PAGE READS ---
+        # --- PART A: ALL 12 DASHBOARD / PAGE READS (ZERO SILENT SKIPS) ---
         st_r = log_mod.DriveLog(read_db)
         dr_r = Drives(st_r, execs, now=lambda: now_ts)
         for d in dr_r.daemons.values():
             d.ready = True
         ch_r = web.Web(dr_r)
         try:
-            # Prime exact immutable page URL and decision option/revision without counting setup.
             _, _, det_bytes = _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}", {}))
             det_init = json.loads(det_bytes)
             dec1_row = next(d for d in det_init["decisions"] if d["id"] == dec1_id)
@@ -957,46 +1228,31 @@ async def _measure_scale(
             dec1_rev = dec1_row["revision"]
             pos0 = det_init["position"]
 
-            def run_read(name: str, complexity: str, fn: Callable[[], Any], sig_fn: Callable[[Any], Any]) -> None:
+            def run_read(name: str, fn: Callable[[], Any], sig_fn: Callable[[Any], Any]) -> None:
                 with harness.measure() as m:
                     out = fn()
-                record_op(name, "page", complexity, m, sig_fn(out))
+                record_op(name, "page", m, sig_fn(out))
 
             run_read(
-                "page:drives_list", "O(drives)",
+                "page:drives_list",
                 lambda: _parse_http_reply(ch_r.drives_api("/api/drives", {})),
                 lambda r: {
                     "code": r[0],
-                    "n_drives": len(json.loads(r[2])["drives"]),
-                    "hot": next(x for x in json.loads(r[2])["drives"] if x["id"] == hot),
+                    "drives": [_norm_drive_summary(x) for x in json.loads(r[2])["drives"]],
                 },
             )
             run_read(
-                "page:drive_detail", "O(1)",
+                "page:drive_detail",
                 lambda: _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}", {})),
-                lambda r: {
-                    "code": r[0],
-                    "decs": [d["id"] for d in json.loads(r[2])["decisions"]],
-                    "apps": [a["approval"] for a in json.loads(r[2])["approvals"]],
-                    "running": [x["id"] for x in json.loads(r[2])["running"]],
-                    "hist_len": len(json.loads(r[2])["history"]),
-                },
+                lambda r: {"code": r[0], "detail": _norm_detail(json.loads(r[2]))},
             )
-            # Check deferred detail (if supported on candidate)
-            if "defer_hdr" in web.Web.drives_api.__code__.co_varnames:
-                run_read(
-                    "page:drive_detail_deferred", "O(1)",
-                    lambda: _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}", {}, "", "history")),
-                    lambda r: {
-                        "code": r[0],
-                        "decs": [d["id"] for d in json.loads(r[2])["decisions"]],
-                        "hist_len": len(json.loads(r[2])["history"]),
-                        "has_more": json.loads(r[2])["history_more"] is not None,
-                    },
-                )
+            run_read(
+                "page:drive_detail_deferred",
+                lambda: _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}", {}, "", "history")),
+                lambda r: {"code": r[0], "detail": _norm_detail(json.loads(r[2]))},
+            )
             run_read(
                 "page:approval_detail",
-                "O(1)",
                 lambda: _parse_http_reply(
                     ch_r.drives_api(
                         f"/api/drives/{quote(hot, safe='')}/lanes/{quote(lane, safe='')}/approval", {"id": [app_id]}
@@ -1007,70 +1263,86 @@ async def _measure_scale(
                     "id": json.loads(r[2])["id"],
                     "head": json.loads(r[2])["head"],
                     "actions": json.loads(r[2])["actions"],
+                    "writable": json.loads(r[2]).get("writable"),
                 },
             )
             run_read(
                 "page:decision_page_immutable",
-                "O(1)",
                 lambda: _parse_http_reply(ch_r.drives_api(imm_url, {})),
                 lambda r: {
                     "code": r[0],
-                    "blocks": len(json.loads(r[2])["page_blocks"]),
+                    "blocks": json.loads(r[2])["page_blocks"],
                     "story": json.loads(r[2]).get("story"),
                 },
             )
             run_read(
                 "page:decision_page_deferred",
-                "O(1)",
                 lambda: _parse_http_reply(
                     ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}/pages/page-{dec2_id}", {})
                 ),
                 lambda r: {
                     "code": r[0],
-                    "has_blocks": r[0] == 200 and len(json.loads(r[2]).get("page_blocks", [])) > 0,
+                    "blocks": json.loads(r[2])["page_blocks"] if r[0] == 200 else None,
+                    "page_url": json.loads(r[2]).get("page_url") if r[0] == 200 else None,
                 },
             )
             run_read(
-                "page:decision_page_html", "O(1)",
+                "page:decision_page_html",
                 lambda: _parse_http_reply(ch_r.page_html_api(f"/api/pages/page-{dec1_id}", hot)),
-                lambda r: {"code": r[0], "has_title": b"Target page 1" in r[2]},
+                lambda r: {"code": r[0], "has_title": b"Target page 1" in r[2], "body_len": len(r[2])},
             )
             run_read(
-                "page:history", "O(1)",
+                "page:history",
                 lambda: ch_r.page(drive=hot),
                 lambda r: {"n": len(r["history"]), "has_more": r["more"] is not None},
             )
             run_read(
-                "page:spend", "O(1)",
+                "page:spend",
                 lambda: _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}/spend", {})),
-                lambda r: {"code": r[0], "today_usd": round(float(json.loads(r[2]).get("usd", -1)), 2)},
+                lambda r: {
+                    "code": r[0],
+                    "today_usd": round(float(json.loads(r[2])["usd"]), 4),
+                    "all_time_usd": round(float(json.loads(r[2])["all_time_usd"]), 4),
+                },
             )
             run_read(
-                "page:runs", "O(1)",
+                "page:runs",
                 lambda: _parse_http_reply(ch_r.drives_api(f"/api/drives/{quote(hot, safe='')}/runs", {})),
-                lambda r: {"code": r[0], "n_runs": len(json.loads(r[2])["runs"])},
+                lambda r: {
+                    "code": r[0],
+                    "ids": [x["id"] for x in json.loads(r[2])["runs"]],
+                },
             )
-            if "notify" in web.Web.stream.__code__.co_varnames:
-                async def _probe_stream() -> dict[str, Any]:
-                    sr = asyncio.StreamReader()
 
-                    class _BufWriter:
-                        def __init__(self) -> None:
-                            self.buf = bytearray()
-                        def write(self, b: bytes) -> None:
-                            self.buf.extend(b)
-                        async def drain(self) -> None:
-                            sr.feed_eof()
-                        def close(self) -> None:
-                            pass
+            async def _probe_run_steps() -> dict[str, Any]:
+                sr = asyncio.StreamReader()
+                req = (
+                    f"GET /api/run/run-target-1/steps?drive={quote(hot, safe='')} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"X-CCU-Token: {ch_r.token}\r\n\r\n"
+                )
+                sr.feed_data(req.encode("latin-1"))
+                sr.feed_eof()
+                mw = _MemWriter()
+                await ch_r.handle(sr, mw, local=True)  # type: ignore[arg-type]
+                code, _, body = _parse_http_reply(bytes(mw.buf))
+                parsed = json.loads(body) if code == 200 else None
+                return {"code": code, "steps": parsed.get("steps") if isinstance(parsed, Mapping) else None}
 
-                    bw = _BufWriter()
-                    await ch_r.stream(sr, bw, 0, hot, notify=True, since=pos0)  # type: ignore[arg-type]
-                    return {"status": bw.buf.split(b"\r\n", 1)[0].decode("latin-1")}
+            with harness.measure() as m_steps:
+                steps_sig = await _probe_run_steps()
+            record_op("page:run_steps", "page", m_steps, steps_sig)
 
-                with harness.measure() as m_st:
-                    st_sig = await _probe_stream()
-                record_op("page:stream_notify", "page", "O(1)", m_st, st_sig)
+            async def _probe_stream() -> dict[str, Any]:
+                sr = asyncio.StreamReader()
+                mw = _MemWriter(close_reader=sr)
+                await ch_r.stream(sr, mw, 0, hot, notify=True, since=pos0)  # type: ignore[arg-type]
+                first_line = bytes(mw.buf).split(b"\r\n", 1)[0].decode("latin-1")
+                return {"code": int(first_line.split(" ", 2)[1]), "status": first_line}
+
+            with harness.measure() as m_st:
+                st_sig = await _probe_stream()
+            record_op("page:stream_notify", "page", m_st, st_sig)
         finally:
             await ch_r.close()
             for d in dr_r.daemons.values():
@@ -1078,9 +1350,9 @@ async def _measure_scale(
                     d.timer.cancel()
             st_r.db.close()
 
-        # --- PART B: PER-EVENT WRITE OPERATIONS (each on a fresh working copy so ops never interfere!) ---
+        # --- PART B: ALL 11 PER-EVENT WRITES (EACH ON FRESH COPY, HOLD ONLY, FULL EFFECT VERIFICATION) ---
         async def run_write(name: str, fn: Callable[[Any, Any, Any], Any]) -> None:
-            wdb = work_dir / f"run-{scale:g}x-{name.replace(':', '_').replace('.', '_')}.db"
+            wdb = work_dir / f"run-{tag}-{name.replace(':', '_').replace('.', '_')}.db"
             for ext in ("", "-wal", "-shm"):
                 Path(f"{wdb}{ext}").unlink(missing_ok=True)
             shutil.copy2(base_db, wdb)
@@ -1093,7 +1365,7 @@ async def _measure_scale(
             try:
                 with harness.measure() as m:
                     sig = await fn(dm, ch_w, st_w)
-                record_op(name, "event", "O(1)", m, sig)
+                record_op(name, "event", m, sig)
             finally:
                 for d in dr_w.daemons.values():
                     for t in list(d.running):
@@ -1106,16 +1378,28 @@ async def _measure_scale(
                     Path(f"{wdb}{ext}").unlink(missing_ok=True)
 
         async def ev_task(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             st = dm.submit("task", root_ask, {"brief": "synthetic target work", "role": "builder"})
-            return {"open_tasks": sum(1 for t in st.of(cc_unichat.model.Task) if t.open)}
+            return {
+                "seq_delta": st.seq - before_seq,
+                "open_tasks": sum(1 for t in st.of(cc_unichat.model.Task) if t.open),
+            }
 
         async def ev_alive(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             st = dm.submit("run.alive", "run-target-1", {"progress": "step 1"})
-            return {"run_open": st["run-target-1"].open}
+            return {"seq_delta": st.seq - before_seq, "run_open": st["run-target-1"].open}
 
         async def ev_ended(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             st = dm.submit("run.ended", "run-target-1", {"outcome": "ok", "dollars": 0.25})
-            return {"run_open": st["run-target-1"].open, "outcome": st["run-target-1"].outcome}
+            r = st["run-target-1"]
+            return {
+                "seq_delta": st.seq - before_seq,
+                "run_open": r.open,
+                "outcome": r.outcome,
+                "dollars": r.dollars,
+            }
 
         async def ev_answer(dm: Any, ch: Any, _st: Any) -> dict[str, Any]:
             payload = {
@@ -1127,26 +1411,46 @@ async def _measure_scale(
             }
             code, raw = await ch.answer_api(json.dumps(payload).encode(), True)
             p = json.loads(_parse_http_reply(raw)[2])
-            return {"code": code, "saved": p.get("saved"), "option_id": p.get("option_id"), "label": p.get("label")}
+            dec = dm.state[dec1_id]
+            return {
+                "code": code,
+                "saved": p.get("saved"),
+                "option_id": p.get("option_id"),
+                "label": p.get("label"),
+                "dec_open": dec.open,
+                "dec_answer": dec.answer,
+            }
 
         async def ev_approval_hold(dm: Any, ch: Any, _st: Any) -> dict[str, Any]:
-            action = "hold" if hasattr(web, "APPROVAL_ACTIONS") and "hold" in web.APPROVAL_ACTIONS else "approve"
-            body = json.dumps({"action": action, "head": head1, "request_id": "row-app-1"}).encode()
+            # Hold ONLY — zero fallback to "approve".
+            body = json.dumps({"action": "hold", "head": head1, "request_id": "row-hold-1"}).encode()
             code, raw = await ch.approve_api(hot, lane, app_id, body, True)
             p = json.loads(_parse_http_reply(raw)[2])
-            return {"code": code, "action": p.get("action"), "ok": bool(p.get("held") or p.get("approved"))}
+            app_obj = dm.state[app_id]
+            pr_obj = dm.state[pr_id]
+            return {
+                "code": code,
+                "action": p.get("action"),
+                "held": p.get("held"),
+                "app_answer": app_obj.answer,
+                "app_open": app_obj.open,
+                "pr_status": pr_obj.status,
+            }
 
         async def ev_question(dm: Any, ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             req = {"drive": hot, "action": "question", "value": "Synthetic question", "request_id": "row-q-1"}
             code, raw = await ch.act(req, True, dm)
             p = json.loads(_parse_http_reply(raw)[2])
-            return {"code": code, "request_id": p.get("request_id")}
+            return {"code": code, "request_id": p.get("request_id"), "seq_delta": dm.state.seq - before_seq}
 
         async def ev_problem(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             dm.submit("problem", "problem", {"words": "synthetic probe", "run": "run-target-1"})
-            return {"pending_tells": len(dm.log.pending("operator.tell"))}
+            return {"seq_delta": dm.state.seq - before_seq, "pending_tells": len(dm.log.pending("operator.tell"))}
 
         async def ev_cci_mail(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             rec = {
                 "drive": own_mail,
                 "seq": 101,
@@ -1156,9 +1460,10 @@ async def _measure_scale(
                 "to": [f"{lane}@{own_mail}"],
             }
             cci.take(dm, rec)
-            return {"cursor": dm.state[f"cci:{own_mail}"].cursor}
+            return {"seq_delta": dm.state.seq - before_seq, "cursor": dm.state[f"cci:{own_mail}"].cursor}
 
         async def ev_mail_batch(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
+            before_seq = dm.state.seq
             rec = {
                 "id": "gh-target-merge",
                 "drive": "github",
@@ -1172,7 +1477,11 @@ async def _measure_scale(
                 },
             }
             cci.take(dm, rec)
-            return {"pr_status": dm.state[pr_id].status, "gh_cursor": dm.state["cci:github"].cursor}
+            return {
+                "seq_delta": dm.state.seq - before_seq,
+                "pr_status": dm.state[pr_id].status,
+                "gh_cursor": dm.state["cci:github"].cursor,
+            }
 
         async def ev_gh_unrel(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
             before_seq = dm.state.seq
@@ -1217,61 +1526,68 @@ async def _measure_scale(
     return results
 
 
-def compare_scales(
-    scale_a: float,
+def _check_expected_effect(op: str, sig: Mapping[str, Any]) -> bool:
+    if "code" in sig and sig["code"] != 200:
+        return False
+    if op == "event:approval.hold":
+        return sig.get("action") == "hold" and sig.get("held") is True and sig.get("pr_status") == "open"
+    if op == "event:answer.save":
+        return sig.get("saved") is True and sig.get("dec_open") is False
+    if op == "event:mail.batch":
+        return sig.get("pr_status") == "merged" and sig.get("seq_delta", 0) >= 2
+    if op in ("event:github.unrelated", "event:trunk.unrelated"):
+        return sig.get("seq_delta") == 0
+    if op == "page:run_steps":
+        return isinstance(sig.get("steps"), list) and len(sig["steps"]) == 3
+    return True
+
+
+def compare_strict(
     res_a: Mapping[str, Any],
-    meta_a: Mapping[str, Any],
-    scale_b: float,
     res_b: Mapping[str, Any],
-    meta_b: Mapping[str, Any],
+    *,
+    ops: Sequence[str],
+    allow_all_time_spend_diff: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    """Strict absolute equality gate (== on rows_read, rows_written, btree_reads, trigger_reads, breakdown, output)."""
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
-    all_ops = sorted(set(res_a) | set(res_b))
-    for op in all_ops:
+    for op in ops:
         if op not in res_a or op not in res_b:
-            failures.append(f"{op}: missing at one scale")
+            failures.append(f"{op}: MISSING")
             continue
         ra, rb = res_a[op], res_b[op]
         ca, cb = ra["counts"], rb["counts"]
-        complexity = ra["complexity"]
-        parity_ok = ra["output_sig"] == rb["output_sig"]
-        if op == "page:drives_list":
-            parity_ok = (
-                ra["output_sig"]["code"] == rb["output_sig"]["code"] == 200
-                and ra["output_sig"]["hot"] == rb["output_sig"]["hot"]
-                and ra["output_sig"]["n_drives"] == meta_a["drives"]
-                and rb["output_sig"]["n_drives"] == meta_b["drives"]
-            )
-        if isinstance(ra["output_sig"], Mapping) and "code" in ra["output_sig"]:
-            if ra["output_sig"]["code"] != 200 or rb["output_sig"]["code"] != 200:
-                parity_ok = False
+        sa, sb = ra["output_sig"], rb["output_sig"]
+        eff_ok = _check_expected_effect(op, sa) and _check_expected_effect(op, sb)
+        if allow_all_time_spend_diff and op == "page:spend":
+            cmp_a = {k: v for k, v in sa.items() if k != "all_time_usd"}
+            cmp_b = {k: v for k, v in sb.items() if k != "all_time_usd"}
+            parity_ok = cmp_a == cmp_b
+        else:
+            parity_ok = sa == sb
         uncounted = bool(
             ca["uncounted_reads"] or ca["uncounted_writes"] or cb["uncounted_reads"] or cb["uncounted_writes"]
         )
-        if complexity == "O(drives)":
-            r1 = ca["rows_read"] / max(1, meta_a["drives"])
-            r10 = cb["rows_read"] / max(1, meta_b["drives"])
-            read_grew = r10 > r1
-            write_grew = cb["rows_written"] > ca["rows_written"]
-            ratio = round(r10 / r1, 2) if r1 else (1.0 if r10 == 0 else float("inf"))
-        else:
-            read_grew = cb["rows_read"] > ca["rows_read"]
-            write_grew = cb["rows_written"] > ca["rows_written"]
-            ratio = (
-                round(cb["rows_read"] / ca["rows_read"], 2)
-                if ca["rows_read"]
-                else (1.0 if cb["rows_read"] == 0 else float("inf"))
-            )
         flags: list[str] = []
+        if not eff_ok:
+            flags.append("EFFECT_MISMATCH")
         if not parity_ok:
             flags.append("OUTPUT_MISMATCH")
         if uncounted:
             flags.append("UNCOUNTED")
-        if read_grew:
-            flags.append("READ_GREW")
-        if write_grew:
-            flags.append("WRITE_GREW")
+        if cb["rows_read"] != ca["rows_read"]:
+            flags.append("READ_DIFF")
+        if cb["rows_written"] != ca["rows_written"]:
+            flags.append("WRITE_DIFF")
+        if cb["trigger_reads"] != ca["trigger_reads"]:
+            flags.append("TRIGGER_READ_DIFF")
+        if cb["btree_reads"] != ca["btree_reads"]:
+            flags.append("BTREE_READ_DIFF")
+        bd_a = (ca["inserts"], ca["updates"], ca["deletes"], ca["explicit_writes"], ca["implicit_writes"])
+        bd_b = (cb["inserts"], cb["updates"], cb["deletes"], cb["explicit_writes"], cb["implicit_writes"])
+        if bd_b != bd_a:
+            flags.append("WRITE_BREAKDOWN_DIFF")
         if ca["fullscan_steps"] or cb["fullscan_steps"]:
             flags.append("FULLSCAN")
         if flags:
@@ -1280,20 +1596,20 @@ def compare_scales(
             {
                 "op": op,
                 "category": ra["category"],
-                "complexity": complexity,
                 "read_1x": ca["rows_read"],
                 "read_10x": cb["rows_read"],
-                "read_ratio": ratio,
+                "trig_1x": ca["trigger_reads"],
+                "trig_10x": cb["trigger_reads"],
+                "btree_1x": ca["btree_reads"],
+                "btree_10x": cb["btree_reads"],
                 "write_1x": ca["rows_written"],
                 "write_10x": cb["rows_written"],
-                "explicit_w_10x": cb["explicit_writes"],
-                "implicit_w_10x": cb["implicit_writes"],
+                "exp_imp_10x": f"{cb['explicit_writes']}/{cb['implicit_writes']}",
                 "fscan_10x": cb["fullscan_steps"],
                 "vm_1x": ca["vm_steps"],
                 "vm_10x": cb["vm_steps"],
                 "pages_1x": ca["pages_hit"] + ca["pages_miss"],
                 "pages_10x": cb["pages_hit"] + cb["pages_miss"],
-                "parity_ok": parity_ok,
                 "flags": flags,
                 "top_scans_10x": cb["top_scans"][:3],
             }
@@ -1301,35 +1617,116 @@ def compare_scales(
     return rows, failures
 
 
+def summarize_growing_drive_list(
+    res_1x: Mapping[str, Any], meta_1x: Mapping[str, Any], res_full: Mapping[str, Any], meta_full: Mapping[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """Report actual unnormalized totals for GET /api/drives when drive count grows (24 -> 240)."""
+    ra, rb = res_1x["page:drives_list"], res_full["page:drives_list"]
+    ca, cb = ra["counts"], rb["counts"]
+    sa, sb = ra["output_sig"], rb["output_sig"]
+    hot = meta_1x["hot_drive"]
+    hot_a = next(x for x in sa["drives"] if x["id"] == hot)
+    hot_b = next(x for x in sb["drives"] if x["id"] == hot)
+    flags: list[str] = []
+    if sa["code"] != 200 or sb["code"] != 200:
+        flags.append("HTTP_NON_200")
+    if len(sa["drives"]) != meta_1x["drives"] or len(sb["drives"]) != meta_full["drives"]:
+        flags.append("DRIVE_COUNT_MISMATCH")
+    if hot_a != hot_b:
+        flags.append("HOT_DRIVE_SUMMARY_MISMATCH")
+    if ca["uncounted_reads"] or ca["uncounted_writes"] or cb["uncounted_reads"] or cb["uncounted_writes"]:
+        flags.append("UNCOUNTED")
+    if ca["rows_written"] != 0 or cb["rows_written"] != 0:
+        flags.append("UNEXPECTED_WRITES")
+    if ca["fullscan_steps"] or cb["fullscan_steps"]:
+        flags.append("FULLSCAN")
+    out = {
+        "op": "page:drives_list (growing drive count, unnormalized actual totals)",
+        "drives_1x": len(sa["drives"]),
+        "drives_10x_full": len(sb["drives"]),
+        "rows_read_1x": ca["rows_read"],
+        "rows_read_10x_full": cb["rows_read"],
+        "btree_reads_1x": ca["btree_reads"],
+        "btree_reads_10x_full": cb["btree_reads"],
+        "rows_written_1x": ca["rows_written"],
+        "rows_written_10x_full": cb["rows_written"],
+        "fullscan_10x_full": cb["fullscan_steps"],
+        "pages_1x": ca["pages_hit"] + ca["pages_miss"],
+        "pages_10x_full": cb["pages_hit"] + cb["pages_miss"],
+        "hot_drive_summary_equal": hot_a == hot_b,
+        "flags": flags,
+    }
+    return out, [f"growing_drive_list: {', '.join(flags)}"] if flags else []
+
+
+def _format_table(title: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    hdr = (
+        "| Operation | Read 1x | Read 10x | Trig 1x->10x | BTree 1x->10x | "
+        "Write 1x | Write 10x (exp/imp) | Fullscan | Pages 1x->10x | Status |"
+    )
+    lines = [
+        f"## {title}",
+        hdr,
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in rows:
+        st = "PASS" if not r["flags"] else "FAIL: " + ",".join(r["flags"])
+        lines.append(
+            f"| `{r['op']}` | {r['read_1x']} | {r['read_10x']} | {r['trig_1x']}->{r['trig_10x']} | "
+            f"{r['btree_1x']}->{r['btree_10x']} | {r['write_1x']} | {r['write_10x']} ({r['exp_imp_10x']}) | "
+            f"{r['fscan_10x']} | {r['pages_1x']}->{r['pages_10x']} | {st} |"
+        )
+    lines.append("")
+    return lines
+
+
 def format_markdown(report: Mapping[str, Any]) -> str:
-    k_a, k_b = f"{report['scales'][0]:g}", f"{report['scales'][1]:g}"
-    fa, fb = report["fixtures"][k_a], report["fixtures"][k_b]
+    f1, fh, ff = report["fixtures"]["1x"], report["fixtures"]["10x_history"], report["fixtures"]["10x_full"]
+    gdl = report["growing_drive_list"]
+    sp_1 = report["results"]["1x"]["page:spend"]["output_sig"]
+    sp_h = report["results"]["10x_history"]["page:spend"]["output_sig"]
+    sp_f = report["results"]["10x_full"]["page:spend"]["output_sig"]
     lines = [
         f"# SQLite Row-Count Gate Evidence (`{report['candidate_sha']}`)",
         (
             f"SQLite `{report['self_test']['sqlite_version']}` "
-            "(`SQLITE_ENABLE_STMT_SCANSTATUS` + `sqlite3_update_hook` + `sqlite3_set_authorizer`)."
+            f"(verified `sqlite3.c` SHA-256 `{SQLITE_C_SHA256[:12]}...`; "
+            "`SQLITE_ENABLE_STMT_SCANSTATUS` + `sqlite3_preupdate_hook` + trigger/B-tree counters + authorizer)."
         ),
         (
-            f"Fixtures: {k_a}x={fa['total_events']} events / {fa['drives']} drives (hot={fa['hot_events']}); "
-            f"{k_b}x={fb['total_events']} events / {fb['drives']} drives (hot={fb['hot_events']})."
+            f"- `1x`: {f1['total_events']} events / {f1['drives']} drives "
+            f"(hot={f1['hot_events']} events, {f1['hot_subjects']} subjects)\n"
+            f"- `10x_history`: {fh['total_events']} events / {fh['drives']} drives "
+            f"(hot={fh['hot_events']} events, {fh['hot_subjects']} subjects)\n"
+            f"- `10x_full`: {ff['total_events']} events / {ff['drives']} drives "
+            f"(hot={ff['hot_events']} events, {ff['hot_subjects']} subjects)"
         ),
         "",
-        (
-            "| Operation | Scope | Read 1x | Read 10x | Ratio | Write 1x | "
-            "Write 10x (exp/imp) | Fullscan 10x | VM 1x->10x | Pages 1x->10x | Status |"
+        *_format_table(
+            "1. Strict Exact Equality: `1x` vs `10x_history` (Same 24 Drives, Growing History)",
+            report["comparison_history"],
         ),
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        *_format_table(
+            "2. Strict Exact Equality: `1x` vs `10x_full` (Per-Drive Ops Under 240 Drives + 10x Hot History)",
+            report["comparison_full"],
+        ),
+        "## 3. Growing Drive List & Fixture Spend Totals (Unnormalized Actual Totals)",
+        (
+            f"- `GET /api/drives`: drives `{gdl['drives_1x']} -> {gdl['drives_10x_full']}`, "
+            f"actual `rows_read` `{gdl['rows_read_1x']} -> {gdl['rows_read_10x_full']}`, "
+            f"`btree_reads` `{gdl['btree_reads_1x']} -> {gdl['btree_reads_10x_full']}`, "
+            f"`rows_written` `{gdl['rows_written_1x']} -> {gdl['rows_written_10x_full']}`, "
+            f"`fullscan` `{gdl['fullscan_10x_full']}`, `hot_drive_summary_equal={gdl['hot_drive_summary_equal']}`, "
+            f"status=`{'PASS' if not gdl['flags'] else 'FAIL: ' + ','.join(gdl['flags'])}`"
+        ),
+        (
+            f"- `page:spend` actuals: `1x` today=${sp_1['today_usd']} all_time=${sp_1['all_time_usd']}; "
+            f"`10x_history` today=${sp_h['today_usd']} all_time=${sp_h['all_time_usd']}; "
+            f"`10x_full` today=${sp_f['today_usd']} all_time=${sp_f['all_time_usd']}"
+        ),
+        "",
+        f"**Verdict**: `{'PASS' if not report['failures'] else 'FAIL'}` ({len(report['failures'])} issue(s)).",
     ]
-    for r in report["comparison"]:
-        st = "PASS" if not r["flags"] else "FAIL: " + ",".join(r["flags"])
-        lines.append(
-            f"| `{r['op']}` | {r['complexity']} | {r['read_1x']} | {r['read_10x']} | {r['read_ratio']}x | "
-            f"{r['write_1x']} | {r['write_10x']} ({r['explicit_w_10x']}/{r['implicit_w_10x']}) | "
-            f"{r['fscan_10x']} | {r['vm_1x']}->{r['vm_10x']} | {r['pages_1x']}->{r['pages_10x']} | {st} |"
-        )
-    lines.append("")
-    lines.append(f"**Verdict**: `{'PASS' if not report['failures'] else 'FAIL'}` ({len(report['failures'])} issue(s)).")
     for f in report["failures"]:
         lines.append(f"- {f}")
     lines.append("")
@@ -1340,18 +1737,23 @@ def format_markdown(report: Mapping[str, Any]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="SQLite actual rows read/written harness at 1x and 10x.")
+    ap = argparse.ArgumentParser(description="Strict SQLite actual rows read/written harness (1x vs 10x).")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
     p_pre = sub.add_parser("preflight")
     p_pre.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()) / "ccu-rows")
     p_pre.add_argument("--scales", type=float, nargs="+", default=[1.0, 10.0])
+
+    p_prep = sub.add_parser("prepare")
+    p_prep.add_argument("--work-dir", type=Path, required=True)
+    p_prep.add_argument("--sqlite-c", type=Path, default=None)
+    p_prep.add_argument("--sqlite-zip", type=Path, default=None)
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--candidate-dir", type=Path, required=True)
     p_run.add_argument("--work-dir", type=Path, required=True)
     p_run.add_argument("--out", type=Path, required=True)
     p_run.add_argument("--scales", type=float, nargs=2, default=[1.0, 10.0])
-    p_run.add_argument("--sqlite-c", type=Path, default=None)
     args = ap.parse_args(argv)
 
     if args.cmd == "preflight":
@@ -1359,9 +1761,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(info, indent=2))
         return 0 if info["ok"] else 1
 
+    if args.cmd == "prepare":
+        info = prepare_scanstat_lib(args.work_dir, sqlite_c=args.sqlite_c, sqlite_zip=args.sqlite_zip)
+        print(json.dumps(info, indent=2))
+        return 0
+
     pf = preflight(args.work_dir, args.scales)
     if not pf["ok"]:
         print(json.dumps(pf, indent=2), file=sys.stderr)
+        return 2
+    if args.scales[0] != 1.0 or args.scales[1] != 10.0:
+        print("Strict gate requires --scales 1 10", file=sys.stderr)
         return 2
 
     cand = args.candidate_dir.resolve()
@@ -1369,41 +1779,60 @@ def main(argv: Sequence[str] | None = None) -> int:
     if str(cand) not in sys.path:
         sys.path.insert(0, str(cand))
 
-    lib = _load_scanstat_lib(args.work_dir, args.sqlite_c)
+    # Measurement phase: ZERO downloads — requires prepare to have compiled & verified libsqlite3_scanstat.so.
+    lib = _open_prepared_lib(args.work_dir)
     harness = CounterHarness(lib)
     self_test = verify_counter_self_test(harness)
 
-    perf_mod = _load_perf_module(cand)
-    fixtures_meta: dict[str, Any] = {}
-    scale_results: dict[str, Any] = {}
-    for sc in args.scales:
-        sk = f"{sc:g}"
-        db_path = args.work_dir / f"fixture-{sk}x.db"
-        if not db_path.is_file():
-            perf_mod.fixture(db_path, sc)
-        meta_info = _augment_fixture(db_path, sc)
-        fixtures_meta[sk] = meta_info
-        scale_results[sk] = asyncio.run(
-            _measure_scale(harness, db_path, meta_info, args.work_dir, sc, now_ts=meta_info["now_ts"])
-        )
+    stream_path = args.work_dir / "run-target-1.jsonl"
+    _write_synthetic_stream(stream_path)
 
-    k_a, k_b = f"{args.scales[0]:g}", f"{args.scales[1]:g}"
-    comp, failures = compare_scales(
-        args.scales[0],
-        scale_results[k_a],
-        fixtures_meta[k_a],
-        args.scales[1],
-        scale_results[k_b],
-        fixtures_meta[k_b],
+    perf_mod = _load_perf_module(cand)
+
+    # Phase 1: 1x baseline (24 drives)
+    db_1x_raw = args.work_dir / "fixture-1x-raw.db"
+    db_1x = args.work_dir / "fixture-1x.db"
+    perf_mod.fixture(db_1x_raw, 1.0)
+    shutil.copy2(db_1x_raw, db_1x)
+    meta_1x = _augment_fixture(db_1x, hot_growth_units=0, other_growth_units=0, stream_path=stream_path)
+    res_1x = asyncio.run(_measure_fixture(harness, db_1x, meta_1x, args.work_dir, "1x", now_ts=meta_1x["now_ts"]))
+    db_1x.unlink(missing_ok=True)
+
+    # Phase 2: 10x_history (same 24 drives cloned from 1x_raw + 9x hot-drive & unrelated-drive history)
+    db_10h = args.work_dir / "fixture-10x-history.db"
+    shutil.copy2(db_1x_raw, db_10h)
+    db_1x_raw.unlink(missing_ok=True)
+    meta_10h = _augment_fixture(db_10h, hot_growth_units=9, other_growth_units=9, stream_path=stream_path)
+    res_10h = asyncio.run(
+        _measure_fixture(harness, db_10h, meta_10h, args.work_dir, "10x-history", now_ts=meta_10h["now_ts"])
     )
+    db_10h.unlink(missing_ok=True)
+
+    # Phase 3: 10x_full (240 drives via evals/perf.py 10x + 9x hot-drive history)
+    db_10f = args.work_dir / "fixture-10x-full.db"
+    perf_mod.fixture(db_10f, 10.0)
+    meta_10f = _augment_fixture(db_10f, hot_growth_units=9, other_growth_units=0, stream_path=stream_path)
+    res_10f = asyncio.run(
+        _measure_fixture(harness, db_10f, meta_10f, args.work_dir, "10x-full", now_ts=meta_10f["now_ts"])
+    )
+    db_10f.unlink(missing_ok=True)
+
+    all_ops = sorted(set(res_1x) | set(res_10h))
+    per_drive_ops = [op for op in all_ops if op != "page:drives_list"]
+    comp_h, fail_h = compare_strict(res_1x, res_10h, ops=all_ops, allow_all_time_spend_diff=False)
+    comp_f, fail_f = compare_strict(res_1x, res_10f, ops=per_drive_ops, allow_all_time_spend_diff=True)
+    gdl, fail_g = summarize_growing_drive_list(res_1x, meta_1x, res_10f, meta_10f)
+    failures = [f"[10x_history] {x}" for x in fail_h] + [f"[10x_full] {x}" for x in fail_f] + fail_g
+
     report = {
         "candidate_sha": sha,
         "preflight": pf,
         "self_test": self_test,
-        "scales": list(args.scales),
-        "fixtures": fixtures_meta,
-        "results": scale_results,
-        "comparison": comp,
+        "fixtures": {"1x": meta_1x, "10x_history": meta_10h, "10x_full": meta_10f},
+        "results": {"1x": res_1x, "10x_history": res_10h, "10x_full": res_10f},
+        "comparison_history": comp_h,
+        "comparison_full": comp_f,
+        "growing_drive_list": gdl,
         "failures": failures,
         "exclusions": list(EXCLUSIONS),
     }
