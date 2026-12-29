@@ -14,7 +14,7 @@ Each wake is one turn: refresh the living artifact (a `ccu page` or `cc-present`
 
 On each wake, compare current state against the last published state:
 
-- **Changed**: revise the living page in place (`ccu page ASK '<json>' --page PAGE_ID`; `ccu check page -` validates JSON from stdin, while `ccu page` takes JSON text rather than a path), send a short delta linking the same page, and arm the next `--at` wake.
+- **Changed**: revise the living page in place (`ccu page ASK '<json>' --page PAGE_ID`), send a short delta linking the same page, and arm the next `--at` wake.
 - **Unchanged**: skip the ping, arm the next `--at` wake and end the turn.
 - **Complete**: update the page if needed, send one final ping and stop re-arming.
 
