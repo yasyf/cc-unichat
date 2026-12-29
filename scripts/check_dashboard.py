@@ -4184,6 +4184,8 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert paused_form.locator(".question-input").input_value() == "Keep draft while paused"
             assert paused_form.locator(".question-input").get_attribute("readonly") is not None
             assert "Yes, standby compute is in the current budget." in page.locator(".decision-questions[data-about='d-oldest']").inner_text()
+            assert page.locator(".summary-status-text").inner_text().strip() == "Paused"
+            assert "Finished" not in page.locator("#context-card .summary-status-row").inner_text()
             assert page.locator(".queued-group .queued-item[data-task-id='task-pq1']").count() == 1
             assert "Replay paused shard" in page.locator(".queued-group").inner_text()
             assert "Replay paused shard" not in page.locator(".running-group").inner_text()
@@ -4205,11 +4207,15 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert page.locator("#questions-card .question-item").count() == 1
             assert page.locator(".stop-status").count() == 0
             assert page.locator(".running-group").count() == 0
+            assert page.locator(".summary-status-text").inner_text().strip() == "Paused"
+            assert "Finished" not in page.locator("#context-card .summary-status-row").inner_text()
+            assert "Unknown: not reported yet" in page.locator("#context-card .progress-group").inner_text()
             h_queued = page.locator(".queued-group .queued-item[data-task-id='task-hq1']")
             h_queued.wait_for(state="visible", timeout=5000)
             assert h_queued.count() == 1 and "Await nightly snapshot" in h_queued.inner_text()
             assert page.locator(".stop-worker-control").count() == 0
-            h_queued.scroll_into_view_if_needed()
+            page.locator("#context-card").scroll_into_view_if_needed()
+            _assert_in_viewport(page, "#context-card .summary-status-text")
             _assert_in_viewport(page, ".queued-group .queued-item[data-task-id='task-hq1']")
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-paused-queue-{label}.png"), full_page=False)

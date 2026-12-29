@@ -116,11 +116,20 @@ test("DriveContext renders queued work once under Queued with Stop only when act
   );
   const pausedRunHtml = pausedHtml.slice(pausedHtml.indexOf("running-group"), pausedHtml.indexOf("queued-group"));
   const pausedQueuedHtml = pausedHtml.slice(pausedHtml.indexOf("queued-group"));
+  expect(html).toContain(">Active · working<");
+  expect(pausedHtml).toContain(">Paused<");
+  expect(pausedHtml).not.toContain("Finished");
   expect(pausedRunHtml).toContain("Paused worker");
   expect(pausedRunHtml).not.toContain("Paused queued audit");
   expect(pausedQueuedHtml).toContain('data-task-id="task-pq1"');
   expect(pausedQueuedHtml).toContain("Paused queued audit");
   expect(pausedHtml).not.toContain("stop-worker-control");
+
+  const doneHtml = renderToStaticMarkup(
+    <DriveContext drive={{ id: "solstice", name: "Solstice", state: "done", active: false, progress: null }} />,
+  );
+  expect(doneHtml).toContain(">Finished · done<");
+  expect(doneHtml).not.toContain("Paused");
 
   const readOnlyQueuedHtml = renderToStaticMarkup(
     <DriveContext

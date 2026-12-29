@@ -165,6 +165,7 @@ function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { 
 }
 
 function formatSummaryStatus(drive: DriveContextData): { active: boolean; text: string } {
+  if (isDrivePaused(drive)) return { active: false, text: "Paused" };
   const active = isDriveActive(drive), st = nonEmptyText(drive.state), base = active ? "Active" : "Finished";
   return { active, text: st && st.toLowerCase() !== base.toLowerCase() ? `${base} · ${st}` : base };
 }
