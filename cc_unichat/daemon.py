@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import hashlib
 import json
+import re
 import socket
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
@@ -31,6 +33,7 @@ TOOLS = frozenset(
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 RETIRED = ("canvas", "rewrite")
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
+ARCHIVE_CH = re.compile(r"/archives/([A-Za-z0-9_-]+)/")
 
 
 def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any]]:
@@ -672,12 +675,49 @@ class Daemon:
         self.drain()
         self.arm()
 
-    def flush(self) -> None:
-        for row_id, kind, subject, data in self.log.queued():
+    def _apply_row(self, row_id: int, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        if kind != "github.delivery":
             self.submit(kind, subject, data, queued=row_id)
+            return
+        from .webhook import deliveries
+
+        rows = deliveries(
+            self.state,
+            subject,
+            {k: v for k, v in data.items() if k != "commit"},
+            data.get("commit"),
+            isolated=bool(self.drive),
+        )
+        self.submit(*rows[0], queued=row_id) if len(rows) == 1 else self.log.replace_queued(row_id, rows)
+
+    def flush(self, *, skip: str = "") -> None:
+        while rows := self.log.queued(limit=1, skip=skip):
+            self._apply_row(*rows[0])
+
+    def wake_inbox(self) -> None:
+        if not self.ready or self._is_paused() or any(t.get_name() == "inbox" and not t.done() for t in self.running):
+            return
+
+        async def apply() -> None:
+            loop = asyncio.get_running_loop()
+            while rows := self.log.queued(limit=1):
+                self._apply_row(*rows[0])
+                loop.call_soon((fut := loop.create_future()).set_result, None)
+                await fut
+
+        task = asyncio.create_task(apply(), name="inbox")
+        self.running.add(task)
+
+        def done(t: asyncio.Task[None]) -> None:
+            self.running.discard(t)
+            if not t.cancelled() and not self._is_paused() and self.log.queued(limit=1):
+                self.wake_inbox()
+
+        task.add_done_callback(done)
 
     def resume(self) -> None:
-        self.flush()
+        self.flush(skip="github.delivery")
+        self.log.queued(limit=1) and self.wake_inbox()
         for id, effect in self.log.pending():
             self.spawn(id, effect)
         self.arm()
@@ -893,7 +933,7 @@ class Daemon:
         if not check and self._is_paused() and ev_kind != "drive.resumed":
             return {"refused": f"drive {self.drive} is paused"}
         if not check:
-            self.flush()
+            self.flush(skip="github.delivery")
             self.drain()
             if not self._is_paused():
                 self.wake()
@@ -1069,6 +1109,7 @@ class Drives:
         if fault_mailbox is not None:
             store.fault_mailbox = fault_mailbox
         self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
+        self.tasks, self._unclaimed_busy = set[asyncio.Task[Any]](), set[str]()
         self.reader: Any = None
         [self.open(d) for d in store.drives()]
 
@@ -1123,21 +1164,129 @@ class Drives:
         finally:
             self.slots._dispatching = False
 
-    def route_event(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
-        ch = data.get("channel")
-        for dr, dm in self.daemons.items():
-            if self.store.paused(dr) or not dm.ready:
+    def _fault_mailbox(self) -> str:
+        raw = self.store.fault_mailbox
+        if raw is None:
+            from . import config
+
+            raw = (config.settings().get("faults") or {}).get("mailbox", "")
+        return raw.strip() if isinstance(raw, str) else ""
+
+    def _frame_owners(self, kind: str, subject: str, data: Mapping[str, Any]) -> list[str]:
+        if kind == "transport.unread":
+            return []
+        ch = data.get("channel") if isinstance(data.get("channel"), str) and data.get("channel") else ""
+        if not ch:
+            ref = data.get("ref") if isinstance(data.get("ref"), str) and data.get("ref") else subject
+            m = ARCHIVE_CH.search(ref) if isinstance(ref, str) else None
+            ch = m.group(1) if m else ""
+        from .intake import source
+
+        return [
+            dr
+            for dr, dm in self.daemons.items()
+            if subject in dm.state.subjects
+            or (ch and any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", "")))
+            or (isinstance(subject, str) and source(dm.state, subject) is not None)
+        ]
+
+    def _deliver_unclaimed(self) -> None:
+        mailbox = self._fault_mailbox()
+        if not mailbox or "operator.tell" not in self.executors:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for fid, kind, subject, data, _ in self.store.pending_unclaimed():
+            if fid in self._unclaimed_busy:
                 continue
-            if subject in dm.state.subjects or (
-                ch and any(dm.state[lid].channel == ch for lid in dm.state.linked("lane", ""))
-            ):
-                dm.submit(kind, subject, data)
-                return
+            self._unclaimed_busy.add(fid)
+
+            async def send_one(
+                frame: str = fid, ev_kind: str = kind, ev_sub: str = subject, ev_data: Mapping[str, Any] = data
+            ) -> None:
+                try:
+                    box = mailbox.partition("@")[2] or "ccu"
+                    ch = ev_data.get("channel") or ""
+                    body = ev_data.get("text") or ev_data.get("error") or ""
+                    eff = Effect(
+                        "operator.tell",
+                        {
+                            "about": f"unclaimed:{frame}",
+                            "lane": "daemon",
+                            "kind": "unclaimed",
+                            "mail": box,
+                            "operator": mailbox,
+                            "frame": frame,
+                            "channel": ch,
+                            "event_kind": ev_kind,
+                            "subject": ev_sub,
+                            "text": f"Unclaimed Slack frame {frame} ({ev_kind} on {ch or ev_sub}): {body}".strip(),
+                        },
+                    )
+                    await self.executors["operator.tell"](f"unclaimed-{frame}", eff, State())
+                    self.store.mark_unclaimed_sent(frame)
+                finally:
+                    self._unclaimed_busy.discard(frame)
+
+            task = asyncio.create_task(send_one(), name=f"unclaimed:{fid}")
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    def route_event(self, kind: str, subject: str, data: Mapping[str, Any]) -> bool:
+        owners = self._frame_owners(kind, subject, data)
+        if len(owners) == 1:
+            dr = owners[0]
+            dm = self.daemons[dr]
+            fid = data.get("frame") if isinstance(data.get("frame"), str) else ""
+            if self.store.paused(dr) or not dm.ready:
+                if not (fid and f"heard:{fid}" in dm.state.subjects):
+                    dm.log.enqueue(kind, subject, data)
+                return True
+            dm.submit(kind, subject, data)
+            return True
+        fid = (
+            data["frame"]
+            if isinstance(data.get("frame"), str) and data["frame"]
+            else f"{kind}:{subject}:{hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]}"
+        )
+        self.store.save_unclaimed(fid, kind, subject, data, self.now())
+        if not self._fault_mailbox():
+            return False
+        self._deliver_unclaimed()
+        return True
+
+    def wake_inbox(self) -> None:
+        if any(t.get_name() == "drives.inbox" and not t.done() for t in self.tasks):
+            return
+
+        async def drain_deliveries() -> None:
+            loop = asyncio.get_running_loop()
+            while self.store.fan_out_delivery(list(self.daemons)):
+                for dr, dm in self.daemons.items():
+                    if dm.ready and not self.store.paused(dr):
+                        dm.wake_inbox()
+                loop.call_soon((fut := loop.create_future()).set_result, None)
+                await fut
+            for dr, dm in self.daemons.items():
+                if dm.ready and not self.store.paused(dr) and dm.log.queued(limit=1):
+                    dm.wake_inbox()
+
+        task = asyncio.create_task(drain_deliveries(), name="drives.inbox")
+        self.tasks.add(task)
+
+        def done(t: asyncio.Task[None]) -> None:
+            self.tasks.discard(t)
+            if not t.cancelled() and self.store.has_deliveries():
+                self.wake_inbox()
+
+        task.add_done_callback(done)
 
     def _wake(self, drives: Collection[str]) -> None:
         for dr in drives:
             if (dm := self.daemons.get(dr)) is not None and dm.ready and not self.store.paused(dr):
-                dm.flush()
+                dm.flush(skip="github.delivery")
 
     def _resolve_drive(self, req: Mapping[str, Any], *, local: bool = True) -> tuple[str | None, str | None]:
         raw_data = req.get("data")
@@ -1226,6 +1375,9 @@ class Drives:
     def resume(self) -> None:
         [d.resume() for dr, d in self.daemons.items() if not self.store.paused(dr)]
         self._dispatch_slots()
+        if self.store.has_deliveries():
+            self.wake_inbox()
+        self._deliver_unclaimed()
 
     async def listen(self, socket: Path) -> asyncio.Server:
         socket.unlink(missing_ok=True)

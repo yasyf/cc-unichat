@@ -32,6 +32,7 @@ from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
 from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over, is_drive_log, load_state
+from .model import Effect
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
 from .sim.grade import grade, latency
@@ -251,6 +252,7 @@ def _fault_mailbox(cfg: Mapping[str, Any]) -> str:
 
 async def _serve_drives(db_path: Path) -> None:
     await changes.load(HOME / "config.toml")
+    key, reconciler = await webhook.configure(HOME)
     raw = tomllib.loads((HOME / "config.toml").read_text())
     mailbox = _fault_mailbox(raw)
     table = dict(EXECUTORS)
@@ -258,15 +260,60 @@ async def _serve_drives(db_path: Path) -> None:
     running = Drives(store, table, replay=replay_remembering_sent, fault_mailbox=mailbox)
     dashboard = web.Web(running)
     try:
-        table["subscribe"] = intake.subscriber(running.route_event, raw["owner"])
+        table["subscribe"] = intake.subscriber(running, raw["owner"])
         table["cci.follow"] = cci.follower(running)
+        if (base_hear := table.get("hear")) is not None:
+            table["hear"] = lambda id, eff, st, fn=base_hear: fn(
+                id,
+                Effect(
+                    "hear",
+                    {
+                        "channels": sorted(
+                            {
+                                *(eff.data.get("channels") or ()),
+                                *(
+                                    d.state[lid].channel
+                                    for d in running.daemons.values()
+                                    for lid in d.state.linked("lane", "")
+                                    if d.state[lid].channel
+                                ),
+                            }
+                        )
+                    },
+                ),
+                st,
+            )
+        if (base_reads := table.get("cci.reads")) is not None:
+            table["cci.reads"] = lambda id, eff, st, fn=base_reads: fn(
+                id,
+                Effect(
+                    "cci.reads",
+                    {
+                        "lanes": sorted(
+                            {
+                                *(eff.data.get("lanes") or ()),
+                                *(
+                                    b
+                                    for dr, d in running.daemons.items()
+                                    if not store.paused(dr)
+                                    for b in intake.mailboxes(d.state)
+                                ),
+                            }
+                        )
+                    },
+                ),
+                st,
+            )
         running.started()
         async with await running.listen(HOME / "ccu.sock") as server:
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
-            async with await webhook.listen(running, webhook.secret(HOME)):
+            async with await webhook.listen(running, key):
+                if reconciler is not None:
+                    row = store.db.execute("select at from events order by seq desc limit 1").fetchone()
+                    reconciler.attach(running, since=row[0] if row else None)
                 await server.serve_forever()
     finally:
-        tasks = [t for d in running.daemons.values() for t in d.running]
+        tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -285,6 +332,7 @@ async def serve() -> None:
             await _serve_drives(db_path)
             return
         await changes.load(HOME / "config.toml")
+        key, reconciler = await webhook.configure(HOME)
         raw = tomllib.loads((HOME / "config.toml").read_text())
         table = dict(EXECUTORS)
         running = Daemon(Log(db_path), table, replay=replay_remembering_sent, defer=True)
@@ -310,7 +358,10 @@ async def serve() -> None:
                 running.submit("transport.start", intake.TRANSPORT, {})
                 for drive in cci.drives():
                     running.submit("cci.start", f"cci:{drive}", {})
-                async with await webhook.listen(running, webhook.secret(HOME)):
+                async with await webhook.listen(running, key):
+                    if reconciler is not None:
+                        row = running.log.db.execute("select at from events order by seq desc limit 1").fetchone()
+                        reconciler.attach(running, since=row[0] if row else None)
                     running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
                     task.add_done_callback(running.running.discard)
                     await server.serve_forever()
@@ -853,6 +904,10 @@ def logged(subject: str, kind: str, text: str, drive: str, after: int, before: i
 @click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 def index_history(path: Path) -> None:
     """Index the text of events logged at PATH before it had a search index, newest first; rerun to resume."""
+    if is_drive_log(path):
+        with closing((store := DriveLog(path)).db):
+            click.echo(f"indexed {store.fill()} events")
+        return
     with closing((log := Log(path)).db):
         click.echo(f"indexed {log.fill(load_state(log.db)[0])} events")
 

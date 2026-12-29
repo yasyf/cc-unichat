@@ -106,7 +106,7 @@ def layers() -> tuple[list[dict[str, Any]], list[str]]:
             tables.append(read())
         except ConfigError as error:
             tables, problems = [*tables, {}], [*problems, str(error)]
-    tables[1].pop("secrets", None), tables[2].pop("repo", None)
+    tables[1].pop("secrets", None), tables[1].pop("webhook", None), tables[2].pop("repo", None)
     return tables, problems
 
 
@@ -202,7 +202,10 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
 
 def kept() -> set[str]:
     kept = {n for n, s in settings()["secrets"].items() if isinstance(s, Mapping) and s.get("inherit") is False}
-    return kept | {settings()["title"]["key_env"], "ANTHROPIC_API_KEY"}
+    wh = w if isinstance(w := settings().get("webhook"), Mapping) else {}
+    hook = {n for k in ("token_secret", "secret_name") if isinstance(n := wh.get(k), str) and n}
+    base = {settings()["title"]["key_env"], "ANTHROPIC_API_KEY", "GITHUB_WEBHOOK_TOKEN", "GITHUB_WEBHOOK_SECRET"}
+    return kept | hook | base
 
 
 def described() -> str:

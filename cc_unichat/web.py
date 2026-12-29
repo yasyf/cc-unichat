@@ -2193,7 +2193,7 @@ class Web:
             return (409 if self.multi and self._is_inert(body["drive"]) else 404), err
         if dm._is_paused():
             return out(409, {"error": f"drive {dm.drive} is paused"})
-        dm.flush()
+        dm.flush(skip="github.delivery")
         dm.drain()
         dec_id, opt_id, rev, req_id = body["id"], body["option_id"], body["revision"], body["request_id"]
         dec = dm.state.subjects.get(dec_id)
@@ -2235,7 +2235,7 @@ class Web:
             return (409 if self.multi and self._is_inert(drive_id) else 404), err
         if dm._is_paused():
             return out(409, {"error": f"drive {drive_id} is paused"})
-        dm.flush()
+        dm.flush(skip="github.delivery")
         dm.drain()
         head, req_id = body["head"], body["request_id"]
         if prior := dm.log.answer_request(req_id):
@@ -2287,7 +2287,7 @@ class Web:
             run_id, text = action[6:], body.get("value")
             if not isinstance(text, str) or not text.strip():
                 return out(400, {"error": "steer text is required"})
-            dm.flush()
+            dm.flush(skip="github.delivery")
             dm.drain()
             r = dm.state.subjects.get(run_id)
             t = dm.state.subjects.get(r.about) if isinstance(r, Run) else None

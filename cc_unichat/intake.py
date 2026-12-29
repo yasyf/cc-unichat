@@ -96,9 +96,8 @@ async def follow(lines: AsyncIterator[bytes], ack: Ack, submit: Submit, owner: s
             event = event_of(frame, owner)
         except (KeyError, ValueError) as error:
             event = "transport.unread", TRANSPORT, {"frame": frame["id"], "error": repr(error)}
-        if event:
-            submit(*event)
-        await ack(frame["id"])
+        if event is None or submit(*event) is not False:
+            await ack(frame["id"])
 
 
 async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], None]) -> str:
@@ -124,8 +123,61 @@ async def connect(socket: Path, submit: Submit, owner: str, on_up: Callable[[], 
             writer.close()
 
 
-def subscriber(submit: Submit, owner: str, socket: Path | None = None) -> Executor:
+class _SharedTransport:
+    def __init__(self, drives: Any, owner: str, socket: Path) -> None:
+        self.drives, self.owner, self.socket = drives, owner, socket
+        self.task: asyncio.Task[str] | None = None
+        self.up = False
+        self.joined: dict[str, tuple[int, asyncio.Future[str]]] = {}
+
+    def _mark_up(self) -> None:
+        self.up = True
+        for dr, (att, _) in list(self.joined.items()):
+            if (dm := self.drives.daemons.get(dr)) is not None and dm.ready and not self.drives.store.paused(dr):
+                dm.submit("transport.up", TRANSPORT, {"attempt": att})
+
+    async def _run(self) -> str:
+        error = "cc-slack closed the subscription"
+        try:
+            error = await connect(self.socket, self.drives.route_event, self.owner, self._mark_up)
+        finally:
+            self.up, self.task = False, None
+            for _, fut in list(self.joined.values()):
+                if not fut.done():
+                    fut.set_result(error)
+            self.joined.clear()
+        return error
+
+    async def subscribe(self, id: str, effect: Effect, state: State) -> Outcome:
+        from . import hosts
+
+        dr, att = hosts.DRIVE.get(), effect.data["attempt"]
+        if not dr or dr not in self.drives.daemons or self.drives.store.paused(dr):
+            return None
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.joined[dr] = (att, fut)
+        if self.task is None or self.task.done():
+            self.up = False
+            self.task = asyncio.create_task(self._run(), name="transport.shared")
+            if hasattr(self.drives, "tasks"):
+                self.drives.tasks.add(self.task)
+                self.task.add_done_callback(self.drives.tasks.discard)
+        elif self.up:
+            self.drives.daemons[dr].submit("transport.up", TRANSPORT, {"attempt": att})
+        try:
+            error = await fut
+        finally:
+            if self.joined.get(dr, (None, None))[1] is fut:
+                self.joined.pop(dr, None)
+            if not self.joined and self.task is not None and not self.task.done():
+                self.task.cancel()
+        return "transport.lost", TRANSPORT, {"attempt": att, "error": error}
+
+
+def subscriber(submit: Any, owner: str, socket: Path | None = None) -> Executor:
     target = SOCKET if socket is None else socket
+    if hasattr(submit, "route_event") and hasattr(submit, "daemons"):
+        return _SharedTransport(submit, owner, target).subscribe
 
     async def subscribe(id: str, effect: Effect, state: State) -> Outcome:
         attempt = {"attempt": effect.data["attempt"]}

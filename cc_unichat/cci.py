@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from . import hosts
 from .changes import REPOS, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
@@ -83,8 +84,10 @@ def follower(daemon: Daemon | Drives) -> Executor:
     async def follow(id: str, effect: Effect, state: State) -> Outcome:
         drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
         subject = f"cci:{drive}"
+        cur_dr = hosts.DRIVE.get()
         target: Daemon | None = (
-            next(
+            (daemon.daemons.get(cur_dr) if cur_dr and not daemon.store.paused(cur_dr) else None)
+            or next(
                 (d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr) and subject in d.state.subjects),
                 None,
             )
