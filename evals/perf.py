@@ -65,11 +65,12 @@ CLI = {
 }
 WEB = {
     "web index": "/",
-    "web history drive": "/history?drive={lane}",
-    "web history unknown": "/history?drive=lane-none",
-    "web stream drive": "/stream?drive={lane}",
-    "web item": "/api/item/{dec}",
-    "web item unknown": "/api/item/dec-0",
+    "web drives": "/api/drives",
+    "web drive": "/api/drives/{drive}",
+    "web drive unknown": "/api/drives/drive-none",
+    "web history drive": "/history?drive={drive}",
+    "web history unknown": "/history?drive=drive-none",
+    "web stream drive": "/stream?drive={drive}",
 }
 STUB_SLACK = """#!/bin/bash
 printf '%s %s\\n' "$EPOCHREALTIME" "$(printf '%s' "$*" | grep -o 'perf-send-[0-9]*' | head -1)" >> "$PERF_SENT"
@@ -253,10 +254,11 @@ def says(took: list[tuple[float, float]]) -> dict[str, float]:
     return {"say saved ms": statistics.median(t[0] for t in took), "say sent ms": statistics.median(t[1] for t in took)}
 
 
-def answer(dec: str, token: str) -> None:
-    body = json.dumps({"action": f"answer:{dec}", "value": "Yes"})
-    if (code := web("POST", "/act", body=body, token=token)[0]) != 200:
-        raise RuntimeError(f"answer {dec}: HTTP {code}")
+def answer(drive: str, dec: Mapping[str, Any], token: str, i: int) -> None:
+    opt = next(o["id"] for o in dec["options"] if o["label"] == "Yes")
+    payload = {"drive": drive, "id": dec["id"], "option_id": opt, "revision": dec["revision"], "request_id": f"perf-{i}"}
+    if (code := web("POST", "/api/answers", body=json.dumps(payload), token=token)[0]) != 200:
+        raise RuntimeError(f"answer {dec['id']}: HTTP {code}")
 
 
 def say(sock: Path, sent: Path, ask: str, i: int) -> tuple[float, float]:
@@ -302,15 +304,17 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
 
         try:
             settle((proc := start()).pid)
-            listed = [call(sock, "show", f"lane-d{n}", list=True) or {} for n in range(3)]
-            decs, asks, mine = ([k for k, v in got.items() if v == f"{kind} open"] for got, kind in
-                                zip(listed, ("Decision", "Ask", "Ask"), strict=True))
-            held = next(k for k, v in listed[2].items() if v == "Decision open")
-            ids = {"lane": "lane-d2", "ask": mine[0], "dec": held}
+            drives = json.loads(web("GET", "/api/drives")[1])["drives"]
+            drive0, drive1, drive2 = (drives[i]["id"] for i in range(3))
+            detail0 = json.loads(web("GET", f"/api/drives/{drive0}")[1])
+            decs = detail0["decisions"]
+            listed = [call(sock, "show", f"lane-d{n}", list=True, drive=d) or {} for n, d in ((1, drive1), (2, drive2))]
+            asks, mine = ([k for k, v in got.items() if v == "Ask open"] for got in listed)
+            ids = {"lane": "lane-d2", "drive": drive2, "ask": mine[0]}
             token = re.search(rb'name="ccu-token" content="([^"]+)"', web("GET", "/")[1])[1].decode()
 
             def cli(name: str, argv: list[str]) -> None:
-                r = subprocess.run([ccu, *(a.format(**ids) for a in argv)], env=env, capture_output=True)
+                r = subprocess.run([ccu, *(a.format(**ids) for a in argv)], env=env | {"CCU_DRIVE": drive2}, capture_output=True)
                 if r.returncode:
                     raise RuntimeError(r.stderr.decode().strip()[-200:])
 
@@ -342,7 +346,7 @@ def measure(ccu: Path, fix: Path, out: Path) -> None:
                         statistics.median(got[:COLD]), statistics.median(got[COLD:]))
             writes = (
                 ("search", lambda: during_search(sock, ids["ask"])),
-                ("answer", lambda: answers([settle(proc.pid) or timed(lambda: answer(d, token)) for d in decs[:3]])),
+                ("answer", lambda: answers([settle(proc.pid) or timed(lambda: answer(drive0, d, token, i)) for i, d in enumerate(decs[:3])])),
                 ("say", lambda: says([settle(proc.pid) or say(sock, sent, a, i) for i, a in enumerate(asks[:3])])),
             )
             for name, write in writes:

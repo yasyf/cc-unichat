@@ -135,7 +135,6 @@ def test_stale_held_runs_cannot_start_after_decision_undo_withdrawal_or_rewire()
     assert story.state[t_dep].open and story.state[t_dep].wait == OWNER
     assert blocked_by(story.state, story.state[t_dep]) == {dec: "withdrawn"}
     assert not [r for r in story.state.live(Run) if r.about in (t_dep, t_rew)]
-    assert pages.task_info(story.state, story.state[t_dep], ())[:2] == ("held", f"Blocked by {dec} (withdrawn)")
 
     # Rewiring clears block and starts immediately.
     eff_clear = story("task.updated", t_dep, after=[])

@@ -445,20 +445,14 @@ def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_t
     assert story("titled", "task-3", title="Add parser regression test") == []
     assert story("titled", "run-3", title="Parser tests pass") == []
 
-    snap = web.project(story.state, 0.0)
-    assert snap["asks"]["ask-1"]["title"] == "Fix flaky parser test"
-    assert snap["tasks"]["task-3"]["title"] == "Add parser regression test"
-    assert snap["queue"][0]["title"] == "Ship parser fix today?"
-    assert next(r for r in snap["runs"] if r["id"] == "run-3")["summary"] == "Parser tests pass"
+    detail = web.drive_detail("ask-1", story.state, 0.0, {"history": [], "more": None})
+    assert detail["name"] == "Fix flaky parser test"
+    assert detail["decisions"][0]["title"] == "Ship parser fix today?"
+    assert web.run_title(story.state, story.state["run-3"]) == "Parser tests pass"
     assert pages.lane_name(story.state, "lane-a") == "Fix flaky parser test"
-    lane_view = pages.view(story.state, "page-lane-a", 0.0)
-    assert lane_view["title"] == "Fix flaky parser test"
-    assert lane_view["rows"][lane_view["blocks"][0]["id"]]["items"][0]["title"] == "Ship parser fix today?"
-    assert lane_view["rows"][lane_view["blocks"][1]["id"]]["tasks"][0]["title"] == "Add parser regression test"
-    assert pages.view(story.state, "page-dec-4", 0.0)["ask"]["title"] == "Fix flaky parser test"
-    assert pages.shown(story.state, "ask-1", {}, pages.ask_summaries(story.state, {}))["title"] == (
-        "Fix flaky parser test"
-    )
+    assert pages.page_title(story.state, story.state["page-lane-a"]) == "Fix flaky parser test"
+    assert pages.ask_heading(story.state, story.state["ask-1"], 72) == "Fix flaky parser test"
+    assert pages.heading(story.state["task-3"].title, story.state["task-3"].brief) == "Add parser regression test"
     proj = run.projection(story.state, "lane-a")
     assert proj["tasks"] == [
         {"id": "task-3", "role": "builder", "title": "Add parser regression test", "outcome": "ok"}
@@ -481,9 +475,10 @@ def test_a_run_that_did_not_finish_ok_is_never_titled_from_its_reason(outcome: s
     story("task", "ask-1", brief="Write regression test for parser edge case")
     ended = story("run.ended", "run-3", outcome=outcome, result=result)
     assert [e for e in ended if e.kind == "title"] == []
-    row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-3")
-    full = web.item_row(story.state, "run-3", 0.0)
-    assert full is not None and (row["summary"], full["result"]) == ("Write regression test for parser edge case", result)
+    ev = Event(story.state.seq, story.at, "run.ended", "run-3", {"outcome": outcome, "result": result})
+    m = web.moment(ev, story.state, web.lane_names(story.state))
+    assert m is not None and m["text"] == "Write regression test for parser edge case"
+    assert story.state["run-3"].result == result
 
 
 def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_keeps_own_title() -> None:
@@ -502,9 +497,6 @@ def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_kee
     story.state = pre_titled
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title" and e.data["about"] == "run-3"] == []
     assert web.run_title(story.state, story.state["run-3"]) is None
-    terse_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-3")
-    assert terse_row["summary"] == "Add parser regression test"
-    assert (item := web.item_row(story.state, "run-3", 0.0)) and item["summary"] == "Add parser regression test"
     terse_m = web.moment(terse_ev, story.state, web.lane_names(story.state))
     assert terse_m and terse_m["subject"] == "run-3" and terse_m["text"] == "Add parser regression test"
 
@@ -513,8 +505,7 @@ def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_kee
     assert [e for e in owner_ended if e.kind == "title"] == []
     story.state = story.state.put(replace(story.state["run-2"], title="No action needed", title_digest="old"))
     assert web.run_title(story.state, story.state["run-2"]) is None
-    owner_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-2")
-    assert owner_row["summary"] == "Fix the flaky parser test on main"
+    assert web.about_title(story.state, "run-2", web.lane_names(story.state)) == ("ask-1", "Fix the flaky parser test on main")
 
     story("task", "ask-1", brief="Checkout repo on worker host")
     long_run = f"run-{story.state.seq}"
@@ -526,11 +517,6 @@ def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_kee
     story("titled", long_run, title="Git checkout failed: directory already exists", text=nine_words)
 
     assert web.run_title(story.state, story.state[long_run]) == "Git checkout failed: directory already exists"
-    long_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == long_run)
-    assert long_row["summary"] == "Git checkout failed: directory already exists"
-    assert (item := web.item_row(story.state, long_run, 0.0)) and item["summary"] == (
-        "Git checkout failed: directory already exists"
-    )
     long_m = web.moment(long_ev, story.state, web.lane_names(story.state))
     assert (
         long_m and long_m["subject"] == long_run and long_m["text"] == "Git checkout failed: directory already exists"
@@ -1771,7 +1757,7 @@ async def test_manual_drive_title_persists_in_spend_and_dashboard(
         assert (restarted.state[ask_id].title, restarted.state[ask_id].title_digest) == (manual, doc.MANUAL)
         assert [e for _, e in restarted.log.pending("title") if e.data["about"] == ask_id] == []
         assert f"drive {manual} ({ask_id})" in spend.summary(restarted.state, 1000.0)["ceilings"]
-        assert {"id": ask_id, "title": manual} in web.project(restarted.state, 1000.0, drive=ask_id)["drives"]
+        assert web.drive_summary(ask_id, restarted.state)["name"] == manual
     finally:
         for d in daemons:
             for t in d.running:

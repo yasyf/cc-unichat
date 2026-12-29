@@ -8475,8 +8475,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         await settle_running(daemon)
         assert len(claims) == 1 and not daemon.state.defects and daemon.state[w1].needs.get("reworks", 0) == 0
 
-        t_st, t_why, _, t_att = pages.task_info(daemon.state, daemon.state[jbox], jbox_runs, at=now[0])
-        assert t_st == "held" and t_why and "limit 924" in t_why and "frees" in t_why and not t_att
+        t_why = pages.held_on(daemon.state, daemon.state[jbox].wait.until, now[0])
+        assert t_why and "limit 924" in t_why and "frees" in t_why and not jbox_runs
         live_text = spend.live(daemon.state, now[0])
         assert hosts.HOLD_BOX in live_text and "limit 924" in live_text and "frees" in live_text
         proj = run.projection(daemon.state, "lane-a")
@@ -8487,7 +8487,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         while owner_run := daemon.state["lane-a"].run:
             daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
             await settle_running(daemon)
-        summaries = pages.ask_summaries(daemon.state, pages.runs_by(daemon.state), now[0])
+        summaries = pages.ask_summaries(daemon.state, None, now[0])
         ask_st, ask_why = pages.ask_status(daemon.state[ask_id], summaries)
         assert ask_st == "held" and ask_why and "limit 924" in ask_why and "frees" in ask_why
 

@@ -14,10 +14,10 @@ from click.testing import CliRunner
 
 from cc_unichat import changes, cli, hosts, pages, run, web
 from cc_unichat.changes import REPOS, Repo
-from cc_unichat.daemon import Daemon
+from cc_unichat.daemon import Daemon, Drives
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import BOX, JOB, LOCAL, META, lane_caps, local
-from cc_unichat.log import Log
+from cc_unichat.log import DriveLog, Log
 from cc_unichat.model import OWNER, Ask, Effect, Event, Run, State, Task, Wait, until
 from cc_unichat.reduce import reduce, schedule
 from cc_unichat.sim.grade import dangling, stalled
@@ -411,8 +411,10 @@ async def test_web_box_runs_as_a_follow_job_that_a_dropped_reply_picks_up_from_i
         return await run.start(id, effect, state)
 
     execs["run.start"] = start_or_stub
-    d = Daemon(Log(run.HOME / "web-box.db"), execs)
-    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 1})
+    store = DriveLog(run.HOME / "web-box.db")
+    drives = Drives(store, execs)
+    d = drives.open("ask-2")
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 1, "scoped": True})
     d.submit("owner.said", "C1/1.0", {"text": "test", "channel": "C1"})
     await settle(d)
     d.submit("task", "ask-2", {"brief": "builder 1", "role": "builder", "repo": "yasyf/cc-unichat"})
@@ -429,7 +431,7 @@ async def test_web_box_runs_as_a_follow_job_that_a_dropped_reply_picks_up_from_i
         return command
 
     monkeypatch.setattr(run, "box_script", fake_box_script)
-    w = web.Web(d)
+    w = web.Web(drives)
 
     async def fake_whois(*args: str) -> str:
         return json.dumps({"Node": {"Name": f"w-{t1}.tail.ts.net"}})
@@ -481,7 +483,7 @@ async def test_web_box_runs_as_a_follow_job_that_a_dropped_reply_picks_up_from_i
     assert whole.buf.decode().endswith("\nline1\nline2\nexit 3\n")
     await post_box({"task": t2, "lines": 0}, other := BufWriter())
     assert other.buf.startswith(b"HTTP/1.1 403")
-    d.log.db.close()
+    store.db.close()
 
 
 async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -645,8 +647,10 @@ async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask
 
     execs = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title, "run.start": start_stub}
     execs["run.follow"] = lambda id, effect, state: asyncio.sleep(3600)
-    d = Daemon(Log(tmp_path / "delegate.db"), execs)
-    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 3})
+    store = DriveLog(tmp_path / "delegate.db")
+    drives = Drives(store, execs)
+    d = drives.open("ask-2")
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 3, "scoped": True})
     d.submit("owner.said", "C1/1.0", {"text": "mac work", "channel": "C1"})
     await asyncio.sleep(0.05)
     d.submit("owner.said", "C2/1.0", {"text": "other lane", "channel": "C2"})
@@ -655,7 +659,7 @@ async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask
     d.submit("task", "ask-2", {"brief": "build change", "role": "builder", "repo": "yasyf/cc-unichat"})
     await asyncio.sleep(0.05)
     b_run = next(r.id for r in d.state.live(Run) if r.role == "builder")
-    w = web.Web(d)
+    w = web.Web(drives)
 
     class BufWriter:
         def __init__(self) -> None:
@@ -840,15 +844,7 @@ def test_research_only_twelve_ready_cap_ten_starts_ten_and_refills_same_turn() -
     }
     busy = {t["id"]: t["slots_all_busy"] for t in proj["tasks"] if "slots_all_busy" in t}
     assert busy == {tasks[10]: 10, tasks[11]: 10}
-    assert pages.task_info(story.state, story.state[tasks[10]], ()) == (
-        "held",
-        "Waiting for an agent slot, all 10 in use",
-        None,
-        [],
-    )
-    view_tasks = web.project(story.state, 1.0)["tasks"]
-    assert view_tasks[tasks[10]]["status"] == "held"
-    assert view_tasks[tasks[10]]["reason"] == "Waiting for an agent slot, all 10 in use"
+    assert len(pages.slotless(story.state, story.state[tasks[10]])) == 10
 
     done_effs = story("run.ended", runs[0], outcome="ok", result="findings 0")
     started_on_end = [(e.data["role"], e.data["about"]) for e in done_effs if e.kind == "run.start"]
@@ -897,12 +893,7 @@ def test_mixed_six_builder_and_six_research_never_exceed_ten(roles: list[str]) -
     busy = {t["id"]: t["slots_all_busy"] for t in proj["tasks"] if "slots_all_busy" in t}
     assert busy == {tasks[10]: 10, tasks[11]: 10}
     for tid in (tasks[10], tasks[11]):
-        assert pages.task_info(story.state, story.state[tid], ()) == (
-            "held",
-            "Waiting for an agent slot, all 10 in use",
-            None,
-            [],
-        )
+        assert len(pages.slotless(story.state, story.state[tid])) == 10
 
     done_effs = story("run.ended", started_runs[0][1], outcome="ok", result="done 0")
     started_on_end = [(e.data["role"], e.data["about"]) for e in done_effs if e.kind == "run.start"]
@@ -957,18 +948,8 @@ def test_two_lanes_respect_machine_local_cap_and_separate_local_vs_agent_display
         "Waiting for a local slot",
         "Waiting for a local slot",
     )
-    assert pages.task_info(story.state, story.state[t_b5], [story.state[r_b5]]) == (
-        "held",
-        "Waiting for a local slot",
-        None,
-        [],
-    )
-    web_runs = {r["id"]: r for r in web.project(story.state, 1.0)["runs"]}
-    assert (web_runs[r_b5]["status"], web_runs[r_b5]["held"], web_runs[r_b5]["live"]) == (
-        "held",
-        "Waiting for a local slot",
-        False,
-    )
+    detail_b = web.drive_detail(ask_b, story.state, 1.0, {"history": [], "more": None})
+    assert all(r["id"] != r_b5 for r in detail_b["running"])
 
     # Remote builders on lane-b do not need local slots and can fill the remaining 6 lane-b agent slots.
     builders_b: list[str] = []
@@ -1069,12 +1050,7 @@ def test_jobs_do_not_consume_agent_slots_and_local_jobs_need_both_job_and_machin
     eff_qjob = story("task", "ask-2", brief="queued local job", role=JOB, needs={"command": "echo q", "host": "local"})
     qjob_id = f"task-{story.state.seq}"
     assert not any(e.kind == "run.start" for e in eff_qjob)
-    assert pages.task_info(story.state, story.state[qjob_id], ()) == (
-        "held",
-        "Waiting for a job slot, all 2 in use",
-        None,
-        [],
-    )
+    assert len(pages.slotless(story.state, story.state[qjob_id])) == 2
     proj = run.projection(story.state, "lane-a")
     assert {t["id"]: t["slots_all_busy"] for t in proj["tasks"] if "slots_all_busy" in t} == {qjob_id: 2}
     assert dangling(story.state) == [] and stalled(story.state) == []

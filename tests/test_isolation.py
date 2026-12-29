@@ -216,11 +216,12 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
 
         assert (await http_get(port, "/stream"))[0] == 400
         assert (await http_get(port, "/history"))[0] == 400
-        assert (await http_get(port, f"/api/item/{da_task}", {"X-CCU-Token": channel.token}))[0] == 400
+        assert (await http_get(port, f"/api/run/{run_a}/steps", {"X-CCU-Token": channel.token}))[0] == 400
         assert (await http_get(port, "/stream?drive=missing"))[0] == 404
-        assert (await http_get(port, f"/api/item/{db_task}?drive=drive-a", {"X-CCU-Token": channel.token}))[0] == 404
-        code_ok, item_body = await http_get(port, f"/api/item/{da_task}?drive=drive-a", {"X-CCU-Token": channel.token})
-        assert code_ok == 200 and json.loads(item_body)["id"] == da_task
+        assert (await http_get(port, f"/api/run/{run_b}/steps?drive=drive-a", {"X-CCU-Token": channel.token}))[0] == 404
+        code_ok, detail_body = await http_get(port, "/api/drives/drive-a")
+        assert code_ok == 200 and any(w["id"] == da_task for w in json.loads(detail_body)["work"])
+        assert all(w["id"] != db_task for w in json.loads(detail_body)["work"])
         code_h, hist_body = await http_get(port, "/history?drive=drive-a")
         assert code_h == 200 and all(m["subject"] not in (db_ask, db_task, run_b) for m in json.loads(hist_body)["history"])
 
@@ -228,8 +229,8 @@ async def test_simultaneous_drives_isolate_state_spend_holds_mail_faults_and_rea
         stream_writer.write(b"GET /stream?drive=drive-a HTTP/1.1\r\nHost: x\r\n\r\n")
         await stream_writer.drain()
         first = await frames(reader)
-        assert [r["id"] for r in first["view"]["drives"]] == [da_ask]
-        assert db_ask not in first["view"]["asks"] and db_task not in first["view"]["tasks"]
+        assert first["view"]["id"] == "drive-a"
+        assert all(w["id"] != db_task for w in first["view"]["work"])
         db.submit("decide", db_ask, {"doc": QUESTION | {"title": "Beta only?"}})
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(frames(reader), 0.15)
@@ -489,13 +490,10 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     ro_store = log.DriveLog(drives_db, readonly=True)
     try:
         sl, sl_b = ro_store.of("ask-10"), ro_store.of("ask-20")
-        with sl.snapshot() as seq_n:
-            assert web._load_project(sl, seq_n, before_mid, "ask-10", isolated=True)["cost"]["ceilings"] == ro_before["ceilings"]
-            assert web._load_project(sl, seq_n, after_mid, "ask-10", isolated=True)["cost"]["ceilings"] == ro_after["ceilings"]
-        with sl_b.snapshot() as seq_n:
-            got_b_before = web._load_project(sl_b, seq_n, before_mid, "ask-20", isolated=True)["cost"]["ceilings"]
-            got_b_after = web._load_project(sl_b, seq_n, after_mid, "ask-20", isolated=True)["cost"]["ceilings"]
-            assert got_b_before == ro_b_before["ceilings"] and got_b_after == ro_b_after["ceilings"]
+        assert web._load_drive_detail(sl, "ask-10", before_mid)["spend"]["usd"] == pytest.approx(ro_before["dollars"])
+        assert web._load_drive_detail(sl, "ask-10", after_mid)["spend"] is None
+        assert web._load_drive_detail(sl_b, "ask-20", before_mid)["spend"]["usd"] == pytest.approx(ro_b_before["dollars"])
+        assert web._load_drive_detail(sl_b, "ask-20", after_mid)["spend"] is None
         # Verify drive_work_rows uses indexed selection (subjects_work) and show LANE --list uses indexed selection.
         traced: list[str] = []
         ro_store.db.set_trace_callback(traced.append)
@@ -650,21 +648,18 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
                 assert json.loads(cli_run("drive-b", "spend", "--json"))["dollars"] == 0.0
 
                 # Dashboard reads on independent ccu-web-reader succeed while writer loop is stalled on BOTH drives.
-                assert sync_get(f"/api/item/{ask_a}?drive=drive-a")[0] == 403
-                code_a, body_a = sync_get(f"/api/item/{ask_a}?drive=drive-a", {"X-CCU-Token": channel.token})
-                code_b, body_b = sync_get(f"/api/item/{ask_b}?drive=drive-b", {"X-CCU-Token": channel.token})
-                assert code_a == 200 and json.loads(body_a)["title"] == "Before title"
-                assert code_b == 200 and json.loads(body_b)["title"] == "Other drive"
                 assert sync_get("/history?drive=drive-a")[0] == 200
                 assert sync_get("/history?drive=drive-b")[0] == 200
                 code_l, body_l = sync_get("/api/drives")
-                code_d, body_d = sync_get("/api/drives/drive-a")
+                code_a, body_a = sync_get("/api/drives/drive-a")
+                code_b, body_b = sync_get("/api/drives/drive-b")
                 assert code_l == 200 and {d["id"] for d in json.loads(body_l)["drives"]} == {"drive-a", "drive-b"}
-                assert code_d == 200 and json.loads(body_d)["name"] == "Before title"
+                assert code_a == 200 and json.loads(body_a)["name"] == "Before title"
+                assert code_b == 200 and json.loads(body_b)["name"] == "Other drive"
                 sse_seq_a, sse_a = sync_sse_first("/stream?drive=drive-a")
                 _, sse_b = sync_sse_first("/stream?drive=drive-b")
-                assert sse_seq_a == pre_seq_a and sse_a["view"]["asks"][ask_a]["title"] == "Before title"
-                assert ask_b not in sse_a["view"]["asks"] and sse_b["view"]["asks"][ask_b]["title"] == "Other drive"
+                assert sse_seq_a == pre_seq_a and sse_a["view"]["name"] == "Before title"
+                assert sse_a["view"]["id"] == "drive-a" and sse_b["view"]["name"] == "Other drive"
             except BaseException as exc:
                 probe_err.append(exc)
             finally:
@@ -680,11 +675,11 @@ async def test_paused_writer_never_blocks_cli_or_dashboard_reads_on_selected_or_
 
         # Post-commit state is immediately visible to both CLI and dashboard.
         assert json.loads(await asyncio.to_thread(cli_run, "drive-a", "show", ask_a))["title"] == "After title"
-        code_post, body_post = await http_get(port, f"/api/item/{ask_a}?drive=drive-a", {"X-CCU-Token": channel.token})
-        assert code_post == 200 and json.loads(body_post)["title"] == "After title"
+        code_post, body_post = await http_get(port, "/api/drives/drive-a")
+        assert code_post == 200 and json.loads(body_post)["name"] == "After title"
         sse_seq_post, sse_post = await sse_first(port, "/stream?drive=drive-a")
         assert sse_seq_post == da.state.seq and sse_seq_post > pre_seq_a
-        assert sse_post["view"]["asks"][ask_a]["title"] == "After title"
+        assert sse_post["view"]["name"] == "After title"
     finally:
         release.set()
         await channel.close()
@@ -1072,7 +1067,6 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             (f"/api/pages/page-{d1}", None),
             ("/stream?drive=drive-a", None),
             ("/history?drive=drive-a", None),
-            (f"/api/item/{d1}?drive=drive-a", tok),
             ("/api/run/run-a/steps?drive=drive-a", tok),
         ):
             code, hdrs_r, body = await http_get_full(tport, path, hdrs)
@@ -1113,7 +1107,6 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         assert c_pg == 200 and h_pg["cache-control"] == "private, max-age=31536000, immutable" and b"secret-applet" in b_pg
         assert (await http_get(tport, f"/api/pages/page-{d1}"))[0] == 200
         assert (await http_get(tport, f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}"))[0] == 200
-        assert (await http_get(tport, f"/api/item/{d1}?drive=drive-a", tok))[0] == 200
         assert (await http_get(tport, "/api/run/run-a/steps?drive=drive-a", tok))[0] == 200
     finally:
         tailnet.close()
@@ -2423,11 +2416,11 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
         ra, wa, bufa, snapa = await open_sse(port, "/stream?drive=drive-a")
         rb, wb, bufb, _ = await open_sse(port, "/stream?drive=drive-b")
         try:
-            dec_view = snapa["view"]["decisions"][dec_id]
+            dec_view = next(d for d in snapa["view"]["decisions"] if d["id"] == dec_id)
             opts = dec_view["options"]
             assert len(opts) == 2 and opts[0]["label"] == opts[1]["label"] == "Proceed" and opts[0]["id"] != opts[1]["id"]
-            assert snapa["view"]["decisions"][app_id]["options"] == [APPROVE] and "revision" not in snapa["view"]["decisions"][app_id]
-            assert snapa["view"]["decisions"][pq_id]["options"] == ["Keep"] and "revision" not in snapa["view"]["decisions"][pq_id]
+            assert [d["id"] for d in snapa["view"]["decisions"]] == [dec_id]
+            assert [a["approval"] for a in snapa["view"]["approvals"]] == [app_id]
             rev = dec_view["revision"]
             second_opt = opts[1]["id"]
 
@@ -2463,8 +2456,9 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             # Scoped stream change reaches drive-a board after answer, NOT drive-b.
             ch.flush()
             delta_ans = await next_sse(ra, bufa)
-            assert delta_ans["view"]["decisions"][dec_id]["answer"] == "Proceed"
-            assert delta_ans["view"]["decisions"][dec_id]["answer_seq"] == rcpt["receipt"]
+            assert delta_ans["view"]["decisions"][dec_id] is None
+            assert delta_ans["view"]["past_decisions"][dec_id]["answer"] == "Proceed"
+            assert delta_ans["view"]["past_decisions"][dec_id]["answer_seq"] == rcpt["receipt"]
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
@@ -2474,7 +2468,7 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             assert c_u == 200 and da.state[dec_id].open and da.state[dec_id].answer is None
             ch.flush()
             delta_undo = await next_sse(ra, bufa)
-            assert delta_undo["view"]["decisions"][dec_id]["open"] is True and delta_undo["view"]["decisions"][dec_id]["answer"] is None
+            assert delta_undo["view"]["decisions"][dec_id]["id"] == dec_id and delta_undo["view"]["past_decisions"][dec_id] is None
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 

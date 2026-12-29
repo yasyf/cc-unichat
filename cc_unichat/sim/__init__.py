@@ -7,9 +7,8 @@ import tempfile
 import tomllib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import closing, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 from unittest.mock import patch
 
@@ -17,11 +16,8 @@ from .. import cci, changes, hosts
 from ..daemon import Daemon
 from ..effects import EXECUTORS, Executor, Outcome, Refused
 from ..intake import TRANSPORT, follow
-from ..log import INDEX, DriveLog, Log, load_state
-from ..model import Ask, Effect, Event, Lane, State, Subject
-from ..reduce import sync_lanes
-
-SHARED_KINDS = frozenset(("Budget", "Ruling", "Heard", "Hold", "Follower", "Transport"))
+from ..log import DriveLog, Log, carry, load_state
+from ..model import Ask, Effect, Event, Lane, State
 
 
 @dataclass(frozen=True)
@@ -150,72 +146,18 @@ def preview_executors(scenario: Scenario) -> dict[str, Executor]:
 
 def scoped_store(src: Path, dest: Path) -> DriveLog:
     """Project a played simulation Log into an isolated per-drive DriveLog for scoped dashboard preview."""
+    store = DriveLog(dest)
     with closing((legacy := Log(src, readonly=True)).db):
         state = load_state(legacy.db)[0] or State()
-        ev_rows = legacy.db.execute("select seq, at, kind, subject, data from events order by seq").fetchall()
-
-    lane_drive: dict[str, str] = {}
-    for ln in state.of(Lane):
-        asks = sorted(
-            (a for a in state.of(Ask) if a.lane == ln.id and not a.deleted),
-            key=lambda a: (not a.open, a.parent is not None, hosts.seq(a.id), a.id),
-        )
-        lane_drive[ln.id] = asks[0].id if asks else ln.id
-    drives = list(dict.fromkeys(lane_drive.values()))
-    if not drives:
-        asks = sorted((a for a in state.of(Ask) if not a.deleted), key=lambda a: (hosts.seq(a.id), a.id))
-        drives = [asks[0].id if asks else "sim"]
-    default = drives[0]
-
-    def owner(sid: str, seen: frozenset[str] = frozenset()) -> str | None:
-        if not sid or sid in seen:
-            return None
-        if sid in lane_drive:
-            return lane_drive[sid]
-        if sid in drives:
-            return sid
-        s = state.subjects.get(sid)
-        if s is None or type(s).__name__ in SHARED_KINDS:
-            return None
-        nxt = seen | {sid}
-        if isinstance(ln := getattr(s, "lane", None), str) and ln in lane_drive:
-            return lane_drive[ln]
-        for attr in ("ask", "about", "change", "parent", "run"):
-            if isinstance(ref := getattr(s, attr, None), str) and (found := owner(ref, nxt)):
-                return found
-        for pref in ("page-", "release-"):
-            if sid.startswith(pref) and (found := owner(sid.removeprefix(pref), nxt)):
-                return found
-        return None
-
-    by_drive: dict[str, list[Subject]] = {d: [] for d in drives}
-    shared: list[Subject] = []
-    for s in state.subjects.values():
-        if type(s).__name__ in SHARED_KINDS:
-            shared.append(s)
-        else:
-            by_drive[owner(s.id) or default].append(s)
-
-    store = DriveLog(dest)
-    store.db.execute("begin immediate")
-    with store.db:
-        for seq_n, ev_at, kind, subject, raw_data in ev_rows:
-            ed = json.loads(raw_data)
-            dr = owner(subject) or next(
-                (found for k in ("lane", "ask", "about", "run", "change", "decision") if isinstance(v := ed.get(k), str) and (found := owner(v))),
-                default,
+        lanes = {
+            ln.id: asks[0].id
+            for ln in state.of(Lane)
+            if (
+                asks := sorted(
+                    (a for a in state.of(Ask) if a.lane == ln.id and not a.deleted),
+                    key=lambda a: (not a.open, a.parent is not None, hosts.seq(a.id), a.id),
+                )
             )
-            store.db.execute("insert into events values(?,?,?,?,?,?)", (seq_n, dr, ev_at, kind, subject, raw_data))
-            store.db.execute(INDEX, (seq_n, f"\x1f{dr}\x1f", raw_data))
-        for dr, subs in by_drive.items():
-            has_meta = any(isinstance(s, Lane) and s.id == hosts.META for s in subs)
-            extra = [
-                replace(s, scoped=True, **({} if has_meta else {"meta": 0.0, "meta_base": None}))
-                if type(s).__name__ == "Budget"
-                else s
-                for s in shared
-            ]
-            d_def = state.defects if dr == default else MappingProxyType({})
-            st_d = sync_lanes(State(), replace(State().put(*subs, *extra), seq=state.seq, defects=d_def))
-            store.persist(dr, State(), st_d, {}, full=True)
+        }
+        carry(legacy, store, lanes)
     return store

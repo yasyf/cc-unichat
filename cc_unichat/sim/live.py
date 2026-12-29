@@ -46,7 +46,6 @@ LOOK = (
 VERDICTS = {"na": "It does not apply to this post.", "pass": "The post meets it.", "fail": "The post breaks it."}
 WHOLE = {"good": "The owner would call it good.", "bad": "The owner would call it bad."}
 BREAKS = ("It clearly breaks that criterion.", "It meets it, or the criterion does not apply to this post.")
-READY = "window.__ccuReady()"
 SCOPED_READY = (
     "(async () => {"
     "const done = () => {"

@@ -24,12 +24,10 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.13", "3.14"]
-        shard: [web, drive-shell, rest]
+        shard: [web, rest]
         include:
           - shard: web
-            paths: "tests/test_web.py -k 'not drive_shell'"
-          - shard: drive-shell
-            paths: tests/test_web.py -k drive_shell
+            paths: tests/test_web.py
           - shard: rest
             paths: tests --ignore=tests/test_web.py
     name: test (${{ matrix.python-version }}, ${{ matrix.shard }})
@@ -75,9 +73,7 @@ jobs:
       matrix:
         include:
           - shard: web
-            paths: "tests/test_web.py -k 'not drive_shell'"
-          - shard: drive-shell
-            paths: tests/test_web.py -k drive_shell
+            paths: tests/test_web.py
           - shard: rest
             paths: tests --ignore=tests/test_web.py
     name: macos (${{ matrix.shard }})

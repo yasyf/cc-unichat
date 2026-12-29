@@ -1241,9 +1241,6 @@ async def test_superseded_decision_links_replacement_handles_late_or_failed_deli
     assert Effect("publish", {"post": "post-3"}) in wd_effects
     assert story.state[wd_post].to is None
     assert markers(await channel.draw(story.state[wd_post], story.state)) == (0, 1, 0, 1)
-    assert (
-        pages.closed_line(story.state, story.state["dec-3"]) == "Closed Nov 14 11:13 PM: Superseded — Updated ship day"
-    )
 
     # Before dec-B publishes (or while its delivery fails), old card renders clean words without raw braces or dead URL.
     story("effect.failed", "9.0", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": post_b})
