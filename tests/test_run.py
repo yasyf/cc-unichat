@@ -1016,6 +1016,54 @@ async def test_stopping_a_run_ends_the_process_it_launched_removes_its_checkout_
     stranger.wait()
 
 
+async def test_stopping_a_run_before_wrapper_pid_file_exists_kills_owned_wrapper_and_spares_strangers(
+    tmp_path: Path,
+) -> None:
+    # 1. Missing and empty pid files still stop a positively identified owned wrapper process group.
+    for name, empty in (("missing", False), ("empty", True)):
+        stream = tmp_path / f"{name}.jsonl"
+        stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        gate = stream.with_suffix(".pid")
+        pid = run.detach(["sleep", "30"], stream, b"", gate)
+        await until_true(lambda: gate.exists() and bool(gate.read_text().strip()))
+        gate.write_text("") if empty else gate.unlink()
+        launched = Run(id=f"run-{name}", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream), pid=pid)
+        kind, _, data = await run.stop(f"10.{name}", Effect("run.stop", {"run": launched.id}), State().put(launched))
+        assert (kind, data["outcome"]) == ("run.ended", "lost") and data["result"].startswith("stopped")
+        assert os.waitpid(pid, 0)[1] != 0
+
+    # 2. Missing/empty pid file never proves ownership for unrelated processes, decoy sh -c, or another run's wrapper.
+    stream_m = tmp_path / "unowned.jsonl"
+    stream_m.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+    gate_m = stream_m.with_suffix(".pid")
+    other_stream = tmp_path / "other.jsonl"
+    other_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+    other_gate = other_stream.with_suffix(".pid")
+    stranger = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    decoy = subprocess.Popen(["sh", "-c", "sleep 30", str(gate_m)], start_new_session=True)
+    other_pid = run.detach(["sleep", "30"], other_stream, b"", other_gate)
+    try:
+        await until_true(lambda: other_gate.exists() and bool(other_gate.read_text().strip()))
+        for rid, target_pid, make_empty in (
+            ("run-stranger", stranger.pid, False),
+            ("run-decoy", decoy.pid, True),
+            ("run-other", other_pid, False),
+        ):
+            gate_m.write_text("") if make_empty else gate_m.unlink(missing_ok=True)
+            row = Run(id=rid, wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream_m), pid=target_pid)
+            await run.stop(f"11.{rid}", Effect("run.stop", {"run": rid}), State().put(row))
+        assert stranger.poll() is None and decoy.poll() is None and run.living(other_pid)
+        # 3. Mismatched pid file rejects even a live owned wrapper.
+        other_gate.write_text(f"{stranger.pid}\n")
+        assert not await run.ours(other_pid, other_stream)
+    finally:
+        for proc in (stranger, decoy):
+            proc.terminate()
+            proc.wait()
+        os.killpg(other_pid, signal.SIGTERM)
+        os.waitpid(other_pid, 0)
+
+
 CUT_OFF = """#!/bin/sh
 { printf '%s' "$*" | tr '\\n' ' '; echo; } >> "$FAKE_LOG/claude"
 cat > /dev/null

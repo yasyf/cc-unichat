@@ -846,8 +846,11 @@ def head_hooks(tree: str, ref: str, *, base: bool = True, pushes: bool = False) 
     )
 
 
+DETACH_CLAIM = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
+DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
+
+
 def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str = "", fifo: str = "") -> str:
-    claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
     if fifo:
         run_cmd = (
             's=0; trap \'trap "" USR1; s=1; kill -TERM "$p" 2>/dev/null\' USR1; '
@@ -858,8 +861,8 @@ def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str =
     else:
         run_cmd, kill_p = '"$@"; rc=$?', ""
     return (
-        f"{claim}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
-        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\"; exit \"$rc\""
+        f"{DETACH_CLAIM}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
+        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; {DETACH_END}"
     )
 
 
@@ -2273,12 +2276,30 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     return kind, subject, {**data, **extra}
 
 
-async def ours(pid: int | None, stream: Path) -> bool:
-    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid] if living(pid) else []
-    if not gates:
+def _owns_wrapper(shown: str, gate: Path) -> bool:
+    exe, sep, rest = shown.strip().partition(" -c ")
+    if not sep or exe not in ("sh", "/bin/sh", "/usr/bin/sh") or not rest.startswith(f"{DETACH_CLAIM}; "):
         return False
+    tail = f"{DETACH_END} {gate}"
+    at = rest.find(tail)
+    return at >= 0 and (at + len(tail) == len(rest) or rest[at + len(tail)].isspace())
+
+
+async def ours(pid: int | None, stream: Path) -> bool:
+    if pid is None or not living(pid):
+        return False
+    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid]
+    gate = stream.with_suffix(".pid")
+    if not gates:
+        if read_pid(gate) is not None:
+            return False
+        try:
+            if os.getpgid(pid) != pid:
+                return False
+        except OSError:
+            return False
     code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))
-    return not code and any(str(g) in shown for g in gates)
+    return not code and (any(str(g) in shown for g in gates) if gates else _owns_wrapper(shown, gate))
 
 
 def closed(
