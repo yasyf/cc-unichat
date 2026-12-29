@@ -4658,13 +4658,16 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert len([e for e in dr1.store.events("lane-new") if e.kind == "budget.configured"]) == 1
 
         # Meta authority is initialized only on lane-meta; invalid budget_config refuses with no partial drive creation.
-        r_meta = await run_cli(["lane", spend.META, "--brief", "Meta drive"])
-        assert r_meta.exit_code == 0 and json.loads(r_meta.output)["drive"] == spend.META, r_meta.output
-        b_meta = dr1.daemons[spend.META].state[BUDGET]
-        assert (b_meta.meta, b_meta.meta_base, b_meta.scoped) == (0.2, 50.0, True)
-        bad_dr = Drives(dr1.store, {}, budget_config={"ceilings": {}, "zone": "No/Such_Zone", "meta": 0.1})
-        assert "refused" in bad_dr.answer({"kind": "lane.configured", "subject": "lane-broken", "data": {"channel": "Cb"}})
-        assert "lane-broken" not in bad_dr.daemons and "lane-broken" not in dr1.store.drives()
+        with contextlib.closing((meta_store := log.DriveLog(tmp_path / "meta.db")).db):
+            m_dr = Drives(meta_store, {}, budget_config=dr1._budget_config)
+            assert m_dr.answer({"kind": "lane.configured", "subject": spend.META, "data": {"channel": "Cm"}}).get("drive") == spend.META
+            b_meta = m_dr.daemons[spend.META].state[BUDGET]
+            assert (b_meta.meta, b_meta.meta_base, b_meta.scoped) == (0.2, 50.0, True)
+            if (mt := m_dr.daemons[spend.META].timer) is not None:
+                mt.cancel()
+            bad_dr = Drives(meta_store, {}, budget_config={"ceilings": {}, "zone": "No/Such_Zone", "meta": 0.1})
+            assert "refused" in bad_dr.answer({"kind": "lane.configured", "subject": "lane-broken", "data": {"channel": "Cb"}})
+            assert "lane-broken" not in bad_dr.daemons and "lane-broken" not in meta_store.drives()
 
         assert "worker limit 5" in (await run_cli(["drive", "check", "lane-new", str(paths["six"])])).output
         assert "worker limit 4" in (await run_cli(["drive", "check", "lane-new", str(paths["plan4"])])).output
