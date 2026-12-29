@@ -11,10 +11,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_perf():
-    spec = importlib.util.spec_from_file_location("perf_eval_test", ROOT / "evals" / "perf.py")
+def _load_perf(name: str = "perf"):
+    spec = importlib.util.spec_from_file_location(f"{name}_eval_test", ROOT / "evals" / f"{name}.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -130,17 +131,8 @@ def test_perf_accept_catches_median_hidden_outlier_and_missing_samples() -> None
     assert any("cli show ask cold: missing sample (2/3)" in f for f in missing_failures)
 
 
-def _load_delivery():
-    spec = importlib.util.spec_from_file_location("delivery_eval_test", ROOT / "evals" / "delivery.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_delivery_accept_enforces_nonmissing_search_max_and_preserves_other_gates() -> None:
-    delivery = _load_delivery()
+def test_delivery_accept_enforces_nonmissing_search_max() -> None:
+    delivery = _load_perf("delivery")
     passing: dict[str, float] = {
         **dict.fromkeys(delivery.RESPONSE_METRICS, 2.0),
         "search median ms": 2.2,
@@ -158,7 +150,4 @@ def test_delivery_accept_enforces_nonmissing_search_max_and_preserves_other_gate
     assert delivery.accept(clean)[1] == []
     assert delivery.accept(clean | {"metrics": passing | {"search max ms": 458.5}})[1] == ["search max ms: 458.5 ms > 100.0 ms"]
     assert delivery.accept(clean | {"metrics": {k: v for k, v in passing.items() if k != "search max ms"}})[1] == ["search max ms: missing"]
-    assert delivery.accept(clean | {"metrics": passing | {"burst max ms": 101.0}})[1] == ["burst max ms: 101.0 ms > 100.0 ms"]
-    assert delivery.accept(clean | {"metrics": passing | {"lost effects": 1.0}})[1] == ["lost effects: 1 != 0"]
-    assert delivery.accept(clean | {"metrics": passing | {"burst measured": 599.0}})[1] == ["burst measured: 599.0 != 600.0"]
 

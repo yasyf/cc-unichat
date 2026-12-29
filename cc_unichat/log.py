@@ -355,7 +355,6 @@ def is_drive_log(path: Path | str) -> bool:
 
 class Log:
     _on: tuple[str, tuple[str, ...]] = ("", ())
-    on_commit: Callable[[], None] | None = None
 
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path, self.on_commit = Path(path), None
@@ -933,13 +932,7 @@ class DriveLog:
                 raise StateError(f"{self.path} is fenced after carry_back and cannot be opened for writing")
             self.db.executescript(DRIVE_SCHEMA)
 
-    @contextmanager
-    def _tx(self) -> Iterator[None]:
-        self.db.execute("begin immediate")
-        with self.db:
-            yield
-        if self.on_commit is not None:
-            self.on_commit()
+    _committed, _tx = Log._committed, Log._tx
 
     def fenced(self) -> bool:
         return bool(self.db.execute(FENCE_CHECK).fetchone())

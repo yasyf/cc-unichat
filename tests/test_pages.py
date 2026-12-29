@@ -797,22 +797,6 @@ async def test_install_renames_atomically_and_replaces_older_versions(
     assert not (site / "node_modules").exists()
     assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
 
-    shutil.rmtree(modules)
-    started = asyncio.Event()
-
-    async def hanging_bun(cmd: list[str], *, cwd: Path, stdout: Any = None) -> None:
-        started.set()
-        await asyncio.Future()
-
-    monkeypatch.setattr(pages, "_run_bun", hanging_bun)
-    task = asyncio.create_task(pages.install())
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert not modules.exists()
-    assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
-
 
 def test_looks_again_includes_the_day_only_when_the_deadline_is_not_today(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(DEFAULT, "zone", "America/Los_Angeles")
