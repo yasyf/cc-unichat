@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
 import { Blocks, PageLinkProvider, type LinkMap, type PageBlock } from "./blocks";
+import { ensureCcPageDefined, readStandalonePage, StandalonePageApp } from "./cc-page";
 import { ApprovalView, DriveContext } from "./context";
 import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
@@ -162,23 +163,43 @@ export function DashboardApp() {
   );
 }
 
+export function bootApp(
+  doc: Pick<Document, "getElementById"> & { title: string },
+  mountNode: HTMLElement,
+  opts: { startBoot?: typeof startBoardBoot; render?: (node: React.ReactElement) => void; ensurePage?: () => Promise<void> } = {},
+): "standalone" | "dashboard" {
+  const renderInto = opts.render ?? ((el: React.ReactElement) => {
+    const root = createRoot(mountNode);
+    flushSync(() => { root.render(el); });
+  });
+  const embedded = readStandalonePage(doc);
+  if (embedded.found) {
+    doc.title = embedded.page?.title || "Page unavailable";
+    const ensure = opts.ensurePage ?? ensureCcPageDefined;
+    void ensure().then(() => {
+      renderInto(<StandalonePageApp page={embedded.page} error={embedded.error} />);
+    });
+    return "standalone";
+  }
+  void (opts.ensurePage ?? ensureCcPageDefined)();
+  const boot = (opts.startBoot ?? startBoardBoot)();
+  if (typeof window !== "undefined") window.__ccuPerf = { bootMs: boot?.t0 ?? null, appStartMs: APP_START_MS, mountEndMs: 0 };
+  const mount = () => {
+    renderInto(<DashboardApp />);
+    if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
+  };
+  if (boot) {
+    let done = false;
+    const go = () => { if (!done) { done = true; mount(); } };
+    const timer = setTimeout(go, 120);
+    void boot.readyP.finally(() => { clearTimeout(timer); go(); });
+  } else {
+    mount();
+  }
+  return "dashboard";
+}
+
 if (typeof document !== "undefined") {
   const mountNode = document.getElementById("root");
-  if (mountNode) {
-    const boot = startBoardBoot();
-    if (typeof window !== "undefined") window.__ccuPerf = { bootMs: boot?.t0 ?? null, appStartMs: APP_START_MS, mountEndMs: 0 };
-    const mount = () => {
-      const root = createRoot(mountNode);
-      flushSync(() => { root.render(<DashboardApp />); });
-      if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
-    };
-    if (boot) {
-      let done = false;
-      const go = () => { if (!done) { done = true; mount(); } };
-      const timer = setTimeout(go, 120);
-      void boot.readyP.finally(() => { clearTimeout(timer); go(); });
-    } else {
-      mount();
-    }
-  }
+  if (mountNode) bootApp(document, mountNode);
 }
