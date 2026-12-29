@@ -647,11 +647,28 @@ def _drive_notes(repo_name: str | None, drive_id: str) -> tuple[list[Path], list
             cfg = tomllib.loads(cfg_path.read_text())
         except (OSError, tomllib.TOMLDecodeError) as error:
             _notes_error("config", type(error).__name__)
-    drive_cfg = ((cfg.get("notes") or {}).get("drives") or {}).get(drive_id) or {} if drive_id else {}
+
+    def table(parent: Mapping[str, Any], key: str, why: str) -> Mapping[str, Any]:
+        if (val := parent.get(key)) is None or isinstance(val, Mapping):
+            return val or {}
+        return _notes_error("config", why) or {}
+
+    def str_list(parent: Mapping[str, Any], key: str) -> list[str]:
+        if (val := parent.get(key)) is None:
+            return []
+        if not isinstance(val, list):
+            return _notes_error("config", f"invalid {key}") or []
+        out = [s for e in val if isinstance(e, str) and (s := e.strip())]
+        if len(out) != len(val):
+            _notes_error("config", f"invalid {key} entry")
+        return out
+
+    drives = table(table(cfg, "notes", "invalid notes"), "drives", "invalid notes.drives")
+    drive_cfg = table(drives, drive_id, "invalid drive notes") if drive_id else {}
     raw = [r.clone] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
-    raw += [r.clone if (r := REPOS.get(e)) and r.clone else Path(e).expanduser() for e in drive_cfg.get("repos") or ()]
+    raw += [r.clone if (r := REPOS.get(e)) and r.clone else Path(e).expanduser() for e in str_list(drive_cfg, "repos")]
     stores = list({p.expanduser().resolve(strict=False): p for p in raw}.values())
-    standing = list(dict.fromkeys(s.strip().lower() for s in drive_cfg.get("standing") or () if HEX_ID_RE.fullmatch(s.strip())))
+    standing = list(dict.fromkeys(s.lower() for s in str_list(drive_cfg, "standing") if HEX_ID_RE.fullmatch(s)))
     return stores, standing
 
 

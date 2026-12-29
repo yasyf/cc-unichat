@@ -216,3 +216,29 @@ async def test_remote_first_launch_sanitized_lookup_failures_still_start(
     monkeypatch.setattr(run, "spawned", empty)
     assert (await _start_in_drive("drive-a", "4.9", eff, s))[0] == "run.started"
     assert "durable answers lookup failed (config): TOMLDecodeError" in capsys.readouterr().err
+
+    # Blank repo entries and ill-typed optional config log sanitized errors, skip bad settings, never query cwd, and preserve task repo matching.
+    seen_stores: list[str] = []
+
+    async def task_only(*argv: str, **kw: Any) -> tuple[int, str]:
+        seen_stores.append(argv[2])
+        return 0, json.dumps([_ans("7777aaaa", "Task ok?", "Task repo survived", 2.0)])
+
+    monkeypatch.setattr(run, "spawned", task_only)
+    bad_cfgs = (
+        ('notes = "RAW_BAD_NOTES"\n', "invalid notes"),
+        ('[notes]\ndrives = "RAW_BAD_DRIVES"\n', "invalid notes.drives"),
+        ('[notes.drives]\n"drive-a" = "RAW_BAD_DRIVE"\n', "invalid drive notes"),
+        ('[notes.drives."drive-a"]\nrepos = "/raw/not-a-list"\n', "invalid repos"),
+        ('[notes.drives."drive-a"]\nrepos = ["", "   ", 123]\n', "invalid repos entry"),
+        ('[notes.drives."drive-a"]\nstanding = "57a4d01"\n', "invalid standing"),
+        ('[notes.drives."drive-a"]\nstanding = ["", "   ", 42]\n', "invalid standing entry"),
+    )
+    for idx, (toml_body, want) in enumerate(bad_cfgs, 10):
+        seen_stores.clear()
+        (run.HOME / "config.toml").write_text(toml_body)
+        assert (await _start_in_drive("drive-a", f"4.{idx}", eff, s))[0] == "run.started"
+        err = capsys.readouterr().err
+        assert f"durable answers lookup failed (config): {want}" in err
+        assert all(leak not in err for leak in ("RAW_", "/raw/", "57a4d01"))
+        assert seen_stores == [str(app_clone)] and "Task repo survived" in prompts[-1]
