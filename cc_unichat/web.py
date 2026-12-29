@@ -14,7 +14,7 @@ import threading
 import uuid
 import zlib
 from collections import Counter, defaultdict
-from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -623,6 +623,7 @@ def _decision_detail(
     held: Mapping[str, set[str]],
     *,
     archived: Mapping[str, tuple[str, Subject]] | None = None,
+    deferred_pages: Collection[str] = (),
 ) -> dict[str, Any]:
     cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
     norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
@@ -655,9 +656,14 @@ def _decision_detail(
     }
     labels, by_id = {o["label"] for o in options}, {o["id"]: o["label"] for o in options}
     rec_label = rec if isinstance(rec, str) and rec in labels else by_id.get(rec) if isinstance(rec, str) else None
-    pg = p if isinstance(p := state.subjects.get(f"page-{d.id}"), pages.Page) and not pages.withdrawn(state, p, posts) else None
-    split = _page_content_bytes(state, pg, posts, archived=archived, drive_id=drive_id) if pg else None
-    page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(pg.id, safe='')}/{split[1]}" if pg and split else None
+    pg_id = f"page-{d.id}"
+    if pg_id in deferred_pages:
+        pg, split, page_content_url, page_deferred = None, None, None, True
+    else:
+        pg = p if isinstance(p := state.subjects.get(pg_id), pages.Page) and not pages.withdrawn(state, p, posts) else None
+        split = _page_content_bytes(state, pg, posts, archived=archived, drive_id=drive_id) if pg else None
+        page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(pg.id, safe='')}/{split[1]}" if pg and split else None
+        page_deferred = False
     since = int(min(p.at for p in ps)) if (ps := posts.get(d.id)) else None
     bkinds = (
         (Change, 0, lambda s: s.title or "A pull request"),
@@ -665,7 +671,7 @@ def _decision_detail(
         (Decision, 2, lambda s: title(s.doc) or s.title or ("A pull request approval" if isinstance(s, Approval) else "A decision")),
     )
     b_rows = sorted((n, s.id, fn(s)) for i in blocking(held, d.id) for cls, n, fn in bkinds if isinstance(s := state.subjects.get(i), cls))
-    return {
+    out = {
         "id": d.id,
         "ask": d.ask,
         "title": title(d.doc) or d.title or "",
@@ -688,6 +694,9 @@ def _decision_detail(
             drive_id=drive_id,
         ),
     }
+    if page_deferred:
+        out["page_deferred"] = True
+    return out
 
 
 def _drive_progress(state: State) -> dict[str, int] | None:
@@ -863,10 +872,14 @@ def drive_detail(
     archived: Mapping[str, tuple[str, Subject]] | None = None,
     has_finished_runs: bool | None = None,
     question_receipts: Sequence[Mapping[str, Any]] = (),
+    deferred_pages: Collection[str] = (),
 ) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
-    decisions = [_decision_detail(drive_id, state, d, posts, held, archived=archived) for d in decs]
+    decisions = [
+        _decision_detail(drive_id, state, d, posts, held, archived=archived, deferred_pages=deferred_pages)
+        for d in decs
+    ]
     approvals = [
         {
             "id": c.id,
@@ -945,6 +958,33 @@ def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[
         return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert)
 
 
+def _parse_defer(qs: Mapping[str, list[str]], header: str = "") -> frozenset[str]:
+    raw = [header, *qs.get("defer", ())]
+    return frozenset(tok for part in raw for item in part.split(",") if (tok := item.strip().lower()) in ("history", "pages"))
+
+
+def _existing_page_ids(ro: Log, pids: Sequence[str]) -> set[str]:
+    if not pids:
+        return set()
+    on, d = ro._on
+    found: set[str] = set()
+    for i in range(0, len(pids), 500):
+        chunk = pids[i : i + 500]
+        qs = ",".join("?" for _ in chunk)
+        rows = ro.db.execute(f"select id from subjects where {on}kind = 'Page' and id in ({qs})", (*d, *chunk)).fetchall()
+        found.update(r[0] for r in rows)
+    return found
+
+
+def _primary_decision_id(decs: Sequence[Decision], posts: Mapping[str, Sequence[Post]]) -> str | None:
+    oldest_id, oldest_since = None, None
+    for d in decs:
+        since = int(min(p.at for p in ps)) if (ps := posts.get(d.id)) else None
+        if since and since > 0 and (oldest_since is None or since < oldest_since):
+            oldest_id, oldest_since = d.id, since
+    return oldest_id or (decs[0].id if decs else None)
+
+
 def _load_drive_detail_at(
     ro: Log,
     seq_n: int,
@@ -954,6 +994,8 @@ def _load_drive_detail_at(
     inert: bool = False,
     after: int = 0,
     include_history: bool = True,
+    check_history: bool = False,
+    defer_pages: str = "unopened",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     subs: dict[str, Subject] = {}
     subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget"))
@@ -964,18 +1006,45 @@ def _load_drive_detail_at(
     if orig_runs := [d.run for d in subs.values() if isinstance(d, Decision) and not d.open and d.run and d.run not in subs]:
         subs.update(ro.by_ids(orig_runs))
     _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
-    root = _drive_root(ro.state(subs, seq_n), drive_id)
-    open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open and not isinstance(s, Approval | PastQueue)]
-    pids = [*(f"page-{d.id}" for d in open_decs), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
+    base_state = ro.state(subs, seq_n)
+    root = _drive_root(base_state, drive_id)
+    posts = pages.posts_by(base_state)
+    open_decs = sorted(
+        (
+            s
+            for s in subs.values()
+            if isinstance(s, Decision) and s.open and not isinstance(s, Approval | PastQueue) and not pages.rejected(base_state, s, posts)
+        ),
+        key=lambda d: (seq(d.id), d.id),
+    )
+    if defer_pages == "all":
+        eager_ids: set[str] = set()
+    elif defer_pages == "unopened":
+        primary = _primary_decision_id(open_decs, posts)
+        eager_ids = {f"page-{primary}"} if primary else set()
+    else:
+        eager_ids = {f"page-{d.id}" for d in open_decs}
+    deferred_pages = _existing_page_ids(ro, [f"page-{d.id}" for d in open_decs if f"page-{d.id}" not in eager_ids])
+    title_pids = [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]
+    pids = [*eager_ids, *(p for p in title_pids if p not in eager_ids)]
+    loaded_dec_pages: list[pages.Page] = []
     if pids:
         loaded_p = ro.by_ids(pids)
         subs.update(loaded_p)
-        _load_posts(ro, subs, (x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about)))
-    ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
+        loaded_dec_pages = [p for pid, p in loaded_p.items() if pid in eager_ids and isinstance(p, pages.Page)]
+        if loaded_dec_pages:
+            _load_posts(ro, subs, (x for p in loaded_dec_pages for x in (p.id, p.about)))
+    ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in loaded_dec_pages)]
     _load_ref_pages(ro, subs, ref_payload)
     archived = _load_archived_refs(ro, subs, ref_payload)
     q_recs = _load_questions(ro, subs)
-    hist = _load_page(ro, seq_n, after=after) if include_history else {"history": [], "more": None}
+    if include_history:
+        hist = _load_page(ro, seq_n, after=after)
+    elif check_history:
+        has_hist = seq_n > 0 and bool(ro.page(MOMENTS, 0, seq_n + 1, 1))
+        hist = {"history": [], "more": seq_n + 1 if has_hist else None}
+    else:
+        hist = {"history": [], "more": None}
     detail = drive_detail(
         drive_id,
         ro.state(subs, seq_n),
@@ -985,15 +1054,32 @@ def _load_drive_detail_at(
         archived=archived,
         has_finished_runs=ro.has_finished_runs(),
         question_receipts=q_recs,
+        deferred_pages=deferred_pages,
     )
     return detail, hist
 
 
 def _load_drive_detail(
-    ro: Log, drive_id: str, at: float, *, inert: bool = False, include_history: bool = True
+    ro: Log,
+    drive_id: str,
+    at: float,
+    *,
+    inert: bool = False,
+    include_history: bool = True,
+    check_history: bool = False,
+    defer_pages: str = "unopened",
 ) -> dict[str, Any]:
     with ro.snapshot() as seq_n:
-        return _load_drive_detail_at(ro, seq_n, drive_id, at, inert=inert, include_history=include_history)[0]
+        return _load_drive_detail_at(
+            ro,
+            seq_n,
+            drive_id,
+            at,
+            inert=inert,
+            include_history=include_history,
+            check_history=check_history,
+            defer_pages=defer_pages,
+        )[0]
 
 
 def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] | None = None) -> dict[str, Any]:
@@ -1184,6 +1270,7 @@ class Web:
         self.token = webhook.secret(self._db_path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
+        self.notify_streams: set[asyncio.Event] = set()
         self.timer: asyncio.TimerHandle | None = None
         self._writer_loop: asyncio.AbstractEventLoop | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1263,11 +1350,21 @@ class Web:
                 return "owner.said", f"{WEB}{id}", {"text": value} | ({"about": about} if about else {})
         raise WebError(f"not a control the dashboard draws: {action}")
 
-    def _record(self, said: list[dict[str, Any]], drive: str) -> None:
+    def _record(self, said: list[dict[str, Any]], drive: str, seq_n: int = 0, notify_dirty: bool = True) -> None:
+        any_wake = False
         for woke, p in self.streams.items():
-            if said and self.drives[woke] == drive:
+            if self.drives[woke] != drive:
+                continue
+            if said:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
-        if self.streams and self.timer is None:
+            if woke in self.notify_streams:
+                if (notify_dirty or said) and seq_n > p.get("sent_seq", 0):
+                    p["dirty"] = True
+                    p["seq"] = max(p.get("seq", 0), seq_n)
+                    any_wake = True
+            else:
+                any_wake = True
+        if any_wake and self.streams and self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
 
     def _wake_tx(self, drive: str) -> None:
@@ -1285,10 +1382,11 @@ class Web:
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         said = [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
+        notify_dirty = event.kind not in ("run.alive", "reacted")
         if (loop := self._loop) is not None and loop.is_running():
-            loop.call_soon_threadsafe(self._record, said, drive)
+            loop.call_soon_threadsafe(self._record, said, drive, event.seq, notify_dirty)
         else:
-            self._record(said, drive)
+            self._record(said, drive, event.seq, notify_dirty)
 
     async def _wait_transcript(
         self, drive: str, subject: str, after: int, follow_turn: bool
@@ -1414,12 +1512,28 @@ class Web:
         if not self.streams:
             return
         now = self.daemon.now()
+        full_drives = {self.drives[w] for w in self.streams if w not in self.notify_streams}
         views: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
-        with self._ro_drives() as ro_store:
-            for d in set(self.drives.values()):
-                v = _load_drive_detail(ro_store.of(d), d, now, inert=ro_store.inert(d), include_history=False)
-                views[d] = (v, fingerprints(v), v["position"])
+        if full_drives:
+            with self._ro_drives() as ro_store:
+                for d in full_drives:
+                    v = _load_drive_detail(ro_store.of(d), d, now, inert=ro_store.inert(d), include_history=False)
+                    views[d] = (v, fingerprints(v), v["position"])
         for woke, p in self.streams.items():
+            if woke in self.notify_streams:
+                said = p.get("moments", [])
+                if not p.get("dirty") and not said:
+                    continue
+                seq_out = p.get("seq", p.get("sent_seq", 0))
+                if seq_out <= p.get("sent_seq", 0) and not said:
+                    p["dirty"] = False
+                    continue
+                p["dirty"] = False
+                p["sent_seq"] = max(p.get("sent_seq", 0), seq_out)
+                p["seq"] = seq_out
+                p["moments"] = said
+                woke.set()
+                continue
             sent, (view, shown, seq_n) = self.digests[woke], views[self.drives[woke]]
             said = p.get("moments", [])
             if shown == sent[1] and not said:
@@ -1520,7 +1634,7 @@ class Web:
         except json.JSONDecodeError:
             return None
 
-    def drives_api(self, path: str, qs: Mapping[str, list[str]], accept: str = "") -> bytes:
+    def drives_api(self, path: str, qs: Mapping[str, list[str]], accept: str = "", defer_hdr: str = "") -> bytes:
         if path == "/api/drives":
             if not all(d.ready for d in self.daemon.daemons.values()):
                 return _json(503, {"error": STARTING})
@@ -1554,6 +1668,20 @@ class Web:
             if found is None or not isinstance(found[1], Ruling | Record):
                 return _json(404, {"error": "not_found"})
             return response(200, _render_citation_html(target, found[0], found[1]), "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
+        if len(parts) == 3 and parts[1] == "pages":
+            drive_id, page_id = unquote(parts[0]), unquote(parts[2])
+            if any(not v or "/" in v or "\x00" in v for v in (drive_id, page_id)) or not PAGE_REF_RE.fullmatch(page_id):
+                return _json(404, {"error": "not_found"})
+            with self._ro_drives() as ro_store:
+                _, err = self._ready_drive(drive_id, ro_store)
+                if err:
+                    return err
+                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id)
+            if loaded is None:
+                return _json(404, {"error": "not_found"})
+            page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(page_id, safe='')}/{loaded[1]}"
+            out = json.loads(loaded[0]) | {"page_url": f"/api/pages/{page_id}", "page_content_url": page_content_url}
+            return _json(200, out, accept=accept)
         if len(parts) == 4 and parts[1] == "pages":
             drive_id, page_id, sha = unquote(parts[0]), unquote(parts[2]), parts[3]
             if any(not v or "/" in v or "\x00" in v for v in (drive_id, page_id)) or not SHA256_RE.fullmatch(sha):
@@ -1591,7 +1719,16 @@ class Web:
             elif sub == "spend":
                 out = _load_drive_spend(ro, self.daemon.now())
             else:
-                out = _load_drive_detail(ro, drive_id, self.daemon.now(), inert=ro_store.inert(drive_id))
+                defer = _parse_defer(qs, defer_hdr)
+                out = _load_drive_detail(
+                    ro,
+                    drive_id,
+                    self.daemon.now(),
+                    inert=ro_store.inert(drive_id),
+                    include_history="history" not in defer,
+                    check_history="history" in defer,
+                    defer_pages="all" if "pages" in defer else "unopened",
+                )
         return _json(200, out, accept=accept, redact=True)
 
     def page_html_api(self, path: str, qdrive: str | None, accept: str = "", *, as_json: bool = False) -> bytes:
@@ -1745,12 +1882,21 @@ class Web:
             elif err:
                 reply = err
             elif method == "GET" and (path == "/api/drives" or path.startswith("/api/drives/")):
-                reply = self.drives_api(path, qs, headers.get("accept-encoding", ""))
+                reply = self.drives_api(path, qs, headers.get("accept-encoding", ""), headers.get("x-ccu-defer", ""))
             elif method == "GET" and path.startswith("/api/pages/"):
                 reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""), as_json=qs.get("format") == ["json"])
             elif method == "GET" and path == "/stream":
                 assert qdrive is not None
-                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), qdrive)
+                raw_mode, raw_since = qs.get("mode", [""])[0], qs.get("since", [""])[0]
+                if raw_mode not in ("", "notify"):
+                    reply = _json(400, {"error": "invalid_mode"})
+                elif raw_since and not (raw_since.isascii() and raw_since.isdigit()):
+                    reply = _json(400, {"error": "invalid_since"})
+                else:
+                    raw_last = headers.get("last-event-id") or ""
+                    after_n = int(raw_last) if raw_last.isascii() and raw_last.isdigit() else 0
+                    since_n = int(raw_since) if raw_since else None
+                    return await self.stream(reader, writer, after_n, qdrive, notify=raw_mode == "notify", since=since_n)
             elif method == "GET" and path == "/history":
                 assert qdrive is not None
                 reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
@@ -2017,43 +2163,70 @@ class Web:
             return out(409, {"error": STALE})
         return out(200, {"seq": state.seq})
 
-    async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, drive: str) -> None:
+    async def stream(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        after: int,
+        drive: str,
+        *,
+        notify: bool = False,
+        since: int | None = None,
+    ) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
-        now = self.daemon.now()
-        with self._ro_drives() as ro_store:
-            ro, inert = ro_store.of(drive), ro_store.inert(drive)
-            with ro.snapshot() as seq_n:
-                view, hist = _load_drive_detail_at(ro, seq_n, drive, now, inert=inert, after=after, include_history=True)
-        shown = fingerprints(view)
-        payload = SECRET.sub(r"\1…", json.dumps({"view": view, **hist}, default=sorted))
-        digests, raw = [shown, shown], f"id: {seq_n}\ndata: {payload}\n\n".encode()
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
-            + gz.compress(raw)
-            + gz.flush(zlib.Z_SYNC_FLUSH)
-        )
-        self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, drive
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())
+        self.streams[woke], self.drives[woke] = pending, drive
+        if notify:
+            self.notify_streams.add(woke)
         try:
+            now = self.daemon.now()
+            with self._ro_drives() as ro_store:
+                ro, inert = ro_store.of(drive), ro_store.inert(drive)
+                with ro.snapshot() as seq_n:
+                    if notify:
+                        pending["sent_seq"] = seq_n
+                        baseline = max(after, since or 0)
+                        changed = (since is not None or after > 0) and seq_n > baseline
+                        payload = json.dumps({"seq": seq_n, "changed": changed})
+                    else:
+                        view, hist = _load_drive_detail_at(ro, seq_n, drive, now, inert=inert, after=after, include_history=True)
+                        shown = fingerprints(view)
+                        self.digests[woke] = [shown, shown]
+                        payload = SECRET.sub(r"\1…", json.dumps({"view": view, **hist}, default=sorted))
+            raw = f"id: {seq_n}\ndata: {payload}\n\n".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
+                + gz.compress(raw)
+                + gz.flush(zlib.Z_SYNC_FLUSH)
+            )
             await writer.drain()
             while True:
                 await woke.wait()
                 if eof.done():
                     return
                 woke.clear()
-                raw = f"id: {pending['seq']}\ndata: {SECRET.sub(r'\1…', json.dumps(pending, default=sorted))}\n\n".encode()
-                pending.clear()
-                digests[0] = digests[1]
+                if notify:
+                    seq_out = pending.get("seq", seq_n)
+                    sent_seq = pending.get("sent_seq", seq_out)
+                    frame = {"seq": seq_out, "changed": True} | ({"moments": m} if (m := pending.get("moments")) else {})
+                    pending.clear()
+                    pending["sent_seq"] = sent_seq
+                    raw = f"id: {seq_out}\ndata: {SECRET.sub(r'\1…', json.dumps(frame, default=sorted))}\n\n".encode()
+                else:
+                    raw = f"id: {pending['seq']}\ndata: {SECRET.sub(r'\1…', json.dumps(pending, default=sorted))}\n\n".encode()
+                    pending.clear()
+                    self.digests[woke][0] = self.digests[woke][1]
                 writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
                 await writer.drain()
         finally:
             eof.cancel()
             if eof.done() and not eof.cancelled():
                 eof.exception()
+            self.notify_streams.discard(woke)
             for d in (self.streams, self.digests, self.drives):
-                d.pop(woke)
+                d.pop(woke, None)
 
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:

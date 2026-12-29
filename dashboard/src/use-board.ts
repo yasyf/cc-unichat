@@ -7,6 +7,12 @@ import { mergeLinkMaps, type LinkMap, type PageBlock } from "./blocks";
 
 interface Decision extends DecisionItem {
   page_content_url?: string | null;
+  page_deferred?: boolean;
+}
+interface ResolvedPageRef {
+  page_url: string | null;
+  page_content_url: string;
+  fetchSeq: number;
 }
 
 interface BoardDriveData extends DriveContextData {
@@ -46,6 +52,7 @@ interface InternalRefs {
   mounted: boolean; rowOrder: string[];
   drivesListSeq: number; driveFetchSeq: number; driveAbort: AbortController | null;
   pageFetchSeq: number; pageAbort: AbortController | null;
+  resolvedPages: Map<string, ResolvedPageRef>;
   linkedPageSeq: number; linkedPageAbort: AbortController | null;
   stream: EventSource | null; streamDriveId: string | null; streamSawSnapshot: boolean;
   streamLastEventId: string; streamPendingDriveId: string | null;
@@ -95,10 +102,20 @@ export function mergeDecisionPage(decision: Decision, pageData: PageContentPaylo
   };
 }
 
-export function resolveDecisionForRender(decision: Decision | null): Decision | null {
-  if (!decision || !isValidPageContentUrl(decision.page_content_url)) return decision;
-  const cached = pageContentCache.get(decision.page_content_url);
-  return cached ? mergeDecisionPage(decision, cached) : decision;
+export function resolveDecisionForRender(decision: Decision | null, resolved?: ResolvedPageRef | null): Decision | null {
+  if (!decision) return decision;
+  const contentUrl = isValidPageContentUrl(decision.page_content_url)
+    ? decision.page_content_url
+    : decision.page_deferred && resolved && isValidPageContentUrl(resolved.page_content_url)
+      ? resolved.page_content_url
+      : null;
+  if (!contentUrl) return decision;
+  const cached = pageContentCache.get(contentUrl);
+  if (!cached) return decision;
+  const base = decision.page_deferred && resolved && !decision.page_content_url
+    ? { ...decision, page_content_url: resolved.page_content_url, ...(resolved.page_url ? { page_url: resolved.page_url } : {}) }
+    : decision;
+  return mergeDecisionPage(base, cached);
 }
 
 const sameOptions = (a: unknown, b: unknown): boolean => {
@@ -140,7 +157,7 @@ function buildAuthJsonHeaders(): Record<string, string> {
 }
 
 export function streamMessageHasUpdate(msg: Record<string, unknown>): boolean {
-  return (isRecord(msg.view) && Object.keys(msg.view).length > 0) || (Array.isArray(msg.moments) && msg.moments.length > 0);
+  return msg.changed === true || (isRecord(msg.view) && Object.keys(msg.view).length > 0) || (Array.isArray(msg.moments) && msg.moments.length > 0);
 }
 
 async function postJson(url: string, body: unknown): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null } | null> {
@@ -171,7 +188,7 @@ export function useBoard() {
   if (!rtRef.current) {
     rtRef.current = {
       mounted: true, rowOrder: [], drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
-      pageFetchSeq: 0, pageAbort: null, linkedPageSeq: 0, linkedPageAbort: null,
+      pageFetchSeq: 0, pageAbort: null, resolvedPages: new Map(), linkedPageSeq: 0, linkedPageAbort: null,
       stream: null, streamDriveId: null, streamSawSnapshot: false,
       streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0, approvalRoute: null,
     };
@@ -190,27 +207,69 @@ export function useBoard() {
       rt.streamLastEventId = ""; rt.streamPendingDriveId = null;
     };
 
-    const ensurePageContent = async (decision: Decision | null) => {
+    const ensurePageContent = async (decision: Decision | null, opts: { recheck?: boolean } = {}) => {
       cancelPageFetch();
-      if (!decision || !isValidPageContentUrl(decision.page_content_url) || pageContentCache.has(decision.page_content_url)) return;
-      const url = decision.page_content_url, driveId = s.selectedDriveId, seq = rt.pageFetchSeq;
+      if (!decision) return;
+      const driveId = s.selectedDriveId;
+      if (isValidPageContentUrl(decision.page_content_url)) {
+        if (pageContentCache.has(decision.page_content_url)) return;
+        const url = decision.page_content_url, seq = rt.pageFetchSeq;
+        const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+        rt.pageAbort = ac;
+        let res: Response;
+        try { res = await fetch(url, { cache: "force-cache", credentials: "same-origin", signal: ac?.signal, headers: { Accept: "application/json" } }); }
+        catch { return; }
+        if (!rt.mounted || seq !== rt.pageFetchSeq || !res.ok) return;
+        let data: unknown = null;
+        try { data = await res.json(); } catch { return; }
+        if (!rt.mounted || seq !== rt.pageFetchSeq || !isRecord(data)) return;
+        pageContentCache.set(url, {
+          page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as PageBlock[]) : [],
+          story: typeof data.story === "string" ? data.story : null,
+          glance: isRecord(data.glance) ? (data.glance as DecisionGlance) : null,
+          links: isRecord(data.links) ? (data.links as Record<string, string | null>) : null,
+        });
+        const current = getRetained()?.decision ?? getSelected();
+        if (s.selectedDriveId === driveId && current && current.id === decision.id && current.page_content_url === url) {
+          setPageCacheVersion((v) => v + 1);
+        }
+        return;
+      }
+      if (!decision.page_deferred || !driveId) return;
+      const key = `${driveId}\0${decision.id}`;
+      const existing = rt.resolvedPages.get(key);
+      if (!opts.recheck && existing && existing.fetchSeq === rt.driveFetchSeq && pageContentCache.has(existing.page_content_url)) return;
+      const pageId = `page-${decision.id}`;
+      if (!LINKED_PAGE_ID_RE.test(pageId)) return;
+      const url = `/api/drives/${encodeURIComponent(driveId)}/pages/${encodeURIComponent(pageId)}`;
+      const seq = rt.pageFetchSeq, snapSeq = rt.driveFetchSeq;
       const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
       rt.pageAbort = ac;
       let res: Response;
-      try { res = await fetch(url, { cache: "force-cache", credentials: "same-origin", signal: ac?.signal, headers: { Accept: "application/json" } }); }
+      try { res = await fetch(url, { cache: "no-store", credentials: "same-origin", signal: ac?.signal, headers: { Accept: "application/json" } }); }
       catch { return; }
-      if (!rt.mounted || seq !== rt.pageFetchSeq || !res.ok) return;
+      if (!rt.mounted || seq !== rt.pageFetchSeq) return;
+      if (res.status === 404) {
+        if (rt.resolvedPages.delete(key)) setPageCacheVersion((v) => v + 1);
+        return;
+      }
+      if (!res.ok) return;
       let data: unknown = null;
       try { data = await res.json(); } catch { return; }
-      if (!rt.mounted || seq !== rt.pageFetchSeq || !isRecord(data)) return;
-      pageContentCache.set(url, {
+      if (!rt.mounted || seq !== rt.pageFetchSeq || !isRecord(data) || !isValidPageContentUrl(data.page_content_url)) return;
+      const contentUrl = data.page_content_url;
+      const nextPageUrl = typeof data.page_url === "string" ? data.page_url : null;
+      pageContentCache.set(contentUrl, {
         page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as PageBlock[]) : [],
         story: typeof data.story === "string" ? data.story : null,
         glance: isRecord(data.glance) ? (data.glance as DecisionGlance) : null,
         links: isRecord(data.links) ? (data.links as Record<string, string | null>) : null,
       });
+      const prev = rt.resolvedPages.get(key);
+      rt.resolvedPages.set(key, { page_url: nextPageUrl, page_content_url: contentUrl, fetchSeq: snapSeq });
       const current = getRetained()?.decision ?? getSelected();
-      if (s.selectedDriveId === driveId && current && current.id === decision.id && current.page_content_url === url) {
+      if (s.selectedDriveId === driveId && current && current.id === decision.id &&
+          (!prev || prev.page_content_url !== contentUrl || prev.page_url !== nextPageUrl)) {
         setPageCacheVersion((v) => v + 1);
       }
     };
@@ -221,11 +280,12 @@ export function useBoard() {
       void fetchDrive(driveId, { preserveOrder: true, preserveNotice: false, fromStream: true });
     };
 
-    const connectStream = (driveId: string) => {
+    const connectStream = (driveId: string, since: number | null = null) => {
       if (rt.stream && rt.streamDriveId === driveId && rt.stream.readyState !== EventSource.CLOSED) return;
       closeStream();
       if (!driveId || typeof EventSource !== "function") return;
-      const source = new EventSource(`/stream?drive=${encodeURIComponent(driveId)}`);
+      const qs = since !== null ? `&since=${since}` : "";
+      const source = new EventSource(`/stream?drive=${encodeURIComponent(driveId)}&mode=notify${qs}`);
       rt.stream = source; rt.streamDriveId = driveId;
       source.addEventListener("message", (ev: MessageEvent) => {
         if (rt.stream !== source || s.selectedDriveId !== driveId || typeof ev.data !== "string") return;
@@ -238,6 +298,10 @@ export function useBoard() {
           const wasOpen = rt.streamSawSnapshot;
           rt.streamSawSnapshot = true;
           if (wasOpen && (!prevId || !nextId || nextId !== prevId || (Array.isArray(msg.history) && msg.history.length > 0))) invalidateDrive(driveId);
+        } else if ("changed" in msg) {
+          const wasOpen = rt.streamSawSnapshot;
+          rt.streamSawSnapshot = true;
+          if (msg.changed === true || (wasOpen && (!prevId || !nextId || nextId !== prevId))) invalidateDrive(driveId);
         } else if (streamMessageHasUpdate(msg)) {
           invalidateDrive(driveId);
         }
@@ -282,7 +346,7 @@ export function useBoard() {
       const prevDecision = getSelected(), hadError = Boolean(s.driveError), wasLoading = s.driveLoading;
 
       let result: { status: number; ok: boolean; data: Record<string, unknown> | null };
-      try { result = await fetchJson<Record<string, unknown>>(`/api/drives/${encodeURIComponent(driveId)}`, { signal: ac?.signal }); }
+      try { result = await fetchJson<Record<string, unknown>>(`/api/drives/${encodeURIComponent(driveId)}`, { signal: ac?.signal, headers: { "X-CCU-Defer": "history" } }); }
       catch (err) {
         if (isAbort(err) || !rt.mounted || seq !== rt.driveFetchSeq || driveId !== s.selectedDriveId || (fromStream && s.driveData)) return;
         patch({ driveLoading: false, driveError: "Could not load this drive. Check the preview server and try again.", ...(preserveNotice ? {} : { pendingRetry: null, notice: null }) });
@@ -314,12 +378,15 @@ export function useBoard() {
         ...(data as unknown as BoardDriveData), id: nonEmptyText(data.id) || driveId,
         decisions: ordered, past_decisions: pastDecisions,
       };
+      const pos = typeof data.position === "number" && Number.isInteger(data.position) && data.position >= 0 ? data.position : null;
       const retained = getRetained(), targetId = keepDecisionId ?? s.selectedDecisionId;
       const stillPresent = targetId ? ordered.find((d) => d.id === targetId) ?? null : null;
 
       if (!retained && fromStream && !hadError && !wasLoading && prevDecision && stillPresent && JSON.stringify(prevDecision) === JSON.stringify(stillPresent)) {
         const preserved = ordered.map((d) => (d.id === prevDecision.id ? prevDecision : d));
         patch({ driveLoading: false, driveError: null, drives: nextDrives, driveData: { ...nextDriveData, decisions: preserved }, selectedDecisionId: prevDecision.id });
+        if (s.route.kind === "drive") connectStream(driveId, pos);
+        if (stillPresent.page_deferred) void ensurePageContent(stillPresent, { recheck: true });
         return;
       }
 
@@ -381,18 +448,19 @@ export function useBoard() {
       }
 
       patch(next);
+      if (s.route.kind === "drive") connectStream(driveId, pos);
       void ensurePageContent(getRetained()?.decision ?? getSelected());
     };
 
     const selectDrive = async (driveId: string) => {
       if (!driveId) return;
-      rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch(); cancelLinkedPage();
+      closeStream(); rt.driveAbort?.abort(); rt.driveAbort = null; cancelPageFetch(); cancelLinkedPage();
+      rt.resolvedPages.clear();
       rt.approvalSeq += 1; rt.approvalRoute = null; rt.rowOrder = [];
       if (typeof location !== "undefined" && typeof history !== "undefined" && (DRIVE_HASH_RE.test(location.hash) || PAGE_HASH_RE.test(location.hash) || APPROVAL_HASH_RE.test(location.hash))) {
         history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
       }
       patch({ route: { kind: "drive", driveId }, approval: null, linkedPage: null, selectedDriveId: driveId, driveData: null, driveError: null, driveLoading: true, selectedDecisionId: null, retainedAnswer: null, pendingRetry: null, notice: null });
-      connectStream(driveId);
       await fetchDrive(driveId, { preserveOrder: false, preserveNotice: false });
     };
 
@@ -648,7 +716,6 @@ export function useBoard() {
         const target = next.driveId && s.drives.some((d) => d.id === next.driveId) ? next.driveId : s.selectedDriveId ?? pickDefaultDriveId(s.drives);
         if (target) {
           if (target === s.selectedDriveId && s.driveData?.id === target) {
-            connectStream(target);
             void fetchDrive(target, { preserveOrder: true, preserveNotice: false, keepDecisionId: keepDecision });
           } else {
             void selectDrive(target);
@@ -677,7 +744,6 @@ export function useBoard() {
           if (s.inFlight) return;
           if (s.route.kind === "page") { await loadLinkedPage(s.route.drive, s.route.pageId); return; }
           if (!s.selectedDriveId) { await loadDrivesList({ selectIfEmpty: true }); return; }
-          connectStream(s.selectedDriveId);
           await refreshCurrentDrive(s.selectedDriveId, { preserveNotice: false });
         },
         selectDecision: (decisionId: string) => {
@@ -720,8 +786,9 @@ export function useBoard() {
     : snap.driveData?.decisions.find((d) => d.id === snap.selectedDecisionId) ?? null;
   const activeDecision = React.useMemo(() => {
     void pageCacheVersion;
-    return resolveDecisionForRender(rawActive);
-  }, [rawActive, pageCacheVersion]);
+    const ref = rawActive && snap.selectedDriveId ? rtRef.current?.resolvedPages.get(`${snap.selectedDriveId}\0${rawActive.id}`) : null;
+    return resolveDecisionForRender(rawActive, ref);
+  }, [rawActive, snap.selectedDriveId, pageCacheVersion]);
 
   const headerProps: DriveHeaderProps = {
     drives: snap.drives, drivesLoading: snap.drivesLoading, selectedDriveId: snap.selectedDriveId,
