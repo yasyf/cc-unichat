@@ -789,7 +789,7 @@ class Daemon:
             loop = asyncio.get_running_loop()
             while not self._closing and (rows := self.log.queued(limit=1)):
                 self._apply_row(*rows[0])
-                loop.call_soon((fut := loop.create_future()).set_result, None)
+                loop.call_soon(lambda f=(fut := loop.create_future()): f.done() or f.set_result(None))
                 await fut
 
         task = asyncio.create_task(apply(), name="inbox")
@@ -1100,9 +1100,9 @@ async def _drain_tasks(pools: Sequence[set[asyncio.Task[Any]]]) -> None:
         for res in await asyncio.gather(*pending, return_exceptions=True):
             if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
                 errors.append(res)
-        loop.call_soon((turn := loop.create_future()).set_result, None)
+        loop.call_soon(lambda f=(turn := loop.create_future()): f.done() or f.set_result(None))
         await turn
-    loop.call_soon((turn := loop.create_future()).set_result, None)
+    loop.call_soon(lambda f=(turn := loop.create_future()): f.done() or f.set_result(None))
     await turn
     for pool in pools:
         if stray := [t for t in pool if not t.done()]:
@@ -1298,7 +1298,7 @@ class Drives:
                 for dr in targets:
                     if not self._closing and (dm := self.daemons.get(dr)) is not None and dm.ready and not self.store.paused(dr):
                         dm.wake_inbox()
-                loop.call_soon((fut := loop.create_future()).set_result, None)
+                loop.call_soon(lambda f=(fut := loop.create_future()): f.done() or f.set_result(None))
                 await fut
             if not self._closing:
                 for dr, dm in self.daemons.items():

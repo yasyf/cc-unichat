@@ -1345,10 +1345,11 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
         st1b = DriveLog(db_path)
         dr1b = Drives(st1b, execs, now=lambda: 150.0)
         dr1b.daemons["drive-a"].ready = False  # keeps inbox rows queued while webhook HTTP 200 writes durably
-        srv1b = await listen(dr1b, key, port=0)
+        srv1b: Any = await listen(dr1b, key, port=0)
         try:
             assert await send_signed_http(srv1b.sockets[0].getsockname()[1], "g-http-acked", "ci-http-acked") == 200
             await srv1b.wait_closed()
+            srv1b = None
             # Drain HTTP-woken drives.inbox cleanly before seeding g-before-close & catching done(drives_t) pending in loop._ready.
             for _ in range(20):
                 if not st1b.has_deliveries() and not dr1b.tasks:
@@ -1369,7 +1370,8 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
             await dr1b.close()
             assert dr1b.tasks == set() and dr1b.daemons["drive-a"].running == set()
         finally:
-            await srv1b.wait_closed()
+            if srv1b is not None:
+                await srv1b.wait_closed()
             if not dr1b._closing:
                 await dr1b.close()
             st1b.db.close()
