@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import gc
 import itertools
 import json
 import math
@@ -320,6 +321,7 @@ async def serve() -> None:
                 )
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
             running.started()
+            gc.freeze()
             async with await running.listen(HOME / "ccu.sock") as server:
                 async with await webhook.listen(running, key):
                     if reconciler is not None:
@@ -339,6 +341,7 @@ async def serve() -> None:
             await dashboard.close()
             await WATCHER.close()
             store.db.close()
+            gc.unfreeze()
 
 
 @main.command()

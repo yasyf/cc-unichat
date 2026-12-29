@@ -2582,3 +2582,54 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
     finally:
         committed.log.db.close()
         daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+
+    DriveLog(tmp_path / "log.db").db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    seen: dict[str, int] = {}
+    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    real_start = asyncio.start_server
+    servers: list[asyncio.Server] = []
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    async def on_webhook(*_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        seen["frozen"] = gc.get_freeze_count()
+        if not ready.done():
+            ready.set_result(None)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "install_ui", noop)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(web, "tailscale", noop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    gc.unfreeze()
+    task = asyncio.create_task(cli.serve())
+    try:
+        await asyncio.wait_for(ready, 5.0)
+        assert seen["frozen"] > 0
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    assert gc.get_freeze_count() == 0
