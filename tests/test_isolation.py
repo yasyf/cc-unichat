@@ -6111,7 +6111,7 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
             title="Shadow rollout read-only proof",
             at=101.0,
             head={
-                "summary": "Review {page-linked|Linked appendix}, {ruling-arch-1|Standing rule}, {page-withdrawn|Withdrawn brief}, {page-foreign|Foreign brief}, and {https://docs.example.test/run?token=topsecret123|External docs}.",
+                "summary": "Review {page-linked|Linked appendix}, {ruling-arch-1|Standing rule}, {page-dec-withdrawn|Withdrawn brief}, {page-foreign|Foreign brief}, and {https://docs.example.test/run?token=topsecret123|External docs}.",
                 "glance": {"tone": "warn", "status": "Shadow ready", "changed": "Added checksum verification", "next": "Pick rollout mode", "secret_key": "DROP_GLANCE_SECRET"},
                 "internal": "DROP_HEAD_SECRET",
             },
@@ -6129,7 +6129,7 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
                 {"kind": "visual", "visual": "code:python", "title": "Config snippet", "source": "SHADOW_ENABLED = True\nTOKEN = 'ghp_1234567890abcdef'", "caption": "Code caption: feature flag."},
                 {"kind": "before_after", "title": "Before and after", "before": "Single blocking scan.", "after": "Indexed shadow reader.", "caption": "Before-after caption."},
                 {"kind": "image", "title": "Wireframe snapshot", "src": "https://docs.example.test/wireframe.png", "alt": "Accessible wireframe description showing two-column layout.", "caption": "Image caption: layout reference."},
-                {"kind": "links", "title": "Reference links", "items": [{"label": "Linked appendix item", "target": "page-linked", "note": "Same-drive page"}, {"label": "Archived rule item", "target": "ruling-arch-1"}, {"label": "Withdrawn link item", "target": "page-withdrawn"}, {"label": "Foreign link item", "target": "page-foreign"}, {"label": "Blocked JS link", "href": "javascript:alert(1)"}]},
+                {"kind": "links", "title": "Reference links", "items": [{"label": "Linked appendix item", "target": "page-linked", "note": "Same-drive page"}, {"label": "Archived rule item", "target": "ruling-arch-1"}, {"label": "Withdrawn link item", "target": "page-dec-withdrawn"}, {"label": "Foreign link item", "target": "page-foreign"}, {"label": "Blocked JS link", "href": "javascript:alert(1)"}]},
                 {"kind": "status", "title": "Subsystem status", "items": [{"label": "Journal", "state": "done", "text": "Verified checksums."}, {"label": "Replayer", "state": "working", "text": "Soaking traffic."}]},
                 {"kind": "timeline", "title": "Recent milestones", "events": [{"at": "2026-12-28", "kind": "live", "tone": "good", "text": "Shadow soak started"}]},
                 {"kind": "tasks", "title": "Checklist tasks", "tasks": [{"title": "Verify snapshot hash", "state": "done", "role": "Builder"}]},
@@ -6143,9 +6143,10 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
             ),
         )
         linked_a = pages.Page(id="page-linked", wait=None, about=ask_a, lane="lane-a", title="Alpha linked appendix", at=102.0, blocks=({"kind": "text", "text": "Alpha drive scoped body."},))
-        wd_post = Post(id="post-wd", wait=None, about="page-withdrawn", channel="C1", ref="C1/9", doc={"blocks": [{"kind": "text", "text": "x"}]}, at=99.0, gone=True)
-        wd_page = pages.Page(id="page-withdrawn", wait=None, about=ask_a, lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
-        _persist_subjects(store, "drive:a", rich_page, linked_a, wd_post, wd_page, ch_a, ap_a)
+        wd_dec = Decision(id="dec-withdrawn", wait=OWNER, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "Yes"}, {"label": "No"}]))
+        wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", ref="C1/9", doc=wd_dec.doc, at=99.0, gone=True)
+        wd_page = pages.Page(id="page-dec-withdrawn", wait=None, about="dec-withdrawn", lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
+        _persist_subjects(store, "drive:a", rich_page, linked_a, wd_dec, wd_post, wd_page, ch_a, ap_a)
         da.state = store.load("drive:a")
 
         # Drive B: foreign page to prove same-drive query scoping and isolation.
@@ -6156,10 +6157,12 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
         _persist_subjects(store, "drive-b", foreign_p)
         db.state = store.load("drive-b")
 
-        # Inert archive with archived citation ruling-arch-1.
+        # Inert archive with archived citation ruling-arch-1 linked from drive:a.
         arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Keep reads under 100 ms across archives.", scope="latency", source="ask-0", at=50.0)
         store.of("archive-r").persist(State(), State({arc_ruling.id: arc_ruling}, 2), {})
         store.db.execute("insert or replace into state values('archive-r', 'inert', '1')")
+        store.db.execute("insert or replace into refs values('drive:a', ?, ?, ?)", (page_id, log.ARCHIVE_REF, "ruling-arch-1"))
+        store.db.commit()
 
         [url] = await ch.listen(0)
         port = int(url.rsplit(":", 1)[1].rstrip("/"))
@@ -6205,17 +6208,19 @@ async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_pro
             assert not any("SCAN " in r[3] for r in store.db.execute(f"explain query plan {q}")), q
 
         html_text = raw_html.decode("utf-8")
-        for forbidden in ("topsecret123", "deadbeef0123456789", "ghp_1234567890abcdef", "secretbearer999", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-rich-1", "Foreign secret body", "<script", "<iframe", "<form", "<button", "<input", "javascript:", "onclick=", "onerror="):
+        for forbidden in ("topsecret123", "deadbeef0123456789", "ghp_1234567890abcdef", "secretbearer999", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-rich-1", "Foreign secret body", "<script", "<iframe", "<form", "<button", "<input", "javascript:"):
             assert forbidden not in html_text, forbidden
+        assert not re.search(r"<[^>]*\bon(?:error|click)=", html_text)
+        assert "&lt;img src=x onerror=window.__xss=9&gt;" in html_text
         assert "?token=…" in html_text and "&amp;X-Amz-Signature=…" in html_text
         assert 'href="/api/pages/page-linked?drive=drive%3Aa"' in html_text
         assert 'href="/api/drives/drive%3Aa/citations/ruling-arch-1"' in html_text
         assert 'href="https://docs.example.test/run?token=…"' in html_text
-        assert not re.search(r'href="[^"]*(?:page-withdrawn|page-foreign)', html_text)
+        assert not re.search(r'href="[^"]*(?:page-dec-withdrawn|page-foreign)', html_text)
 
         # Same-drive isolation, withdrawn refusal, and owner-only routing on tailnet.
         assert (await http_get_full(port, f"/api/pages/{page_id}?drive=drive-b"))[0] == 404
-        assert (await http_get_full(port, "/api/pages/page-withdrawn?drive=drive%3Aa"))[0] == 404
+        assert (await http_get_full(port, "/api/pages/page-dec-withdrawn?drive=drive%3Aa"))[0] == 404
         reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "other@example.invalid"}})
         c_deny, h_deny, b_deny = await http_get_full(tport, scoped_url)
         assert c_deny == 403 and h_deny["cache-control"] == "no-store" and b"Shadow rollout" not in b_deny
