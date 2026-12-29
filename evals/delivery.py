@@ -440,7 +440,7 @@ class ProcSampler:
     def __init__(self, pid: int, wal_path: Path, origin: float, phase: str) -> None:
         self.pid, self.wal_path, self.origin, self.phase = pid, wal_path, origin, phase
         self.stop_ev = threading.Event()
-        self.rows: list[tuple[float, int, int, int, float, int, int]] = []
+        self.rows: list[tuple[float, int, int, int, float, int, int, str]] = []
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
@@ -451,11 +451,11 @@ class ProcSampler:
         self.thread.join(timeout=5.0)
 
     def _run(self) -> None:
-        stat_p, status_p = Path(f"/proc/{self.pid}/stat"), Path(f"/proc/{self.pid}/status")
+        stat_p, status_p, task_d = Path(f"/proc/{self.pid}/stat"), Path(f"/proc/{self.pid}/status"), Path(f"/proc/{self.pid}/task")
         while not self.stop_ev.is_set():
             t_rel = round(time.perf_counter() - self.origin, 4)
             wal_b = self.wal_path.stat().st_size if self.wal_path.exists() else 0
-            ut, st, rss_mb, vcs, nvcs = 0, 0, 0.0, 0, 0
+            ut, st, rss_mb, vcs, nvcs, wchans = 0, 0, 0.0, 0, 0, ""
             with suppress(OSError, IndexError, ValueError):
                 parts = stat_p.read_text().rpartition(")")[2].split()
                 ut, st = int(parts[11]), int(parts[12])
@@ -466,8 +466,36 @@ class ProcSampler:
                     vcs = int(m[1])
                 if m := re.search(r"nonvoluntary_ctxt_switches:\s+(\d+)", txt):
                     nvcs = int(m[1])
-            self.rows.append((t_rel, wal_b, ut, st, rss_mb, vcs, nvcs))
+                ws = []
+                for td in sorted(task_d.iterdir()):
+                    with suppress(OSError):
+                        w = (td / "wchan").read_text().strip()
+                        if w and w != "0":
+                            ws.append(w)
+                        elif w == "0":
+                            ws.append("RUN")
+                wchans = ",".join(ws)
+            self.rows.append((t_rel, wal_b, ut, st, rss_mb, vcs, nvcs, wchans))
             self.stop_ev.wait(0.1)
+
+
+GC_TRACE_SITE = (
+    "import gc, json, os, time\n"
+    "_p = os.environ.get('DELIVERY_GC_LOG')\n"
+    "if _p:\n"
+    "    _st = {}\n"
+    "    def _cb(phase, info):\n"
+    "        now = time.monotonic()\n"
+    "        gen = info.get('generation', -1)\n"
+    "        if phase == 'start':\n"
+    "            _st[gen] = now\n"
+    "        elif (t0 := _st.pop(gen, None)) is not None:\n"
+    "            ms = (now - t0) * 1000.0\n"
+    "            if ms >= 5.0 or gen >= 2:\n"
+    "                with open(_p, 'a') as f:\n"
+    "                    f.write(json.dumps({'pid': os.getpid(), 't0': round(t0, 4), 'ms': round(ms, 2), 'gen': gen, 'col': info.get('collected', 0), 'uncol': info.get('uncollectable', 0)}) + '\\n')\n"
+    "    gc.callbacks.append(_cb)\n"
+)
 
 
 def _pct(vals: Sequence[float], q: float) -> float | None:
@@ -492,7 +520,7 @@ def _db_stats(db_path: Path) -> dict[str, Any]:
 
 
 def _stall_windows(
-    proc_rows: Sequence[tuple[float, int, int, int, float, int, int]],
+    proc_rows: Sequence[tuple[float, int, int, int, float, int, int, str]],
     events_ts: Sequence[tuple[float, float]],
 ) -> list[dict[str, Any]]:
     windows: list[tuple[float, float]] = []
@@ -502,13 +530,13 @@ def _stall_windows(
         else:
             windows.append((t0, t1))
     out = []
-    for t0, t1 in windows[:10]:
+    for t0, t1 in windows[:16]:
         snaps = []
         for idx, r in enumerate(proc_rows):
             if t0 - 0.25 <= r[0] <= t1 + 0.25:
                 prev = proc_rows[idx - 1] if idx > 0 else r
                 snaps.append([
-                    r[0], round(r[1] / 1024, 1), r[2] - prev[2], r[3] - prev[3], r[4], r[5] - prev[5], r[6] - prev[6]
+                    r[0], round(r[1] / 1024, 1), r[2] - prev[2], r[3] - prev[3], r[4], r[5] - prev[5], r[6] - prev[6], r[7]
                 ])
         out.append({"t0": round(t0, 4), "t1": round(t1, 4), "proc": snaps})
     return out
@@ -543,7 +571,13 @@ def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, fl
 
 
 def measure(
-    ccu: Path, fix: Path, out: Path, *, burst_seconds: int = BURST_SECONDS, sustained_seconds: int = SUSTAINED_SECONDS
+    ccu: Path,
+    fix: Path,
+    out: Path,
+    *,
+    burst_seconds: int = BURST_SECONDS,
+    sustained_seconds: int = SUSTAINED_SECONDS,
+    trace_gc: bool = False,
 ) -> None:
     perf = load_perf()
     metrics: dict[str, float] = {}
@@ -578,6 +612,12 @@ def measure(
             "DELIVERY_RECEIVER_LOG": str(root / "receivers.log"),
         }
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
+        gc_log = root / "gc.jsonl"
+        daemon_env = dict(env)
+        if trace_gc:
+            (gc_dir := root / "gc_site").mkdir()
+            (gc_dir / "sitecustomize.py").write_text(GC_TRACE_SITE)
+            daemon_env |= {"PYTHONPATH": str(gc_dir), "DELIVERY_GC_LOG": str(gc_log)}
         build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True, timeout=30).stdout.strip()
         timings: dict[str, float] = {}
         scoped_drive: str | None = None
@@ -600,7 +640,7 @@ def measure(
         def start_daemon() -> tuple[subprocess.Popen[bytes], float]:
             t0 = time.perf_counter()
             with (said := root / "daemon.log").open("ab") as into:
-                proc = subprocess.Popen([ccu, "daemon"], env=env, stdout=into, stderr=into, start_new_session=True)
+                proc = subprocess.Popen([ccu, "daemon"], env=daemon_env, stdout=into, stderr=into, start_new_session=True)
                 procs.append(proc)
             deadline = time.monotonic() + START_TIMEOUT
             while time.monotonic() < deadline:
@@ -632,7 +672,7 @@ def measure(
             with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
                 seq0 = db.execute("select max(seq) from events").fetchone()[0] or 0
 
-            origin = time.perf_counter()
+            origin, origin_mono = time.perf_counter(), time.monotonic()
             search = SearchWorker(sock, perf.ABSENT, scoped_drive or DRIVE, scope=scoped_drive, origin=origin)
             search.start()
             sampler = ProcSampler(proc1.pid, wal_path, origin, "burst")
@@ -760,6 +800,14 @@ def measure(
                 },
                 "stalls": _stall_windows(all_proc, stall_ev),
             }
+            if trace_gc and gc_log.is_file():
+                gc_rows = []
+                for line in gc_log.read_text().splitlines():
+                    with suppress(ValueError):
+                        ev = json.loads(line)
+                        ev["t_rel"] = round(ev["t0"] - origin_mono, 4)
+                        gc_rows.append(ev)
+                diagnostics["gc"] = gc_rows[-40:]
 
             for label, phase in phases:
                 if phase.errors:
@@ -867,6 +915,7 @@ def main() -> None:
         measured.add_argument(arg, type=Path)
     measured.add_argument("--burst-seconds", type=int, default=BURST_SECONDS)
     measured.add_argument("--sustained-seconds", type=int, default=SUSTAINED_SECONDS)
+    measured.add_argument("--trace-gc", action="store_true")
     compared = sub.add_parser("compare")
     for arg in ("base", "candidate"):
         compared.add_argument(arg, type=Path)
@@ -886,6 +935,7 @@ def main() -> None:
                 a.out,
                 burst_seconds=a.burst_seconds,
                 sustained_seconds=a.sustained_seconds,
+                trace_gc=a.trace_gc,
             )
         case "compare":
             base, cand = (json.loads(p.read_text()) for p in (a.base, a.candidate))

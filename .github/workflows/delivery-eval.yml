@@ -116,44 +116,69 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Build isolated venvs for paired comparison and bisection arms
+      - name: Build isolated venvs for fine bisection and mechanism proof
         run: |
-          git fetch --no-tags origin 1b7807919d71baa19e41e4f273866acc30f75611
           git worktree add "$RUNNER_TEMP/wt-base" "$BASE"
           uv venv "$RUNNER_TEMP/env-base"
           uv pip install --python "$RUNNER_TEMP/env-base/bin/python" "$RUNNER_TEMP/wt-base"
           for spec in \
-            "1b780791:1b7807919d71baa19e41e4f273866acc30f75611" \
-            "b01e1b85:b01e1b8591af38d528969bf138f132bba37e4c96" \
-            "c1f00a52:c1f00a523009309f1363608150ffe6e236fe9a74" \
-            "649bd3e0:649bd3e067c5c91b7980d7413844b0f2e9cf6133" \
-            "57c1cc03:57c1cc03c66761947b08fd9f87340b9522543d52" \
+            "e96fb2a4:e96fb2a4c368f1020f245402ca18af83ce2f44a5" \
+            "4ddca0ca:4ddca0ca749201fcb703500ac49ee727e5241ae3" \
+            "41c60b90:41c60b906db2f443642ca2291b464b6ab8ae587a" \
             "a819ca69:a819ca69112f3703cea1ec64e7cc1aba5acfd868"; do
             name="${spec%%:*}" sha="${spec#*:}"
             git worktree add "$RUNNER_TEMP/wt-$name" "$sha"
             uv venv "$RUNNER_TEMP/env-$name"
             uv pip install --python "$RUNNER_TEMP/env-$name/bin/python" "$RUNNER_TEMP/wt-$name"
           done
+          # Diagnostic-only arm 1: a819ca69 + gc.collect(); gc.freeze() after Drives startup
+          git worktree add "$RUNNER_TEMP/wt-gcfreeze" a819ca69112f3703cea1ec64e7cc1aba5acfd868
+          python3 -c '
+          from pathlib import Path
+          p = Path("'"$RUNNER_TEMP"'/wt-gcfreeze/cc_unichat/cli.py")
+          s = p.read_text()
+          assert "import asyncio\n" in s and "running.started()\n" in s
+          s = s.replace("import asyncio\n", "import asyncio\nimport gc\n", 1)
+          s = s.replace("running.started()\n", "running.started()\n            gc.collect(); gc.freeze()\n", 1)
+          p.write_text(s)
+          '
+          uv venv "$RUNNER_TEMP/env-gcfreeze"
+          uv pip install --python "$RUNNER_TEMP/env-gcfreeze/bin/python" "$RUNNER_TEMP/wt-gcfreeze"
+          # Diagnostic-only arm 2: a819ca69 with shared EMPTY MappingProxyType for Run.read_at
+          git worktree add "$RUNNER_TEMP/wt-emptyreadat" a819ca69112f3703cea1ec64e7cc1aba5acfd868
+          python3 -c '
+          from pathlib import Path
+          pm = Path("'"$RUNNER_TEMP"'/wt-emptyreadat/cc_unichat/model.py")
+          sm = pm.read_text()
+          assert "read_at: Mapping[str, float] = field(default_factory=dict)" in sm
+          pm.write_text(sm.replace("read_at: Mapping[str, float] = field(default_factory=dict)", "read_at: Mapping[str, float] = EMPTY", 1))
+          pl = Path("'"$RUNNER_TEMP"'/wt-emptyreadat/cc_unichat/log.py")
+          sl = pl.read_text()
+          old = "fields = {f.name: enc(getattr(subject, f.name)) for f in dataclasses.fields(subject) if f.init}"
+          assert old in sl
+          pl.write_text(sl.replace(old, "fields = {f.name: enc(getattr(subject, f.name)) for f in dataclasses.fields(subject) if f.init and not (f.name == \"read_at\" and not getattr(subject, f.name))}", 1))
+          '
+          uv venv "$RUNNER_TEMP/env-emptyreadat"
+          uv pip install --python "$RUNNER_TEMP/env-emptyreadat/bin/python" "$RUNNER_TEMP/wt-emptyreadat"
 
-      - name: Run controlled same-runner paired and bisection arms on one synthetic fixture
+      - name: Run controlled same-runner fine bisection and GC mechanism proof
         run: |
           fix="$RUNNER_TEMP/delivery-1.db"
           echo "[$(date -u +%T)] building shared 1x fixture"
           "$RUNNER_TEMP/env-base/bin/python" evals/delivery.py fixture "$fix" --scale 1
           for run in \
-            "r1-1b780791:1b780791" \
-            "r1-a819ca69:a819ca69" \
-            "r1-b01e1b85:b01e1b85" \
-            "r1-c1f00a52:c1f00a52" \
-            "r1-649bd3e0:649bd3e0" \
-            "r1-57c1cc03:57c1cc03" \
-            "r2-a819ca69:a819ca69" \
-            "r2-1b780791:1b780791"; do
+            "b-e96fb2a4:e96fb2a4" \
+            "b-4ddca0ca:4ddca0ca" \
+            "b-41c60b90:41c60b90" \
+            "b-a819ca69:a819ca69" \
+            "x-gcfreeze-1:gcfreeze" \
+            "x-emptyreadat:emptyreadat" \
+            "x-gcfreeze-2:gcfreeze"; do
             label="${run%%:*}" arm="${run#*:}"
             echo "========================================"
             echo "[$(date -u +%T)] ARM $label ($arm)"
             out="$RUNNER_TEMP/arm-$label.json"
-            python3 evals/delivery.py measure "$RUNNER_TEMP/env-$arm/bin/ccu" "$fix" "$out"
+            python3 evals/delivery.py measure --trace-gc "$RUNNER_TEMP/env-$arm/bin/ccu" "$fix" "$out"
             python3 evals/delivery.py accept "$out" || true
             python3 evals/delivery.py diag "$out"
           done
