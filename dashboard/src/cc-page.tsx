@@ -51,21 +51,17 @@ export function PageLinkProvider({ onOpenPage, children }: { onOpenPage: ((pageI
 
 const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
 const VALID_STATUS_STATES = new Set<StatusState>(["todo", "pending", "working", "waiting", "blocked", "failed", "done", "skipped", "stopped"]);
-const ARCH_KINDS = new Set(["actor", "app", "service", "worker", "store", "log", "external", "artifact", "doc"]);
-const ARCH_MEDIA = new Set(["memory", "disk", "bucket", "keys", "pages"]);
-const ARCH_STORES = new Set(["store", "log"]);
-const ARCH_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
 const CHANGE_SECTION_KEYS: ReadonlyArray<keyof ChangeDetailSections & keyof PrSections> = [
   "summary", "refresher", "stored_data", "surprise", "hate_most", "show_me", "plan", "port",
 ];
 const PAGE_ID_RE = /^page-dec-([0-9]+)$/;
 const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
-const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
+const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*(?:\?drive=[A-Za-z0-9._~:%+-]+)?$/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif)(?:;[a-z0-9.+-]+=[a-z0-9.+-]+)*(?:;base64)?,/i;
 const PAGE_LINK_RE = /\{page-dec-([0-9]+)\|([^{}|\r\n]+)\}/g;
 const REF_LINK_RE = /\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}/g;
-const INLINE_REWRITE_RE = /`([^`\n]+)`|\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}|\[([^\]\r\n]+)\]\(([^\s)\r\n]+)\)|<(https?:\/\/[^|>\s]+)\|([^>\r\n]+)>|<(https?:\/\/[^|>\s]+)>/g;
+const REF_REWRITE_RE = /`([^`\n]+)`|\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}|\[([^\]\r\n]+)\]\((#\/page\/[^\s)\r\n]+)\)/g;
 const LINK_CLS = "inline-page-link text-primary underline underline-offset-2 hover:opacity-80 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-xs";
 
 const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
@@ -77,10 +73,6 @@ const normEq = (a: unknown, b: unknown) => {
   return Boolean(l && r && l === r);
 };
 const escMd = (s: string) => s.replace(/[\[\]]/g, (c) => (c === "[" ? "(" : ")"));
-const safeSlug = (raw: string, fb: string): string => {
-  const s = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 38);
-  return /^[a-z]/.test(s) ? s : `${fb}-${s || "1"}`.slice(0, 40);
-};
 
 /* ---------- Scoped link helpers & inline RichText for DecisionPanel controls ---------- */
 
@@ -118,7 +110,7 @@ export function resolveSafeImageSrc(raw: unknown): string | null {
 
 export function parseLinkedPageId(href: unknown): string | null {
   if (typeof href !== "string") return null;
-  const m = /^\/api\/pages\/([^/?#]+)$/.exec(href.trim());
+  const m = /^\/api\/pages\/([^/?#]+)(?:\?drive=[^&#]+)?$/.exec(href.trim());
   if (!m) return null;
   let decoded: string;
   try { decoded = decodeURIComponent(m[1]); } catch { return null; }
@@ -170,25 +162,14 @@ export function rewriteLinksForCcPage(raw: unknown, links: LinkMap | null, opts:
   return raw.replace(/\r/g, "").split("\n").map((line) => {
     if (/^\s*```/.test(line)) { inFence = !inFence; return line; }
     if (inFence) return line;
-    return line.replace(INLINE_REWRITE_RE, (full, code, target, refLbl, mdLbl, mdHref, angUrl, angLbl, bareUrl) => {
+    return line.replace(REF_REWRITE_RE, (full, code, target, refLbl, mdLbl, mdHref) => {
       if (code !== undefined) return full;
-      if (target !== undefined && refLbl !== undefined) {
-        const label = String(refLbl).trim();
-        if (!label) return full;
-        if (opts.plainOnly) return label;
-        const href = resolveLinkTarget(String(target), links);
-        return href ? `[${escMd(label)}](${href})` : label;
-      }
-      if (mdLbl !== undefined && mdHref !== undefined) {
-        const label = String(mdLbl).trim(), href = resolveSafeHref(String(mdHref));
-        return !href ? (opts.plainOnly ? label : full) : opts.plainOnly ? label : `[${escMd(label)}](${href})`;
-      }
-      const url = angUrl ?? bareUrl;
-      if (url !== undefined) {
-        const href = resolveSafeHref(String(url)), label = angUrl !== undefined ? String(angLbl ?? "").trim() : href ? urlLabel(href) : "";
-        return !href || !label ? (label || full) : opts.plainOnly ? label : `[${escMd(label)}](${href})`;
-      }
-      return full;
+      const rawTarget = target !== undefined ? String(target) : String(mdHref);
+      const label = String(target !== undefined ? refLbl : mdLbl).trim();
+      if (!label) return full;
+      if (opts.plainOnly) return label;
+      const href = resolveLinkTarget(rawTarget, links);
+      return href ? `[${escMd(label)}](${href})` : label;
     });
   }).join("\n");
 }
@@ -213,103 +194,6 @@ export function normalizeVisualBlock(block: PageBlock): PageBlock {
     } catch { norm = { kind: "code", language: "json", source, caption }; }
   }
   return { ...block, ...norm };
-}
-
-export function normalizeArchDoc(raw: unknown): ArchDoc | null {
-  if (!isRecord(raw) || !Array.isArray(raw.nodes) || !raw.nodes.length) return null;
-  const title = nonEmptyText(raw.title) || nonEmptyText(raw.name) || "Architecture diagram";
-  const name = nonEmptyText(raw.name) || safeSlug(title, "arch");
-  const used = new Set<string>(), gMap = new Map<string, string>(), nMap = new Map<string, string>(), sMap = new Map<string, string>();
-  const alloc = (rawId: string, prefix: string): string => {
-    const base = ARCH_ID_RE.test(rawId) ? rawId : safeSlug(rawId, prefix);
-    let cand = base, n = 2;
-    while (used.has(cand)) cand = `${base.slice(0, 35)}-${n++}`;
-    used.add(cand);
-    return cand;
-  };
-  const gKind = new Map<string, string>(), rawGroups = asRecs(raw.groups);
-  for (const g of rawGroups) { const r = nonEmptyText(g.id); if (r && !gMap.has(r)) gMap.set(r, alloc(r, "g")); }
-  const groups = rawGroups.flatMap<Rec>((g) => {
-    const r = nonEmptyText(g.id), id = gMap.get(r);
-    if (!id) return [];
-    const k = g.kind === "machine" || g.kind === "process" || g.kind === "zone" ? g.kind : "zone";
-    gKind.set(id, k);
-    return [{ ...g, id, label: nonEmptyText(g.label) || r, kind: k }];
-  }).map((g) => {
-    const c: Rec = { ...g };
-    const parent = g.kind === "process" ? gMap.get(nonEmptyText(g.in)) : undefined;
-    if (parent && gKind.get(parent) === "machine") c.in = parent;
-    else { if (g.kind === "process") c.kind = "zone"; delete c.in; }
-    return c;
-  });
-  const validGroups = new Set(groups.map((g) => g.id as string));
-
-  const normNodes = (list: unknown): Rec[] => asRecs(list).flatMap((n) => {
-    const rawId = nonEmptyText(n.id);
-    if (!rawId) return [];
-    const id = nMap.get(rawId) ?? alloc(rawId, "n");
-    nMap.set(rawId, id);
-    const hasStore = n.medium != null || Array.isArray(n.holds) || nonEmptyText(n.tag) !== "";
-    const kind = ARCH_KINDS.has(nonEmptyText(n.kind)) ? nonEmptyText(n.kind) : hasStore ? "store" : "service";
-    const isStore = ARCH_STORES.has(kind), medium = isStore ? (ARCH_MEDIA.has(nonEmptyText(n.medium)) ? nonEmptyText(n.medium) : "disk") : undefined;
-    const grp = n.group != null ? gMap.get(nonEmptyText(n.group)) : undefined;
-    const out: Rec = { ...n, id, kind, name: nonEmptyText(n.name) || rawId, role: nonEmptyText(n.role) || nonEmptyText(n.about) || medium || nonEmptyText(n.name) || rawId };
-    if (isStore) out.medium = medium; else { delete out.medium; delete out.tag; delete out.holds; }
-    if (grp && validGroups.has(grp)) out.group = grp; else delete out.group;
-    if (Array.isArray(n.nodes) && n.nodes.length) out.nodes = normNodes(n.nodes); else delete out.nodes;
-    return [out];
-  });
-  const nodes = normNodes(raw.nodes);
-  if (!nodes.length) return null;
-
-  const out: Rec = { ...raw, arch: 1, name, title, nodes };
-  if (groups.length) out.groups = groups; else delete out.groups;
-  const mapN = (v: unknown) => nMap.get(nonEmptyText(v));
-  const edges = asRecs(raw.edges).flatMap((e) => { const from = mapN(e.from), to = mapN(e.to); return from && to && from !== to ? [{ ...e, from, to }] : []; });
-  if (edges.length) out.edges = edges; else delete out.edges;
-  const normSteps = (list: unknown, isPath: boolean) => asRecs(list).flatMap((s) => {
-    const from = mapN(s.from), to = mapN(s.to), say = nonEmptyText(s.say);
-    if (!from || !to || !say) return [];
-    const copy: Rec = { ...s, from, to, say };
-    if (!isPath) delete copy.waitsFor;
-    return [copy];
-  });
-  if (isRecord(raw.path)) {
-    const steps = normSteps(raw.path.steps, true);
-    if (steps.length) out.path = { ...raw.path, title: nonEmptyText(raw.path.title) || "Path", steps }; else delete out.path;
-  }
-  if (Array.isArray(raw.stories)) {
-    const seen = new Set<string>();
-    const stories = asRecs(raw.stories).flatMap((s, i) => {
-      const label = nonEmptyText(s.label), steps = normSteps(s.steps, false);
-      if (!label || !steps.length || seen.has(label)) return [];
-      seen.add(label);
-      const rawId = nonEmptyText(s.id) || safeSlug(label, `story-${i + 1}`), id = alloc(rawId, `story-${i + 1}`);
-      sMap.set(rawId, id);
-      return [{ ...s, id, label, steps }];
-    });
-    if (stories.length) out.stories = stories; else delete out.stories;
-  }
-  if (Array.isArray(raw.notes)) {
-    const notes = asRecs(raw.notes).flatMap<Rec>((n) => {
-      const text = nonEmptyText(n.text);
-      if (!text) return [];
-      if (n.on != null) { const on = mapN(n.on); return on ? [{ on, text }] : []; }
-      if (isRecord(n.edge)) {
-        const from = mapN(n.edge.from), to = mapN(n.edge.to);
-        if (from && to && edges.some((e) => (e.from === from && e.to === to) || (e.from === to && e.to === from))) return [{ edge: { from, to }, text }];
-      }
-      return [];
-    });
-    if (notes.length) out.notes = notes; else delete out.notes;
-  }
-  if (isRecord(raw.start)) {
-    const start: Rec = {};
-    if (raw.start.node != null && mapN(raw.start.node)) start.node = mapN(raw.start.node);
-    if (raw.start.story != null && sMap.get(nonEmptyText(raw.start.story))) start.story = sMap.get(nonEmptyText(raw.start.story));
-    if (Object.keys(start).length) out.start = start; else delete out.start;
-  }
-  return out as unknown as ArchDoc;
 }
 
 const normRec = (raw: unknown): string =>
@@ -429,7 +313,10 @@ function convertBlock(
     }
     case "links": {
       const items = asRecs(Array.isArray(b.items) ? b.items : b.links).flatMap((it) => {
-        const href = !it.href && !it.url && typeof it.target === "string" ? resolveLinkTarget(it.target, links) : resolveSafeHref(it.href || it.url || "");
+        const rawRef = !it.href && !it.url && typeof it.target === "string" ? it.target : String(it.href || it.url || "");
+        const href = rawRef.startsWith("#/page/") || (!it.href && !it.url && typeof it.target === "string")
+          ? resolveLinkTarget(rawRef, links)
+          : resolveSafeHref(rawRef);
         const label = nonEmptyText(it.label) || nonEmptyText(it.title) || (href ? urlLabel(href) : "");
         if (!label) return [];
         const note = rw(nonEmptyText(it.note) || nonEmptyText(it.description));
@@ -439,8 +326,7 @@ function convertBlock(
     }
     case "diagram": {
       if (isRecord(b.arch)) {
-        const arch = normalizeArchDoc(b.arch);
-        return [arch ? { ...base, kind: "diagram", arch, ...(cap ? { caption: cap } : {}) } : { ...base, kind: "code", language: "json", source: JSON.stringify(b.arch, null, 2), ...(cap ? { caption: cap } : {}) }];
+        return [{ ...base, kind: "diagram", arch: b.arch as unknown as ArchDoc, ...(cap ? { caption: cap } : {}) }];
       }
       const source = typeof b.source === "string" ? b.source : "";
       return source.trim() ? [{ ...base, kind: "diagram", format: b.format === "dot" ? "dot" : "mermaid", source, ...(cap ? { caption: cap } : {}) }] : [];
@@ -595,7 +481,7 @@ export function readDriveFromSearch(search = typeof window !== "undefined" ? win
 }
 
 export function resolveStandaloneHref(href: string, search = typeof window !== "undefined" ? window.location.search : ""): string {
-  if (!parseLinkedPageId(href)) return href;
+  if (!parseLinkedPageId(href) || href.includes("?")) return href;
   const drive = readDriveFromSearch(search);
   return drive ? `${href}?drive=${encodeURIComponent(drive)}` : href;
 }

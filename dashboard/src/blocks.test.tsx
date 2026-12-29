@@ -6,9 +6,9 @@ import {
   Blocks,
   mergeLinkMaps,
   mountCcPageAfterPaint,
-  normalizeArchDoc,
   parseLinkedPageId,
   resolveLinkTarget,
+  rewriteLinksForCcPage,
   RichText,
   toCcPageDoc,
   type PageBlock,
@@ -142,7 +142,7 @@ test("DecisionPanel preserves distinct card Mermaid visual alongside page_blocks
   expect(dupDiags[0]?.kind === "diagram" ? dupDiags[0].caption : "").toBe("Page pipeline flow");
 });
 
-test("cc-page adapter normalizes arch-map metadata (incl. underscore IDs and missing roles) and forwards Mermaid/DOT diagrams to built-in cc-page", () => {
+test("cc-page adapter preserves raw valid arch-map input, lets arch-map validator handle invalid input safely, protects code literals, and forwards Mermaid/DOT diagrams", () => {
   const archDoc: ArchDoc = {
     arch: 1,
     name: "pipeline-map",
@@ -178,21 +178,31 @@ test("cc-page adapter normalizes arch-map metadata (incl. underscore IDs and mis
     ["proc-a", "Compactor process", "host-a"],
   ]);
 
-  // Legacy arch with underscore IDs and missing name/role normalizes to valid cc-ui/arch-map
-  const legacy = normalizeArchDoc({
-    title: "Legacy map",
-    nodes: [{ id: "api_gw" }, { id: "db_main", medium: "disk" }],
-    edges: [{ from: "api_gw", to: "db_main", label: "writes" }, { from: "api_gw", to: "api_gw" }],
-    stories: [{ label: "Write", steps: [{ from: "api_gw", to: "db_main", say: "Writes row" }] }],
-    notes: [{ on: "db_main", text: "Primary" }],
-  });
-  expect(legacy).not.toBeNull();
-  expect(validateArch(legacy!)).toEqual([]);
-  expect(legacy!.nodes[0]?.role).toBe("api_gw");
+  // Raw valid arch passes through verbatim without repair/mutation via both diagram and visual forms
+  const rawDiag = toCcPageDoc({ page_blocks: [{ kind: "visual", visual: "arch", source: JSON.stringify(archDoc), caption: "Architecture" }] }).blocks[0];
+  expect(rawDiag).toEqual({ kind: "diagram", arch: archDoc, caption: "Architecture" });
 
-  // Unrecoverable arch falls back to JSON code block
-  const emptyArchDoc = toCcPageDoc({ page_blocks: [{ kind: "diagram", arch: { nodes: [] }, caption: "Broken" }] });
-  expect(emptyArchDoc.blocks[0]).toEqual({ kind: "code", language: "json", source: '{\n  "nodes": []\n}', caption: "Broken" });
+  // Invalid arch payloads are not mutated; cc-ui/arch-map validator reports problems safely, and malformed JSON falls back to code
+  const invalidArch = { title: "Invalid map", nodes: [{ id: "api_gw" }] };
+  const invalidDiag = toCcPageDoc({ page_blocks: [{ kind: "diagram", arch: invalidArch, caption: "Broken" }] }).blocks[0];
+  expect(invalidDiag?.kind).toBe("diagram");
+  if (invalidDiag?.kind === "diagram" && invalidDiag.arch) {
+    expect(invalidDiag.arch).toEqual(invalidArch as unknown as ArchDoc);
+    expect(validateArch(invalidDiag.arch).length).toBeGreaterThan(0);
+  }
+  const badJsonArch = toCcPageDoc({ page_blocks: [{ kind: "visual", visual: "arch", source: "{bad-json", caption: "Bad JSON" }] }).blocks[0];
+  expect(badJsonArch).toEqual({ kind: "code", language: "json", source: "{bad-json", caption: "Bad JSON" });
+
+  // Reference rewriting protects inline code spans and fenced code blocks while resolving scoped refs, #/page/<id> via server links map, and null links
+  const rewritten = rewriteLinksForCcPage(
+    "See {page-2|Spec}, {#/page/page-3|Scoped}, [Doc](#/page/page-3), [Denied](#/page/page-gone), [Unlisted](#/page/page-other), {page-gone|Redacted}, `{page-2|Literal}`.\n```\n{page-2|Fenced}\n[Code](#/page/page-3)\n```",
+    { "page-2": "/api/pages/page-2", "#/page/page-3": "/api/pages/page-3?drive=drive%3Aa", "#/page/page-gone": null, "page-gone": null },
+  );
+  expect(rewritten).toBe(
+    "See [Spec](/api/pages/page-2), [Scoped](/api/pages/page-3?drive=drive%3Aa), [Doc](/api/pages/page-3?drive=drive%3Aa), Denied, Unlisted, Redacted, `{page-2|Literal}`.\n```\n{page-2|Fenced}\n[Code](#/page/page-3)\n```",
+  );
+  expect(rewriteLinksForCcPage("[No infer](#/page/page-3)", null)).toBe("No infer");
+  expect(parseLinkedPageId("/api/pages/page-3?drive=drive%3Aa")).toBe("page-3");
 
   // Mermaid (with invisible links & forward subgraphs) and DOT pass straight to cc-page built-in renderer
   const flowBlocks = toCcPageDoc({
