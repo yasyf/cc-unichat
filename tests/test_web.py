@@ -3081,36 +3081,37 @@ async def test_approval_merge_and_hold_undo_window_and_completed_merge_refusal(t
     a1 = f"ask-{da.state.seq}"
     da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
     app_id = f"acme/synth#7@{H1[:7]}"
-    ch = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=H1, active=now_t[0], read=H1, title="Synthetic PR", verdict="green", approval=app_id)
+    ch = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=H1, active=now_t[0], read=H1, ready=True, graded=H1, fresh=True, title="Synthetic PR", verdict="green", approval=app_id)
     app = Approval(id=app_id, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
     st = da.state.put(ch, app)
     store.of("drive-1").persist(da.state, st, {})
     da.state = st
     channel = web.Web(drives)
+    raw_json = lambda resp: json.loads(resp.partition(b"\r\n\r\n")[2])
     try:
         # Hold -> undo_until open -> Undo reopens approval & clears Change.tap; cross-drive undo refused.
         code, body = await channel.approve_api("drive-1", "lane-1", app_id, json.dumps({"action": "hold", "head": H1, "request_id": "h-1"}).encode(), True)
         assert code == 200 and da.state[app_id].answer == HOLD
-        hold_seq = json.loads(body)["receipt"]
+        hold_seq = raw_json(body)["receipt"]
         det = web.drive_detail("drive-1", da.state, now_t[0], {"history": [], "more": None})
         assert det["server_now"] == now_t[0] and det["approval_delivery"][app_id]["undo_until"] == now_t[0] + 600.0
         assert (await channel.act({"drive": "drive-2", "action": f"undo:{app_id}", "answer_seq": hold_seq}, True, db))[0] == 400
         assert (await channel.act({"drive": "drive-1", "action": f"undo:{app_id}", "answer_seq": hold_seq}, True, da))[0] == 200
         assert da.state[app_id].open and da.state["acme/synth#7"].tap is None
 
-        # Merge -> undo_until open -> Undo reopens approval & clears Change.approved; retry after commit returns 409 without second undo.
+        # Merge -> undo_until open -> Undo reopens approval & clears Change.approved/queued; retry after commit returns 409 without second undo.
         code, body = await channel.approve_api("drive-1", "lane-1", app_id, json.dumps({"action": "approve", "head": H1, "request_id": "m-1"}).encode(), True)
-        assert code == 200 and da.state[app_id].answer == APPROVE and da.state["acme/synth#7"].approved == H1
-        m_seq = json.loads(body)["receipt"]
+        assert code == 200 and da.state[app_id].answer == APPROVE and da.state["acme/synth#7"].approved == H1 and da.state["acme/synth#7"].queued == H1
+        m_seq = raw_json(body)["receipt"]
         assert (await channel.act({"drive": "drive-1", "action": f"undo:{app_id}", "answer_seq": m_seq}, True, da))[0] == 200
-        assert da.state[app_id].open and da.state["acme/synth#7"].approved is None
+        assert da.state[app_id].open and da.state["acme/synth#7"].approved is None and da.state["acme/synth#7"].queued is None
         c_dup, b_dup = await channel.act({"drive": "drive-1", "action": f"undo:{app_id}", "answer_seq": m_seq}, True, da)
-        assert c_dup == 409 and json.loads(b_dup)["answer"] is None
+        assert c_dup == 409 and raw_json(b_dup)["answer"] is None
 
         # External merge closes PR -> undo_until clears to None and server refuses Undo (never pretends to reverse).
         code, body = await channel.approve_api("drive-1", "lane-1", app_id, json.dumps({"action": "approve", "head": H1, "request_id": "m-2"}).encode(), True)
         assert code == 200
-        m2_seq = json.loads(body)["receipt"]
+        m2_seq = raw_json(body)["receipt"]
         da.submit("github", "acme/synth", {"guid": "g-merged-1", "event": "pull_request", "action": "closed", "state": "merged", "numbers": [7], "head": H1, "base": "main", "branch": "feat/x"})
         det_m = web.drive_detail("drive-1", da.state, now_t[0], {"history": [], "more": None})
         assert det_m["approval_delivery"][app_id]["undo_until"] is None

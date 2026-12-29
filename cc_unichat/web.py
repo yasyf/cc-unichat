@@ -226,7 +226,13 @@ def _undo_until(state: State, id: str, at: float) -> float | None:
 
 def _approval_undo_until(state: State, app: Approval, at: float) -> float | None:
     ch = state.subjects.get(app.change)
-    if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.approval != app.id:
+    if (
+        not isinstance(ch, Change)
+        or not ch.open
+        or ch.status != "open"
+        or ch.approval != app.id
+        or not (ch.ready and ch.graded is not None and not (ch.kind or ch.porting))
+    ):
         return None
     return _undo_until(state, app.id, at)
 

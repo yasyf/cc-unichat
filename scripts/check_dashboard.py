@@ -5624,7 +5624,11 @@ class _ScopedLiveHarness:
                 return "effect.done", id, {}
 
             self.store = ccu_log.DriveLog(root / "drives.db")
-            self.drives = Drives(self.store, {"publish": noop, "react": noop}, now=lambda: self.now_t[0])
+            self.drives = Drives(
+                self.store,
+                dict.fromkeys(("publish", "react", "enqueue", "withdraw", "change.read", "run.start"), noop),
+                now=lambda: self.now_t[0],
+            )
             da, db = self.drives.open("drive-1"), self.drives.open("drive-2")
             self.da, self.db = da, db
             da.ready = db.ready = True
@@ -5674,9 +5678,9 @@ class _ScopedLiveHarness:
                 r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
                 app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
                 self.app_ids = [app1, app2]
-                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
+                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, ready=True, graded=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
                 ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
-                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
+                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, ready=True, graded=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
                 ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
                 dec_runs = (
                     (dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"))
@@ -6205,184 +6209,186 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                 app1 = h.app_ids[0]
                 h1 = h.heads[0]
                 ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
-                page = ctx.new_page()
-                errors: list[str] = []
-                page.on("pageerror", lambda e: errors.append(str(e)))
-
-                def press(loc) -> None:
-                    loc.tap() if is_mobile else loc.click()
-
-                # 1. Two cards: answer first, reload with second card waiting, undo first.
-                page.goto(f"{h.origin}/", wait_until="load")
-                page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
-                press(page.locator(".option-btn", has_text="Stage shadow"))
-                page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
-                page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
-                page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
-                assert h.subject_of(d0).answer == "Stage shadow"
-
-                page.reload(wait_until="load")
-                page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
-                page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
-                undo_btn = page.locator(".decision-undo-btn:not(:disabled)")
-                undo_btn.wait_for(state="visible", timeout=10000)
-                if screenshots_dir is not None:
-                    page.screenshot(path=str(screenshots_dir / f"scoped-undo-reload-{label}.png"), full_page=True)
-                press(undo_btn)
-                page.locator(".option-btn", has_text="Stage shadow").wait_for(state="visible", timeout=10000)
-                page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
-                assert h.subject_of(d0).open and h.answer_seq_of(d0) is None
-
-                # 2. Untouched 10-min expiry via controlled clock: still undoable at +599s, expired at +600s.
-                t0 = h.now_t[0]
-                press(page.locator(".option-btn", has_text="Cut over now"))
-                page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
-                d0_seq = h.answer_seq_of(d0)
-                assert d0_seq is not None and h.subject_of(f"undo-{d0}").wait.deadline == t0 + 600.0
-                h.now_t[0] = t0 + 599.0
-                page.reload(wait_until="load")
-                page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
-
-                h.now_t[0] = t0 + 600.0
-                h.drain_da()
-                page.reload(wait_until="load")
-                page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
-                assert page.locator("#decision-content .decision-undo-btn").count() == 0
-                tok = page.locator('meta[name="ccu-token"]').get_attribute("content") or ""
-                exp_res = ctx.request.post(
-                    f"{h.origin}/act",
-                    headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
-                    data=json.dumps({"drive": "drive-1", "action": f"undo:{d0}", "answer_seq": d0_seq}),
-                )
-                assert exp_res.status == 409 and "ten minutes" in exp_res.text().lower(), (exp_res.status, exp_res.text())
-                assert not h.subject_of(d0).open
-
-                # 3. PR Hold Undo, PR Merge Undo, and completed external merge refusal (never pretend to reverse).
-                app_url = f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}"
-                page.goto(app_url, wait_until="load")
-                page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
-                press(page.locator(".approval-hold"))
-                page.locator(".approval-receipt[data-action='hold']").wait_for(state="visible", timeout=10000)
-                assert "Held head" in page.locator(".approval-receipt").inner_text()
-                assert h.subject_of(app1).answer == "Hold" and h.subject_of("acme/synth#7").approved is None
-                app_undo = page.locator(".approval-undo-btn:not(:disabled)")
-                app_undo.wait_for(state="visible", timeout=10000)
-                if screenshots_dir is not None:
-                    page.screenshot(path=str(screenshots_dir / f"scoped-approval-hold-undo-{label}.png"), full_page=True)
-                press(app_undo)
-                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
-                page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
-                assert h.subject_of(app1).open and h.subject_of("acme/synth#7").tap is None
-
-                press(page.locator(".approval-approve"))
-                page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
-                assert "Approved head" in page.locator(".approval-receipt").inner_text()
-                assert h.subject_of(app1).answer == "Merge" and h.subject_of("acme/synth#7").approved == h1
-                app_undo.wait_for(state="visible", timeout=10000)
-                if screenshots_dir is not None:
-                    page.screenshot(path=str(screenshots_dir / f"scoped-approval-merge-undo-{label}.png"), full_page=True)
-                press(app_undo)
-                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
-                assert h.subject_of(app1).open and h.subject_of("acme/synth#7").approved is None
-
-                # External merge completes -> Undo button disappears and server refuses Undo with 409.
-                press(page.locator(".approval-approve"))
-                page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
-                app1_seq = h.answer_seq_of(app1)
-                assert app1_seq is not None
-                _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} app1 undo notify")
-                h.submit_da(
-                    "github",
-                    "acme/synth",
-                    {"guid": f"g-ext-merge-{label}", "event": "pull_request", "action": "closed", "state": "merged", "numbers": [7], "head": h1, "base": "main", "branch": "feat/shadow"},
-                )
-                page.locator(".approval-undo-btn").wait_for(state="hidden", timeout=10000)
-                ext_res = ctx.request.post(
-                    f"{h.origin}/act",
-                    headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
-                    data=json.dumps({"drive": "drive-1", "action": f"undo:{app1}", "answer_seq": app1_seq}),
-                )
-                assert ext_res.status == 409 and not h.subject_of(app1).open and h.subject_of("acme/synth#7").status == "merged"
-
-                # 4. Lost answer and Undo responses AFTER real commit show saved state without repeat save on retry.
-                page.goto(f"{h.origin}/#/drives/drive-1", wait_until="load")
-                page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
-                dropped = {"answer": False, "undo": False, "block_stream": False}
-                seen_answer_reqs: list[str] = []
-
-                def drop_after_real_commit(route) -> None:
-                    req = route.request
-                    p = urlsplit(req.url).path
-                    if dropped["block_stream"] and p == "/stream":
-                        route.abort("failed")
-                        return
-                    if req.method == "POST" and p == "/api/answers":
-                        body_obj = json.loads(req.post_data or "{}")
-                        if body_obj.get("id") == d1:
-                            seen_answer_reqs.append(str(body_obj.get("request_id") or ""))
-                            if not dropped["answer"]:
-                                dropped["answer"] = True
-                                real = route.fetch()
-                                assert real.status == 200
-                                route.abort("failed")
-                                return
-                    if req.method == "POST" and p == "/act" and f'"undo:{d1}"' in (req.post_data or "") and not dropped["undo"]:
-                        dropped["undo"] = True
-                        real = route.fetch()
-                        assert real.status == 200
-                        route.abort("failed")
-                        return
-                    route.continue_()
-
-                page.route("**/*", drop_after_real_commit)
                 try:
-                    dropped["block_stream"] = True
-                    h.drop_streams()
+                    page = ctx.new_page()
+                    errors: list[str] = []
+                    page.on("pageerror", lambda e: errors.append(str(e)))
+
+                    def press(loc) -> None:
+                        loc.tap() if is_mobile else loc.click()
+
+                    # 1. Two cards: answer first, reload with second card waiting, undo first.
+                    page.goto(f"{h.origin}/", wait_until="load")
+                    page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
                     press(page.locator(".option-btn", has_text="Stage shadow"))
-                    page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=10000)
-                    assert h.event_count("decision.answered", d1) == 1 and h.subject_of(d1).answer == "Stage shadow"
-                    d1_seq = h.answer_seq_of(d1)
-                    assert d1_seq is not None
+                    page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
+                    page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
+                    page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(d0).answer == "Stage shadow"
 
-                    press(page.get_by_role("button", name="Retry same answer"))
-                    rec1 = page.locator(f".decision-receipt[data-decision-id='{d1}']")
-                    rec1.wait_for(state="visible", timeout=10000)
-                    assert f"receipt #{d1_seq}" in rec1.inner_text() and "Stage shadow" in rec1.inner_text()
-                    assert len(seen_answer_reqs) == 2 and seen_answer_reqs[0] == seen_answer_reqs[1]
-                    assert h.event_count("decision.answered", d1) == 1, "Retry must not repeat-save"
-
-                    press(page.locator(".decision-undo-btn:not(:disabled)"))
-                    page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=10000)
-                    assert h.event_count("decision.undone", d1) == 1 and h.subject_of(d1).open
-
-                    press(page.locator(".decision-undo-btn:not(:disabled)"))
+                    page.reload(wait_until="load")
+                    page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
+                    page.locator("#waiting-count", has_text="1").wait_for(timeout=10000)
+                    undo_btn = page.locator(".decision-undo-btn:not(:disabled)")
+                    undo_btn.wait_for(state="visible", timeout=10000)
+                    if screenshots_dir is not None:
+                        page.screenshot(path=str(screenshots_dir / f"scoped-undo-reload-{label}.png"), full_page=True)
+                    press(undo_btn)
                     page.locator(".option-btn", has_text="Stage shadow").wait_for(state="visible", timeout=10000)
-                    assert h.event_count("decision.undone", d1) == 1, "Undo retry must not repeat-save"
-                    assert h.subject_of(d1).open
-                finally:
-                    dropped["block_stream"] = False
-                    page.unroute("**/*", drop_after_real_commit)
+                    page.locator("#waiting-count", has_text="2").wait_for(timeout=10000)
+                    assert h.subject_of(d0).open and h.answer_seq_of(d0) is None
 
-                # 5. page.shortcuts: real nine-option card saves Choice 1 on '1' and Choice 9 on '9'.
-                d9_seq_ev = h.submit_da("decide", h.a1, {"doc": nine_doc})
-                d9 = f"dec-{d9_seq_ev}"
-                page.reload(wait_until="load")
-                press(page.locator(f".waiting-item[data-decision-id='{d9}']"))
-                page.locator(".decision-title", has_text="Nine-option shortcut card?").wait_for(state="visible", timeout=10000)
-                assert page.locator("#decision-content .option-btn").count() == 9
-                page.keyboard.press("1")
-                rec9 = page.locator(f".decision-receipt[data-decision-id='{d9}']")
-                rec9.wait_for(state="visible", timeout=10000)
-                assert "Choice 1" in rec9.inner_text() and h.subject_of(d9).answer == "Choice 1"
-                page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
-                page.keyboard.press("u")
-                page.locator(".option-btn", has_text="Choice 9").wait_for(state="visible", timeout=10000)
-                assert h.subject_of(d9).open
-                page.keyboard.press("9")
-                rec9.wait_for(state="visible", timeout=10000)
-                assert "Choice 9" in rec9.inner_text() and h.subject_of(d9).answer == "Choice 9"
-                assert not errors, errors
-                ctx.close()
+                    # 2. Untouched 10-min expiry via controlled clock: still undoable at +599s, expired at +600s.
+                    t0 = h.now_t[0]
+                    press(page.locator(".option-btn", has_text="Cut over now"))
+                    page.locator(f".decision-receipt[data-decision-id='{d0}']").wait_for(state="visible", timeout=10000)
+                    d0_seq = h.answer_seq_of(d0)
+                    assert d0_seq is not None and h.subject_of(f"undo-{d0}").wait.deadline == t0 + 600.0
+                    h.now_t[0] = t0 + 599.0
+                    page.reload(wait_until="load")
+                    page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+
+                    h.now_t[0] = t0 + 600.0
+                    h.drain_da()
+                    page.reload(wait_until="load")
+                    page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
+                    assert page.locator("#decision-content .decision-undo-btn").count() == 0
+                    tok = page.locator('meta[name="ccu-token"]').get_attribute("content") or ""
+                    exp_res = ctx.request.post(
+                        f"{h.origin}/act",
+                        headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
+                        data=json.dumps({"drive": "drive-1", "action": f"undo:{d0}", "answer_seq": d0_seq}),
+                    )
+                    assert exp_res.status == 409 and "ten minutes" in exp_res.text().lower(), (exp_res.status, exp_res.text())
+                    assert not h.subject_of(d0).open
+
+                    # 3. PR Hold Undo, PR Merge Undo, and completed external merge refusal (never pretend to reverse).
+                    app_url = f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}"
+                    page.goto(app_url, wait_until="load")
+                    page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                    press(page.locator(".approval-hold"))
+                    page.locator(".approval-receipt[data-action='hold']").wait_for(state="visible", timeout=10000)
+                    assert "Held head" in page.locator(".approval-receipt").inner_text()
+                    assert h.subject_of(app1).answer == "Hold" and h.subject_of("acme/synth#7").approved is None
+                    app_undo = page.locator(".approval-undo-btn:not(:disabled)")
+                    app_undo.wait_for(state="visible", timeout=10000)
+                    if screenshots_dir is not None:
+                        page.screenshot(path=str(screenshots_dir / f"scoped-approval-hold-undo-{label}.png"), full_page=True)
+                    press(app_undo)
+                    page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(app1).open and h.subject_of("acme/synth#7").tap is None
+
+                    press(page.locator(".approval-approve"))
+                    page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
+                    assert "Approved head" in page.locator(".approval-receipt").inner_text()
+                    assert h.subject_of(app1).answer == "Merge" and h.subject_of("acme/synth#7").approved == h1
+                    app_undo.wait_for(state="visible", timeout=10000)
+                    if screenshots_dir is not None:
+                        page.screenshot(path=str(screenshots_dir / f"scoped-approval-merge-undo-{label}.png"), full_page=True)
+                    press(app_undo)
+                    page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(app1).open and h.subject_of("acme/synth#7").approved is None
+
+                    # External merge completes -> Undo button disappears and server refuses Undo with 409.
+                    press(page.locator(".approval-approve"))
+                    page.locator(".approval-receipt[data-action='approve']").wait_for(state="visible", timeout=10000)
+                    app1_seq = h.answer_seq_of(app1)
+                    assert app1_seq is not None
+                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} app1 undo notify")
+                    h.submit_da(
+                        "github",
+                        "acme/synth",
+                        {"guid": f"g-ext-merge-{label}", "event": "pull_request", "action": "closed", "state": "merged", "numbers": [7], "head": h1, "base": "main", "branch": "feat/shadow"},
+                    )
+                    page.locator(".approval-undo-btn").wait_for(state="hidden", timeout=10000)
+                    ext_res = ctx.request.post(
+                        f"{h.origin}/act",
+                        headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
+                        data=json.dumps({"drive": "drive-1", "action": f"undo:{app1}", "answer_seq": app1_seq}),
+                    )
+                    assert ext_res.status == 409 and not h.subject_of(app1).open and h.subject_of("acme/synth#7").status == "merged"
+
+                    # 4. Lost answer and Undo responses AFTER real commit show saved state without repeat save on retry.
+                    page.goto(f"{h.origin}/#/drives/drive-1", wait_until="load")
+                    page.locator(".decision-title", has_text="Synthetic choice 1?").wait_for(state="visible", timeout=10000)
+                    dropped = {"answer": False, "undo": False, "block_stream": False}
+                    seen_answer_reqs: list[str] = []
+
+                    def drop_after_real_commit(route) -> None:
+                        req = route.request
+                        p = urlsplit(req.url).path
+                        if dropped["block_stream"] and p == "/stream":
+                            route.abort("failed")
+                            return
+                        if req.method == "POST" and p == "/api/answers":
+                            body_obj = json.loads(req.post_data or "{}")
+                            if body_obj.get("id") == d1:
+                                seen_answer_reqs.append(str(body_obj.get("request_id") or ""))
+                                if not dropped["answer"]:
+                                    dropped["answer"] = True
+                                    real = route.fetch()
+                                    assert real.status == 200
+                                    route.abort("failed")
+                                    return
+                        if req.method == "POST" and p == "/act" and f'"undo:{d1}"' in (req.post_data or "") and not dropped["undo"]:
+                            dropped["undo"] = True
+                            real = route.fetch()
+                            assert real.status == 200
+                            route.abort("failed")
+                            return
+                        route.continue_()
+
+                    page.route("**/*", drop_after_real_commit)
+                    try:
+                        dropped["block_stream"] = True
+                        h.drop_streams()
+                        press(page.locator(".option-btn", has_text="Stage shadow"))
+                        page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=10000)
+                        assert h.event_count("decision.answered", d1) == 1 and h.subject_of(d1).answer == "Stage shadow"
+                        d1_seq = h.answer_seq_of(d1)
+                        assert d1_seq is not None
+
+                        press(page.get_by_role("button", name="Retry same answer"))
+                        rec1 = page.locator(f".decision-receipt[data-decision-id='{d1}']")
+                        rec1.wait_for(state="visible", timeout=10000)
+                        assert f"receipt #{d1_seq}" in rec1.inner_text() and "Stage shadow" in rec1.inner_text()
+                        assert len(seen_answer_reqs) == 2 and seen_answer_reqs[0] == seen_answer_reqs[1]
+                        assert h.event_count("decision.answered", d1) == 1, "Retry must not repeat-save"
+
+                        press(page.locator(".decision-undo-btn:not(:disabled)"))
+                        page.locator("#status-banner[data-kind='error']").wait_for(state="visible", timeout=10000)
+                        assert h.event_count("decision.undone", d1) == 1 and h.subject_of(d1).open
+
+                        press(page.locator(".decision-undo-btn:not(:disabled)"))
+                        page.locator(".option-btn", has_text="Stage shadow").wait_for(state="visible", timeout=10000)
+                        assert h.event_count("decision.undone", d1) == 1, "Undo retry must not repeat-save"
+                        assert h.subject_of(d1).open
+                    finally:
+                        dropped["block_stream"] = False
+                        page.unroute("**/*", drop_after_real_commit)
+
+                    # 5. page.shortcuts: real nine-option card saves Choice 1 on '1' and Choice 9 on '9'.
+                    d9_seq_ev = h.submit_da("decide", h.a1, {"doc": nine_doc})
+                    d9 = f"dec-{d9_seq_ev}"
+                    page.reload(wait_until="load")
+                    press(page.locator(f".waiting-item[data-decision-id='{d9}']"))
+                    page.locator(".decision-title", has_text="Nine-option shortcut card?").wait_for(state="visible", timeout=10000)
+                    assert page.locator("#decision-content .option-btn").count() == 9
+                    page.keyboard.press("1")
+                    rec9 = page.locator(f".decision-receipt[data-decision-id='{d9}']")
+                    rec9.wait_for(state="visible", timeout=10000)
+                    assert "Choice 1" in rec9.inner_text() and h.subject_of(d9).answer == "Choice 1"
+                    page.locator(".decision-undo-btn:not(:disabled)").wait_for(state="visible", timeout=10000)
+                    page.keyboard.press("u")
+                    page.locator(".option-btn", has_text="Choice 9").wait_for(state="visible", timeout=10000)
+                    assert h.subject_of(d9).open
+                    page.keyboard.press("9")
+                    rec9.wait_for(state="visible", timeout=10000)
+                    assert "Choice 9" in rec9.inner_text() and h.subject_of(d9).answer == "Choice 9"
+                    assert not errors, errors
+                finally:
+                    ctx.close()
             finally:
                 h.close()
 
