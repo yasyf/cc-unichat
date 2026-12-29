@@ -5880,7 +5880,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
                     assert _link_loc(pop.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1").inner_text() == "Linked brief"
                     assert not click_errs and not click_console_errs, (click_errs, click_console_errs)
-                    assert h.stats["detail"] == [] and h.stats["history"] == 0, h.stats
+                    assert not any((p.startswith("/api/") and p != f"/api/pages/page-{d15}") or p == "/stream" for p, _, _ in click_resps), click_resps
                     assert pop_status in (None, 200) and (not pop_hdrs or "script-src 'nonce-" in pop_hdrs.get("content-security-policy", ""))
                     # Clicking nested scoped link inside standalone page stays scoped and read-only.
                     with pop.expect_navigation(wait_until="load", timeout=10000):
@@ -5889,7 +5889,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert n_parts.path == "/api/pages/page-linked" and parse_qs(n_parts.query).get("drive") == ["drive-1"], pop.url
                     _wait_deep_text(pop, "#standalone-page", "Same-drive linked brief.", timeout=10000)
                     assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
-                    assert not click_errs and not click_console_errs and h.stats["detail"] == [] and h.stats["history"] == 0
+                    assert not click_errs and not click_console_errs
+                    assert not any((p.startswith("/api/") and p not in (f"/api/pages/page-{d15}", "/api/pages/page-linked")) or p == "/stream" for p, _, _ in click_resps), click_resps
                 finally:
                     pop.close()
 
@@ -6004,7 +6005,9 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 pop2 = pop2_info.value
                 try:
                     pop2_errs: list[str] = []
+                    pop2_resps: list[tuple[str, int]] = []
                     pop2.on("pageerror", lambda e: pop2_errs.append(str(e)))
+                    pop2.on("response", lambda r: pop2_resps.append((urlsplit(r.url).path, r.status)))
                     pop2.wait_for_load_state("load", timeout=10000)
                     p2_parts = urlsplit(pop2.url)
                     assert p2_parts.path == f"/api/pages/page-{h.d2_id}" and parse_qs(p2_parts.query).get("drive") == ["drive-2"], pop2.url
@@ -6013,7 +6016,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert pop2.locator("a[href='/#/drives/drive-2']").count() >= 1
                     assert pop2.locator('meta[name="ccu-token"]').count() == 0
                     assert pop2.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
-                    assert not pop2_errs and h.stats["detail"] == [] and h.stats["history"] == 0
+                    assert not pop2_errs and not any((p.startswith("/api/") and p != f"/api/pages/page-{h.d2_id}") or p == "/stream" for p, _ in pop2_resps), pop2_resps
                 finally:
                     pop2.close()
                 # Reject unscoped duplicate, wrong-drive, and missing pages with 404.
