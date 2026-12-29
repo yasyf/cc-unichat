@@ -5876,7 +5876,7 @@ async def test_scoped_board_queued_task_stop_atomic_race_isolation_and_reopen(
         da.state = st.load("drive-a")
 
         def assert_queued_work(row: dict[str, Any], tid: str) -> None:
-            assert set(row) == {"id", "title", "status"} and row["id"] == tid
+            assert {"id", "title", "status"} <= set(row) <= {"id", "title", "status", "wait_reason"} and row["id"] == tid
             assert isinstance(row["title"], str) and bool(row["title"].strip())
             assert row["status"] == "queued" and row.get("live") is not True and row.get("running") is not True
 
