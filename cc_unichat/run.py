@@ -1544,7 +1544,7 @@ def summary(event: Mapping[str, Any]) -> str | None:
                     return block["text"].strip().splitlines()[0][:200]
                 if block["type"] == "tool_use" and (step := tool_step(block.get("name") or "", block["input"])):
                     return step
-        case "job.out" if text := (event.get("text") or "").strip():
+        case "job.out" | "pi.step" if text := (event.get("text") or "").strip():
             return text[:200]
     return None
 
