@@ -278,6 +278,9 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             with closing(log.open_live_read(live)) as ro:
                 final_seq = ro.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
             assert final_seq >= 2
+            # Copy unfenced live before carry_back fences it so step 3 can exercise a replacement writer on copy.
+            with closing(log.open_live_read(live)) as src, closing(sqlite3.connect(copy, isolation_level=None)) as dst:
+                src.backup(dst)
             cb_after_stop = root / "ret-after-stop.db"
             cb_ok = subprocess.run(
                 [sys.executable, str(launcher), "carry_back", str(live), str(cb_after_stop)],
@@ -290,8 +293,6 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             assert cb_ok.stdout == f"{cb_after_stop} holds seq {final_seq}\n"
 
             # 3. Replacement writer on separate copy holds the same machine-level lock, even after live DB replacement.
-            with closing(log.open_live_read(live)) as src, closing(sqlite3.connect(copy, isolation_level=None)) as dst:
-                src.backup(dst)
             reb_proc = subprocess.Popen(
                 [sys.executable, str(launcher), "rebuilt", str(copy)],
                 env=sub_env(state_new),
@@ -2986,7 +2987,7 @@ def test_carry_reconciles_charge_report_subtotals_without_altering_charges_or_li
     }
 
 
-async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_handoff_and_old_reader(
+async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import datetime
@@ -3000,7 +3001,10 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
     async def stall(*_: Any) -> None:
         await asyncio.Event().wait()
 
-    execs = dict.fromkeys(log.LEGACY_EXECUTORS, stall)
+    execs = dict.fromkeys(
+        "cci.follow cci.reads change.read config.fetch context.read hear host.release judge publish run.check run.follow run.start run.steer run.stop subscribe".split(),
+        stall,
+    )
 
     async def stop_daemons(*dms: Daemon) -> None:
         tasks = []
@@ -3043,35 +3047,16 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
         Run(id="run-m1", wait=None, role="builder", about="ask-40", lane=META, dollars=20.0, finished=at),
         Run(id="run-old", wait=None, role="builder", about="ask-90", lane="lane-closed", dollars=50.0, finished=at),
     ]
-    ruling_shared = Ruling(id="ruling-1", wait=None, scope="lane-a lane-b", words="shared rule", source="Ca/1", at=at)
-    ruling_arch = Ruling(id="ruling-2", wait=None, scope="lane-closed", words="old rule", source="Cx/1", at=at)
-    change_a = Change(
-        id="org/repo#1",
-        wait=OWNER,
-        ask="ask-10",
-        lane="lane-a",
-        repo="org/repo",
-        number=1,
-        head="abc123",
-        active=at,
-        heard=frozenset({"guid-0"}),
-    )
-    dec_a = Decision(
-        id="dec-10",
-        wait=OWNER,
-        ask="ask-10",
-        lane="lane-a",
-        doc={"title": "Pick", "blocks": [{"kind": "text", "text": "choose"}]},
-    )
     base = State().put(
         *lanes,
         *asks,
         *tasks,
         *runs,
-        ruling_shared,
-        ruling_arch,
-        change_a,
-        dec_a,
+        Ruling(id="ruling-1", wait=None, scope="lane-a lane-b", words="shared rule", source="Ca/1", at=at),
+        Ruling(id="ruling-2", wait=None, scope="lane-closed", words="old rule", source="Cx/1", at=at),
+        Change(id="org/repo#1", wait=OWNER, ask="ask-10", lane="lane-a", repo="org/repo", number=1, head="abc123", active=at, heard=frozenset({"guid-0"})),
+        Decision(id="dec-10", wait=OWNER, ask="ask-10", lane="lane-a", doc={"title": "Pick", "blocks": [{"kind": "text", "text": "choose"}]}),
+        Defect(id="defect-5.0", wait=None, signatures=("effect.failed:publish",), tasked=2, ask="mail-5.defect-5.0"),
         Transport(id="transport", wait=None, attempt=2, up=at),
         Follower(id="cci:ccu", wait=None, attempt=3, up=at, cursor=4),
         Follower(id="cci:context", wait=None, attempt=2, up=at, cursor=0),
@@ -3081,87 +3066,50 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
     legacy = Log(tmp_path / "legacy.db")
     legacy.persist(State(), base, {"lane-a": ("run-a1", {"lane": "lane-a"})}, full=True)
     base, _ = legacy.append(base, at, "budget.configured", BUDGET, cfg)
-    legacy.db.executemany(
-        "insert into outbox values(?,?,?)",
-        [
-            ("1.10", "publish", json.dumps({"post": "post-a", "ask": "ask-10", "lane": "lane-a"})),
-            ("1.11", "publish", json.dumps({"post": "post-b", "ask": "ask-20", "lane": "lane-b"})),
-            ("1.12", "context.read", json.dumps({"repo": "org/unmapped"})),
-        ],
-    )
-    legacy.db.execute(log.UPSERT_META, ("defects", json.dumps({"minor": 1})))
+    legacy.db.execute(log.UPSERT_META, ("defects", json.dumps({"minor": 1, "effect.failed:publish": 2})))
 
     store_path = tmp_path / "drives.db"
     store = log.DriveLog(store_path)
-    mapping = {"lane-a": "ask-10", "lane-b": "ask-20", META: "ask-40"}
-    log.carry(legacy, store, mapping, paused={"ask-20"}, at=at)
+    log.carry(legacy, store, {"lane-a": "ask-10", "lane-b": "ask-20", META: "ask-40"}, paused={"ask-20"}, at=at)
     legacy.db.close()
-    # Archive holds rereadable config.fetch left for on-demand reread (allowed on return).
-    store.db.execute("insert into outbox values(?,?,?,?)", ("archive", "arch.cfg", "config.fetch", json.dumps({})))
 
-    # Post-transfer work on ask-10: changed Budget.drive (no explicit per-ask ceiling -> pinned on return),
-    # new run charges, steer receipt, answer receipt, drained durable webhook delivery, waiting host.release,
-    # skewed cci:ccu cursor=10, independent cci:ccu-ask-10=55.
+    # Post-transfer work on ask-10: explicit per-ask ceiling (consistent Budget.drive, no auto budget fixes),
+    # new ended charge, steer receipt, answer receipt, drained webhook delivery, cci:ccu cursor=10,
+    # and independent per-drive cci:ccu-ask-10 cursor=55 (never mixed with cci:ccu).
     st_a = store.load("ask-10")
     st_a = st_a.put(
-        replace(st_a[BUDGET], drive=420.0, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}),
+        replace(st_a[BUDGET], ceilings=dict(st_a[BUDGET].ceilings) | {"ask-10": 420.0}),
         Run(id="run-a2", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=35.0, finished=at + 10),
         Follower(id="cci:ccu-ask-10", wait=None, attempt=1, up=at + 10, cursor=55),
         replace(st_a["ask-10"], mail_cursor=55),
     )
     store.persist("ask-10", store.load("ask-10"), st_a, {})
     st_b = store.load("ask-20")
-    store.persist(
-        "ask-20",
-        st_b,
-        st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 275.0})),
-        {},
-    )
-    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, drive="ask-10")
-    steer_res = dm_a.answer(
-        {"kind": "steer", "subject": "lane-a", "data": {"text": "focus on rollback", "request_id": "steer-req-1"}}
-    )
+    store.persist("ask-20", st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 275.0})), {})
+    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, replay=lambda s: s.replay(), drive="ask-10")
+    steer_res = dm_a.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "focus on rollback", "request_id": "steer-req-1"}})
     assert steer_res["status"] == "queued"
     steer_seq = steer_res["seq"]
-    assert store.steer_receipt("ask-10", "steer-req-1") == {
-        "seq": steer_seq,
-        "lane": "lane-a",
-        "text": "focus on rollback",
-    }
-    st_a, _ = store.append(
-        "ask-10",
-        dm_a.state,
-        at + 21,
-        "decision.answered",
-        "dec-10",
-        {"answer": "Yes", "request_id": "ans-req-1"},
-    )
+    st_a, _ = store.append("ask-10", dm_a.state, at + 21, "decision.answered", "dec-10", {"answer": "Yes", "request_id": "ans-req-1"})
     store.receive_delivery("org/repo", "guid-1", {"guid": "guid-1", "event": "issue_comment", "numbers": [1], "comment": "ok"})
     assert store.fan_out_delivery(("ask-10",))
     dm_a.state = st_a
     dm_a.flush()
-    assert not store.has_deliveries()
-    assert "guid-1" in dm_a.state["org/repo#1"].heard
+    assert not store.has_deliveries() and "guid-1" in dm_a.state["org/repo#1"].heard
     st_a = dm_a.state
     for ev_d in (
         {"seq": 6, "id": "rec-6", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "ping a"},
         {"seq": 7},
-        {"seq": 8, "id": "rec-8", "lane": "operator", "kind": "note", "to": ["lane-a@ccu", "lane-b@ccu", "lane-b"], "text": "both"},
+        {"seq": 8, "id": "rec-8", "lane": "operator", "kind": "note", "to": ["lane-a@ccu", "lane-b@ccu"], "text": "both"},
         {"seq": 9},
         {"seq": 10, "id": "rec-10", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "done a"},
     ):
         st_a, _ = store.append("ask-10", st_a, at + 25, "cci.record", "cci:ccu", ev_d)
-    store.db.execute(
-        "insert into outbox values(?,?,?,?)",
-        ("ask-10", "99.0", "host.release", json.dumps({"release": "release-run-a2", "workspace": "ws-a"})),
-    )
-    store.enqueue("ask-10", "owner.said", "Ca/99", {"frame": "fr-queued-1", "user": "U1", "text": "hi", "channel": "Ca"})
 
     # Post-transfer work on a BRAND-NEW drive created after transfer (join-new-drive path).
     drives = Drives(store, execs, now=lambda: at + 30, budget_config=cfg | {"ceilings": {"0": 410.0, "1": 290.0, "2": 170.0}})
     assert "refused" not in drives.answer({"kind": "lane.configured", "subject": "lane-new", "data": {"channel": "Cn"}})
-    defn = {"deliverable": "Ship new", "items": [{"id": "step1", "worker": "builder", "brief": "do step1"}]}
-    started = drives.answer({"kind": "drive.started", "subject": "lane-new", "data": {"drive": defn}})
+    started = drives.answer({"kind": "drive.started", "subject": "lane-new", "data": {"drive": {"deliverable": "Ship new", "items": [{"id": "step1", "worker": "builder", "brief": "do step1"}]}}})
     assert started.get("drive") == "lane-new"
     new_ask_id = started["ask"]
     dm_new = drives.daemons["lane-new"]
@@ -3172,216 +3120,217 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
         replace(dm_new.state[new_ask_id], mail_cursor=88),
     )
     store.persist("lane-new", dm_new.state, st_new, {})
-    store.db.execute(
-        "insert into outbox values(?,?,?,?)",
-        ("lane-new", "120.0", "publish", json.dumps({"post": "post-new", "ask": new_ask_id, "lane": "lane-new"})),
-    )
-    # Meta drive reaches cursor=10 as well (no lag on meta).
-    st_m = store.load("ask-40")
-    st_m, _ = store.append("ask-40", st_m, at + 40, "cci.record", "cci:ccu", {"seq": 10})
+    st_m, _ = store.append("ask-40", store.load("ask-40"), at + 40, "cci.record", "cci:ccu", {"seq": 10})
     await stop_daemons(dm_a, *drives.daemons.values())
-    assert store.load("ask-20")["cci:ccu"].cursor == 4 and store.paused("ask-20")
     store.db.execute("pragma wal_checkpoint(truncate)")
 
-    # Build durable private handoff list while ask-20 is PAUSED (includes paused recipient, refs.path evidence,
-    # multi-target record, duplicate target in `to`, and identical duplicate record in source feed).
-    ev7_file = tmp_path / "rec7.txt"
-    ev7_file.write_text("paused drive urgent note\n")
-    ccu_records = [
-        {"drive": "ccu", "seq": 6, "id": "rec-6", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "ping a"},
-        {"drive": "ccu", "seq": 7, "id": "rec-7", "lane": "operator", "kind": "note", "to": ["lane-b@ccu"], "refs": {"path": str(ev7_file)}},
-        {"drive": "ccu", "seq": 8, "id": "rec-8", "lane": "operator", "kind": "note", "to": ["lane-a@ccu", "lane-b@ccu", "lane-b"], "text": "both"},
-        {"drive": "ccu", "seq": 8, "id": "rec-8", "lane": "operator", "kind": "note", "to": ["lane-a@ccu", "lane-b@ccu", "lane-b"], "text": "both"},
-        {"drive": "ccu", "seq": 9, "id": "rec-9", "lane": "operator", "kind": "note", "to": ["lane-new@ccu"], "text": "for new"},
-        {"drive": "ccu", "seq": 10, "id": "rec-10", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "done a"},
-    ]
-    handoff_path = tmp_path / "private-handoff.json"
-    ho = log.build_cci_handoff(store_path, ccu_records, handoff_path)
-    assert (handoff_path.stat().st_mode & 0o777) == 0o600
-    assert ho["cursor"] == 10 and ho["min_cursor"] == 4 and ho["paused"] == ["ask-20"]
-    assert [(e["seq"], e["drive"], e["lane"], e["paused"]) for e in ho["entries"]] == [
-        (7, "ask-20", "lane-b", True),
-        (8, "ask-20", "lane-b", True),
-        (9, "lane-new", "lane-new", False),
-    ]
-    assert ho["entries"][0]["path"] == str(ev7_file) and "paused drive urgent note" in ho["entries"][0]["text"]
-    assert store.paused("ask-20")  # building handoff never wakes paused drive
-
-    # carry_back refuses while ask-20 is paused (OLD_SHA lacks pause guards), leaving original untouched & no dest.
+    # External stop alone leaves open runs, open Undo, non-listener outbox, paused ask-20, and skewed cci:ccu ->
+    # carry_back lists ALL blockers together before any mutation.
     dest, lock = tmp_path / "returned.db", tmp_path / "log.lock"
     before_bytes = store_path.read_bytes()
-    with pytest.raises(StateError, match=f"ask-20.*{log.OLD_RETURN_SHA}.*Lane\\.paused"):
-        log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path, cci_records=ccu_records)
+    with pytest.raises(StateError) as nonquiet:
+        log.carry_back(store_path, dest, lock_path=lock)
+    msg = str(nonquiet.value)
+    assert "active run(s)" in msg and "pending post/undo" in msg and "pending outbox" in msg
+    assert f"ask-20" in msg and "Lane.paused" in msg and "durable manual handoff list" in msg
     assert not dest.exists() and store_path.read_bytes() == before_bytes
 
-    # Operator explicitly resolves pause offline (while stopped at still-lagging cursor=4).
+    # Manual clearing after external stops: end open runs, clear Undo, drain non-listener outbox, unpause ask-20,
+    # and write a verified durable manual handoff JSON (including a file-backed refs.path record with no inline text).
+    for dr in ("ask-10", "lane-new"):
+        cur_s = store.load(dr)
+        while live_runs := list(cur_s.live(Run)):
+            for r in live_runs:
+                out_k = "ok" if r.role == "owner" else "stopped"
+                cur_s, _ = store.append(dr, cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "result": out_k, "consumed": list(r.inbox)})
+        for u in list(cur_s.live(Undo)):
+            cur_s = cur_s.put(replace(u, wait=None))
+        store.persist(dr, store.load(dr), cur_s, {})
+    store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
     store.resume("ask-20")
-    assert not store.paused("ask-20") and store.load("ask-20")["cci:ccu"].cursor == 4
-    store.db.close()
-    with pytest.raises(StateError, match="durable private handoff list"):
+    store.db.execute("pragma wal_checkpoint(truncate)")
+
+    ev7_file = tmp_path / "rec7.txt"
+    ev7_file.write_text("paused drive urgent note\n")
+    indep_file = tmp_path / "indep-drain.txt"
+    indep_file.write_text("cci head verified drained\n")
+    handoff_path = tmp_path / "manual-handoff.json"
+    shared_only_doc = {
+        "mailbox": "cci:ccu",
+        "cursor": 10,
+        "cursors": {"ask-10": 10, "ask-20": 4, "ask-40": 10, "lane-new": 7},
+        "since": 4,
+        "through": 10,
+        "covered_seqs": [6, 7, 8, 9, 10],
+        "entries": [
+            {"seq": 7, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "refs": {"path": str(ev7_file)}},
+            {"seq": 8, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-a@ccu", "lane-b@ccu"], "text": "both"},
+            {"seq": 9, "drive": "lane-new", "lane": "lane-new", "mailbox": "cci:ccu", "to": ["lane-new@ccu"], "text": "for new"},
+        ],
+    }
+    handoff_path.write_text(json.dumps(shared_only_doc, indent=2) + "\n")
+    os.chmod(handoff_path, 0o600)
+
+    # Without handoff, quiet store with skewed cci:ccu cursors AND independent mailboxes refuses without mutation.
+    with pytest.raises(StateError, match="durable manual handoff list"):
         log.carry_back(store_path, dest, lock_path=lock)
     assert not dest.exists()
+    # With shared cci:ccu handoff ONLY (missing independent cci:ccu-* evidence), carry_back refuses without mutation.
+    with pytest.raises(StateError, match="missing independent mailbox evidence"):
+        log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
+    assert not dest.exists()
 
-    # Now carry_back succeeds with staged fresh destination under writer exclusion.
-    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path, cci_records=ccu_records)
+    handoff_doc = shared_only_doc | {
+        "independent": {
+            "cci:ccu-ask-10": {
+                "mailbox": "cci:ccu-ask-10", "drive": "ask-10", "cursor": 55, "since": 55, "through": 55,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "cci head=55; drained",
+            },
+            "cci:ccu-ask-20": {
+                "mailbox": "cci:ccu-ask-20", "drive": "ask-20", "cursor": 0, "since": 0, "through": 2,
+                "drained": False, "covered_seqs": [2],
+                "entries": [{"seq": 2, "drive": "ask-20", "target": "lane-b", "mailbox": "cci:ccu-ask-20", "to": ["lane-b@ccu-ask-20"], "text": "unread indep beta"}],
+            },
+            f"cci:ccu-{new_ask_id}": {
+                "mailbox": f"cci:ccu-{new_ask_id}", "drive": "lane-new", "cursor": 88, "since": 88, "through": 88,
+                "drained": True, "covered_seqs": [], "entries": [], "refs": {"path": str(indep_file)},
+            },
+        },
+    }
+    handoff_path.write_text(json.dumps(handoff_doc, indent=2) + "\n")
+    os.chmod(handoff_path, 0o600)
+
+    # Rerun with verified manual handoff succeeds, writes fresh 0o600 dest, and durably fences source against any writer.
+    expected_sent = store.sent("ask-10") | store.sent("lane-new")
+    assert set(expected_sent) == {"lane-a", "lane-new"}
+    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
     assert dest.is_file() and (dest.stat().st_mode & 0o777) == 0o600
 
-    # Reopen read-only: zero refold, exact events/subjects/charges/authority/receipts/waiting actions.
+    # Durable source fence blocks: new DriveLog(rw), already-open DriveLog writes & fill(), raw sqlite3 writes,
+    # and repeat carry_back — while DriveLog(readonly=True) still reads cleanly!
+    with pytest.raises(StateError, match="fenced after carry_back"):
+        log.DriveLog(store_path)
+    with pytest.raises(sqlite3.IntegrityError, match="fenced after carry_back"):
+        store.enqueue("ask-10", "owner.said", "Ca/999", {"text": "late"})
+    with pytest.raises(StateError, match="fenced after carry_back"):
+        store.fill()
+    with closing(sqlite3.connect(store_path, isolation_level=None)) as raw_w:
+        with pytest.raises(sqlite3.IntegrityError, match="fenced after carry_back"):
+            raw_w.execute("insert into events values(9999, 'ask-10', 1.0, 'problem', 'p', '{}')")
+    with closing((ro_src := log.DriveLog(store_path, readonly=True)).db):
+        assert ro_src.fenced() and ro_src.load("ask-10")["cci:ccu"].cursor == 10
+    with pytest.raises(StateError, match="already fenced"):
+        log.carry_back(store_path, tmp_path / "second.db", lock_path=lock, handoff=handoff_path)
+    assert not (tmp_path / "second.db").exists()
+    store.db.close()
+
+    # Reopen dest read-only: zero refold, exact charges, identities, authority, dedup, max cursor, clean listeners.
     with closing((ro_log := Log(dest, readonly=True)).db):
         reopened = ro_log.replay()
-        assert reopened.seq == returned_seq and reopened.defects == {"minor": 1}
+        assert reopened.seq == returned_seq and reopened.defects == {"minor": 1, "effect.failed:publish": 2}
         assert set(reopened.subjects) >= {
             "lane-a", "lane-b", META, "lane-closed", "lane-new",
             "ask-10", "ask-20", "ask-40", "ask-90", new_ask_id,
             "task-10.w", "task-20.w", "run-a1", "run-a2", "run-m1", "run-old", "run-new-1",
-            "ruling-1", "ruling-2", "org/repo#1", "dec-10", "budget", "transport", "cci:ccu", "cci:context",
+            "ruling-1", "ruling-2", "org/repo#1", "dec-10", "defect-5.0", "budget", "transport", "cci:ccu", "cci:context",
             "heard:fr-legacy", "hold:box",
         }
-        # Independent per-drive mailbox followers must not leak into legacy DB or pollute cci:ccu cursor.
         assert not any(sid.startswith("cci:ccu-") for sid in reopened.subjects)
         assert reopened["cci:ccu"].cursor == 10
         assert reopened["budget"].scoped is False
-        # Ranks are NOT recombined by addition; meta ONLY from lane-meta; ask-10 changed ceiling preserved.
-        assert (reopened["budget"].ceilings["0"], reopened["budget"].ceilings["1"], reopened["budget"].ceilings["2"]) == (
-            410.0, 290.0, 170.0
-        )
+        assert (reopened["budget"].ceilings["0"], reopened["budget"].ceilings["1"], reopened["budget"].ceilings["2"]) == (410.0, 290.0, 170.0)
         assert (reopened["budget"].meta, reopened["budget"].meta_base) == (0.25, 65.0)
-        assert reopened["budget"].ceilings["ask-10"] == 420.0
-        assert reopened["budget"].ceilings["ask-20"] == 275.0 and reopened["budget"].drive == 230.0
-        # Exact charges across legacy + archive + post-transfer + new drive (80 + 35 + 20 + 50 + 25 = 210), no double-count.
+        assert reopened["budget"].ceilings["ask-10"] == 420.0 and reopened["budget"].ceilings["ask-20"] == 275.0 and reopened["budget"].drive == 230.0
         assert sum(r.dollars for r in reopened.of(Run)) == 210.0
         summary = spend.summary(reopened, at + 45)["ceilings"]
-        assert summary["drive drive a (ask-10)"] == [115.0, 420.0]
-        assert summary["drive drive b (ask-20)"] == [0.0, 275.0]
-        assert summary["meta"] == [20.0, 65.0]
-        assert summary["incident"] == [0.0, 410.0] and summary["priority"] == [0.0, 290.0]
-        # All waiting non-listener outbox actions preserved + clean single legacy listeners.
+        assert summary["drive drive a (ask-10)"] == [115.0, 420.0] and summary["drive drive b (ask-20)"] == [0.0, 275.0]
+        assert summary["meta"] == [20.0, 65.0] and summary["incident"] == [0.0, 410.0] and summary["priority"] == [0.0, 290.0]
         pend = {oid: eff for oid, eff in ro_log.pending()}
-        assert {"1.10", "1.11", "99.0", "120.0"} <= pend.keys()
-        assert "arch.cfg" not in pend
-        assert pend["return:transport"].kind == "subscribe"
-        assert pend["return:cci:ccu"].kind == "cci.follow" and pend["return:cci:ccu"].data["drive"] == "ccu"
-        assert pend["return:cci:context"].kind == "cci.follow" and pend["return:cci:context"].data["drive"] == "context"
-        # Dedup & pending receipts preserved on reopen.
-        assert ro_log.sent() == {"lane-a": ("run-a1", {"lane": "lane-a"})}
+        assert set(pend) == {"return:transport", "return:cci:ccu", "return:cci:context"}
+        assert ro_log.queued() == []
+        assert ro_log.sent() == expected_sent
         assert ro_log.steer_receipt("steer-req-1") == {"seq": steer_seq, "lane": "lane-a", "text": "focus on rollback"}
         assert ro_log.answer_request("ans-req-1")[0] > 0
         assert ro_log.db.execute("select frame from heard").fetchall() == [("github:org/repo:guid-1",)]
-        assert [q[1] for q in ro_log.queued()] == ["owner.said"]
 
-    # Prove NO duplicate coordinator message on steer retry after return + continued appends work.
+    # Prove NO duplicate coordinator message on steer retry + heard webhook dedup on reopen.
     work_copy = tmp_path / "reopened.db"
     shutil.copy2(dest, work_copy)
     with closing((rw_log := Log(work_copy)).db):
         dm_back = Daemon(rw_log, execs, now=lambda: at + 50, drive="ask-10")
-        dup_steer = dm_back.answer(
-            {"kind": "steer", "subject": "lane-a", "data": {"text": "focus on rollback", "request_id": "steer-req-1"}}
-        )
-        assert dup_steer == {"status": "queued", "seq": steer_seq}
+        assert dm_back.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "focus on rollback", "request_id": "steer-req-1"}}) == {"status": "queued", "seq": steer_seq}
         assert len([e for e in rw_log.events() if e.data.get("request_id") == "steer-req-1"]) == 1
-        bad_steer = dm_back.answer(
-            {"kind": "steer", "subject": "lane-a", "data": {"text": "different", "request_id": "steer-req-1"}}
-        )
-        assert "refused" in bad_steer
-        dm_back.flush()
-        assert rw_log.queued() == []
-        # Redelivery of already-heard webhook frame is ignored.
+        assert "refused" in dm_back.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "different", "request_id": "steer-req-1"}})
         rw_log.receive("github:org/repo:guid-1", [("github.delivery", "org/repo", {"guid": "guid-1"})])
         assert rw_log.queued() == []
         await stop_daemons(dm_back)
 
-    # Verify exact OLD_RETURN_SHA (14c08725b2b272297ee0b177d40253a895d5009f) reader compatibility:
-    # 1) Always verify exact 14c08725b2b272297ee0b177d40253a895d5009f schema/decode/outbox/inbox/cci contract.
-    old_only_drop = {
-        "Ask": {"mail", "mail_cursor", "operator", "operator_session"},
-        "Budget": {"scoped"},
-        "Decision": {"request_id", "run"},
-        "Lane": {"paused"},
-    }
-    with closing(sqlite3.connect(dest, isolation_level=None)) as chk:
-        saved_schema = json.loads(chk.execute("select value from state where key = 'schema'").fetchone()[0])
-        for k, dropped in old_only_drop.items():
-            assert dropped <= set(saved_schema[k])
-        for _, kind, _ in chk.execute("select id, kind, data from outbox"):
-            assert kind in log.LEGACY_EXECUTORS
-        for _, kind, sub, raw_d in chk.execute("select id, kind, subject, data from inbox"):
-            assert kind in (reduce.HANDLERS.keys() - log.NEW_ONLY_HANDLERS)
-            if kind == "cci.record":
-                assert sub == "cci:ccu" and "seq" in json.loads(raw_d)
+    # Execute ACTUAL OLD_RETURN_SHA (cf85f5d6440577e7816742e95c5f0cf4c7142f8f) reader/daemon:
+    # zero refold, exact charges/ceilings, no repair recreation, cursor dedup, and pause-guard proof.
+    # Fails loudly if exact OLD_RETURN_SHA is missing from the local git object store (even shallow).
+    old_copy, old_paused = tmp_path / "old-run.db", tmp_path / "old-paused.db"
+    shutil.copy2(dest, old_copy)
+    shutil.copy2(dest, old_paused)
+    with closing(sqlite3.connect(old_paused, isolation_level=None)) as pdb:
+        raw_lb = json.loads(pdb.execute("select data from subjects where id = 'lane-b'").fetchone()[0])
+        raw_lb["paused"] = "paused"
+        pdb.execute("update subjects set data = ? where id = 'lane-b'", (json.dumps(raw_lb),))
+    with tempfile.TemporaryDirectory() as td:
+        _archive_old_package(Path(td))
+        probe = textwrap.dedent(f"""
+            import asyncio, sys
+            sys.path.insert(0, {td!r})
+            from pathlib import Path
+            import cc_unichat
+            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({td!r}).resolve())
+            from cc_unichat import spend
+            from cc_unichat.daemon import Daemon
+            from cc_unichat.log import Log
+            from cc_unichat.model import Ask, Run
 
-    # 2) When OLD_RETURN_SHA is in the local git object store, execute the ACTUAL 14c08725b2b272297ee0b177d40253a895d5009f
-    #    reader & daemon in a subprocess against `dest` AND prove why 14c08725b2b272297ee0b177d40253a895d5009f lacks pause.
-    has_old = subprocess.run(
-        ["git", "cat-file", "-e", f"{log.OLD_RETURN_SHA}^{{commit}}"], capture_output=True
-    ).returncode == 0
-    if has_old:
-        old_copy = tmp_path / "old-run.db"
-        shutil.copy2(dest, old_copy)
-        old_paused = tmp_path / "old-paused.db"
-        shutil.copy2(dest, old_paused)
-        # Inject paused="paused" onto lane-b in scratch copy to prove old reader strips it and wakes lane-b.
-        with closing(sqlite3.connect(old_paused, isolation_level=None)) as pdb:
-            raw_lb = json.loads(pdb.execute("select data from subjects where id = 'lane-b'").fetchone()[0])
-            raw_lb["paused"] = "paused"
-            pdb.execute("update subjects set data = ? where id = 'lane-b'", (json.dumps(raw_lb),))
-        with tempfile.TemporaryDirectory() as td:
-            arc = subprocess.run(["git", "archive", log.OLD_RETURN_SHA, "cc_unichat"], capture_output=True, check=True)
-            subprocess.run(["tar", "-x", "-C", td], input=arc.stdout, check=True)
-            probe = textwrap.dedent(f"""
-                import asyncio, sys
-                sys.path.insert(0, {td!r})
-                from pathlib import Path
-                from cc_unichat import spend
-                from cc_unichat.daemon import Daemon
-                from cc_unichat.log import Log
-                from cc_unichat.model import Run
+            async def main() -> None:
+                async def stall(*_):
+                    await asyncio.Event().wait()
+                ro = Log(Path({str(dest)!r}), readonly=True)
+                st = ro.replay()
+                assert st.seq == {returned_seq} and st["cci:ccu"].cursor == 10
+                assert sum(r.dollars for r in st.of(Run)) == 210.0
+                assert spend.ceiling(st, "ask-10", {at + 45!r}) == 420.0
+                assert spend.ceiling(st, "meta", {at + 45!r}) == 65.0
+                assert spend.ceiling(st, "2", {at + 45!r}) == 170.0
+                rw = Log(Path({str(old_copy)!r}))
+                execs = dict.fromkeys(["cci.follow", "cci.reads", "hear", "publish", "run.start", "run.steer", "subscribe"], stall)
+                dm = Daemon(rw, execs, now=lambda: {at + 60!r})
+                assert dm.state["lane-a"].run is None
+                dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "old"}})
+                assert dm.state["cci:ccu"].cursor == 10 and dm.state["lane-a"].run is None
+                dm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-a@ccu"], "text": "fresh"}})
+                assert dm.state["cci:ccu"].cursor == 11 and (rid := dm.state["lane-a"].run) is not None
+                assert dm.state.seq in next(e.data["events"] for _, e in rw.pending("run.start") if e.data["run"] == rid)
+                # No repair recreation for isolated fault-mail defect-5.0 on OLD_RETURN_SHA.
+                assert not any(a.source == "defect-5.0" for a in dm.state.of(Ask))
+                # Prove OLD_RETURN_SHA lacks pause guards: Lane.paused is stripped and mail wakes lane-b.
+                ps = Log(Path({str(old_paused)!r}))
+                assert not hasattr(ps.replay()["lane-b"], "paused")
+                pdm = Daemon(ps, execs, now=lambda: {at + 60!r})
+                pdm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-b@ccu"], "text": "wake"}})
+                assert pdm.state["lane-b"].run is not None
+                for d in (dm, pdm):
+                    if d.timer:
+                        d.timer.cancel()
+                    for t in list(d.running):
+                        t.cancel()
+                await asyncio.gather(*dm.running, *pdm.running, return_exceptions=True)
 
-                async def main() -> None:
-                    async def stall(*_):
-                        await asyncio.Event().wait()
-                    ro = Log(Path({str(dest)!r}), readonly=True)
-                    st = ro.replay()
-                    assert st.seq == {returned_seq}
-                    assert st["cci:ccu"].cursor == 10
-                    assert sum(r.dollars for r in st.of(Run)) == 210.0
-                    assert spend.ceiling(st, "ask-10", {at + 45!r}) == 420.0
-                    assert spend.ceiling(st, "meta", {at + 45!r}) == 65.0
-                    assert spend.ceiling(st, "2", {at + 45!r}) == 170.0
-                    rw = Log(Path({str(old_copy)!r}))
-                    execs = dict.fromkeys({sorted(log.LEGACY_EXECUTORS)!r}, stall)
-                    dm = Daemon(rw, execs, now=lambda: {at + 60!r})
-                    dm.flush()
-                    assert rw.queued() == []
-                    # seq 10 is already committed -> no replay; seq 11 delivers once.
-                    def mailbox_count(s, lid):
-                        ln = s[lid]
-                        return len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
-                    before_n = mailbox_count(dm.state, "lane-a")
-                    dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "old"}})
-                    assert mailbox_count(dm.state, "lane-a") == before_n
-                    dm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-a@ccu"], "text": "fresh"}})
-                    assert dm.state["cci:ccu"].cursor == 11 and mailbox_count(dm.state, "lane-a") == before_n + 1
-                    # Prove OLD_RETURN_SHA lacks pause: Lane.paused is stripped and incoming mail wakes lane-b.
-                    ps = Log(Path({str(old_paused)!r}))
-                    pst = ps.replay()
-                    assert not hasattr(pst["lane-b"], "paused")
-                    pdm = Daemon(ps, execs, now=lambda: {at + 60!r})
-                    pdm.submit("cci.record", "cci:ccu", {{"seq": 11, "to": ["lane-b@ccu"], "text": "wake"}})
-                    assert pdm.state["lane-b"].run is not None
-                    for d in (dm, pdm):
-                        if d.timer:
-                            d.timer.cancel()
-                        for t in list(d.running):
-                            t.cancel()
-                    await asyncio.gather(*dm.running, *pdm.running, return_exceptions=True)
-
-                asyncio.run(main())
-            """)
-            res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-            assert res.returncode == 0, res.stderr
+            asyncio.run(main())
+        """)
+        res = subprocess.run(
+            [sys.executable, "-c", probe], capture_output=True, text=True, env=_old_subprocess_env(Path(td))
+        )
+        assert res.returncode == 0, res.stderr
 
 
-def test_carry_back_refuses_locks_incomplete_handoff_durable_queues_and_conflicts_without_mutation(
+def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failure_without_mutation(
     tmp_path: Path,
 ) -> None:
     def make_store(name: str, *, cursors: tuple[int, int] = (4, 4), paused_b: bool = False) -> Path:
@@ -3410,16 +3359,61 @@ def test_carry_back_refuses_locks_incomplete_handoff_durable_queues_and_conflict
         st.db.close()
         return p
 
-    def refuse(src: Path, pattern: str, **kw: Any) -> None:
+    def refuse(src: Path, pattern: str, **kw: Any) -> str:
         dest = tmp_path / f"out-{len(list(tmp_path.glob('out-*')))}.db"
         before = src.read_bytes() if src.is_file() else b""
-        with pytest.raises(StateError, match=pattern):
+        with pytest.raises(StateError, match=pattern) as exc:
             log.carry_back(src, dest, lock_path=kw.pop("lock_path", tmp_path / "lock"), **kw)
         assert not dest.exists()
         if src.is_file():
             assert src.read_bytes() == before
+        return str(exc.value)
 
-    # Writer lock exclusion, path guards, non-DriveLog.
+    # Single call collects ALL non-quiet blockers together before any mutation:
+    # open run, dangling lane.run, Release, context.Pending, open Defect + repair Ask, open Post + Undo,
+    # pending webhook delivery, unsent unclaimed, queued inbox, pending non-listener outbox, paused drive,
+    # skewed cci:ccu without handoff, and conflicting Budget.drive (NO automatic budget fixes).
+    p_all = make_store("all-blockers", cursors=(10, 4), paused_b=True)
+    st_all = log.DriveLog(p_all)
+    s1 = st_all.load("ask-1").put(
+        Run(id="run-live", wait=Wait(deadline=99.0), role="builder", about="task-1.w", lane=META),
+        Release(id="release-run-0", wait=Wait(deadline=99.0), stream="/tmp/s"),
+        Pending(id="ctx-op-1", wait=None, op="context.write", repo="org/docs", lane=META),
+        Defect(id="defect-1.0", wait=Wait(deadline=99.0), signatures=("reported: x",)),
+        Ask(id="ask-rep", wait=OWNER, words="fix", source="defect-2.0", lane=META),
+        Post(id="post-1", wait=Wait(deadline=99.0), about="ask-1", channel="Cm", doc={}, at=1.0),
+        Undo(id="undo-1", wait=Wait(deadline=99.0), decision="dec-1"),
+        replace(st_all.load("ask-1")[META], run="run-dangling"),
+    )
+    s2 = st_all.load("ask-2").put(replace(st_all.load("ask-2")[BUDGET], drive=999.0))
+    st_all.persist("ask-1", st_all.load("ask-1"), s1, {})
+    st_all.persist("ask-2", st_all.load("ask-2"), s2, {})
+    st_all.db.execute("insert into deliveries (repo, guid, data) values ('org/r', 'g1', '{}')")
+    st_all.db.execute("insert into unclaimed values('f1', 'owner.said', 'C/1', '{}', 1.0, 0)")
+    st_all.db.execute("insert into outbox values('ask-1', '5.0', 'deliver_answer', '{}')")
+    st_all.db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'owner.said', 'C/1', '{}')")
+    st_all.db.close()
+    all_msg = refuse(p_all, "clear .* blocker")
+    for expected in (
+        r"pending webhook deliveries",
+        r"unsent unclaimed frames",
+        r"active run\(s\).*ask-1:run-live",
+        r"active lane/ask run reference\(s\).*run-dangling",
+        r"repair\(s\) in flight.*release-run-0",
+        r"ctx-op-1",
+        r"defect-1\.0",
+        r"ask-rep",
+        r"pending post/undo.*post-1",
+        r"undo-1",
+        r"pending outbox action\(s\).*deliver_answer",
+        r"queued inbox row\(s\).*owner\.said",
+        r"paused drive\(s\).*ask-2",
+        r"durable manual handoff list",
+        r"budget has conflicting drive across drives",
+    ):
+        assert re.search(expected, all_msg), f"missing blocker {expected!r} in:\n{all_msg}"
+
+    # Writer lock exclusion, path guards, non-DriveLog, and crash-safe fence failure (no dest or .tmp left behind).
     base = make_store("base")
     held = tmp_path / "held.lock"
     with log.WriterLock("other", path=held):
@@ -3436,49 +3430,23 @@ def test_carry_back_refuses_locks_incomplete_handoff_durable_queues_and_conflict
     Log(leg).db.close()
     refuse(leg, "not a DriveLog")
 
-    # Durable delivery / unclaimed / unsupported outbox / unsupported inbox / archive waiting actions.
-    p_del = make_store("del")
-    with closing(log.DriveLog(p_del).db) as db:
-        db.execute("insert into deliveries (repo, guid, data) values ('org/r', 'g1', '{}')")
-    refuse(p_del, "pending webhook deliveries")
+    # If fencing source fails (e.g. read-only in-memory store), dest is NOT published and no temp file remains.
+    ro_mem = log.DriveLog(":memory:")
+    ro_mem.persist("ask-1", State(), State(seq=1).put(Lane(id="lane-a", wait=None, channel="Ca")), {}, full=True)
+    ro_mem.readonly = True
+    ro_mem.path = Path(":memory:")
+    fence_dest = tmp_path / "no-publish.db"
+    with pytest.raises(StateError, match="cannot fence"):
+        log.carry_back(ro_mem, fence_dest, lock_path=tmp_path / "lock")
+    assert not fence_dest.exists() and not list(tmp_path.glob(".no-publish.db.*.tmp"))
+    ro_mem.db.close()
 
-    p_unc = make_store("unc")
-    with closing(log.DriveLog(p_unc).db) as db:
-        db.execute("insert into unclaimed values('f1', 'owner.said', 'C/1', '{}', 1.0, 0)")
-    refuse(p_unc, "unsent unclaimed frames")
-
-    p_out = make_store("out-unsupported")
-    with closing(log.DriveLog(p_out).db) as db:
-        db.execute("insert into outbox values('ask-1', '5.0', 'deliver_answer', '{}')")
-    refuse(p_out, "unsupported outbox action")
-
+    # Structural, archive, and budget conflicts.
     p_arch_out = make_store("arch-out")
     with closing(log.DriveLog(p_arch_out).db) as db:
-        db.execute("insert into outbox values('archive', '5.0', 'host.release', '{}')")
-    refuse(p_arch_out, "inert drive archive has waiting outbox action")
+        db.execute("insert into outbox values('archive', '5.0', 'subscribe', '{}')")
+    refuse(p_arch_out, "pending outbox action.*archive:5.0")
 
-    p_in = make_store("in-gh")
-    with closing(log.DriveLog(p_in).db) as db:
-        db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'github.delivery', 'org/r', '{}')")
-    refuse(p_in, "unsupported queued inbox kind github.delivery")
-
-    p_in2 = make_store("in-new")
-    with closing(log.DriveLog(p_in2).db) as db:
-        db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'ref.changed', 'x', '{}')")
-    refuse(p_in2, "unsupported queued inbox kind ref.changed")
-
-    p_in3 = make_store("in-cci")
-    with closing(log.DriveLog(p_in3).db) as db:
-        db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'cci.record', 'cci:ccu-ask-1', '{}')")
-    refuse(p_in3, "incompatible queued cci.record")
-
-    p_in_dup = make_store("in-dup")
-    with closing(log.DriveLog(p_in_dup).db) as db:
-        db.execute("insert into inbox (drive, kind, subject, data, frame) values ('ask-1', 'owner.said', 'C/1', '{}', 'f1')")
-        db.execute("insert into inbox (drive, kind, subject, data, frame) values ('ask-2', 'owner.said', 'C/1', '{}', 'f1')")
-    refuse(p_in_dup, "duplicate queued inbox frame")
-
-    # Split lane / carried split provenance / state keys / steer collision / budget conflicts.
     p_split = make_store("split-lane")
     with closing(log.DriveLog(p_split).db) as db:
         db.execute("drop trigger one_drive")
@@ -3514,65 +3482,806 @@ def test_carry_back_refuses_locks_incomplete_handoff_durable_queues_and_conflict
     st_m.db.close()
     refuse(p_meta, "non-zero meta authority outside")
 
-    # Skewed cci:ccu handoff refusals: incomplete coverage, conflicting duplicate seq, missing evidence,
-    # independent mailbox mixing, duplicate entries, and paused drive with furthest cursor.
+    # Manual handoff refusals: missing file, incomplete coverage, missing targeted known_full, payload mismatch,
+    # missing/empty file-backed evidence, independent mailbox mixing, duplicate (seq, drive), paused furthest cursor.
     p_skew = make_store("skew", cursors=(10, 4))
     with closing(log.DriveLog(p_skew).db) as db:
-        db.execute("insert into events values(5, 'ask-1', 1.0, 'cci.record', 'cci:ccu', ?)", (json.dumps({"seq": 7}),))
+        db.execute("insert into events values(5, 'ask-1', 1.0, 'cci.record', 'cci:ccu', ?)", (json.dumps({"seq": 7, "to": ["lane-b@ccu"], "text": "real body"}),))
         db.execute("insert into events values(6, 'ask-1', 2.0, 'cci.record', 'cci:ccu', ?)", (json.dumps({"seq": 10}),))
-    refuse(p_skew, "durable private handoff list")
 
-    # Incomplete source coverage (missing seq 7).
-    with pytest.raises(StateError, match="incomplete cci:ccu source coverage"):
-        log.build_cci_handoff(p_skew, [{"drive": "ccu", "seq": 10, "to": [], "text": "x"}], tmp_path / "ho-miss.json")
-    # Conflicting duplicate seq 7.
-    with pytest.raises(StateError, match="ambiguous duplicate cci:ccu record seq 7"):
-        log.build_cci_handoff(
-            p_skew,
-            [
-                {"drive": "ccu", "seq": 7, "to": ["lane-b@ccu"], "text": "v1"},
-                {"drive": "ccu", "seq": 7, "to": ["lane-b@ccu"], "text": "v2"},
-                {"drive": "ccu", "seq": 10, "to": [], "text": "x"},
-            ],
-            tmp_path / "ho-ambig.json",
-        )
-    # Missing evidence (empty text, no refs.path) and missing `to` stub.
-    with pytest.raises(StateError, match="missing retrievable record evidence"):
-        log.build_cci_handoff(
-            p_skew,
-            [{"drive": "ccu", "seq": 7, "to": ["lane-b@ccu"], "text": "   "}, {"drive": "ccu", "seq": 10, "to": []}],
-            tmp_path / "ho-noev.json",
-        )
-    with pytest.raises(StateError, match="missing 'to' targets"):
-        log.build_cci_handoff(p_skew, [{"drive": "ccu", "seq": 7}, {"drive": "ccu", "seq": 10, "to": []}], tmp_path / "ho-stub.json")
-    # Independent mailbox sequence rejected.
-    with pytest.raises(StateError, match="independent mailbox"):
-        log.build_cci_handoff(
-            p_skew,
-            [{"drive": "ccu-ask-2", "seq": 7, "to": ["lane-b@ccu-ask-2"], "text": "wrong box"}],
-            tmp_path / "ho-box.json",
-        )
-    # Duplicate (seq, drive) in handoff JSON file rejected on carry_back.
-    good_ho = tmp_path / "ho-good.json"
-    log.build_cci_handoff(
-        p_skew,
-        [{"drive": "ccu", "seq": 7, "to": ["lane-b@ccu"], "text": "hi"}, {"drive": "ccu", "seq": 10, "to": []}],
-        good_ho,
-    )
-    dup_ho = tmp_path / "ho-dup.json"
-    doc = json.loads(good_ho.read_text())
-    doc["entries"].append(dict(doc["entries"][0]))
-    dup_ho.write_text(json.dumps(doc))
-    refuse(p_skew, "duplicate handoff entry", handoff=dup_ho)
+    def write_ho(name: str, doc: Mapping[str, Any]) -> Path:
+        hp = tmp_path / f"{name}.json"
+        hp.write_text(json.dumps(doc))
+        return hp
 
-    # Paused drive holding the FURTHEST cci:ccu cursor (12 > 8): handoff uses 12 (including paused!),
-    # captures active ask-1's unread record in (8, 12], and carry_back refuses while ask-2 is paused.
-    p_pfurthest = make_store("paused-furthest", cursors=(8, 12), paused_b=True)
-    ho_pf = tmp_path / "ho-pf.json"
-    res_pf = log.build_cci_handoff(
-        p_pfurthest,
-        [{"drive": "ccu", "seq": 11, "to": [f"{META}@ccu"], "text": "for meta"}, {"drive": "ccu", "seq": 12, "to": []}],
-        ho_pf,
+    base_ho = {
+        "mailbox": "cci:ccu",
+        "cursor": 10,
+        "cursors": {"ask-1": 10, "ask-2": 4},
+        "since": 4,
+        "through": 10,
+        "covered_seqs": [7, 10],
+        "entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "text": "real body"}],
+    }
+    refuse(p_skew, "missing cci:ccu handoff list", handoff=tmp_path / "nope.json")
+    refuse(p_skew, "missing seqs \\[7\\]", handoff=write_ho("ho-miss", base_ho | {"covered_seqs": [10], "entries": []}))
+    refuse(p_skew, "missing unread targeted record \\(7, ask-2\\)", handoff=write_ho("ho-notarget", base_ho | {"entries": []}))
+    refuse(p_skew, "payload mismatch", handoff=write_ho("ho-mismatch", base_ho | {"entries": [base_ho["entries"][0] | {"text": "wrong"}]}))
+    refuse(p_skew, "missing retrievable record evidence", handoff=write_ho("ho-noev", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "text": "  "}]}))
+    refuse(p_skew, "missing retrievable record evidence file", handoff=write_ho("ho-nofile", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "refs": {"path": str(tmp_path / "gone.txt")}}]}))
+    empty_f = tmp_path / "empty.txt"
+    empty_f.write_text("  \n")
+    refuse(p_skew, "empty record evidence file", handoff=write_ho("ho-emptyfile", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "refs": {"path": str(empty_f)}}]}))
+    refuse(p_skew, "independent mailbox", handoff=write_ho("ho-indep", base_ho | {"entries": [base_ho["entries"][0] | {"mailbox": "cci:ccu-ask-2"}]}))
+    refuse(p_skew, "does not target lane-b on cci:ccu", handoff=write_ho("ho-indep-to", base_ho | {"entries": [base_ho["entries"][0] | {"to": ["lane-b@ccu-ask-2"]}]}))
+    refuse(p_skew, "duplicate handoff entry", handoff=write_ho("ho-dup", base_ho | {"entries": [base_ho["entries"][0], dict(base_ho["entries"][0])]}))
+
+    # Paused drive holding the FURTHEST cci:ccu cursor (12 > 8): handoff requires max cursor 12,
+    # and carry_back still refuses while ask-2 is paused.
+    p_pf = make_store("paused-furthest", cursors=(8, 12), paused_b=True)
+    ho_pf = write_ho(
+        "ho-pf",
+        {
+            "mailbox": "cci:ccu",
+            "cursor": 12,
+            "cursors": {"ask-1": 8, "ask-2": 12},
+            "since": 8,
+            "through": 12,
+            "covered_seqs": [11, 12],
+            "entries": [{"seq": 11, "drive": "ask-1", "lane": META, "mailbox": "cci:ccu", "text": "for meta"}],
+        },
     )
-    assert res_pf["cursor"] == 12 and [(e["seq"], e["drive"]) for e in res_pf["entries"]] == [(11, "ask-1")]
-    refuse(p_pfurthest, f"ask-2.*{log.OLD_RETURN_SHA}", handoff=ho_pf)
+    refuse(p_pf, f"ask-2.*{log.OLD_RETURN_SHA}", handoff=ho_pf)
+
+
+EXPECTED_OLD_SHA = "cf85f5d6440577e7816742e95c5f0cf4c7142f8f"
+
+
+def _archive_old_package(dest_dir: Path) -> None:
+    assert log.OLD_RETURN_SHA == EXPECTED_OLD_SHA, f"expected sole OLD {EXPECTED_OLD_SHA}, got {log.OLD_RETURN_SHA}"
+    chk = subprocess.run(
+        ["git", "rev-parse", "--verify", "-q", f"{log.OLD_RETURN_SHA}^{{commit}}"], capture_output=True, text=True
+    )
+    assert chk.returncode == 0 and chk.stdout.strip() == EXPECTED_OLD_SHA, (
+        f"OLD_RETURN_SHA {log.OLD_RETURN_SHA} missing from local git object store; "
+        f"fetch exact commit before running OLD startup proof: {chk.stderr.strip()}"
+    )
+    arc = subprocess.run(["git", "archive", log.OLD_RETURN_SHA, "cc_unichat"], capture_output=True, check=True)
+    subprocess.run(["tar", "-x", "-C", str(dest_dir)], input=arc.stdout, check=True)
+
+
+def _old_subprocess_env(base: Path) -> dict[str, str]:
+    home_root, state_root, cfg_root = base / "home", base / "xdg-state", base / "xdg-cfg"
+    home_root.mkdir(parents=True, exist_ok=True)
+    (state_root / "cc-unichat").mkdir(parents=True, exist_ok=True)
+    (cfg_root / "unichat").mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE")}
+    return env | {
+        "HOME": str(home_root),
+        "XDG_STATE_HOME": str(state_root),
+        "XDG_CONFIG_HOME": str(cfg_root),
+        "CCU_LOG_LOCK": str(state_root / "cc-unichat" / "log.lock"),
+    }
+
+
+async def test_carry_back_quiet_return_old_startup_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat import changes, judge
+    from cc_unichat.daemon import Drives
+
+    monkeypatch.setitem(changes.REPOS, "org/repo", changes.Repo("org/repo", {}))
+
+    async def stall(*_: Any) -> None:
+        await asyncio.Event().wait()
+
+    execs = dict.fromkeys(
+        "cci.follow cci.reads change.read config.fetch context.read hear host.release judge publish run.check run.follow run.start run.steer run.stop subscribe".split(),
+        stall,
+    )
+
+    async def stop_daemons(*dms: Daemon) -> None:
+        tasks = [t for dm in dms for t in list(dm.running)]
+        for dm in dms:
+            if dm.timer:
+                dm.timer.cancel()
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    la = ZoneInfo("America/Los_Angeles")
+    at = datetime(2026, 12, 28, 18, 0, tzinfo=la).timestamp()
+    startup_at, tdig = at + 60.0, judge.TITLE_DIGEST
+    base_cfg = {"ceilings": {"0": 410.0, "1": 290.0, "2": 170.0}, "meta": 0.25, "meta_base": 65.0, "zone": "America/Los_Angeles", "drive": 230.0}
+    base = State().put(
+        Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"}), context="org/docs:context/a"),
+        Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"})),
+        Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
+        Lane(id="lane-closed", wait=None, channel="Cx", stopped="done"),
+        Ask(id="ask-10", wait=OWNER, words="quiet drive alpha work", title="Quiet drive alpha", title_digest=tdig, source="Ca/1", lane="lane-a", mail="ccu-ask-10", operator="op"),
+        Ask(id="ask-20", wait=OWNER, words="quiet drive beta work", title="Quiet drive beta", title_digest=tdig, source="Cb/1", lane="lane-b", mail="ccu-ask-20", operator="op"),
+        Ask(id="ask-40", wait=OWNER, words="quiet meta drive work", title="Quiet meta drive", title_digest=tdig, source="Cm/1", lane=META),
+        Ask(id="ask-90", wait=None, words="archived drive work", title="Archived drive", title_digest=tdig, source="Cx/1", lane="lane-closed"),
+        Decision(id="dec-10", wait=Wait(owner=True, deadline=at + 7200.0), ask="ask-10", lane="lane-a", doc={"title": "Confirm alpha", "blocks": [{"kind": "options", "options": [{"label": "Yes", "quiet": True}, {"label": "No"}]}]}),
+        Decision(id="dec-20", wait=Wait(owner=True, deadline=at + 7200.0), ask="ask-20", lane="lane-b", doc={"title": "Confirm beta", "blocks": [{"kind": "text", "text": "confirm"}]}),
+        Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="finish alpha work", title="Finish alpha work", title_digest=tdig, needs={"node": "work", "limits": {"workers": 4}, "pool_limit": 4}),
+        Task(id="task-20.w", wait=OWNER, ask="ask-20", lane="lane-b", after=("dec-20",), brief="hold beta work", title="Hold beta work", title_digest=tdig, needs={"node": "work", "limits": {"workers": 2, "jobs": 3}, "pool_limit": 2}),
+        Run(id="run-a1", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=80.0, finished=at),
+        Run(id="run-m1", wait=None, role="builder", about="ask-40", lane=META, dollars=20.0, finished=at),
+        Run(id="run-old", wait=None, role="builder", about="ask-90", lane="lane-closed", dollars=50.0, finished=at),
+        Change(id="org/repo#1", wait=OWNER, ask="ask-10", lane="lane-a", repo="org/repo", number=1, head="abc123", active=at, heard=frozenset({"guid-0"})),
+        Transport(id="transport", wait=None, attempt=2, up=at),
+        Follower(id="cci:ccu", wait=None, attempt=3, up=at, cursor=4),
+        Follower(id="cci:context", wait=None, attempt=2, up=at, cursor=0),
+        Heard(id="heard:fr-legacy", wait=None, kind="owner.said", at=at),
+        Hold(id="hold:box", wait=Wait(deadline=at + 600.0), why="Box start limit"),
+    )
+    legacy = Log(tmp_path / "legacy.db")
+    legacy.persist(State(), base, {"lane-a": ("run-a1", {"lane": "lane-a"})}, full=True)
+    base, _ = legacy.append(base, at, "budget.configured", BUDGET, base_cfg)
+    legacy.db.execute(log.UPSERT_META, ("defects", json.dumps({"minor": 1})))
+
+    store_path = tmp_path / "drives.db"
+    store = log.DriveLog(store_path)
+    log.carry(legacy, store, {"lane-a": "ask-10", "lane-b": "ask-20", META: "ask-40"}, paused={"ask-20"}, at=at)
+    legacy.db.close()
+
+    # Quiet post-transfer changes: explicit per-drive ceilings (consistent Budget.drive=230), charges, steer/answer,
+    # drained delivery, brand-new drive lane-new, and skewed cci:ccu cursors.
+    st_a = store.load("ask-10")
+    st_a = st_a.put(
+        replace(st_a[BUDGET], ceilings=dict(st_a[BUDGET].ceilings) | {"ask-10": 420.0}),
+        Run(id="run-a2", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=35.0, finished=at + 10),
+        Follower(id="cci:ccu-ask-10", wait=None, attempt=1, up=at + 10, cursor=55),
+        replace(st_a["ask-10"], mail_cursor=55),
+    )
+    store.persist("ask-10", store.load("ask-10"), st_a, {})
+    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, replay=lambda lg: lg.replay(), drive="ask-10")
+    steer_res = dm_a.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "quiet return check", "request_id": "steer-req-1"}})
+    assert steer_res["status"] == "queued" and dm_a.state["lane-a"].run is not None
+    dm_a.submit("decision.answered", "dec-10", {"answer": "Yes", "request_id": "ans-req-1"})
+    store.receive_delivery("org/repo", "guid-1", {"guid": "guid-1", "event": "issue_comment", "numbers": [1], "comment": "ok"})
+    assert store.fan_out_delivery(("ask-10",))
+    dm_a.flush()
+    assert not store.has_deliveries()
+    dm_a.submit("cci.record", "cci:ccu", {"seq": 10})
+    st_b = store.load("ask-20")
+    store.persist("ask-20", st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 150.0})), {})
+    drives = Drives(store, execs, now=lambda: at + 30, budget_config=base_cfg)
+    assert "refused" not in drives.answer({"kind": "lane.configured", "subject": "lane-new", "data": {"channel": "Cn"}})
+    defn = {"deliverable": "Ship quiet new drive", "limits": {"workers": 3}, "items": [{"id": "step1", "worker": "builder", "brief": "complete new drive step"}]}
+    started = drives.answer({"kind": "drive.started", "subject": "lane-new", "data": {"drive": defn}})
+    assert started.get("drive") == "lane-new"
+    new_ask_id, st_new = started["ask"], drives.daemons["lane-new"].state
+    updates_new: list[Subject] = [
+        replace(st_new[new_ask_id], title="Quiet new drive", title_digest=tdig, mail_cursor=88),
+        Follower(id="cci:ccu", wait=None, attempt=1, up=at + 35, cursor=7),
+        Follower(id=f"cci:ccu-{new_ask_id}", wait=None, attempt=1, up=at + 35, cursor=88),
+        *(replace(t, wait=None, title="Complete new drive step", title_digest=tdig) for t in st_new.of(Task)),
+    ]
+    store.persist("lane-new", st_new, st_new.put(*updates_new), {})
+    store.append("ask-40", store.load("ask-40"), at + 40, "cci.record", "cci:ccu", {"seq": 10})
+    await stop_daemons(dm_a, *drives.daemons.values())
+
+    # Manually settle open runs/undos and non-listener outbox rows so return is strictly quiet.
+    for dr in ("ask-10", "lane-new"):
+        cur_s, charged = store.load(dr), False
+        while live_runs := list(cur_s.live(Run)):
+            for r in live_runs:
+                out_k = "ok" if r.role == "owner" else "stopped"
+                usd = 25.0 if dr == "lane-new" and not charged else 0.0
+                charged = charged or usd > 0.0
+                cur_s, _ = store.append(dr, cur_s, at + 42, "run.ended", r.id, {"outcome": out_k, "dollars": usd, "result": "", "consumed": list(r.inbox)})
+        if closed := [replace(s, wait=None) for s in (*cur_s.live(Undo), *cur_s.live(Post))]:
+            store.persist(dr, cur_s, cur_s.put(*closed), {})
+    store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
+    store.resume("ask-20")
+    store.db.execute("pragma wal_checkpoint(truncate)")
+
+    handoff_path = tmp_path / "quiet-handoff.json"
+    handoff_path.write_text(json.dumps({
+        "mailbox": "cci:ccu", "cursor": 10, "cursors": {"ask-10": 10, "ask-20": 4, "ask-40": 10, "lane-new": 7},
+        "since": 4, "through": 10, "covered_seqs": [7, 9, 10],
+        "entries": [
+            {"seq": 7, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "text": "beta"},
+            {"seq": 9, "drive": "lane-new", "lane": "lane-new", "mailbox": "cci:ccu", "to": ["lane-new@ccu"], "text": "new"},
+        ],
+        "independent": {
+            "cci:ccu-ask-10": {
+                "mailbox": "cci:ccu-ask-10", "drive": "ask-10", "cursor": 55, "since": 55, "through": 55,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "head=55 drained",
+            },
+            "cci:ccu-ask-20": {
+                "mailbox": "cci:ccu-ask-20", "drive": "ask-20", "cursor": 0, "since": 0, "through": 0,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "head=0 drained",
+            },
+            f"cci:ccu-{new_ask_id}": {
+                "mailbox": f"cci:ccu-{new_ask_id}", "drive": "lane-new", "cursor": 88, "since": 88, "through": 88,
+                "drained": True, "covered_seqs": [], "entries": [], "text": "head=88 drained",
+            },
+        },
+    }) + "\n")
+    os.chmod(handoff_path, 0o600)
+    store.db.close()
+
+    dest, lock = tmp_path / "quiet-returned.db", tmp_path / "log.lock"
+    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
+    with pytest.raises(StateError, match="fenced after carry_back"):
+        log.DriveLog(store_path)
+
+    with closing((ro := Log(dest, readonly=True)).db):
+        before_st = ro.replay()
+        expected_runs = len(list(before_st.of(Run)))
+        expected_sent = json.loads(json.dumps(log.enc(ro.sent())))
+        assert sum(r.dollars for r in before_st.of(Run)) == 210.0 and ro.queued() == []
+        assert [(oid, eff.kind) for oid, eff in ro.pending()] == [("return:transport", "subscribe"), ("return:cci:ccu", "cci.follow"), ("return:cci:context", "cci.follow")]
+
+    # Exercise real OLD cli.serve() startup (started/budget.configured/resume/transport.start/cci.start)
+    # on cf85f5d6440577e7816742e95c5f0cf4c7142f8f with inert effects, no pi-trial or pi packages override,
+    # and no automatic config edits. Short /tmp dir keeps AF_UNIX ccu.sock under macOS's 104-byte limit.
+    initial_cfg = textwrap.dedent("""\
+        owner = "U1"
+
+        [budget]
+        meta = 0.25
+        meta_base = 65.0
+        zone = "America/Los_Angeles"
+        drive = 230.0
+
+        [budget.ceilings]
+        0 = 410.0
+        1 = 290.0
+        2 = 170.0
+    """)
+
+    def run_old_startup(cfg_text: str) -> tuple[dict[str, Any], str]:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-") as td_str:
+            td = Path(td_str)
+            _archive_old_package(td)
+            env = _old_subprocess_env(td)
+            old_home = Path(env["XDG_STATE_HOME"]) / "cc-unichat"
+            shutil.copy2(dest, old_home / "log.db")
+            (old_home / "config.toml").write_text(cfg_text)
+            report_path = td / "report.json"
+            probe = textwrap.dedent(f"""
+                import asyncio, json, os, sys
+                from contextlib import asynccontextmanager
+                from pathlib import Path
+                sys.path.insert(0, {str(td)!r})
+
+                import cc_unichat
+                assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve()), cc_unichat.__file__
+                from cc_unichat import cci, cli, config, daemon, hosts, intake, pi, run, spend, web, webhook
+                from cc_unichat.log import Log, enc
+                from cc_unichat.model import Ask, Run, Task
+                assert cli.HOME == Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat" and config.problems() == []
+                pi_cfg = hosts.PROFILES["pi"]
+                assert pi_cfg["packages"] == [] and "pi-trial" not in json.dumps(hosts.PROFILES)
+                assert pi_cfg.get("local_packages") and pi_cfg.get("remote_packages")
+                assert pi.resolve_packages(hosts.PROFILES["role"]["implement"]) == tuple(pi_cfg["remote_packages"])
+
+                PAID_REPAIRS = frozenset({{"title", "judge", "change.grade", "change.compare", "change.port"}})
+                WORK_EFFECTS = frozenset({{"run.start", "run.follow", "run.check", "run.stop", "run.steer", "host.release", "lane.stop"}})
+                STARTUP_AT, RETURNED_SEQ = {startup_at!r}, {returned_seq!r}
+
+                def drive_limits(state):
+                    out = {{}}
+                    for aid in sorted(spend.drives(state), key=hosts.seq):
+                        tlim = {{}}
+                        for t in sorted((t for t in state.of(Task) if t.ask == aid and t.needs.get("node") == "work"), key=lambda x: x.id):
+                            tlim.update(t.needs.get("limits") or {{}})
+                        out[aid] = {{"lane": state[aid].lane, "spend_key": aid, "spend_ceiling": spend.ceiling(state, aid, STARTUP_AT), "task_limits": tlim}}
+                    for a in sorted((a for a in state.of(Ask) if a.lane == hosts.META and a.open), key=lambda x: hosts.seq(x.id)):
+                        out[a.id] = {{"lane": a.lane, "spend_key": "meta", "spend_ceiling": spend.ceiling(state, "meta", STARTUP_AT), "task_limits": {{}}}}
+                    return out
+
+                async def main() -> None:
+                    before_cfg_text = (cli.HOME / "config.toml").read_text()
+                    before_ro = Log(cli.HOME / "log.db", readonly=True)
+                    before_state = before_ro.replay()
+                    before_ro.db.close()
+                    before_limits, spawned = drive_limits(before_state), []
+
+                    async def inert_effect(eid, effect, state):
+                        spawned.append((eid, effect.kind, dict(effect.data)))
+                        await asyncio.Event().wait()
+
+                    async def inert_wait(*_a, **_kw):
+                        await asyncio.Event().wait()
+
+                    @asynccontextmanager
+                    async def inert_cm():
+                        yield
+
+                    for k in list(cli.EXECUTORS):
+                        cli.EXECUTORS[k] = inert_effect
+                    intake.subscriber = lambda _s, _o: inert_effect
+                    cci.follower = lambda _dm: inert_effect
+                    intake.connect = inert_wait
+                    web.Web.listen = lambda self, **_kw: asyncio.sleep(0, result=["http://127.0.0.1:0"])
+                    webhook.secret = lambda *_a, **_kw: b"synthetic-token"
+                    webhook.listen = lambda _dm, _sec: asyncio.sleep(0, result=inert_cm())
+                    cli.install_ui = lambda _dm: asyncio.sleep(0)
+
+                    holder, orig_daemon = {{}}, cli.Daemon
+                    orig_listen = orig_daemon.listen
+
+                    class _ProofServer:
+                        def __init__(self, inner, dm):
+                            self._inner, self._dm = inner, dm
+                        async def __aenter__(self):
+                            await self._inner.__aenter__()
+                            return self
+                        async def __aexit__(self, *exc):
+                            return await self._inner.__aexit__(*exc)
+                        async def serve_forever(self):
+                            await asyncio.sleep(0)
+                            await asyncio.sleep(0)
+                            dm = self._dm
+                            after_state = dm.state
+                            after_limits = drive_limits(after_state)
+                            new_events = [e.kind for e in dm.log.events() if e.seq > RETURNED_SEQ]
+                            pending, queued = [(oid, eff.kind) for oid, eff in dm.log.pending()], dm.log.queued()
+                            cli_cmds = sorted(cli.main.commands)
+                            has_budget_cmd = any(c in ("budget", "limit", "ceiling") for c in cli_cmds) or "budget.configured" in daemon.TOOLS
+                            has_revise_cmd = "revise" in cli.drive_group.commands and "drive.revised" in daemon.TOOLS
+                            mbox = lambda s, lid: len(s[lid].pending) + (len(s[s[lid].run].inbox) if s[lid].run else 0)
+                            mbox_before, runs_before, asks_before = mbox(dm.state, "lane-a"), len(list(dm.state.of(Run))), len(list(dm.state.of(Ask)))
+                            dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "dup"}})
+                            dm.submit("owner.said", "Ca/999", {{"frame": "fr-legacy", "user": "U1", "text": "dup", "channel": "Ca"}})
+                            await asyncio.sleep(0)
+                            dup_after = {{
+                                "mbox_delta": mbox(dm.state, "lane-a") - mbox_before,
+                                "runs_delta": len(list(dm.state.of(Run))) - runs_before,
+                                "asks_delta": len(list(dm.state.of(Ask))) - asks_before,
+                                "cursor": dm.state["cci:ccu"].cursor,
+                            }}
+                            holder["report"] = {{
+                                "socket_bound": (cli.HOME / "ccu.sock").exists(),
+                                "config_unchanged": (cli.HOME / "config.toml").read_text() == before_cfg_text,
+                                "pi_packages_override": list(pi_cfg["packages"]),
+                                "before_seq": before_state.seq, "after_seq": after_state.seq,
+                                "startup_events": new_events, "spawned": [(eid, k) for eid, k, _ in spawned],
+                                "pending": pending, "queued": queued, "defects": dict(after_state.defects),
+                                "sent": enc(dict(run.SENT)), "run_count": runs_before,
+                                "total_dollars": sum(r.dollars for r in after_state.of(Run)),
+                                "steer_preserved": dm.log.db.execute("select 1 from state where key = 'steer:steer-req-1'").fetchone() is not None,
+                                "heard_rows": [r[0] for r in dm.log.db.execute("select frame from heard order by frame").fetchall()],
+                                "dup_after": dup_after, "before_limits": before_limits, "after_limits": after_limits,
+                                "has_budget_cmd": has_budget_cmd, "has_revise_cmd": has_revise_cmd,
+                            }}
+                            if dm.timer:
+                                dm.timer.cancel()
+                            for t in list(dm.running):
+                                t.cancel()
+                            await asyncio.gather(*dm.running, return_exceptions=True)
+
+                    class _ProofDaemon(orig_daemon):
+                        def __init__(self, *a, **kw):
+                            super().__init__(*a, **(kw | {{"now": lambda: STARTUP_AT}}))
+                        async def listen(self, socket_path):
+                            return _ProofServer(await orig_listen(self, socket_path), self)
+
+                    cli.Daemon = _ProofDaemon
+                    await cli.serve()
+
+                    rep = holder["report"]
+                    paid, work = [x for x in rep["spawned"] if x[1] in PAID_REPAIRS], [x for x in rep["spawned"] if x[1] in WORK_EFFECTS]
+                    ceilings_needed = {{}}
+                    print("=== OLD startup proof ({log.OLD_RETURN_SHA}, quiet return) ===")
+                    print(f"Startup events appended: {{rep['startup_events']}}")
+                    print(f"Spawned inert effects: {{rep['spawned']}}")
+                    print(f"Paid repairs emitted: {{paid}}")
+                    print(f"Duplicate work emitted: {{work}}")
+                    print("Drive saved limits (before -> after OLD startup):")
+                    for did, b in rep["before_limits"].items():
+                        a = rep["after_limits"][did]
+                        sp_ch, tl_ch = b["spend_ceiling"] != a["spend_ceiling"], b["task_limits"] != a["task_limits"]
+                        print(
+                            f"- {{did}} (lane={{b['lane']}}): spend_ceiling=${{b['spend_ceiling']:.2f}} -> ${{a['spend_ceiling']:.2f}} "
+                            f"[{{'CHANGED' if sp_ch else 'UNCHANGED'}}], task_limits={{b['task_limits']}} -> {{a['task_limits']}} "
+                            f"[{{'CHANGED' if tl_ch else 'UNCHANGED'}}]"
+                        )
+                        if sp_ch:
+                            if b["spend_key"] != "meta":
+                                ceilings_needed[b["spend_key"]] = b["spend_ceiling"]
+                            print(f"  flag ({{did}}): CHANGED / UNSUPPORTED runtime restore — OLD {log.OLD_RETURN_SHA[:12]} overwrites Budget via budget.configured from config.toml [budget]")
+                        elif tl_ch:
+                            cmd = f"ccu drive revise {{b['lane']}} - <<< '{{json.dumps({{'limits': b['task_limits']}})}}'" if rep["has_revise_cmd"] else "UNSUPPORTED"
+                            print(f"  flag ({{did}}): CHANGED task_limits — restore: {{cmd}}")
+                    snippet = "\\n".join(["[budget.ceilings]", *(f"{{k}} = {{v}}" for k, v in ceilings_needed.items())])
+                    rep["ceilings_toml"] = snippet
+                    print("Manual operator review before OLD startup (no automatic config.toml edits):")
+                    print(snippet)
+                    Path({str(report_path)!r}).write_text(json.dumps(rep))
+
+                asyncio.run(main())
+            """)
+            res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env)
+            if res.stdout:
+                print(res.stdout, end="")
+            assert res.returncode == 0, f"OLD startup proof failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            assert (old_home / "config.toml").read_text() == cfg_text
+            return json.loads(report_path.read_text()), res.stdout
+
+    rep, out_neg = run_old_startup(initial_cfg)
+    expected_listeners = [["return:transport", "subscribe"], ["return:cci:ccu", "cci.follow"], ["return:cci:context", "cci.follow"]]
+    assert rep["socket_bound"] and rep["config_unchanged"] and rep["pi_packages_override"] == []
+    assert rep["before_seq"] == returned_seq and rep["startup_events"] == ["daemon.started", "budget.configured", "transport.start", "cci.start"]
+    assert rep["spawned"] == expected_listeners and rep["pending"] == expected_listeners and rep["queued"] == []
+    assert rep["defects"] == {"minor": 1} and rep["sent"] == expected_sent
+    assert rep["run_count"] == expected_runs and rep["total_dollars"] == 210.0 and rep["steer_preserved"]
+    assert rep["heard_rows"] == ["github:org/repo:guid-1"] and rep["dup_after"] == {"mbox_delta": 0, "runs_delta": 0, "asks_delta": 0, "cursor": 10}
+    assert rep["has_budget_cmd"] is False
+    expected_before = {"ask-10": (420.0, {"workers": 4}), "ask-20": (150.0, {"workers": 2, "jobs": 3}), "ask-40": (65.0, {}), new_ask_id: (230.0, {"workers": 3})}
+    expected_after = {"ask-10": (230.0, {"workers": 4}), "ask-20": (230.0, {"workers": 2, "jobs": 3}), "ask-40": (65.0, {}), new_ask_id: (230.0, {"workers": 3})}
+    assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep["before_limits"].items()} == expected_before
+    assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep["after_limits"].items()} == expected_after
+    assert "flag (ask-10): CHANGED / UNSUPPORTED" in out_neg and "flag (ask-20): CHANGED / UNSUPPORTED" in out_neg
+    parsed_snippet = tomllib.loads(rep["ceilings_toml"])
+    assert "[budget.ceilings]" in out_neg and parsed_snippet == {"budget": {"ceilings": {"ask-10": 420.0, "ask-20": 150.0}}}
+
+    # Positive proof: applying proposed manual [budget.ceilings] in an isolated synthetic config preserves
+    # exact original limits through OLD startup (including ask-20 = 150.0 below default drive = 230.0).
+    manual_lines = "\n".join(f"{k} = {v}" for k, v in parsed_snippet["budget"]["ceilings"].items())
+    rep_pos, out_pos = run_old_startup(initial_cfg + manual_lines + "\n")
+    assert rep_pos["socket_bound"] and rep_pos["config_unchanged"]
+    assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep_pos["after_limits"].items()} == expected_before
+    assert "CHANGED" not in out_pos and tomllib.loads(rep_pos["ceilings_toml"]) == {"budget": {"ceilings": {}}}
+
+
+def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path: Path) -> None:
+    import tomllib
+
+    from click.testing import CliRunner
+
+    from cc_unichat import cli
+
+    def make_indep_store(name: str, *, shared: tuple[int, int] = (10, 10), cur_a: int = 55, ask_cur_a: int | None = None) -> Path:
+        p = tmp_path / f"{name}.db"
+        st = log.DriveLog(p)
+        b_a = Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0, "ask-1": 420.0}, meta=0.25, meta_base=65.0, zone="UTC", drive=230.0, scoped=True)
+        b_b = Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0, "ask-2": 275.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True)
+        s_a = State(seq=10).put(
+            Lane(id=META, wait=None, channel="Cm"),
+            Ask(id="ask-1", wait=OWNER, words="a", source="Cm/1", lane=META, mail="ccu-ask-1", operator="op-a", mail_cursor=cur_a if ask_cur_a is None else ask_cur_a),
+            Task(id="task-1.w", wait=None, ask="ask-1", lane=META, brief="w", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=shared[0]),
+            Follower(id="cci:ccu-ask-1", wait=None, attempt=1, cursor=cur_a),
+            b_a,
+        )
+        s_b = State(seq=10).put(
+            Lane(id="lane-b", wait=None, channel="Cb"),
+            Ask(id="ask-2", wait=OWNER, words="b", source="Cb/1", lane="lane-b", mail="ccu-ask-2", operator="op-b", mail_cursor=3),
+            Task(id="task-2.w", wait=None, ask="ask-2", lane="lane-b", brief="w", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=shared[1]),
+            b_b,
+        )
+        st.persist("ask-1", State(), s_a, {}, full=True)
+        st.persist("ask-2", State(), s_b, {}, full=True)
+        st.db.close()
+        return p
+
+    src = make_indep_store("indep-main")
+    cfg_path = tmp_path / "config.toml"
+    cfg_text = 'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 290.0\n2 = 170.0\n'
+    cfg_path.write_text(cfg_text)
+
+    # Read-only standalone preflight runs BEFORE daemon stop (even while WriterLock is held!) and mutates nothing.
+    lock = tmp_path / "held.lock"
+    before_db, before_cfg = src.read_bytes(), cfg_path.read_text()
+    with log.WriterLock("live-daemon", path=lock):
+        pre = log.carry_back_preflight(src, config_path=cfg_path)
+    assert not pre.ok and src.read_bytes() == before_db and cfg_path.read_text() == before_cfg
+    assert any("independent mailbox(es)" in b and "cci:ccu-ask-1" in b and "cci:ccu-ask-2" in b for b in pre.blockers)
+    assert pre.spend_ceilings["drives"] == {"ask-1": 420.0, "ask-2": 275.0}
+    assert {d["key"] for d in pre.spend_ceilings["config_diffs"]} == {"ceilings.ask-1", "ceilings.ask-2"}
+    assert tomllib.loads(pre.spend_ceilings["review_toml"]) == {"budget": {"ceilings": {"ask-1": 420.0, "ask-2": 275.0}}}
+    rendered = pre.format()
+    assert "BLOCKED" in rendered and "cci:ccu-ask-1" in rendered and "cci:ccu-ask-2" in rendered and "ask-1 = 420.0" in rendered
+
+    # CLI standalone preflight reports readable output / JSON and exits 1 when blocked, without editing config.toml.
+    runner = CliRunner()
+    cli_blocked = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_path)])
+    assert cli_blocked.exit_code == 1 and "BLOCKED" in cli_blocked.output and "ask-1 = 420.0" in cli_blocked.output
+    cli_json = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_path), "--json"])
+    assert cli_json.exit_code == 1 and json.loads(cli_json.output)["ok"] is False
+    assert cfg_path.read_text() == before_cfg
+
+    # Valid independent-only handoff (cci:ccu not skewed at 10): ask-1 drained (file evidence), ask-2 unread listed (lane + operator targets in own seq space).
+    drain_ev = tmp_path / "drain-1.txt"
+    drain_ev.write_text("cci drive=ccu-ask-1 head=55 unread=0\n")
+    op_ev = tmp_path / "unread-op.txt"
+    op_ev.write_text("operator alert on independent mailbox\n")
+    valid_indep = {
+        "independent": {
+            "cci:ccu-ask-1": {
+                "mailbox": "cci:ccu-ask-1", "drive": "ask-1", "cursor": 55, "since": 55, "through": 55,
+                "drained": True, "covered_seqs": [], "entries": [], "refs": {"path": str(drain_ev)},
+            },
+            "cci:ccu-ask-2": {
+                "mailbox": "cci:ccu-ask-2", "drive": "ask-2", "cursor": 3, "since": 3, "through": 5,
+                "drained": False, "covered_seqs": [4, 5],
+                "entries": [
+                    {"seq": 4, "drive": "ask-2", "target": "lane-b", "mailbox": "cci:ccu-ask-2", "to": ["lane-b@ccu-ask-2"], "text": "for lane-b"},
+                    {"seq": 5, "drive": "ask-2", "target": "op-b", "mailbox": "cci:ccu-ask-2", "to": ["op-b@ccu-ask-2"], "refs": {"path": str(op_ev)}},
+                ],
+            },
+        },
+    }
+    ho_ok = tmp_path / "ho-indep-ok.json"
+    ho_ok.write_text(json.dumps(valid_indep))
+    pre_ok = log.carry_back_preflight(src, handoff=ho_ok, config_path=cfg_path)
+    assert pre_ok.ok and pre_ok.independent_mailboxes["cci:ccu-ask-1"]["status"] == "drained"
+    assert pre_ok.independent_mailboxes["cci:ccu-ask-2"]["status"] == "unread_listed"
+    cli_ok = runner.invoke(cli.main, ["return-preflight", str(src), "--handoff", str(ho_ok), "--config", str(cfg_path)])
+    assert cli_ok.exit_code == 0 and "READY" in cli_ok.output
+
+    # Negative fail-closed independent mailbox regressions (all must fail BOTH preflight and carry_back with zero mutation).
+    def bad_ho(name: str, payload: Any, pattern: str, *, db_path: Path = src) -> None:
+        hp = tmp_path / f"{name}.json"
+        hp.write_text(json.dumps(payload))
+        before = db_path.read_bytes()
+        rep = log.carry_back_preflight(db_path, handoff=hp)
+        assert not rep.ok and re.search(pattern, "\n".join(rep.blockers)), f"{name}: {rep.blockers}"
+        out = tmp_path / f"fail-{name}.db"
+        with pytest.raises(StateError, match=pattern):
+            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", handoff=hp)
+        assert not out.exists() and db_path.read_bytes() == before
+
+    bad_ho("missing-one", {"independent": {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"]}}, "missing independent mailbox evidence for cci:ccu-ask-2")
+    bad_ho("shared-in-indep", {"independent": valid_indep["independent"] | {"cci:ccu": {}}}, "must not contain shared cci:ccu")
+    bad_ho("wrong-cursor-shared", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"cursor": 10, "since": 10, "through": 10}}}, "cursor 10 does not match saved cursor 55")
+    bad_ho("drained-contradict", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"through": 56, "covered_seqs": [56]}}}, "drained=true conflicts")
+    bad_ho("drained-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": {k: v for k, v in valid_indep["independent"]["cci:ccu-ask-1"].items() if k != "refs"}}}, "missing retrievable record evidence")
+    bad_ho("unread-no-through-cov", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"covered_seqs": [4]}}}, "must exceed cursor=3 and be in covered_seqs")
+    bad_ho("unread-wrong-box-to", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"to": ["lane-b@ccu"]}]}}}, "does not target lane-b on cci:ccu-ask-2")
+    bad_ho("unread-wrong-mb", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"mailbox": "cci:ccu"}]}}}, "has wrong mailbox")
+    bad_ho("unread-dup", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0], dict(valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0])]}}}, "duplicate independent handoff entry")
+    bad_ho("unread-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "  "}]}}}, "missing retrievable record evidence")
+    bad_ho("unread-empty-entries-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": []}}}, "missing retrievable record evidence")
+    # Conflicting follower cursor vs Ask.mail_cursor fails closed.
+    p_cur_conflict = make_indep_store("cur-conflict", cur_a=55, ask_cur_a=50)
+    bad_ho("cur-conflict", valid_indep, "conflicting cursors \\[50, 55\\]", db_path=p_cur_conflict)
+
+    # DB known unread event on independent mailbox must be listed with matching payload.
+    p_known = make_indep_store("indep-known")
+    with closing(log.DriveLog(p_known).db) as db:
+        db.execute("insert into events values(10, 'ask-2', 1.0, 'cci.record', 'cci:ccu-ask-2', ?)", (json.dumps({"seq": 4, "to": ["lane-b@ccu-ask-2"], "text": "for lane-b"}),))
+    bad_ho("known-miss", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][1]]}}}, "missing unread targeted record \\(4, lane-b\\)", db_path=p_known)
+    bad_ho("known-mismatch", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "tampered"}]}}}, "payload mismatch", db_path=p_known)
+
+    # Authoritative recheck under WriterLock catches mutation arriving AFTER a clean preflight!
+    p_race = make_indep_store("race")
+    assert log.carry_back_preflight(p_race, handoff=ho_ok).ok
+    with closing(log.DriveLog(p_race).db) as db:
+        db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'owner.said', 'Cm/9', '{}')")
+    before_race = p_race.read_bytes()
+    with pytest.raises(StateError, match="queued inbox row"):
+        log.carry_back(p_race, tmp_path / "race-out.db", lock_path=tmp_path / "lk-race", handoff=ho_ok)
+    assert not (tmp_path / "race-out.db").exists() and p_race.read_bytes() == before_race
+
+    # Clean carry_back succeeds: shared cci:ccu cursor stays 10 (NEVER advanced by independent 55 or 5), cci:ccu-* dropped.
+    dest_ok = tmp_path / "indep-returned.db"
+    log.carry_back(src, dest_ok, lock_path=tmp_path / "lk-ok", handoff=ho_ok)
+    with closing((ro := Log(dest_ok, readonly=True)).db):
+        st_ret = ro.replay()
+        assert st_ret["cci:ccu"].cursor == 10
+        assert not any(sid.startswith("cci:ccu-") for sid in st_ret.subjects)
+
+
+async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def spawn_dead_pid() -> int:
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait(timeout=10)
+        return p.pid
+
+    def write_stream(name: str, head: Mapping[str, Any], pid: int | None = None, *, step: bool = False) -> Path:
+        sp = tmp_path / f"{name}.jsonl"
+        sp.write_text(json.dumps(head) + "\n")
+        if pid is not None:
+            sp.with_suffix(".pid").write_text(f"{pid}\n")
+        if step:
+            sp.with_suffix(".step").write_text(json.dumps({"pid": "1", "offset": 0}) + "\n")
+        return sp
+
+    def make_liveness_db(name: str, subs: Sequence[Subject]) -> Path:
+        p = tmp_path / f"{name}.db"
+        st = log.DriveLog(p)
+        b = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", drive=150.0, scoped=True)
+        base = State(seq=10).put(
+            Lane(id="lane-a", wait=OWNER, channel="Ca"),
+            Ask(id="ask-1", wait=OWNER, words="drive a", source="Ca/1", lane="lane-a"),
+            Task(id="task-1.loc", wait=OWNER, ask="ask-1", lane="lane-a", role="find", brief="local lookup", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=4),
+            b,
+            *subs,
+        )
+        st.persist("ask-1", State(), base, {}, full=True)
+        st.db.close()
+        return p
+
+    # Positive: demonstrably dead nonresident local coordinator + worker pass preflight & carry_back UNCHANGED.
+    dead_c, dead_w = spawn_dead_pid(), spawn_dead_pid()
+    c_stream = write_stream("coord-dead", {"type": "ccu.start", "host": "local"}, dead_c)
+    w_stream = write_stream("work-dead", {"type": "ccu.start", "host": "local"}, dead_w)
+    orig_coord = Run(id="run-11", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c)
+    orig_work = Run(id="run-12", wait=Wait(deadline=999.0), role="find", about="task-1.loc", lane="lane-a", host="local", stream=str(w_stream), pid=dead_w)
+    p_dead = make_liveness_db(
+        "dead-local",
+        [
+            Lane(id="lane-a", wait=until("run-11"), channel="Ca", run="run-11"),
+            Task(id="task-1.loc", wait=until("run-12"), ask="ask-1", lane="lane-a", role="find", brief="local lookup", needs={"node": "work"}),
+            orig_coord,
+            orig_work,
+        ],
+    )
+    pre_dead = log.carry_back_preflight(p_dead)
+    assert pre_dead.ok and {r["run"] for r in pre_dead.dead_local_runs} == {"run-11", "run-12"}
+    assert "Dead local runs passing unchanged" in pre_dead.format()
+    dest_dead = tmp_path / "dead-returned.db"
+    log.carry_back(p_dead, dest_dead, lock_path=tmp_path / "lk-dead")
+    with closing((ro := Log(dest_dead, readonly=True)).db):
+        st_d = ro.replay()
+        assert st_d["run-11"] == orig_coord and st_d["run-12"] == orig_work
+        assert st_d["lane-a"].run == "run-11" and st_d["task-1.loc"].wait == until("run-12")
+        assert not any(e.kind == "run.ended" for e in ro.events())
+
+    # Prove ACTUAL OLD cf85f5d6 startup + real OLD run.check ends and retries each dead local row ONCE!
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-dead-") as td_str:
+        td = Path(td_str)
+        _archive_old_package(td)
+        old_db = td / "log.db"
+        shutil.copy2(dest_dead, old_db)
+        probe = textwrap.dedent(f"""
+            import asyncio, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(td)!r})
+            import cc_unichat
+            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve())
+            from cc_unichat import run as old_run
+            from cc_unichat.daemon import Daemon
+            from cc_unichat.log import Log
+
+            async def main() -> None:
+                async def stall(*_):
+                    await asyncio.Event().wait()
+                lg = Log(Path({str(old_db)!r}))
+                execs = dict.fromkeys(["cci.follow", "cci.reads", "hear", "publish", "run.follow", "run.start", "run.steer", "subscribe"], stall)
+                dm = Daemon(lg, execs, now=lambda: 1000.0)
+                dm.started()
+                checks = [(oid, eff) for oid, eff in lg.pending("run.check")]
+                assert {{eff.data["run"] for _, eff in checks}} == {{"run-11", "run-12"}}
+                for oid, eff in checks:
+                    kind, subj, data = await old_run.check(oid, eff, dm.state)
+                    assert kind == "run.ended" and data["outcome"] == "lost"
+                    dm.submit(kind, subj, data, done=oid)
+                assert not dm.state["run-11"].open and dm.state["run-11"].outcome == "lost"
+                assert not dm.state["run-12"].open and dm.state["run-12"].outcome == "lost"
+                starts = [eff.data for _, eff in lg.pending("run.start")]
+                assert [s["role"] for s in starts if s["about"] == "lane-a"] == ["owner"]
+                assert [s["role"] for s in starts if s["about"] == "task-1.loc"] == ["find"]
+                if dm.timer:
+                    dm.timer.cancel()
+                for t in list(dm.running):
+                    t.cancel()
+                await asyncio.gather(*dm.running, return_exceptions=True)
+
+            asyncio.run(main())
+        """)
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=_old_subprocess_env(td))
+        assert res.returncode == 0, res.stderr
+
+    # Negative liveness regressions: live, reused PID, unknown, resident Pi (open run AND idle pi/*.json),
+    # working/unreleased remote boxes, unsupported roles/states — ALL blocked in BOTH preflight and carry_back!
+    def assert_blocked(name: str, db_path: Path, pattern: str, *, home: Path | None = None) -> None:
+        before = db_path.read_bytes()
+        rep = log.carry_back_preflight(db_path, home=home)
+        assert not rep.ok and re.search(pattern, "\n".join(rep.blockers)), f"{name}: {rep.blockers}"
+        out = tmp_path / f"blk-{name}.db"
+        with pytest.raises(StateError, match=pattern):
+            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", home=home)
+        assert not out.exists() and db_path.read_bytes() == before
+
+    # 1. Live local process
+    live_stream = tmp_path / "live.jsonl"
+    live_gate = live_stream.with_suffix(".pid")
+    live_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(live_gate)], start_new_session=True)
+    try:
+        live_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        live_gate.write_text(f"{live_proc.pid}\n")
+        p_live = make_liveness_db("live", [
+            Lane(id="lane-a", wait=until("run-20"), channel="Ca", run="run-20"),
+            Run(id="run-20", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(live_stream), pid=live_proc.pid),
+        ])
+        assert_blocked("live", p_live, "live: pid .* is running")
+    finally:
+        live_proc.terminate()
+        live_proc.wait(timeout=10)
+
+    # 2. Reused PID (unrelated live process holding recorded PID)
+    reuse_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        reuse_stream = write_stream("reused", {"type": "ccu.start", "host": "local"}, reuse_proc.pid)
+        p_reused = make_liveness_db("reused", [
+            Lane(id="lane-a", wait=until("run-21"), channel="Ca", run="run-21"),
+            Run(id="run-21", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(reuse_stream), pid=reuse_proc.pid),
+        ])
+        assert_blocked("reused", p_reused, "reused: reused PID")
+    finally:
+        reuse_proc.terminate()
+        reuse_proc.wait(timeout=10)
+
+    # 3. Unknown liveness: missing stream, missing pid, PermissionError on os.kill
+    p_nostream = make_liveness_db("nostream", [
+        Lane(id="lane-a", wait=until("run-22"), channel="Ca", run="run-22"),
+        Run(id="run-22", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(tmp_path / "gone.jsonl"), pid=dead_c),
+    ])
+    assert_blocked("nostream", p_nostream, "unknown liveness: missing stream")
+    nopid_stream = write_stream("nopid", {"type": "ccu.start", "host": "local"})
+    p_nopid = make_liveness_db("nopid", [
+        Lane(id="lane-a", wait=until("run-23"), channel="Ca", run="run-23"),
+        Run(id="run-23", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(nopid_stream), pid=None),
+    ])
+    assert_blocked("nopid", p_nopid, "unknown liveness: no pid")
+    perm_stream = write_stream("perm", {"type": "ccu.start", "host": "local"}, dead_c)
+    p_perm = make_liveness_db("perm", [
+        Lane(id="lane-a", wait=until("run-24"), channel="Ca", run="run-24"),
+        Run(id="run-24", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(perm_stream), pid=dead_c),
+    ])
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
+    assert_blocked("perm", p_perm, "unknown: pid .* permission denied")
+    monkeypatch.undo()
+
+    # 4. Resident Pi: open resident Pi Run (even with dead PID!) AND idle lane with live resident Pi in pi/*.json
+    res_stream = write_stream("res-pi", {"type": "ccu.start", "driver": "pi", "host": "local", "resident": str(tmp_path / "res.jsonl")}, dead_c)
+    p_res_run = make_liveness_db("res-run", [
+        Lane(id="lane-a", wait=until("run-25"), channel="Ca", run="run-25", driver="pi"),
+        Run(id="run-25", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", driver="pi", stream=str(res_stream), pid=dead_c),
+    ])
+    assert_blocked("res-run", p_res_run, "resident Pi")
+    pi_home = tmp_path / "pi-home"
+    (pi_home / "pi").mkdir(parents=True)
+    res_out = pi_home / "pi" / "res-live.jsonl"
+    res_gate = res_out.with_suffix(".pid")
+    res_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(res_gate)], start_new_session=True)
+    try:
+        (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": res_proc.pid, "pi_pid": res_proc.pid, "out": str(res_out)}))
+        p_idle = make_liveness_db("idle-res", [])
+        assert_blocked("res-dir", p_idle, "resident Pi .* is live", home=pi_home)
+    finally:
+        res_proc.terminate()
+        res_proc.wait(timeout=10)
+    # Stale dead resident Pi metadata does not false-block an idle store.
+    (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": dead_c, "pi_pid": dead_c, "out": str(res_out)}))
+    assert log.carry_back_preflight(p_idle, home=pi_home).ok
+
+    # 5. Working & unreleased remote boxes + unsupported local roles (side/judge) + held run
+    rem_stream = write_stream("rem", {"type": "ccu.start", "host": "box-1", "step": "ccu-1", "workspace": "ws-1"}, dead_c, step=True)
+    p_rem = make_liveness_db("rem-open", [
+        Task(id="task-1.rem", wait=until("run-26"), ask="ask-1", lane="lane-a", role="builder", brief="remote", needs={"node": "work"}),
+        Run(id="run-26", wait=Wait(deadline=999.0), role="builder", about="task-1.rem", lane="lane-a", host="box-1", workspace="ws-1", stream=str(rem_stream), pid=dead_c),
+    ])
+    assert_blocked("rem-open", p_rem, "working remote box")
+    p_unrel = make_liveness_db("rem-unrel", [
+        Run(id="run-27", wait=None, role="builder", about="task-1.loc", lane="lane-a", host="box-1", workspace="ws-2", finished=100.0, outcome="ok", released=False),
+    ])
+    assert_blocked("rem-unrel", p_unrel, "unreleased remote box ws-2")
+    side_stream = write_stream("side-dead", {"type": "ccu.start", "host": "local"}, dead_c)
+    p_side = make_liveness_db("side-dead", [
+        Run(id="run-28", wait=Wait(deadline=999.0), role="side", about="ask-1", lane="lane-a", host="local", stream=str(side_stream), pid=dead_c),
+    ])
+    assert_blocked("side-dead", p_side, "unsupported role side")
+    p_held = make_liveness_db("held-dead", [
+        Lane(id="lane-a", wait=until("run-29"), channel="Ca", run="run-29"),
+        Run(id="run-29", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c, held={"reason": "cap"}),
+    ])
+    assert_blocked("held-dead", p_held, "run-29 \\(held\\)")
+
