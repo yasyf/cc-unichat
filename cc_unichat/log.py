@@ -160,6 +160,7 @@ DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
 FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
+ZEROED_OLD_FOLLOWERS = frozenset({"cci:github", "cci:trunk"})
 ARCHIVE_REF = "archive"
 CITED_RULING = re.compile(r"(?<![A-Za-z0-9_/-])ruling-[0-9]+(?![A-Za-z0-9_/-])")
 LEGACY_STATE_KEYS = frozenset("seq schema defects inert source_log search.below".split())
@@ -2360,8 +2361,8 @@ def _prove_old_startup(
                 async def inert(*_):
                     await asyncio.Event().wait()
                 lg = Log(Path({str(old_home / "log.db")!r}))
-                evs = lg.events()
-                at = max(1000.0, max((e.at for e in evs), default=1000.0) + 1.0)
+                last_at = lg.db.execute("select max(at) from events").fetchone()[0]
+                at = max(1000.0, (1000.0 if last_at is None else last_at) + 1.0)
                 execs = dict.fromkeys(list(EXECUTORS) + ["cci.follow", "cci.reads", "hear", "publish", "run.check", "run.follow", "run.start", "run.steer", "run.stop", "subscribe"], inert)
                 dm = Daemon(lg, execs, replay=replay_remembering_sent, now=lambda: at)
                 before_defects = dict(dm.state.defects)
@@ -3418,7 +3419,7 @@ def _inspect_carry_back(
         if not note(k in steers, f"{prefix} receipt {k} exists in multiple drives") and not note(not ok, f"invalid {prefix} receipt {k}"):
             steers[k] = raw_v
     subs, owners, budgets, transports, followers = dict[str, Subject](), dict[str, str](), dict[str, Any](), dict[str, Any](), dict[str, dict[str, Any]]()
-    open_holds, parked_ids = list[dict[str, Any]](), list[str]()
+    open_holds, parked_ids, alerts = list[dict[str, Any]](), list[str](), list[tuple[str, meta.Alert]]()
     legacy_fls = {f"cci:{d}" for d in LEGACY_CCI_DRIVES}
     for sid, copies in by_id.items():
         if note(len(ks := {type(s) for s in copies.values()}) > 1, f"subject {sid} has conflicting kinds across drives"):
@@ -3454,6 +3455,9 @@ def _inspect_carry_back(
                 h_row = {"id": sid, "drives": [d for d, _ in opens], "deadline": chosen.wait.deadline if chosen.wait else None, "why": chosen.why}
                 open_holds.append(h_row)
                 manual.append(f"open hold {sid} on {', '.join(h_row['drives'])} (deadline={h_row['deadline']}, why={h_row['why']})")
+        elif kind is meta.Alert:
+            if not note(len(copies) > 1, f"subject {sid} is owned by multiple drives"):
+                alerts.append(next(iter(copies.items())))
         elif not note(len(copies) > 1, f"subject {sid} is owned by multiple drives"):
             own_d, sub_v = next(iter(copies.items()))
             owners[sid] = own_d
@@ -3496,10 +3500,19 @@ def _inspect_carry_back(
         if not (active_fl := {d: fl for d, fl in sorted(copies.items()) if d not in inerts}):
             continue
         att, fl_curs = max(max(1, fl.attempt) for fl in active_fl.values()), {fl.cursor for fl in active_fl.values()}
-        kept_cur = max_cur if fid == "cci:ccu" else max(fl_curs)
-        if fid != "cci:ccu" and len(fl_curs) > 1:
-            vals = ", ".join(f"{d}={fl.cursor}" for d, fl in active_fl.items())
-            manual.append(f"follower {fid} has skewed cursors across drives ({vals}); kept {kept_cur}")
+        if fid in ZEROED_OLD_FOLLOWERS:
+            kept_cur = 0
+            if max(fl_curs) > 0:
+                vals = ", ".join(f"{d}={fl.cursor}" for d, fl in active_fl.items())
+                manual.append(
+                    f"follower {fid} cursor reset to 0 for OLD {OLD_RETURN_SHA[:12]} "
+                    f"(source cursors: {vals}; source retained; check unread tail > {min(fl_curs)} by hand)"
+                )
+        else:
+            kept_cur = max_cur if fid == "cci:ccu" else max(fl_curs)
+            if fid != "cci:ccu" and len(fl_curs) > 1:
+                vals = ", ".join(f"{d}={fl.cursor}" for d, fl in active_fl.items())
+                manual.append(f"follower {fid} has skewed cursors across drives ({vals}); kept {kept_cur}")
         subs[fid] = Follower(id=fid, wait=None, attempt=att, tries=0, up=None, cursor=kept_cur)
         return_outbox.append((f"return:{fid}", "cci.follow", json.dumps({"drive": fid.removeprefix("cci:"), "attempt": att})))
     defect_adjustments: list[str] = []
@@ -3516,6 +3529,22 @@ def _inspect_carry_back(
             adj = f"combined defect count marked handled on return: {own_d}:{sid} (signatures={', '.join(sub_v.signatures)}, own={own_cnt}, combined={comb_cnt}, tasked={sub_v.tasked}->{comb_cnt})"
             defect_adjustments.append(adj)
             manual.append(adj)
+    if alerts:
+        by_d: dict[str, int] = {}
+        for own_d, al in sorted(alerts, key=lambda x: (x[0], x[1].at, x[1].fields.get("seq", 0), x[1].id)):
+            by_d[own_d] = by_d.get(own_d, 0) + 1
+            safe = meta.alert_fields(al.category, al.fields)
+            refs = ", ".join(f"{k}={v}" for k, v in sorted(safe.items()))
+            manual.append(
+                f"undelivered alert {own_d}:{al.id} ({al.category}; at={al.at}"
+                f"{f'; {refs}' if refs else ''}) excluded from OLD {OLD_RETURN_SHA[:12]}: "
+                "source retained, review by hand (no resend)"
+            )
+        per_d = ", ".join(f"{d}={n}" for d, n in by_d.items())
+        unrep.append(
+            f"Alert subjects ({len(alerts)} across {len(by_d)} drive(s): {per_d}) "
+            f"excluded from OLD {OLD_RETURN_SHA[:12]}; source retained for manual review (no resend)"
+        )
     spend_info = _spend_review(subs.get("budget"), config_path, manual, {d: states[d] for d in non_inert if d in states})
     preflight = ReturnPreflight(
         source=str(src), target_sha=OLD_RETURN_SHA, source_stamp=source_stamp,

@@ -4582,7 +4582,10 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         Ruling(id="ruling-diff", wait=None, scope="ops", words="alpha rule", source="Cm/1", at=now_ts),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
         Follower(id="cci:context", wait=None, attempt=1, cursor=4),
+        Follower(id="cci:trunk", wait=None, attempt=2, cursor=530),
+        Follower(id="cci:github", wait=None, attempt=2, cursor=210),
         Follower(id="cci:ccu-ask-1", wait=None, attempt=1, cursor=14),
+        Alert(id="ccu-ask-1-al1", wait=None, category="problem", at=now_ts - 10.0, fields={"drive": "ask-1", "lane": META, "run": "run-r1a", "seq": 9, "words": "SECRET_ALERT_TEXT"}),
         Defect(id="defect-9.0", wait=None, signatures=("run.lost",), tasked=2, ask="mail-9.defect-9.0"),
         Hold(id="hold:box", wait=Wait(deadline=now_ts + 9999.0), why="Box start limit"),
         spend.Raise(id="raise-today", wait=None, ask="ask-1", lane=META, key="1", day=today_day, amount=500.0, label="Raise", doc={"title": "Raise", "blocks": []}, answer="Raise"),
@@ -4596,6 +4599,9 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         Ruling(id="ruling-diff", wait=None, scope="ops", words="beta rule", source="Cb/1", at=now_ts),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
         Follower(id="cci:context", wait=None, attempt=1, cursor=7),
+        Follower(id="cci:trunk", wait=None, attempt=1, cursor=480),
+        Follower(id="cci:github", wait=None, attempt=1, cursor=190),
+        Alert(id="ccu-ask-2-al2", wait=None, category="fault", at=now_ts - 8.0, fields={"drive": "ask-2", "lane": "lane-b", "defect": "defect-2.0", "seen": 2, "seq": 10}),
         b_b,
     )
     st.persist("ask-1", State(), s_a, {}, full=True)
@@ -4646,7 +4652,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     src_copy = tmp_path / "sim-ok.db"
     shutil.copy2(src, src_copy)
     pre = log.carry_back_preflight(src_copy, handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
-    assert pre.ok and ok_cfg.read_text() == ok_cfg_text
+    assert pre.ok and ok_cfg.read_text() == ok_cfg_text and not log.DriveLog(src_copy, readonly=True).fenced()
     dest, ho_report = tmp_path / "sim-out.db", tmp_path / "sim-handoff.json"
     seq_ret = log.carry_back(
         src_copy, dest, lock_path=tmp_path / "lk-sim", handoff=empty_ho, config_path=ok_cfg,
@@ -4669,6 +4675,10 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             r"OLD pools rank 1 spend and same-day rank Raises globally across drives \(ask-1=\$20\.00, ask-2=\$30\.00; raises=\['raise-today'\]\)",
             r"ruling ruling-diff differs on words across drives \(ask-1='alpha rule', ask-2='beta rule'\); kept ask-1",
             r"follower cci:context has skewed cursors across drives \(ask-1=4, ask-2=7\); kept 7",
+            r"follower cci:trunk cursor reset to 0 for OLD [0-9a-f]{12} \(source cursors: ask-1=530, ask-2=480; source retained; check unread tail > 480 by hand\)",
+            r"follower cci:github cursor reset to 0 for OLD [0-9a-f]{12} \(source cursors: ask-1=210, ask-2=190; source retained; check unread tail > 190 by hand\)",
+            r"undelivered alert ask-1:ccu-ask-1-al1 \(problem; at=[^;]+; drive=ask-1, lane=lane-meta, run=run-r1a, seq=9\) excluded from OLD [0-9a-f]{12}: source retained, review by hand \(no resend\)",
+            r"undelivered alert ask-2:ccu-ask-2-al2 \(fault; at=[^;]+; defect=defect-2\.0, drive=ask-2, lane=lane-b, seen=2, seq=10\) excluded from OLD [0-9a-f]{12}: source retained, review by hand \(no resend\)",
             r"unresolved mail-linked defect ask-1:defect-9\.0 \(ask=mail-9\.defect-9\.0",
             r"OLD config bad rank ceiling ceilings\.1: config=999\.0 != saved=290\.0",
             r"OLD config missing explicit drive ceiling ceilings\.ask-1 \(saved=420\.0",
@@ -4682,15 +4692,31 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             r"pending outbox action\(s\): ask-1:9\.0\(host\.release\)",
         ):
             assert re.search(pat, text), f"missing expected simultaneous manual item {pat!r} in:\n{text}"
-        assert "raise-old-day" not in text and "777.00" not in text
+        assert "raise-old-day" not in text and "777.00" not in text and "SECRET_ALERT_TEXT" not in text
     assert any("deliveries table" in u for u in saved_ho["unrepresentable"])
     assert any("unclaimed table" in u for u in saved_ho["unrepresentable"])
     assert any("independent mailbox followers dropped on OLD" in u for u in saved_ho["unrepresentable"])
+    assert sum("Alert subjects (" in u for u in saved_ho["unrepresentable"]) == 1
+    assert any(
+        re.search(r"Alert subjects \(2 across 2 drive\(s\): ask-1=1, ask-2=1\) excluded from OLD [0-9a-f]{12}; source retained for manual review \(no resend\)", u)
+        for u in saved_ho["unrepresentable"]
+    )
     with closing((ro := Log(dest, readonly=True)).db):
         st_ret = ro.replay()
-        assert st_ret["cci:ccu"].cursor == 8 and "cci:ccu-ask-1" not in st_ret.subjects and "hold:box" in st_ret.subjects
+        assert st_ret["cci:ccu"].cursor == 8 and st_ret["cci:context"].cursor == 7 and "cci:ccu-ask-1" not in st_ret.subjects and "hold:box" in st_ret.subjects
+        assert st_ret["cci:trunk"].cursor == 0 and st_ret["cci:github"].cursor == 0
+        assert ro.db.execute("select count(*) from subjects where kind = 'Alert'").fetchone()[0] == 0
+        assert "ccu-ask-1-al1" not in st_ret.subjects and "ccu-ask-2-al2" not in st_ret.subjects
+        assert "operator.tell" not in {k for (k,) in ro.db.execute("select kind from outbox").fetchall()}
         # In-flight Post/Undo are parked on OWNER with NO deadline so OLD never auto-publishes them!
         assert st_ret["post-inflight"].wait == OWNER and st_ret["undo-inflight"].wait == OWNER
+    with closing((ro_src := log.DriveLog(src_copy, readonly=True)).db):
+        assert ro_src.fenced()
+        assert ro_src.load("ask-1")["ccu-ask-1-al1"] == s_a["ccu-ask-1-al1"] and ro_src.load("ask-2")["ccu-ask-2-al2"] == s_b["ccu-ask-2-al2"]
+        assert ro_src.load("ask-1")["cci:trunk"].cursor == 530 and ro_src.load("ask-2")["cci:trunk"].cursor == 480
+        assert ro_src.load("ask-1")["cci:github"].cursor == 210 and ro_src.load("ask-2")["cci:github"].cursor == 190
+        assert ro_src.load("ask-1")["cci:context"].cursor == 4 and ro_src.load("ask-2")["cci:context"].cursor == 7
+        assert ro_src.load("ask-1")["cci:ccu"].cursor == 8 and ro_src.load("ask-2")["cci:ccu"].cursor == 5
 
     # Seq-only record inside mail_source is explicitly reported as unavailable evidence in manual.
     seq_only_src = lambda drive, _since: {"drive": "ccu", "since": 5, "high_water": 8, "records": [{"seq": 6}, {"seq": 7, "to": ["lane-b@ccu"], "text": "x"}, {"seq": 8, "to": ["op-b@ccu"], "text": "y"}]} if drive == "ccu" else auth_src(drive, _since)
@@ -4882,5 +4908,4 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     out_clean = tmp_path / "clean-out.db"
     log.carry_back(clean, out_clean, lock_path=tmp_path / "lk-clean", handoff=good_ho, config_path=good_cfg, mail_source=auth_src)
     assert out_clean.is_file()
-
 
