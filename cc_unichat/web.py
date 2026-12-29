@@ -30,7 +30,7 @@ from .daemon import STARTING, Daemon, Drives, _first, drive_ask
 from .doc import REF, DocError
 from .effects import EXECUTORS, Outcome, Refused, executor
 from .hosts import META, seq
-from .log import DriveLog, Log
+from .log import MOMENTS_WHERE, DriveLog, Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import response
 from .reduce import (
@@ -83,12 +83,7 @@ RAW_PATH = re.compile(
 )
 SHA256_RE, PAGE_REF_RE = re.compile(r"[0-9a-f]{64}"), re.compile(r"page-[A-Za-z0-9._-]+")
 COALESCE = 2.0
-MOMENTS = (
-    "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
-    "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged'"
-    " and json_extract(data, '$.report') is null or "
-    "kind = 'change.reported' and json_extract(data, '$.head') is not null"
-)
+MOMENTS = MOMENTS_WHERE
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
@@ -914,13 +909,18 @@ def _spend_today_ro(ro: Log, subs: Mapping[str, Subject], at: float, zone: str) 
     return {"usd": float(ro.spend_finished(start, end) + live), "window": "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}", "zone": zone}
 
 
-def _load_drive_root(ro: Log, subs: dict[str, Subject], drive_id: str) -> Ask | None:
+def _load_drive_root(ro: Log, subs: dict[str, Subject], drive_id: str, *, with_mail: bool = False) -> Ask | None:
     if drive_id not in subs:
         subs.update(ro.by_ids((drive_id,)))
-    if isinstance(s := subs.get(drive_id), Ask) and not s.deleted:
-        return s
-    subs.update(ro.by_kind("Ask"))
-    return _drive_root(_LiteState(ro.order_subs(subs), 0), drive_id)  # type: ignore[arg-type]
+    root = s if isinstance(s := subs.get(drive_id), Ask) and not s.deleted else None
+    if root is None:
+        loaded = ro.drive_root_ask()
+        subs.update(loaded)
+        root = next((v for v in loaded.values() if isinstance(v, Ask) and not v.deleted), None)
+    if with_mail and (lanes := [s.id for s in subs.values() if isinstance(s, Lane)]):
+        if not (isinstance(d := subs.get(drive_id), Ask) and d.mail and d.lane in lanes):
+            subs.update(ro.drive_mail_ask(lanes))
+    return root
 
 
 def _load_ask_chains(ro: Log, subs: dict[str, Subject], ask_ids: Iterable[str | None]) -> None:
@@ -1149,7 +1149,7 @@ def _load_drive_detail_at(
     plan = subs.get(spend.BUDGET)
     zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
     subs.update(ro.open_subjects())
-    root = _load_drive_root(ro, subs, drive_id)
+    root = _load_drive_root(ro, subs, drive_id, with_mail=True)
     open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open]
     open_cards = [d for d in open_decs if not isinstance(d, Approval | PastQueue)]
     if card_changes := [
@@ -1196,7 +1196,7 @@ def _load_drive_detail_at(
     if include_history:
         hist = _load_page(ro, seq_n, after=after)
     else:
-        has_hist = seq_n > 0 and bool(ro.page(MOMENTS, 0, seq_n + 1, 1))
+        has_hist = seq_n > 0 and bool(ro.page(MOMENTS, 0, seq_n + 1, 1, index="events_moments"))
         hist = {"history": [], "more": seq_n + 1 if has_hist else None}
     detail = drive_detail(
         drive_id,
@@ -1370,7 +1370,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     _walk_refs(ro, subs, seen=walked)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
-        if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE)):
+        if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE, index="events_moments")):
             break
         cursor, full = chunk[0].seq, len(chunk) == PAGE
         ids, sources, nums = list[str](), list[str](), list[tuple[str, int]]()
@@ -1412,7 +1412,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     hist = sorted(rows.values(), key=lambda m: m["seq"])
     extra = len(hist) > PAGE
     hist = hist[-PAGE:]
-    has_older = extra or (full and bool(ro.page(MOMENTS, after, cursor, 1)))
+    has_older = extra or (full and bool(ro.page(MOMENTS, after, cursor, 1, index="events_moments")))
     more = (hist[0]["seq"] if extra else cursor) if has_older else None
     lo, hi = (hist[0]["at"], hist[-1]["at"]) if hist else (None, None)
     span = {"from": lo, "to": hi, "complete": more is None}

@@ -3067,3 +3067,143 @@ async def test_running_step_progress_and_stepped_projection_redaction_and_same_s
             w.close()
         await channel.close()
         cleanup_drives(store, drives)
+
+
+def test_open_drive_non_spend_reads_stay_bounded_across_history_scales(tmp_path: Path) -> None:
+    import shutil
+    import sqlite3
+
+    now = 1_700_000_000.0
+    old_day = now - 200_000.0  # outside today's spend window so non-spend row counts are isolated cleanly
+
+    def build_scale(path: Path, n_hist: int) -> None:
+        store = DriveLog(path)
+        seq_n = 0
+        try:
+            for di in range(4):
+                drive_id = f"drive-{di}"
+                lane_id = f"lane-{di}"
+                root_id = f"ask-{di * 1000 + 1}"
+                mail_id = f"ask-{di * 1000 + 2}"
+                lane = Lane(id=lane_id, wait=OWNER, channel=f"C{di}")
+                root = Ask(id=root_id, wait=OWNER, words=f"Drive {di} root", source=f"C{di}/1", lane=lane_id, deliverable=f"Ship {di}")
+                mail_ask = Ask(id=mail_id, wait=OWNER, words=f"Drive {di} mail", source=f"C{di}/2", lane=lane_id, mail=f"ccu-{drive_id}")
+                plan = spend.Budget(id=spend.BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0}, meta=0.25 if di == 0 else 0.0, zone="UTC", drive=200.0, scoped=True)
+                t_open = Task(id=f"task-{di}-open", wait=OWNER, ask=root_id, lane=lane_id, brief="open work")
+                r_open = Run(id=f"run-{di}-open", wait=Wait(deadline=now + 600.0), role="builder", about=t_open.id, lane=lane_id, started=now - 30.0)
+                dec_open = Decision(id=f"dec-{di}-open", wait=OWNER, ask=root_id, lane=lane_id, doc={"title": f"Pick {di}", "blocks": []})
+                ch_open = Change(id=f"acme/r{di}#1", wait=OWNER, ask=root_id, lane=lane_id, repo=f"acme/r{di}", number=1, head="a" * 40, active=now - 20.0, approval=f"acme/r{di}#1@aaaaaaa")
+                app_open = Approval(id=f"acme/r{di}#1@aaaaaaa", wait=OWNER, ask=root_id, lane=lane_id, change=ch_open.id, head="a" * 40, doc={"title": "Merge?", "blocks": []})
+                subs: list[Subject] = [lane, root, mail_ask, plan, t_open, r_open, dec_open, ch_open, app_open]
+                seq_n += 1
+                evs: list[tuple[int, str, float, str, str, str]] = [
+                    (seq_n, drive_id, old_day - 5000.0, "owner.said", f"C{di}/1", json.dumps({"text": f"Drive {di}", "channel": f"C{di}"}))
+                ]
+                for i in range(n_hist):
+                    ts = old_day - i * 10.0
+                    aid = f"ask-{di * 1000 + 10 + i}"
+                    tid = f"task-{di}-h-{i}"
+                    rid = f"run-{di}-h-{i:04d}"
+                    rjid = f"run-{di}-j-{i:04d}"
+                    did = f"dec-{di}-h-{i:04d}"
+                    # Mix of top-level (parent=None) and child closed Asks, closed Tasks, builder + newer judge closed Runs, closed Decisions.
+                    subs.append(Ask(id=aid, wait=None, words=f"hist {i}", source=f"C{di}/{10 + i}", lane=lane_id, parent=None if i % 2 == 0 else root_id))
+                    subs.append(Task(id=tid, wait=None, ask=aid, lane=lane_id, brief=f"hist task {i}", outcome="ok"))
+                    subs.append(Run(id=rid, wait=None, role="builder", about=tid, lane=lane_id, outcome="ok", started=ts - 5.0, finished=ts, dollars=0.25))
+                    subs.append(Run(id=rjid, wait=None, role="judge", about=aid, lane=lane_id, outcome="ok", started=ts + 1.0, finished=ts + 5000.0, dollars=0.05))
+                    subs.append(Decision(id=did, wait=None, ask=root_id, lane=lane_id, doc={"title": f"Past {i}", "blocks": []}, answer="Yes", answered_at=ts, answer_seq=seq_n + 1, run=rid))
+                    seq_n += 1
+                    evs.append((seq_n, drive_id, ts, "run.alive", rid, "{}"))
+                st = replace(State().put(*subs), seq=seq_n)
+                store.db.execute("begin immediate")
+                with store.db:
+                    store.db.executemany("insert into events values(?,?,?,?,?,?)", evs)
+                    store.persist(drive_id, State(), st, {}, full=True)
+        finally:
+            store.db.close()
+
+    def measure(path: Path) -> dict[str, Any]:
+        ro = DriveLog(path, readonly=True)
+        try:
+            sl = ro.of("drive-1")
+            full_state = ro.load("drive-1")
+
+            def capture(fn: Any) -> tuple[Any, list[str], int, list[str]]:
+                sqls: list[str] = []
+                ro.db.set_trace_callback(sqls.append)
+                try:
+                    out = fn()
+                finally:
+                    ro.db.set_trace_callback(None)
+                selects = [q for q in sqls if q.lstrip().lower().startswith("select")]
+                total_rows = sum(len(ro.db.execute(q).fetchall()) for q in selects)
+                plans = [" | ".join(r[3] for r in ro.db.execute(f"explain query plan {q}")) for q in selects]
+                return out, selects, total_rows, plans
+
+            summ, s_sql, s_rows, s_plans = capture(lambda: web._load_drive_summary(sl, "drive-1"))
+            det, d_sql, d_rows, d_plans = capture(lambda: web._load_drive_detail(sl, "drive-1", now, include_history=False))
+            runs_p1, r_sql, r_rows, r_plans = capture(lambda: web._load_drive_runs(sl))
+            assert runs_p1["next_before"] is not None
+            cur = web._parse_runs_cursor(runs_p1["next_before"])
+            assert cur is not None
+            runs_p2, r2_sql, r2_rows, r2_plans = capture(lambda: web._load_drive_runs(sl, before=cur))
+
+            # Exact parity against full_state for both list summary and deferred detail!
+            with sl.snapshot() as seq_n:
+                has_hist = seq_n > 0 and bool(sl.page(web.MOMENTS, 0, seq_n + 1, 1, index="events_moments"))
+                hist_empty = {"history": [], "more": seq_n + 1 if has_hist else None}
+            assert summ == web.drive_summary("drive-1", full_state)
+            assert det == web.drive_detail("drive-1", full_state, now, hist_empty)
+            assert det["coordinator"] == "lane-1" and det["has_finished_runs"] is True and det["history_more"] is not None
+            assert len(runs_p1["runs"]) == web.RUNS_PAGE
+            assert all(r["role"] != "judge" and r["id"].startswith("run-1-h-") for r in (*runs_p1["runs"], *runs_p2["runs"]))
+            all_ids = [r["id"] for r in (*runs_p1["runs"], *runs_p2["runs"])]
+            assert len(all_ids) == len(set(all_ids))  # strictly disjoint pages
+            assert [r["finished"] for r in runs_p1["runs"]] == sorted((r["finished"] for r in runs_p1["runs"]), reverse=True)
+            return {
+                "s_sql": s_sql, "s_rows": s_rows, "s_plans": s_plans,
+                "d_sql": d_sql, "d_rows": d_rows, "d_plans": d_plans,
+                "r_sql": r_sql, "r_rows": r_rows, "r_plans": r_plans,
+                "r2_plans": r2_plans, "r2_rows": r2_rows,
+            }
+        finally:
+            ro.db.close()
+
+    small_db, large_db = tmp_path / "scale-220.db", tmp_path / "scale-500.db"
+    build_scale(small_db, 220)
+    build_scale(large_db, 500)
+    m_small, m_large = measure(small_db), measure(large_db)
+
+    # Fixed query counts and fixed non-spend row counts across >2x history growth above PAGE=200 (220 -> 500 per drive)!
+    assert len(m_small["s_sql"]) == len(m_large["s_sql"]) and m_small["s_rows"] == m_large["s_rows"]
+    assert len(m_small["d_sql"]) == len(m_large["d_sql"]) and m_small["d_rows"] == m_large["d_rows"]
+    assert len(m_small["r_sql"]) == len(m_large["r_sql"]) and m_small["r_rows"] == m_large["r_rows"]
+    assert m_small["r2_rows"] == m_large["r2_rows"]
+
+    all_plans = " || ".join((*m_large["s_plans"], *m_large["d_plans"], *m_large["r_plans"], *m_large["r2_plans"]))
+    assert "SCAN " not in all_plans, all_plans
+    assert "subjects_ask_root" in all_plans and "subjects_ask_mail" in all_plans, all_plans
+    assert "subjects_run_finished_view" in all_plans and "events_moments" in all_plans and "subjects_app_answered" in all_plans, all_plans
+    for p in (*m_large["r_plans"], *m_large["r2_plans"]):
+        assert "TEMP B-TREE" not in p, p
+    assert all("kind in ('Ask')" not in q for q in (*m_large["s_sql"], *m_large["d_sql"])), m_large["d_sql"]
+
+    # Pre-migration RO fallback: dropping new indexes on a copy still preserves exact parity cleanly.
+    ro_fallback = tmp_path / "scale-ro-fallback.db"
+    shutil.copy2(small_db, ro_fallback)
+    with sqlite3.connect(ro_fallback, isolation_level=None) as raw:
+        raw.executescript(
+            "drop index subjects_ask_root; drop index subjects_ask_mail; "
+            "drop index subjects_run_finished_view; drop index subjects_app_answered; drop index events_moments;"
+        )
+    ro_old = DriveLog(ro_fallback, readonly=True)
+    try:
+        sl_old, full_old = ro_old.of("drive-1"), ro_old.load("drive-1")
+        with sl_old.snapshot() as seq_n:
+            hist_old = {"history": [], "more": seq_n + 1 if sl_old.page(web.MOMENTS, 0, seq_n + 1, 1, index="events_moments") else None}
+        assert web._load_drive_summary(sl_old, "drive-1") == web.drive_summary("drive-1", full_old)
+        assert web._load_drive_detail(sl_old, "drive-1", now, include_history=False) == web.drive_detail("drive-1", full_old, now, hist_old)
+        assert len(web._load_drive_runs(sl_old)["runs"]) == web.RUNS_PAGE
+    finally:
+        ro_old.db.close()
+

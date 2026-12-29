@@ -47,12 +47,29 @@ from .model import (
 )
 from .reduce import drive_lane, drive_mail, drive_of, named, reduce, sync_lanes
 
-SCHEMA = """
+_ASK_REST = "substr(id, instr(id, '-') + 1)"
+_ASK_SEG = f"case when instr({_ASK_REST}, '-') > 0 then substr({_ASK_REST}, 1, instr({_ASK_REST}, '-') - 1) else {_ASK_REST} end"
+_ASK_TOK = f"case when instr({_ASK_SEG}, '.') > 0 then substr({_ASK_SEG}, 1, instr({_ASK_SEG}, '.') - 1) else {_ASK_SEG} end"
+ASK_SEQ_EXPR = f"case when instr(id, '-') > 0 and ({_ASK_TOK}) != '' and not (({_ASK_TOK}) glob '*[^0-9]*') then cast(({_ASK_TOK}) as integer) else 0 end"
+ASK_ROOT_TIER = (
+    "case "
+    "when json_extract(data, '$.parent') is null and coalesce(json_extract(data, '$.mail'), '') != '' then 0 "
+    "when json_extract(data, '$.parent') is null and coalesce(json_extract(data, '$.deliverable'), '') != '' then 1 "
+    "when json_extract(data, '$.parent') is null then 2 "
+    "else 3 end"
+)
+MOMENTS_WHERE = (
+    "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
+    "(kind in ('github', 'change.read') and json_valid(data) and json_extract(data, '$.state') = 'merged' and json_extract(data, '$.report') is null) or "
+    "(kind = 'change.reported' and json_valid(data) and json_extract(data, '$.head') is not null)"
+)
+SCHEMA = f"""
 pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, at real not null, kind text not null,
     subject text not null, data text not null);
 create index if not exists events_kind on events (kind);
 create index if not exists events_subject on events (subject);
+create index if not exists events_moments on events (seq desc) where {MOMENTS_WHERE};
 create index if not exists events_answer_req on events (json_extract(data, '$.request_id')) where kind = 'decision.answered' and json_extract(data, '$.request_id') is not null;
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
@@ -62,13 +79,17 @@ create index if not exists subjects_lane on subjects (json_extract(data, '$.lane
 create index if not exists subjects_ask on subjects (json_extract(data, '$.ask'), kind) where json_valid(data) and json_extract(data, '$.ask') is not null;
 create index if not exists subjects_about on subjects (json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
 create index if not exists subjects_run_finished on subjects (json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
+create index if not exists subjects_run_finished_view on subjects (json_extract(data, '$.finished') desc, id desc) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null and coalesce(json_extract(data, '$.role'), '') != 'judge';
 create index if not exists subjects_work on subjects (json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
 create index if not exists subjects_task_state on subjects (coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
 create index if not exists subjects_dec_answered on subjects (coalesce(json_extract(data, '$.answered_at'), 0.0) desc, coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc) where kind in ('Decision', 'Raise') and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
+create index if not exists subjects_app_answered on subjects (id) where kind = 'Approval' and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
 create index if not exists subjects_merged on subjects (json_extract(data, '$.active')) where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged';
 create index if not exists subjects_done_post on subjects (json_extract(data, '$.at')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1;
 create index if not exists subjects_ask_source on subjects (json_extract(data, '$.source')) where kind = 'Ask' and json_valid(data);
 create index if not exists subjects_ask_parent on subjects (json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
+create index if not exists subjects_ask_root on subjects ({ASK_ROOT_TIER}, {ASK_SEQ_EXPR}, id) where kind = 'Ask' and json_valid(data) and coalesce(json_extract(data, '$.deleted'), 0) = 0;
+create index if not exists subjects_ask_mail on subjects (case when json_extract(data, '$.parent') is null then 0 else 1 end, case when json_extract(data, '$.wait') is not null then 0 else 1 end, {ASK_SEQ_EXPR} desc, id desc) where kind = 'Ask' and json_valid(data) and coalesce(json_extract(data, '$.mail'), '') != '' and coalesce(json_extract(data, '$.lane'), '') != '';
 create index if not exists subjects_ask_project on subjects (json_extract(data, '$.lane')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.project') is not null;
 create index if not exists subjects_ask_prio on subjects (id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
 create index if not exists subjects_change_num on subjects (json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
@@ -95,6 +116,7 @@ create table if not exists events (seq integer primary key, drive text not null 
 create index if not exists events_drive on events (drive, seq);
 create index if not exists events_drive_kind on events (drive, kind, seq);
 create index if not exists events_drive_subject on events (drive, subject, seq);
+create index if not exists events_moments on events (drive, seq desc) where {MOMENTS_WHERE};
 create index if not exists events_answer_req on events (drive, json_extract(data, '$.request_id')) where kind = 'decision.answered' and json_extract(data, '$.request_id') is not null;
 create table if not exists outbox (drive text not null check (drive != ''), id text primary key, kind text not null,
     data text not null);
@@ -107,14 +129,18 @@ create index if not exists subjects_lane on subjects (drive, json_extract(data, 
 create index if not exists subjects_ask on subjects (drive, json_extract(data, '$.ask'), kind) where json_valid(data) and json_extract(data, '$.ask') is not null;
 create index if not exists subjects_about on subjects (drive, json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
 create index if not exists subjects_run_finished on subjects (drive, json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
+create index if not exists subjects_run_finished_view on subjects (drive, json_extract(data, '$.finished') desc, id desc) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null and coalesce(json_extract(data, '$.role'), '') != 'judge';
 create index if not exists subjects_work on subjects (drive, json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
 create index if not exists subjects_task_state on subjects (drive, coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
 create index if not exists subjects_task_bucket on subjects (drive, {TASK_BUCKET_EXPR}) where kind = 'Task' and json_valid(data);
 create index if not exists subjects_dec_answered on subjects (drive, coalesce(json_extract(data, '$.answered_at'), 0.0) desc, coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc) where kind in ('Decision', 'Raise') and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
+create index if not exists subjects_app_answered on subjects (drive, id) where kind = 'Approval' and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
 create index if not exists subjects_merged on subjects (drive, json_extract(data, '$.active')) where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged';
 create index if not exists subjects_done_post on subjects (drive, json_extract(data, '$.at')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1;
 create index if not exists subjects_ask_source on subjects (drive, json_extract(data, '$.source')) where kind = 'Ask' and json_valid(data);
 create index if not exists subjects_ask_parent on subjects (drive, json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
+create index if not exists subjects_ask_root on subjects (drive, {ASK_ROOT_TIER}, {ASK_SEQ_EXPR}, id) where kind = 'Ask' and json_valid(data) and coalesce(json_extract(data, '$.deleted'), 0) = 0;
+create index if not exists subjects_ask_mail on subjects (drive, case when json_extract(data, '$.parent') is null then 0 else 1 end, case when json_extract(data, '$.wait') is not null then 0 else 1 end, {ASK_SEQ_EXPR} desc, id desc) where kind = 'Ask' and json_valid(data) and coalesce(json_extract(data, '$.mail'), '') != '' and coalesce(json_extract(data, '$.lane'), '') != '';
 create index if not exists subjects_ask_project on subjects (drive, json_extract(data, '$.lane')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.project') is not null;
 create index if not exists subjects_ask_prio on subjects (drive, id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
 create index if not exists subjects_change_num on subjects (drive, json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
@@ -604,6 +630,30 @@ class Log:
         q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
         return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
 
+    def drive_root_ask(self) -> dict[str, Subject]:
+        on, d = self._on
+        q = (
+            f"select id, kind, data from subjects where {on}kind = 'Ask' and json_valid(data) "
+            f"and coalesce(json_extract(data, '$.deleted'), 0) = 0 "
+            f"order by {ASK_ROOT_TIER}, {ASK_SEQ_EXPR}, id limit 1"
+        )
+        return self.decode_rows(_indexed(self.db, "subjects_ask_root", q, d))
+
+    def drive_mail_ask(self, lane_ids: Sequence[str]) -> dict[str, Subject]:
+        if not lane_ids:
+            return {}
+        on, d = self._on
+        qs = ",".join("?" for _ in lane_ids)
+        q = (
+            f"select id, kind, data from subjects where {on}kind = 'Ask' and json_valid(data) "
+            f"and coalesce(json_extract(data, '$.mail'), '') != '' "
+            f"and coalesce(json_extract(data, '$.lane'), '') != '' "
+            f"and json_extract(data, '$.lane') in ({qs}) "
+            f"order by case when json_extract(data, '$.parent') is null then 0 else 1 end, "
+            f"case when json_extract(data, '$.wait') is not null then 0 else 1 end, {ASK_SEQ_EXPR} desc, id desc limit 1"
+        )
+        return self.decode_rows(_indexed(self.db, "subjects_ask_mail", q, (*d, *lane_ids)))
+
     def _task_agg(self) -> tuple[int, int, int, int, int, int] | None:
         _, d = self._on
         if not d:
@@ -793,7 +843,7 @@ class Log:
             f"select id, kind, data from subjects where {on}kind = 'Approval' and json_valid(data) "
             "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null order by rowid"
         )
-        return self.decode_rows(_indexed(self.db, "subjects_kind", q, d))
+        return self.decode_rows(_indexed(self.db, "subjects_app_answered", q, d))
 
     def has_finished_runs(self) -> bool:
         on, d = self._on
@@ -802,7 +852,7 @@ class Log:
             " and json_extract(data, '$.finished') is not null and json_extract(data, '$.wait') is null"
             " and coalesce(json_extract(data, '$.role'), '') != 'judge' limit 1"
         )
-        return _indexed(self.db, "subjects_run_finished", q, d).fetchone() is not None
+        return _indexed(self.db, "subjects_run_finished_view", q, d).fetchone() is not None
 
     def finished_runs_page(self, limit: int, before: tuple[float, str] | None = None) -> list[Run]:
         on, d = self._on
@@ -814,7 +864,7 @@ class Log:
             f" and coalesce(json_extract(data, '$.role'), '') != 'judge'{cond}"
             " order by json_extract(data, '$.finished') desc, id desc limit ?"
         )
-        rows = _indexed(self.db, "subjects_run_finished", q, params).fetchall()
+        rows = _indexed(self.db, "subjects_run_finished_view", q, params).fetchall()
         decoded = self.decode_rows(rows)
         return [s for sid, _, _ in rows if isinstance(s := decoded.get(sid), Run)]
 
@@ -864,9 +914,15 @@ class Log:
         self, where: str, after: int, before: int, limit: int, params: Sequence[str] = (), *, index: str = ""
     ) -> list[Event]:
         on, d = self._on
-        source = f"events indexed by {index}" if index and not d else "events"
-        query = f"select seq, at, kind, subject, data from {source} where {on}seq > ? and seq < ? and ({where})"
-        rows = self.db.execute(f"{query} order by seq desc limit ?", (*d, after, before, *params, limit)).fetchall()
+        base = f"select seq, at, kind, subject, data from events where {on}seq > ? and seq < ? and ({where}) order by seq desc limit ?"
+        args = (*d, after, before, *params, limit)
+        if index:
+            try:
+                rows = self.db.execute(base.replace("from events ", f"from events indexed by {index} ", 1), args).fetchall()
+                return _events(reversed(rows))
+            except sqlite3.OperationalError:
+                pass
+        rows = self.db.execute(base, args).fetchall()
         return _events(reversed(rows))
 
     def search(
