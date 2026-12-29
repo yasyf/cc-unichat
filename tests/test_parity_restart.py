@@ -302,7 +302,9 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
             st_a_first[app_h_a].answer_seq,
         )
 
-        # Redeliver all 4 frames again after restart: intake.once must produce zero state changes and zero effects.
+        # Redeliver all 4 frames again after restart: ready-path heard guard must emit zero events, state changes, effects, or watcher notifications.
+        redeliv_watched: list[tuple[str, str, str]] = []
+        dr_up.watchers.append(lambda dr_id, _b, _a, ev: redeliv_watched.append((dr_id, ev.kind, ev.subject)))
         for frame in frames:
             ev = intake.event_of(frame, "U1")
             assert ev is not None
@@ -311,6 +313,7 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
 
         st_a = dr_up.daemons["ask-a"].state
         st_b = dr_up.daemons["ask-b"].state
+        assert redeliv_watched == []
         assert st_a.subjects == st_a_first.subjects
         assert (
             st_a["dec-opt-ask-a"].answer_seq,
@@ -322,6 +325,11 @@ async def test_slack_reply_once_two_drives_taps_queued_while_down_and_redelivere
         for fid in ("fr-opt-a", "fr-undo-a", "fr-merge-a", "fr-hold-a"):
             assert f"heard:{fid}" in st_a.subjects
             assert f"heard:{fid}" not in st_b.subjects
+
+        ev_a = store1.of("ask-a").events(after=0)
+        assert [e.subject for e in ev_a if e.kind == "decision.answered"] == ["dec-opt-ask-a", app_m_a, app_h_a]
+        assert [e.subject for e in ev_a if e.kind == "decision.undone"] == ["dec-undo-ask-a"]
+        assert len(ev_a) == len(ev_a_first)
 
         ev_b = store1.of("ask-b").events(after=0)
         assert not [e for e in ev_b if e.kind in ("decision.answered", "decision.undone")]
@@ -873,3 +881,170 @@ async def test_command_change_hold_beats_ready_staging_stored_persist_across_reo
         assert any(staging_note in json.dumps(blk) for blk in drawn.blocks)
     finally:
         await _stop_drives(dr2, server2)
+
+
+@pytest.mark.anyio
+async def test_route_event_owned_channel_two_lanes_owned_thread_paused_shared_dm_and_ambiguous_drive(
+    tmp_path: Path,
+) -> None:
+    """route_event routes owned channels (incl. two lanes of one drive) and owned threads once; stores shared DM & ambiguous drives silently."""
+    db_path, now = tmp_path / "owned-slack.db", 2_000.0
+    dm_ask_ref = "https://slack.example/archives/D_DM/p1700000000000100"
+    dm_post_ref = "https://slack.example/archives/D_DM/p1700000000000200"
+    ambig_ask_ref = "https://slack.example/archives/C_AMBIG/p1700000000000300"
+
+    st0 = log.DriveLog(db_path)
+    try:
+        # Drive A owns C_A via TWO lanes, owns a DM Ask thread & DM Post thread, plus one thread in C_AMBIG.
+        st_a = State().put(
+            Lane(id="lane-a1", wait=None, channel="C_A"),
+            Lane(id="lane-a2", wait=None, channel="C_A"),
+            Lane(id="lane-a-ambig", wait=None, channel="C_AMBIG"),
+            Ask(id="ask-a", wait=OWNER, words="Alpha DM thread", source=dm_ask_ref, lane="lane-a1"),
+            Ask(id="ask-a-ambig", wait=OWNER, words="Alpha ambig thread", source=ambig_ask_ref, lane="lane-a-ambig"),
+            Post(id="post-a-dm", wait=None, about="ask-a", channel="D_DM", doc={"blocks": [{"kind": "text", "text": "Update"}]}, at=now, ref=dm_post_ref),
+        )
+        # Drive B owns C_B and ALSO has a lane on C_AMBIG (making top-level C_AMBIG ambiguous across drives).
+        st_b = State().put(
+            Lane(id="lane-b", wait=None, channel="C_B"),
+            Lane(id="lane-b-ambig", wait=None, channel="C_AMBIG"),
+            Ask(id="ask-b", wait=OWNER, words="Beta", source="https://slack.example/archives/C_B/p1", lane="lane-b"),
+        )
+        # Drive P is paused and owns C_P (with one already-heard frame).
+        st_p = State().put(
+            Lane(id="lane-p", wait=None, channel="C_P", paused="holding"),
+            Ask(id="ask-p", wait=OWNER, words="Paused", source="https://slack.example/archives/C_P/p1", lane="lane-p"),
+            intake.Heard(id="heard:fr-p-old", wait=None, kind="owner.said", at=now),
+        )
+        for did, st in (("ask-a", st_a), ("ask-b", st_b), ("ask-p", st_p)):
+            if did == "ask-p":
+                st_u = st.put(replace(st["lane-p"], paused=None))
+                st0.of(did).persist(State(), st_u, {}, full=True)
+                st_bud, _ = st0.of(did).append(st0.load(did), now, "budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True})
+                st0.of(did).persist(st_bud, st_bud.put(replace(st_bud["lane-p"], paused="holding")), {})
+            else:
+                st0.of(did).persist(State(), st, {}, full=True)
+                st0.of(did).append(st0.load(did), now, "budget.configured", spend.BUDGET, spend.DEFAULT | {"scoped": True})
+    finally:
+        st0.db.close()
+
+    def msg_ev(fid: str, ch: str, link: str, text: str, thread_ts: str = "") -> tuple[str, str, dict[str, Any]]:
+        frame: dict[str, Any] = {"id": fid, "kind": "message", "user": "U1", "channel": ch, "link": link, "text": text}
+        if thread_ts:
+            frame["thread_ts"] = thread_ts
+        ev = intake.event_of(frame, "U1")
+        assert ev is not None
+        return ev
+
+    # Phase 1: fault_mailbox unset -> owned channel/thread route once, paused queues once, shared DM & ambiguous drive stored silent (returns False, zero outward Slack/starts).
+    outward: list[tuple[str, str]] = []
+    started: list[tuple[str, str]] = []
+    judged: list[tuple[str, str]] = []
+    watched: list[tuple[str, str, str]] = []
+
+    async def rec_out(_id: str, eff: Effect, _st: State) -> None:
+        outward.append((eff.kind, str(eff.data)))
+
+    async def rec_start(_id: str, eff: Effect, _st: State) -> None:
+        started.append((eff.data["role"], eff.data["lane"]))
+
+    async def rec_judge(_id: str, eff: Effect, _st: State) -> None:
+        judged.append((eff.data["question"], eff.data["about"]))
+
+    base_execs = dict.fromkeys(effects.EXECUTORS, _noop) | {
+        "publish": rec_out,
+        "react": rec_out,
+        "run.start": rec_start,
+        "judge": rec_judge,
+    }
+    st1 = log.DriveLog(db_path)
+    dr1 = Drives(st1, base_execs, now=lambda: now + 10.0, fault_mailbox="")
+    try:
+        for dm in dr1.daemons.values():
+            dm.ready = True
+        dr1.watchers.append(lambda dr_id, _b, _a, ev: watched.append((dr_id, ev.kind, ev.subject)))
+
+        # 1a. Owned channel with TWO lanes of the same drive routes to ask-a ONCE; redelivery produces 0 events & 0 watcher calls.
+        ev_two_lanes = msg_ev("fr-two-lanes", "C_A", "https://slack.example/archives/C_A/p10", "two lanes same drive")
+        assert dr1.route_event(*ev_two_lanes) is True
+        await _settle(dr1)
+        evs_a_1 = st1.of("ask-a").events(after=0)
+        assert len([e for e in evs_a_1 if e.kind == "owner.said"]) == 1
+        assert [e for e in st1.of("ask-b").events(after=0) if e.kind == "owner.said"] == []
+        watched.clear()
+        assert dr1.route_event(*ev_two_lanes) is True
+        await _settle(dr1)
+        assert watched == [] and len(st1.of("ask-a").events(after=0)) == len(evs_a_1)
+
+        # 1b. Owned DM Ask thread, DM Post thread, and owned thread inside ambiguous C_AMBIG all route to ask-a ONCE.
+        for fid, ch, ts, link, txt in (
+            ("fr-dm-ask-th", "D_DM", "1700000000.000100", "https://slack.example/archives/D_DM/p1700000000000101?thread_ts=1700000000.000100", "reply dm ask"),
+            ("fr-dm-post-th", "D_DM", "1700000000.000200", "https://slack.example/archives/D_DM/p1700000000000201?thread_ts=1700000000.000200", "reply dm post"),
+            ("fr-ambig-th", "C_AMBIG", "1700000000.000300", "https://slack.example/archives/C_AMBIG/p1700000000000301?thread_ts=1700000000.000300", "reply ambig thread"),
+        ):
+            ev_th = msg_ev(fid, ch, link, txt, thread_ts=ts)
+            assert dr1.route_event(*ev_th) is True
+            await _settle(dr1)
+            n_after = len(st1.of("ask-a").events(after=0))
+            watched.clear()
+            assert dr1.route_event(*ev_th) is True
+            await _settle(dr1)
+            assert watched == [] and len(st1.of("ask-a").events(after=0)) == n_after
+        assert [e for e in st1.of("ask-b").events(after=0) if e.kind == "owner.said"] == []
+
+        # 1c. Paused drive: already-heard frame skipped, new frame queued once with zero starts/outward Slack.
+        outward.clear()
+        started.clear()
+        judged.clear()
+        assert dr1.route_event(*msg_ev("fr-p-old", "C_P", "https://slack.example/archives/C_P/p9", "old paused")) is True
+        ev_p_new = msg_ev("fr-p-new", "C_P", "https://slack.example/archives/C_P/p10", "new paused")
+        assert dr1.route_event(*ev_p_new) is True and dr1.route_event(*ev_p_new) is True
+        assert [row[3]["frame"] for row in dr1.daemons["ask-p"].log.queued(limit=10)] == ["fr-p-new"]
+        assert outward == [] and started == [] and judged == []
+
+        # 1d. Shared DM (top-level, no owned thread) & ambiguous drive (top-level C_AMBIG): stored silent in unclaimed, zero drive events/replies/reactions/starts/judge.
+        evs_before = {d: len(st1.of(d).events(after=0)) for d in ("ask-a", "ask-b", "ask-p")}
+        watched.clear()
+        ev_shared_dm = msg_ev("fr-shared-dm", "D_DM", "https://slack.example/archives/D_DM/p1700000000000900", "hello shared dm")
+        ev_ambig_top = msg_ev("fr-ambig-top", "C_AMBIG", "https://slack.example/archives/C_AMBIG/p1700000000000901", "ambiguous top")
+        assert dr1.route_event(*ev_shared_dm) is False
+        assert dr1.route_event(*ev_ambig_top) is False
+        await _settle(dr1)
+        assert outward == [] and started == [] and judged == [] and watched == []
+        assert {d: len(st1.of(d).events(after=0)) for d in ("ask-a", "ask-b", "ask-p")} == evs_before
+        assert sorted(st1.db.execute("select frame, sent from unclaimed").fetchall()) == [
+            ("fr-ambig-top", 0),
+            ("fr-shared-dm", 0),
+        ]
+    finally:
+        await _stop_drives(dr1)
+
+    # Phase 2: restart with fault_mailbox configured -> internal operator.tell delivers unclaimed frames once, ZERO outward Slack/starts.
+    fault_tells: list[dict[str, Any]] = []
+
+    async def rec_tell(_id: str, eff: Effect, _st: State) -> None:
+        fault_tells.append(dict(eff.data))
+
+    outward.clear()
+    started.clear()
+    judged.clear()
+    st2 = log.DriveLog(db_path)
+    dr2 = Drives(st2, base_execs | {"operator.tell": rec_tell}, now=lambda: now + 20.0, fault_mailbox="ops@ccu-faults")
+    try:
+        for dm in dr2.daemons.values():
+            dm.ready = True
+        dr2.resume()
+        await _settle(dr2)
+        # Redelivering shared DM & ambiguous top-level now returns True (internal fault handling) with zero outward Slack/starts.
+        assert dr2.route_event(*ev_shared_dm) is True
+        assert dr2.route_event(*ev_ambig_top) is True
+        await _settle(dr2)
+        assert sorted(t["frame"] for t in fault_tells) == ["fr-ambig-top", "fr-shared-dm"]
+        assert all(t["operator"] == "ops@ccu-faults" for t in fault_tells)
+        assert sorted(st2.db.execute("select frame, sent from unclaimed").fetchall()) == [
+            ("fr-ambig-top", 1),
+            ("fr-shared-dm", 1),
+        ]
+        assert outward == [] and started == [] and judged == []
+    finally:
+        await _stop_drives(dr2)
