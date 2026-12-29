@@ -791,6 +791,12 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     monkeypatch.setattr(run, "HOME", tmp_path)
 
     sent: dict[str, Any] = {}
+    entries: list[run.WatchEntry] = []
+
+    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
+        entry = run.WatchEntry(stream, pid, off)
+        entries.append(entry)
+        return entry
 
     async def fake_claim(step: str, **kw: Any) -> dict[str, Any]:
         return {"type": "ccu.start", **kw, "host": "bx_1", "workspace": "w-1", "step": step}
@@ -804,8 +810,19 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
             sent["prep"] = json.loads(stdin)
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            sent["fifo"] = stdin
+            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
+            entry = entries[-1]
+            with entry.stream.open("ab") as out:
+                for ln in raw.decode().splitlines():
+                    req = json.loads(ln)
+                    sent.setdefault("fifo", []).append(req)
+                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
+                    out.write((json.dumps(resp) + "\n").encode())
+            entry.changed.set()
             return b""
+        if "git" in argv and "rev-parse" in argv:
+            sha = argv[-1].removesuffix("^{commit}")
+            return f"{sha}\n{sha}\n".encode()
         if argv[1:3] == ("step", "--detach"):
             sent["detach"] = list(argv)
             return json.dumps({"pid": "42"}).encode()
@@ -819,6 +836,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
+    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
     log = Log(tmp_path / "log.db")
     state, _ = replay(
         log,
@@ -835,7 +853,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     assert kind == "run.started"
     assert sent["prep"]["rules"].endswith("\n\nRepo rule.\n\nProject rule from git.")
     assert "--append-system-prompt" in sent["detach"] and "-p" not in sent["detach"]
-    lines = [json.loads(ln) for ln in sent["fifo"].decode().splitlines()]
+    lines = sent["fifo"]
     assert [ln["type"] for ln in lines] == ["get_state", "prompt"] and lines[1]["message"].startswith("{")
 
 

@@ -4512,9 +4512,29 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
+    entries: list[run.WatchEntry] = []
+
+    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
+        entry = run.WatchEntry(stream, pid, off)
+        entries.append(entry)
+        return entry
+
     async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+        if argv[1:3] == ("step", "--stdin") and "sh" in argv:
+            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
+            entry = entries[-1]
+            with entry.stream.open("ab") as out:
+                for ln in raw.decode().splitlines():
+                    req = json.loads(ln)
+                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
+                    out.write((json.dumps(resp) + "\n").encode())
+            entry.changed.set()
+            return b""
+        if "git" in argv and "rev-parse" in argv:
+            sha = argv[-1].removesuffix("^{commit}")
+            return f"{sha}\n{sha}\n".encode()
         if argv[1:3] == ("step", "--detach"):
             launched.append(list(argv))
             return json.dumps({"pid": "42"}).encode()
@@ -4529,6 +4549,7 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
+    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
 
     eff0 = story("run.ended", live_run(story.state, w), outcome="ok", result="v0")
     st0 = next(e for e in eff0 if e.kind == "run.start" and e.data["about"] == rev)
@@ -8394,8 +8415,13 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
     monkeypatch.setattr(run, "pi_secrets", fake_pi_secrets)
     claims: list[str] = []
     hold_until, hold_iso = [frees_at], [frees_iso]
+    entries: dict[str, run.WatchEntry] = {}
 
-    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
+        entry = entries[host] = run.WatchEntry(stream, pid, off)
+        return entry
+
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if argv[:3] == ("cc-remote", "pool", "claim"):
             claims.append(argv[3])
             if now[0] < hold_until[0]:
@@ -8403,11 +8429,25 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
+        if argv[:3] == ("cc-remote", "step", "--stdin") and "sh" in argv:
+            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
+            entry = entries[argv[3]]
+            with entry.stream.open("ab") as out:
+                for ln in raw.decode().splitlines():
+                    req = json.loads(ln)
+                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
+                    out.write((json.dumps(resp) + "\n").encode())
+            entry.changed.set()
+            return 0, ""
+        if "git" in argv and "rev-parse" in argv:
+            sha = argv[-1].removesuffix("^{commit}")
+            return 0, f"{sha}\n{sha}\n"
         if argv[:3] == ("cc-remote", "step", "--detach"):
             return 0, json.dumps({"pid": "42"})
         return 0, ""
 
     monkeypatch.setattr(run, "spawned", fake_spawned)
+    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
     started_other: list[tuple[str, str]] = []
 
     async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:
