@@ -239,16 +239,14 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
     if raw_kind in ALERT_KINDS:
         argv += ["--ttl", ALERT_TTL]
     argv += ["--to", data.get("to") or op, "--path", "-"]
-    while True:
-        try:
-            code, said = await spawned("cci", "post", *argv, stdin=text, warned=True)
-        except OSError:
-            if raw_kind not in ALERT_KINDS:
-                raise
-            code, said = BUS_DOWN, ""
-        if code != BUS_DOWN:
-            break
-        await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
+    try:
+        while (posted := await spawned("cci", "post", *argv, stdin=text, warned=True))[0] == BUS_DOWN:
+            await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
+    except OSError:
+        if raw_kind not in ALERT_KINDS or "to" in data:
+            raise
+        posted = (1, "")
+    code, said = posted
     if code and raw_kind in ALERT_KINDS and "to" not in data:
         return "alert.refused", post_id, {"category": raw_kind, "fields": alert_fields(raw_kind, data)}
     if code and "to" not in data:

@@ -943,42 +943,36 @@ async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry
 
 
 @pytest.mark.anyio
-async def test_alert_launch_failure_stays_pending_across_reopen_and_delivers_once(
+async def test_alert_launch_failure_records_same_undelivered_alert_without_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
 
-    from cc_unichat import effects, log
+    from cc_unichat import effects, log, web
     from cc_unichat.daemon import Drives
 
     bin_dir = tmp_path / "empty-bin"
     bin_dir.mkdir()
     monkeypatch.setenv("PATH", str(bin_dir))
+    waits: list[float] = []
 
-    waited = asyncio.Event()
-    wait_calls = 0
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
 
-    async def park_wait(_seconds: float) -> None:
-        nonlocal wait_calls
-        wait_calls += 1
-        if wait_calls >= 2:
-            waited.set()
-        await asyncio.Future()
-
-    monkeypatch.setattr(meta, "tell_wait", park_wait)
+    monkeypatch.setattr(meta, "tell_wait", no_wait)
 
     async def noop(*_: Any) -> None:
         return None
 
     execs = dict.fromkeys(effects.EXECUTORS, noop) | {"operator.tell": meta.tell}
-    db_path = tmp_path / "launch.db"
+    db_path = tmp_path / "launch-refused.db"
 
     # Non-alert sends still raise FileNotFoundError when cci cannot launch.
     owner_msg = {"about": "ask-1", "lane": META, "kind": "owner", "mail": "ccu-ask-1", "operator": "operator@ccu-ask-1", "text": "Owner note"}
     with pytest.raises(FileNotFoundError):
         await meta.tell("7.0", Effect("operator.tell", owner_msg), State())
 
-    # 1. With cci missing, problem & fault take transient wait, keep durable outbox rows across restart, no Alert or effect.failed.
+    # 1. With cci missing, problem & fault follow the same refusal branch: durable Alert on drive page, no retry, no effect.failed.
     st1 = log.DriveLog(db_path)
     try:
         dr1 = Drives(st1, execs, now=lambda: 300.0, fault_mailbox="triage@ops")
@@ -987,63 +981,37 @@ async def test_alert_launch_failure_stays_pending_across_reopen_and_delivers_onc
         da.submit("problem", "problem", {"words": "SECRET_LAUNCH_996", "run": "run-8"})
         da.submit("tool.refused", "x", {"signature": "tool:SECRET_LAUNCH_997"})
         da.submit("tool.refused", "x", {"signature": "tool:SECRET_LAUNCH_997"})
-        await asyncio.wait_for(waited.wait(), 5.0)
-        pending_ids = [oid for oid, _ in st1.pending("drive-a", "operator.tell")]
-        assert len(pending_ids) == 2
-        assert not any(e.kind in ("effect.failed", "alert.refused") for e in st1.of("drive-a").events(after=0))
-        assert list(da.state.of(meta.Alert)) == []
-        for t in list(da.running):
-            t.cancel()
-        await asyncio.gather(*list(da.running), return_exceptions=True)
-        if da.timer is not None:
-            da.timer.cancel()
+        while tasks := [t for d in dr1.daemons.values() for t in list(d.running)]:
+            await asyncio.gather(*tasks)
+        assert waits == []
+        assert st1.pending("drive-a", "operator.tell") == []
+        assert not any(e.kind == "effect.failed" for e in st1.of("drive-a").events(after=0))
+        det1 = web._load_drive_detail(st1.of("drive-a"), "drive-a", 305.0, include_history=False)
+        assert {al["category"] for al in det1["alerts"]} == {"problem", "fault"}
+        raw1 = json.dumps(det1)
+        assert "SECRET_LAUNCH_996" not in raw1 and "SECRET_LAUNCH_997" not in raw1
     finally:
+        for d in dr1.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
         st1.db.close()
 
-    # 2. Restore cci and reopen: both alerts deliver once with stable drive-scoped IDs and no raw content.
-    stored_log, fake_cci = tmp_path / "recovered.jsonl", bin_dir / "cci"
-    fake_cci.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"p = pathlib.Path({str(stored_log)!r})\n"
-        "args, body = sys.argv[1:], sys.stdin.read()\n"
-        "flag = lambda k: args[args.index(k) + 1] if k in args else None\n"
-        "rec = {'kind': flag('--kind'), 'id': flag('--id'), 'ttl': flag('--ttl'), 'to': flag('--to'), 'body': body}\n"
-        "with p.open('a') as f: f.write(json.dumps(rec) + '\\n')\n"
-        "print('#1')\n"
-    )
+    # 2. Restore a working cci and reopen: zero resends, both undelivered alerts remain on drive-a.
+    calls_log, fake_cci = tmp_path / "calls.log", bin_dir / "cci"
+    fake_cci.write_text(f"#!{sys.executable}\nimport pathlib, sys\npathlib.Path({str(calls_log)!r}).write_text('CALLED')\n")
     fake_cci.chmod(0o755)
-
     st2 = log.DriveLog(db_path)
     try:
         dr2 = Drives(st2, execs, now=lambda: 310.0, fault_mailbox="triage@ops")
         dr2.resume()
         while tasks := [t for d in dr2.daemons.values() for t in list(d.running)]:
             await asyncio.gather(*tasks)
-        assert st2.pending("drive-a", "operator.tell") == []
-        assert list(dr2.daemons["drive-a"].state.of(meta.Alert)) == []
+        assert not calls_log.exists()
+        det2 = web._load_drive_detail(st2.of("drive-a"), "drive-a", 315.0, include_history=False)
+        assert {al["category"] for al in det2["alerts"]} == {"problem", "fault"}
     finally:
         for d in dr2.daemons.values():
             if d.timer is not None:
                 d.timer.cancel()
         st2.db.close()
-
-    # 3. Second reopen sends nothing again.
-    st3 = log.DriveLog(db_path)
-    try:
-        dr3 = Drives(st3, execs, now=lambda: 320.0, fault_mailbox="triage@ops")
-        dr3.resume()
-        while tasks := [t for d in dr3.daemons.values() for t in list(d.running)]:
-            await asyncio.gather(*tasks)
-    finally:
-        for d in dr3.daemons.values():
-            if d.timer is not None:
-                d.timer.cancel()
-        st3.db.close()
-
-    delivered = [json.loads(ln) for ln in stored_log.read_text().splitlines()]
-    assert [r["id"] for r in delivered] == [f"ccu-drive-a-{oid}" for oid in pending_ids]
-    assert all(r["kind"] == "report" and r["ttl"] == "336h" and r["to"] == "triage@ops" for r in delivered)
-    raw = json.dumps(delivered)
-    assert "SECRET_LAUNCH_996" not in raw and "SECRET_LAUNCH_997" not in raw
 
