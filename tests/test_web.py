@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 import weakref
@@ -2366,4 +2367,195 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
         assert [(d["id"], d["waiting"]) for d in rows] == [("drive-2", 2), ("drive-1", 1)]
     finally:
         server.close()
+        cleanup_drives(store, drives)
+
+
+@pytest.mark.anyio
+async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisions_and_approvals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_t = [1_700_010_000.0]
+    store, drives, da = make_drives(tmp_path, drive="drive-1", now=lambda: now_t[0])
+    db = drives.open("drive-2")
+    da.ready = db.ready = True
+
+    da.submit("owner.said", "web/d1", {"text": "Alpha drive"})
+    a1 = f"ask-{da.state.seq}"
+    da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+
+    dec_ids: list[str] = []
+    for i in range(3):
+        now_t[0] += 10.0
+        da.submit("decide", a1, {"doc": QUESTION | {"title": f"Choice {i}?"}})
+        did = f"dec-{da.state.seq}"
+        dec_ids.append(did)
+        da.submit("post.published", f"post-{did.removeprefix('dec-')}", {"ref": f"C1/{i}.0", "drawn": f"d{i}"})
+        pg = pages.Page(
+            id=f"page-{did}",
+            wait=None,
+            about=did,
+            lane="lane-1",
+            title=f"Page {i}",
+            at=now_t[0],
+            blocks=({"kind": "text", "text": f"Body {i} with {{https://docs.example/p-{i}|Link {i}}}."},),
+            head={"summary": f"Summary {i}", "glance": {"status": "Ready", "next": f"Pick {i}"}},
+        )
+        st_next = da.state.put(pg)
+        store.of("drive-1").persist(da.state, st_next, {})
+        da.state = st_next
+
+    stats: dict[str, Any] = {"detail": 0, "history": 0, "pages": []}
+    real_detail_at, real_page, real_page_bytes = web._load_drive_detail_at, web._load_page, web._page_content_bytes
+
+    def counted_detail_at(*args: Any, **kwargs: Any) -> Any:
+        stats["detail"] += 1
+        return real_detail_at(*args, **kwargs)
+
+    def counted_history(*args: Any, **kwargs: Any) -> Any:
+        stats["history"] += 1
+        return real_page(*args, **kwargs)
+
+    def counted_page_bytes(*args: Any, **kwargs: Any) -> Any:
+        stats["pages"].append(args[1].id)
+        return real_page_bytes(*args, **kwargs)
+
+    monkeypatch.setattr(web, "_load_drive_detail_at", counted_detail_at)
+    monkeypatch.setattr(web, "_load_page", counted_history)
+    monkeypatch.setattr(web, "_page_content_bytes", counted_page_bytes)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+
+    channel = web.Web(drives)
+    [origin] = await channel.listen(0)
+    port = int(origin.rstrip("/").rsplit(":", 1)[1])
+
+    async def raw_get(path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await r.read()
+        w.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        hdrs = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:] if ln)}
+        return int(lines[0].split(" ", 2)[1]), hdrs, body
+
+    async def open_sse(path: str, last_id: str | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict[str, Any]]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        hdr = f"Last-Event-ID: {last_id}\r\n" if last_id else ""
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        await w.drain()
+        first = await asyncio.wait_for(frames(r), 5.0)
+        return r, w, first
+
+    writers: list[asyncio.StreamWriter] = []
+    try:
+        # 1. Deferred history + unopened pages on first open; unreachable query/pages defer modes ignored.
+        c_det, _, b_det = await raw_get("/api/drives/drive-1", {"X-CCU-Defer": "history"})
+        assert c_det == 200 and stats["detail"] == 1 and stats["history"] == 0
+        det = json.loads(b_det)
+        assert det["history"] == [] and isinstance(det["history_more"], int)
+        assert det["decisions"][0]["page_content_url"] and "page_deferred" not in det["decisions"][0]
+        assert all(d.get("page_deferred") is True and d["page_content_url"] is None for d in det["decisions"][1:])
+        assert stats["pages"] == [f"page-{dec_ids[0]}"]
+
+        c_q, _, b_q = await raw_get("/api/drives/drive-1?defer=history,pages", {"X-CCU-Defer": "pages"})
+        det_q = json.loads(b_q)
+        assert c_q == 200 and len(det_q["history"]) > 0 and det_q["decisions"][0]["page_content_url"]
+        assert (await raw_get("/stream?drive=drive-1&mode=invalid"))[0] == 400
+        assert (await raw_get("/stream?drive=drive-1&mode=notify&since=bad"))[0] == 400
+
+        # On-demand deferred page + immutable SHA + mutation invalidates old SHA + cross-drive 404.
+        c_def, h_def, b_def = await raw_get(f"/api/drives/drive-1/pages/page-{dec_ids[1]}")
+        assert c_def == 200 and h_def["cache-control"] == "no-store"
+        def_j = json.loads(b_def)
+        imm_url = def_j["page_content_url"]
+        c_imm, h_imm, b_imm = await raw_get(imm_url)
+        assert c_imm == 200 and h_imm["cache-control"] == "private, max-age=31536000, immutable"
+        assert hashlib.sha256(b_imm).hexdigest() == imm_url.rsplit("/", 1)[1]
+        assert (await raw_get(f"/api/drives/drive-2/pages/page-{dec_ids[1]}"))[0] == 404
+        mut_st = da.state.put(replace(da.state[f"page-{dec_ids[1]}"], blocks=({"kind": "text", "text": "Mutated body 1."},)))
+        store.of("drive-1").persist(da.state, mut_st, {})
+        da.state = mut_st
+        assert (await raw_get(imm_url))[0] == 404
+
+        # 2. Seed asking runs for both a decision and an approval; verify run.alive delivery on notify + full streams.
+        run_dec = Run(id="run-dec-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
+        run_app = Run(id="run-app-1", wait=Wait(deadline=now_t[0] + 60.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+        dec_target = replace(da.state[dec_ids[2]], run="run-dec-1")
+        app_id = f"acme/synth#7@{H1[:7]}"
+        ch_sub = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=H1, active=now_t[0], read=H1, title="Synthetic PR", verdict="green", approval=app_id)
+        ap_sub = Approval(id=app_id, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-1", doc={"blocks": [{"kind": "options", "options": [{"label": "Approve"}]}]})
+        st_seeded = da.state.put(run_dec, run_app, dec_target, ch_sub, ap_sub)
+        store.of("drive-1").persist(da.state, st_seeded, {})
+        da.state = st_seeded
+
+        pos0 = da.state.seq
+        nr, nw, n0 = await open_sse(f"/stream?drive=drive-1&mode=notify&since={pos0}")
+        fr, fw, f0 = await open_sse("/stream?drive=drive-1")
+        writers.extend((nw, fw))
+        assert n0 == {"seq": pos0, "changed": False} and "view" in f0
+
+        # Answer decision -> queued in run-dec-1.inbox after unrelated seq 999; receipt is Saved, not Delivered.
+        now_t[0] += 5.0
+        da.submit("decision.answered", dec_ids[2], {"answer": "Yes", "source": "web"})
+        dec_ans_seq = da.state.seq
+        assert web.delivered_at(da.state, da.state[dec_ids[2]]) is None
+        assert (await asyncio.wait_for(frames(nr), 2.0))["changed"] is True
+        await asyncio.wait_for(frames(fr), 2.0)
+
+        # Plain heartbeat, out-of-order consumed, and non-answer consumed MUST NOT wake notify stream or mark Delivered.
+        now_t[0] += 1.0
+        da.submit("run.alive", "run-dec-1", {"progress": "thinking"})
+        da.submit("run.alive", "run-dec-1", {"consumed": [dec_ans_seq]})
+        da.submit("run.alive", "run-dec-1", {"consumed": [999]})
+        assert web.delivered_at(da.state, da.state[dec_ids[2]]) is None
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(nr), 0.25)
+
+        # Consuming dec_ans_seq via run.alive ALONE wakes notify stream and flips Saved -> Delivered.
+        now_t[0] += 1.0
+        da.submit("run.alive", "run-dec-1", {"consumed": [dec_ans_seq]})
+        assert web.delivered_at(da.state, da.state[dec_ids[2]]) is not None
+        n_dec_deliv = await asyncio.wait_for(frames(nr), 2.0)
+        assert n_dec_deliv == {"seq": da.state.seq, "changed": True}
+        f_dec_deliv = await asyncio.wait_for(frames(fr), 2.0)
+        assert f_dec_deliv["view"]["past_decisions"][dec_ids[2]]["delivered_at"] > 0
+        det_after_dec = json.loads((await raw_get("/api/drives/drive-1", {"X-CCU-Defer": "history"}))[2])
+        assert next(p for p in det_after_dec["past_decisions"] if p["id"] == dec_ids[2])["delivered_at"] > 0
+
+        # Approval answered -> plain run.alive stays silent -> run.alive consuming app_ans_seq wakes BOTH notify and full streams.
+        now_t[0] += 5.0
+        da.submit("decision.answered", app_id, {"answer": "Approve", "source": "web", "head": H1, "lane": "lane-1"})
+        app_ans_seq = da.state.seq
+        assert web.delivered_at(da.state, da.state[app_id]) is None
+        assert (await asyncio.wait_for(frames(nr), 2.0))["changed"] is True
+        await asyncio.wait_for(frames(fr), 2.0)
+
+        now_t[0] += 1.0
+        da.submit("run.alive", "run-app-1", {"progress": "waiting"})
+        assert web.delivered_at(da.state, da.state[app_id]) is None
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(nr), 0.25)
+
+        seq_before_app_consume = da.state.seq
+        now_t[0] += 1.0
+        da.submit("run.alive", "run-app-1", {"consumed": [app_ans_seq]})
+        assert web.delivered_at(da.state, da.state[app_id]) is not None
+        n_app_deliv = await asyncio.wait_for(frames(nr), 2.0)
+        assert n_app_deliv == {"seq": da.state.seq, "changed": True}
+        f_app_deliv = await asyncio.wait_for(frames(fr), 2.0)
+        assert f_app_deliv["view"]["approval_delivery"][app_id]["delivered_at"] > 0
+
+        # Reconnect Last-Event-ID proof (0 detail builds): stale seq -> changed True; current seq -> changed False.
+        stats["detail"] = 0
+        _, rw1, r_stale = await open_sse(f"/stream?drive=drive-1&mode=notify&since={pos0}", last_id=str(seq_before_app_consume))
+        _, rw2, r_same = await open_sse(f"/stream?drive=drive-1&mode=notify&since={pos0}", last_id=str(da.state.seq))
+        writers.extend((rw1, rw2))
+        assert r_stale == {"seq": da.state.seq, "changed": True}
+        assert r_same == {"seq": da.state.seq, "changed": False}
+        assert stats["detail"] == 0
+    finally:
+        for w in writers:
+            w.close()
+        await channel.close()
         cleanup_drives(store, drives)

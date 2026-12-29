@@ -958,11 +958,6 @@ def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[
         return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert)
 
 
-def _parse_defer(qs: Mapping[str, list[str]], header: str = "") -> frozenset[str]:
-    raw = [header, *qs.get("defer", ())]
-    return frozenset(tok for part in raw for item in part.split(",") if (tok := item.strip().lower()) in ("history", "pages"))
-
-
 def _existing_page_ids(ro: Log, pids: Sequence[str]) -> set[str]:
     if not pids:
         return set()
@@ -994,8 +989,6 @@ def _load_drive_detail_at(
     inert: bool = False,
     after: int = 0,
     include_history: bool = True,
-    check_history: bool = False,
-    defer_pages: str = "unopened",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     subs: dict[str, Subject] = {}
     subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget"))
@@ -1017,13 +1010,8 @@ def _load_drive_detail_at(
         ),
         key=lambda d: (seq(d.id), d.id),
     )
-    if defer_pages == "all":
-        eager_ids: set[str] = set()
-    elif defer_pages == "unopened":
-        primary = _primary_decision_id(open_decs, posts)
-        eager_ids = {f"page-{primary}"} if primary else set()
-    else:
-        eager_ids = {f"page-{d.id}" for d in open_decs}
+    primary = _primary_decision_id(open_decs, posts)
+    eager_ids = {f"page-{primary}"} if primary else set()
     deferred_pages = _existing_page_ids(ro, [f"page-{d.id}" for d in open_decs if f"page-{d.id}" not in eager_ids])
     title_pids = [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]
     pids = [*eager_ids, *(p for p in title_pids if p not in eager_ids)]
@@ -1040,11 +1028,9 @@ def _load_drive_detail_at(
     q_recs = _load_questions(ro, subs)
     if include_history:
         hist = _load_page(ro, seq_n, after=after)
-    elif check_history:
+    else:
         has_hist = seq_n > 0 and bool(ro.page(MOMENTS, 0, seq_n + 1, 1))
         hist = {"history": [], "more": seq_n + 1 if has_hist else None}
-    else:
-        hist = {"history": [], "more": None}
     detail = drive_detail(
         drive_id,
         ro.state(subs, seq_n),
@@ -1060,26 +1046,10 @@ def _load_drive_detail_at(
 
 
 def _load_drive_detail(
-    ro: Log,
-    drive_id: str,
-    at: float,
-    *,
-    inert: bool = False,
-    include_history: bool = True,
-    check_history: bool = False,
-    defer_pages: str = "unopened",
+    ro: Log, drive_id: str, at: float, *, inert: bool = False, include_history: bool = True
 ) -> dict[str, Any]:
     with ro.snapshot() as seq_n:
-        return _load_drive_detail_at(
-            ro,
-            seq_n,
-            drive_id,
-            at,
-            inert=inert,
-            include_history=include_history,
-            check_history=check_history,
-            defer_pages=defer_pages,
-        )[0]
+        return _load_drive_detail_at(ro, seq_n, drive_id, at, inert=inert, include_history=include_history)[0]
 
 
 def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] | None = None) -> dict[str, Any]:
@@ -1371,6 +1341,23 @@ class Web:
         for ev in list(self._tx_waiters.get(drive, ())):
             ev.set()
 
+    @staticmethod
+    def _run_alive_delivered(before: State, after: State, subject: str) -> bool:
+        b, a = before.subjects.get(subject), after.subjects.get(subject)
+        if not (isinstance(b, Run) and isinstance(a, Run) and a.read > b.read):
+            return False
+        newly = set(a.inbox[b.read : a.read])
+        return any(
+            not d.open
+            and d.answer is not None
+            and d.run == a.id
+            and d.answer_seq in newly
+            and not isinstance(d, PastQueue)
+            and delivered_at(after, d) is not None
+            and delivered_at(before, d) is None
+            for d in after.of(Decision)
+        )
+
     def changed(self, before: State, after: State, event: Event, drive: str) -> None:
         if self._tx_waiters.get(drive):
             if (loop := self._loop) is not None and loop.is_running():
@@ -1382,7 +1369,7 @@ class Web:
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         said = [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
-        notify_dirty = event.kind not in ("run.alive", "reacted")
+        notify_dirty = self._run_alive_delivered(before, after, event.subject) if event.kind == "run.alive" else event.kind != "reacted"
         if (loop := self._loop) is not None and loop.is_running():
             loop.call_soon_threadsafe(self._record, said, drive, event.seq, notify_dirty)
         else:
@@ -1719,16 +1706,8 @@ class Web:
             elif sub == "spend":
                 out = _load_drive_spend(ro, self.daemon.now())
             else:
-                defer = _parse_defer(qs, defer_hdr)
-                out = _load_drive_detail(
-                    ro,
-                    drive_id,
-                    self.daemon.now(),
-                    inert=ro_store.inert(drive_id),
-                    include_history="history" not in defer,
-                    check_history="history" in defer,
-                    defer_pages="all" if "pages" in defer else "unopened",
-                )
+                defer_history = any(t.strip().lower() == "history" for t in defer_hdr.split(","))
+                out = _load_drive_detail(ro, drive_id, self.daemon.now(), inert=ro_store.inert(drive_id), include_history=not defer_history)
         return _json(200, out, accept=accept, redact=True)
 
     def page_html_api(self, path: str, qdrive: str | None, accept: str = "", *, as_json: bool = False) -> bytes:
