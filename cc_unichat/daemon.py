@@ -1224,10 +1224,21 @@ class Drives:
             return
 
         async def drain_deliveries() -> None:
+            from .webhook import deliveries
+
             loop = asyncio.get_running_loop()
-            while self.store.fan_out_delivery(list(self.daemons)):
-                for dr, dm in self.daemons.items():
-                    if dm.ready and not self.store.paused(dr):
+            while (row := self.store.db.execute("select repo, data from deliveries order by id limit 1").fetchone()) is not None:
+                data = json.loads(row[1])
+                fields, commit = {k: v for k, v in data.items() if k != "commit"}, data.get("commit")
+                targets = [
+                    dr
+                    for dr, dm in self.daemons.items()
+                    if not dm.ready or self.store.paused(dr) or deliveries(dm.state, row[0], fields, commit, isolated=True)
+                ]
+                if not self.store.fan_out_delivery(targets):
+                    break
+                for dr in targets:
+                    if (dm := self.daemons.get(dr)) is not None and dm.ready and not self.store.paused(dr):
                         dm.wake_inbox()
                 loop.call_soon((fut := loop.create_future()).set_result, None)
                 await fut
