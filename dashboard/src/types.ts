@@ -92,14 +92,14 @@ export function readCcuToken(): string {
 export async function fetchJson<T = unknown>(
   url: string,
   options?: { method?: string; body?: string; signal?: AbortSignal; headers?: Record<string, string> },
-): Promise<{ status: number; ok: boolean; data: T | null }> {
+): Promise<{ status: number; ok: boolean; data: T | null; headers?: Headers }> {
   const res = await fetch(url, {
     cache: "no-store", credentials: "same-origin", ...options,
     headers: { Accept: "application/json", ...(options?.headers ?? {}) },
   });
   let data: T | null = null;
   try { data = (await res.json()) as T; } catch { data = null; }
-  return { status: res.status, ok: res.ok, data };
+  return { status: res.status, ok: res.ok, data, headers: res.headers };
 }
 
 export function createRequestId(): string {

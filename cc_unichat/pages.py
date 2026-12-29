@@ -15,6 +15,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
@@ -399,9 +400,10 @@ def check(raw: Mapping[str, Any]) -> None:
     decision_numbers(raw)
 
 
-def url(id: str) -> str:
+def url(id: str, drive: str | None = None) -> str:
     base = tomllib.loads(c.read_text()).get("web", {}).get("url") if (c := HOME / "config.toml").exists() else None
-    return f"{base or DASHBOARD}#/page/{id}"
+    root = base or DASHBOARD
+    return f"{root}#/drives/{quote(drive, safe='')}/pages/{quote(id, safe='')}" if drive else f"{root}#/page/{id}"
 
 
 def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:

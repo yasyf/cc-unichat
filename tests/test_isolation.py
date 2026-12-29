@@ -6410,6 +6410,25 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         assert c_sa == 200 and b"Alpha shared body." in b_sa and b"Beta shared body." not in b_sa
         assert c_sb == 200 and b"Beta shared body." in b_sb and b"Alpha shared body." not in b_sb
         assert c_su == 404 and b"ccu-page" not in b_su
+
+        # Slack page links carry actual stored drive; unscoped JSON resolves unique stored drive only (never defaults/guesses/withdrawn).
+        from cc_unichat import hosts as _hosts, slack as _slack
+
+        tok_drv = _hosts.DRIVE.set("drive:a")
+        try:
+            assert _slack.resolved("page-linked", da.state).endswith("#/drives/drive%3Aa/pages/page-linked")
+            assert pages.url("page-linked", "drive:a").endswith("#/drives/drive%3Aa/pages/page-linked")
+        finally:
+            _hosts.DRIVE.reset(tok_drv)
+        c_ul, h_ul, b_ul = await http_get_full(port, "/api/pages/page-linked?format=json")
+        assert c_ul == 200 and h_ul.get("x-ccu-drive") == "drive%3Aa" and json.loads(b_ul)["id"] == "page-linked"
+        for bad_unscoped in (
+            "/api/pages/page-shared?format=json",
+            "/api/pages/page-dec-withdrawn?format=json",
+            "/api/pages/page-missing-999?format=json",
+        ):
+            c_bu, _, b_bu = await http_get_full(port, bad_unscoped)
+            assert c_bu == 404 and b"Must not serve" not in b_bu and b"shared body" not in b_bu
         for bad in ("topsecret123", "deadbeef0123456789", "secretbearer999", "ghp_1234567890abcdef", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-shell-secret", "Foreign secret body", "</script><script>", "</ScRiPt>", "<!-- comment -->"):
             assert bad not in html_text, bad
         assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html_text

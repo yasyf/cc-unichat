@@ -579,9 +579,10 @@ export interface LinkedPageViewProps {
 export function LinkedPageView({
   driveId, driveName = null, pageId, page, loading = false, errorStatus = null, error = null, onRetry,
 }: LinkedPageViewProps) {
-  const backLabel = nonEmptyText(driveName) ? `← Back to ${nonEmptyText(driveName)}` : "← Back to drive";
+  const backLabel = nonEmptyText(driveName) ? `← Back to ${nonEmptyText(driveName)}` : driveId ? "← Back to drive" : "← Back to drives";
+  const backHref = driveId ? `#/drives/${encodeURIComponent(driveId)}` : "#/";
   const backLink = (
-    <a className="linked-page-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]" href={`#/drives/${encodeURIComponent(driveId)}`}>
+    <a className="linked-page-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]" href={backHref}>
       {backLabel}
     </a>
   );

@@ -12,11 +12,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import changes, intake, pages, picture, prcard, reduce
+from . import changes, hosts, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Decision, Effect, Event, Post, State, ref_changes
-from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, undo_until
+from .reduce import AFTER, Result, active_card, drive_of, lane_of, on, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
@@ -136,7 +136,7 @@ class Slack:
         named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
         ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != post.about)
         waiting = {t: (state[t].doc.get("title", ""), o) for t, o in ws if o}
-        pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
+        pgs = ((id, _page_url(id, state)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
         page, ask = next(pgs, None), owning(state, paged or post.about)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         view = replace(view, status=not post.folded and (ask is None or ask.open))
@@ -308,6 +308,14 @@ def trail(target: str, state: State, seen: frozenset[str] = frozenset()) -> list
     return [] if target in seen else [*(x for n in nxt for x in trail(n, state, seen | {target})), target]
 
 
+def _page_url(page_id: str, state: State) -> str:
+    drive = hosts.DRIVE.get() or None
+    if not drive and isinstance(pg := state.subjects.get(page_id), pages.Page):
+        if (drv := drive_of(state.subjects, pg.about) or drive_of(state.subjects, pg.lane)) is not None:
+            drive = drv.id
+    return pages.url(page_id, drive)
+
+
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
         case Decision() as dec:
@@ -315,7 +323,7 @@ def resolved(target: str, state: State) -> str:
         case Post(ref=str(ref), gone=False):
             return ref
         case pages.Page(id=id):
-            return pages.url(id)
+            return _page_url(id, state)
     return ""
 
 

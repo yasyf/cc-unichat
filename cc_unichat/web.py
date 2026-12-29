@@ -1922,7 +1922,7 @@ class Web:
             if pg_bytes is None:
                 return _json(404, {"error": "not_found"})
             if as_json:
-                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF)
+                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers={**NOSNIFF, "X-CCU-Drive": quote(drive_id, safe="")})
             if (shell := _render_page_shell(pg_bytes[0])) is None:
                 return _json(404, {"error": "not_found"})
             body, hdrs = shell

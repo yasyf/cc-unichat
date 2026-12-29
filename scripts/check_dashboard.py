@@ -5594,7 +5594,7 @@ class _ScopedLiveHarness:
         from cc_unichat import log as ccu_log, pages as ccu_pages, web as ccu_web
         from cc_unichat.changes import APPROVE, Approval, Change
         from cc_unichat.daemon import Drives
-        from cc_unichat.model import OWNER, Effect, Run, State, Wait
+        from cc_unichat.model import OWNER, Decision, Effect, Post, Run, State, Wait
 
         self._asyncio, self._web, self._replace = asyncio, ccu_web, dc_replace
         self.root, self.now_t = root, [1_700_010_000.0]
@@ -5662,6 +5662,9 @@ class _ScopedLiveHarness:
             if with_receipts:
                 wall_now = time.time()
                 linked_pg = ccu_pages.Page(id="page-linked", wait=None, about=a1, lane="lane-1", title="Linked brief", at=self.now_t[0], blocks=({"kind": "text", "text": "Same-drive linked brief."},))
+                wd_dec = Decision(id="dec-withdrawn", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn?"})
+                wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=self.now_t[0], returned=("withdrawn",))
+                wd_pg = ccu_pages.Page(id="page-withdrawn", wait=None, about="dec-withdrawn", lane="lane-1", post="post-wd", title="Withdrawn page", at=self.now_t[0], blocks=({"kind": "text", "text": "WITHDRAWN_SECRET_BODY"},))
                 r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
                 r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
                 r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
@@ -5673,7 +5676,7 @@ class _ScopedLiveHarness:
                 ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
                 ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
                 ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
-                st_r = da.state.put(linked_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
+                st_r = da.state.put(linked_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
             db.submit("owner.said", "web/d2", {"text": "Beta drive"})
@@ -6097,6 +6100,62 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                         ro_page.screenshot(path=str(screenshots_dir / f"scoped-standalone-page-{label}.png"), full_page=True)
                 finally:
                     ro_ctx.close()
+
+                # 8. Slack page links (894569 / 1793858): real browser clicks new (#/drives/<drive>/pages/<id>) and already-sent (#/page/<id>) links.
+                sl_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    launcher = sl_ctx.new_page()
+                    launcher.set_content(
+                        f'<a id="new-slack" target="_blank" href="{h.origin}/#/drives/drive-2/pages/page-{h.d2_id}">New Slack link</a>'
+                        f'<a id="old-live" target="_blank" href="{h.origin}/#/page/page-linked">Old live link</a>'
+                        f'<a id="old-absent" target="_blank" href="{h.origin}/#/page/page-missing-999">Old absent link</a>'
+                        f'<a id="old-ambig" target="_blank" href="{h.origin}/#/page/page-{d15}">Old ambiguous link</a>'
+                        f'<a id="old-wd" target="_blank" href="{h.origin}/#/page/page-withdrawn">Old withdrawn link</a>'
+                    )
+                    # 8a. New Slack link carries actual stored drive (duplicate page ID resolves drive-2, never drive-1).
+                    with sl_ctx.expect_page(timeout=10000) as p_new_info:
+                        launcher.locator("#new-slack").click()
+                    p_new = p_new_info.value
+                    try:
+                        p_new_reqs: list[str] = []
+                        p_new.on("request", lambda r: p_new_reqs.append(urlsplit(r.url).path))
+                        _wait_deep_text(p_new, "#linked-page-content", "Second drive page body.", timeout=10000)
+                        assert "Drive 1 colliding dec-3 body." not in _deep_text(p_new.locator("#linked-page-content"))
+                        assert p_new.locator(".linked-page-back-link").get_attribute("href") == "#/drives/drive-2"
+                        assert not any(p.startswith("/api/drives") for p in p_new_reqs), p_new_reqs
+                    finally:
+                        p_new.close()
+                    # 8b. Already-sent #/page/<id> resolves stored drive-1 without loading default drive, canonicalizes hash.
+                    with sl_ctx.expect_page(timeout=10000) as p_old_info:
+                        launcher.locator("#old-live").click()
+                    p_old = p_old_info.value
+                    try:
+                        p_old_reqs: list[str] = []
+                        p_old.on("request", lambda r: p_old_reqs.append(urlsplit(r.url).path))
+                        _wait_deep_text(p_old, "#linked-page-content", "Same-drive linked brief.", timeout=10000)
+                        assert p_old.evaluate("location.hash") == "#/drives/drive-1/pages/page-linked"
+                        assert p_old.locator(".linked-page-back-link").get_attribute("href") == "#/drives/drive-1"
+                        assert not any(p.startswith("/api/drives") for p in p_old_reqs), p_old_reqs
+                    finally:
+                        p_old.close()
+                    # 8c. Already-sent #/page/<id> for absent, ambiguous duplicate, and withdrawn: plain Page not found, no default drive, no leak.
+                    for sel in ("#old-absent", "#old-ambig", "#old-wd"):
+                        with sl_ctx.expect_page(timeout=10000) as p_bad_info:
+                            launcher.locator(sel).click()
+                        p_bad = p_bad_info.value
+                        try:
+                            p_bad_reqs: list[str] = []
+                            p_bad.on("request", lambda r: p_bad_reqs.append(urlsplit(r.url).path))
+                            p_bad.locator("#linked-page-content .state-title", has_text="Page not found").wait_for(state="visible", timeout=10000)
+                            bad_txt = _deep_text(p_bad.locator("#linked-page-content"))
+                            assert "This page could not be found." in bad_txt
+                            for leak in ("WITHDRAWN_SECRET_BODY", "First paragraph of deferred decision", "Drive 2 colliding d15 body."):
+                                assert leak not in bad_txt
+                            assert not any(p.startswith("/api/drives") for p in p_bad_reqs), (sel, p_bad_reqs)
+                        finally:
+                            p_bad.close()
+                finally:
+                    sl_ctx.close()
                 assert not errors and not bad, (errors, bad)
                 ctx.close()
             finally:
