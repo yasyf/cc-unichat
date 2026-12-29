@@ -3890,7 +3890,9 @@ async def test_carry_back_quiet_return_old_startup_proof(
         replace(st_a["ask-10"], mail_cursor=55),
     )
     store.persist("ask-10", store.load("ask-10"), st_a, {})
-    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, drive="ask-10")
+    dm_a = Daemon(
+        store.of("ask-10"), execs, now=lambda: at + 20, replay=lambda lg: lg.replay(), drive="ask-10"
+    )
     steer_res = dm_a.answer(
         {"kind": "steer", "subject": "lane-a", "data": {"text": "quiet return check", "request_id": "steer-req-1"}}
     )
