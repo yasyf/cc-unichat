@@ -2008,6 +2008,8 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert blocks_wrap.locator(".pb-compare-card[data-recommended='true']").count() == 1
         arch_tabs = blocks_wrap.locator(".pb-arch-stories button[role='tab']")
         assert arch_tabs.count() == 2
+        arch_tabs.nth(1).scroll_into_view_if_needed()
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
         arch_tabs.nth(1).click()
         assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
         assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 4
