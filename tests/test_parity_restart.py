@@ -999,7 +999,8 @@ async def test_route_event_owned_channel_two_lanes_owned_thread_paused_shared_dm
         assert dr1.route_event(*msg_ev("fr-p-old", "C_P", "https://slack.example/archives/C_P/p9", "old paused")) is True
         ev_p_new = msg_ev("fr-p-new", "C_P", "https://slack.example/archives/C_P/p10", "new paused")
         assert dr1.route_event(*ev_p_new) is True and dr1.route_event(*ev_p_new) is True
-        assert [row[3]["frame"] for row in dr1.daemons["ask-p"].log.queued(limit=10)] == ["fr-p-new"]
+        assert dr1.daemons["ask-p"].log.queued(limit=10) == []
+        assert [r[0] for r in st1.db.execute("select frame from inbox where drive = 'ask-p' order by id")] == ["fr-p-new"]
         assert outward == [] and started == [] and judged == []
 
         # 1d. Shared DM (top-level, no owned thread) & ambiguous drive (top-level C_AMBIG): stored silent in unclaimed, zero drive events/replies/reactions/starts/judge.

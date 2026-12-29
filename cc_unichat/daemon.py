@@ -751,9 +751,6 @@ class Daemon:
 
     def _apply_row(self, row_id: int, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         if kind != "github.delivery":
-            if isinstance(fid := data.get("frame"), str) and fid and f"heard:{fid}" in self.state.subjects:
-                self.log.replace_queued(row_id)
-                return
             self.submit(kind, subject, data, queued=row_id)
             return
         from .webhook import deliveries
