@@ -2707,10 +2707,14 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 sl.task_counts()
                 sl.past_decisions(web.PAGE)
                 sl.lane_name_asks(("lane-1",))
+                sl.drive_work_rows()
+                prog_start = len(traced)
                 sl.drive_progress()
+                prog_sql = traced[prog_start:]
                 sl.spend_finished(*spend.bounds(clock_at[0], spend.DEFAULT["zone"]))
             finally:
                 ro_store.db.set_trace_callback(None)
+            assert prog_sql and all("from subjects" not in q for q in prog_sql), prog_sql
             plans = " | ".join(
                 r[3]
                 for q in traced
@@ -2723,7 +2727,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 "subjects_ask_source",
                 "subjects_ask_project",
                 "subjects_open",
-                "subjects_task_state",
+                "subjects_task_bucket",
                 "subjects_dec_answered",
                 "subjects_work",
                 "subjects_run_finished",
@@ -2744,3 +2748,175 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
             cleanup_drives(store, drives)
         else:
             store.db.close()
+
+
+def test_fast_detail_aggregates_parity_reopen_and_bounded_work(tmp_path: Path) -> None:
+    import shutil
+    import sqlite3
+
+    db_path, drive, now = tmp_path / "detail-agg.db", "ask-1", 1_700_000_000.0
+    store = DriveLog(db_path)
+
+    def check_parity(path: Path = db_path, *, label: str = "") -> None:
+        ro = DriveLog(path, readonly=True)
+        try:
+            sl, full_state = ro.of(drive), ro.load(drive)
+            with sl.snapshot() as seq_n:
+                hist_full = web._load_page(sl, seq_n)
+                has_hist = seq_n > 0 and bool(sl.page(web.MOMENTS, 0, seq_n + 1, 1))
+                hist_empty = {"history": [], "more": seq_n + 1 if has_hist else None}
+            for inc, hist in ((False, hist_empty), (True, hist_full)):
+                got = web._load_drive_detail(sl, drive, now, include_history=inc)
+                base = web.drive_detail(drive, full_state, now, hist)
+                assert got == base, (label, inc)
+                assert list(got["counts"]) == list(base["counts"]), (label, inc, got["counts"], base["counts"])
+                assert got["progress"] == base["progress"], (label, inc)
+        finally:
+            ro.db.close()
+
+    def step(before: State, after: State) -> State:
+        after = replace(after, seq=before.seq + 1)
+        store.db.execute("begin immediate")
+        with store.db:
+            store.persist(drive, before, after, {})
+        return after
+
+    try:
+        lane = Lane(id="lane-1", wait=OWNER, channel="C1")
+        ask_open = Ask(id="ask-1", wait=OWNER, words="root", source="C1/1.0", lane="lane-1", deliverable="ship")
+        ask_closed = Ask(id="ask-2", wait=None, words="done ask", source="C1/2.0", lane="lane-1")
+        ask_move = Ask(id="ask-3", wait=OWNER, words="target ask", source="C1/3.0", lane="lane-1")
+        t_work = Task(
+            id="task-1",
+            wait=OWNER,
+            ask="ask-1",
+            lane="lane-1",
+            brief="work",
+            needs={"node": "work", "criteria": [{"id": "c1", "text": "chk", "check": "lint"}, {"id": "c2", "text": "rev"}, {"id": "c3", "text": "rev2"}]},
+        )
+        t_fail_open = Task(id="task-2", wait=None, ask="ask-1", lane="lane-1", brief="fail open", outcome="failed")
+        t_done = Task(id="task-3", wait=None, ask="ask-1", lane="lane-1", brief="done", outcome="ok")
+        t_stop = Task(id="task-4", wait=None, ask="ask-1", lane="lane-1", brief="stop", outcome="stopped")
+        t_held = Task(id="task-5", wait=None, ask="ask-1", lane="lane-1", brief="held", outcome="held")
+        t_due = Task(id="task-6", wait=None, ask="ask-1", lane="lane-1", brief="due", outcome="due")
+        t_ck1 = Task(id="task-7", wait=None, ask="ask-1", lane="lane-1", brief="ck1", outcome="ok", needs={"node": "check", "work": "task-1", "check_id": "lint"})
+        t_ck2 = Task(id="task-8", wait=None, ask="ask-1", lane="lane-1", brief="ck2", outcome="ok", needs={"node": "check", "work": "task-1", "check_id": "lint"})
+        t_rev = Task(id="task-9", wait=None, ask="ask-1", lane="lane-1", brief="rev", outcome="failed", needs={"node": "review", "work": "task-1"})
+
+        st = State().put(lane, ask_open, ask_closed, ask_move, t_work, t_fail_open, t_done, t_stop, t_held, t_due, t_ck1, t_ck2, t_rev)
+        st = replace(st, seq=1)
+        store.db.execute("begin immediate")
+        with store.db:
+            store.db.execute("insert into events values(?,?,?,?,?,?)", (1, drive, now, "owner.said", "C1/1.0", json.dumps({"text": "root", "channel": "C1"})))
+            store.persist(drive, State(), st, {}, full=True)
+        check_parity(label="initial")
+
+        # 1) Correction: duplicate check fails -> still proven via t_ck2; review passes -> all 3 proven
+        st = step(st, st.put(replace(st["task-7"], outcome="failed"), replace(st["task-9"], outcome="ok")))
+        check_parity(label="dup-check-and-review-pass")
+
+        # 2) Delete duplicate passing check -> drops back to 2 proven, 1 remaining
+        st = step(st, st.drop("task-8"))
+        check_parity(label="drop-passing-check")
+
+        # 3) Work task correction: edit criteria + move earliest working task to done (reorders buckets!)
+        st = step(st, st.put(replace(st["task-1"], wait=None, outcome="ok", needs={**st["task-1"].needs, "criteria": [{"id": "c1", "text": "chk", "check": "lint"}, {"id": "c2", "text": "rev"}]})))
+        check_parity(label="edit-criteria-and-reorder")
+
+        # 4) Drop work item -> progress becomes None; then undrop -> restored
+        st = step(st, st.put(replace(st["task-1"], needs={**st["task-1"].needs, "dropped": True})))
+        check_parity(label="dropped-work")
+        st = step(st, st.put(replace(st["task-1"], needs={**st["task-1"].needs, "dropped": False})))
+        check_parity(label="undropped-work")
+
+        # 5) Move case-5 failed task from open ask-1 to closed ask-2 (becomes stopped, changes min_rowid order!)
+        st = step(st, st.put(replace(st["task-2"], ask="ask-2")))
+        check_parity(label="move-task-to-closed-ask")
+
+        # 6) Reopen ask-2 -> task-2 flips stopped -> failed; then delete ask-2 -> stays failed
+        st = step(st, st.put(replace(st["ask-2"], wait=OWNER)))
+        check_parity(label="reopen-ask")
+        st = step(st, st.put(replace(st["ask-2"], wait=None)))
+        check_parity(label="close-ask-again")
+        st = step(st, st.drop("ask-2"))
+        check_parity(label="delete-closed-ask")
+
+        # 7) Simultaneous Ask close + Task move/delete + progress work/review ask move
+        st = step(
+            st,
+            st.put(
+                replace(st["ask-3"], wait=None),
+                replace(st["task-2"], ask="ask-3"),
+                replace(st["task-1"], ask="ask-3"),
+                replace(st["task-9"], ask="ask-3"),
+            ).drop("task-5"),
+        )
+        check_parity(label="simultaneous-ask-and-task-and-progress-move")
+
+        # 8) Scale + bounded read/write work: 500 synthetic tasks, 200 failed tasks on ask-bulk
+        ask_bulk = Ask(id="ask-bulk", wait=OWNER, words="bulk", source="C1/99.0", lane="lane-1")
+        bulk_tasks: list[Subject] = [ask_bulk]
+        for i in range(500):
+            tid = f"task-bulk-{i}"
+            if i < 200:
+                bulk_tasks.append(Task(id=tid, wait=None, ask="ask-bulk", lane="lane-1", brief=tid, outcome="failed"))
+            elif i < 350:
+                bulk_tasks.append(Task(id=tid, wait=None, ask="ask-1", lane="lane-1", brief=tid, outcome="ok"))
+            elif i < 450:
+                bulk_tasks.append(Task(id=tid, wait=None, ask="ask-1", lane="lane-1", brief=tid, outcome="stopped"))
+            else:
+                bulk_tasks.append(Task(id=tid, wait=OWNER, ask="ask-1", lane="lane-1", brief=tid))
+        st = step(st, st.put(*bulk_tasks))
+        check_parity(label="bulk-500")
+
+        # Closing ask-bulk flips 200 failed tasks -> stopped in O(1) SQL writes
+        write_sql: list[str] = []
+        store.db.set_trace_callback(write_sql.append)
+        try:
+            st = step(st, st.put(replace(st["ask-bulk"], wait=None)))
+        finally:
+            store.db.set_trace_callback(None)
+        agg_writes = [q for q in write_sql if "task_ask" in q or "task_agg" in q]
+        assert len(agg_writes) <= 6, agg_writes
+        check_parity(label="bulk-ask-close")
+
+        # Bounded read proof on reopened RO store
+        store.db.close()
+        reopened = DriveLog(db_path)
+        reopened.db.execute("pragma wal_checkpoint(truncate)")
+        reopened.db.close()
+        ro = DriveLog(db_path, readonly=True)
+        try:
+            sl = ro.of(drive)
+            c_sql, p_sql = list[str](), list[str]()
+            ro.db.set_trace_callback(c_sql.append)
+            try:
+                sl.task_counts()
+            finally:
+                ro.db.set_trace_callback(None)
+            ro.db.set_trace_callback(p_sql.append)
+            try:
+                sl.drive_progress()
+            finally:
+                ro.db.set_trace_callback(None)
+            assert len(p_sql) == 1 and "task_agg" in p_sql[0] and "subjects" not in p_sql[0], p_sql
+            assert len(c_sql) <= 7 and all("group by" not in q.lower() and "subjects_task_state" not in q for q in c_sql), c_sql
+            plans = " | ".join(r[3] for q in (*c_sql, *p_sql) for r in ro.db.execute(f"explain query plan {q}"))
+            assert "SCAN " not in plans, plans
+            assert "subjects_task_bucket" in plans and "task_ask_min" in plans, plans
+        finally:
+            ro.db.close()
+        check_parity(label="reopened")
+
+        # Old saved store validity + reversible migration on private copy
+        old_copy = tmp_path / "old-copy.db"
+        shutil.copy(db_path, old_copy)
+        with sqlite3.connect(old_copy, isolation_level=None) as raw_db:
+            raw_db.executescript("drop index subjects_task_bucket; drop table task_agg; drop table task_ask; drop table task_progress;")
+        check_parity(old_copy, label="old-store-ro-fallback")
+        migrated = DriveLog(old_copy)
+        assert migrated.of(drive)._task_agg() is not None
+        migrated.db.close()
+        check_parity(old_copy, label="old-store-migrated")
+    finally:
+        store.db.close()
