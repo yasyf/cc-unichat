@@ -967,7 +967,7 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
         )
         for did, st in (("ask-meta-1", meta_st), ("ask-fin", fin_st), ("ask-stop", stop_st), ("ask-paused", paused_st), ("ask-hold", hold_st)):
             st0.of(did).persist(State(), st, {}, full=True)
-            st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT)
+            st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
     finally:
         st0.db.close()
 
