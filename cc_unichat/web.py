@@ -527,6 +527,10 @@ def _page_ref_id(target: str) -> str:
     return raw if raw.startswith("page-") else f"page-{raw}"
 
 
+def _page_href(pid: str, drive_id: str | None) -> str:
+    return f"/api/pages/{pid}?drive={quote(drive_id, safe='')}" if drive_id else f"/api/pages/{pid}"
+
+
 def _board_href(
     target: str,
     state: State,
@@ -539,7 +543,7 @@ def _board_href(
         return target
     pid = _page_ref_id(target)
     if PAGE_REF_RE.fullmatch(pid) and isinstance(p := state.subjects.get(pid), pages.Page) and not pages.withdrawn(state, p, posts):
-        return f"/api/pages/{pid}"
+        return _page_href(pid, drive_id)
     if archived and drive_id and (found := archived.get(target)) is not None and isinstance(found[1], Ruling | Record):
         return f"/api/drives/{quote(drive_id, safe='')}/citations/{quote(target, safe='')}"
     return None
@@ -706,7 +710,7 @@ def _decision_detail(
         "bundle": None,
         "reason": reason,
         "consequences": consequences,
-        "page_url": f"/api/pages/{pg.id}" if pg and split else None,
+        "page_url": _page_href(pg.id, drive_id) if pg and split else None,
         "page_content_url": page_content_url,
         "card_blocks": card_blks,
         "links": _scoped_links(
@@ -1852,7 +1856,7 @@ class Web:
             if loaded is None:
                 return _json(404, {"error": "not_found"})
             page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(page_id, safe='')}/{loaded[1]}"
-            out = json.loads(loaded[0]) | {"page_url": f"/api/pages/{page_id}", "page_content_url": page_content_url}
+            out = json.loads(loaded[0]) | {"page_url": _page_href(page_id, drive_id), "page_content_url": page_content_url}
             return _json(200, out, accept=accept)
         if len(parts) == 4 and parts[1] == "pages":
             drive_id, page_id, sha = unquote(parts[0]), unquote(parts[2]), parts[3]

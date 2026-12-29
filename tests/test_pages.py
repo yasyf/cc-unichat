@@ -1624,7 +1624,7 @@ def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_iden
 
     detail = web.drive_detail("ask-1", story.state, story.at, {"history": [], "more": None})
     by_dec = {d["id"]: d for d in detail["decisions"]}
-    assert by_dec[dec_a]["page_url"] == f"/api/pages/page-{dec_a}"
+    assert by_dec[dec_a]["page_url"] == f"/api/pages/page-{dec_a}?drive=ask-1"
     assert by_dec[dec_b]["page_url"] is None and by_dec[dec_c]["page_url"] is None
 
     story.state = story.state.put(Decision(id="dec-bare", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION))

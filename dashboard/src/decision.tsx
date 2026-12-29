@@ -62,7 +62,7 @@ export interface WaitingListProps {
   onSelect: (decisionId: string) => void;
 }
 
-const SAFE_PAGE_URL_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
+const SAFE_PAGE_URL_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*(?:\?drive=[A-Za-z0-9%._~-]+)?$/;
 const FOLD_TITLES: Record<string, string> = { compare: "Compare options", table: "Supporting table", links: "Supporting links", code: "Supporting code" };
 const CLS = {
   eyebrow: "pb-eyebrow text-xs font-semibold tracking-wider text-muted-foreground uppercase",
@@ -86,7 +86,7 @@ const BANNER_CLS: Record<DecisionNoticeKind, string> = {
   error: "border-red-200 bg-red-50 text-red-950 dark:border-red-800/70 dark:bg-red-950/40 dark:text-red-100",
 };
 
-const isValidPageUrl = (u: unknown): u is string => typeof u === "string" && SAFE_PAGE_URL_RE.test(u) && !u.split("/").includes("..");
+const isValidPageUrl = (u: unknown): u is string => typeof u === "string" && SAFE_PAGE_URL_RE.test(u) && !u.split("?")[0].split("/").includes("..");
 const normText = (v: unknown) => nonEmptyText(v).replace(/\{[^{}|\r\n\s]+\|([^{}|\r\n]+)\}/g, "$1").replace(/\s+/g, " ").toLowerCase();
 const isRedundant = (v: unknown, seen: ReadonlySet<string>) => {
   const n = normText(v);

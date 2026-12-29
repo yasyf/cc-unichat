@@ -934,7 +934,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert dec1["card_blocks"][2] == card_visual
         assert dec1["links"] == {"https://card-note.example/1": "https://card-note.example/1"}
         assert dec2["links"] == {} and dec2["page_content_url"] is None and dec2["page_url"] is None
-        assert dec1["page_url"] == f"/api/pages/page-{d1}"
+        assert dec1["page_url"] == f"/api/pages/page-{d1}?drive=drive%3Aa"
         assert dec1["page_content_url"].startswith(f"/api/drives/drive%3Aa/pages/page-{d1}/")
         assert det_a["progress"] == {"proven": 1, "remaining": 1}
         assert len(det_a["running"]) == listed["drive:a"]["running_count"]
@@ -960,8 +960,8 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert trial_sentinel in json.dumps(p_json["page_blocks"])
         assert p_json["links"] == {
             logs_url: logs_url,
-            "page-dec-900": "/api/pages/page-dec-900",
-            "page-report-1": "/api/pages/page-report-1",
+            "page-dec-900": "/api/pages/page-dec-900?drive=drive%3Aa",
+            "page-report-1": "/api/pages/page-report-1?drive=drive%3Aa",
             "page-dec-withdrawn": None,
             "page-dec-other": None,
         }
@@ -996,7 +996,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert rp["story"] == "Walkthrough with Authorization: Bearer … and {page-dec-900|Baseline}."
         assert rp["glance"] == {"tone": "info", "status": "Complete", "next": "Compare {page-report-2|Appendix}", "changed": "Added visual"}
         assert rp["page_blocks"] == list(rich_page.blocks) and report_visual in rp["page_blocks"]
-        assert rp["links"] == {"page-dec-900": "/api/pages/page-dec-900", "page-report-2": "/api/pages/page-report-2", "page-dec-withdrawn": None, "page-dec-other": None, logs_url: logs_url}
+        assert rp["links"] == {"page-dec-900": "/api/pages/page-dec-900?drive=drive%3Aa", "page-report-2": "/api/pages/page-report-2?drive=drive%3Aa", "page-dec-withdrawn": None, "page-dec-other": None, logs_url: logs_url}
         c_ep, h_ep, b_ep = await http_get_full(port, "/api/pages/page%2Dreport%2D2?drive=drive%3Aa&format=json")
         assert c_ep == 200 and h_ep["cache-control"] == "no-store" and json.loads(b_ep) == {"id": "page-report-2", "title": "Appendix", "story": None, "glance": None, "page_blocks": [], "links": {}}
         for bad_pg, want in (
@@ -6168,12 +6168,12 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         ap_f = json.loads(raw_f)
         assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve", "hold"] and ap_f["change_detail"] == expected_full
         assert ap_f["links"] == {
-            "page-dec-valid": "/api/pages/page-dec-valid",
+            "page-dec-valid": "/api/pages/page-dec-valid?drive=drive-a",
             "https://docs.example/spec": "https://docs.example/spec",
             "page-missing-404": None,
             "page-dec-wd": None,
             "page-dec-foreign": None,
-            "dec-valid": "/api/pages/page-dec-valid",
+            "dec-valid": "/api/pages/page-dec-valid?drive=drive-a",
         }
 
         c_n, _, raw_n = await http_get_full(port, url_norec)
@@ -6272,17 +6272,19 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
             ),
         )
         linked_a = pages.Page(id="page-linked", wait=None, about=ask_a, lane="lane-a", title="Linked appendix", at=102.0, blocks=({"kind": "text", "text": "Alpha scoped body."},))
+        shared_a = pages.Page(id="page-shared", wait=None, about=ask_a, lane="lane-a", title="Shared A", at=103.0, blocks=({"kind": "text", "text": "Alpha shared body."},))
         wd_dec = Decision(id="dec-withdrawn", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "Yes"}, {"label": "No"}]))
         wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=99.0, returned=("withdrawn",))
         wd_page = pages.Page(id="page-dec-withdrawn", wait=None, about="dec-withdrawn", lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
-        _persist_subjects(store, "drive:a", shell_page, linked_a, wd_dec, wd_post, wd_page)
+        _persist_subjects(store, "drive:a", shell_page, linked_a, shared_a, wd_dec, wd_post, wd_page)
         da.state = store.load("drive:a")
 
         db.submit("lane.configured", "lane-b", {"channel": "C2"})
         db.submit("lane.asked", "lane-b", {"text": "Root ask B"})
         ask_b = f"ask-{db.state.seq}"
         foreign_p = pages.Page(id="page-foreign", wait=None, about=ask_b, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign secret body."},))
-        _persist_subjects(store, "drive-b", foreign_p)
+        shared_b = pages.Page(id="page-shared", wait=None, about=ask_b, lane="lane-b", title="Shared B", at=103.0, blocks=({"kind": "text", "text": "Beta shared body."},))
+        _persist_subjects(store, "drive-b", foreign_p, shared_b)
         db.state = store.load("drive-b")
 
         arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Archived rule text.", scope="shell", source="ask-0", at=50.0)
@@ -6379,8 +6381,8 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         embedded = json.loads(data_body)
         assert embedded == json_doc
         assert embedded["links"] == {
-            "page-linked": "/api/pages/page-linked",
-            "#/page/page-linked": "/api/pages/page-linked",
+            "page-linked": "/api/pages/page-linked?drive=drive%3Aa",
+            "#/page/page-linked": "/api/pages/page-linked?drive=drive%3Aa",
             "ruling-arch-1": "/api/drives/drive%3Aa/citations/ruling-arch-1",
             "page-dec-withdrawn": None,
             "#/page/page-dec-withdrawn": None,
@@ -6389,12 +6391,21 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
         }
         c_drv, _, b_drv = await http_get_full(port, "/api/drives/drive%3Aa")
         assert c_drv == 200
-        assert json.loads(b_drv)["decisions"][0]["links"] == {
-            "#/page/page-linked": "/api/pages/page-linked",
+        dec_drv = json.loads(b_drv)["decisions"][0]
+        assert dec_drv["page_url"] == f"/api/pages/{page_id}?drive=drive%3Aa"
+        assert dec_drv["links"] == {
+            "#/page/page-linked": "/api/pages/page-linked?drive=drive%3Aa",
             "#/page/page-foreign": None,
             "#/page/page-dec-withdrawn": None,
             "#/page/../bad": None,
         }
+        # Duplicate page ID across drives: scoped requests serve owning drive; unscoped returns 404.
+        c_sa, _, b_sa = await http_get_full(port, "/api/pages/page-shared?drive=drive%3Aa")
+        c_sb, _, b_sb = await http_get_full(port, "/api/pages/page-shared?drive=drive-b")
+        c_su, _, b_su = await http_get_full(port, "/api/pages/page-shared")
+        assert c_sa == 200 and b"Alpha shared body." in b_sa and b"Beta shared body." not in b_sa
+        assert c_sb == 200 and b"Beta shared body." in b_sb and b"Alpha shared body." not in b_sb
+        assert c_su == 404 and b"ccu-page" not in b_su
         for bad in ("topsecret123", "deadbeef0123456789", "secretbearer999", "ghp_1234567890abcdef", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-shell-secret", "Foreign secret body", "</script><script>", "</ScRiPt>", "<!-- comment -->"):
             assert bad not in html_text, bad
         assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html_text

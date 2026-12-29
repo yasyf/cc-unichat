@@ -484,7 +484,7 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
             token = tok_m[1]
             detail = (await client.get("/api/drives/ask-1")).json()
             dec = detail["decisions"][0]
-            assert dec["links"]["page-lane-notes"] == "/api/pages/page-lane-notes"
+            assert dec["links"]["page-lane-notes"] == "/api/pages/page-lane-notes?drive=ask-1"
             assert dec["links"]["https://example.com/spec"] == "https://example.com/spec"
             pg_html = await client.get("/api/pages/page-lane-notes")
             assert pg_html.status_code == 200 and "Rollout Notes" in pg_html.text and "Canary metrics are green." in pg_html.text

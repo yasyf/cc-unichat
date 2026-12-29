@@ -5681,7 +5681,15 @@ class _ScopedLiveHarness:
             db.submit("judge.answered", a2, {"question": "route", "lane": "lane-2", "channel": None})
             db.submit("decide", a2, {"doc": choice_doc | {"title": "Second drive choice?"}})
             d2 = f"dec-{db.state.seq}"
-            st2 = db.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=d2, lane="lane-2", title="Drive 2 Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Second drive page body."},)))
+            self.d2_id = d2
+            # Duplicate page IDs across drive-1 and drive-2 prove ?drive= disambiguates collisions on card click.
+            d2_pages = [ccu_pages.Page(id=f"page-{d2}", wait=None, about=d2, lane="lane-2", title="Drive 2 Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Second drive page body."},))]
+            if len(self.dec_ids) > 15:
+                d2_pages.append(ccu_pages.Page(id=f"page-{self.dec_ids[15]}", wait=None, about=a2, lane="lane-2", title="Drive 2 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 2 colliding d15 body."},)))
+                st1_dup = da.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=a1, lane="lane-1", title="Drive 1 Colliding Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Drive 1 colliding dec-3 body."},)))
+                self.store.of("drive-1").persist(da.state, st1_dup, {})
+                da.state = st1_dup
+            st2 = db.state.put(*d2_pages)
             self.store.of("drive-2").persist(db.state, st2, {})
             db.state = st2
 
@@ -5833,12 +5841,12 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 assert "Shadow check ready" in g_txt and "Added checksum parity" in g_txt and "Choose rollout path" in g_txt
                 assert "Deferred decision summary explaining why shadow rollout protects live reads." in l_txt
                 assert page.locator(".option-btn:not([disabled])").count() == 2
-                assert page.locator("a.decision-page-link").get_attribute("href") == f"/api/pages/page-{d15}"
-                assert _link_loc(page.locator(".decision-blocks"), "/api/pages/page-linked").inner_text() == "Linked brief"
+                assert page.locator("a.decision-page-link").get_attribute("href") == f"/api/pages/page-{d15}?drive=drive-1"
+                assert _link_loc(page.locator(".decision-blocks"), "/api/pages/page-linked?drive=drive-1").inner_text() == "Linked brief"
                 assert _link_loc(page.locator(".decision-blocks"), "https://docs.example/spec-15").inner_text() == "Spec 15"
                 snap("deferred-decision")
 
-                # 2b. Actual card link click ("Open read-only decision page") on real browser: check scoped destination, strict nonced CSP, rendered standalone content, and zero unintended writes.
+                # 2b. Actual card link click ("Open read-only decision page") on duplicate page ID: scoped destination, strict nonced CSP, rendered standalone content, nested link, zero unintended writes.
                 h.reset_stats()
                 click_resps: list[tuple[str, int, dict[str, str]]] = []
                 click_errs: list[str] = []
@@ -5861,12 +5869,23 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     )
                     pop.locator("#standalone-page[data-readonly-page='true'] cc-page[data-cc-page='standalone']").wait_for(state="visible", timeout=10000)
                     _wait_deep_text(pop, "#standalone-page", "First paragraph of deferred decision", timeout=10000)
+                    pop_txt = _deep_text(pop.locator("#standalone-page"))
+                    assert "Drive 2 colliding d15 body." not in pop_txt
                     assert pop.locator('meta[name="ccu-token"]').count() == 0
                     assert pop.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
                     assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
+                    assert _link_loc(pop.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1").inner_text() == "Linked brief"
                     assert not click_errs and not click_console_errs, (click_errs, click_console_errs)
                     assert h.stats["detail"] == [] and h.stats["history"] == 0, h.stats
                     assert pop_status in (None, 200) and (not pop_hdrs or "script-src 'nonce-" in pop_hdrs.get("content-security-policy", ""))
+                    # Clicking nested scoped link inside standalone page stays scoped and read-only.
+                    with pop.expect_navigation(wait_until="load", timeout=10000):
+                        press(_link_loc(pop.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1"))
+                    n_parts = urlsplit(pop.url)
+                    assert n_parts.path == "/api/pages/page-linked" and parse_qs(n_parts.query).get("drive") == ["drive-1"], pop.url
+                    _wait_deep_text(pop, "#standalone-page", "Same-drive linked brief.", timeout=10000)
+                    assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
+                    assert not click_errs and not click_console_errs and h.stats["detail"] == [] and h.stats["history"] == 0
                 finally:
                     pop.close()
 
@@ -5973,6 +5992,34 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 press(page.locator("#drive-switcher-menu .switcher-option[data-drive-id='drive-2']"))
                 page.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
                 assert [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
+                # Duplicate page ID click on drive-2 opens drive-2's own page (never drive-1's colliding page) with zero writes.
+                assert page.locator("a.decision-page-link").get_attribute("href") == f"/api/pages/page-{h.d2_id}?drive=drive-2"
+                h.reset_stats()
+                with ctx.expect_page(timeout=10000) as pop2_info:
+                    press(page.locator("a.decision-page-link"))
+                pop2 = pop2_info.value
+                try:
+                    pop2_errs: list[str] = []
+                    pop2.on("pageerror", lambda e: pop2_errs.append(str(e)))
+                    pop2.wait_for_load_state("load", timeout=10000)
+                    p2_parts = urlsplit(pop2.url)
+                    assert p2_parts.path == f"/api/pages/page-{h.d2_id}" and parse_qs(p2_parts.query).get("drive") == ["drive-2"], pop2.url
+                    _wait_deep_text(pop2, "#standalone-page", "Second drive page body.", timeout=10000)
+                    assert "Drive 1 colliding dec-3 body." not in _deep_text(pop2.locator("#standalone-page"))
+                    assert pop2.locator("a[href='/#/drives/drive-2']").count() >= 1
+                    assert pop2.locator('meta[name="ccu-token"]').count() == 0
+                    assert pop2.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                    assert not pop2_errs and h.stats["detail"] == [] and h.stats["history"] == 0
+                finally:
+                    pop2.close()
+                # Reject unscoped duplicate, wrong-drive, and missing pages with 404.
+                for bad_p in (
+                    f"{h.origin}/api/pages/page-{d15}",
+                    f"{h.origin}/api/pages/page-{h.d2_id}",
+                    f"{h.origin}/api/pages/page-linked?drive=drive-2",
+                    f"{h.origin}/api/pages/page-missing-999?drive=drive-1",
+                ):
+                    assert ctx.request.get(bad_p).status == 404, bad_p
 
                 h.reset_stats()
                 slow_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
