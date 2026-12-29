@@ -1017,20 +1017,35 @@ async def test_stopping_a_run_ends_the_process_it_launched_removes_its_checkout_
 
 
 async def test_stopping_a_run_before_wrapper_pid_file_exists_kills_owned_wrapper_and_spares_strangers(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def reap(pid: int) -> None:
+        try:
+            os.killpg(pid, 15)
+        except ProcessLookupError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
     # 1. Missing and empty pid files still stop a positively identified owned wrapper process group.
     for name, empty in (("missing", False), ("empty", True)):
         stream = tmp_path / f"{name}.jsonl"
         stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
         gate = stream.with_suffix(".pid")
         pid = run.detach(["sleep", "30"], stream, b"", gate)
-        await until_true(lambda: gate.exists() and bool(gate.read_text().strip()))
-        gate.write_text("") if empty else gate.unlink()
-        launched = Run(id=f"run-{name}", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream), pid=pid)
-        kind, _, data = await run.stop(f"10.{name}", Effect("run.stop", {"run": launched.id}), State().put(launched))
-        assert (kind, data["outcome"]) == ("run.ended", "lost") and data["result"].startswith("stopped")
-        assert os.waitpid(pid, 0)[1] != 0
+        try:
+            await until_true(lambda: gate.exists() and bool(gate.read_text().strip()))
+            gate.write_text("") if empty else gate.unlink()
+            row = Run(id=f"run-{name}", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream), pid=pid)
+            kind, _, data = await run.stop(f"10.{name}", Effect("run.stop", {"run": row.id}), State().put(row))
+            assert (kind, data["outcome"]) == ("run.ended", "lost") and data["result"].startswith("stopped")
+            assert os.waitpid(pid, 0)[1] != 0
+            pid = 0
+        finally:
+            if pid:
+                reap(pid)
 
     # 2. Missing/empty pid file never proves ownership for unrelated processes, decoy sh -c, or another run's wrapper.
     stream_m = tmp_path / "unowned.jsonl"
@@ -1053,15 +1068,30 @@ async def test_stopping_a_run_before_wrapper_pid_file_exists_kills_owned_wrapper
             row = Run(id=rid, wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream_m), pid=target_pid)
             await run.stop(f"11.{rid}", Effect("run.stop", {"run": rid}), State().put(row))
         assert stranger.poll() is None and decoy.poll() is None and run.living(other_pid)
-        # 3. Mismatched pid file rejects even a live owned wrapper.
+        # 3. Same-PID claim arriving between glob and reread succeeds; mismatched PID rejects.
+        other_gate.write_text("")
+        real_read, seen = run.read_pid, 0
+
+        def arrive_during_check(path: Path) -> int | None:
+            nonlocal seen
+            got = real_read(path)
+            if path == other_gate and seen == 0:
+                seen = 1
+                other_gate.write_text(f"{other_pid}\n")
+            return got
+
+        with monkeypatch.context() as mp:
+            mp.setattr(run, "read_pid", arrive_during_check)
+            assert await run.ours(other_pid, other_stream)
+        assert seen == 1
         other_gate.write_text(f"{stranger.pid}\n")
         assert not await run.ours(other_pid, other_stream)
     finally:
         for proc in (stranger, decoy):
-            proc.terminate()
-            proc.wait()
-        os.killpg(other_pid, 15)
-        os.waitpid(other_pid, 0)
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+        reap(other_pid)
 
 
 CUT_OFF = """#!/bin/sh
