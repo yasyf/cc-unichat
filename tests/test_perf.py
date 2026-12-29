@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -127,3 +128,66 @@ def test_perf_accept_catches_median_hidden_outlier_and_missing_samples() -> None
     _, missing_failures = perf.accept(clean | {"operations": short_ops})
     assert any("read during search: missing sample (0/1)" in f for f in missing_failures)
     assert any("cli show ask cold: missing sample (2/3)" in f for f in missing_failures)
+
+
+def _load_delivery():
+    spec = importlib.util.spec_from_file_location("delivery_eval_test", ROOT / "evals" / "delivery.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_delivery_accept_enforces_nonmissing_search_max_and_preserves_other_gates() -> None:
+    delivery = _load_delivery()
+    passing_metrics: dict[str, float] = {
+        **dict.fromkeys(delivery.RESPONSE_METRICS, 2.0),
+        "search median ms": 2.2,
+        "search max ms": 18.4,
+        **dict.fromkeys(delivery.ZERO_METRICS, 0.0),
+        "burst scheduled": 600.0,
+        "burst measured": 600.0,
+        "sustained scheduled": 30.0,
+        "sustained measured": 30.0,
+        "search count": 1641.0,
+        "restart ms": 7042.6,
+        "memory peak MB": 695.0,
+    }
+    clean = {"events": 820003, "build": "c", "metrics": passing_metrics, "errors": {}}
+
+    rows, failures = delivery.accept(clean)
+    assert failures == []
+    assert any(r.startswith("search max ms") and r.endswith("PASS") for r in rows)
+
+    # Search max > 100 ms fails even when all webhook responses and search median are well under 100 ms.
+    slow_search = clean | {"metrics": passing_metrics | {"search max ms": 458.5}}
+    slow_rows, slow_failures = delivery.accept(slow_search)
+    assert slow_failures == ["search max ms: 458.5 ms > 100.0 ms"]
+    assert any(r.startswith("search max ms") and r.endswith("FAIL") for r in slow_rows)
+
+    # Missing search max ms fails explicitly.
+    no_search = clean | {"metrics": {k: v for k, v in passing_metrics.items() if k != "search max ms"}}
+    _, missing_failures = delivery.accept(no_search)
+    assert missing_failures == ["search max ms: missing"]
+
+    # Boundary at exactly 100.0 ms passes.
+    at_limit = clean | {"metrics": passing_metrics | {"search max ms": 100.0}}
+    assert delivery.accept(at_limit)[1] == []
+
+    # Compare annotates search max ms over 100 ms without breaking relative comparison.
+    cmp_rows, _ = delivery.compare(clean, slow_search)
+    assert any(r.startswith("search max ms") and "over 100 ms" in r for r in cmp_rows)
+
+    # Existing gates remain enforced.
+    assert delivery.accept(None)[1] == ["missing result"]
+    assert delivery.accept(clean | {"metrics": passing_metrics | {"burst max ms": 101.0}})[1] == [
+        "burst max ms: 101.0 ms > 100.0 ms"
+    ]
+    assert delivery.accept(clean | {"metrics": passing_metrics | {"lost effects": 1.0}})[1] == ["lost effects: 1 != 0"]
+    assert delivery.accept(clean | {"metrics": passing_metrics | {"search count": 0.0}})[1] == ["search count: 0 <= 0"]
+    assert delivery.accept(clean | {"metrics": passing_metrics | {"burst measured": 599.0}})[1] == [
+        "burst measured: 599.0 != 600.0"
+    ]
+    assert delivery.accept(clean | {"errors": {"search": "1 failed"}})[1] == ["error:search: 1 failed"]
+

@@ -1012,7 +1012,7 @@ async def test_missing_bun_tallies_defect_and_leaves_daemon_serving(
     monkeypatch.setattr(web, "tailscale", no_tailscale)
     monkeypatch.setattr(pages, "SITE", site)
     monkeypatch.setattr(pages, "MODULES", tmp_path / "ui/node_modules")
-    monkeypatch.setattr(pages.anyio, "run_process", missing_bun)
+    monkeypatch.setattr(pages, "_run_bun", missing_bun)
     monkeypatch.setattr(asyncio, "start_server", start_server)
     monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
 
@@ -2587,3 +2587,239 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
     finally:
         committed.log.db.close()
         daemon.log.db.close()
+
+
+def test_cli_help_and_errors_defer_cc_unichat_imports_and_preserve_click_output() -> None:
+    guard = (
+        "import sys, ccu\n"
+        "try:\n"
+        "    ccu.main()\n"
+        "except SystemExit as e:\n"
+        "    code = e.code if isinstance(e.code, int) else 0\n"
+        "else:\n"
+        "    code = 0\n"
+        "bad = {'httpx', 'asyncio', 'jsonschema', 'spawnllm'}\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    bad.add('ccu.ro')\n"
+        "hit = sorted((bad & sys.modules.keys()) | {m for m in sys.modules if m.startswith('cc_unichat')})\n"
+        "if hit:\n"
+        "    sys.stderr.write(f'unexpected imports: {hit}\\n')\n"
+        "    sys.exit(99)\n"
+        "sys.exit(code)\n"
+    )
+    cases = (
+        ["--help"],
+        [],
+        ["--version"],
+        ["show", "--help"],
+        ["task", "--help"],
+        ["drive", "--help"],
+        ["drive", "check", "--help"],
+        ["schedule", "--help"],
+        ["return-preflight", "--help"],
+        ["return-preflight"],
+        ["no-such-cmd"],
+        ["handover", "--help"],
+        ["serve", "--help"],
+    )
+    for argv in cases:
+        ran = subprocess.run([sys.executable, "-c", guard, *argv], capture_output=True, text=True, timeout=15.0)
+        want = subprocess.run(
+            [sys.executable, "-c", "from cc_unichat.cli import main; main()", *argv],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert (ran.returncode, ran.stdout, ran.stderr) == (want.returncode, want.stdout, want.stderr), argv
+        if argv in (["--help"], ["show", "--help"]):
+            assert "Waiting work, or one subject as JSON." in ran.stdout
+            assert "Print waiting work" not in ran.stdout
+    for argv in (["--help"], ["return-preflight", "--help"]):
+        mod_ran = subprocess.run([sys.executable, "-m", "cc_unichat", *argv], capture_output=True, text=True, timeout=15.0)
+        assert mod_ran.returncode == 0, mod_ran.stderr
+    assert "return-preflight" in cli.main.commands and {"handover", "serve"}.isdisjoint(cli.main.commands)
+
+
+@pytest.mark.anyio
+async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gc
+    import threading
+
+    DriveLog(tmp_path / "log.db").db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    seen: dict[str, int] = {}
+    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    real_start = asyncio.start_server
+    servers: list[asyncio.Server] = []
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    async def on_webhook(running: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        seen["frozen"] = gc.get_freeze_count()
+        seen["autockpt"] = int(running.store.db.execute("pragma wal_autocheckpoint").fetchone()[0])
+        seen["ckpt_alive"] = sum(1 for t in threading.enumerate() if t.name == "ccu-wal-checkpoint" and t.is_alive())
+        if not ready.done():
+            ready.set_result(None)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "install_ui", noop)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(web, "tailscale", noop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    gc.unfreeze()
+    task = asyncio.create_task(cli.serve())
+    try:
+        await asyncio.wait_for(ready, 5.0)
+        assert seen["frozen"] > 0
+        assert seen["autockpt"] == 0
+        assert seen["ckpt_alive"] == 1
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    assert gc.get_freeze_count() == 0
+    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())
+
+
+@pytest.mark.anyio
+async def test_wal_checkpointer_recovers_after_pinned_reader_and_failed_checkpoint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlite3
+
+    path = tmp_path / "log.db"
+    writer = sqlite3.connect(path, isolation_level=None)
+    reader = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+    try:
+        writer.execute("pragma journal_mode = wal")
+        writer.execute("pragma synchronous = normal")
+        writer.execute("pragma wal_autocheckpoint = 0")
+        writer.execute("create table t (id integer primary key, body text)")
+        writer.execute("insert into t values (1, ?)", ("a" * 4096,))
+
+        # Pin an older read snapshot so passive checkpoint cannot pass frame 1 yet.
+        reader.execute("begin")
+        assert reader.execute("select count(*) from t").fetchone() == (1,)
+        for i in range(2, 12):
+            writer.execute("insert into t values (?, ?)", (i, "x" * 4096))
+
+        results: list[tuple[int, int, int]] = []
+        failed_once = False
+        orig_step = cli._WalCheckpointer._step
+
+        def traced_step(self: cli._WalCheckpointer, db: sqlite3.Connection, wal: Path) -> tuple[int, int, int] | None:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise sqlite3.OperationalError("simulated transient checkpoint error")
+            res = orig_step(self, db, wal)
+            if res is not None:
+                results.append(res)
+            return res
+
+        ckpt = cli._WalCheckpointer(path, interval=0.02)
+        ckpt._step = traced_step.__get__(ckpt, cli._WalCheckpointer)  # type: ignore[method-assign]
+        ckpt.start()
+        try:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not results and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            assert failed_once and results
+            assert "simulated transient checkpoint error" in capsys.readouterr().err
+            assert any(log_f > ckpt_f for _, log_f, ckpt_f in results)
+
+            # Release the pinned reader and verify passive checkpoint catches up completely.
+            reader.execute("commit")
+            reader.close()
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not any(b == 0 and log_f == ckpt_f for b, log_f, ckpt_f in results):
+                assert asyncio.get_running_loop().time() < deadline, results
+                await asyncio.sleep(0.02)
+        finally:
+            await ckpt.close()
+            assert not ckpt._thread.is_alive()
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            reader.close()
+        writer.close()
+
+    with contextlib.closing(sqlite3.connect(path)) as reopened:
+        assert reopened.execute("select count(*) from t").fetchone() == (11,)
+
+    # Connect failure surfaces visibly in start() with zero orphan thread.
+    bad = cli._WalCheckpointer(tmp_path / "no-such-dir" / "log.db", interval=0.02)
+    with pytest.raises(sqlite3.OperationalError):
+        bad.start()
+    assert not bad._thread.is_alive()
+
+
+@pytest.mark.anyio
+async def test_serve_joins_checkpointer_even_when_teardown_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import threading
+
+    DriveLog(tmp_path / "log.db").db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    real_start = asyncio.start_server
+    servers: list[asyncio.Server] = []
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    async def boom_close(self: Any) -> None:
+        raise RuntimeError("dashboard close boom")
+
+    async def on_webhook(*_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        if not ready.done():
+            ready.set_result(None)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "install_ui", noop)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+    monkeypatch.setattr(web.Web, "close", boom_close)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(web, "tailscale", noop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    gc.unfreeze()
+    task = asyncio.create_task(cli.serve())
+    try:
+        await asyncio.wait_for(ready, 5.0)
+        task.cancel()
+        with pytest.raises(RuntimeError, match="dashboard close boom"):
+            await task
+    finally:
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    assert gc.get_freeze_count() == 0
+    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())

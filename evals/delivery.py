@@ -53,6 +53,7 @@ RESPONSE_METRICS = (
     "restart cold ms", "redelivery max ms", "sustained cold ms", "sustained median ms",
     "sustained max ms", "response median ms", "response max ms",
 )
+ACCEPT_LATENCY_METRICS = (*RESPONSE_METRICS, "search max ms")
 ZERO_METRICS = (
     "missing samples", "skipped samples", "lost effects", "duplicate effects", "search errors", "raw leaked",
 )
@@ -628,7 +629,7 @@ def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str]
             regressed.append(name)
         note = [
             *(["REGRESSED"] if worse else []),
-            *(["over 100 ms"] if name in RESPONSE_METRICS and now is not None and now > ACCEPT_MS else []),
+            *(["over 100 ms"] if name in ACCEPT_LATENCY_METRICS and now is not None and now > ACCEPT_MS else []),
         ]
         shown = "    failed" if now is None else f"{now:10.1f} {(now - was) / max(was, 0.1):+7.0%}"
         rows.append(f"{name:28} {was:10.1f} {shown}  {' '.join(note)}".rstrip())
@@ -658,7 +659,7 @@ def accept(cand: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
                 rows.append(f"{name:28} {val:10.1f} {limit:>12}  {'PASS' if ok else 'FAIL'}")
 
     check(
-        RESPONSE_METRICS,
+        ACCEPT_LATENCY_METRICS,
         f"<= {ACCEPT_MS:.1f} ms",
         lambda v: v <= ACCEPT_MS,
         lambda n, v: f"{n}: {v:.1f} ms > {ACCEPT_MS:.1f} ms",

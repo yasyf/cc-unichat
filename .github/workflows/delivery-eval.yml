@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - cc_unichat/**
+      - ccu/**
       - evals/delivery.py
       - evals/perf.py
       - .github/workflows/delivery-eval.yml
@@ -14,6 +15,12 @@ on:
       scales:
         description: "Scales to time, space-separated; 1 is 820,000 events over 24 drives"
         default: "1"
+      burst_seconds:
+        description: "Burst phase duration in seconds (default 60; use 180 for 3x burst proof)"
+        default: "60"
+      sustained_seconds:
+        description: "Sustained phase duration in seconds (default 30)"
+        default: "30"
 
 concurrency:
   group: delivery-eval-${{ github.ref }}
@@ -49,18 +56,21 @@ jobs:
         id: measure
         env:
           SCALES: ${{ inputs.scales || '1' }}
+          BURST_SECONDS: ${{ inputs.burst_seconds || '60' }}
+          SUSTAINED_SECONDS: ${{ inputs.sustained_seconds || '30' }}
         run: |
           for scale in $SCALES; do
             fix="$RUNNER_TEMP/delivery-$scale.db" log="$RUNNER_TEMP/measure-$scale.txt"
             : > "$log"
-            echo "[$(date -u +%T)] scale=$scale: building fixture"
+            echo "[$(date -u +%T)] scale=$scale burst=${BURST_SECONDS}s sustained=${SUSTAINED_SECONDS}s: building fixture"
             rc=0
             "$RUNNER_TEMP/base-env/bin/python" evals/delivery.py fixture "$fix" --scale "$scale" >> "$log" 2>&1 || rc=$?
             if [ "$rc" = 0 ]; then
               for build in base candidate; do
                 echo "[$(date -u +%T)] scale=$scale: measuring $build"
                 python3 evals/delivery.py measure "$RUNNER_TEMP/$build-env/bin/ccu" "$fix" \
-                  "$RUNNER_TEMP/$build-$scale.json" 2>> "$log" || echo "$build was not measured" >> "$log"
+                  "$RUNNER_TEMP/$build-$scale.json" --burst-seconds "$BURST_SECONDS" \
+                  --sustained-seconds "$SUSTAINED_SECONDS" 2>> "$log" || echo "$build was not measured" >> "$log"
               done
               rm -f "$fix"
             elif [ "$rc" != 3 ]; then
