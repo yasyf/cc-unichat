@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
-"""Private non-shipping SQLite row-count harness (1x vs 10x) for strict constant-work verification.
+"""Private non-shipping SQLite-ONLY row-count harness (1x vs 10x) for strict constant-work verification.
 
-Measures ACTUAL rows read and written inside SQLite per event and per dashboard page at 1x and 10x
-with identical target operations and growing background data (both hot-drive history and unrelated
-drives/history), without modifying the candidate checkout or relying on wall-clock timings.
+SCOPE (explicitly SQLite-only):
+  Measures ACTUAL rows read and written inside SQLite per event and per dashboard page at 1x and 10x
+  with identical target operations and growing background data (both hot-drive history and unrelated
+  drives/history), without modifying the candidate checkout or relying on wall-clock timings.
+  This harness does NOT measure Python/in-memory CPU loops, JSON serialization cost, wall-clock
+  latency, or process RSS; a PASS proves SQLite-only row/trigger/B-tree constancy, not overall O(1)
+  daemon CPU or memory.
 
-Gate rules (1793816 / 894349 / 894733):
+Gate rules (1793816 / 894349 / 894733 / 894735):
   - Equal absolute rows_read, rows_written, btree_reads, trigger_reads, and write breakdown per
     same event and page (strict ==, never <= and never per-drive normalization).
   - Two explicit 10x comparisons against 1x:
-      1. 1x vs 10x_history (same 24 drives, 10x history growth): ALL 23 operations INCLUDING
-         GET /api/drives return identical list sizes and logical payloads and must match ==.
-      2. 1x vs 10x_full (240 drives, evals/perf.py 10x + 10x hot-drive history): ALL 22 per-drive
+      1. 1x vs 10x_history (same 24 drives, true 10x representative history: 820k -> 8.2M events
+         across Ask/Task/Run/Decision/Post in strictly increasing seq/time order, including 10x
+         hot-drive history, with identical visible working set and outputs): ALL 23 operations
+         INCLUDING GET /api/drives must match ==.
+      2. 1x vs 10x_full (240 drives + true 10x representative hot-drive history): ALL 22 per-drive
          operations must match ==; GET /api/drives (24 -> 240 drives) is reported separately as
-         raw actual totals with zero normalization or disguised differences.
+         raw actual drive-growth totals with zero normalization or disguised differences.
+  - Fixtures are built via a candidate Python subprocess with top-level importable `perf`
+    (compatible with Python 3.14 `forkserver` multiprocessing), drained of overdue deadlines at
+    `now_ts` before measurement, and measured inside a fresh pin-specific scratch directory with
+    the read working copy deleted before writes begin.
   - No silent skips, no action fallbacks (Hold only), and no implicit DML blind spots:
       * Actual rows written via sqlite3_preupdate_hook (captures regular tables, WITHOUT ROWID
         tables including task_agg/task_ask/task_progress/heard/unclaimed, INSERT OR REPLACE
@@ -22,9 +32,10 @@ Gate rules (1793816 / 894349 / 894733):
       * Actual rows read via SQLITE_SCANSTAT_NVISIT (top-level query loops) PLUS verified C-level
         SQLite B-tree/trigger instrumentation (captures BEFORE/AFTER trigger reads such as
         one_drive, WITHOUT ROWID seeks, ON CONFLICT probes, and FTS5 shadow-table reads).
-      * Fail-closed uncounted guards on BOTH reads (all statements) and writes.
+      * Fail-closed uncounted guards on BOTH reads (all statements) and writes, plus fail-closed
+        monotonicity, overdue-drain, and 10x-growth-factor guards.
   - SQLite 3.55.0 amalgamation SHA-256 is verified BEFORE compiling in `prepare`; `run` performs
-    zero downloads at measurement time.
+    zero downloads at measurement time and reports candidate runtime SQLite vs instrumented SQLite.
 
 Not shipping. Synthetic data only. No timings, no 100x run, no candidate edits.
 """
@@ -35,7 +46,6 @@ import argparse
 import asyncio
 import ctypes
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -45,6 +55,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -54,14 +65,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+PINNED_CANDIDATE_SHA = "4b39ca92b1e3f1ff3add451bd92ad45e076affd5"
 AMALGAMATION_URL = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
 AMALGAMATION_ZIP_SHA256 = "c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
 SQLITE_C_SHA256 = "d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a"
-MIN_FREE_BYTES_10X = int(7.0 * 1e9)  # 894309: >=6.6 GB free for 10x fixture + working copy
-HOT_GROWTH_EVENTS_PER_UNIT = 30_000  # extra closed history rows on hot_drive per (scale - 1)
-HOT_GROWTH_SUBJECTS_PER_UNIT = 2_000  # extra closed historical runs on hot_drive per (scale - 1)
-OTHER_DRIVE_EVENTS_PER_UNIT = 3_000  # extra closed history rows per unrelated drive in 10x_history
-OTHER_DRIVE_SUBJECTS_PER_UNIT = 100  # extra closed runs per unrelated drive in 10x_history
+
+MIN_FREE_BYTES_10X = int(16.0 * 1e9)  # 10x DB + carry/working copy peak headroom (read copy removed before writes)
+MIN_AVAIL_RAM_BYTES_10X = int(6.0 * 1024**3)  # 10x forkserver fold + carry headroom
+MIN_FREE_BYTES_SMOKE = int(1.0 * 1e9)
+MIN_AVAIL_RAM_BYTES_SMOKE = int(1.0 * 1024**3)
+SMOKE_BASE_EVENTS = 4_800
+SMOKE_BASE_DRIVES = 4
+CORE_SUBJECT_KINDS = ("Ask", "Task", "Run", "Decision", "Post")
 
 # SQLite C constants
 SQLITE_OK = 0
@@ -102,6 +117,10 @@ EXPLICIT_TABLES = frozenset(
     )
 )
 EXCLUSIONS: tuple[dict[str, str], ...] = (
+    {
+        "item": "In-memory Python work (reducer loops, State.subjects scans, JSON encode/decode, RSS)",
+        "reason": "SQLite-only harness: measures SQLite row/trigger/B-tree work only, not Python CPU or memory.",
+    },
     {
         "item": "Static dashboard assets (/, /app.js, /styles.css)",
         "reason": "Served from packaged files with zero SQLite access.",
@@ -153,6 +172,392 @@ C_INSTRUMENTATION_ANCHORS: tuple[tuple[str, str], ...] = (
     ("  p->nFrame++;\n", "  ccu_trigger_depth++;\n"),
     ("  p->nFrame--;\n", "  if( ccu_trigger_depth > 0 ) ccu_trigger_depth--;\n"),
 )
+
+# Standalone top-level module written to the fresh pin-specific scratch dir and executed inside the
+# candidate Python subprocess with PYTHONPATH="<cand>:<cand>/evals:<scratch>" so both `perf` and
+# `_build_fixture` are importable in Python 3.14 `forkserver` worker processes.
+_BUILD_FIXTURE_SOURCE = r'''
+from __future__ import annotations
+
+import argparse
+import heapq
+import json
+import multiprocessing
+import os
+import random
+import sys
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+import perf  # Candidate's evals/perf.py (top-level importable under forkserver)
+
+Row = tuple[float, str, str, str, int]
+
+
+def _emit_segment(
+    *,
+    drives: int,
+    drive_start: int,
+    target_events: int,
+    start_seq: int,
+    start_at: float,
+    seed: int,
+    leave_open: bool,
+    cycle_offset: int,
+) -> tuple[Iterator[Row], int]:
+    """Yield exactly `target_events` representative events in strictly increasing (seq, at) order."""
+    step, undo, curate, vocab = perf.STEP, perf.UNDO, perf.CURATE, perf.VOCAB
+
+    def _gen() -> Iterator[Row]:
+        rng = random.Random(seed)
+        emitted = 0
+        due: list[tuple[float, str, tuple[str, str] | None, int]] = []
+        curating: set[str] = set()
+        c = 0
+        last_at = start_at
+        out: list[Row] = []
+        open_window = min(target_events // 4, max(400, 160 * (drives + 1))) if leave_open else 0
+        last_d = drive_start
+        last_thread = f"C{drive_start:04}/{cycle_offset}.0"
+
+        def bump_at(cand_at: float) -> float:
+            nonlocal last_at
+            at = cand_at if cand_at > last_at else last_at + 1e-4
+            last_at = at
+            return at
+
+        def ev(kind: str, subject: str, data: Mapping[str, Any], drv: int) -> int:
+            nonlocal emitted
+            cand_at = start_at + (emitted + 1) * step
+            while due and due[0][0] <= cand_at:
+                deadline, fired, then, of = heapq.heappop(due)
+                d_at = bump_at(deadline)
+                out.append((d_at, "deadline.fired", fired, json.dumps({"deadline": deadline}), of))
+                emitted += 1
+                if then:
+                    p_at = bump_at(d_at + 1e-4)
+                    out.append((p_at, "post.published", then[0], json.dumps({"ref": then[1]}), of))
+                    emitted += 1
+                curating.discard(fired)
+            at = bump_at(cand_at)
+            emitted += 1
+            seq = start_seq + emitted
+            out.append((at, kind, subject, json.dumps(data), drv))
+            return seq
+
+        def text(n: int) -> str:
+            return " ".join(rng.choices(vocab, k=n))
+
+        while True:
+            reserve = 80 + (len(due) * 2 if not leave_open else 0)
+            if emitted + reserve >= target_events:
+                break
+            d = drive_start + (c % drives)
+            cid = cycle_offset + c
+            is_last = leave_open and (target_events - emitted) < open_window
+            lane, ch, thread = f"lane-d{d}", f"C{d:04}", f"C{d:04}/{cid}.0"
+            last_d, last_thread = d, thread
+
+            def ref(n: int) -> str:
+                return f"https://slack.example/archives/{ch}/p{n}000000?thread_ts={cid}.000000"
+
+            ask = f"ask-{ev('owner.said', thread, {'text': text(12), 'channel': ch}, d)}"
+            ev("reacted", thread, {"emoji": "eyes"}, d)
+            owner = ev("judge.answered", ask, {"question": "route", "lane": lane, "channel": ch}, d)
+            ev("titled", ask, {"title": text(6), "text": text(12)}, d)
+            task = ev("task", ask, {"run": f"run-{owner}", "brief": text(40)}, d)
+            ev("run.ended", f"run-{owner}", {"outcome": "ok", "dollars": 0.2}, d)
+            ev("titled", f"task-{task}", {"title": text(6), "text": text(12)}, d)
+            for _ in range(20):
+                ev("run.alive", f"run-{task}", {"progress": text(10)}, d)
+            woke = ev("run.ended", f"run-{task}", {"outcome": "ok", "dollars": 1.5}, d)
+            options = {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}], "recommended": "Yes"}
+            doc = {"title": f"{text(6)}?", "blocks": [{"kind": "text", "text": text(30)}, options | {"reason": text(8)}]}
+            dec = ev("decide", ask, {"run": f"run-{woke}", "doc": doc}, d)
+            ev("run.ended", f"run-{woke}", {"outcome": "ok", "dollars": 0.2}, d)
+            ev("post.published", f"post-{dec}", {"ref": (card := ref(dec))}, d)
+            ev("judge.answered", f"post-{dec}", {"question": "advice", "note": None}, d)
+            if not is_last:
+                answered = ev("decision.answered", f"dec-{dec}", {"answer": "Yes", "source": "slack"}, d)
+                heapq.heappush(due, (out[-1][0] + undo, f"undo-dec-{dec}", (f"post-{dec}", card), d))
+                ev("post.published", f"post-{dec}", {"ref": card}, d)
+                body = {"blocks": [{"kind": "text", "text": text(60)}]}
+                said = ev("say", ask, {"run": f"run-{answered}", "doc": body, "done": True}, d)
+                ev("run.ended", f"run-{answered}", {"outcome": "ok", "dollars": 0.2}, d)
+                ev("post.published", f"post-{said}", {"ref": ref(said)}, d)
+                if (cur := f"curate-{lane}") not in curating:
+                    curating.add(cur)
+                    heapq.heappush(due, (out[-1][0] + curate, cur, None, d))
+                ev("judge.answered", f"post-{said}", {"question": "advice", "note": None}, d)
+            yield from out
+            out.clear()
+            c += 1
+
+        if not leave_open:
+            while due and emitted + 2 <= target_events:
+                deadline, fired, then, of = heapq.heappop(due)
+                d_at = bump_at(deadline)
+                yield (d_at, "deadline.fired", fired, json.dumps({"deadline": deadline}), of)
+                emitted += 1
+                if then and emitted < target_events:
+                    p_at = bump_at(d_at + 1e-4)
+                    yield (p_at, "post.published", then[0], json.dumps({"ref": then[1]}), of)
+                    emitted += 1
+                curating.discard(fired)
+
+        while emitted < target_events:
+            at = bump_at(start_at + (emitted + 1) * step)
+            emitted += 1
+            yield (at, "reacted", last_thread, '{"emoji": "eyes"}', last_d)
+
+    return _gen(), start_seq + target_events
+
+
+def generate_events(mode: str, base_events: int, base_drives: int, end: float) -> Iterator[Row]:
+    """Generate deterministic representative events with strictly increasing (seq, at) order."""
+    step = perf.STEP
+    start_1x = end - base_events * step
+    if mode == "1x":
+        drives = base_drives
+        root_events = 4 * drives
+        tail_target = base_events - root_events
+        seg_start = start_1x
+    elif mode == "10x_history":
+        drives = base_drives
+        root_events = 4 * drives
+        prefix_target = 9 * base_events
+        tail_target = base_events - root_events
+        seg_start = start_1x - (prefix_target + 7200) * step
+    elif mode == "10x_full":
+        drives = 10 * base_drives
+        root_events = 4 * drives
+        hot_prefix = 9 * (base_events // base_drives)
+        other_prefix = 9 * base_events
+        hot_tail = (base_events // base_drives) - 4
+        other_tail = base_events - (base_events // base_drives) - 4 * (drives - 1)
+        seg_start = start_1x - (hot_prefix + other_prefix + root_events + 7200) * step
+    else:
+        raise ValueError(f"unknown fixture mode: {mode}")
+
+    seq = 0
+    last_at = seg_start
+
+    # Stage 1: canonical drive root Ask + Lane for every drive (d=0 -> ask-1 across all 3 modes).
+    for d in range(drives):
+        lane, ch, thread = f"lane-d{d}", f"C{d:04}", f"C{d:04}/root-{d}.0"
+        title = f"Drive {d:02d}"
+        seq += 1
+        ask_id = f"ask-{seq}"
+        last_at = max(seg_start + seq * step, last_at + 1e-4)
+        yield (last_at, "owner.said", thread, json.dumps({"text": f"{title} root objective", "channel": ch}), d)
+        seq += 1
+        owner_seq = seq
+        last_at = max(seg_start + seq * step, last_at + 1e-4)
+        yield (last_at, "judge.answered", ask_id, json.dumps({"question": "route", "lane": lane, "channel": ch}), d)
+        seq += 1
+        last_at = max(seg_start + seq * step, last_at + 1e-4)
+        yield (last_at, "titled", ask_id, json.dumps({"title": title, "text": f"{title} root objective"}), d)
+        seq += 1
+        last_at = max(seg_start + seq * step, last_at + 1e-4)
+        yield (last_at, "run.ended", f"run-{owner_seq}", json.dumps({"outcome": "ok", "dollars": 0.0}), d)
+
+    if mode == "1x":
+        gen, seq = _emit_segment(
+            drives=drives,
+            drive_start=0,
+            target_events=tail_target,
+            start_seq=seq,
+            start_at=last_at,
+            seed=1001,
+            leave_open=True,
+            cycle_offset=10_000_000,
+        )
+        yield from gen
+        return
+
+    if mode == "10x_history":
+        gen_pre, seq = _emit_segment(
+            drives=drives,
+            drive_start=0,
+            target_events=prefix_target,
+            start_seq=seq,
+            start_at=last_at,
+            seed=2002,
+            leave_open=False,
+            cycle_offset=1_000,
+        )
+        for row in gen_pre:
+            last_at = row[0]
+            yield row
+        tail_start = max(last_at + 1.0, start_1x + root_events * step)
+        gen_tail, seq = _emit_segment(
+            drives=drives,
+            drive_start=0,
+            target_events=tail_target,
+            start_seq=seq,
+            start_at=tail_start,
+            seed=1001,
+            leave_open=True,
+            cycle_offset=10_000_000,
+        )
+        yield from gen_tail
+        return
+
+    # mode == "10x_full"
+    gen_hp, seq = _emit_segment(
+        drives=1,
+        drive_start=0,
+        target_events=hot_prefix,
+        start_seq=seq,
+        start_at=last_at,
+        seed=2002,
+        leave_open=False,
+        cycle_offset=1_000,
+    )
+    for row in gen_hp:
+        last_at = row[0]
+        yield row
+    gen_op, seq = _emit_segment(
+        drives=drives - 1,
+        drive_start=1,
+        target_events=other_prefix,
+        start_seq=seq,
+        start_at=last_at + 1.0,
+        seed=3003,
+        leave_open=False,
+        cycle_offset=2_000_000,
+    )
+    for row in gen_op:
+        last_at = row[0]
+        yield row
+    tail_start = max(last_at + 1.0, start_1x + 4 * base_drives * step)
+    gen_ht, seq = _emit_segment(
+        drives=1,
+        drive_start=0,
+        target_events=hot_tail,
+        start_seq=seq,
+        start_at=tail_start,
+        seed=4004,
+        leave_open=True,
+        cycle_offset=10_000_000,
+    )
+    for row in gen_ht:
+        last_at = row[0]
+        yield row
+    gen_ot, seq = _emit_segment(
+        drives=drives - 1,
+        drive_start=1,
+        target_events=other_tail,
+        start_seq=seq,
+        start_at=last_at + 1.0,
+        seed=5005,
+        leave_open=True,
+        cycle_offset=12_000_000,
+    )
+    yield from gen_ot
+
+
+def fold_shard(
+    mode: str, base_events: int, base_drives: int, end: float, shard: int, shards: int
+) -> tuple[dict[str, Any], dict[str, int]]:
+    from cc_unichat.model import Event, State
+    from cc_unichat.reduce import reduce
+
+    horizon = perf.HORIZON
+    state, kept = State(), {}
+    for seq, (at, kind, subject, data, drive) in enumerate(generate_events(mode, base_events, base_drives, end), 1):
+        if drive % shards != shard:
+            continue
+        state, _ = reduce(state, Event(seq, at, kind, subject, json.loads(data)))
+        if seq % 100 == 0:
+            kept |= {k: s for k, s in state.subjects.items() if not s.open and 0 < perf.born(k) < seq - horizon}
+            live = {k: v for k, v in state.subjects.items() if k not in kept}
+            state = replace(state, subjects=MappingProxyType(live))
+    return kept | dict(state.subjects), dict(state.defects)
+
+
+def build_db(out_path: Path, mode: str, base_events: int, base_drives: int, end: float) -> dict[str, Any]:
+    import cc_unichat.cli  # noqa: F401
+    from cc_unichat import log as log_mod
+    from cc_unichat.model import State
+
+    drives = base_drives * (10 if mode == "10x_full" else 1)
+    shards = min(os.cpu_count() or 1, drives)
+    mp_method = "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else multiprocessing.get_start_method()
+    ctx = multiprocessing.get_context(mp_method)
+    with ctx.Pool(shards) as pool:
+        parts = pool.starmap(
+            fold_shard,
+            [(mode, base_events, base_drives, end, k, shards) for k in range(shards)],
+        )
+    subjects = dict(sorted(((k, v) for got, _ in parts for k, v in got.items()), key=lambda kv: perf.born(kv[0])))
+    defects = sum((Counter(got) for _, got in parts), Counter())
+    lanes = {f"lane-d{d}": f"ask-{4 * d + 1}" for d in range(drives)}
+
+    legacy_path = out_path.parent / f".{out_path.name}.legacy.{os.getpid()}.db"
+    total_seq = 0
+    try:
+        log = log_mod.Log(legacy_path)
+        try:
+            log.db.execute("begin immediate")
+            with log.db:
+                batch: list[tuple[Any, ...]] = []
+                for seq, row in enumerate(generate_events(mode, base_events, base_drives, end), 1):
+                    total_seq = seq
+                    batch.append((seq, row[0], row[1], row[2], row[3]))
+                    if len(batch) >= 25_000:
+                        log.db.executemany("insert into events values(?,?,?,?,?)", batch)
+                        batch.clear()
+                if batch:
+                    log.db.executemany("insert into events values(?,?,?,?,?)", batch)
+                saved = State(MappingProxyType(subjects), total_seq, MappingProxyType(dict(defects)))
+                log.persist(State(), saved, {}, full=True)
+            log.db.execute("pragma wal_checkpoint(truncate)")
+
+            for ext in ("", "-wal", "-shm"):
+                Path(f"{out_path}{ext}").unlink(missing_ok=True)
+            store = log_mod.DriveLog(out_path)
+            try:
+                log_mod.carry(log, store, lanes)
+                store.fill()
+                store.db.execute("pragma wal_checkpoint(truncate)")
+            finally:
+                store.db.close()
+        finally:
+            log.db.close()
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            Path(f"{legacy_path}{ext}").unlink(missing_ok=True)
+
+    return {
+        "mode": mode,
+        "drives": drives,
+        "total_seq": total_seq,
+        "mp_method": mp_method,
+        "perf_file": str(Path(perf.__file__).resolve()),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--mode", choices=("1x", "10x_history", "10x_full"), required=True)
+    ap.add_argument("--base-events", type=int, required=True)
+    ap.add_argument("--base-drives", type=int, required=True)
+    ap.add_argument("--end", type=float, required=True)
+    args = ap.parse_args()
+    info = build_db(args.out, args.mode, args.base_events, args.base_drives, args.end)
+    print(json.dumps(info))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 
 @dataclass
@@ -209,6 +614,11 @@ class OpCounts:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _unlink_db(path: Path) -> None:
+    for ext in ("", "-wal", "-shm"):
+        Path(f"{path}{ext}").unlink(missing_ok=True)
 
 
 def _instrument_sqlite_c(c_bytes: bytes) -> str:
@@ -793,7 +1203,31 @@ def verify_counter_self_test(harness: CounterHarness) -> dict[str, Any]:
     }
 
 
-def preflight(work_dir: Path, scales: Sequence[float]) -> dict[str, Any]:
+def _probe_candidate_runtime(cand: Path, cand_python: Path) -> dict[str, Any]:
+    """Inspect candidate Python + runtime stdlib SQLite + importable `perf` via subprocess."""
+    env = dict(os.environ)
+    pp = [str(cand), str(cand / "evals")]
+    if env.get("PYTHONPATH"):
+        pp.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pp)
+    code = (
+        "import json, multiprocessing, platform, sqlite3; "
+        "import perf; "
+        "print(json.dumps({"
+        "'python_version': platform.python_version(), "
+        "'sqlite_version': sqlite3.sqlite_version, "
+        "'mp_start_method': multiprocessing.get_start_method(), "
+        "'mp_methods': multiprocessing.get_all_start_methods(), "
+        "'perf_file': perf.__file__, "
+        "'events_1x': perf.EVENTS_1X, "
+        "'drives_1x': perf.DRIVES_1X"
+        "}))"
+    )
+    out = subprocess.check_output([str(cand_python), "-c", code], cwd=cand, env=env, text=True).strip()
+    return dict(json.loads(out.splitlines()[-1]))
+
+
+def preflight(work_dir: Path, scales: Sequence[float], *, smoke: bool = False) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     disk = shutil.disk_usage(work_dir)
     mem: dict[str, int] = {}
@@ -803,32 +1237,86 @@ def preflight(work_dir: Path, scales: Sequence[float]) -> dict[str, Any]:
             if k in ("MemTotal", "MemAvailable", "SwapTotal"):
                 mem[k] = int(rest.strip().split()[0]) * 1024
     gcc = shutil.which("gcc")
+    need_disk = MIN_FREE_BYTES_SMOKE if smoke else (MIN_FREE_BYTES_10X if max(scales) >= 10.0 else MIN_FREE_BYTES_SMOKE)
+    need_ram = (
+        MIN_AVAIL_RAM_BYTES_SMOKE
+        if smoke
+        else (MIN_AVAIL_RAM_BYTES_10X if max(scales) >= 10.0 else MIN_AVAIL_RAM_BYTES_SMOKE)
+    )
     issues: list[str] = []
     if max(scales) > 10.0:
         issues.append(f"scale {max(scales):g}x exceeds 10x ceiling (no 100x run)")
-    if max(scales) >= 10.0 and disk.free < MIN_FREE_BYTES_10X:
-        issues.append(f"free disk {disk.free / 1e9:.2f} GB < {MIN_FREE_BYTES_10X / 1e9:.1f} GB required for 10x")
+    if disk.free < need_disk:
+        issues.append(f"free disk {disk.free / 1e9:.2f} GB < {need_disk / 1e9:.1f} GB required")
+    if mem and mem.get("MemAvailable", 0) < need_ram:
+        issues.append(
+            f"available RAM {mem.get('MemAvailable', 0) / (1024**3):.2f} GiB < {need_ram / (1024**3):.1f} GiB required"
+        )
     if not gcc:
         issues.append("gcc is required to compile libsqlite3_scanstat.so")
     return {
         "ok": not issues,
+        "smoke": smoke,
         "issues": issues,
         "python": platform.python_version(),
+        "harness_sqlite_version": sqlite3.sqlite_version,
         "cpus": os.cpu_count() or 1,
         "disk_free_gb": round(disk.free / 1e9, 2),
+        "disk_required_gb": round(need_disk / 1e9, 2),
         "disk_total_gb": round(disk.total / 1e9, 2),
         "mem_total_gb": round(mem.get("MemTotal", 0) / (1024**3), 2),
         "mem_avail_gb": round(mem.get("MemAvailable", 0) / (1024**3), 2),
+        "mem_required_gb": round(need_ram / (1024**3), 2),
         "gcc": gcc,
     }
 
 
-def _load_perf_module(candidate_dir: Path) -> Any:
-    spec = importlib.util.spec_from_file_location("candidate_perf_eval", candidate_dir / "evals" / "perf.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def _build_fixture_subprocess(
+    cand: Path,
+    cand_python: Path,
+    scratch: Path,
+    out_db: Path,
+    *,
+    mode: str,
+    base_events: int,
+    base_drives: int,
+    end: float,
+) -> dict[str, Any]:
+    """Build a representative fixture via candidate Python subprocess with importable `perf` on forkserver."""
+    helper = scratch / "_build_fixture.py"
+    if not helper.is_file():
+        helper.write_text(_BUILD_FIXTURE_SOURCE, encoding="utf-8")
+    env = dict(os.environ)
+    pp = [str(cand), str(cand / "evals"), str(scratch)]
+    if env.get("PYTHONPATH"):
+        pp.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pp)
+    proc = subprocess.run(
+        [
+            str(cand_python),
+            "-c",
+            "import _build_fixture; raise SystemExit(_build_fixture.main())",
+            "--out",
+            str(out_db),
+            "--mode",
+            mode,
+            "--base-events",
+            str(base_events),
+            "--base-drives",
+            str(base_drives),
+            "--end",
+            repr(end),
+        ],
+        cwd=cand,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[-1200:]
+        raise RuntimeError(f"fixture build subprocess ({mode}) exited {proc.returncode}: {detail}")
+    return dict(json.loads(proc.stdout.strip().splitlines()[-1]))
 
 
 def _write_synthetic_stream(stream_path: Path) -> None:
@@ -840,18 +1328,43 @@ def _write_synthetic_stream(stream_path: Path) -> None:
     stream_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _count_seq_time_inversions(db: sqlite3.Connection) -> tuple[int, int]:
+    """Verify strictly non-decreasing event timestamps in seq order (globally and per-drive)."""
+    global_inv = int(
+        db.execute(
+            "with ordered as (select seq, at, lag(at) over (order by seq) as prev_at from events) "
+            "select count(*) from ordered where prev_at is not null and at < prev_at"
+        ).fetchone()[0]
+    )
+    drive_inv = int(
+        db.execute(
+            "with ordered as (select drive, seq, at, lag(at) over (partition by drive order by seq) as prev_at "
+            "from events) select count(*) from ordered where prev_at is not null and at < prev_at"
+        ).fetchone()[0]
+    )
+    return global_inv, drive_inv
+
+
 def _augment_fixture(
     db_path: Path,
     *,
-    hot_growth_units: int,
-    other_growth_units: int,
+    end_ts: float,
     stream_path: Path,
 ) -> dict[str, Any]:
-    """Seed canonical active working set on hot_drive + deterministic historical growth on hot and unrelated drives."""
+    """Seed canonical active working set on hot_drive, drain ALL overdue deadlines at now_ts, and record per-kind counts."""
     import cc_unichat  # noqa: F401
-    from cc_unichat import changes, intake, pages
+    from cc_unichat import changes, clock, effects, intake, pages
     from cc_unichat import log as log_mod
+    from cc_unichat.daemon import Drives
     from cc_unichat.model import OWNER, Ask, Decision, Lane, Post, Run, Task
+
+    now_ts = end_ts + 3 * 86400.0
+    trim_answered_at = end_ts - 3600.0
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop)
 
     store = log_mod.DriveLog(db_path)
     try:
@@ -862,85 +1375,16 @@ def _augment_fixture(
                 "and drive not in (select drive from state where key = 'inert')"
             ).fetchall()
         )
-        hot_drive = drives[0]
+        hot_drive = "ask-1" if "ask-1" in drives else drives[0]
         state = store.load(hot_drive)
         lane = next(ln for ln in state.of(Lane) if ln.stopped is None)
-        root_ask = next(a for a in state.of(Ask) if a.id == hot_drive or a.lane == lane.id)
+        root_ask = state[hot_drive] if isinstance(state.subjects.get(hot_drive), Ask) else next(
+            a for a in state.of(Ask) if a.id == hot_drive or a.lane == lane.id
+        )
 
-        max_at = float(store.db.execute("select coalesce(max(at), 1700000000.0) from events").fetchone()[0])
-        min_at = float(store.db.execute("select coalesce(min(at), 1700000000.0) from events").fetchone()[0])
-        now_ts = max_at + 3 * 86400.0
-        old_base = min_at - 5 * 86400.0
+        # Verify monotonicity BEFORE any target augmentation.
+        global_inv_raw, drive_inv_raw = _count_seq_time_inversions(store.db)
 
-        cur_max_seq = int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
-
-        def _append_closed_history(drv: str, ln_id: str, n_ev: int, n_sub: int, prefix: str) -> None:
-            nonlocal cur_max_seq
-            if not n_ev and not n_sub:
-                return
-            store.db.execute("begin immediate")
-            with store.db:
-                ev_rows: list[tuple[Any, ...]] = []
-                fts_rows: list[tuple[Any, ...]] = []
-                for i in range(1, n_ev + 1):
-                    seq_n = cur_max_seq + i
-                    data_s = f'{{"progress":"background {prefix} history step {i}"}}'
-                    ev_rows.append((seq_n, drv, old_base + i * 0.01, "run.alive", f"run-{prefix}-{i}", data_s))
-                    fts_rows.append((seq_n, f"\x1f{drv}\x1f", data_s))
-                    if len(ev_rows) >= 25_000:
-                        store.db.executemany("insert into events values(?,?,?,?,?,?)", ev_rows)
-                        store.db.executemany("insert into search(rowid, drive, data) values(?,?,?)", fts_rows)
-                        ev_rows.clear()
-                        fts_rows.clear()
-                if ev_rows:
-                    store.db.executemany("insert into events values(?,?,?,?,?,?)", ev_rows)
-                    store.db.executemany("insert into search(rowid, drive, data) values(?,?,?)", fts_rows)
-                cur_max_seq += n_ev
-
-                sub_rows: list[tuple[Any, ...]] = []
-                for j in range(1, n_sub + 1):
-                    r_bg = Run(
-                        id=f"run-{prefix}-{drv}-{j}",
-                        wait=None,
-                        role="builder",
-                        about=f"task-{prefix}-{drv}-{j}",
-                        lane=ln_id,
-                        outcome="ok",
-                        dollars=0.0,
-                        started=old_base + j,
-                        finished=old_base + j + 10.0,
-                    )
-                    sid, skind, sdata = log_mod.row(r_bg)
-                    sub_rows.append((drv, sid, skind, sdata))
-                    if len(sub_rows) >= 10_000:
-                        store.db.executemany(log_mod.DRIVE_SUB, sub_rows)
-                        sub_rows.clear()
-                if sub_rows:
-                    store.db.executemany(log_mod.DRIVE_SUB, sub_rows)
-                store.db.execute(log_mod.DRIVE_META, (drv, "seq", json.dumps(cur_max_seq)))
-
-        if hot_growth_units > 0:
-            _append_closed_history(
-                hot_drive,
-                lane.id,
-                hot_growth_units * HOT_GROWTH_EVENTS_PER_UNIT,
-                hot_growth_units * HOT_GROWTH_SUBJECTS_PER_UNIT,
-                "hotbg",
-            )
-        if other_growth_units > 0:
-            for other_drv in drives[1:]:
-                ost = store.load(other_drv)
-                oln = next((ln for ln in ost.of(Lane) if ln.stopped is None), None)
-                oln_id = oln.id if oln else f"lane-{other_drv}"
-                _append_closed_history(
-                    other_drv,
-                    oln_id,
-                    other_growth_units * OTHER_DRIVE_EVENTS_PER_UNIT,
-                    other_growth_units * OTHER_DRIVE_SUBJECTS_PER_UNIT,
-                    "othbg",
-                )
-
-        state = store.load(hot_drive)
         base_seq = max(state.seq, int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]))
         today_runs = [
             Run(
@@ -1079,12 +1523,65 @@ def _augment_fixture(
         trimmed = state
         for d in list(state.of(Decision)):
             if d.open and d.id not in (dec1_id, dec2_id, app_id):
-                trimmed = trimmed.put(replace(d, wait=None, answer="Yes", answered_at=old_base, answer_seq=1))
+                trimmed = trimmed.put(replace(d, wait=None, answer="Yes", answered_at=trim_answered_at, answer_seq=1))
+        for a in list(state.of(Ask)):
+            if a.open and a.id != root_ask.id:
+                trimmed = trimmed.put(replace(a, wait=None))
         updated = replace(trimmed.put(*target_subs), seq=base_seq)
         store.db.execute("begin immediate")
         with store.db:
             store.persist(hot_drive, state, updated, {})
+
+        # Drain ALL overdue deadlines across ALL drives at `now_ts` BEFORE measurement so `submit()` never
+        # fires unrelated overdue deadlines inside measured write windows.
+        async def _drain_all() -> tuple[int, int]:
+            dr = Drives(store, execs, now=lambda: now_ts)
+            fired = 0
+            try:
+                for d_obj in dr.daemons.values():
+                    d_obj.ready = True
+                    before_s = d_obj.state.seq
+                    d_obj.drain()
+                    fired += max(0, d_obj.state.seq - before_s)
+                rem_hot = sum(1 for dl, _ in clock.deadlines(dr.daemons[hot_drive].state) if dl <= now_ts)
+                rem_all = sum(
+                    1
+                    for d_obj in dr.daemons.values()
+                    for dl, _ in clock.deadlines(d_obj.state)
+                    if dl <= now_ts
+                )
+                return fired, rem_hot + rem_all
+            finally:
+                for d_obj in dr.daemons.values():
+                    for t in list(d_obj.running):
+                        t.cancel()
+                    if d_obj.timer is not None:
+                        d_obj.timer.cancel()
+
+        drained_events, remaining_overdue = asyncio.run(_drain_all())
+        store.db.execute("begin immediate")
+        with store.db:
+            store.db.execute("delete from outbox")
         store.db.execute("pragma wal_checkpoint(truncate)")
+
+        global_inv_final, drive_inv_final = _count_seq_time_inversions(store.db)
+        events_by_kind = dict(
+            store.db.execute("select kind, count(*) from events group by kind order by kind").fetchall()
+        )
+        hot_events_by_kind = dict(
+            store.db.execute(
+                "select kind, count(*) from events where drive = ? group by kind order by kind", (hot_drive,)
+            ).fetchall()
+        )
+        subjects_by_kind = dict(
+            store.db.execute("select kind, count(*) from subjects group by kind order by kind").fetchall()
+        )
+        hot_subjects_by_kind = dict(
+            store.db.execute(
+                "select kind, count(*) from subjects where drive = ? group by kind order by kind", (hot_drive,)
+            ).fetchall()
+        )
+        final_seq = int(store.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])
         return {
             "drives": len(drives),
             "total_events": int(store.db.execute("select count(*) from events").fetchone()[0]),
@@ -1096,6 +1593,14 @@ def _augment_fixture(
             "hot_subjects": int(
                 store.db.execute("select count(*) from subjects where drive = ?", (hot_drive,)).fetchone()[0]
             ),
+            "events_by_kind": events_by_kind,
+            "hot_events_by_kind": hot_events_by_kind,
+            "subjects_by_kind": subjects_by_kind,
+            "hot_subjects_by_kind": hot_subjects_by_kind,
+            "seq_time_inversions_raw": {"global": global_inv_raw, "per_drive": drive_inv_raw},
+            "seq_time_inversions_final": {"global": global_inv_final, "per_drive": drive_inv_final},
+            "drained_overdue_events": drained_events,
+            "remaining_overdue_deadlines": remaining_overdue,
             "lane": lane.id,
             "root_ask": root_ask.id,
             "own_mail": own_mail,
@@ -1104,7 +1609,7 @@ def _augment_fixture(
             "pr_id": pr_id,
             "app_id": app_id,
             "head": head1,
-            "position": base_seq,
+            "position": final_seq,
             "now_ts": now_ts,
         }
     finally:
@@ -1176,13 +1681,13 @@ async def _measure_fixture(
     harness: CounterHarness,
     base_db: Path,
     meta_info: Mapping[str, Any],
-    work_dir: Path,
+    scratch: Path,
     tag: str,
     *,
     now_ts: float,
 ) -> dict[str, Any]:
     import cc_unichat
-    from cc_unichat import cci, changes, effects, web
+    from cc_unichat import cci, changes, clock, effects, web
     from cc_unichat import log as log_mod
     from cc_unichat.daemon import Drives
 
@@ -1198,11 +1703,6 @@ async def _measure_fixture(
     pr_id, app_id, head1 = meta_info["pr_id"], meta_info["app_id"], meta_info["head"]
     changes.REPOS["acme/target"] = changes.Repo("acme/target", {"follow": ["github", "trunk"], "context": "ctx"})
 
-    read_db = work_dir / f"run-{tag}-reads.db"
-    for ext in ("", "-wal", "-shm"):
-        Path(f"{read_db}{ext}").unlink(missing_ok=True)
-    shutil.copy2(base_db, read_db)
-
     results: dict[str, dict[str, Any]] = {}
 
     def record_op(name: str, category: str, counts: OpCounts, output_sig: Any) -> None:
@@ -1214,6 +1714,9 @@ async def _measure_fixture(
 
     with harness.patched():
         # --- PART A: ALL 12 DASHBOARD / PAGE READS (ZERO SILENT SKIPS) ---
+        read_db = scratch / f"run-{tag}-reads.db"
+        _unlink_db(read_db)
+        shutil.copy2(base_db, read_db)
         st_r = log_mod.DriveLog(read_db)
         dr_r = Drives(st_r, execs, now=lambda: now_ts)
         for d in dr_r.daemons.values():
@@ -1349,12 +1852,13 @@ async def _measure_fixture(
                 if d.timer is not None:
                     d.timer.cancel()
             st_r.db.close()
+            # Remove read working copy BEFORE writes begin so disk holds at most base_db + one working copy.
+            _unlink_db(read_db)
 
-        # --- PART B: ALL 11 PER-EVENT WRITES (EACH ON FRESH COPY, HOLD ONLY, FULL EFFECT VERIFICATION) ---
+        # --- PART B: ALL 11 PER-EVENT WRITES (EACH ON FRESH COPY, HOLD ONLY, OVERDUE ALREADY DRAINED) ---
         async def run_write(name: str, fn: Callable[[Any, Any, Any], Any]) -> None:
-            wdb = work_dir / f"run-{tag}-{name.replace(':', '_').replace('.', '_')}.db"
-            for ext in ("", "-wal", "-shm"):
-                Path(f"{wdb}{ext}").unlink(missing_ok=True)
+            wdb = scratch / f"run-{tag}-{name.replace(':', '_').replace('.', '_')}.db"
+            _unlink_db(wdb)
             shutil.copy2(base_db, wdb)
             st_w = log_mod.DriveLog(wdb)
             dr_w = Drives(st_w, execs, now=lambda: now_ts)
@@ -1363,6 +1867,9 @@ async def _measure_fixture(
             ch_w = web.Web(dr_w)
             dm = dr_w.daemons[hot]
             try:
+                overdue = [x for x in clock.deadlines(dm.state) if x[0] <= now_ts]
+                if overdue:
+                    raise RuntimeError(f"undrained overdue deadlines on {hot} before {name}: {overdue[:5]}")
                 with harness.measure() as m:
                     sig = await fn(dm, ch_w, st_w)
                 record_op(name, "event", m, sig)
@@ -1374,8 +1881,7 @@ async def _measure_fixture(
                         d.timer.cancel()
                 await ch_w.close()
                 st_w.db.close()
-                for ext in ("", "-wal", "-shm"):
-                    Path(f"{wdb}{ext}").unlink(missing_ok=True)
+                _unlink_db(wdb)
 
         async def ev_task(dm: Any, _ch: Any, _st: Any) -> dict[str, Any]:
             before_seq = dm.state.seq
@@ -1521,8 +2027,6 @@ async def _measure_fixture(
         ):
             await run_write(op_name, fn)
 
-    for ext in ("", "-wal", "-shm"):
-        Path(f"{read_db}{ext}").unlink(missing_ok=True)
     return results
 
 
@@ -1542,12 +2046,74 @@ def _check_expected_effect(op: str, sig: Mapping[str, Any]) -> bool:
     return True
 
 
+def verify_fixture_invariants(
+    f1: Mapping[str, Any], fh: Mapping[str, Any], ff: Mapping[str, Any], *, smoke: bool
+) -> tuple[dict[str, Any], list[str]]:
+    """Fail-closed checks that 10x_history & 10x_full truly represent 10x multi-kind history in monotonic order."""
+    failures: list[str] = []
+    for label, fx in (("1x", f1), ("10x_history", fh), ("10x_full", ff)):
+        for phase in ("seq_time_inversions_raw", "seq_time_inversions_final"):
+            inv = fx[phase]
+            if inv["global"] != 0 or inv["per_drive"] != 0:
+                failures.append(f"[fixture:{label}] {phase} non-zero: {inv}")
+        if fx["remaining_overdue_deadlines"] != 0:
+            failures.append(f"[fixture:{label}] remaining_overdue_deadlines={fx['remaining_overdue_deadlines']}")
+
+    if fh["drives"] != f1["drives"]:
+        failures.append(f"[fixture:10x_history] drive count changed: {f1['drives']} -> {fh['drives']}")
+    if ff["drives"] != 10 * f1["drives"]:
+        failures.append(f"[fixture:10x_full] drive count not 10x: {f1['drives']} -> {ff['drives']}")
+
+    ev_min = 8.5 if smoke else 9.5
+    sub_min = 8.0 if smoke else 9.0
+    ratios: dict[str, Any] = {
+        "10x_history_total_events_ratio": round(fh["total_events"] / max(1, f1["total_events"]), 3),
+        "10x_history_hot_events_ratio": round(fh["hot_events"] / max(1, f1["hot_events"]), 3),
+        "10x_full_total_events_ratio": round(ff["total_events"] / max(1, f1["total_events"]), 3),
+        "10x_full_hot_events_ratio": round(ff["hot_events"] / max(1, f1["hot_events"]), 3),
+        "10x_history_subjects_by_kind_ratio": {},
+        "10x_history_hot_subjects_by_kind_ratio": {},
+        "10x_full_hot_subjects_by_kind_ratio": {},
+    }
+    if ratios["10x_history_total_events_ratio"] < ev_min:
+        failures.append(f"[fixture:10x_history] total_events ratio {ratios['10x_history_total_events_ratio']} < {ev_min}")
+    if ratios["10x_history_hot_events_ratio"] < ev_min:
+        failures.append(f"[fixture:10x_history] hot_events ratio {ratios['10x_history_hot_events_ratio']} < {ev_min}")
+    if ratios["10x_full_total_events_ratio"] < ev_min:
+        failures.append(f"[fixture:10x_full] total_events ratio {ratios['10x_full_total_events_ratio']} < {ev_min}")
+    if ratios["10x_full_hot_events_ratio"] < ev_min:
+        failures.append(f"[fixture:10x_full] hot_events ratio {ratios['10x_full_hot_events_ratio']} < {ev_min}")
+
+    for kind in CORE_SUBJECT_KINDS:
+        c1 = f1["subjects_by_kind"].get(kind, 0)
+        ch = fh["subjects_by_kind"].get(kind, 0)
+        h1 = f1["hot_subjects_by_kind"].get(kind, 0)
+        hh = fh["hot_subjects_by_kind"].get(kind, 0)
+        hf = ff["hot_subjects_by_kind"].get(kind, 0)
+        r_all = round(ch / max(1, c1), 3)
+        r_hh = round(hh / max(1, h1), 3)
+        r_hf = round(hf / max(1, h1), 3)
+        ratios["10x_history_subjects_by_kind_ratio"][kind] = r_all
+        ratios["10x_history_hot_subjects_by_kind_ratio"][kind] = r_hh
+        ratios["10x_full_hot_subjects_by_kind_ratio"][kind] = r_hf
+        if c1 == 0 or h1 == 0:
+            failures.append(f"[fixture:1x] missing core subject kind {kind}")
+        if r_all < sub_min:
+            failures.append(f"[fixture:10x_history] subjects[{kind}] ratio {r_all} < {sub_min} ({c1} -> {ch})")
+        if r_hh < sub_min:
+            failures.append(f"[fixture:10x_history] hot_subjects[{kind}] ratio {r_hh} < {sub_min} ({h1} -> {hh})")
+        if r_hf < sub_min:
+            failures.append(f"[fixture:10x_full] hot_subjects[{kind}] ratio {r_hf} < {sub_min} ({h1} -> {hf})")
+
+    return ratios, failures
+
+
 def compare_strict(
     res_a: Mapping[str, Any],
     res_b: Mapping[str, Any],
     *,
     ops: Sequence[str],
-    allow_all_time_spend_diff: bool = False,
+    allow_all_time_spend_diff: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Strict absolute equality gate (== on rows_read, rows_written, btree_reads, trigger_reads, breakdown, output)."""
     rows: list[dict[str, Any]] = []
@@ -1563,7 +2129,7 @@ def compare_strict(
         if allow_all_time_spend_diff and op == "page:spend":
             cmp_a = {k: v for k, v in sa.items() if k != "all_time_usd"}
             cmp_b = {k: v for k, v in sb.items() if k != "all_time_usd"}
-            parity_ok = cmp_a == cmp_b
+            parity_ok = cmp_a == cmp_b and sb["all_time_usd"] > sa["all_time_usd"]
         else:
             parity_ok = sa == sb
         uncounted = bool(
@@ -1680,34 +2246,61 @@ def _format_table(title: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
     return lines
 
 
+def _format_counts_table(title: str, f1: Mapping[str, Any], fh: Mapping[str, Any], ff: Mapping[str, Any], key: str) -> list[str]:
+    kinds = sorted(set(f1[key]) | set(fh[key]) | set(ff[key]))
+    lines = [
+        f"### {title}",
+        "| Kind | 1x | 10x_history | 10x_full |",
+        "|---|---:|---:|---:|",
+    ]
+    for k in kinds:
+        lines.append(f"| `{k}` | {f1[key].get(k, 0)} | {fh[key].get(k, 0)} | {ff[key].get(k, 0)} |")
+    lines.append("")
+    return lines
+
+
 def format_markdown(report: Mapping[str, Any]) -> str:
     f1, fh, ff = report["fixtures"]["1x"], report["fixtures"]["10x_history"], report["fixtures"]["10x_full"]
     gdl = report["growing_drive_list"]
     sp_1 = report["results"]["1x"]["page:spend"]["output_sig"]
     sp_h = report["results"]["10x_history"]["page:spend"]["output_sig"]
     sp_f = report["results"]["10x_full"]["page:spend"]["output_sig"]
+    rt = report["sqlite_runtime"]
+    mode_tag = " [SMOKE ONLY — NOT FINAL 1x/10x GATE]" if report["mode"] == "smoke" else ""
     lines = [
-        f"# SQLite Row-Count Gate Evidence (`{report['candidate_sha']}`)",
+        f"# SQLite-Only Row-Count Gate Evidence (`{report['candidate_sha']}`){mode_tag}",
+        "**Scope**: SQLite-only (`rows_read`, `rows_written`, `trigger_reads`, `btree_reads`, `fullscan_steps`, "
+        "`pages_hit`/`pages_miss`). Does **not** measure in-memory Python loops, reducer/JSON CPU, latency, or RSS.",
         (
-            f"SQLite `{report['self_test']['sqlite_version']}` "
+            f"- Instrumented SQLite: `{rt['instrumented_sqlite_version']}` "
             f"(verified `sqlite3.c` SHA-256 `{SQLITE_C_SHA256[:12]}...`; "
-            "`SQLITE_ENABLE_STMT_SCANSTATUS` + `sqlite3_preupdate_hook` + trigger/B-tree counters + authorizer)."
+            "`SQLITE_ENABLE_STMT_SCANSTATUS` + `sqlite3_preupdate_hook` + trigger/B-tree counters + authorizer)\n"
+            f"- Candidate runtime SQLite: `{rt['runtime_sqlite_version']}` "
+            f"(Python `{rt['runtime_python_version']}`, mp default `{rt['mp_start_method']}`, "
+            f"builder used `{report['build_info']['1x']['mp_method']}`, "
+            f"version_match=`{rt['sqlite_version_match']}`)"
         ),
         (
-            f"- `1x`: {f1['total_events']} events / {f1['drives']} drives "
-            f"(hot={f1['hot_events']} events, {f1['hot_subjects']} subjects)\n"
-            f"- `10x_history`: {fh['total_events']} events / {fh['drives']} drives "
-            f"(hot={fh['hot_events']} events, {fh['hot_subjects']} subjects)\n"
-            f"- `10x_full`: {ff['total_events']} events / {ff['drives']} drives "
-            f"(hot={ff['hot_events']} events, {ff['hot_subjects']} subjects)"
+            f"- `1x`: {f1['total_events']} events / {f1['total_subjects']} subjects / {f1['drives']} drives "
+            f"(hot `{f1['hot_drive']}`={f1['hot_events']} events, {f1['hot_subjects']} subjects; "
+            f"inversions={f1['seq_time_inversions_final']}, overdue_rem={f1['remaining_overdue_deadlines']})\n"
+            f"- `10x_history`: {fh['total_events']} events / {fh['total_subjects']} subjects / {fh['drives']} drives "
+            f"(hot `{fh['hot_drive']}`={fh['hot_events']} events, {fh['hot_subjects']} subjects; "
+            f"inversions={fh['seq_time_inversions_final']}, overdue_rem={fh['remaining_overdue_deadlines']})\n"
+            f"- `10x_full`: {ff['total_events']} events / {ff['total_subjects']} subjects / {ff['drives']} drives "
+            f"(hot `{ff['hot_drive']}`={ff['hot_events']} events, {ff['hot_subjects']} subjects; "
+            f"inversions={ff['seq_time_inversions_final']}, overdue_rem={ff['remaining_overdue_deadlines']})"
         ),
         "",
+        *_format_counts_table("Fixture Events by Kind (All Drives)", f1, fh, ff, "events_by_kind"),
+        *_format_counts_table("Fixture Subjects by Kind (All Drives)", f1, fh, ff, "subjects_by_kind"),
+        *_format_counts_table("Hot-Drive Subjects by Kind", f1, fh, ff, "hot_subjects_by_kind"),
         *_format_table(
-            "1. Strict Exact Equality: `1x` vs `10x_history` (Same 24 Drives, Growing History)",
+            "1. Strict Exact Equality (SQLite-Only): `1x` vs `10x_history` (Same Drives, True 10x Representative History)",
             report["comparison_history"],
         ),
         *_format_table(
-            "2. Strict Exact Equality: `1x` vs `10x_full` (Per-Drive Ops Under 240 Drives + 10x Hot History)",
+            "2. Strict Exact Equality (SQLite-Only): `1x` vs `10x_full` (Per-Drive Ops Under 10x Drives + 10x Hot History)",
             report["comparison_full"],
         ),
         "## 3. Growing Drive List & Fixture Spend Totals (Unnormalized Actual Totals)",
@@ -1725,24 +2318,28 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             f"`10x_full` today=${sp_f['today_usd']} all_time=${sp_f['all_time_usd']}"
         ),
         "",
-        f"**Verdict**: `{'PASS' if not report['failures'] else 'FAIL'}` ({len(report['failures'])} issue(s)).",
+        f"**Verdict (SQLite-only{', smoke' if report['mode'] == 'smoke' else ''})**: "
+        f"`{'PASS' if not report['failures'] else 'FAIL'}` ({len(report['failures'])} issue(s)).",
     ]
     for f in report["failures"]:
         lines.append(f"- {f}")
     lines.append("")
-    lines.append("**Explicit Exclusions**:")
+    lines.append("**Limitations & Explicit Exclusions**:")
+    for lim in report["limitations"]:
+        lines.append(f"- {lim}")
     for ex in report["exclusions"]:
         lines.append(f"- {ex['item']}: {ex['reason']}")
     return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Strict SQLite actual rows read/written harness (1x vs 10x).")
+    ap = argparse.ArgumentParser(description="Strict SQLite-only actual rows read/written harness (1x vs 10x).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_pre = sub.add_parser("preflight")
     p_pre.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()) / "ccu-rows")
     p_pre.add_argument("--scales", type=float, nargs="+", default=[1.0, 10.0])
+    p_pre.add_argument("--smoke", action="store_true")
 
     p_prep = sub.add_parser("prepare")
     p_prep.add_argument("--work-dir", type=Path, required=True)
@@ -1751,13 +2348,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--candidate-dir", type=Path, required=True)
+    p_run.add_argument("--candidate-python", type=Path, default=Path(sys.executable))
     p_run.add_argument("--work-dir", type=Path, required=True)
     p_run.add_argument("--out", type=Path, required=True)
     p_run.add_argument("--scales", type=float, nargs=2, default=[1.0, 10.0])
+    p_run.add_argument("--pin-sha", default=PINNED_CANDIDATE_SHA)
+    p_run.add_argument("--allow-dirty", action="store_true")
+    p_run.add_argument("--smoke", action="store_true", help="Cheap startup smoke (4 drives, 4.8k->48k events).")
     args = ap.parse_args(argv)
 
     if args.cmd == "preflight":
-        info = preflight(args.work_dir, args.scales)
+        info = preflight(args.work_dir, args.scales, smoke=args.smoke)
         print(json.dumps(info, indent=2))
         return 0 if info["ok"] else 1
 
@@ -1766,7 +2367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(info, indent=2))
         return 0
 
-    pf = preflight(args.work_dir, args.scales)
+    pf = preflight(args.work_dir, args.scales, smoke=args.smoke)
     if not pf["ok"]:
         print(json.dumps(pf, indent=2), file=sys.stderr)
         return 2
@@ -1775,65 +2376,130 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     cand = args.candidate_dir.resolve()
+    cand_python = args.candidate_python.resolve()
     sha = subprocess.check_output(["git", "-C", str(cand), "rev-parse", "HEAD"], text=True).strip()
+    if args.pin_sha and sha != args.pin_sha:
+        print(f"Candidate SHA mismatch: got {sha}, expected --pin-sha {args.pin_sha}", file=sys.stderr)
+        return 2
+    dirty = subprocess.check_output(["git", "-C", str(cand), "status", "--porcelain"], text=True).strip()
+    if dirty and not args.allow_dirty:
+        print(f"Candidate checkout {cand} is dirty (pass --allow-dirty to override)", file=sys.stderr)
+        return 2
+
+    # Probe candidate runtime Python & SQLite + verify importable `perf` via subprocess.
+    cand_rt = _probe_candidate_runtime(cand, cand_python)
+    base_events = SMOKE_BASE_EVENTS if args.smoke else int(cand_rt["events_1x"])
+    base_drives = SMOKE_BASE_DRIVES if args.smoke else int(cand_rt["drives_1x"])
+
     if str(cand) not in sys.path:
         sys.path.insert(0, str(cand))
 
-    # Measurement phase: ZERO downloads — requires prepare to have compiled & verified libsqlite3_scanstat.so.
+    # Measurement phase: ZERO downloads — requires `prepare` to have compiled & verified libsqlite3_scanstat.so.
     lib = _open_prepared_lib(args.work_dir)
     harness = CounterHarness(lib)
     self_test = verify_counter_self_test(harness)
+    inst_sqlite = self_test["sqlite_version"]
+    rt_sqlite = cand_rt["sqlite_version"]
+    sqlite_runtime = {
+        "runtime_python_version": cand_rt["python_version"],
+        "runtime_sqlite_version": rt_sqlite,
+        "harness_python_version": platform.python_version(),
+        "harness_stdlib_sqlite_version": sqlite3.sqlite_version,
+        "instrumented_sqlite_version": inst_sqlite,
+        "sqlite_version_match": rt_sqlite == inst_sqlite,
+        "mp_start_method": cand_rt["mp_start_method"],
+        "perf_file": cand_rt["perf_file"],
+    }
+    limitations = [
+        "SQLite-only measurement: proves SQLite row/trigger/B-tree work only; does not measure in-memory Python loops, reducer CPU, JSON serialization, latency, or RSS.",
+        (
+            f"SQLite version comparison: candidate runtime uses SQLite {rt_sqlite} (Python {cand_rt['python_version']}), "
+            f"whereas instrumented row counts compile verified SQLite {inst_sqlite} amalgamation"
+            + (
+                " (versions differ; query planner / index selection could diverge between versions)."
+                if rt_sqlite != inst_sqlite
+                else " (versions match)."
+            )
+        ),
+        "B-tree depth O(log N): page hits/misses can grow logarithmically with table size even when logical rows read/written are strictly equal (==).",
+        "Synthetic workload with in-process stubbed adapters (Slack/GitHub/CCI/agent CLIs); bounded to 1x vs 10x (no 100x).",
+    ]
 
-    stream_path = args.work_dir / "run-target-1.jsonl"
-    _write_synthetic_stream(stream_path)
+    # Fresh pin-specific scratch directory inside work_dir (cleaned up automatically on exit).
+    scratch = args.work_dir / f"scratch-{sha[:12]}-{os.getpid()}"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(parents=True, exist_ok=False)
 
-    perf_mod = _load_perf_module(cand)
+    end_ts = time.time()
+    build_info: dict[str, Any] = {}
+    fixtures: dict[str, Any] = {}
+    results: dict[str, Any] = {}
+    try:
+        stream_path = scratch / "run-target-1.jsonl"
+        _write_synthetic_stream(stream_path)
 
-    # Phase 1: 1x baseline (24 drives)
-    db_1x_raw = args.work_dir / "fixture-1x-raw.db"
-    db_1x = args.work_dir / "fixture-1x.db"
-    perf_mod.fixture(db_1x_raw, 1.0)
-    shutil.copy2(db_1x_raw, db_1x)
-    meta_1x = _augment_fixture(db_1x, hot_growth_units=0, other_growth_units=0, stream_path=stream_path)
-    res_1x = asyncio.run(_measure_fixture(harness, db_1x, meta_1x, args.work_dir, "1x", now_ts=meta_1x["now_ts"]))
-    db_1x.unlink(missing_ok=True)
+        for tag in ("1x", "10x_history", "10x_full"):
+            db_path = scratch / f"fixture-{tag}.db"
+            _unlink_db(db_path)
+            build_info[tag] = _build_fixture_subprocess(
+                cand,
+                cand_python,
+                scratch,
+                db_path,
+                mode=tag,
+                base_events=base_events,
+                base_drives=base_drives,
+                end=end_ts,
+            )
+            fixtures[tag] = _augment_fixture(db_path, end_ts=end_ts, stream_path=stream_path)
+            results[tag] = asyncio.run(
+                _measure_fixture(
+                    harness,
+                    db_path,
+                    fixtures[tag],
+                    scratch,
+                    tag,
+                    now_ts=fixtures[tag]["now_ts"],
+                )
+            )
+            _unlink_db(db_path)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
-    # Phase 2: 10x_history (same 24 drives cloned from 1x_raw + 9x hot-drive & unrelated-drive history)
-    db_10h = args.work_dir / "fixture-10x-history.db"
-    shutil.copy2(db_1x_raw, db_10h)
-    db_1x_raw.unlink(missing_ok=True)
-    meta_10h = _augment_fixture(db_10h, hot_growth_units=9, other_growth_units=9, stream_path=stream_path)
-    res_10h = asyncio.run(
-        _measure_fixture(harness, db_10h, meta_10h, args.work_dir, "10x-history", now_ts=meta_10h["now_ts"])
+    ratios, fail_fix = verify_fixture_invariants(
+        fixtures["1x"], fixtures["10x_history"], fixtures["10x_full"], smoke=args.smoke
     )
-    db_10h.unlink(missing_ok=True)
-
-    # Phase 3: 10x_full (240 drives via evals/perf.py 10x + 9x hot-drive history)
-    db_10f = args.work_dir / "fixture-10x-full.db"
-    perf_mod.fixture(db_10f, 10.0)
-    meta_10f = _augment_fixture(db_10f, hot_growth_units=9, other_growth_units=0, stream_path=stream_path)
-    res_10f = asyncio.run(
-        _measure_fixture(harness, db_10f, meta_10f, args.work_dir, "10x-full", now_ts=meta_10f["now_ts"])
-    )
-    db_10f.unlink(missing_ok=True)
-
-    all_ops = sorted(set(res_1x) | set(res_10h))
+    all_ops = sorted(set(results["1x"]) | set(results["10x_history"]))
     per_drive_ops = [op for op in all_ops if op != "page:drives_list"]
-    comp_h, fail_h = compare_strict(res_1x, res_10h, ops=all_ops, allow_all_time_spend_diff=False)
-    comp_f, fail_f = compare_strict(res_1x, res_10f, ops=per_drive_ops, allow_all_time_spend_diff=True)
-    gdl, fail_g = summarize_growing_drive_list(res_1x, meta_1x, res_10f, meta_10f)
-    failures = [f"[10x_history] {x}" for x in fail_h] + [f"[10x_full] {x}" for x in fail_f] + fail_g
+    comp_h, fail_h = compare_strict(
+        results["1x"], results["10x_history"], ops=all_ops, allow_all_time_spend_diff=True
+    )
+    comp_f, fail_f = compare_strict(
+        results["1x"], results["10x_full"], ops=per_drive_ops, allow_all_time_spend_diff=True
+    )
+    gdl, fail_g = summarize_growing_drive_list(
+        results["1x"], fixtures["1x"], results["10x_full"], fixtures["10x_full"]
+    )
+    failures = fail_fix + [f"[10x_history] {x}" for x in fail_h] + [f"[10x_full] {x}" for x in fail_f] + fail_g
 
     report = {
+        "scope": "sqlite_only",
+        "mode": "smoke" if args.smoke else "full_1x_10x",
         "candidate_sha": sha,
+        "pin_sha": args.pin_sha,
         "preflight": pf,
+        "sqlite_runtime": sqlite_runtime,
         "self_test": self_test,
-        "fixtures": {"1x": meta_1x, "10x_history": meta_10h, "10x_full": meta_10f},
-        "results": {"1x": res_1x, "10x_history": res_10h, "10x_full": res_10f},
+        "build_info": build_info,
+        "fixture_ratios": ratios,
+        "fixtures": fixtures,
+        "results": results,
         "comparison_history": comp_h,
         "comparison_full": comp_f,
         "growing_drive_list": gdl,
         "failures": failures,
+        "limitations": limitations,
         "exclusions": list(EXCLUSIONS),
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
