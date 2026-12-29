@@ -1994,15 +1994,16 @@ def _synthetic_blocks_decision() -> dict:
                 "visual": "arch",
                 "source": json.dumps({
                     "arch": 1,
+                    "name": "synthetic-cache",
                     "title": "Synthetic cache topology",
                     "nodes": [
-                        {"id": "req", "name": "Router", "role": "Dispatches lookups"},
-                        {"id": "s1", "name": "Shard A", "medium": "memory"},
-                        {"id": "s2", "name": "Shard B", "medium": "memory"},
+                        {"id": "req", "kind": "service", "name": "Router", "role": "Dispatches lookups"},
+                        {"id": "s1", "kind": "store", "name": "Shard A", "medium": "memory"},
+                        {"id": "s2", "kind": "store", "name": "Shard B", "medium": "memory"},
                     ],
                     "edges": [
-                        {"from": "req", "to": "s1", "label": "hash even"},
-                        {"from": "req", "to": "s2", "label": "hash odd"},
+                        {"from": "req", "to": "s1", "kind": "sync", "label": "hash even"},
+                        {"from": "req", "to": "s2", "kind": "sync", "label": "hash odd"},
                     ],
                     "stories": [
                         {"id": "normal", "label": "Steady state", "steps": [
