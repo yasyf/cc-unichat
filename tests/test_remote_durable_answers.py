@@ -152,8 +152,8 @@ async def test_remote_first_launch_sequence_priority_isolation_cap_and_skips(
     assert len(ids) == 8
     assert ids[:5] == ["c17ed01aaaa", "57a4d01bbbb", "aaaa1111111", "10ca101aaaa", "bbbb2222222"]
     assert "Use Valkey\nNotes: local only" in durable
-    assert all(x not in ids for x in ("57a1e01cccc", "aabbcc10001", "aabbcc10002", "cccc3333333"))
-    assert ids.count("3333333cccc") == 1
+    assert all(x not in ids for x in ("57a1e01cccc", "aabbcc10001", "aabbcc10002", "4444444dddd"))
+    assert "cccc3333333" in ids and ids.count("3333333cccc") == 1
 
     # Restart dedupe and resumed remote session both skip lookup and heading.
     calls.clear()
