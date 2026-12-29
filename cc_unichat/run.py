@@ -453,7 +453,7 @@ async def environment(
     is_pi = pi.is_pi(role, profile, lane_model, task_model=task_model)
     is_codex = not is_pi and codex.is_codex(task_model or profile["model"])
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if is_codex else {}
-    packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
+    plugin = ["ccu@pi" if is_pi else str(PLUGIN)] if profile.get("plugin") else []
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     dr = drive if drive is not None else hosts.DRIVE.get()
     hooks = {
@@ -463,7 +463,7 @@ async def environment(
         "HOOKS_CCU_RUN": run,
         "HOOKS_CCN_REPOS": repos,
         "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": packs,
+        "CAPT_HOOK_PACKS": os.pathsep.join([*session["pi_packs" if is_pi else "packs"], *plugin]),
     }
     allow = mcp_allow(profile)
     if is_pi:
@@ -1354,12 +1354,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     write_step(stream, str(found.get("pid") or ""), 0)
                     WATCHER.fresh.add((head["host"], head["step"]))
                 else:
-                    base_env = (
-                        {"CCU_RUN": data["run"]}
-                        | ({"CCU_URL": effects.URL} if effects.URL else {})
-                        | ({"CCU_DRIVE": drive_id} if drive_id else {})
-                    )
-                    extra = base_env | identities()[1]
+                    extra = dict.fromkeys(("CCU_RUN", "HOOKS_CCU_RUN"), data["run"]) | identities()[1]
+                    extra |= {"CCU_URL": effects.URL} if effects.URL else {}
+                    extra |= {"CCU_DRIVE": drive_id} if drive_id else {}
                     pi_env, fifo = {}, ""
                     want = bool(at) and (node == "work" or (role == "implement" and not fresh))
                     ref_out, pushes = f"refs/heads/ccu/{id}", bool(profile.get("pushes"))

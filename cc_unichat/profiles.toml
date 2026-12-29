@@ -39,6 +39,7 @@ args = [
 prelude = ["sh", "-c", 'f=$(mktemp) && trap "rm -f $f" 0 && trap "exit 143" HUP INT TERM && dd bs=$0 count=1 of="$f" 2>/dev/null && cat | "$@" --append-system-prompt-file "$f"']
 settings = { autoMemoryEnabled = false, skillListingMaxDescChars = 300, enabledPlugins = { "captain-hook@captain-hook" = true } }
 packs = ["cc-notes@cc-notes"]
+pi_packs = ["cc-notes@pi"]
 disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "ScheduleWakeup", "CronCreate"]
 denied = []
 
@@ -188,6 +189,13 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 [pi]
 args = ["--no-approve", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes", "--exclude-tools", "enter_plan_mode,exit_plan_mode,AskUserQuestion"]
 packages = []
+local_packages = [
+    { source = "git:github.com/yasyf/captain-hook@027711374b1a6a48b9162ce495a1c5c2a19ba042", skills = [] },
+    "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9",
+]
+local_plugin_packages = [
+    "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b",
+]
 mcp = true
 exposure = "direct"
 

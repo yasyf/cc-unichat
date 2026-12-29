@@ -1318,7 +1318,7 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     assert calls[2] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
     assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu")
     assert calls[4].startswith(f"step --detach --ttl 24h --id ccu-{seq}-0 --stdin m-1 --config c.yaml -- env ")
-    assert f"CCU_RUN=run-{seq}" in calls[4]
+    assert f" CCU_RUN=run-{seq} " in calls[4] and f" HOOKS_CCU_RUN=run-{seq} " in calls[4]
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in calls[4]
     assert "CLAUDE_CODE_PROMPT_CACHE_TTL=5m" in calls[4]
     assert "claude -p --output-format stream-json" in calls[4] and "--model opus --effort high" in calls[4]
@@ -1459,7 +1459,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             assert argv[argv.index("--provider") + 1] == provider
         assert argv[argv.index("--model") + 1] == model
         assert argv[argv.index("--thinking") + 1] == profile["effort"]
-        plugin = []
+        plugin = ["ccu@pi"] if profile.get("plugin") else []
     elif is_codex:
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == profile["model"]
         overrides = codex_overrides(argv)
@@ -1497,7 +1497,8 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     env = await environment("run-1", role)
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
-    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*PROFILES["session"]["packs"], *plugin]
+    packs = PROFILES["session"]["pi_packs" if is_pi else "packs"]
+    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == [*packs, *plugin]
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
     assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == PROFILES["session"]["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"]

@@ -460,7 +460,9 @@ async def wait_until(pred: Any, *, timeout: float = 15.0) -> Any:
         await asyncio.sleep(0.005)
 
 
-def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
+def setup_fake_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, clear_packages: bool = True
+) -> tuple[Path, Path, Path, Path]:
     home = tmp_path / "ccu"
     home.mkdir(mode=0o700, exist_ok=True)
     reg_dir = tmp_path / "r"
@@ -479,16 +481,21 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
     monkeypatch.delenv("FAKE_PI_GIT_MIRROR", raising=False)
     monkeypatch.delenv("FAKE_PI_SKIP_GIT", raising=False)
-    monkeypatch.setitem(
-        hosts.PROFILES,
-        "pi",
-        {
-            **hosts.PROFILES["pi"],
-            "binary": str(fake_bin),
-            "mcp": False,
-            "packages": [],
-        },
-    )
+    if clear_packages:
+        monkeypatch.setitem(
+            hosts.PROFILES,
+            "pi",
+            {
+                **hosts.PROFILES["pi"],
+                "binary": str(fake_bin),
+                "mcp": False,
+                "packages": [],
+                "local_packages": [],
+                "local_plugin_packages": [],
+            },
+        )
+    else:
+        monkeypatch.setattr(pi, "resolve_binary", lambda *, local=True: str(fake_bin))
     return home, reg_dir, log_file, gate_dir
 
 
@@ -1948,7 +1955,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
         assert hidden not in prep_seen[0]["env_body"]
     assert "ANTHROPIC_API_KEY" not in os.environ
     assert "sk-ant-box-secret" not in " ".join(argv)
-    assert f"CCU_RUN={eff.data['run']}" in argv
+    assert f"CCU_RUN={eff.data['run']}" in argv and f"HOOKS_CCU_RUN={eff.data['run']}" in argv
     assert "CCU_URL=https://mac.tail.ts.net:41330/" in argv
     assert f"PI_CODING_AGENT_DIR={box_home}/.local/state/cc-unichat/pi/agents/builder" in argv
     assert f"PI_CODING_AGENT_SESSION_DIR={box_home}/.local/state/cc-unichat/pi/sessions" in argv
@@ -2585,6 +2592,147 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
 
 
 @pytest.mark.anyio
+async def test_local_pi_environment_selects_pi_pack_ids_and_role_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+    ch_pkg = {"source": "git:github.com/yasyf/captain-hook@027711374b1a6a48b9162ce495a1c5c2a19ba042", "skills": []}
+    notes_pkg = "git:github.com/yasyf/cc-notes@9ee480a803b786d906fc06fba8d8f577a25022c9"
+    ccu_pkg = "git:github.com/yasyf/cc-unichat@e305411d435e0e26fd41e27ba827d7854a0ca92b"
+
+    def read_pkgs(env: dict[str, str]) -> list[Any]:
+        return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
+
+    find_pi = await run.environment("run-find-pi", "find", task_model="pi:neon")
+    op_pi = await run.environment("run-op-pi", "operator", task_model="pi:neon")
+    owner_pi = await run.environment("run-owner-pi", "owner", lane_model="pi:neon")
+    assert find_pi["CAPT_HOOK_PACKS"] == "cc-notes@pi"
+    assert op_pi["CAPT_HOOK_PACKS"] == owner_pi["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
+    assert read_pkgs(find_pi) == [ch_pkg, notes_pkg]
+    assert read_pkgs(op_pi) == read_pkgs(owner_pi) == [ch_pkg, notes_pkg, ccu_pkg]
+    impl_default = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-0")
+    assert json.loads(impl_default["files"]["settings.json"] or "{}")["packages"] == []
+
+    checked: list[tuple[str, str]] = []
+
+    async def fake_git(*argv: str) -> tuple[int, str]:
+        pin = argv[-1].removesuffix("^{commit}")
+        checked.append((argv[2], pin))
+        return 0, f"{pin}\n{pin}\n"
+
+    op_dir, find_dir = Path(op_pi["PI_CODING_AGENT_DIR"]), Path(find_pi["PI_CODING_AGENT_DIR"])
+    await pi.verify_packages(find_dir, hosts.PROFILES["role"]["find"], fake_git)
+    assert checked == [
+        (str(find_dir / "git/github.com/yasyf/captain-hook/.git"), "027711374b1a6a48b9162ce495a1c5c2a19ba042"),
+        (str(find_dir / "git/github.com/yasyf/cc-notes/.git"), "9ee480a803b786d906fc06fba8d8f577a25022c9"),
+    ]
+    checked.clear()
+    await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], fake_git)
+    assert checked == [
+        (str(op_dir / "git/github.com/yasyf/captain-hook/.git"), "027711374b1a6a48b9162ce495a1c5c2a19ba042"),
+        (str(op_dir / "git/github.com/yasyf/cc-notes/.git"), "9ee480a803b786d906fc06fba8d8f577a25022c9"),
+        (str(op_dir / "git/github.com/yasyf/cc-unichat/.git"), "e305411d435e0e26fd41e27ba827d7854a0ca92b"),
+    ]
+
+    async def stale_plugin(*argv: str) -> tuple[int, str]:
+        pin = argv[-1].removesuffix("^{commit}")
+        return (0, f"deadbeef\n{pin}\n") if "cc-unichat" in argv[2] else (0, f"{pin}\n{pin}\n")
+
+    with pytest.raises(RuntimeError, match="missing or stale pi package checkout") as exc:
+        await pi.verify_packages(op_dir, hosts.PROFILES["role"]["operator"], stale_plugin)
+    assert ccu_pkg in str(exc.value)
+
+    monkeypatch.setitem(hosts.PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
+    find_extra = await run.environment("run-find-x", "find", task_model="pi:neon")
+    op_extra = await run.environment("run-op-x", "operator", task_model="pi:neon")
+    assert find_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi"])
+    assert op_extra["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
+
+    existing = ["npm:pi-notify@1.5.0"]
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
+    assert read_pkgs(await run.environment("run-find-cfg", "find", task_model="pi:neon")) == [
+        *existing,
+        ch_pkg,
+        notes_pkg,
+    ]
+    assert read_pkgs(await run.environment("run-op-cfg", "operator", task_model="pi:neon")) == [
+        *existing,
+        ch_pkg,
+        notes_pkg,
+        ccu_pkg,
+    ]
+    impl_cfg = pi.remote_prepare("implement", hosts.PROFILES["role"]["implement"], step="ccu-1-1")
+    assert json.loads(impl_cfg["files"]["settings.json"] or "{}")["packages"] == existing
+
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "pi_packages": []})
+    assert read_pkgs(await run.environment("run-op-over", "operator", task_model="pi:neon")) == []
+
+
+@pytest.mark.anyio
+async def test_shipped_pi_defaults_refuse_missing_and_stale_checkouts_without_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch, clear_packages=False)
+    origin, work = tmp_path / "stale-origin.git", tmp_path / "stale-work"
+
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "--bare", "-b", "main", str(origin))
+    git("clone", str(origin), str(work))
+    (work / "ext.ts").write_text("stale\n")
+    git("-C", str(work), "add", "ext.ts")
+    git("-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "stale")
+    git("-C", str(work), "push", "-u", "origin", "main")
+
+    want_ch = hosts.PROFILES["pi"]["local_packages"][0]["source"]
+    want_local = list(hosts.PROFILES["pi"]["local_packages"])
+    want_plugin = [*want_local, *hosts.PROFILES["pi"]["local_plugin_packages"]]
+
+    def log_rows() -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in log_file.read_text().splitlines()] if log_file.is_file() else []
+
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "check shipped", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s1, effs1 = step(s, 3, "task", "ask-1", {"brief": "find miss", "role": "find", "model": "pi:neon"})
+    eff1 = next(e for e in effs1 if e.kind == "run.start" and e.data["role"] == "find")
+    k1, _, d1 = await run.start("3.0", eff1, s1)
+    assert k1 == "run.ended" and d1["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {want_ch}" in d1["result"]
+    rows1 = log_rows()
+    assert len(rows1) == 1 and rows1[0]["op"] == "launch" and rows1[0]["packages"] == want_local
+    await wait_until(lambda: not run.living(rows1[0]["pid"]))
+
+    ch_dir = home / "pi" / "agents" / "find" / "git" / "github.com" / "yasyf" / "captain-hook"
+    git("clone", "-q", str(origin), str(ch_dir))
+    s2, effs2 = step(s, 4, "task", "ask-1", {"brief": "find stale", "role": "find", "model": "pi:neon"})
+    eff2 = next(e for e in effs2 if e.kind == "run.start" and e.data["role"] == "find")
+    k2, _, d2 = await run.start("4.0", eff2, s2)
+    assert k2 == "run.ended" and d2["outcome"] == "unstarted"
+    assert f"missing or stale pi package checkout: {want_ch}" in d2["result"]
+    rows2 = log_rows()
+    assert len(rows2) == 2 and all(r["op"] == "launch" for r in rows2)
+    await wait_until(lambda: not run.living(rows2[-1]["pid"]))
+
+    tok = hosts.DRIVE.set("drive-guard")
+    try:
+        so, effso = step(setup_pi_lane(model="pi:neon"), 2, "lane.asked", "lane-pi", {"text": "owner miss"})
+        effo = next(e for e in effso if e.kind == "run.start")
+        ko, _, do = await run.start("2.0", effo, so)
+        assert ko == "run.ended" and do["outcome"] == "unstarted"
+        assert f"missing or stale pi package checkout: {want_ch}" in do["result"]
+        assert not pi.meta_path(home, "lane-pi", "drive-guard").exists()
+        rows3 = log_rows()
+        assert len(rows3) == 3 and rows3[-1]["packages"] == want_plugin and rows3[-1]["drive"] == "drive-guard"
+        assert not any(r["op"] == "turn" for r in rows3)
+        await wait_until(lambda: not run.living(rows3[-1]["pid"]))
+    finally:
+        hosts.DRIVE.reset(tok)
+
+
+@pytest.mark.anyio
 async def test_local_pi_verifies_git_package_checkouts_before_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2612,7 +2760,11 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
     monkeypatch.setitem(
         hosts.PROFILES,
         "pi",
-        {**hosts.PROFILES["pi"], "packages": [{"source": ch_src, "skills": []}, notes_src, plugin_src]},
+        {
+            **hosts.PROFILES["pi"],
+            "local_packages": [{"source": ch_src, "skills": []}, notes_src],
+            "local_plugin_packages": [plugin_src],
+        },
     )
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "checkout": False})
     monkeypatch.setenv("FAKE_PI_GIT_MIRROR", str(origin))

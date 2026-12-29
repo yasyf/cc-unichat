@@ -125,10 +125,13 @@ def validate_package(entry: Any) -> str | dict[str, Any]:
 
 
 def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
-    raw = (PROFILES.get("pi") or {}).get("packages", ()) if (r := profile.get("pi_packages")) is None else r
-    if isinstance(raw, str | bytes) or not isinstance(raw, Sequence):
+    cfg, raw = PROFILES.get("pi") or {}, profile.get("pi_packages")
+    extra = ("local_packages", "local_plugin_packages")[: 1 + bool(profile.get("plugin"))]
+    keys = ("packages", *(extra if profile.get("host") == "local" else ()))
+    seqs = [raw] if raw is not None else [cfg.get(k, ()) for k in keys]
+    if any(isinstance(seq, str | bytes) or not isinstance(seq, Sequence) for seq in seqs):
         raise ValueError("pi packages must be a list")
-    items = [validate_package(entry) for entry in raw]
+    items = [validate_package(entry) for seq in seqs for entry in seq]
     return tuple({json.dumps(item, sort_keys=True): item for item in items}.values())
 
 
