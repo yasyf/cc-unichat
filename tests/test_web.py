@@ -22,7 +22,7 @@ from cc_unichat.effects import Outcome
 from cc_unichat.hosts import META
 from cc_unichat.log import DriveLog
 from cc_unichat.meta import Defect
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
 from cc_unichat.reduce import MAIN, PUBLISH_TRIES
 from cc_unichat.spend import BUDGET, Raise
 from tests.test_changes import APPROVAL, H1, H2, PR, READ, built
@@ -2726,10 +2726,15 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 prog_start = len(traced)
                 sl.drive_progress()
                 prog_sql = traced[prog_start:]
+                spend_start = len(traced)
                 sl.spend_finished(*spend.bounds(clock_at[0], spend.DEFAULT["zone"]))
+                sl.spend_total()
+                spend_sql = traced[spend_start:]
+                sl.has_finished_runs()
             finally:
                 ro_store.db.set_trace_callback(None)
             assert prog_sql and all("from subjects" not in q for q in prog_sql), prog_sql
+            assert spend_sql and all("from subjects" not in q for q in spend_sql), spend_sql
             plans = " | ".join(
                 r[3]
                 for q in traced
@@ -2933,6 +2938,249 @@ def test_fast_detail_aggregates_parity_reopen_and_bounded_work(tmp_path: Path) -
         assert migrated.of(drive)._task_agg() is not None
         migrated.db.close()
         check_parity(old_copy, label="old-store-migrated")
+    finally:
+        store.db.close()
+
+
+def test_spend_aggregates_precision_windows_corrections_rollback_isolation_upgrade_and_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import sqlite3
+    from datetime import datetime
+    from decimal import Decimal
+    from zoneinfo import ZoneInfo
+
+    from ccu import ro
+    from cc_unichat.log import FENCE_TABLES, Log, carry, carry_back_preflight
+
+    db_path, drive, other_drive = tmp_path / "spend-min.db", "ask-1", "ask-2"
+    la = ZoneInfo("America/Los_Angeles")
+    d1 = datetime(2026, 3, 7, 15, 0, tzinfo=la).timestamp()
+    d2_dst = datetime(2026, 3, 8, 12, 0, tzinfo=la).timestamp()  # 23h DST spring-forward day
+    d3 = datetime(2026, 3, 9, 12, 0, tzinfo=la).timestamp()
+    store = DriveLog(db_path)
+
+    def assert_parity(path: Path, at: float, *, target: str = drive, label: str) -> None:
+        ro_s = DriveLog(path, readonly=True)
+        try:
+            sl, full_st = ro_s.of(target), ro_s.load(target)
+            exp_today = web._spend_today(full_st, at)
+            assert web._load_drive_detail(sl, target, at, include_history=False)["spend"] == exp_today, label
+            assert web._load_drive_spend(sl, at) == exp_today | {"all_time_usd": sl._spend_total_scan()}, label
+            assert ro.read_db(ro_s.db, "spend", "", {}, now=at, drive=target, prof=spend.PROFILES) == spend.summary(full_st, at), label
+        finally:
+            ro_s.db.close()
+
+    try:
+        slw = store.of(drive)
+        st = State()
+        st, _ = slw.append(st, d1, "budget.configured", BUDGET, spend.DEFAULT | {"zone": "America/Los_Angeles", "scoped": True})
+        st, _, _ = slw.append_batch(st, d1 + 10, (("lane.configured", "lane-1", {"channel": "C1"}), ("lane.asked", "lane-1", {"text": "Spend drive"})))
+        st0 = replace(
+            State().put(
+                replace(st[BUDGET], wait=None),
+                Lane(id="lane-1", wait=OWNER, channel="C1"),
+                Ask(id=drive, wait=OWNER, words="Spend drive", source="C1/1", lane="lane-1"),
+                Task(id="task-w", wait=OWNER, ask=drive, lane="lane-1", brief="work", needs={"node": "work"}),
+                Run(id="run-d1-a", wait=None, role="builder", about="task-w", lane="lane-1", outcome="ok", dollars=0.1, model="opus", started=d1, finished=d1 + 5),
+                Run(id="run-d1-b", wait=None, role="implement", about="task-w", lane="lane-1", outcome="ok", dollars=0.2, usage="partial", started=d1 + 10, finished=d1 + 15),
+                Run(id="run-d2-own", wait=None, role="owner", about="lane-1", lane="lane-1", asks=frozenset({drive}), outcome="ok", dollars=0.000123, host="local", started=d2_dst - 30, finished=d2_dst + 30),
+                Run(id="run-d2-jdg", wait=None, role="judge", about=drive, lane=None, outcome="ok", dollars=0.07, started=d2_dst + 60, finished=d2_dst + 65),
+                Run(id="run-d2-open", wait=Wait(deadline=d2_dst + 600), role="builder", about="task-w", lane="lane-1", dollars=0.15, started=d2_dst + 120),
+                Run(id="run-held", wait=until("hold-box"), role="builder", about="task-w", lane="lane-1", dollars=9.99, held={"run": "run-held", "role": "builder", "about": "task-w"}),
+                Hold(id="hold-box", wait=Wait(deadline=d3 + 3600), why="quota"),
+            ),
+            seq=10,
+        )
+        st_other = replace(
+            State().put(
+                replace(st[BUDGET], zone="UTC", wait=None),
+                Lane(id="lane-2", wait=OWNER, channel="C2"),
+                Ask(id=other_drive, wait=OWNER, words="Other drive", source="C2/1", lane="lane-2"),
+                Run(id="run-other", wait=None, role="builder", about=other_drive, lane="lane-2", outcome="ok", dollars=42.5, started=d2_dst, finished=d2_dst + 10),
+            ),
+            seq=10,
+        )
+        with store._tx():
+            store.persist(drive, State(), st0, {}, full=True)
+            store.persist(other_drive, State(), st_other, {}, full=True)
+        for at_t, tag in ((d1 + 60, "d1"), (d2_dst + 180, "d2-dst"), (d3, "d3")):
+            assert_parity(db_path, at_t, label=f"init-{tag}")
+        assert_parity(db_path, d2_dst + 180, target=other_drive, label="other-drive-isolated")
+        assert slw.spend_total() == float(Decimal("0.1") + Decimal("0.2") + Decimal("0.000123") + Decimal("0.07") + Decimal("0.15"))
+        assert store.of(other_drive).spend_total() == 42.5
+
+        # Half-hour timezone window (Asia/Kolkata +5:30) and non-aligned fallback window
+        st_kol = replace(st0.put(replace(st0[BUDGET], zone="Asia/Kolkata")), seq=11)
+        with store._tx():
+            store.persist(drive, st0, st_kol, {})
+        assert_parity(db_path, d2_dst + 180, label="kolkata")
+        assert slw.spend_finished(d1 + 1.5, d1 + 10.5) == Decimal("0.1")
+        st0 = replace(st_kol.put(replace(st_kol[BUDGET], zone="America/Los_Angeles")), seq=12)
+        with store._tx():
+            store.persist(drive, st_kol, st0, {})
+
+        # Corrections: late run.usage, dollar edit, held toggle, finished day move, reopen, delete, repeated & same-seq saves
+        st_u, _ = slw.append(st0, d2_dst + 200, "run.usage", "run-d1-b", {"dollars": 0.35, "tokens": {"m/output": 90}, "scoped": True})
+        assert st_u["run-d1-b"].dollars == 0.35
+        assert_parity(db_path, d1 + 60, label="late-usage")
+        st_c1 = replace(
+            st_u.put(
+                replace(st_u["run-d1-a"], dollars=0.05, finished=d2_dst + 400),
+                replace(st_u["run-held"], held=None, dollars=0.45),
+                replace(st_u["run-d2-jdg"], wait=OWNER, finished=None),
+            ).drop("run-d1-b"),
+            seq=st_u.seq + 1,
+        )
+        with store._tx():
+            store.persist(drive, st_u, st_c1, {})
+            store.persist(drive, st_u, st_c1, {})  # repeated identical save
+        st_same = st_c1.put(replace(st_c1["run-d1-a"], dollars=0.25))
+        with store._tx():
+            store.persist(drive, st_c1, st_same, {})
+            store.persist(drive, st_c1, st_same, {})  # repeated same-seq save
+        st_cur = st_same
+        assert_parity(db_path, d1 + 60, label="corrected-d1")
+        assert_parity(db_path, d2_dst + 500, label="corrected-d2")
+        assert store.of(other_drive).spend_total() == 42.5
+
+        # Non-vacuous rollback proof: inject failure AFTER spend_agg/spend_bucket writes before commit, observe across reopen
+        d2_bounds = spend.bounds(d2_dst + 500, "America/Los_Angeles")
+        before_seq = slw.saved_seq()
+        before_all = slw._spend_agg()
+        before_fin = slw.spend_finished(*d2_bounds)
+        assert before_all is not None
+        saw_uncommitted = [False]
+
+        def fail_after_agg(*_a: Any, **_kw: Any) -> tuple[str, ...]:
+            assert slw.db.in_transaction
+            assert slw._spend_agg() == before_all + Decimal("7.35")
+            assert slw.spend_finished(*d2_bounds) == before_fin + Decimal("7.5")
+            saw_uncommitted[0] = True
+            raise RuntimeError("injected after spend_agg/spend_bucket writes")
+
+        monkeypatch.setattr(slw, "_route_refs", fail_after_agg)
+        with pytest.raises(RuntimeError, match="injected after spend_agg"):
+            slw.append_batch(st_cur, d2_dst + 600, (("run.ended", "run-d2-open", {"outcome": "ok", "dollars": 7.5}),))
+        assert saw_uncommitted[0]
+
+        store.db.close()
+        ro_after = DriveLog(db_path, readonly=True)
+        try:
+            sl_r = ro_after.of(drive)
+            assert sl_r.saved_seq() == before_seq
+            assert sl_r._spend_agg() == before_all
+            assert sl_r.spend_finished(*d2_bounds) == before_fin
+            assert sl_r.spend_total() == float(before_all)
+            assert ro_after.load(drive)["run-d2-open"].open
+        finally:
+            ro_after.db.close()
+        store = DriveLog(db_path)
+        assert_parity(db_path, d2_dst + 500, label="post-rollback-reopen")
+
+        # Bounded row work: 20 vs 200 finished runs (past days + today) -> zero subjects scans, O(1) VM steps
+        def seed_scale(n: int) -> Path:
+            p = tmp_path / f"scale-{n}.db"
+            s = DriveLog(p)
+            try:
+                subs_l: list[Subject] = [
+                    replace(st_cur[BUDGET], zone="America/Los_Angeles"),
+                    Lane(id="lane-1", wait=OWNER, channel="C1"),
+                    Ask(id=drive, wait=OWNER, words="Scale drive", source="C1/1", lane="lane-1"),
+                    Task(id="task-w", wait=OWNER, ask=drive, lane="lane-1", brief="work", needs={"node": "work"}),
+                    Run(id="run-live", wait=Wait(deadline=d2_dst + 900), role="builder", about="task-w", lane="lane-1", dollars=0.5, started=d2_dst + 10),
+                ]
+                for i in range(n):
+                    fin = d1 - 86400 * ((i % 10) + 1) if i < n // 2 else d2_dst + 60 + (i % 4) * 900
+                    subs_l.append(Run(id=f"run-s-{i}", wait=None, role="implement", about="task-w", lane="lane-1", outcome="ok", dollars=0.1, started=fin - 10, finished=fin))
+                with s._tx():
+                    s.persist(drive, State(), replace(State().put(*subs_l), seq=1), {}, full=True)
+                s.db.execute("pragma wal_checkpoint(truncate)")
+            finally:
+                s.db.close()
+            return p
+
+        def measure_scale(p: Path) -> dict[str, int]:
+            ro_s = DriveLog(p, readonly=True)
+            ticks: dict[str, int] = {}
+            try:
+                sl, at_m = ro_s.of(drive), d2_dst + 600
+                for name, fn in (
+                    ("web_spend", lambda: web._load_drive_spend(sl, at_m)),
+                    ("web_detail_spend", lambda: sl.spend_finished(*spend.bounds(at_m, "America/Los_Angeles"))),
+                ):
+                    qs, cnt = list[str](), [0]
+                    ro_s.db.set_trace_callback(qs.append)
+                    ro_s.db.set_progress_handler(lambda: cnt.__setitem__(0, cnt[0] + 1) or 0, 1)
+                    try:
+                        fn()
+                    finally:
+                        ro_s.db.set_progress_handler(None, 0)
+                        ro_s.db.set_trace_callback(None)
+                    ticks[name] = cnt[0]
+                    assert qs and all("$.dollars" not in q and "subjects_run_finished" not in q for q in qs), (name, qs)
+                    for q in qs:
+                        if q.lstrip().lower().startswith("select"):
+                            eqp = " ".join(r[3] for r in ro_s.db.execute(f"explain query plan {q}"))
+                            assert "SCAN " not in eqp and "subjects_kind" not in eqp, (name, q, eqp)
+            finally:
+                ro_s.db.close()
+            return ticks
+
+        t_small, t_large = measure_scale(seed_scale(20)), measure_scale(seed_scale(200))
+        for k in t_small:
+            assert t_large[k] <= t_small[k] * 2, (k, t_small[k], t_large[k])
+
+        # Pre-upgrade store RO fallback + automatic RW upgrade + stale seq upgrade
+        store.db.execute("pragma wal_checkpoint(truncate)")
+        old_copy = tmp_path / "pre-upgrade.db"
+        shutil.copy(db_path, old_copy)
+        with sqlite3.connect(old_copy, isolation_level=None) as raw_db:
+            raw_db.executescript("drop table spend_agg; drop table spend_bucket;")
+        assert_parity(old_copy, d2_dst + 500, label="pre-upgrade-ro-fallback")
+        upgraded = DriveLog(old_copy)
+        try:
+            assert upgraded.of(drive)._spend_agg() == before_all
+            upgraded.db.execute("update spend_agg set seq = 0, all_time = '9999' where drive = ?", (drive,))
+        finally:
+            upgraded.db.close()
+        assert_parity(old_copy, d2_dst + 500, label="stale-seq-ro-fallback")
+        repaired = DriveLog(old_copy)
+        try:
+            assert repaired.of(drive)._spend_agg() == before_all
+        finally:
+            repaired.db.close()
+        assert_parity(old_copy, d2_dst + 500, label="post-upgrade")
+
+        # Transfer (carry) + return preflight & OLD fence compatibility
+        leg_path, car_path = tmp_path / "legacy.db", tmp_path / "carried.db"
+        leg = Log(leg_path)
+        try:
+            leg_st = replace(
+                State().put(
+                    Lane(id="lane-1", wait=OWNER, channel="C1"),
+                    Ask(id=drive, wait=OWNER, words="Carry drive", source="C1/1", lane="lane-1"),
+                    Task(id="task-w", wait=None, ask=drive, lane="lane-1", brief="work", outcome="ok", needs={"node": "work"}),
+                    Run(id="run-c1", wait=None, role="builder", about="task-w", lane="lane-1", outcome="ok", dollars=1.3, started=d2_dst, finished=d2_dst + 30),
+                ),
+                seq=5,
+            )
+            with leg._tx():
+                leg.persist(State(), leg_st, {}, full=True)
+            car = DriveLog(car_path)
+            try:
+                carry(leg, car, {"lane-1": drive}, at=d2_dst + 60)
+                assert car.of(drive)._spend_agg() == Decimal("1.3")
+                assert car.of(drive).spend_total() == 1.3
+                assert_parity(car_path, d2_dst + 60, label="post-carry")
+                pre = carry_back_preflight(car_path)
+                assert not any("spend_" in msg for msg in (*pre.blockers, *pre.manual, *pre.unrepresentable)), pre
+            finally:
+                car.db.close()
+        finally:
+            leg.db.close()
+        assert "spend_agg" in FENCE_TABLES and "spend_bucket" in FENCE_TABLES
     finally:
         store.db.close()
 
