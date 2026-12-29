@@ -2623,70 +2623,74 @@ async def test_local_pi_verifies_git_package_checkouts_before_execution(
         await cleanup_daemon(d, home, lane_id)
 
 
-async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_text(
+async def test_pi_ci_watch_and_retry_progress_without_masking_narration_or_leaking_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "ALIVE", 0.08)
     monkeypatch.setattr(run, "STEP", 0.02)
+    tr = pi.Translator()
 
+    # Raw pi events and Claude Bash stay ignored by run.summary().
     claude_bash = {
         "type": "assistant",
         "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "gh run watch 9"}}]},
     }
-    assert run.summary(claude_bash) is None
-    assert (
-        run.summary({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "echo SECRET_TOKEN"}})
-        == "Running command"
-    )
+    for raw in (
+        claude_bash,
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh run watch 9"}},
+        {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3},
+    ):
+        assert run.summary(raw) is None
+
+    # Observed CI watches/polls translate to Waiting for CI; ordinary/partial bash and non-bash return {}.
     for cmd in (
         "gh run watch 42 --repo o/secret-repo --exit-status",
+        "gh -- run watch 42",
         "gh pr checks 7 --watch",
+        "gh pr checks 7 -w",
+        "while true; do gh pr checks 7; sleep 15; done",
         "while true; do gh run list; sleep 15; done",
+        "for i in 1 2; do gh -- run view 99; sleep 10; done",
     ):
-        assert (
-            run.summary({"type": "tool_execution_start", "toolName": "bash", "args": {"command": cmd}})
-            == "Waiting for CI"
-        )
-    assert (
-        run.summary(
-            {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "pytest", "description": "Tests"}}
-        )
-        is None
-    )
-    assert run.summary({"type": "tool_execution_start", "toolName": "read", "args": {"path": "a.py"}}) is None
-    assert (
-        run.summary(
-            {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "headers timeout SECRET_ERR"}
-        )
-        == "Model retry 1 of 3"
-    )
-    assert run.summary({"type": "auto_retry_start", "errorMessage": "SECRET_ERR"}) == "Model retry"
+        ev = tr.translate({"type": "tool_execution_start", "toolName": "bash", "args": {"command": cmd}})
+        assert ev == {"type": "pi.step", "text": "Waiting for CI"} and run.summary(ev) == "Waiting for CI"
+    for ev in (
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "echo SECRET_TOKEN"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh run view 99"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh pr checks 7"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "ship --watch"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {}},
+        {"type": "tool_execution_start", "toolName": "read", "args": {"path": "a.py"}},
+    ):
+        assert tr.translate(ev) == {}
 
+    # Numeric retry counts surface safely without leaking error text.
+    for ev, want in (
+        ({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "SECRET"}, "Model retry 1 of 3"),
+        ({"type": "auto_retry_start", "attempt": 2}, "Model retry 2"),
+        ({"type": "auto_retry_start", "attempt": True, "errorMessage": "SECRET"}, "Model retry"),
+    ):
+        out = tr.translate(ev)
+        assert out == {"type": "pi.step", "text": want} and run.summary(out) == want
+
+    # Translated stream: ordinary bash preserves narration; CI poll and retry advance progress/stepped.
     head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "run": "run-1"}
     stream = tmp_path / "run-1.jsonl"
 
-    def write(ev: dict[str, Any]) -> None:
-        with stream.open("ab") as out:
-            out.write((json.dumps(ev) + "\n").encode())
+    def write(obj: dict[str, Any]) -> None:
+        with stream.open("ab") as fh:
+            fh.write((json.dumps(obj) + "\n").encode())
 
     write(head)
-    write(
-        {
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "toolCall", "id": "c1", "name": "edit", "arguments": {"path": "a.py"}}],
-            },
-        }
-    )
-    write({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "edit", "args": {"path": "a.py"}})
-    assert run.inspect_stream(stream)[4] == "Edit a.py"
+    write({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Checking"}]}})
+    write({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash", "args": {"command": "pytest -q"}})
+    assert run.inspect_stream(stream)[4] == "Checking"
 
-    ev = asyncio.Event()
+    ev_wait = asyncio.Event()
 
     async def wake() -> None:
-        await ev.wait()
-        ev.clear()
+        await ev_wait.wait()
+        ev_wait.clear()
 
     r0 = Run(
         id="run-1",
@@ -2697,14 +2701,14 @@ async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_t
         stream=str(stream),
         driver=pi.DRIVER,
         started=100.0,
-        progress="Edit a.py",
+        progress="Checking",
         stepped=100.0,
     )
     state = State().put(
         Lane(id="lane-a", wait=None, channel=None),
-        Ask(id="ask-1", wait=OWNER, words="ship fix", source="ask-1", lane="lane-a"),
+        Ask(id="ask-1", wait=OWNER, words="fix", source="ask-1", lane="lane-a"),
         Task(
-            id="task-1", wait=Wait(until=frozenset({"run-1"})), ask="ask-1", lane="lane-a", role="implement", brief="fix"
+            id="task-1", wait=Wait(until=frozenset({"run-1"})), ask="ask-1", lane="lane-a", role="implement", brief="f"
         ),
         r0,
     )
@@ -2713,62 +2717,30 @@ async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_t
         nonlocal state
         with stream.open("rb") as fh:
             out = await asyncio.wait_for(run.appended(fh, state["run-1"], off, wake, head=head), 1.0)
-        assert out is not None
-        kind, _, data = out
-        assert kind == "run.alive"
-        state, _ = step(state, state.seq + 1, kind, "run-1", data, at=at)
-        return data["offset"], data
+        assert out is not None and out[0] == "run.alive"
+        state, _ = step(state, state.seq + 1, out[0], "run-1", out[2], at=at)
+        return out[2]["offset"], out[2]
 
     off = stream.stat().st_size
-    write(
-        {
-            "type": "tool_execution_start",
-            "toolCallId": "c2",
-            "toolName": "bash",
-            "args": {"command": "gh run watch 999 --repo o/private-secret"},
-        }
-    )
+    write({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh -- run view 9; sleep 10"}})
     off, d1 = await poll(off, 200.0)
-    assert d1["progress"] == "Waiting for CI"
-    assert (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
-    assert "private-secret" not in d1["progress"] and "999" not in d1["progress"]
-
-    # Heartbeat without a new step and duplicate probe progress must not advance stepped.
-    write({"type": "tool_execution_update", "toolCallId": "c2", "toolName": "bash", "args": {"command": "gh run watch"}})
+    assert d1["progress"] == "Waiting for CI" and (state["run-1"].progress, state["run-1"].stepped) == (
+        "Waiting for CI",
+        200.0,
+    )
+    write({"type": "tool_execution_update", "toolName": "bash", "args": {"command": "gh -- run view 9"}})
     off, d2 = await poll(off, 260.0)
-    assert "progress" not in d2 and (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
-    state, _ = step(state, state.seq + 1, "run.alive", "run-1", {"progress": run.inspect_stream(stream)[4]}, at=300.0)
-    assert (state["run-1"].progress, state["run-1"].stepped) == ("Waiting for CI", 200.0)
-
-    write(
-        {
-            "type": "auto_retry_start",
-            "attempt": 1,
-            "maxAttempts": 3,
-            "delayMs": 2000,
-            "errorMessage": "headers timeout secret-key-99",
-        }
-    )
+    assert "progress" not in d2 and state["run-1"].stepped == 200.0
+    write({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "secret-key-99"})
     off, d3 = await poll(off, 360.0)
-    assert d3["progress"] == "Model retry 1 of 3"
-    assert (state["run-1"].progress, state["run-1"].stepped) == ("Model retry 1 of 3", 360.0)
-    assert "headers timeout" not in d3["progress"] and "secret-key-99" not in d3["progress"]
-
-    write({"type": "auto_retry_end", "success": True, "attempt": 1})
-    write(
-        {
-            "type": "message_end",
-            "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Done"}]},
-        }
+    assert d3["progress"] == "Model retry 1 of 3" and (state["run-1"].progress, state["run-1"].stepped) == (
+        "Model retry 1 of 3",
+        360.0,
     )
-    write({"type": "agent_settled", "aborted": False})
-    write({"type": "ccu.exit", "code": 0})
-    ended = run.ended_from(state["run-1"], run.inspect_stream(stream), stream)
-    assert ended is not None and ended[2]["outcome"] == "ok" and ended[2]["result"] == "Done"
 
     now = time.time()
-    live_state = state.put(replace(state["run-1"], progress="Waiting for CI", stepped=now - 305))
-    row = next(r for r in web.project(live_state, now)["runs"] if r["id"] == "run-1")
+    live = state.put(replace(state["run-1"], progress="Waiting for CI", stepped=now - 305))
+    row = next(r for r in web.project(live, now)["runs"] if r["id"] == "run-1")
     assert (row["progress"], row["stepped"]) == ("Waiting for CI", now - 305)
     site = (web.SITE / "app.js").read_text()
 
@@ -2783,8 +2755,7 @@ async def test_pi_bash_start_and_auto_retry_progress_without_leaking_sensitive_t
             fn("relative"),
             fn("runChip"),
             fn("runRowHTML"),
-            f"const r = {json.dumps(row)};",
-            "console.log(JSON.stringify({ chip: runChip(r), row: runRowHTML(r) }));",
+            f"const r = {json.dumps(row)}; console.log(JSON.stringify({{ chip: runChip(r), row: runRowHTML(r) }}));",
         ]
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)

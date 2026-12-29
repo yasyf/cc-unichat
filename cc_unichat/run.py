@@ -1399,7 +1399,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
 def summary(event: Mapping[str, Any]) -> str | None:
     if event.get("type") == "item.completed":
         event = codex.Translator().translate(event)
-    elif event.get("type") in ("message_end", "tool_execution_start", "auto_retry_start"):
+    elif event.get("type") == "message_end":
         event = pi.Translator().translate(event)
     match event.get("type"):
         case "assistant":
