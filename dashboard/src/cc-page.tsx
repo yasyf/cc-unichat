@@ -459,7 +459,13 @@ function patchCcPageShadow(host: HTMLElement): (() => void) | null {
     if (!sr.querySelector("style[data-ccu-flow-fix]")) {
       const st = host.ownerDocument.createElement("style");
       st.setAttribute("data-ccu-flow-fix", "1");
-      st.textContent = ".cc-visual-stage svg.cc-flow-svg{width:auto!important;max-width:none!important}";
+      st.textContent =
+        ".cc-visual-stage svg.cc-flow-svg{width:auto!important;max-width:none!important}" +
+        ":host([headless]) .cc-page-head:empty,:host([headless]) .cc-blocks:empty{display:none}" +
+        ":host([headless]) .cc-page,:host([headless]) .cc-blocks{gap:8px}" +
+        ":host([headless]) .cc-block{padding:8px 12px;box-shadow:none}" +
+        ":host([headless]) .cc-glance{padding:8px 12px;gap:6px 12px}" +
+        ":host([headless]) .cc-story-doc{gap:6px}";
       sr.appendChild(st);
     }
     for (const btn of Array.from(sr.querySelectorAll<HTMLButtonElement>("button.cc-link[data-cc-open^='#/item/']"))) {
