@@ -6508,8 +6508,8 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
             shared_ruling,
             Lane(id=lane, wait=OWNER, channel=f"C-{dr}"),
             Ask(id=ask, wait=OWNER, words=f"Drive {dr}", source=ask, lane=lane, mail=mail, operator=op),
-            Task(id=task, wait=until(run_open), ask=ask, lane=lane, brief=f"Work {dr}", role="builder", needs={"node": "work"}),
-            Run(id=run_open, wait=Wait(deadline=end), role="builder", about=task, lane=lane, started=start + 1.0, dollars=usd),
+            Task(id=task, wait=until(run_open), ask=ask, lane=lane, brief=f"Work {dr}", role="find", needs={"node": "work"}),
+            Run(id=run_open, wait=Wait(deadline=end), role="find", host="local", about=task, lane=lane, started=start + 1.0, dollars=usd),
             Run(id=run_done, wait=None, role="implement", about=task, lane=lane, started=start + 1.0, finished=start + 2.0, outcome="ok"),
         )
         with store.db:
