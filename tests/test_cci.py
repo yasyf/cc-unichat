@@ -1116,20 +1116,25 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             d1.daemons["ask-stop"].submit("cci.record", "cci:ccu-ask-stop", {"seq": 506, "lane": "operator", "text": "ignored", "to": ["lane-stop@ccu-ask-stop"]})
             await asyncio.sleep(0.05)
             assert not d1.daemons["ask-stop"].state["ask-stop"].open
+            assert "lane-main" not in d1.daemons["ask-stop"].state.subjects
             assert not d1.daemons["ask-paused"].state["ask-paused"].open
-            assert not any(dr in ("ask-stop", "ask-paused") for dr, _, _ in started)
+            assert not any(dr in ("ask-stop", "ask-paused") for dr, _, _ in started), started
 
             # 5. Active Hold preserved: operator mail reopens ask-hold and creates operator task, while held builder stays on HOLD_BOX.
             push_rec({"drive": "ccu-ask-hold", "seq": 507, "kind": "report", "lane": "lane-hold", "text": "op check", "to": ["operator@ccu-ask-hold"]})
-            await wait_for(lambda: d1.daemons["ask-hold"].state["ask-hold"].open)
+            await wait_for(
+                lambda: d1.daemons["ask-hold"].state["ask-hold"].open
+                and any(dr == "ask-hold" and role == "operator" for dr, role, _ in started)
+                and all(not dm.log.pending("run.start") for dm in d1.daemons.values())
+            )
             hold_dm = d1.daemons["ask-hold"]
             assert hold_dm.state[HOLD_BOX].open and hold_dm.state["task-held-box"].wait == Wait(until=frozenset({HOLD_BOX}))
             assert any(t.role == "operator" and t.ask == "ask-hold" for t in hold_dm.state.of(Task))
-            assert not any(role == "builder" for _, role, _ in started)
+            assert not any(role == "builder" for _, role, _ in started), started
         finally:
             await close_drives(s1, d1)
 
-        # 6. Restart & replay idempotence: cursors preserved, zero duplicate wakes/starts, paused drive still zero starts.
+        # 6. Restart & replay idempotence: cursors preserved, zero duplicate wakes/starts, paused & stopped drives still zero starts.
         started_before_restart = list(started)
         s2, d2 = await open_drives()
         try:
@@ -1140,8 +1145,9 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             await asyncio.sleep(0.05)
             assert started == started_before_restart
             assert d2.daemons["ask-meta-1"].state["ask-meta-1"].mail_cursor == 503
+            assert not d2.daemons["ask-stop"].state["ask-stop"].open
             assert not d2.daemons["ask-paused"].state["ask-paused"].open
-            assert not any(dr == "ask-paused" for dr, _, _ in started)
+            assert not any(dr in ("ask-stop", "ask-paused") for dr, _, _ in started), started
         finally:
             await close_drives(s2, d2)
     finally:

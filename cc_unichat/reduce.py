@@ -760,8 +760,10 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     if lane.stopped is not None:
         if owner_ask(state, ask) and ask.source != ask.id:
             target = surviving_fallback(state, lane_id)
-            note = ask.brief or f"({lane_id} is stopped: {lane.stopped})"
-            return route(state, event, replace(ask, brief=note), target)
+            scoped = bool(hosts.DRIVE.get()) or getattr(state.subjects.get("budget"), "scoped", False)
+            if not scoped or (isinstance(tl := state.subjects.get(target), Lane) and tl.stopped is None and tl.paused is None):
+                note = ask.brief or f"({lane_id} is stopped: {lane.stopped})"
+                return route(state, event, replace(ask, brief=note), target)
         return state.put(lane, replace(ask, lane=lane_id, front=None, wait=None, stopped=lane.stopped)), []
     if lane.paused is None:
         state, _ = _reopen_drive(state, lane_id, skip=ask.id)
