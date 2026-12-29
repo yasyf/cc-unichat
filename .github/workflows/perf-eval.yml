@@ -19,6 +19,8 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      bundle: ${{ steps.measure.outputs.bundle }}
     steps:
       - uses: actions/checkout@v7
 
@@ -32,7 +34,8 @@ jobs:
           uv venv "$RUNNER_TEMP/candidate-env"
           uv pip install --python "$RUNNER_TEMP/candidate-env/bin/python" .
 
-      - name: Verify scoped perf fixture, daemon startup, responses and timings
+      - name: Measure scoped and legacy fixtures and verify completeness
+        id: measure
         env:
           SCALES: ${{ inputs.scales || '0.15' }}
         run: |
@@ -53,7 +56,7 @@ jobs:
             python3 evals/perf.py measure "$RUNNER_TEMP/candidate-env/bin/ccu" "$legacy_db" "$legacy_json"
 
             python3 - "$scale" "$scoped_db" "$legacy_db" "$scoped_json" "$legacy_json" <<'PY'
-          import importlib.util, json, sqlite3, sys
+          import importlib.util, json, sys
           from pathlib import Path
 
           scale, scoped_db, legacy_db, scoped_p, legacy_p = sys.argv[1:6]
@@ -68,47 +71,94 @@ jobs:
           lanes = perf.read_lanes(Path(scoped_db))
           assert len(lanes) >= 3, f"expected >= 3 drives in scoped fixture, got {len(lanes)}"
 
-          expected = {
+          expected_metrics = {
               "startup ms", "memory idle MB", "memory peak MB",
               "read during search max ms", "answer saved cold ms", "answer saved warm ms",
               "say saved ms", "say sent ms",
               *(f"{n} {t} ms" for n in (*perf.CLI, *perf.WEB) for t in ("cold", "warm")),
           }
+          expected_ops = {name: min_n for name, _, min_n in (*perf.ACK_OPERATIONS, *perf.OTHER_OPERATIONS)}
 
-          def report(label: str, data: dict) -> list[str]:
-              errs = data.get("errors") or {}
-              metrics = data.get("metrics") or {}
-              missing = sorted(expected - set(metrics))
-              cold = {k: v for k, v in metrics.items() if k.endswith("cold ms")}
-              warm = {k: v for k, v in metrics.items() if k.endswith("warm ms")}
-              writes = {k: v for k, v in metrics.items() if k in ("read during search max ms", "answer saved cold ms", "answer saved warm ms", "say saved ms", "say sent ms")}
-              lines = [f"=== {label} (scale={scale}, events={data.get('events')}, drives={len(lanes)}, build={data.get('build')}) ==="]
-              for k in sorted(metrics):
-                  lines.append(f"  {k:34} {metrics[k]:10.1f}")
-              if cold:
-                  mk = max(cold, key=cold.__getitem__)
-                  lines.append(f"  MAX cold ms:   {cold[mk]:8.1f} ({mk})")
-              if warm:
-                  mk = max(warm, key=warm.__getitem__)
-                  lines.append(f"  MAX warm ms:   {warm[mk]:8.1f} ({mk})")
-              if writes:
-                  mk = max(writes, key=writes.__getitem__)
-                  lines.append(f"  MAX write ms:  {writes[mk]:8.1f} ({mk})")
-              lines.append(f"  errors: {errs or 'none'}")
-              if missing:
-                  lines.append(f"  missing: {missing}")
-              return lines
-
-          scoped = json.loads(Path(scoped_p).read_text())
-          legacy = json.loads(Path(legacy_p).read_text())
-          out = [*report("scoped-fixture", scoped), "", *report("legacy-carried", legacy)]
-          print("\n".join(out))
-          for label, data in (("scoped-fixture", scoped), ("legacy-carried", legacy)):
+          for label, p in (("scoped-fixture", scoped_p), ("legacy-carried", legacy_p)):
+              data = json.loads(Path(p).read_text())
+              metrics, ops, errs = data.get("metrics") or {}, data.get("operations") or {}, data.get("errors") or {}
+              rows, _ = perf.accept(data)
+              print(f"=== {label} (scale={scale}, events={data.get('events')}, drives={len(lanes)}, build={data.get('build')}) ===")
+              print(f"memory idle MB: {metrics.get('memory idle MB')}  memory peak MB: {metrics.get('memory peak MB')}")
+              print("\n".join(rows))
+              print(f"errors: {errs or 'none'}\n")
               assert data.get("events", 0) > 0, f"{label}: non-positive event count"
-              assert not data.get("errors"), f"{label}: errors={data['errors']}"
-              missing = sorted(expected - set(data.get("metrics", {})))
-              assert not missing, f"{label}: missing metrics {missing}"
+              assert not errs, f"{label}: errors={errs}"
+              missing_m = sorted(expected_metrics - set(metrics))
+              assert not missing_m, f"{label}: missing metrics {missing_m}"
+              short_ops = [
+                  f"{name} ({(ops.get(name) or {}).get('count', 0)}/{min_n})"
+                  for name, min_n in expected_ops.items()
+                  if (ops.get(name) or {}).get("count", 0) < min_n
+              ]
+              assert not short_ops, f"{label}: incomplete operations {short_ops}"
           PY
-            python3 evals/perf.py compare "$scoped_json" "$legacy_json"
             rm -f "$scoped_db" "$legacy_db"
           done
+          bundle=$(python3 -c '
+          import base64, json, os
+          from pathlib import Path
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          out = {}
+          for scale in os.environ["SCALES"].split():
+              out[scale] = {
+                  label: json.loads(p.read_text()) if (p := tmp / f"perf-{label}-{scale}.json").is_file() else None
+                  for label in ("scoped", "legacy")
+              }
+          print(base64.b64encode(json.dumps(out).encode()).decode())
+          ')
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+
+      - name: Check relative comparison (scoped vs legacy-carried)
+        env:
+          SCALES: ${{ inputs.scales || '0.15' }}
+        run: |
+          failed=0
+          for scale in $SCALES; do
+            out="$RUNNER_TEMP/compare-$scale.txt"
+            python3 evals/perf.py compare "$RUNNER_TEMP/perf-scoped-$scale.json" "$RUNNER_TEMP/perf-legacy-$scale.json" \
+              > "$out" 2>&1 || failed=1
+            cat "$out"
+            printf '### Relative comparison (%sx)\n```\n%s\n```\n' "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
+
+  acceptance:
+    needs: smoke
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check acceptance (every read/write ack sample <= 100 ms, no missing samples)
+        env:
+          SCALES: ${{ inputs.scales || '0.15' }}
+          BUNDLE: ${{ needs.smoke.outputs.bundle }}
+        run: |
+          python3 -c '
+          import base64, json, os
+          from pathlib import Path
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          raw = os.environ.get("BUNDLE", "").strip()
+          data = json.loads(base64.b64decode(raw)) if raw else {}
+          for scale, pair in data.items():
+              for label, item in (pair or {}).items():
+                  if item is not None:
+                      (tmp / f"perf-{label}-{scale}.json").write_text(json.dumps(item))
+          '
+          failed=0
+          for scale in $SCALES; do
+            for label in scoped legacy; do
+              out="$RUNNER_TEMP/accept-$label-$scale.txt"
+              python3 evals/perf.py accept "$RUNNER_TEMP/perf-$label-$scale.json" > "$out" 2>&1 || failed=1
+              cat "$out"
+              printf '### Acceptance (%s, %sx)\n```\n%s\n```\n' "$label" "$scale" "$(cat "$out")" >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          exit "$failed"

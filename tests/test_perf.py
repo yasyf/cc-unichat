@@ -77,3 +77,53 @@ def test_perf_compare_flags_candidate_errors_and_keeps_thresholds() -> None:
 
     slow_cand = ok_cand | {"metrics": ok_cand["metrics"] | {"web drive warm ms": 81.0}}
     assert perf.compare(base, slow_cand)[1] == ["web drive warm ms"]
+
+
+def test_perf_accept_catches_median_hidden_outlier_and_missing_samples() -> None:
+    perf = _load_perf()
+    ops = {name: perf.summarize([20.0] * min_n) for name, _, min_n in perf.ACK_OPERATIONS}
+    ops["startup"] = perf.summarize([1500.0, 1600.0, 1900.0])
+    ops["say sent"] = perf.summarize([150.0, 180.0, 220.0])
+    clean = {"events": 100, "build": "c", "metrics": {}, "operations": ops, "errors": {}}
+
+    # Daemon startup and delivery completion over 100 ms do not fail read/write acceptance
+    _, clean_failures = perf.accept(clean)
+    assert clean_failures == []
+
+    # Outliers hidden behind <= 100 ms medians fail acceptance while relative comparison preserves median criteria
+    ans_metrics, ans_ops = perf.answers([30.0, 10.0, 150.0])
+    say_metrics, say_ops = perf.says([(12.0, 200.0), (14.0, 210.0), (130.0, 220.0)])
+    assert ans_metrics["answer saved warm ms"] == 80.0
+    assert say_metrics["say saved ms"] == 14.0
+
+    outlier_ops = ops | ans_ops | say_ops | {"web drive warm": perf.summarize([20.0, 22.0, 25.0, 28.0, 145.0])}
+    base_metrics = {
+        "startup ms": 1600.0,
+        "web drive warm ms": 25.0,
+        "answer saved warm ms": 80.0,
+        "say saved ms": 14.0,
+        "say sent ms": 210.0,
+    }
+    base = {"events": 100, "build": "b", "metrics": base_metrics, "errors": {}}
+    outlier_cand = {"events": 100, "build": "c", "metrics": base_metrics, "operations": outlier_ops, "errors": {}}
+
+    cmp_rows, regressed = perf.compare(base, outlier_cand)
+    assert regressed == []
+    cmp_text = "\n".join(cmp_rows)
+    assert "over 100 ms (1/5, max 145.0)" in cmp_text
+    assert all("over 100 ms" not in r for r in cmp_rows if r.startswith(("startup ms", "say sent ms")))
+
+    acc_rows, acc_failures = perf.accept(outlier_cand)
+    assert len(acc_failures) == 3
+    assert any("web drive warm: max 145.0 ms > 100.0 ms (1/5" in f for f in acc_failures)
+    assert any("answer saved warm: max 150.0 ms > 100.0 ms (1/2" in f for f in acc_failures)
+    assert any("say saved: max 130.0 ms > 100.0 ms (1/3" in f for f in acc_failures)
+    acc_text = "\n".join(acc_rows)
+    assert "145.0 ms (web drive warm" in acc_text
+    assert "150.0 ms (answer saved warm" in acc_text
+
+    # Missing or incomplete samples fail acceptance explicitly
+    short_ops = {k: v for k, v in ops.items() if k != "read during search"} | {"cli show ask cold": perf.summarize([20.0, 25.0])}
+    _, missing_failures = perf.accept(clean | {"operations": short_ops})
+    assert any("read during search: missing sample (0/1)" in f for f in missing_failures)
+    assert any("cli show ask cold: missing sample (2/3)" in f for f in missing_failures)
