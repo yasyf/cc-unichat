@@ -19,7 +19,7 @@ export interface DriveProgressInput { proven?: number | readonly string[] | null
 export interface ApprovalSummaryInput { id?: OptStr; title?: OptStr; head?: OptStr; checks?: OptStr; approval?: OptStr; lane?: OptStr; actions?: readonly string[] | null; }
 export interface BlockerInput { id?: OptStr; title?: OptStr; }
 export interface RunningInput extends WorkerMeta { started?: number | null; }
-export interface WorkInput extends WorkerMeta { status?: OptStr; }
+export interface WorkInput extends WorkerMeta { status?: OptStr; wait_reason?: OptStr; }
 export interface QueuedStoppableInput { task?: OptStr; title?: OptStr; }
 export interface UndeliveredAlertInput {
   id?: OptStr; category?: OptStr; summary?: OptStr; at?: number | null;
