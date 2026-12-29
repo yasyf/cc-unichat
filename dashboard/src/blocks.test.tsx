@@ -160,6 +160,7 @@ test("Blocks renders architecture status, badges, and groups plus public Mermaid
   expect(html).toContain("Archive");
   expect(html).toContain("<polygon");
   // Broken syntax and non-flowchart Mermaid still fall back safely to code view
-  expect(html).toContain("A --&gt; --&gt; [");
+  expect(html.match(/pb-code-wrap/g)?.length).toBe(2);
+  expect(html).toContain("--&gt; --&gt; [");
   expect(html).toContain("sequenceDiagram");
 });
