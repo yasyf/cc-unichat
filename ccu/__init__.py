@@ -98,10 +98,49 @@ def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str,
     return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
 
 
+def _drive_label(row: Mapping[str, Any]) -> str:
+    if row.get("inert"):
+        return "Drive inert"
+    return f"Drive ({', '.join(row['lanes'])})" if row.get("lanes") else "Drive"
+
+
+def terminal_rpc(
+    kind: str, subject: str, data: Mapping[str, Any], *,
+    home: Path = HOME, run: str | None = None, drive: str | None = None, url: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    eff_drive, eff_subject, eff_data = drive or None, subject, dict(data)
+    data_dr = eff_data.get("drive") if isinstance(eff_data.get("drive"), str) and eff_data.get("drive") else None
+    if not url and not run and not eff_drive:
+        from .ro import format_drives, resolve_terminal_drive
+
+        if data_dr is not None:
+            st, val, _ = resolve_terminal_drive(home / "log.db", "log.drive", data_dr)
+            if st == "refused":
+                return None, str(val)
+            if st == "drive":
+                eff_data["drive"] = val
+        else:
+            st, val, sub = resolve_terminal_drive(home / "log.db", kind, subject)
+            if st == "refused":
+                return None, str(val)
+            if st == "list":
+                if kind == "show":
+                    if eff_data.get("list"):
+                        return {r["drive"]: _drive_label(r) for r in val}, None
+                    if eff_data.get("json"):
+                        return {"drives": val}, None
+                    return {"text": format_drives(val)}, None
+                return None, f"drive id is required\n{format_drives(val)}"
+            if st == "drive":
+                eff_drive, eff_subject = val, sub
+    req = build_request(kind, eff_subject, eff_data, run=run, drive=eff_drive)
+    return local_read(req, home) if kind in LOCAL_READS and not url else reply(wire(req, home, url))
+
+
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    req = build_request(kind, subject, data, run=current_run(), drive=os.environ.get("CCU_DRIVE"))
-    url = os.environ.get("CCU_URL")
-    got, why = local_read(req, HOME) if kind in LOCAL_READS and not url else reply(wire(req, HOME, url))
+    got, why = terminal_rpc(
+        kind, subject, data, home=HOME, run=current_run(), drive=os.environ.get("CCU_DRIVE"), url=os.environ.get("CCU_URL")
+    )
     return got if why is None else sys.exit(f"Error: {why}")
 
 
@@ -136,7 +175,10 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
 def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> list[str]:
     match verb:
         case "show" if subject or opts.get("list") or opts.get("json"):
-            got = send("show", subject, list=bool(opts.get("list")), **({"json": True} if opts.get("json") else {}))
+            extra = ({"json": True} if opts.get("json") else {}) | ({"full": True} if opts.get("full") else {})
+            got = send("show", subject, list=bool(opts.get("list")), **extra)
+            if not opts.get("list") and not opts.get("json") and set(got) == {"text"}:
+                return [got["text"]]
             return [json.dumps(got, default=sorted)]
         case "show":
             return [send("show", "", **({"full": True} if opts.get("full") else {}))["text"]]

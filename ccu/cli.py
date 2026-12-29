@@ -203,13 +203,12 @@ def current_run() -> str | None:
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    req = ccu.build_request(kind, subject, data, run=current_run(), drive=os.environ.get("CCU_DRIVE"))
-    if kind in ccu.LOCAL_READS and not os.environ.get("CCU_URL"):
-        got, why = ccu.local_read(req, HOME)
-    else:
-        got, why = ccu.reply(ccu.wire(req, HOME, os.environ.get("CCU_URL")))
+    got, why = ccu.terminal_rpc(
+        kind, subject, data, home=HOME, run=current_run(), drive=os.environ.get("CCU_DRIVE"), url=os.environ.get("CCU_URL")
+    )
     if why is not None:
         raise click.ClickException(why)
+    assert got is not None
     return got
 
 
@@ -576,6 +575,14 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
     body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
     who = ({"run": r} if (r := current_run()) else {}) | ({"drive": d} if (d := os.environ.get("CCU_DRIVE")) else {})
     base, lines, url = os.environ.get("CCU_URL"), 0, ""
+    if not base and not who and task:
+        from .ro import resolve_terminal_drive
+
+        st, val, _ = resolve_terminal_drive(HOME / "log.db", "box", task)
+        if st == "refused":
+            raise click.ClickException(str(val))
+        if st == "drive":
+            who["drive"] = val
     url = f"{base.rstrip('/')}/box" if base else "http://localhost/box"
     via = hx.HTTPTransport(retries=BOX_CONNECTS, **({} if base else {"uds": str(HOME / "ccu.sock")}))
     with hx.Client(transport=via, timeout=None) as client:
@@ -976,10 +983,10 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 @click.option("--all", "full", is_flag=True, help="List every lane, running, queued and blocked row and open card.")
 def show(subject: str, listed: bool, raw: bool, full: bool) -> None:
     """Waiting work, or one subject as JSON."""
-    if subject or listed or raw:
+    if listed or raw:
         send("show", subject, list=listed, **({"json": True} if raw else {}))
     else:
-        echo_read("show", "", {"full": full})
+        echo_read("show", subject, {"full": full})
 
 
 @main.command()
