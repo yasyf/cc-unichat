@@ -5695,10 +5695,19 @@ class _ScopedLiveHarness:
                 t_fail_dep = Task(id="task-fail-dep", wait=None, ask=a1, lane="lane-1", role="builder", brief="Failed upstream step", outcome="failed", why="boom")
                 t_dep_wait = Task(id="task-dep-wait", wait=OWNER, ask=a1, lane="lane-1", role="builder", brief="Queued task waiting on dep", after=("task-fail-dep",))
                 t_due_wait = Task(id="task-due-wait", wait=Wait(deadline=wall_now + 3600.0), ask=a1, lane="lane-1", role="builder", brief="Scheduled follow-up check")
-                dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc=choice_doc | {"title": "Withdrawn rollout"}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
+                closed_card_blocks = [
+                    {"kind": "text", "text": "Original card prose referencing {page-linked|Linked brief} and {page-d2-only|Wrong drive}."},
+                    {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  Old --> PlanB", "caption": "Rollout flow"},
+                    {"kind": "change", "change": "acme/synth#7"},
+                    {"kind": "options", "recommended": "Keep cache", "reason": "Cuts p99 latency by 40%.", "options": [{"label": "Keep cache", "detail": "Steady memory", "cost": "+16 MB"}, {"label": "Drop cache", "detail": "Simpler path", "cost": "$0"}]},
+                ]
+                dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc={"title": "Withdrawn rollout", "blocks": closed_card_blocks}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
                 post_closed_wd = Post(id="post-closed-wd", wait=None, about="dec-closed-wd", channel="C1", ref="C1/999", doc={"title": "Withdrawn rollout"}, at=self.now_t[0] - 1200.0)
-                page_closed_wd = ccu_pages.Page(id="page-dec-closed-wd", wait=None, about="dec-closed-wd", lane="lane-1", title="Withdrawn rollout", at=self.now_t[0] - 1200.0, head={"summary": "CLOSED_WD_SECRET_STORY", "glance": {"status": "CLOSED_WD_SECRET_GLANCE"}}, blocks=({"kind": "text", "text": "CLOSED_WD_SECRET_BODY"},))
-                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, *dec_runs, ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd)
+                page_closed_wd = ccu_pages.Page(id="page-dec-closed-wd", wait=None, about="dec-closed-wd", lane="lane-1", title="Withdrawn rollout", at=self.now_t[0] - 1200.0, head={"summary": "Withdrawn rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "warn", "status": "Ready for review", "changed": "Added benchmarks", "next": "Pick rollout option"}}, blocks=({"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  Old --> PlanB", "caption": "Rollout flow"}, {"kind": "text", "text": "Withdrawn linked page details with {page-linked|Linked brief} and {page-d2-only|Wrong drive}."}))
+                dec_closed_ans = Decision(id="dec-closed-ans", wait=None, ask=a1, lane="lane-1", doc={"title": "Answered rollout", "blocks": closed_card_blocks}, answer="Keep cache", answered_at=self.now_t[0] - 300.0, answer_seq=17)
+                post_closed_ans = Post(id="post-closed-ans", wait=None, about="dec-closed-ans", channel="C1", ref="C1/1000", doc={"title": "Answered rollout"}, at=self.now_t[0] - 1200.0)
+                page_closed_ans = ccu_pages.Page(id="page-dec-closed-ans", wait=None, about="dec-closed-ans", lane="lane-1", title="Answered rollout", at=self.now_t[0] - 1200.0, head={"summary": "Answered rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "info", "status": "Benchmarked", "changed": "Measured p99", "next": "Ship chosen option"}}, blocks=({"kind": "text", "text": "Answered linked page details with {page-linked|Linked brief}."},))
+                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, *dec_runs, ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd, dec_closed_ans, post_closed_ans, page_closed_ans)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
             db.submit("owner.said", "web/d2", {"text": "Beta drive"})
@@ -6255,21 +6264,50 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     pp.locator("#resolved-link-view .state-title", has_text="Page not found").wait_for(state="visible", timeout=10000)
                     assert pp.locator(".option-btn, #decision-content, .approval-approve, .approval-hold").count() == 0
 
-                    # 9d. page.withdrawn-reason: one line on withdrawn card page (linked & standalone HTML); zero withdrawn content, strict CSP.
-                    pp.goto(f"{h.origin}/#/drives/drive-1/pages/page-dec-closed-wd", wait_until="load")
-                    pp.locator("#linked-page-content .withdrawn-reason", has_text="Superseded by plan B").wait_for(state="visible", timeout=10000)
-                    wd_linked_txt = _deep_text(pp.locator("#linked-page-content"))
-                    assert "CLOSED_WD_SECRET_BODY" not in wd_linked_txt and "CLOSED_WD_SECRET_STORY" not in wd_linked_txt and "CLOSED_WD_SECRET_GLANCE" not in wd_linked_txt
+                    # 9d. Closed (withdrawn & answered) card pages: reason/answer first + full original card & linked page read-only, mentions/visuals/options/costs/recommendation preserved, zero controls/keyboard writes/stale live links/private stored paths, strict CSP.
+                    closed_writes: list[str] = []
+                    pp.on("request", lambda r: closed_writes.append(f"{r.method} {urlsplit(r.url).path}") if r.method == "POST" else None)
+                    for pid, status_sel, status_txt, page_detail in (
+                        ("page-dec-closed-wd", ".withdrawn-reason", "Superseded by plan B", "Withdrawn linked page details"),
+                        ("page-dec-closed-ans", ".answered-reason", "Keep cache", "Answered linked page details"),
+                    ):
+                        # Linked SPA route
+                        pp.goto(f"{h.origin}/#/drives/drive-1/pages/{pid}", wait_until="load")
+                        pp.locator(f"#linked-page-content {status_sel}", has_text=status_txt).wait_for(state="visible", timeout=10000)
+                        _wait_deep_text(pp, "#linked-page-content", page_detail, timeout=10000)
+                        linked_txt = _deep_text(pp.locator("#linked-page-content"))
+                        assert linked_txt.index(status_txt) < linked_txt.index("Original card prose"), (pid, linked_txt)
+                        for want in ("Original card prose", "Rollout flow", "Keep cache", "+16 MB", "Drop cache", "Cuts p99 latency by 40%.", page_detail):
+                            assert want in linked_txt, (pid, want, linked_txt)
+                        assert "unrelated_migration.db" not in linked_txt
+                        assert _link_loc(pp.locator("#linked-page-content"), "/api/pages/page-linked?drive=drive-1").count() >= 1
+                        assert pp.locator("#linked-page-content a[href*='page-d2-only'], #linked-page-content button[data-cc-open*='page-d2-only']").count() == 0
+                        assert pp.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                        for k in ("1", "a", "u"):
+                            pp.keyboard.press(k)
+                        assert not closed_writes, (pid, closed_writes)
+                        assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
 
-                    wd_resp = pp.goto(f"{h.origin}/api/pages/page-dec-closed-wd?drive=drive-1", wait_until="load")
-                    assert wd_resp is not None and wd_resp.status == 200
-                    assert "default-src 'none'" in wd_resp.headers.get("content-security-policy", "")
-                    pp.locator("#standalone-page .withdrawn-reason", has_text="Superseded by plan B").wait_for(state="visible", timeout=10000)
-                    wd_ro_txt = _deep_text(pp.locator("#standalone-page"))
-                    assert "CLOSED_WD_SECRET_BODY" not in wd_ro_txt and "CLOSED_WD_SECRET_STORY" not in wd_ro_txt and "CLOSED_WD_SECRET_GLANCE" not in wd_ro_txt
-                    assert pp.locator(".option-btn, .approval-approve, .approval-hold").count() == 0
-                    assert pp.locator("a.standalone-live-decision-link").count() == 0
-                    assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                        # Standalone read-only HTML shell
+                        ro_resp = pp.goto(f"{h.origin}/api/pages/{pid}?drive=drive-1", wait_until="load")
+                        assert ro_resp is not None and ro_resp.status == 200
+                        assert "default-src 'none'" in ro_resp.headers.get("content-security-policy", "")
+                        pp.locator(f"#standalone-page {status_sel}", has_text=status_txt).wait_for(state="visible", timeout=10000)
+                        _wait_deep_text(pp, "#standalone-page", page_detail, timeout=10000)
+                        ro_txt = _deep_text(pp.locator("#standalone-page"))
+                        assert ro_txt.index(status_txt) < ro_txt.index("Original card prose"), (pid, ro_txt)
+                        for want in ("Original card prose", "Rollout flow", "Keep cache", "+16 MB", "Drop cache", "Cuts p99 latency by 40%.", page_detail):
+                            assert want in ro_txt, (pid, want, ro_txt)
+                        assert "unrelated_migration.db" not in ro_txt
+                        assert _link_loc(pp.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1").count() >= 1
+                        assert pp.locator("#standalone-page a[href*='page-d2-only'], #standalone-page button[data-cc-open*='page-d2-only']").count() == 0
+                        assert pp.locator('meta[name="ccu-token"]').count() == 0
+                        assert pp.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                        assert pp.locator("a.standalone-live-decision-link").count() == 0
+                        for k in ("1", "a", "u"):
+                            pp.keyboard.press(k)
+                        assert not closed_writes, (pid, closed_writes)
+                        assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
                     assert not p_errs, p_errs
                 finally:
                     par_ctx.close()
@@ -6306,10 +6344,14 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     dp.locator(f".decision-receipt[data-decision-id='{d14}']").wait_for(state="visible", timeout=10000)
                     assert len(dp_posts) == 1 and dp_posts[0]["drive"] == "drive-1" and dp_posts[0]["id"] == d14, dp_posts
                     assert h.answer_seq_of(d14) is not None and h.answer_seq_of(h.dec_ids[0]) is None
-                    # Re-opening standalone decision shell after answering stays read-only with NO live-decision link.
+                    # Re-opening standalone decision shell after answering shows actual answer first + original replaced card & page read-only with NO live-decision link or controls.
                     dp.goto(f"{h.origin}/api/pages/page-{d14}?drive=drive-1", wait_until="load")
+                    dp.locator("#standalone-page .answered-reason", has_text="Ship replaced").wait_for(state="visible", timeout=10000)
                     _wait_deep_text(dp, "#standalone-page", "Replaced standalone body.", timeout=10000)
+                    ans_d14_txt = _deep_text(dp.locator("#standalone-page"))
+                    assert "Keep waiting" in ans_d14_txt and ans_d14_txt.index("Ship replaced") < ans_d14_txt.index("Replaced standalone body.")
                     assert dp.locator("a.standalone-live-decision-link").count() == 0
+                    assert dp.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
                     # Lane standalone page renders read-only with NO live-decision link and NO "Waiting on you" section.
                     dp.goto(f"{h.origin}/api/pages/page-lane-1?drive=drive-1", wait_until="load")
                     _wait_deep_text(dp, "#standalone-page", "Lane overview body.", timeout=10000)

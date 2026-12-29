@@ -250,32 +250,83 @@ test("bundled app.js inlines cc-ui built-in flowchart renderer with zero runtime
   expect(js).not.toMatch(/https?:\/\/(cdn\.|unpkg\.com|esm\.sh|cdn\.jsdelivr\.net)/);
 });
 
-test("withdrawn card page renders one-line withdrawn_reason and never exposes withdrawn content", () => {
-  const payload = {
+test("withdrawn and answered card pages keep reason/answer first plus full original card and linked page read-only without duplication or controls", () => {
+  const sharedVisual = { kind: "visual", visual: "mermaid", source: "flowchart TD\n  A --> B", caption: "Rollout flow" };
+  const cardBlocks = [
+    { kind: "text", text: "Card prose with {page-1|Linked brief}." },
+    sharedVisual,
+    {
+      kind: "options",
+      recommended: "Keep cache",
+      reason: "Cuts p99 by 40%.",
+      options: [
+        { label: "Keep cache", detail: "Steady memory", cost: "+16 MB" },
+        { label: "Drop cache", detail: "Simpler path", cost: "$0" },
+      ],
+    },
+  ];
+  const pageBlocks = [
+    sharedVisual,
+    { kind: "text", text: "Linked page analysis with {page-1|Linked brief} and {page-foreign|Wrong drive}." },
+  ];
+  const base = {
     id: "page-dec-77",
-    title: "Withdrawn rollout",
-    story: "SECRET WITHDRAWN STORY",
-    glance: { tone: "warn", status: "SECRET GLANCE" },
-    page_blocks: [{ kind: "text", text: "SECRET WITHDRAWN BODY" }],
-    links: { "page-1": "/api/pages/page-1" },
-    withdrawn_reason: "Closed 2:15 PM: Superseded by plan B",
+    title: "Cache rollout",
+    story: "Rollout walkthrough with {page-1|Linked brief}.",
+    glance: { tone: "warn", status: "Ready", changed: "Benchmarks added", next: "Pick option" },
+    card_blocks: cardBlocks,
+    page_blocks: pageBlocks,
+    links: { "page-1": "/api/pages/page-1?drive=drive%3Aa", "page-foreign": null },
+    live_decision_href: "/#/drives/drive%3Aa/decisions/dec-77",
   };
-  const parsed = readStandalonePage(fakeDoc(JSON.stringify(payload)));
-  expect(parsed.found).toBe(true);
-  if (!parsed.found || !parsed.page) throw new Error("expected parsed page");
-  expect(parsed.page.page_blocks).toEqual([]);
-  expect(parsed.page.story).toBeNull();
-  expect(parsed.page.withdrawn_reason).toBe("Closed 2:15 PM: Superseded by plan B");
 
-  const standaloneHtml = renderToStaticMarkup(<StandalonePageApp page={parsed.page} search="?drive=drive%3Aa" />);
-  expect(standaloneHtml).toContain("Closed 2:15 PM: Superseded by plan B");
-  expect(standaloneHtml).not.toContain("SECRET WITHDRAWN");
+  for (const [kind, extra, cls, wantLine] of [
+    ["withdrawn", { withdrawn_reason: "Closed 2:15 PM: Superseded by plan B" }, "withdrawn-reason", "Closed 2:15 PM: Superseded by plan B"],
+    ["answered", { answered_line: "Answered 2:20 PM: Keep cache" }, "answered-reason", "Answered 2:20 PM: Keep cache"],
+  ] as const) {
+    const parsed = readStandalonePage(fakeDoc(JSON.stringify({ ...base, ...extra })));
+    expect(parsed.found).toBe(true);
+    if (!parsed.found || !parsed.page) throw new Error(`expected parsed ${kind} page`);
+    expect(parsed.page.live_decision_href).toBeUndefined();
+    expect(parsed.page.card_blocks?.length).toBe(3);
+    expect(parsed.page.page_blocks.length).toBe(2);
 
-  const linkedHtml = renderToStaticMarkup(
-    <LinkedPageView driveId="drive:a" driveName="Alpha" pageId="page-dec-77" page={parsed.page} />,
-  );
-  expect(linkedHtml).toContain("Closed 2:15 PM: Superseded by plan B");
-  expect(linkedHtml).not.toContain("SECRET WITHDRAWN");
+    const doc = toCcPageDoc(parsed.page, { standalone: true });
+    expect(doc.summary).toContain("[Linked brief](/api/pages/page-1?drive=drive%3Aa)");
+    expect(doc.glance?.status).toBe("Ready");
+    expect(doc.blocks.filter((b) => b.kind === "diagram").length).toBe(1);
+    const optBlock = doc.blocks.find((b) => b.kind === "options");
+    expect(optBlock).toEqual({
+      kind: "options",
+      recommended: "Keep cache",
+      options: [
+        { label: "Keep cache", detail: "Steady memory", cost: "+16 MB" },
+        { label: "Drop cache", detail: "Simpler path", cost: "$0" },
+      ],
+    });
+    expect(doc.blocks.some((b) => b.kind === "callout" && b.title === "Recommended: Keep cache" && b.text.includes("Cuts p99 by 40%."))).toBe(true);
+    const textBlocks = doc.blocks.filter((b) => b.kind === "text").map((b) => b.text).join("\n");
+    expect(textBlocks).toContain("[Linked brief](/api/pages/page-1?drive=drive%3Aa)");
+    expect(textBlocks).toContain("Wrong drive");
+    expect(textBlocks).not.toContain("page-foreign");
+
+    const standaloneHtml = renderToStaticMarkup(<StandalonePageApp page={parsed.page} search="?drive=drive%3Aa" />);
+    expect(standaloneHtml).toContain(wantLine);
+    expect(standaloneHtml).toContain(cls);
+    expect(standaloneHtml.indexOf(wantLine)).toBeLessThan(standaloneHtml.indexOf("<cc-page"));
+    expect(standaloneHtml).not.toContain("standalone-live-decision-link");
+    expect(standaloneHtml).not.toContain("<button");
+    expect(standaloneHtml).not.toContain("<form");
+
+    const linkedHtml = renderToStaticMarkup(
+      <LinkedPageView driveId="drive:a" driveName="Alpha" pageId="page-dec-77" page={parsed.page} />,
+    );
+    expect(linkedHtml).toContain(wantLine);
+    expect(linkedHtml.indexOf(wantLine)).toBeLessThan(linkedHtml.indexOf("linked-page-blocks"));
+    expect(linkedHtml).toContain("<cc-page");
+    expect(linkedHtml).not.toContain("<button");
+    expect(linkedHtml).not.toContain("<form");
+  }
 });
 
 test("toCcPageDoc forwards captioned blank diagrams while dropping uncaptioned blank diagrams", () => {

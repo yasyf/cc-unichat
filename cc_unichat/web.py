@@ -425,8 +425,18 @@ def _load_page_deps(ro: Log, subs: dict[str, Subject], pgs: Iterable[Subject]) -
         targets.append(spend.BUDGET)
     if targets:
         subs.update(ro.by_ids(targets))
-    if chs := [s.change for s in subs.values() if isinstance(s, Approval) and s.change and s.change not in subs]:
-        subs.update(ro.by_ids(chs))
+    chs = [s.change for s in subs.values() if isinstance(s, Approval) and s.change and s.change not in subs]
+    chs += [
+        b["change"]
+        for s in subs.values()
+        if isinstance(s, Decision) and not s.open
+        for b in s.doc.get("blocks") or ()
+        if isinstance(b, Mapping) and b.get("kind") == "change" and isinstance(b.get("change"), str) and b["change"] not in subs
+    ]
+    if chs:
+        subs.update(ro.by_ids(dict.fromkeys(chs)))
+    if asks := [s.ask for s in subs.values() if isinstance(s, Change) and s.ask and s.ask not in subs]:
+        _load_ask_chains(ro, subs, asks)
     _load_posts(ro, subs, (x for p in loaded for x in (p.id, p.id.removeprefix("page-"), p.about)))
     if any(isinstance(s, Decision) and not s.open and s.answer is None and s.closed is None for s in subs.values()):
         subs.update(ro.by_kind("Post"))
@@ -618,6 +628,21 @@ def _live_decision_href(
     return None
 
 
+def _card_blocks(state: State, d: Decision, posts: Mapping[str, Sequence[Post]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for b in (b for b in d.doc.get("blocks") or () if isinstance(b, Mapping)):
+        if fields := CARD_FIELDS.get(kind := b.get("kind") or ""):
+            blk = {k: b[k] for k in ("kind", *fields) if k in b}
+            if "options" in blk:
+                blk["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in blk["options"] if isinstance(o, Mapping)]
+            elif kind == "change":
+                ch = state.subjects.get(cid) if isinstance(cid := b.get("change"), str) else None
+                app = _exact_approval(state, ch, posts) or (d if isinstance(d, Approval) and ch is not None and d.change == ch.id else None)
+                blk["change_detail"] = _change_detail(ch, app) if isinstance(ch, Change) and _in_drive_asks(state, ch.ask) else None
+            out.append(blk)
+    return out
+
+
 def _page_content_bytes(
     state: State,
     pg: pages.Page,
@@ -631,22 +656,34 @@ def _page_content_bytes(
 ) -> tuple[bytes, str] | None:
     dec_id = pg.id.removeprefix("page-") if pg.id.startswith("page-dec-") else pg.about
     dec_sub = state.subjects.get(dec_id)
-    if isinstance(dec_sub, Decision) and (cl := pages.closed_line(state, dec_sub, at, posts)) is not None:
-        wbody: dict[str, Any] = {"page_blocks": [], "story": None, "glance": None, "links": {}, "withdrawn_reason": cl}
-        wpay = ({"id": pg.id, "title": pg.title or title(dec_sub.doc) or dec_sub.title or pg.id} | wbody) if standalone else wbody
-        raw = _redact(json.dumps(wpay, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
-        return raw, hashlib.sha256(raw).hexdigest()
+    withdrawn_reason = pages.closed_line(state, dec_sub, at, posts) if isinstance(dec_sub, Decision) else None
+    answered_line = pages.answered_line(state, dec_sub, at, posts) if isinstance(dec_sub, Decision) else None
+    closed_card = isinstance(dec_sub, Decision) and (withdrawn_reason is not None or answered_line is not None)
+    card_blks = _card_blocks(state, dec_sub, posts) if closed_card else []
     head = pg.head or {}
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
     glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
     page_blks = list(pg.blocks)
-    if not standalone and not (page_blks or story or glance):
+    if not standalone and not (page_blks or story or glance or card_blks or withdrawn_reason or answered_line):
         return None
-    links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
-    body = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
-    live_href = _live_decision_href(state, pg, posts, drive_id) if standalone and not inert else None
-    meta_top = {"id": pg.id, "title": pg.title or pg.id} | ({"live_decision_href": live_href} if live_href else {})
+    link_src: list[Any] = [page_blks, story, glance]
+    if card_blks:
+        link_src.append([{k: v for k, v in b.items() if k != "change_detail"} for b in card_blks])
+        link_src.extend(b["change_detail"] for b in card_blks if b.get("change_detail"))
+    links = _scoped_links(state, posts, link_src, archived=archived, drive_id=drive_id)
+    body: dict[str, Any] = {
+        "page_blocks": page_blks,
+        "story": story,
+        "glance": glance,
+        "links": links,
+        **({"card_blocks": card_blks} if card_blks else {}),
+        **({"withdrawn_reason": withdrawn_reason} if withdrawn_reason else {}),
+        **({"answered_line": answered_line} if answered_line else {}),
+    }
+    live_href = _live_decision_href(state, pg, posts, drive_id) if standalone and not inert and not closed_card else None
+    pg_title = pg.title or (title(dec_sub.doc) or dec_sub.title if isinstance(dec_sub, Decision) else "") or pg.id
+    meta_top = {"id": pg.id, "title": pg_title} | ({"live_decision_href": live_href} if live_href else {})
     payload = (meta_top | body) if standalone else body
     raw = _redact(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
@@ -702,16 +739,9 @@ def _decision_detail(
 ) -> dict[str, Any]:
     cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
     norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
-    notes, opt_items, card_blks, rec, reason, seen_opts = defaultdict(list), [], [], None, None, False
+    notes, opt_items, card_blks, rec, reason, seen_opts = defaultdict(list), [], _card_blocks(state, d, posts), None, None, False
     for b in (b for b in d.doc.get("blocks") or () if isinstance(b, Mapping)):
-        if fields := CARD_FIELDS.get(kind := b.get("kind") or ""):
-            blk = {k: b[k] for k in ("kind", *fields) if k in b}
-            if "options" in blk:
-                blk["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in blk["options"] if isinstance(o, Mapping)]
-            elif kind == "change":
-                ch = state.subjects.get(cid) if isinstance(cid := b.get("change"), str) else None
-                blk["change_detail"] = _change_detail(ch, _exact_approval(state, ch, posts)) if isinstance(ch, Change) and _in_drive_asks(state, ch.ask) else None
-            card_blks.append(blk)
+        kind = b.get("kind") or ""
         if kind == "options" and not seen_opts:
             seen_opts, opt_items = True, [o for o in b.get("options") or () if isinstance(o, Mapping) and isinstance(o.get("label"), str)]
             rec, reason = b.get("recommended"), r.strip() if isinstance(r := b.get("reason"), str) and r.strip() else None
@@ -1325,11 +1355,16 @@ def _load_live_page(
             return None
         _load_page_deps(ro, subs, (pg,))
         dec_sub = subs.get(pg.id.removeprefix("page-") if pg.id.startswith("page-dec-") else pg.about)
-        closed_unanswered = isinstance(dec_sub, Decision) and not dec_sub.open and dec_sub.answer is None
         archived: dict[str, tuple[str, Subject]] = {}
-        if with_refs and not closed_unanswered:
-            _load_ref_pages(ro, subs, [pg.blocks, pg.head])
-            archived = _load_archived_refs(ro, subs, [pg.blocks, pg.head])
+        if with_refs:
+            ref_src: list[Any] = [pg.blocks, pg.head]
+            if isinstance(dec_sub, Decision) and not dec_sub.open:
+                ref_src.append(dec_sub.doc)
+                for b in dec_sub.doc.get("blocks") or ():
+                    if isinstance(b, Mapping) and b.get("kind") == "change" and isinstance(cid := b.get("change"), str) and isinstance(ch := subs.get(cid), Change):
+                        ref_src.append(_change_detail(ch))
+            _load_ref_pages(ro, subs, ref_src)
+            archived = _load_archived_refs(ro, subs, ref_src)
         st = ro.state(subs, seq_n)
         posts = pages.posts_by(st)
         return None if pages.withdrawn(st, pg, posts) else (pg, st, posts, archived)
