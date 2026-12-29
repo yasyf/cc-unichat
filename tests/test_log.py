@@ -364,8 +364,11 @@ def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> 
         base_seq = st.seq
         for idx in (3, 4):
             st, _ = store.append("ask-1", st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
-        for r in list(st.live(Run)):
-            st, _ = store.append("ask-1", st, 4.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+            aid = f"ask-{st.seq}"
+            st, _ = store.append("ask-1", st, float(idx) + 0.1, "judge.answered", aid, {"question": "route", "lane": "lane-a"})
+            while live_r := list(st.live(Run)):
+                for r in live_r:
+                    st, _ = store.append("ask-1", st, float(idx) + 0.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
         store.db.execute("delete from outbox")
         final_seq = st.seq
 
@@ -3234,7 +3237,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
 
     # Without handoff or with shared-only handoff, preflight reports manual handoff items and unrepresentable mailboxes without hard-blocking.
     pre_no_ho = log.carry_back_preflight(store_path, config_path=round_trip_cfg, mail_source=mail_src)
-    assert pre_no_ho.ok and any("durable manual handoff list" in m for m in pre_no_ho.manual)
+    assert pre_no_ho.ok and any("carry unread shared mail by hand" in m for m in pre_no_ho.manual)
     pre_shared_only = log.carry_back_preflight(store_path, handoff=handoff_path, config_path=round_trip_cfg, mail_source=mail_src)
     assert pre_shared_only.ok and any("missing independent mailbox evidence" in m for m in pre_shared_only.manual)
     assert any("independent mailbox followers dropped on OLD" in u for u in pre_shared_only.unrepresentable)
