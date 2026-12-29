@@ -1198,7 +1198,7 @@ class Drives:
             asks = [a for a in dm.state.of(Ask) if not a.deleted]
             is_open = not self.store.inert(dr) and not self.store.paused(dr) and bool(open_lanes) and (any(a.open for a in asks) if asks else True)
             (opened if is_open else closed).append({"drive": dr, "lane": lane_id, "name": name, "label": label})
-        for dr in self.store.inert_drives():
+        for dr in self.store.archives():
             if dr not in self.daemons:
                 closed.append({"drive": dr, "lane": dr, "name": "", "label": dr})
         return opened, closed
