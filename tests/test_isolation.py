@@ -25,7 +25,7 @@ from cc_unichat import cli, config, log, meta, pages, pi, reduce, spend, web
 from cc_unichat.changes import APPROVE, Approval, Change, PastQueue
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Post, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, scoped
 from tests.cases import QUESTION, YES_NO
 from tests.test_reduce import Story
@@ -973,6 +973,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
                 "recommended": None,
                 "reason": None,
             },
+            "links": {},
         }
         for bad_ap in (
             f"/api/drives/drive%3Aa/lanes/wrong-lane/approval?id={quote(app_a, safe='')}",
@@ -3774,22 +3775,29 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         ch_full = Change(
             id="acme/alpha#11", wait=OWNER, repo="acme/alpha", number=11, ask=ask_a, lane="lane-a", head=h1, read=h1, active=100.0,
             title="feat(api): ✨ Add change detail with ghp_1234567890abcdef",
-            body="<!-- internal -->\n## Summary\nUses Authorization: Bearer supersecret999\n\nCo-authored-by: Bot <bot@example.test>",
+            body="<!-- internal -->\n## Summary\nUses Authorization: Bearer supersecret999\nSee {page-dec-valid|Valid spec}, {https://docs.example/spec|External}, {page-missing-404|Missing}, {page-dec-wd|Withdrawn}, {page-dec-foreign|Foreign}.\n\nCo-authored-by: Bot <bot@example.test>",
             files=("cc_unichat/web.py", "fixtures/sk-1234567890abcdef.txt"),
             checks={"ci/test": "success", "ci/lint": "failure", "ci/url?token=secretchk99": "success"},
             base="main", branch="feat/change-detail", staging="https://staging.example/do-not-expose", verdict="red", approval=app_full,
         )
         ap_full = Approval(
             id=app_full, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#11",
-            doc={"blocks": [{"kind": "change", "change": "acme/alpha#11"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": "Hold", "reason": "ci/lint failed with X-CCU-Token: tokensecret99"}]},
+            doc={"blocks": [{"kind": "change", "change": "acme/alpha#11"}, {"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": "Hold", "reason": "ci/lint failed with X-CCU-Token: tokensecret99; see {dec-valid|Baseline}"}]},
         )
         ch_norec = Change(id="acme/alpha#12", wait=OWNER, repo="acme/alpha", number=12, ask=ask_a, lane="lane-a", head=h2, read=h2, active=100.0, staging="https://staging.example/omit", verdict="green", approval=app_norec)
         ap_norec = Approval(id=app_norec, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#12", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
         ch_stale = Change(id="acme/alpha#13", wait=OWNER, repo="acme/alpha", number=13, ask=ask_a, lane="lane-a", head=h3_new, read=h3_new, active=100.0, title="Stale approval PR", body="Body at new head", base="main", branch="feat/new-head", verdict="green", approval=app_stale)
         ap_stale = Approval(id=app_stale, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/alpha#13", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}], "recommended": APPROVE, "reason": "old head was green"}]})
         ch_unrel = Change(id="acme/other#99", wait=OWNER, repo="acme/other", number=99, ask=None, lane="lane-a", head=h1, read=h1, active=100.0, title="Non-drive PR", body="Must not expose")
+        dec_valid = Decision(id="dec-valid", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Valid?", [{"label": "Yes"}]), answer="Yes", answered_at=99.0, answer_seq=1)
+        pg_valid = pages.Page(id="page-dec-valid", wait=None, about="dec-valid", lane="lane-a", title="Valid page", at=100.0, blocks=({"kind": "text", "text": "Valid spec"},))
+        dec_wd = Decision(id="dec-wd", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "No"}]))
+        pg_wd = pages.Page(id="page-dec-wd", wait=None, about="dec-wd", lane="lane-a", title="Withdrawn page", at=100.0, blocks=({"kind": "text", "text": "Withdrawn secret body"},))
+        post_wd = Post(id="post-wd", wait=None, about="dec-wd", channel="C-a", doc=QUESTION, at=100.0, returned=("withdrawn",))
         ch_b = Change(id="acme/beta#21", wait=OWNER, repo="acme/beta", number=21, ask=ask_b, lane="lane-b", head=hb, read=hb, active=100.0, title="Foreign drive PR", body="Foreign secret body", approval=app_b)
         ap_b = Approval(id=app_b, wait=OWNER, ask=ask_b, lane="lane-b", change="acme/beta#21", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}], "recommended": APPROVE, "reason": "foreign"}]})
+        dec_b = Decision(id="dec-foreign", wait=None, ask=ask_b, lane="lane-b", doc=_choice_doc("Foreign?", [{"label": "Yes"}]), answer="Yes", answered_at=99.0, answer_seq=1)
+        pg_b = pages.Page(id="page-dec-foreign", wait=None, about="dec-foreign", lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign page secret"},))
         visual_blk = {"kind": "visual", "visual": "mermaid", "source": "graph LR\nA-->B", "caption": "Rollout flow"}
         dec_doc = {
             "title": "Pick rollout order",
@@ -3805,16 +3813,16 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             ],
         }
         da.submit("decide", ask_a, {"doc": dec_doc})
-        _persist_subjects(store, "drive-a", ch_full, ap_full, ch_norec, ap_norec, ch_stale, ap_stale, ch_unrel)
-        _persist_subjects(store, "drive-b", ch_b, ap_b)
+        _persist_subjects(store, "drive-a", ch_full, ap_full, ch_norec, ap_norec, ch_stale, ap_stale, ch_unrel, dec_valid, pg_valid, dec_wd, pg_wd, post_wd)
+        _persist_subjects(store, "drive-b", ch_b, ap_b, dec_b, pg_b)
         da.state, db.state = store.load("drive-a"), store.load("drive-b")
 
         expected_full = {
             "title": "feat(api): ✨ Add change detail with …",
-            "body": "<!-- internal -->\n## Summary\nUses Authorization: Bearer …\n\nCo-authored-by: Bot <bot@example.test>",
+            "body": "<!-- internal -->\n## Summary\nUses Authorization: Bearer …\nSee {page-dec-valid|Valid spec}, {https://docs.example/spec|External}, {page-missing-404|Missing}, {page-dec-wd|Withdrawn}, {page-dec-foreign|Foreign}.\n\nCo-authored-by: Bot <bot@example.test>",
             "sections": {
                 "title": "Add change detail with …",
-                "description": "## Summary\nUses Authorization: Bearer …",
+                "description": "## Summary\nUses Authorization: Bearer …\nSee {page-dec-valid|Valid spec}, {https://docs.example/spec|External}, {page-missing-404|Missing}, {page-dec-wd|Withdrawn}, {page-dec-foreign|Foreign}.",
             },
             "files": ["cc_unichat/web.py", "fixtures/….txt"],
             "checks": {"ci/test": "success", "ci/lint": "failure", "ci/url?token=…": "success"},
@@ -3822,7 +3830,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             "branch": "feat/change-detail",
             "url": "https://github.com/acme/alpha/pull/11",
             "recommended": "Hold",
-            "reason": "ci/lint failed with X-CCU-Token: …",
+            "reason": "ci/lint failed with X-CCU-Token: …; see {dec-valid|Baseline}",
         }
         forbidden_bytes = (
             b"ghp_1234567890abcdef",
@@ -3832,6 +3840,8 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             b"tokensecret99",
             b"staging.example",
             b"Foreign secret body",
+            b"Foreign page secret",
+            b"Withdrawn secret body",
             b"Must not expose",
         )
 
@@ -3847,7 +3857,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         assert all(set(a) == {"id", "title", "head", "checks", "approval", "lane", "actions"} for a in det_a["approvals"])
 
         dec = det_a["decisions"][0]
-        assert dec["recommended"] == "Ship first" and dec["reason"] == "Decision-level rationale"
+        assert dec["recommended"] == "Ship first" and dec["reason"] == "Decision-level rationale" and dec["links"] == {}
         blks = dec["card_blocks"]
         assert blks[1] == visual_blk
         assert blks[2] == {"kind": "change", "change": "acme/alpha#11", "change_detail": expected_full}
@@ -3881,11 +3891,19 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
             assert secret_b not in raw_f
         ap_f = json.loads(raw_f)
         assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve"] and ap_f["change_detail"] == expected_full
+        assert ap_f["links"] == {
+            "page-dec-valid": "/api/pages/page-dec-valid",
+            "https://docs.example/spec": "https://docs.example/spec",
+            "page-missing-404": None,
+            "page-dec-wd": None,
+            "page-dec-foreign": None,
+            "dec-valid": "/api/pages/page-dec-valid",
+        }
 
         c_n, _, raw_n = await http_get_full(port, url_norec)
         assert c_n == 200 and b"staging.example" not in raw_n
         ap_n = json.loads(raw_n)
-        assert ap_n["checks"] == "green" and ap_n["change_detail"] == {
+        assert ap_n["checks"] == "green" and ap_n["links"] == {} and ap_n["change_detail"] == {
             "title": "",
             "body": "",
             "sections": {},

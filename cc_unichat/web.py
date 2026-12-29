@@ -1507,8 +1507,11 @@ def _load_lane_approval(
         subs.update(ro.by_kind("Ask"))
         subs.update(ro.by_field("about", (approval_id,), ("Post",)))
         _load_post_replies(ro, subs)
+        detail = _change_detail(ch, app)
+        _load_ref_pages(ro, subs, detail)
         st = ro.state(subs, seq_n)
-        if not _in_drive_asks(st, ch.ask) or pages.rejected(st, app, pages.posts_by(st)):
+        posts = pages.posts_by(st)
+        if not _in_drive_asks(st, ch.ask) or pages.rejected(st, app, posts):
             return None
         return {
             "drive_id": drive_id,
@@ -1520,7 +1523,8 @@ def _load_lane_approval(
             "checks": ch.verdict or "pending",
             "approval": approval_id,
             "actions": ["approve"] if _approval_eligible(st, ch, app, writable=writable) else [],
-            "change_detail": _change_detail(ch, app),
+            "change_detail": detail,
+            "links": _scoped_links(st, posts, detail),
         }
 
 
