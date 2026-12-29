@@ -595,6 +595,46 @@ def ask_activity(state: State, ask: Ask) -> tuple[str, list[str], bool]:
     return st, failed, work_live or (prog_wait and not failed)
 
 
+def _drive_movement(state: State, drive: Ask, lane_id: str | None) -> tuple[bool, bool, bool]:
+    running = queued = work_live = False
+    for s in state.active.values():
+        if not s.open:
+            continue
+        match s:
+            case Lane():
+                if not reduce.lane_inactive(state, s.id) and reduce.drive_of(state.subjects, s.id) == drive:
+                    if s.pending:
+                        queued = True
+                        work_live |= s.id != lane_id
+                    if isinstance(r := state.subjects.get(s.run or ""), Run) and r.open:
+                        running |= r.held is None
+                        queued |= r.held is not None
+                        work_live |= s.id != lane_id
+            case Run() if s.role not in ("judge", "operator") and not reduce.task_stopped(state, s):
+                rl = reduce.lane_of_run(state, s)
+                if not reduce.lane_inactive(state, rl) and reduce.drive_of(state.subjects, s.id) == drive:
+                    running |= s.held is None
+                    queued |= s.held is not None
+                    work_live |= s.role != "owner" or rl != lane_id
+            case Task() if s.role not in ("parent", "operator") and s.wait.deadline is None:
+                if not reduce.lane_inactive(state, s.lane) and reduce.drive_of(state.subjects, s.id) == drive:
+                    a_up, q_up, _, _ = task_waits(state, s)
+                    running |= a_up
+                    queued |= q_up
+                    work_live |= a_up or q_up
+            case Post():
+                pl = reduce.drive_lane(state, s.id)
+                owner_drv = reduce.drive_of(state.subjects, s.about) or reduce.drive_of(state.subjects, pl)
+                if not reduce.lane_inactive(state, pl) and owner_drv == drive:
+                    running = work_live = True
+            case Ask() if not s.deleted and (s.lane is None or s.wait.deadline is not None):
+                if reduce.drive_of(state.subjects, s.id) == drive:
+                    running = work_live = True
+        if running and work_live:
+            break
+    return running, queued, work_live
+
+
 def stranded_for(state: State, ask_ids: Iterable[str] | None = None) -> dict[str, tuple[Ask, str, list[str], bool]]:
     asks = (
         state.live(Ask)
@@ -632,7 +672,20 @@ def stranded_for(state: State, ask_ids: Iterable[str] | None = None) -> dict[str
         or has_failed(a.id)
         or (a.parent is None and lane_has_open_records(state, a.lane) and not lane_goal(a.lane))
     ]
-    return {f"idle-{a.id}": (a, *ask_activity(state, a)) for a in targets}
+    move_cache: dict[tuple[str, str | None], tuple[bool, bool, bool]] = {}
+    out: dict[str, tuple[Ask, str, list[str], bool]] = {}
+    for a in targets:
+        st, failed, work_live = ask_activity(state, a)
+        if (drive := reduce.drive_of(state.subjects, a.id)) is not None and drive.open:
+            key = (drive.id, a.lane)
+            if key not in move_cache:
+                move_cache[key] = _drive_movement(state, drive, a.lane)
+            d_run, d_queued, d_work = move_cache[key]
+            work_live |= d_work
+            if st == "stranded" and (d_run or d_queued):
+                st = "active" if d_run else "queued"
+        out[f"idle-{a.id}"] = (a, st, failed, work_live)
+    return out
 
 
 def stranded_targets(state: State) -> dict[str, tuple[Ask, str, list[str], bool]]:
@@ -732,6 +785,16 @@ def idle_scope(before: State, after: State, actual: Sequence[str]) -> tuple[set[
                 case _ if (aid := getattr(s, "ask", None)) is not None:
                     asks.add(aid)
 
+    drives = {
+        d.id
+        for src in (was_s, now_s)
+        for key in (*asks, *lanes)
+        if (d := reduce.drive_of(src, key)) is not None
+    }
+    if drives:
+        for lid in after.linked("lane", ""):
+            if (d := reduce.drive_of(now_s, lid)) is not None and d.id in drives:
+                lanes.add(lid)
     for lid in lanes:
         asks.update(after.linked("lane_ask", lid))
         idles.update(after.linked("lane_idle", lid))
@@ -771,6 +834,9 @@ def stranded_notices(
             continue
         drive = reduce.drive_of(after.subjects, a.id)
         if not (drive and drive.open and drive.mail and drive.operator and not reduce.lane_inactive(after, drive.lane)):
+            continue
+        d_run, d_queued, _ = _drive_movement(after, drive, cur.lane)
+        if d_run or d_queued:
             continue
         goal = f", {g}" if (g := context.deliverable_of(a)) else ""
         why = "; ".join(failed) or "no active, queued, or waited work"

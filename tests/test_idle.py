@@ -886,3 +886,159 @@ async def test_stranded_drive_notifies_own_operator_once_across_restart_and_supp
     assert Log(db_path).replay() == d3.state
     assert Log(db_path).replay(rebuild=True) == d3.state
     d3.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_shared_lane_siblings_do_not_notify_while_drive_is_queued_or_running_while_genuine_waits_do(
+    tmp_path: Path,
+) -> None:
+    now, tells = [1000.0], []
+
+    async def stub_start(id: str, effect: Effect, st: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "local", "stream": "/s/stub.jsonl", "pid": 1}
+
+    async def stub_tell(id: str, effect: Effect, st: State) -> Outcome:
+        tells.append(dict(effect.data))
+        return "operator.told", effect.data["about"], {}
+
+    async def stub_alive(id: str, effect: Effect, st: State) -> Outcome:
+        return "run.alive", effect.data["run"], {"progress": "ok"}
+
+    execs = {
+        **EXECUTORS,
+        "operator.tell": stub_tell,
+        "run.start": stub_start,
+        "run.check": stub_alive,
+        "run.follow": stub_alive,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+    }
+    db_path = tmp_path / "shared-lane.db"
+    d1 = Daemon(Log(db_path), execs, now=lambda: now[0])
+    d1.submit("budget.configured", BUDGET, DEFAULT | {"caps": 0})
+    spec_empty = {"deliverable": "Ship drive", "items": []}
+
+    # Window A: two drives with genuine impossible owner waits (no question, no running/queued work).
+    a_asks: list[str] = []
+    for lane, ch in (("lane-a1", "C1"), ("lane-a2", "C2")):
+        d1.submit("lane.configured", lane, {"channel": ch})
+        rep = d1.answer({"kind": "drive.started", "subject": lane, "data": {"drive": spec_empty}})
+        a_asks.append(rep["ask"])
+        await settle(d1)
+        if (cr := d1.state[lane].run) is not None:
+            d1.submit("run.ended", cr, {"outcome": "ok"})
+            await settle(d1)
+        assert d1.state[f"idle-{rep['ask']}"].open
+
+    # Window B: synthetic shared lane with coordinator assigned to ask-0 and 3 waiting siblings with no own work.
+    d1.submit("lane.configured", "lane-b", {"channel": "C3"})
+    rep_b = d1.answer({"kind": "drive.started", "subject": "lane-b", "data": {"drive": spec_empty}})
+    ask0 = rep_b["ask"]
+    await settle(d1)
+    if (cr0 := d1.state["lane-b"].run) is not None:
+        d1.submit("run.ended", cr0, {"outcome": "ok"})
+        await settle(d1)
+    siblings: list[str] = []
+    for idx in range(1, 4):
+        d1.submit("lane.asked", "lane-b", {"text": f"Sibling {idx}", "deliverable": f"Sibling goal {idx}"})
+        siblings.append(f"ask-{d1.state.seq}")
+        await settle(d1)
+        if (sr := d1.state["lane-b"].run) is not None:
+            d1.submit("run.ended", sr, {"outcome": "ok"})
+            await settle(d1)
+
+    # Start coordinator turn assigned ONLY to ask0 (siblings share lane-b with no own open work).
+    d1.submit("lane.asked", "lane-b", {"text": "Coordinate root", "parent": ask0})
+    await settle(d1)
+    coord_b = d1.state["lane-b"].run
+    assert coord_b is not None and all(s not in d1.state[coord_b].asks for s in siblings)
+    for sib in siblings:
+        assert d1.state[sib].wait == until(coord_b)
+        assert f"idle-{sib}" not in d1.state.subjects
+        assert pages.stranded_for(d1.state, (sib,))[f"idle-{sib}"][1] == "active"
+
+    # Queued coordinator turn on lane-b (pending for ask0) also marks siblings queued, never stranded.
+    q_state = d1.state.put(
+        replace(d1.state["lane-b"], run=None, pending=(999,), asks=frozenset({ask0})),
+        replace(d1.state[coord_b], wait=None, outcome="ok"),
+    )
+    for sib in siblings:
+        assert pages.stranded_for(q_state, (sib,))[f"idle-{sib}"][1] == "queued"
+
+    # Advance past IDLE_GRACE: Window A wakes and notifies BOTH genuine drives; Window B stays completely quiet.
+    now[0] += IDLE_GRACE + 1.0
+    d1.drain()
+    await settle(d1)
+    assert all(f"idle-{sib}" not in d1.state.subjects for sib in siblings)
+    for lane in ("lane-a1", "lane-a2"):
+        wake_r = d1.state[lane].run
+        assert wake_r is not None
+        now[0] += 5.0
+        d1.submit("run.ended", wake_r, {"outcome": "ok"})
+        await settle(d1)
+    assert {t["about"] for t in tells} == set(a_asks) and len(tells) == 2
+
+    # Scheduling-order check: lane-wide coordinator finishes as settle() immediately starts next turn for ask0 -> 0 notices.
+    pre = d1.state.put(
+        *(Idle(id=f"idle-{sib}", wait=None, target=sib, lane="lane-b", reported=True) for sib in siblings),
+        replace(d1.state[coord_b], asks=frozenset()),
+        replace(d1.state["lane-b"], pending=(d1.state.seq + 10,), asks=frozenset({ask0})),
+    )
+    after_ord, effs_ord = reduce.reduce(pre, Event(pre.seq + 1, now[0] + 1.0, "run.ended", coord_b, {"outcome": "ok"}))
+    assert after_ord["lane-b"].run is not None
+    assert not any(e.kind == "operator.tell" for e in effs_ord)
+
+    # Queue a worker task under ask0 (caps=0 -> queued without a Run) and end coord_b: siblings stay queued, 0 notices.
+    d1.submit("task", ask0, {"brief": "Build artifact", "role": "builder"})
+    task_w = f"task-{d1.state.seq}"
+    await settle(d1)
+    assert not any(r.about == task_w for r in d1.state.live(Run))
+    now[0] += 5.0
+    d1.submit("run.ended", coord_b, {"outcome": "ok"})
+    await settle(d1)
+    assert d1.state["lane-b"].run is None and len(tells) == 2
+    for sib in siblings:
+        assert f"idle-{sib}" not in d1.state.subjects
+        assert pages.stranded_for(d1.state, (sib,))[f"idle-{sib}"][1] == "queued"
+
+    # Lift host cap -> worker run starts running -> advances past IDLE_GRACE -> completes -> coordinator finishes:
+    # Window B still emits 0 notices even later; Window A keeps its 2 notices across restart without repeating.
+    d1.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10})
+    d1.submit("slots.available", "hosts", {})
+    await settle(d1)
+    run_w = next(r.id for r in d1.state.live(Run) if r.about == task_w)
+    for sib in siblings:
+        assert pages.stranded_for(d1.state, (sib,))[f"idle-{sib}"][1] == "active"
+        assert f"idle-{sib}" not in d1.state.subjects
+    now[0] += IDLE_GRACE + 10.0
+    d1.drain()
+    await settle(d1)
+    assert len(tells) == 2 and all(f"idle-{sib}" not in d1.state.subjects for sib in siblings)
+
+    now[0] += 5.0
+    d1.submit("run.ended", run_w, {"outcome": "ok"})
+    await settle(d1)
+    after_run = d1.state["lane-b"].run
+    assert after_run is not None
+    now[0] += 5.0
+    d1.submit("run.ended", after_run, {"outcome": "ok"})
+    await settle(d1)
+    assert len(tells) == 2
+    assert all(d1.state[f"idle-{sib}"].open and not d1.state[f"idle-{sib}"].reported for sib in siblings)
+    d1.log.db.close()
+
+    # Restart after A notified: A does not repeat; log replays cleanly.
+    now[0] += 10.0
+    d2 = Daemon(Log(db_path), execs, now=lambda: now[0])
+    d2.started()
+    d2.resume()
+    d2.drain()
+    await settle(d2)
+    assert len(tells) == 2
+    assert all(d2.state[f"idle-{aid}"].notified for aid in a_asks)
+    assert d2.state.defects == {} and dangling(d2.state) == [] and stalled(d2.state) == []
+    assert Log(db_path).replay() == d2.state
+    assert Log(db_path).replay(rebuild=True) == d2.state
+    d2.log.db.close()
