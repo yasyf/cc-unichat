@@ -5952,3 +5952,343 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
                 t.cancel()
         store.db.close()
 
+
+_READONLY_PAGE_BROWSER_SCRIPT = r"""
+import json, pathlib, shutil, sys
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright
+
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+shots = pathlib.Path(cfg["shots_dir"])
+shots.mkdir(parents=True, exist_ok=True)
+exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+launch_kwargs = {"headless": True}
+if exe:
+    launch_kwargs["executable_path"] = exe
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(**launch_kwargs)
+    try:
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        page_errors, console_errors, bad_resps = [], [], []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("response", lambda r: bad_resps.append((r.status, r.url)) if r.status >= 400 and urlsplit(r.url).path != "/favicon.ico" else None)
+
+        resp = page.goto(cfg["url"], wait_until="load")
+        assert resp is not None and resp.status == 200, resp and resp.status
+        assert page.evaluate("window.__xss === undefined"), "untrusted script executed"
+        assert page.locator("script, iframe, form, button, input").count() == 0
+
+        visible = page.locator("body").inner_text()
+        missing = [tok for tok in cfg["expect_visible"] if tok not in visible]
+        assert not missing, f"missing visible tokens: {missing}"
+        leaked = [tok for tok in cfg["forbid_visible"] if tok in visible]
+        assert not leaked, f"leaked forbidden tokens: {leaked}"
+
+        svgs = page.evaluate(
+            "() => Array.from(document.querySelectorAll('svg[role=\"img\"]')).map(s => ({"
+            "w: s.getBoundingClientRect().width, h: s.getBoundingClientRect().height,"
+            "aria: s.getAttribute('aria-label') || '', title: s.querySelector('title')?.textContent || '',"
+            "desc: s.querySelector('desc')?.textContent || '', text: s.textContent || ''}))"
+        )
+        assert len(svgs) >= 3, svgs
+        assert all(s["w"] > 40 and s["h"] > 40 and s["aria"] and s["title"] and s["desc"] for s in svgs), svgs
+        svg_text = " ".join(s["text"] for s in svgs)
+        missing_svg = [tok for tok in cfg["expect_svg"] if tok not in svg_text]
+        assert not missing_svg, f"missing SVG diagram tokens: {missing_svg}"
+
+        captures = {}
+        for label, vp in (("phone-390x844", {"width": 390, "height": 844}), ("desktop-1280x800", {"width": 1280, "height": 800})):
+            page.set_viewport_size(vp)
+            page.evaluate("() => { window.scrollTo(0, 0); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+            overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            assert not overflow, f"horizontal overflow at {label}"
+            out = shots / f"readonly-page-{label}.png"
+            page.screenshot(path=str(out), full_page=True)
+            assert out.is_file() and out.stat().st_size > 1000
+            captures[label] = str(out)
+
+        fold = page.locator("details.fold").last
+        assert fold.evaluate("el => el.open") is True
+        fold.locator("summary").click()
+        assert fold.evaluate("el => el.open") is False
+        fold.locator("summary").click()
+        assert fold.evaluate("el => el.open") is True
+
+        linked = page.locator(f"a[href='{cfg['scoped_link_href']}']").first
+        assert linked.count() == 1
+        with page.expect_navigation(wait_until="load"):
+            linked.click()
+        linked_text = page.locator("body").inner_text()
+        assert cfg["linked_expect"] in linked_text and cfg["linked_forbid"] not in linked_text, linked_text
+
+        assert not page_errors and not console_errors and not bad_resps, (page_errors, console_errors, bad_resps)
+        print(json.dumps({"visible_count": len(cfg["expect_visible"]), "svg_count": len(svgs), "captures": captures}))
+    finally:
+        browser.close()
+"""
+
+
+@pytest.mark.anyio
+async def test_readonly_decision_page_html_complete_scoped_safe_and_rendered_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import re
+    import shutil
+
+    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "effect.done", id, {}
+
+    store = log.DriveLog(tmp_path / "log.db")
+    drives = Drives(store, {"publish": noop, "react": noop}, now=lambda: 1_700_010_000.0)
+    da, db = drives.open("drive:a"), drives.open("drive-b")
+    ch = web.Web(drives, owner="owner@example.invalid")
+    reply_ref: list[str | None] = [None]
+
+    async def fake_run(*args: str) -> str | None:
+        return reply_ref[0] if args[:2] == ("tailscale", "whois") else None
+
+    monkeypatch.setattr(web, "run", fake_run)
+    tailnet: asyncio.Server | None = None
+    try:
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Root ask A"})
+        ask_a = f"ask-{da.state.seq}"
+        da.submit("ask.title", ask_a, {"title": "Synthetic rollout"})
+        da.submit("decide", ask_a, {"doc": _choice_doc("Adopt shadow log?", [{"label": "Stage shadow"}, {"label": "Cut over now"}], recommended="Stage shadow", reason="Keeps rollback intact.")})
+        dec_id = f"dec-{da.state.seq}"
+        page_id = f"page-{dec_id}"
+
+        arch_doc = {
+            "arch": 1,
+            "name": "shadow-map",
+            "title": "Shadow pipeline map",
+            "groups": [{"id": "edge", "label": "Ingress zone"}],
+            "nodes": [
+                {"id": "gw", "name": "Write gateway", "role": "Validates payload", "group": "edge", "status": "live", "badges": [{"tone": "ok", "text": "Verified"}]},
+                {"id": "wal", "name": "Shadow journal", "role": "Appends sequentially", "medium": "disk", "status": "planned"},
+            ],
+            "edges": [{"from": "gw", "to": "wal", "label": "mirror write"}],
+            "stories": [{"label": "Failover walkthrough", "steps": [{"from": "gw", "to": "wal", "say": "Replays buffered entries cleanly."}]}],
+            "notes": [{"text": "Zero cross-drive reads during shadow mirror."}],
+        }
+        flow_src = (
+            "flowchart LR\n"
+            "  accTitle: Rollout traffic flow\n"
+            "  accDescr: Requests pass through edge gate to primary and shadow stores.\n"
+            '  subgraph core["Core path"]\n'
+            '    edge["Edge proxy"] --> gate{"Canary enabled?"}\n'
+            "  end\n"
+            '  gate -->|Yes| shadow[("Shadow store")]\n'
+            '  gate -. fallback .-> primary[("Primary store")]\n'
+        )
+        chart_doc = {
+            "chartType": "bar",
+            "xLabel": "Phase",
+            "yLabel": "Latency ms",
+            "data": [{"x": "Baseline", "y": 42}, {"x": "Shadow", "y": 14}],
+        }
+        compare_doc = {
+            "options": [
+                {"title": "Stage shadow", "recommended": True, "consequence": "Zero downtime during validation.", "points": ["+ Easy rollback", "- Brief double storage"], "code": "mode = 'shadow'"},
+                {"title": "Cut over now", "consequence": "Immediate single-store simplicity.", "points": ["+ Lower disk usage", "- Hard rollback"]},
+            ]
+        }
+        head_a = "1111111222222233333334444444555555566666"
+        app_a = f"acme/synth#7@{head_a[:7]}"
+        ch_a = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=ask_a, lane="lane-a", head=head_a, active=100.0, read=head_a, title="Add shadow mirror flag", body="Enables read-only shadow mirroring.", base="main", branch="feat/shadow", url="https://github.com/acme/synth/pull/7", checks={"unit": "pass"}, files=("src/mirror.py",), verdict="green", approval=app_a)
+        ap_a = Approval(id=app_a, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/synth#7", doc=_choice_doc("Approve", [{"label": APPROVE}]))
+
+        rich_page = pages.Page(
+            id=page_id,
+            wait=None,
+            about=dec_id,
+            lane="lane-a",
+            post="post-rich-1",
+            title="Shadow rollout read-only proof",
+            at=101.0,
+            head={
+                "summary": "Review {page-linked|Linked appendix}, {ruling-arch-1|Standing rule}, {page-withdrawn|Withdrawn brief}, {page-foreign|Foreign brief}, and {https://docs.example.test/run?token=topsecret123|External docs}.",
+                "glance": {"tone": "warn", "status": "Shadow ready", "changed": "Added checksum verification", "next": "Pick rollout mode", "secret_key": "DROP_GLANCE_SECRET"},
+                "internal": "DROP_HEAD_SECRET",
+            },
+            blocks=(
+                {"kind": "story", "happened": "Replay lag peaked during spikes.", "matters": "Blocks nightly reconciliation.", "rulings": ["Keep reads under 100 ms."]},
+                {"kind": "text", "title": "Operational notes", "text": "Signed link https://s3.example.test/obj?a=1&X-Amz-Signature=deadbeef0123456789 and **bold proof** with `inline_token` and <img src=x onerror=window.__xss=9>.\n\n- Bullet alpha\n- Bullet beta\n\n> Quoted operator constraint."},
+                {"kind": "table", "title": "Measured timings", "text": "Captured on synthetic fixture.", "caption": "Table caption: p95 read latency.", "columns": ["Mode", "P95", "State"], "rows": [["Shadow", {"text": "14 ms", "tone": "good"}, "Ready"], {"cells": ["Direct", "42 ms", {"text": "Elevated", "tone": "warn"}], "tone": "warn"}]},
+                {"kind": "visual", "visual": "compare", "title": "Option comparison", "source": json.dumps(compare_doc), "caption": "Compare caption: rollback vs disk."},
+                {"kind": "options", "title": "Choices summary", "recommended": "Stage shadow", "reason": "Proves parity before switch.", "options": [{"label": "Stage shadow", "detail": "Runs mirror beside live store.", "cost": "+12% disk"}, {"label": "Cut over now", "detail": "Replaces store directly.", "cost": "0 extra disk"}]},
+                {"kind": "callout", "tone": "info", "title": "Read-only note", "text": "All controls stay disabled on this static view."},
+                {"kind": "risk", "tone": "warn", "title": "Migration risk", "text": "Untested cold restart could stall replay."},
+                {"kind": "visual", "visual": "mermaid", "title": "Traffic diagram", "source": flow_src, "caption": "Mermaid caption: edge to store."},
+                {"kind": "visual", "visual": "arch", "title": "Architecture diagram", "source": json.dumps(arch_doc), "caption": "Arch caption: mirror topology."},
+                {"kind": "visual", "visual": "chart", "title": "Latency chart", "source": json.dumps(chart_doc), "caption": "Chart caption: lower is faster."},
+                {"kind": "visual", "visual": "code:python", "title": "Config snippet", "source": "SHADOW_ENABLED = True\nTOKEN = 'ghp_1234567890abcdef'", "caption": "Code caption: feature flag."},
+                {"kind": "before_after", "title": "Before and after", "before": "Single blocking scan.", "after": "Indexed shadow reader.", "caption": "Before-after caption."},
+                {"kind": "image", "title": "Wireframe snapshot", "src": "https://docs.example.test/wireframe.png", "alt": "Accessible wireframe description showing two-column layout.", "caption": "Image caption: layout reference."},
+                {"kind": "links", "title": "Reference links", "items": [{"label": "Linked appendix item", "target": "page-linked", "note": "Same-drive page"}, {"label": "Archived rule item", "target": "ruling-arch-1"}, {"label": "Withdrawn link item", "target": "page-withdrawn"}, {"label": "Foreign link item", "target": "page-foreign"}, {"label": "Blocked JS link", "href": "javascript:alert(1)"}]},
+                {"kind": "status", "title": "Subsystem status", "items": [{"label": "Journal", "state": "done", "text": "Verified checksums."}, {"label": "Replayer", "state": "working", "text": "Soaking traffic."}]},
+                {"kind": "timeline", "title": "Recent milestones", "events": [{"at": "2026-12-28", "kind": "live", "tone": "good", "text": "Shadow soak started"}]},
+                {"kind": "tasks", "title": "Checklist tasks", "tasks": [{"title": "Verify snapshot hash", "state": "done", "role": "Builder"}]},
+                {"kind": "progress", "title": "Rollout progress", "steps": [{"label": "Backfill chunks", "state": "working", "done": 3, "total": 4}]},
+                {"kind": "path", "title": "Cutover path", "steps": [{"label": "Run soak", "state": "done", "text": "Zero errors observed."}]},
+                {"kind": "change", "title": "Linked PR", "change": "acme/synth#7"},
+                {"kind": "text", "group": "Rollout views", "tab": "Canary tab", "text": "Canary traffic stays at 10%."},
+                {"kind": "text", "group": "Rollout views", "tab": "Fallback tab", "text": "Fallback reverts in one toggle."},
+                {"kind": "custom", "title": "Interactive widget", "text": "Static fallback text preserved.", "html": "<div aria-label='Accessible widget summary'><script>window.__xss=1</script><button onclick='window.__xss=2'>Simulate cutover</button><p>Static trial preview note Authorization: Bearer secretbearer999</p></div>", "code": "window.__xss = 3; kit.answer('bad');"},
+                {"kind": "table", "title": "Where the numbers come from", "text": "Audit table for all shown metrics.", "fold": True, "columns": ["Measure", "Value", "Source"], "rows": [["Shadow p95", "14 ms", "Synthetic harness run"], ["Baseline p95", "42 ms", "Pre-index benchmark"]]},
+            ),
+        )
+        linked_a = pages.Page(id="page-linked", wait=None, about=ask_a, lane="lane-a", title="Alpha linked appendix", at=102.0, blocks=({"kind": "text", "text": "Alpha drive scoped body."},))
+        wd_post = Post(id="post-wd", wait=None, about="page-withdrawn", channel="C1", ref="C1/9", doc={"blocks": [{"kind": "text", "text": "x"}]}, at=99.0, gone=True)
+        wd_page = pages.Page(id="page-withdrawn", wait=None, about=ask_a, lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
+        _persist_subjects(store, "drive:a", rich_page, linked_a, wd_post, wd_page, ch_a, ap_a)
+        da.state = store.load("drive:a")
+
+        # Drive B: foreign page AND colliding page-linked ID to prove same-drive query scoping.
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Root ask B"})
+        ask_b = f"ask-{db.state.seq}"
+        foreign_p = pages.Page(id="page-foreign", wait=None, about=ask_b, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign secret body."},))
+        collide_p = pages.Page(id="page-linked", wait=None, about=ask_b, lane="lane-b", title="Beta colliding appendix", at=100.0, blocks=({"kind": "text", "text": "Foreign colliding body."},))
+        _persist_subjects(store, "drive-b", foreign_p, collide_p)
+        db.state = store.load("drive-b")
+
+        # Inert archive with archived citation ruling-arch-1.
+        arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Keep reads under 100 ms across archives.", scope="latency", source="ask-0", at=50.0)
+        store.of("archive-r").persist(State(), State({arc_ruling.id: arc_ruling}, 2), {})
+        store.db.execute("insert or replace into state values('archive-r', 'inert', '1')")
+
+        [url] = await ch.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+        tailnet = await asyncio.start_server(lambda r, w: ch.handle(r, w, False), "127.0.0.1", 0)
+        tport = tailnet.sockets[0].getsockname()[1]
+
+        # Trace independent reader SQL, drive isolation, writer bypass, and zero eager HTML render on drive open.
+        sql_log: list[str] = []
+        opened_drives: list[str] = []
+        writer_calls: list[Any] = []
+        render_calls: list[str] = []
+        assert ch._ro_store is not None and ch._loop is not None
+        orig_of = ch._ro_store.of
+        monkeypatch.setattr(ch._ro_store, "of", lambda did: (opened_drives.append(did), orig_of(did))[1])
+        orig_on_writer = ch._on_writer
+        monkeypatch.setattr(ch, "_on_writer", lambda coro: (writer_calls.append(coro), orig_on_writer(coro))[1])
+        orig_render = web._render_page_html
+        monkeypatch.setattr(web, "_render_page_html", lambda pg, **kw: (render_calls.append(pg.id), orig_render(pg, **kw))[1])
+        done_trace = threading.Event()
+        ch._loop.call_soon_threadsafe(lambda: (ch._ro_store.db.set_trace_callback(sql_log.append), done_trace.set()))
+        assert await asyncio.to_thread(done_trace.wait, 5.0)
+
+        # 1. Drive open does ZERO eager HTML rendering and preserves JSON contract.
+        c_drv, _, b_drv = await http_get_full(port, "/api/drives/drive%3Aa")
+        assert c_drv == 200 and render_calls == []
+        dec_view = json.loads(b_drv)["decisions"][0]
+        assert dec_view["page_url"] == f"/api/pages/{page_id}" and dec_view["page_content_url"]
+        c_json, h_json, b_json = await http_get_full(port, f"/api/pages/{page_id}?drive=drive%3Aa&format=json")
+        assert c_json == 200 and h_json["cache-control"] == "no-store" and set(json.loads(b_json)) == {"id", "title", "story", "glance", "page_blocks", "links"}
+        assert render_calls == []
+
+        # 2. Scoped HTML GET: headers, independent reader, zero scans, redaction, links, full text, no active/untrusted HTML.
+        sql_log.clear()
+        opened_drives.clear()
+        writer_calls.clear()
+        scoped_url = f"/api/pages/{page_id}?drive=drive%3Aa"
+        c_html, h_html, raw_html = await http_get_full(port, scoped_url)
+        assert c_html == 200 and h_html["content-type"] == "text/html; charset=utf-8"
+        assert h_html["cache-control"] == "no-store" and h_html["content-security-policy"] == web.PAGE_CSP
+        assert h_html["referrer-policy"] == "no-referrer" and h_html["x-content-type-options"] == "nosniff"
+        assert writer_calls == [] and set(opened_drives) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        for q in (q for q in sql_log if q.lstrip().lower().startswith("select") and "from subjects" in q.lower()):
+            assert not any("SCAN " in r[3] for r in store.db.execute(f"explain query plan {q}")), q
+
+        html_text = raw_html.decode("utf-8")
+        for forbidden in ("topsecret123", "deadbeef0123456789", "ghp_1234567890abcdef", "secretbearer999", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-rich-1", "Foreign secret body", "<script", "<iframe", "<form", "<button", "<input", "javascript:", "onclick=", "onerror="):
+            assert forbidden not in html_text, forbidden
+        assert "?token=…" in html_text and "&amp;X-Amz-Signature=…" in html_text
+        assert 'href="/api/pages/page-linked?drive=drive%3Aa"' in html_text
+        assert 'href="/api/drives/drive%3Aa/citations/ruling-arch-1"' in html_text
+        assert 'href="https://docs.example.test/run?token=…"' in html_text
+        assert not re.search(r'href="[^"]*(?:page-withdrawn|page-foreign)', html_text)
+
+        # Same-drive isolation, withdrawn refusal, and owner-only routing on tailnet.
+        assert (await http_get_full(port, f"/api/pages/{page_id}?drive=drive-b"))[0] == 404
+        assert (await http_get_full(port, "/api/pages/page-withdrawn?drive=drive%3Aa"))[0] == 404
+        reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "other@example.invalid"}})
+        c_deny, h_deny, b_deny = await http_get_full(tport, scoped_url)
+        assert c_deny == 403 and h_deny["cache-control"] == "no-store" and b"Shadow rollout" not in b_deny
+        reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "owner@example.invalid"}})
+        assert (await http_get_full(tport, scoped_url))[0] == 200
+
+        # 3. Rendered phone (390x844) & desktop (1280x800) Playwright proof with captures.
+        expect_visible = [
+            "Shadow rollout read-only proof", "Linked appendix", "Standing rule", "Withdrawn brief", "Foreign brief",
+            "Shadow ready", "Added checksum verification", "Pick rollout mode",
+            "Replay lag peaked during spikes.", "Blocks nightly reconciliation.", "Keep reads under 100 ms.",
+            "bold proof", "inline_token", "Bullet alpha", "Quoted operator constraint.",
+            "Table caption: p95 read latency.", "14 ms", "42 ms", "Elevated",
+            "Compare caption: rollback vs disk.", "Zero downtime during validation.", "Easy rollback", "Hard rollback",
+            "Proves parity before switch.", "Runs mirror beside live store.", "+12% disk",
+            "All controls stay disabled on this static view.", "Untested cold restart could stall replay.",
+            "Rollout traffic flow", "Requests pass through edge gate to primary and shadow stores.", "Mermaid caption: edge to store.",
+            "Shadow pipeline map", "Write gateway", "Validates payload", "Verified", "Failover walkthrough", "Replays buffered entries cleanly.", "Zero cross-drive reads during shadow mirror.", "Arch caption: mirror topology.",
+            "Chart caption: lower is faster.", "Latency ms", "Baseline",
+            "Code caption: feature flag.", "SHADOW_ENABLED = True",
+            "Single blocking scan.", "Indexed shadow reader.", "Before-after caption.",
+            "Accessible wireframe description showing two-column layout.", "Image caption: layout reference.",
+            "Linked appendix item", "Same-drive page", "Blocked JS link",
+            "Verified checksums.", "Soaking traffic.", "Shadow soak started",
+            "Verify snapshot hash", "Backfill chunks", "(3/4)", "Zero errors observed.",
+            "Add shadow mirror flag", "feat/shadow", "src/mirror.py",
+            "Canary traffic stays at 10%.", "Fallback reverts in one toggle.",
+            "Static fallback text preserved.", "Accessible widget summary", "Simulate cutover", "Static trial preview note",
+            "Where the numbers come from", "Synthetic harness run", "Pre-index benchmark",
+        ]
+        expect_svg = [
+            "Core path", "Edge proxy", "Canary enabled?", "Shadow store", "Primary store", "fallback",
+            "Ingress zone", "Write gateway", "Shadow journal", "mirror write",
+            "Phase", "Latency ms", "Baseline", "Shadow",
+        ]
+        shots_dir = Path(env_shots) if (env_shots := os.environ.get("ARRIVAL_SCREENSHOTS_DIR", "").strip()) else tmp_path / "arrival-screenshots"
+        cfg_path = tmp_path / "readonly-browser-cfg.json"
+        script_path = tmp_path / "readonly-browser-proof.py"
+        cfg_path.write_text(json.dumps({
+            "url": f"http://127.0.0.1:{port}{scoped_url}",
+            "shots_dir": str(shots_dir),
+            "expect_visible": expect_visible,
+            "expect_svg": expect_svg,
+            "forbid_visible": ["topsecret123", "deadbeef0123456789", "ghp_1234567890abcdef", "secretbearer999", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET"],
+            "scoped_link_href": "/api/pages/page-linked?drive=drive%3Aa",
+            "linked_expect": "Alpha drive scoped body.",
+            "linked_forbid": "Foreign colliding body.",
+        }))
+        script_path.write_text(_READONLY_PAGE_BROWSER_SCRIPT)
+        if importlib.util.find_spec("playwright") is not None:
+            cmd = [sys.executable, str(script_path), str(cfg_path)]
+        else:
+            uv = shutil.which("uv")
+            assert uv is not None, "playwright or uv is required for rendered proof"
+            cmd = [uv, "run", "--no-project", "--with", "playwright", "python", str(script_path), str(cfg_path)]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), 90.0)
+        assert proc.returncode == 0, f"browser proof failed ({proc.returncode}): {err_b.decode() or out_b.decode()}"
+        proof = json.loads(out_b.decode().strip().splitlines()[-1])
+        assert proof["visible_count"] == len(expect_visible) and proof["svg_count"] >= 3
+        assert (shots_dir / "readonly-page-phone-390x844.png").is_file()
+        assert (shots_dir / "readonly-page-desktop-1280x800.png").is_file()
+    finally:
+        if tailnet is not None:
+            tailnet.close()
+            await tailnet.wait_closed()
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+

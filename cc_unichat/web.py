@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, unquote
 
 from ccu.ro import read_db
 
-from . import config, effects, hosts, pages, prcard, speak, spend, webhook
+from . import config, effects, hosts, pagehtml, pages, prcard, speak, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives, _first, drive_ask
@@ -554,6 +554,14 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
         _load_page_deps(ro, subs, loaded.values())
 
 
+def _page_parts(pg: pages.Page) -> tuple[str | None, dict[str, str] | None, list[Any]]:
+    head = pg.head or {}
+    story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
+    rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
+    glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
+    return story, glance, list(pg.blocks)
+
+
 def _page_content_bytes(
     state: State,
     pg: pages.Page,
@@ -563,11 +571,7 @@ def _page_content_bytes(
     drive_id: str | None = None,
     standalone: bool = False,
 ) -> tuple[bytes, str] | None:
-    head = pg.head or {}
-    story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
-    rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
-    glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
-    page_blks = list(pg.blocks)
+    story, glance, page_blks = _page_parts(pg)
     if not standalone and not (page_blks or story or glance):
         return None
     links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
@@ -1040,8 +1044,22 @@ def _load_live_page(
         _load_page_deps(ro, subs, (pg,))
         archived: dict[str, tuple[str, Subject]] = {}
         if with_refs:
-            _load_ref_pages(ro, subs, [pg.blocks, pg.head])
-            archived = _load_archived_refs(ro, subs, [pg.blocks, pg.head])
+            story, glance, page_blks = _page_parts(pg)
+            payload = [page_blks, story, glance]
+            _load_ref_pages(ro, subs, payload)
+            archived = _load_archived_refs(ro, subs, payload)
+            if cids := [
+                b["change"]
+                for b in page_blks
+                if isinstance(b, Mapping) and b.get("kind") == "change" and isinstance(b.get("change"), str) and b["change"] not in subs
+            ]:
+                loaded_ch = ro.by_ids(cids)
+                subs.update(loaded_ch)
+                if ch_refs := [x for s in loaded_ch.values() if isinstance(s, Change) for x in (s.approval, s.ask) if x and x not in subs]:
+                    subs.update(ro.by_ids(ch_refs))
+                    while parents := [s.parent for s in subs.values() if isinstance(s, Ask) and s.parent and s.parent not in subs]:
+                        subs.update(ro.by_ids(parents))
+                    _load_posts(ro, subs, (s.approval for s in loaded_ch.values() if isinstance(s, Change) and s.approval))
         st = ro.state(subs, seq_n)
         posts = pages.posts_by(st)
         return None if pages.withdrawn(st, pg, posts) else (pg, st, posts, archived)
@@ -1099,20 +1117,31 @@ def _render_citation_html(target: str, arch: str, sub: Ruling | Record) -> bytes
     return doc.encode("utf-8")
 
 
-def _render_page_html(pg: pages.Page) -> bytes:
-    esc = lambda v: html.escape(SECRET.sub(r"\1…", REF.sub(r"\2", str(v))), quote=True)
-    head = pg.head or {}
-    parts = [f"<h1>{esc(pg.title or pg.id)}</h1>"]
-    if isinstance(s := head.get("summary"), str) and s.strip():
-        parts.append(f"<p>{esc(s.strip())}</p>")
-    for b in pg.blocks:
-        if isinstance(b, Mapping):
-            if isinstance(t := b.get("title"), str) and t.strip():
-                parts.append(f"<h2>{esc(t.strip())}</h2>")
-            if isinstance(tx := b.get("text"), str) and tx.strip():
-                parts.append(f"<p>{esc(tx.strip())}</p>")
-    doc = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(pg.title or pg.id)}</title></head><body><main>{"".join(parts)}</main></body></html>'
-    return doc.encode("utf-8")
+def _render_page_html(
+    pg: pages.Page,
+    *,
+    links: Mapping[str, str | None] | None = None,
+    drive_id: str | None = None,
+    state: State | None = None,
+    posts: Mapping[str, Sequence[Post]] | None = None,
+) -> bytes:
+    story, glance, page_blks = _page_parts(pg)
+
+    def resolve_change(cid: str) -> Mapping[str, Any] | None:
+        if state is None or not isinstance(ch := state.subjects.get(cid), Change) or not _in_drive_asks(state, ch.ask):
+            return None
+        return _change_detail(ch, _exact_approval(state, ch, posts or {}))
+
+    return pagehtml.render_page_html(
+        pg.id,
+        pg.title,
+        story,
+        glance,
+        page_blks,
+        links=links,
+        drive_id=drive_id,
+        resolve_change=resolve_change if state is not None else None,
+    )
 
 
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -> dict[str, Any]:
@@ -1611,12 +1640,14 @@ class Web:
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
                     return _json(503, {"error": STARTING})
-            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=as_json)) is None:
+            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True)) is None:
                 return _json(404, {"error": "not_found"})
             if as_json:
                 pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
                 return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF) if pg_bytes else _json(404, {"error": "not_found"})
-            body = _render_page_html(loaded[0])
+            story, glance, page_blks = _page_parts(loaded[0])
+            links = _scoped_links(loaded[1], loaded[2], [page_blks, story, glance], archived=loaded[3], drive_id=drive_id)
+            body = _render_page_html(loaded[0], links=links, drive_id=drive_id, state=loaded[1], posts=loaded[2])
         return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
 
     def _resolve_remote_worker(
