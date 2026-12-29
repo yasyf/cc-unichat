@@ -375,7 +375,7 @@ def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8, seen: set[s
                 need.extend(a for a in s.asks if a not in subs)
         if not need:
             break
-        subs.update(ro.history_by_ids(need))
+        subs.update(ro.by_ids(need))
     for s in fresh:
         if isinstance(s, Ask) and not s.open and isinstance(subs.get(s.about or ""), Decision):
             subs.update(ro.has_non_meta_ref(s.id))
@@ -1099,7 +1099,7 @@ def _load_drive_detail_at(
     subs.update(answered_apps)
     past_decs = ro.past_decisions(PAGE)
     if orig_runs := [d.run for d in (*past_decs, *answered_apps.values()) if isinstance(d, Decision) and d.run and d.run not in subs]:
-        subs.update(ro.by_ids(orig_runs))
+        subs.update(ro.read_runs(orig_runs))
     spend_info = _spend_today_ro(ro, subs, at, zone)
     counts = ro.task_counts()
     progress = ro.drive_progress()
@@ -1254,7 +1254,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     _walk_refs(ro, subs, seen=walked)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
-        if len(rows) >= PAGE or not (chunk := ro.moment_page(MOMENTS, after, cursor, PAGE)):
+        if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE)):
             break
         cursor, full = chunk[0].seq, len(chunk) == PAGE
         ids, sources, nums = list[str](), list[str](), list[tuple[str, int]]()
@@ -1277,7 +1277,7 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
                 repo, _, num = cid.partition("#")
                 nums.append((repo, int(num)))
         if ids:
-            subs.update(ro.history_by_ids(ids))
+            subs.update(ro.by_ids(ids))
         if sources:
             subs.update(ro.by_field("source", sources, ("Ask",)))
         if nums:

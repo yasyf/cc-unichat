@@ -2362,10 +2362,14 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
 
 @pytest.mark.anyio
 async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(tmp_path: Path) -> None:
+    async def _hold(*_: Any) -> None:
+        await asyncio.Future()
+
     store = DriveLog(tmp_path / "parity.db")
+    drives: Drives | None = None
     try:
         clock_at = [1_700_000_000.0]
-        drives = Drives(store, {}, now=lambda: clock_at[0])
+        drives = Drives(store, defaultdict(lambda: _hold), now=lambda: clock_at[0])
         da = drives.open("ask-1")
         da.submit("owner.said", "C1/1.0", {"text": "Root drive", "channel": "C1"})
         da.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
@@ -2397,6 +2401,9 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
         da.submit("decide", "lane-2", {"doc": QUESTION | {"title": "Answered?"}, "run": l2_run})
         d_ans = f"dec-{da.state.seq}"
         da.submit("decision.answered", d_ans, {"answer": "Yes", "source": "web"})
+        clock_at[0] += 5.0
+        if da.state[l2_run].inbox:
+            da.submit("run.read", l2_run, {"count": len(da.state[l2_run].inbox)})
         da.submit("decide", ask_l2_open, {"doc": QUESTION | {"title": "Open?"}, "run": l2_run})
         d_open = f"dec-{da.state.seq}"
         da.submit("post.published", f"post-{d_open.removeprefix('dec-')}", {"ref": "https://slack.example/C2/p1"})
@@ -2498,6 +2505,9 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 sl.by_field("to", ("https://slack.example/C2/p1",), ("Post",))
                 sl.by_field("source", ("C1/1.0",), ("Ask",))
                 sl.has_open_ask()
+                sl.task_counts()
+                sl.past_decisions(web.PAGE)
+                sl.lane_name_asks(("lane-1",))
                 sl.drive_progress()
                 sl.spend_finished(*spend.bounds(clock_at[0], spend.DEFAULT["zone"]))
             finally:
@@ -2508,7 +2518,17 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 if "from subjects" in q
                 for r in ro_store.db.execute(f"explain query plan {q}")
             )
-            for idx in ("subjects_about", "subjects_post_to", "subjects_ask_source", "subjects_open", "subjects_work", "subjects_run_finished"):
+            for idx in (
+                "subjects_about",
+                "subjects_post_to",
+                "subjects_ask_source",
+                "subjects_ask_project",
+                "subjects_open",
+                "subjects_task_state",
+                "subjects_dec_answered",
+                "subjects_work",
+                "subjects_run_finished",
+            ):
                 assert idx in plans, (idx, plans)
 
             for sample in (
@@ -2520,6 +2540,8 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
                 assert web._redact(sample) == run.SECRET.sub(r"\1…", sample)
         finally:
             ro_store.db.close()
-        cleanup_drives(store, drives)
     finally:
-        store.db.close()
+        if drives is not None:
+            cleanup_drives(store, drives)
+        else:
+            store.db.close()
