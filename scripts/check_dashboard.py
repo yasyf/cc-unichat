@@ -1052,6 +1052,8 @@ def _any_link_loc(parent):
 def _check_arch_story(page, host, story_id: str, expected: str) -> None:
     host.locator(".smap svg.smap-svg").wait_for(state="visible", timeout=5000)
     host.evaluate("el => new Promise(r => { const check = () => el.dataset.archState === 'ready' ? r() : requestAnimationFrame(check); check(); })")
+    assert host.locator(".smap-bar .smap-chip[data-s]:not([data-s=''])").count() == 2
+    assert host.locator(".smap-glimpse .smap-chip[data-s]:not([data-s=''])").count() == 2
     bar_chip = host.locator(f".smap-bar .smap-chip[data-s='{story_id}']")
     if bar_chip.is_visible():
         bar_chip.click()
@@ -1352,9 +1354,10 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     unknown_exp = _deep_text(page.locator(".decision-lead"))
     assert "<img src=x onerror=alert(1)>" in unknown_exp
     assert "bad id" in unknown_exp
+    assert "{page-dec-99| }" in unknown_exp
     assert "{page-dec-99|}" in unknown_exp
     assert "nope" in unknown_exp
-    assert page.locator("a.inline-page-link, button.cc-link:not([data-cc-open^='#/item/'])").count() == 0
+    assert page.locator("a.inline-page-link, button.cc-link").count() == 0
     assert "<b>bold</b>" in _deep_text(page.locator(".decision-comparison table, .evidence-table").first)
     assert "<em>raw</em>" in page.locator(".option-item[data-choice='Keep literal'] .option-consequence").inner_text()
     assert page.locator(".option-item[data-choice='Strip tags'] .option-consequence").count() == 0
@@ -2218,8 +2221,8 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
               return { scale, titleFontPx, titleHeight, scrollable, scrolled, lastVisible, stageRight: stageRect.right, innerWidth: window.innerWidth };
             }"""
         )
-        assert flow_metrics["scale"] >= 0.75, f"Flow diagram shrunk below cc-ui 0.78x floor on {label}: {flow_metrics}"
-        assert flow_metrics["titleFontPx"] >= 10 and flow_metrics["titleHeight"] >= 11, (
+        assert flow_metrics["scale"] >= 0.99, f"Flow diagram shrunk on {label}: {flow_metrics}"
+        assert flow_metrics["titleFontPx"] >= 12 and flow_metrics["titleHeight"] >= 11, (
             f"Flow diagram text too small on {label}: {flow_metrics}"
         )
         assert flow_metrics["scrollable"] and flow_metrics["scrolled"] > 0 and flow_metrics["lastVisible"], (
@@ -2619,8 +2622,11 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert page.locator("#status-banner").is_hidden()
 
         # Expandable supporting detail opens cleanly on click
+        tbl_fold.locator("summary").scroll_into_view_if_needed()
         tbl_fold.locator("summary").click()
-        assert tbl_fold.evaluate("el => el.open") and "1.9 s" in _deep_text(tbl_fold)
+        assert tbl_fold.evaluate("el => el.open") and "1.9 s" in _deep_text(tbl_fold), (
+            tbl_fold.evaluate("el => el.open"), _deep_text(tbl_fold)
+        )
 
         assert page.evaluate(
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
@@ -5486,7 +5492,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                   return { scale, fontPx, overflows, scrolled, lastVisible, stageRight: stageRect.right, vw: window.innerWidth };
                 }"""
             )
-            assert lr_metrics["scale"] >= 0.75 and lr_metrics["fontPx"] >= 10, (label, lr_metrics)
+            assert lr_metrics["scale"] >= 0.99 and lr_metrics["fontPx"] >= 12, (label, lr_metrics)
             assert lr_metrics["lastVisible"], f"{label}: final LR node not reachable: {lr_metrics}"
             assert lr_metrics["stageRight"] <= lr_metrics["vw"] + 1, (label, lr_metrics)
             if is_phone:
@@ -5514,7 +5520,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                   return { scale, fontPx: parseFloat(t.getAttribute('font-size') || '0') * scale, right: stage.getBoundingClientRect().right, vw: window.innerWidth };
                 }"""
             )
-            assert flow_legibility["scale"] >= 0.68 and flow_legibility["fontPx"] >= 9, (label, flow_legibility)
+            assert flow_legibility["scale"] >= 0.99 and flow_legibility["fontPx"] >= 12, (label, flow_legibility)
             assert flow_legibility["right"] <= flow_legibility["vw"] + 1, (label, flow_legibility)
 
             page.evaluate("window.scrollTo(0, 0)")

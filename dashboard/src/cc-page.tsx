@@ -452,17 +452,44 @@ export function archBlockKey(raw: PageBlock): string | null {
   return b.kind === "diagram" && isRecord(b.arch) ? JSON.stringify(b.arch) : null;
 }
 
+function patchCcPageShadow(host: HTMLElement): (() => void) | null {
+  const sr = host.shadowRoot;
+  if (!sr) return null;
+  const fix = () => {
+    if (!sr.querySelector("style[data-ccu-flow-fix]")) {
+      const st = host.ownerDocument.createElement("style");
+      st.setAttribute("data-ccu-flow-fix", "1");
+      st.textContent = ".cc-visual-stage svg.cc-flow-svg{width:auto!important;max-width:none!important}";
+      sr.appendChild(st);
+    }
+    for (const btn of Array.from(sr.querySelectorAll<HTMLButtonElement>("button.cc-link[data-cc-open^='#/item/']"))) {
+      if (!(btn.textContent ?? "").trim()) {
+        const rawId = decodeURIComponent((btn.dataset.ccOpen ?? "").slice("#/item/".length));
+        btn.replaceWith(host.ownerDocument.createTextNode(`{${rawId}|${btn.textContent ?? ""}}`));
+      }
+    }
+  };
+  fix();
+  if (typeof MutationObserver === "undefined") return null;
+  const mo = new MutationObserver(fix);
+  mo.observe(sr, { childList: true, subtree: true });
+  return () => mo.disconnect();
+}
+
 export function mountCcPageAfterPaint(
   getEl: () => CcPageElement | null,
   getDoc: () => PageDoc,
   opts: { defer?: boolean; ensureDefined?: () => Promise<void> } = {},
 ): () => void {
   let cancelled = false;
+  let disconnectPatch: (() => void) | null = null;
   const apply = () => {
     if (cancelled) return;
     const host = getEl();
     if (!host || !host.isConnected) return;
     host.doc = getDoc();
+    disconnectPatch?.();
+    disconnectPatch = patchCcPageShadow(host);
   };
   const start = () => {
     if (cancelled) return;
@@ -471,7 +498,7 @@ export function mountCcPageAfterPaint(
     else void ensureCcPageDefined().then(apply);
   };
   const cancelSchedule = opts.defer === false ? (start(), () => {}) : scheduleAfterPaint(start);
-  return () => { cancelled = true; cancelSchedule(); };
+  return () => { cancelled = true; cancelSchedule(); disconnectPatch?.(); disconnectPatch = null; };
 }
 
 export function readDriveFromSearch(search = typeof window !== "undefined" ? window.location.search : ""): string | null {

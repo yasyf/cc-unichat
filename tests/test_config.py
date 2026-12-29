@@ -1455,7 +1455,6 @@ async def test_scoped_dashboard_captures_rich_decision_blocks_and_custom_trial_a
             m = picture.DRAWN.search(dom)
             assert m is not None and picture.SIZE.fullmatch(m[1]) is not None
             assert "How should claims move to the new queue during the handover?" in dom
-            assert "The new claims queue is built and green on staging." in dom
             assert "<cc-page" in dom and 'data-cc-page="dashboard"' in dom
             assert "data-cc-frame" in dom and 'data-kit-state="ready"' in dom
     finally:

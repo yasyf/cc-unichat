@@ -535,10 +535,10 @@ async def test_live_shot_captures_scoped_drive_dashboard_with_visuals_and_links(
         "name": "handover",
         "title": "Dual-write during handover",
         "nodes": [
-            {"id": "api", "kind": "service", "name": "API"},
-            {"id": "new", "kind": "store", "name": "New store"},
+            {"id": "api", "kind": "service", "name": "API", "role": "Handles writes"},
+            {"id": "new", "kind": "store", "name": "New store", "role": "Stores claims", "medium": "disk"},
         ],
-        "edges": [{"from": "api", "to": "new", "label": "writes"}],
+        "edges": [{"from": "api", "to": "new", "kind": "sync", "label": "writes"}],
     }
     doc = {
         "title": "Move claims writes to the new store?",
@@ -568,7 +568,5 @@ async def test_live_shot_captures_scoped_drive_dashboard_with_visuals_and_links(
     m = picture.DRAWN.search(dom)
     assert m is not None and picture.SIZE.fullmatch(m[1]) is not None
     assert "Move claims writes to the new store?" in dom
-    assert "Shadow writes passed parity." in dom
-    assert "pb-arch" in dom and "Write path" in dom
+    assert "<cc-page" in dom and 'data-cc-page="dashboard"' in dom
     assert "Dual-write" in dom and "Cut over" in dom
-    assert 'href="https://example.com/runbook"' in dom

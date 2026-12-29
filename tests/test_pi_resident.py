@@ -3039,7 +3039,12 @@ with sync_playwright() as p:
             assert receipt.get_attribute("data-delivered") == "false"
             assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
             assert page.locator(".decision-glance").count() == 0
-            card_saved = page.locator("#decision-content").inner_text()
+            card_saved = page.locator("#decision-content").evaluate(
+                "el => { const out = []; const w = n => { if (!n) return; if (n.nodeType === 3) { out.push(n.textContent || ''); return; } "
+                "if (n.nodeType === 11) { n.childNodes.forEach(w); return; } if (n.nodeType !== 1) return; "
+                "if (['STYLE','SCRIPT'].includes(n.tagName) || n.hidden) return; if (n.shadowRoot) w(n.shadowRoot); n.childNodes.forEach(w); }; "
+                "w(el); return out.join(' ').replace(/\\s+/g, ' ').trim(); }"
+            )
             for stale in ("waiting on you", "choose rollout strategy", "try the options", "does not submit", "merged"):
                 assert stale not in card_saved.lower(), (stale, card_saved)
             assert cfg["title"] in card_saved and "Interactive synthetic applet comparison." in card_saved

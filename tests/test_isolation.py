@@ -1120,6 +1120,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         Change(id="acme/repo#3", wait=OWNER, repo="acme/repo", number=3, ask=ask_a, lane="lane-a", head=head, active=100.0, read=head, title="Secret PR", approval=app_id),
         Approval(id=app_id, wait=OWNER, ask=ask_a, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/repo#3"),
     )
+    da.state = store.load("drive-a")
 
     [local_url] = await ch.listen(0)
     local_port = int(local_url.rsplit(":", 1)[1].rstrip("/"))
