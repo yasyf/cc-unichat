@@ -72,7 +72,16 @@ create table if not exists inbox (id integer primary key, kind text not null,
 create table if not exists heard (frame text primary key) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
-DRIVE_SCHEMA = """
+TASK_BUCKET_EXPR = (
+    "case when json_extract(data, '$.wait') is not null then 'working' "
+    "when (data ->> '$.outcome') = 'due' then '' "
+    "when (data ->> '$.outcome') = 'stopped' then 'stopped' "
+    "when (data ->> '$.outcome') in ('ok', 'handoff', 'forwarded', 'answered') then 'done' "
+    "when (data ->> '$.outcome') = 'held' then 'held' "
+    "else 'ask:' || coalesce(data ->> '$.ask', '') end"
+)
+OK_TASK_OUTCOMES = frozenset(("ok", "handoff", "forwarded", "answered"))
+DRIVE_SCHEMA = f"""
 pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, drive text not null check (drive != ''), at real not null,
     kind text not null, subject text not null, data text not null);
@@ -93,6 +102,7 @@ create index if not exists subjects_about on subjects (drive, json_extract(data,
 create index if not exists subjects_run_finished on subjects (drive, json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
 create index if not exists subjects_work on subjects (drive, json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
 create index if not exists subjects_task_state on subjects (drive, coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
+create index if not exists subjects_task_bucket on subjects (drive, {TASK_BUCKET_EXPR}) where kind = 'Task' and json_valid(data);
 create index if not exists subjects_dec_answered on subjects (drive, coalesce(json_extract(data, '$.answered_at'), 0.0) desc, coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc) where kind in ('Decision', 'Raise') and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
 create index if not exists subjects_merged on subjects (drive, json_extract(data, '$.active')) where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged';
 create index if not exists subjects_done_post on subjects (drive, json_extract(data, '$.at')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1;
@@ -121,6 +131,16 @@ create table if not exists unclaimed (frame text primary key, kind text not null
 create table if not exists refs (drive text not null check (drive != ''), subject text not null,
     kind text not null, target text not null, primary key (drive, subject, kind, target));
 create index if not exists refs_target on refs (kind, target, drive);
+create table if not exists task_agg (drive text primary key check (drive != ''), seq integer not null,
+    working integer not null, stopped integer not null, done integer not null, failed integer not null,
+    proven integer not null, remaining integer not null) without rowid;
+create table if not exists task_ask (drive text not null check (drive != ''), ask text not null,
+    cnt integer not null, ask_closed integer not null, min_rowid integer not null,
+    primary key (drive, ask)) without rowid;
+create index if not exists task_ask_min on task_ask (drive, ask_closed, min_rowid);
+create table if not exists task_progress (drive text not null check (drive != ''), ask text not null,
+    work text not null, node text not null, check_id text not null, demand integer not null, passed integer not null,
+    primary key (drive, ask, work, node, check_id)) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
 DRIVE_SUB = (
@@ -130,7 +150,7 @@ DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update 
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
 DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
-FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried")
+FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
 ARCHIVE_REF = "archive"
@@ -172,6 +192,88 @@ def _indexed(db: sqlite3.Connection, index: str, sql: str, params: Sequence[Any]
         return db.execute(sql.replace("from subjects ", f"from subjects indexed by {index} ", 1), params)
     except sqlite3.OperationalError:
         return db.execute(sql, params)
+
+
+def _base_bucket(is_open: bool, outcome: Any) -> str | None:
+    if is_open:
+        return "working"
+    if outcome == "due":
+        return None
+    if outcome == "stopped":
+        return "stopped"
+    if outcome in OK_TASK_OUTCOMES:
+        return "done"
+    return "failed" if outcome == "held" else "ask"
+
+
+def _enc_key(v: Any) -> str:
+    return json.dumps(v, sort_keys=True, separators=(",", ":"))
+
+
+def _progress_parts(
+    tid: str, ask: Any, outcome: Any, needs: Any
+) -> tuple[dict[tuple[str, str, str, str], int], tuple[str, str, str, str] | None]:
+    if not isinstance(needs, Mapping):
+        return {}, None
+    node = needs.get("node")
+    if node == "work" and not needs.get("dropped") and (crit := needs.get("criteria")):
+        ak, wk, out = _enc_key(ask), _enc_key(tid), dict[tuple[str, str, str, str], int]()
+        for c in crit:
+            k = (ak, wk, "check", _enc_key(c["check"])) if "check" in c else (ak, wk, "review", "null")
+            out[k] = out.get(k, 0) + 1
+        return out, None
+    if node in ("check", "review") and outcome == "ok":
+        return {}, (_enc_key(ask), _enc_key(needs.get("work")), node, _enc_key(needs.get("check_id")))
+    return {}, None
+
+
+def _rebuild_task_agg(db: sqlite3.Connection, drive: str, seq_n: int) -> None:
+    db.execute("delete from task_ask where drive = ?", (drive,))
+    db.execute("delete from task_progress where drive = ?", (drive,))
+    closed_asks = {
+        aid
+        for (aid,) in db.execute(
+            "select id from subjects where drive = ? and kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is null",
+            (drive,),
+        )
+    }
+    counts = {"working": 0, "stopped": 0, "done": 0, "failed": 0}
+    by_ask, prog = dict[str, list[int]](), dict[tuple[str, str, str, str], list[int]]()
+    for rowid, tid, raw_s in db.execute(
+        "select rowid, id, data from subjects where drive = ? and kind = 'Task' and json_valid(data)", (drive,)
+    ):
+        if not isinstance(raw := dec(json.loads(raw_s)), dict):
+            continue
+        ask_v = raw.get("ask")
+        ask_s = ask_v if isinstance(ask_v, str) else ""
+        b = _base_bucket(raw.get("wait") is not None, raw.get("outcome"))
+        if b == "ask":
+            counts["stopped" if ask_s in closed_asks else "failed"] += 1
+            if (cur := by_ask.get(ask_s)) is None:
+                by_ask[ask_s] = [1, int(rowid)]
+            else:
+                cur[0], cur[1] = cur[0] + 1, min(cur[1], int(rowid))
+        elif b is not None:
+            counts[b] += 1
+        dems, passed = _progress_parts(tid, ask_v, raw.get("outcome"), raw.get("needs"))
+        for k, n in dems.items():
+            prog.setdefault(k, [0, 0])[0] += n
+        if passed is not None:
+            prog.setdefault(passed, [0, 0])[1] += 1
+    proven, remaining = sum(d for d, p in prog.values() if p > 0), sum(d for d, p in prog.values() if p == 0)
+    if by_ask:
+        db.executemany(
+            "insert into task_ask values(?,?,?,?,?)",
+            [(drive, a, cnt, int(a in closed_asks), mr) for a, (cnt, mr) in by_ask.items()],
+        )
+    if prog:
+        db.executemany("insert into task_progress values(?,?,?,?,?,?,?)", [(drive, *k, d, p) for k, (d, p) in prog.items()])
+    db.execute(
+        "insert into task_agg values(?,?,?,?,?,?,?,?) on conflict(drive) do update set "
+        "seq=excluded.seq, working=excluded.working, stopped=excluded.stopped, done=excluded.done, "
+        "failed=excluded.failed, proven=excluded.proven, remaining=excluded.remaining",
+        (drive, seq_n, counts["working"], counts["stopped"], counts["done"], counts["failed"], proven, remaining),
+    )
 
 
 def scope(state: State, subject: str, data: Mapping[str, Any]) -> str | None:
@@ -483,7 +585,31 @@ class Log:
         q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
         return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
 
-    def task_counts(self) -> dict[str, int]:
+    def _task_agg(self) -> tuple[int, int, int, int, int, int] | None:
+        _, d = self._on
+        if not d:
+            return None
+        try:
+            got = self.db.execute(
+                "select a.working, a.stopped, a.done, a.failed, a.proven, a.remaining "
+                "from task_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+                "where a.drive = ? and a.seq = cast(s.value as integer)",
+                d,
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return (int(got[0]), int(got[1]), int(got[2]), int(got[3]), int(got[4]), int(got[5])) if got is not None else None
+
+    def _min_bucket_rowid(self, drive: str, key: str) -> int | None:
+        got = self.db.execute(
+            f"select rowid from subjects indexed by subjects_task_bucket "
+            f"where drive = ? and kind = 'Task' and json_valid(data) and ({TASK_BUCKET_EXPR}) = ? "
+            "order by rowid asc limit 1",
+            (drive, key),
+        ).fetchone()
+        return int(got[0]) if got is not None else None
+
+    def _task_counts_scan(self) -> dict[str, int]:
         on, d = self._on
         same, t_on = ("a.drive = t.drive and ", "t.drive = ? and ") if d else ("", "")
         q1 = (
@@ -526,6 +652,35 @@ class Log:
                 add(b, int(n), int(r))
         return {b: n for b, (n, _) in sorted(buckets.items(), key=lambda kv: kv[1][1])}
 
+    def task_counts(self) -> dict[str, int]:
+        if (agg := self._task_agg()) is not None:
+            drive = self._on[1][0]
+            present = [(b, n) for b, n in zip(("working", "stopped", "done", "failed"), agg[:4], strict=True) if n > 0]
+            if len(present) <= 1:
+                return dict(present)
+            try:
+                order: list[tuple[int, str, int]] = []
+                for b, n in present:
+                    cands: list[int] = []
+                    if (r := self._min_bucket_rowid(drive, "held" if b == "failed" else b)) is not None:
+                        cands.append(r)
+                    if b in ("stopped", "failed") and (
+                        r2 := self.db.execute(
+                            "select min_rowid from task_ask indexed by task_ask_min "
+                            "where drive = ? and ask_closed = ? order by min_rowid asc limit 1",
+                            (drive, 1 if b == "stopped" else 0),
+                        ).fetchone()
+                    ) is not None:
+                        cands.append(int(r2[0]))
+                    if not cands:
+                        return self._task_counts_scan()
+                    order.append((min(cands), b, n))
+                order.sort()
+                return {b: n for _, b, n in order}
+            except sqlite3.OperationalError:
+                pass
+        return self._task_counts_scan()
+
     def spend_finished(self, start: float, end: float) -> Decimal:
         on, d = self._on
         q = (
@@ -538,7 +693,7 @@ class Log:
         rows = _indexed(self.db, "subjects_run_finished", q, (*d, start, end))
         return sum((_dec(float(v)) for (v,) in rows if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0"))
 
-    def drive_progress(self) -> dict[str, int] | None:
+    def _drive_progress_scan(self) -> dict[str, int] | None:
         on, d = self._on
         wq = (
             f"select id, json_extract(data, '$.ask'), json_extract(data, '$.needs.criteria') "
@@ -569,6 +724,11 @@ class Log:
                 else:
                     remaining += 1
         return {"proven": proven, "remaining": remaining} if proven or remaining else None
+
+    def drive_progress(self) -> dict[str, int] | None:
+        if (agg := self._task_agg()) is not None:
+            return {"proven": agg[4], "remaining": agg[5]} if agg[4] or agg[5] else None
+        return self._drive_progress_scan()
 
     def read_runs(self, ids: Iterable[str]) -> dict[str, Subject]:
         on, d = self._on
@@ -808,6 +968,112 @@ class Log:
         meta_rows += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
         return upserts, gone, ids, [(*d, k, v) for k, v in meta_rows]
 
+    def _sync_task_agg(
+        self, drive: str, before: State, after: State, ids: Sequence[str], full: bool
+    ) -> None:
+        if full or not before.subjects:
+            _rebuild_task_agg(self.db, drive, after.seq)
+            return
+        cur = self.db.execute(
+            "select seq, working, stopped, done, failed, proven, remaining from task_agg where drive = ?",
+            (drive,),
+        ).fetchone()
+        if cur is None or int(cur[0]) != before.seq:
+            _rebuild_task_agg(self.db, drive, after.seq)
+            return
+        if after.subjects is before.subjects:
+            if after.seq != int(cur[0]):
+                self.db.execute("update task_agg set seq = ? where drive = ?", (after.seq, drive))
+            return
+        bsub, asub = before.subjects, after.subjects
+        counts = {"working": int(cur[1]), "stopped": int(cur[2]), "done": int(cur[3]), "failed": int(cur[4])}
+        proven, remaining, dirty = int(cur[5]), int(cur[6]), False
+        for i in ids:
+            old, new = bsub.get(i), asub.get(i)
+            oc, nc = int(isinstance(old, Ask) and not old.open), int(isinstance(new, Ask) and not new.open)
+            if oc != nc and (
+                row_a := self.db.execute("select cnt, ask_closed from task_ask where drive = ? and ask = ?", (drive, i)).fetchone()
+            ) is not None and int(row_a[1]) != nc:
+                cnt = int(row_a[0])
+                self.db.execute("update task_ask set ask_closed = ? where drive = ? and ask = ?", (nc, drive, i))
+                counts["stopped"] += cnt if nc else -cnt
+                counts["failed"] += -cnt if nc else cnt
+                dirty = True
+        ask_deltas, prog_deltas = dict[str, int](), dict[tuple[str, str, str, str], list[int]]()
+        for i in ids:
+            old, new = bsub.get(i), asub.get(i)
+            if not (isinstance(old, Task) or isinstance(new, Task)):
+                continue
+            ob = _base_bucket(old.open, old.outcome) if isinstance(old, Task) else None
+            nb = _base_bucket(new.open, new.outcome) if isinstance(new, Task) else None
+            oa = (old.ask if isinstance(old.ask, str) else "") if ob == "ask" and isinstance(old, Task) else None
+            na = (new.ask if isinstance(new.ask, str) else "") if nb == "ask" and isinstance(new, Task) else None
+            if ob != nb or oa != na:
+                dirty = True
+                if ob == "ask" and oa is not None:
+                    ask_deltas[oa] = ask_deltas.get(oa, 0) - 1
+                elif ob is not None:
+                    counts[ob] -= 1
+                if nb == "ask" and na is not None:
+                    ask_deltas[na] = ask_deltas.get(na, 0) + 1
+                elif nb is not None:
+                    counts[nb] += 1
+            od, op = _progress_parts(old.id, old.ask, old.outcome, old.needs) if isinstance(old, Task) else ({}, None)
+            nd, np = _progress_parts(new.id, new.ask, new.outcome, new.needs) if isinstance(new, Task) else ({}, None)
+            if od != nd or op != np:
+                for k, v in od.items():
+                    prog_deltas.setdefault(k, [0, 0])[0] -= v
+                for k, v in nd.items():
+                    prog_deltas.setdefault(k, [0, 0])[0] += v
+                if op is not None:
+                    prog_deltas.setdefault(op, [0, 0])[1] -= 1
+                if np is not None:
+                    prog_deltas.setdefault(np, [0, 0])[1] += 1
+        for ask_id, delta in ask_deltas.items():
+            row_a = self.db.execute("select cnt, ask_closed from task_ask where drive = ? and ask = ?", (drive, ask_id)).fetchone()
+            old_cnt = int(row_a[0]) if row_a is not None else 0
+            closed = int(row_a[1]) if row_a is not None else int(isinstance(a := asub.get(ask_id), Ask) and not a.open)
+            counts["stopped" if closed else "failed"] += delta
+            if (new_cnt := old_cnt + delta) <= 0:
+                self.db.execute("delete from task_ask where drive = ? and ask = ?", (drive, ask_id))
+            else:
+                mr = self._min_bucket_rowid(drive, f"ask:{ask_id}") or 0
+                self.db.execute(
+                    "insert into task_ask values(?,?,?,?,?) on conflict(drive, ask) do update set "
+                    "cnt=excluded.cnt, ask_closed=excluded.ask_closed, min_rowid=excluded.min_rowid",
+                    (drive, ask_id, new_cnt, closed, mr),
+                )
+        for k, (dd, dp) in prog_deltas.items():
+            if dd == 0 and dp == 0:
+                continue
+            dirty = True
+            row_p = self.db.execute(
+                "select demand, passed from task_progress where drive = ? and ask = ? and work = ? and node = ? and check_id = ?",
+                (drive, *k),
+            ).fetchone()
+            d0, p0 = (int(row_p[0]), int(row_p[1])) if row_p is not None else (0, 0)
+            d1, p1 = d0 + dd, p0 + dp
+            proven += (d1 if p1 > 0 else 0) - (d0 if p0 > 0 else 0)
+            remaining += (d1 if p1 == 0 else 0) - (d0 if p0 == 0 else 0)
+            if d1 <= 0 and p1 <= 0:
+                self.db.execute(
+                    "delete from task_progress where drive = ? and ask = ? and work = ? and node = ? and check_id = ?",
+                    (drive, *k),
+                )
+            else:
+                self.db.execute(
+                    "insert into task_progress values(?,?,?,?,?,?,?) on conflict(drive, ask, work, node, check_id) "
+                    "do update set demand=excluded.demand, passed=excluded.passed",
+                    (drive, *k, d1, p1),
+                )
+        if dirty:
+            self.db.execute(
+                "update task_agg set seq=?, working=?, stopped=?, done=?, failed=?, proven=?, remaining=? where drive=?",
+                (after.seq, counts["working"], counts["stopped"], counts["done"], counts["failed"], proven, remaining, drive),
+            )
+        elif after.seq != int(cur[0]):
+            self.db.execute("update task_agg set seq = ? where drive = ?", (after.seq, drive))
+
     def persist(
         self,
         before: State,
@@ -831,6 +1097,8 @@ class Log:
             self.db.executemany(f"delete from subjects where {on}id = ?", gone)
         if d and (full or after.subjects is not before.subjects):
             self._sync_refs(d[0], before.subjects, after.subjects, ids, full)
+        if d:
+            self._sync_task_agg(d[0], before, after, ids, full)
         self.db.executemany(DRIVE_META if d else UPSERT_META, meta_rows)
 
     def replay(self, *, rebuild: bool = False) -> State:
@@ -1044,6 +1312,29 @@ class DriveLog:
                 self.db.close()
                 raise StateError(f"{self.path} is fenced after carry_back and cannot be opened for writing")
             self.db.executescript(DRIVE_SCHEMA)
+            self._ensure_task_agg()
+
+    def _ensure_task_agg(self) -> None:
+        stale = self.db.execute(
+            "select s.drive, s.value from state s "
+            "left join task_agg a on a.drive = s.drive "
+            "where s.key = 'seq' and (a.drive is null or a.seq != cast(s.value as integer))"
+        ).fetchall()
+        if not stale:
+            return
+        ready: list[tuple[str, int]] = []
+        for dr, raw_v in stale:
+            try:
+                if type(seq_n := json.loads(raw_v)) is int:
+                    ready.append((dr, seq_n))
+            except ValueError:
+                continue
+        if not ready:
+            return
+        self.db.execute("begin immediate")
+        with self.db:
+            for dr, seq_n in ready:
+                _rebuild_task_agg(self.db, dr, seq_n)
 
     def fenced(self) -> bool:
         return bool(self.db.execute(FENCE_CHECK).fetchone())
