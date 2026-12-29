@@ -847,6 +847,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         st, _ = store.append(dr, State(), 10.0, "lane.configured", lane, {"channel": f"C-{dr}"})
         st, _ = store.append(dr, st, 11.0, "owner.said", f"C-{dr}/1.0", {"text": dr, "channel": f"C-{dr}"})
         ask_id = f"ask-{st.seq}"
+        st, _ = store.append(dr, st, 11.5, "judge.answered", ask_id, {"question": "route", "lane": lane, "channel": f"C-{dr}"})
         st, _ = store.append(dr, st, 12.0, "task", ask_id, {"brief": "work", "role": "implement"})
         run_id = f"run-{st.seq}"
         pr_id = f"acme/app#{pr_num}"
@@ -857,6 +858,7 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         }
         st, _ = store.append(dr, st, 14.0, "change.read", pr_id, read)
         st, _ = store.append(dr, st, 15.0, "change.graded", pr_id, {"head": sha, "read": sha, "kind": None, "verdict": "pending"})
+        assert pr_id in st.subjects and st.defects == {}
         store.db.execute("delete from outbox where drive = ?", (dr,))
         store.db.commit()
 
