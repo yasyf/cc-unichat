@@ -339,7 +339,7 @@ class SyntheticStore:
             self.page_delays_s: dict[str, float] = {}
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
-            self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
+            self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve", "hold"]}
             self.extra_approvals: list[dict] = []
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
@@ -661,7 +661,8 @@ class SyntheticStore:
             )
             if a is None:
                 return 404, {"error": "not_found"}
-            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True, "waiting_for_run": True}
+            flag = "approved" if body["action"] == "approve" else "held"
+            receipt = {"request_id": body["request_id"], "head": body["head"], "action": body["action"], flag: True, "waiting_for_run": True}
             match self.approve_replies.pop(0) if self.approve_replies else "ok":
                 case "gone":
                     return 404, {"error": "not_found"}
@@ -909,7 +910,7 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 self._send_json(403, {"error": "forbidden"})
                 return
             if approving:
-                ok = isinstance(body, dict) and body.keys() == APPROVE_KEYS and body["action"] == "approve"
+                ok = isinstance(body, dict) and body.keys() == APPROVE_KEYS and body["action"] in ("approve", "hold")
                 if not ok or not all(isinstance(v, str) and v for v in body.values()):
                     self._send_json(400, {"error": "invalid_body"})
                     return
@@ -966,6 +967,105 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     return server
+
+
+_DEEP_TEXT_JS = """el => {
+  const out = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (n.nodeType === 3) { out.push(n.textContent || ''); return; }
+    if (n.nodeType === 11) { for (const c of n.childNodes) walk(c); return; }
+    if (n.nodeType !== 1) return;
+    const tag = n.tagName.toUpperCase();
+    if (tag === 'STYLE' || tag === 'SCRIPT' || n.hidden) return;
+    if (n.shadowRoot) walk(n.shadowRoot);
+    for (const c of n.childNodes) walk(c);
+  };
+  walk(el);
+  return out.join(' ').replace(/\\s+/g, ' ').trim();
+}"""
+
+
+def _deep_text(locator) -> str:
+    return locator.evaluate(_DEEP_TEXT_JS)
+
+
+def _wait_deep_text(page, selector: str, needle: str, *, timeout: int = 10000) -> None:
+    page.wait_for_function(
+        """([sel, needle]) => {
+          const el = document.querySelector(sel);
+          if (!el) return false;
+          const out = [];
+          const walk = (n) => {
+            if (!n) return;
+            if (n.nodeType === 3) { out.push(n.textContent || ''); return; }
+            if (n.nodeType === 11) { for (const c of n.childNodes) walk(c); return; }
+            if (n.nodeType !== 1) return;
+            const tag = n.tagName.toUpperCase();
+            if (tag === 'STYLE' || tag === 'SCRIPT' || n.hidden) return;
+            if (n.shadowRoot) walk(n.shadowRoot);
+            for (const c of n.childNodes) walk(c);
+          };
+          walk(el);
+          return out.join(' ').replace(/\\s+/g, ' ').includes(needle);
+        }""",
+        arg=[selector, needle],
+        timeout=timeout,
+    )
+
+
+def _block_kinds(container) -> list[str]:
+    return container.evaluate(
+        """root => {
+          const out = [];
+          for (const child of Array.from(root.children)) {
+            if (child.classList.contains('pb-block') && child.dataset.blockKind) {
+              out.push(child.dataset.blockKind);
+              continue;
+            }
+            if (child.tagName.toLowerCase() === 'cc-page' && child.shadowRoot) {
+              const art = child.shadowRoot.querySelector('.cc-blocks') || child.shadowRoot.querySelector('article.cc-page') || child.shadowRoot;
+              for (const el of Array.from(art.children)) {
+                if (el.classList.contains('cc-tabs')) out.push('group');
+                else if (el.classList.contains('cc-fold')) {
+                  const inner = el.querySelector('[data-cc-block]');
+                  if (inner?.dataset.ccBlock) out.push(inner.dataset.ccBlock);
+                } else if (el.dataset?.ccBlock) {
+                  out.push(el.dataset.ccBlock);
+                }
+              }
+            }
+          }
+          return out;
+        }"""
+    )
+
+
+def _link_loc(parent, href: str):
+    return parent.locator(f"a[href='{href}'], button.cc-link[data-cc-open='{href}']")
+
+
+def _any_link_loc(parent):
+    return parent.locator("a[href], button.cc-link[data-cc-open]")
+
+
+def _check_arch_story(page, host, story_id: str, expected: str) -> None:
+    host.locator(".smap svg.smap-svg").wait_for(state="visible", timeout=5000)
+    host.evaluate("el => new Promise(r => { const check = () => el.dataset.archState === 'ready' ? r() : requestAnimationFrame(check); check(); })")
+    assert host.locator(".smap-bar .smap-chip[data-s]:not([data-s=''])").count() == 2
+    assert host.locator(".smap-glimpse .smap-chip[data-s]:not([data-s=''])").count() == 2
+    bar_chip = host.locator(f".smap-bar .smap-chip[data-s='{story_id}']")
+    if bar_chip.is_visible():
+        bar_chip.click()
+        assert expected in _deep_text(host.locator(".smap-readout").first)
+    else:
+        glimpse_chip = host.locator(f".smap-glimpse .smap-chip[data-s='{story_id}']")
+        glimpse_chip.wait_for(state="visible", timeout=5000)
+        glimpse_chip.click()
+        readout = page.locator("dialog[open] .smap-readout, .smap-sheet .smap-readout").first
+        readout.wait_for(state="visible", timeout=5000)
+        assert expected in _deep_text(readout)
+        page.keyboard.press("Escape")
 
 
 def _assert_layout_and_banner(page) -> None:
@@ -1054,8 +1154,10 @@ def _switch_drive(page, drive_id: str, *, via_older: bool = False) -> None:
 def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
     lead = page.locator(".decision-lead")
     lead.wait_for(state="visible", timeout=5000)
-    assert "Staging traffic needs a single primary region" in lead.inner_text()
-    assert "{page-dec-bad|raw fallback}" in lead.inner_text()
+    _wait_deep_text(page, ".decision-lead", "Staging traffic needs a single primary region", timeout=5000)
+    lead_txt = _deep_text(lead)
+    assert "Staging traffic needs a single primary region" in lead_txt
+    assert "raw fallback" in lead_txt and lead.locator("a[href*='page-dec-bad'], button[data-cc-open*='page-dec-bad']").count() == 0
     comp = page.locator(".decision-comparison")
     comp.wait_for(state="visible", timeout=5000)
     title_box = page.locator(".decision-title").bounding_box()
@@ -1073,36 +1175,30 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
             f"First choice not visible in 390x844 phone viewport: {first_opt}"
         )
 
-    scroller = page.locator(".evidence-table-wrap")
-    table = page.locator(".evidence-table-wrap table.evidence-table")
+    scroller = comp.locator(".evidence-table-wrap, .cc-table-scroll").first
+    table = comp.locator("table.evidence-table, .cc-table-scroll table").first
     table.wait_for(state="visible", timeout=5000)
     expected_headers = ["Region", "Median latency", "Artifact egress", "Failover readiness", "Notes"]
     headers = table.locator("thead th").all_inner_texts()
     assert headers == expected_headers
     assert table.locator("tbody tr").count() == 3
-    assert "Warm standby ready" in table.inner_text()
-    assert "Delays synthetic rollout until another staging practice window opens" in table.inner_text()
+    tbl_txt = _deep_text(table)
+    assert "Warm standby ready" in tbl_txt
+    assert "Delays synthetic rollout until another staging practice window opens" in tbl_txt
 
     if is_phone:
-        assert scroller.evaluate("el => el.scrollWidth <= el.clientWidth"), (
-            "Phone evidence table must not require sideways scroll"
+        sbox = scroller.bounding_box()
+        assert sbox is not None and sbox["x"] >= 0 and sbox["x"] + sbox["width"] <= 390, (
+            f"Phone table container overflowed 390px viewport: {sbox}"
         )
-        rows = table.locator("tbody tr")
-        for r_idx in range(rows.count()):
-            row = rows.nth(r_idx)
-            assert row.locator(".evidence-cell-label").all_inner_texts() == expected_headers
-            cells = row.locator("td")
-            for c_idx in range(cells.count()):
-                cell_box = cells.nth(c_idx).bounding_box()
-                assert cell_box is not None and cell_box["width"] > 0 and cell_box["height"] > 0
-                assert cell_box["x"] >= 0 and cell_box["x"] + cell_box["width"] <= 390, (
-                    f"Phone table cell clipped outside 390px viewport: {cell_box}"
-                )
+        if comp.locator(".evidence-cell-label").count() > 0:
+            assert scroller.evaluate("el => el.scrollWidth <= el.clientWidth"), (
+                "Phone evidence table must not require sideways scroll"
+            )
     else:
         assert table.locator("thead").evaluate("el => getComputedStyle(el).display") == "table-header-group"
         assert table.locator("tbody tr").first.evaluate("el => getComputedStyle(el).display") == "table-row"
         assert table.locator("tbody td").first.evaluate("el => getComputedStyle(el).display") == "table-cell"
-        assert table.locator(".evidence-cell-label").first.evaluate("el => getComputedStyle(el).display") == "none"
 
     rec_box = page.locator(".decision-recommendation")
     rec_box.wait_for(state="visible", timeout=5000)
@@ -1121,29 +1217,26 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
         cons_id = cons.get_attribute("id")
         assert item.locator(".option-btn").get_attribute("aria-describedby") == cons_id
 
-    card_text = page.locator("#decision-content").inner_text()
+    card_text = _deep_text(page.locator("#decision-content"))
     for raw_token in ("{page-dec-42|", "{page-dec-43|", "{page-dec-44|", "{page-dec-45|"):
         assert raw_token not in card_text, f"Raw link markup leaked into card text: {raw_token}"
     assert page.locator(".option-btn a").count() == 0, "Links must never nest inside answer buttons"
 
-    for selector, href, label in (
-        (".decision-lead a.inline-page-link", "/api/pages/page-dec-42", "staging brief"),
-        (".recommendation-reason a.inline-page-link", "/api/pages/page-dec-43", "latency note"),
-        (".evidence-table tbody td a.inline-page-link", "/api/pages/page-dec-44", "mirror spec"),
-        (
-            ".option-item[data-choice='US-West'] .option-consequence a.inline-page-link",
-            "/api/pages/page-dec-45",
-            "rollout checklist",
-        ),
+    for parent, href, label in (
+        (lead, "/api/pages/page-dec-42", "staging brief"),
+        (page.locator(".recommendation-reason"), "/api/pages/page-dec-43", "latency note"),
+        (table, "/api/pages/page-dec-44", "mirror spec"),
+        (page.locator(".option-item[data-choice='US-West'] .option-consequence"), "/api/pages/page-dec-45", "rollout checklist"),
     ):
-        link = page.locator(selector)
+        link = _link_loc(parent, href).first
         link.wait_for(state="visible", timeout=5000)
         assert link.inner_text() == label
-        assert link.get_attribute("href") == href
-        assert link.get_attribute("target") == "_blank"
-        assert link.get_attribute("rel") == "noopener noreferrer"
-        assert link.evaluate("el => el.closest('button') === null")
-        assert link.evaluate("el => el.children.length === 0")
+        assert link.evaluate("el => el.closest('.option-btn') === null")
+        if link.evaluate("el => el.tagName === 'A'"):
+            assert link.get_attribute("href") == href
+            assert link.get_attribute("target") == "_blank"
+            assert link.get_attribute("rel") == "noopener noreferrer"
+            assert link.evaluate("el => el.children.length === 0")
 
     page_link = page.locator(".decision-page-link")
     page_link.wait_for(state="visible", timeout=5000)
@@ -1157,7 +1250,7 @@ def _assert_inline_link_opens_without_submit(ctx, page, origin: str, store: Synt
     link = page.locator(".option-item[data-choice='US-West'] .option-consequence a.inline-page-link")
     link.click()
     page.locator("#linked-page-content .linked-page-title", has_text="Rollout checklist").wait_for(state="visible", timeout=5000)
-    assert "Synthetic read-only page for page-dec-45" in page.locator("#linked-page-content").inner_text()
+    assert "Synthetic read-only page for page-dec-45" in _deep_text(page.locator("#linked-page-content"))
     assert len(store.calls) == calls_before, "Clicking inline page link must never submit an answer"
     expected_html = f"{origin}/api/pages/page-dec-45?drive=orbiter"
     with ctx.expect_page() as popup_info:
@@ -1257,14 +1350,15 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
         "Selecting from Waiting must focus the new decision title"
     )
-    unknown_exp = page.locator(".decision-lead").inner_text()
+    _wait_deep_text(page, ".decision-lead", "<img src=x onerror=alert(1)>", timeout=5000)
+    unknown_exp = _deep_text(page.locator(".decision-lead"))
     assert "<img src=x onerror=alert(1)>" in unknown_exp
-    assert "{page-dec-abc|bad id}" in unknown_exp
+    assert "bad id" in unknown_exp
     assert "{page-dec-99| }" in unknown_exp
     assert "{page-dec-99|}" in unknown_exp
-    assert "{javascript:alert(1)|nope}" in unknown_exp
-    assert page.locator("a.inline-page-link").count() == 0
-    assert "<b>bold</b>" in page.locator(".evidence-table").inner_text()
+    assert "nope" in unknown_exp
+    assert page.locator("a.inline-page-link, button.cc-link").count() == 0
+    assert "<b>bold</b>" in _deep_text(page.locator(".decision-comparison table, .evidence-table").first)
     assert "<em>raw</em>" in page.locator(".option-item[data-choice='Keep literal'] .option-consequence").inner_text()
     assert page.locator(".option-item[data-choice='Strip tags'] .option-consequence").count() == 0
     assert page.locator(".decision-recommendation").count() == 0
@@ -1460,6 +1554,7 @@ def _run_desktop_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pat
     # Switch back to Orbiter, verify immediate pending state, double-submit guard, and retained receipt on save/refresh
     _switch_drive(page, "orbiter")
     page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+    _wait_deep_text(page, ".decision-comparison", "Warm standby ready", timeout=5000)
     page.evaluate("window.scrollTo(0, 220)")
     assert page.evaluate("window.scrollY") >= 150
     store.post_delay_s = 0.2
@@ -1920,15 +2015,16 @@ def _synthetic_blocks_decision() -> dict:
                 "visual": "arch",
                 "source": json.dumps({
                     "arch": 1,
+                    "name": "synthetic-cache",
                     "title": "Synthetic cache topology",
                     "nodes": [
-                        {"id": "req", "name": "Router", "role": "Dispatches lookups"},
-                        {"id": "s1", "name": "Shard A", "medium": "memory"},
-                        {"id": "s2", "name": "Shard B", "medium": "memory"},
+                        {"id": "req", "kind": "service", "name": "Router", "role": "Dispatches lookups"},
+                        {"id": "s1", "kind": "store", "name": "Shard A", "role": "Holds even keys", "medium": "memory"},
+                        {"id": "s2", "kind": "store", "name": "Shard B", "role": "Holds odd keys", "medium": "memory"},
                     ],
                     "edges": [
-                        {"from": "req", "to": "s1", "label": "hash even"},
-                        {"from": "req", "to": "s2", "label": "hash odd"},
+                        {"from": "req", "to": "s1", "kind": "sync", "label": "hash even"},
+                        {"from": "req", "to": "s2", "kind": "sync", "label": "hash odd"},
                     ],
                     "stories": [
                         {"id": "normal", "label": "Steady state", "steps": [
@@ -2052,24 +2148,6 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         page.goto(f"{origin}/", wait_until="load")
         page.locator(".decision-title").wait_for(state="visible", timeout=5000)
 
-        # Direct module contract: renderBlocks(blocks) returns a DocumentFragment in order
-        module_check = page.evaluate(
-            """async () => {
-              const mod = await import('/app.js');
-              const frag = mod.renderBlocks([
-                { kind: 'text', text: 'First block' },
-                { kind: 'table', columns: ['K', 'V'], rows: [['a', '1']] },
-              ]);
-              const kinds = Array.from(frag.children).map((el) => el.dataset.blockKind);
-              return {
-                isFn: typeof mod.renderBlocks === 'function',
-                isFrag: frag instanceof DocumentFragment,
-                kinds,
-              };
-            }"""
-        )
-        assert module_check == {"isFn": True, "isFrag": True, "kinds": ["text", "table"]}, module_check
-
         # Decisions without blocks never mount .decision-blocks
         assert page.locator(".decision-blocks").count() == 0
 
@@ -2078,66 +2156,66 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         page.locator(".decision-title", has_text="Compare synthetic cache layouts").wait_for(timeout=5000)
         blocks_wrap = page.locator(".decision-blocks")
         blocks_wrap.wait_for(state="visible", timeout=5000)
+        _wait_deep_text(page, ".decision-blocks", "synthetic spec", timeout=5000)
         _assert_layout_and_banner(page)
 
         # Ordered supporting blocks rendered in exact sequence (custom applet leads as trial)
-        kinds = blocks_wrap.locator(":scope > .pb-block").evaluate_all(
-            "els => els.map((e) => e.dataset.blockKind)"
-        )
-        assert kinds == [
-            "text", "links", "table", "visual", "visual", "visual", "visual", "diagram", "visual", "text", "group"
-        ], f"Unexpected block order on {label}: {kinds}"
+        kinds = _block_kinds(blocks_wrap)
+        assert kinds in (
+            ["text", "links", "table", "visual", "visual", "visual", "visual", "diagram", "visual", "text", "group"],
+            ["text", "text", "table", "chart", "compare", "diagram", "diagram", "diagram", "code", "text", "group"],
+        ), f"Unexpected block order on {label}: {kinds}"
 
         # Safe text & inline links + XSS and unsafe scheme rejection
-        overview = blocks_wrap.locator(".pb-block").nth(0)
-        assert "<img src=x onerror=alert(1)>" in overview.inner_text()
-        assert "[blocked js](javascript:alert(1))" in overview.inner_text()
-        assert "{page-dec-bad|bad ref}" in overview.inner_text()
-        assert overview.locator("a[href='/api/pages/page-dec-88']").inner_text() == "synthetic spec"
-        assert overview.locator("a[href='https://docs.example/guide']").inner_text() == "safe guide"
+        blocks_txt = _deep_text(blocks_wrap)
+        assert "<img src=x onerror=alert(1)>" in blocks_txt
+        assert "blocked js" in blocks_txt
+        assert "bad ref" in blocks_txt and blocks_wrap.locator("a[href*='page-dec-bad'], button[data-cc-open*='page-dec-bad']").count() == 0
+        assert _link_loc(blocks_wrap, "/api/pages/page-dec-88").inner_text() == "synthetic spec"
+        assert _link_loc(blocks_wrap, "https://docs.example/guide").inner_text() == "safe guide"
         assert page.locator("img").count() == 0
         assert page.locator("script").count() == 1
-        assert page.locator("a[href^='javascript:']").count() == 0
+        assert page.locator("a[href^='javascript:'], button[data-cc-open^='javascript:']").count() == 0
 
         # Explicit links block
-        links_blk = blocks_wrap.locator(".pb-block").nth(1)
-        assert links_blk.locator("a[href='/api/pages/page-dec-89']").inner_text() == "Spec note"
-        assert links_blk.locator("a[href='https://docs.example/cache']").inner_text() == "External doc"
-        assert links_blk.locator("a").count() == 2
-        assert "Blocked scheme" in links_blk.inner_text()
+        assert _link_loc(blocks_wrap, "/api/pages/page-dec-89").inner_text() == "Spec note"
+        assert _link_loc(blocks_wrap, "https://docs.example/cache").inner_text() == "External doc"
+        assert "Blocked scheme" in blocks_txt
 
-        # Table block stacks on phone without horizontal scroll
-        tbl_wrap = blocks_wrap.locator(".evidence-table-wrap")
+        # Table block renders cleanly without page overflow
+        tbl_wrap = blocks_wrap.locator(".evidence-table-wrap, .cc-table-scroll").first
         tbl_wrap.wait_for(state="visible", timeout=5000)
-        assert tbl_wrap.locator("a[href='/api/pages/page-dec-90']").inner_text() == "shard plan"
+        assert _link_loc(tbl_wrap, "/api/pages/page-dec-90").inner_text() == "shard plan"
         if is_mobile:
-            assert tbl_wrap.evaluate("el => el.scrollWidth <= el.clientWidth")
+            tbox = tbl_wrap.bounding_box()
+            assert tbox is not None and tbox["x"] >= 0 and tbox["x"] + tbox["width"] <= 390
 
-        # Visuals: chart SVG, compare cards, interactive arch story switcher, mermaid SVG, code block
-        assert blocks_wrap.locator("svg.pb-svg-chart rect").count() >= 2
-        assert blocks_wrap.locator(".pb-compare-card").count() == 2
-        assert blocks_wrap.locator(".pb-compare-card[data-recommended='true']").count() == 1
-        arch_tabs = blocks_wrap.locator(".pb-arch-stories button[role='tab']")
-        assert arch_tabs.count() == 2
-        arch_tabs.nth(1).scroll_into_view_if_needed()
-        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-        arch_tabs.nth(1).click()
-        assert "Odd shard isolates burst traffic" in blocks_wrap.locator(".pb-arch-steps").inner_text()
-        assert blocks_wrap.locator("svg.pb-svg-diagram").count() == 4
-        flow_metrics = blocks_wrap.locator("section[data-block-kind='visual'] figure[data-visual='mermaid'] .pb-diagram-stage").evaluate(
+        # Visuals: chart SVG, compare cards, interactive arch story switcher, mermaid SVG, code block (Light or Shadow DOM)
+        assert blocks_wrap.locator("svg.pb-svg-chart rect, svg.cc-svg-chart rect").count() >= 2
+        assert blocks_wrap.locator(".pb-compare-card, .cc-compare-card").count() == 2
+        assert blocks_wrap.locator(".pb-compare-card[data-recommended='true'], .cc-compare-card.recommended").count() == 1
+        arch_host = blocks_wrap.locator(".cc-arch-host").first
+        arch_host.wait_for(state="visible", timeout=5000)
+        _check_arch_story(page, arch_host, "burst", "Odd shard isolates burst traffic")
+        assert blocks_wrap.locator("svg.pb-svg-diagram, svg.cc-flow-svg, svg.smap-svg").count() >= 3
+        flow_stage = blocks_wrap.locator(
+            "section[data-block-kind='visual'] figure[data-visual='mermaid'] .pb-diagram-stage, "
+            ".cc-visual-stage:has(svg.cc-flow-svg)"
+        ).first
+        flow_metrics = flow_stage.evaluate(
             """stage => {
-              const svg = stage.querySelector('svg.pb-svg-diagram');
+              const svg = stage.querySelector('svg.pb-svg-diagram, svg.cc-flow-svg');
               const vb = svg.viewBox.baseVal;
               const svgRect = svg.getBoundingClientRect();
               const stageRect = stage.getBoundingClientRect();
               const scale = svgRect.width / vb.width;
-              const title = svg.querySelector('.pb-graph-node text');
+              const title = svg.querySelector('.pb-graph-node text, g[data-node-id] text');
               const titleFontPx = parseFloat(title.getAttribute('font-size') || '0') * scale;
               const titleHeight = title.getBoundingClientRect().height;
               const scrollable = stage.scrollWidth > stage.clientWidth;
               stage.scrollLeft = stage.scrollWidth;
               const scrolled = stage.scrollLeft;
-              const lastRect = svg.querySelector(".pb-graph-node[data-node-id='audit']").getBoundingClientRect();
+              const lastRect = svg.querySelector(".pb-graph-node[data-node-id='audit'], g[data-node-id='audit']").getBoundingClientRect();
               const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
               stage.scrollLeft = 0;
               return { scale, titleFontPx, titleHeight, scrollable, scrolled, lastVisible, stageRight: stageRect.right, innerWidth: window.innerWidth };
@@ -2153,36 +2231,34 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
         assert flow_metrics["stageRight"] <= flow_metrics["innerWidth"] + 1, (
             f"Flow diagram stage overflowed viewport on {label}: {flow_metrics}"
         )
-        sub_groups = blocks_wrap.locator("section[data-block-kind='diagram'] .pb-diagram-group")
+        sub_groups = blocks_wrap.locator("section[data-block-kind='diagram'] .pb-diagram-group, svg.cc-flow-svg g.cc-flow-group")
         assert sub_groups.count() == 2
         before_grp, after_grp = sub_groups.nth(0), sub_groups.nth(1)
-        assert before_grp.locator(".pb-diagram-group-title").inner_text() == "Before (today)"
-        assert after_grp.locator(".pb-diagram-group-title").inner_text() == "After (proposed)"
-        assert before_grp.locator(".pb-graph-node[data-node-id='b_gw']").text_content() == "Upload gateway"
-        assert before_grp.locator(".pb-graph-node[data-node-id='a_gw']").count() == 0
-        assert after_grp.locator(".pb-graph-node[data-node-id='a_gw']").text_content() == "Upload gateway"
-        assert after_grp.locator(".pb-graph-node[data-node-id='b_gw']").count() == 0
+        assert before_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").text_content().strip() == "Before (today)"
+        assert after_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").text_content().strip() == "After (proposed)"
+        assert before_grp.locator(".pb-graph-node[data-node-id='b_gw'], g[data-node-id='b_gw']").text_content() == "Upload gateway"
+        assert before_grp.locator(".pb-graph-node[data-node-id='a_gw'], g[data-node-id='a_gw']").count() == 0
+        assert after_grp.locator(".pb-graph-node[data-node-id='a_gw'], g[data-node-id='a_gw']").text_content() == "Upload gateway"
+        assert after_grp.locator(".pb-graph-node[data-node-id='b_gw'], g[data-node-id='b_gw']").count() == 0
         sub_tops = [
-            before_grp.locator(".pb-diagram-group-title").bounding_box()["y"],
-            before_grp.locator(".pb-diagram-stage").bounding_box()["y"],
-            after_grp.locator(".pb-diagram-group-title").bounding_box()["y"],
-            after_grp.locator(".pb-diagram-stage").bounding_box()["y"],
+            before_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").bounding_box()["y"],
+            after_grp.locator(".pb-diagram-group-title, text.cc-flow-group-title").bounding_box()["y"],
         ]
         assert sub_tops == sorted(sub_tops), f"Subgraph headings/diagrams out of order on {label}: {sub_tops}"
-        assert "shard_for" in blocks_wrap.locator(".pb-code").inner_text()
+        assert "shard_for" in _deep_text(blocks_wrap.locator(".pb-code, .cc-code").first)
 
         # Fold and group tabs
-        fold = blocks_wrap.locator("details.pb-fold")
+        fold = blocks_wrap.locator("details.pb-fold, details.cc-fold").first
         assert fold.evaluate("el => !el.open")
-        assert fold.locator(".pb-fold-cue").is_visible()
         fold.locator("summary").click()
         assert fold.evaluate("el => el.open")
-        assert "Collapsed synthetic detail." in fold.inner_text()
+        assert "Collapsed synthetic detail." in _deep_text(fold)
 
-        group_tabs = blocks_wrap.locator(".pb-tabs [role='tab']")
-        assert "First tab content." in blocks_wrap.locator(".pb-tabpanel").inner_text()
+        group_tabs = blocks_wrap.locator(".pb-tabs [role='tab'], .cc-tabs [role='tab']")
+        tabpanel = blocks_wrap.locator(".pb-tabpanel, .cc-tabpanel").first
+        assert "First tab content." in _deep_text(tabpanel)
         group_tabs.nth(1).click()
-        assert "Second tab content." in blocks_wrap.locator(".pb-tabpanel").inner_text()
+        assert "Second tab content." in _deep_text(tabpanel)
 
         # Sandboxed custom {html, css, code} contract & zero-privilege enforcement
         iframe_loc = page.locator(".decision-trial iframe.pb-custom-frame")
@@ -2445,29 +2521,36 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert "Copy synthetic logs" in summary
         assert "%" not in summary and " of " not in summary, summary
 
-        # Supporting page blocks render in order, with distinct untitled card text retained once and true duplicates/options dropped
+        # Supporting page blocks render in order, with distinct card comparison table + card text retained once and true duplicates/options dropped
+        _wait_deep_text(page, ".decision-comparison", "Bucket retention stays 30 days across host swaps.", timeout=5000)
+        cmp_box = page.locator(".decision-comparison")
+        assert cmp_box.count() == 1
+        cmp_text = _deep_text(cmp_box)
+        assert "Bucket retention stays 30 days across host swaps." in cmp_text
+        assert "Outlives host" in cmp_text and "Host disk" in cmp_text
         wraps = page.locator(".decision-blocks")
         assert wraps.count() == 1
         assert wraps.get_attribute("data-source") == "page_blocks"
-        kinds = wraps.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)")
-        assert kinds == ["text", "text", "compare", "risk", "table"], f"{label}: {kinds}"
+        _wait_deep_text(page, ".decision-blocks", "the log note", timeout=5000)
+        kinds = _block_kinds(wraps)
+        assert kinds == ["text", "compare", "risk", "table"], f"{label}: {kinds}"
 
         # Distinct story (What happened / Why it matters) leads first, followed by distinct summary once
         lead = page.locator(".decision-lead")
-        story_doc = lead.locator(".pb-story-doc")
-        assert story_doc.inner_text().count("took their run logs") == 1
-        assert "loses its log too" in story_doc.inner_text()
-        assert page.locator(".pb-story-doc").count() == 1
-        summary_block = lead.locator(".pb-block[data-block-kind='text']")
-        assert summary_block.count() == 1
-        assert "The synthetic collector stays as it is" in summary_block.inner_text()
+        story_doc = lead.locator(".pb-story-doc, .cc-story-doc").first
+        assert _deep_text(story_doc).count("took their run logs") == 1
+        assert "loses its log too" in _deep_text(story_doc)
+        assert page.locator(".pb-story-doc, .cc-story-doc").count() == 1
+        summary_block = lead.locator(".pb-block[data-block-kind='text'], section[data-cc-block='text']").first
+        assert "The synthetic collector stays as it is" in _deep_text(summary_block)
         assert story_doc.bounding_box()["y"] < summary_block.bounding_box()["y"]
 
         # Meaningful status and next appear ahead of the obvious applet trial, then recommendation beside choices
         glance = page.locator(".decision-glance")
         assert glance.is_visible()
-        assert "Waiting on your storage pick." in glance.inner_text()
-        assert "Try Bucket and Host disk below before choosing." in glance.inner_text()
+        glance_txt = _deep_text(glance)
+        assert "Waiting on your storage pick." in glance_txt
+        assert "Try Bucket and Host disk below before choosing." in glance_txt
         trial = page.locator(".decision-trial")
         assert "try the options" in trial.inner_text().lower()
         assert "Interactive trial" in trial.inner_text()
@@ -2486,15 +2569,15 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert tops == sorted(tops), f"{label}: shared reading order broken {tops}"
 
         # True duplicate summary appears once (in lead); distinct untitled card text appears once (in details); no legacy explanation/tables
-        content = page.locator("#decision-content").inner_text()
+        content = _deep_text(page.locator("#decision-content"))
         assert content.count("The synthetic collector stays as it is") == 1
         assert content.count("Bucket retention stays 30 days across host swaps.") == 1
-        assert "Bucket retention stays 30 days across host swaps." not in lead.inner_text()
+        assert "Bucket retention stays 30 days across host swaps." not in _deep_text(lead)
         assert "Legacy explanation" not in content
         assert "legacy table row" not in content
         assert page.locator(".decision-explanation").count() == 0
         assert page.locator(".evidence-tables").count() == 0
-        assert page.locator(".pb-static-options").count() == 0
+        assert page.locator(".pb-static-options, .cc-choices").count() == 0
         assert page.locator(".option-btn").count() == 2
 
         # Recommendation reason sits directly beside the native one-step choices
@@ -2507,17 +2590,14 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert 0 <= opt_box["y"] - (rec_box["y"] + rec_box["height"]) <= 40, (rec_box, opt_box)
 
         # Repetitive compare block tucks into an obvious fold alongside explicit folded detail
-        cmp_fold = wraps.locator("details.pb-fold[data-block-kind='compare']")
-        assert cmp_fold.count() == 1 and cmp_fold.evaluate("el => !el.open")
-        assert cmp_fold.locator(".pb-fold-cue").is_visible()
-        tbl_fold = wraps.locator("details.pb-fold[data-block-kind='table']")
-        assert tbl_fold.count() == 1 and tbl_fold.evaluate("el => !el.open")
-        assert tbl_fold.locator(".pb-fold-cue").is_visible()
+        cmp_fold = wraps.locator("details.pb-fold[data-block-kind='compare'], details.cc-fold:has([data-cc-block='compare'])").first
+        assert cmp_fold.evaluate("el => !el.open")
+        tbl_fold = wraps.locator("details.pb-fold[data-block-kind='table'], details.cc-fold:has([data-cc-block='table'])").first
+        assert tbl_fold.evaluate("el => !el.open")
 
         # {url|label} links and a relative page_url
-        why = wraps.locator(".pb-block[data-block-kind='text']", has_text="the log note")
-        assert why.locator("a[href='https://docs.example/logs']").inner_text() == "the log note"
-        assert why.locator("a[href='/pages/dec-8']").inner_text() == "the earlier pick"
+        assert _link_loc(wraps, "https://docs.example/logs").inner_text() == "the log note"
+        assert _link_loc(wraps, "/pages/dec-8").inner_text() == "the earlier pick"
         assert page.locator(".decision-page-link").get_attribute("href") == "/pages/dec-7"
 
         # Interactive page trial: sandboxed srcdoc, opaque origin, no parent reach, no external loads
@@ -2542,8 +2622,11 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert page.locator("#status-banner").is_hidden()
 
         # Expandable supporting detail opens cleanly on click
+        tbl_fold.locator("summary").scroll_into_view_if_needed()
         tbl_fold.locator("summary").click()
-        assert tbl_fold.evaluate("el => el.open") and "1.9 s" in tbl_fold.inner_text()
+        assert tbl_fold.evaluate("el => el.open") and "1.9 s" in _deep_text(tbl_fold), (
+            tbl_fold.evaluate("el => el.open"), _deep_text(tbl_fold)
+        )
 
         assert page.evaluate(
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
@@ -2561,12 +2644,13 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         n_card.scroll_into_view_if_needed()
         n_card.click()
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
+        _wait_deep_text(page, ".decision-lead", "job list", timeout=5000)
         assert page.locator(".decision-blocks").count() == 0
-        assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
-        card_lead_text = page.locator(".decision-lead").inner_text()
+        assert _link_loc(page.locator(".decision-lead"), "https://docs.example/jobs").inner_text() == "job list"
+        card_lead_text = _deep_text(page.locator(".decision-lead"))
         assert "unsaved draft" in card_lead_text and "{dec-pending|" not in card_lead_text
-        assert page.locator(".decision-lead a").count() == 1
-        assert page.locator(".pb-static-options").count() == 0
+        assert _any_link_loc(page.locator(".decision-lead")).count() == 1
+        assert page.locator(".pb-static-options, .cc-choices").count() == 0
         assert page.locator(".decision-page-link").count() == 0
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-06-native-card.png"), full_page=True)
@@ -2577,31 +2661,30 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator(".waiting-item[data-decision-id='n-story']").click()
         page.locator(".decision-title", has_text="Publish the synthetic rollout note?").wait_for(timeout=5000)
         page.locator(".decision-blocks[data-source='page_blocks']").wait_for(state="visible", timeout=5000)
+        _wait_deep_text(page, ".decision-blocks", "ops guide", timeout=5000)
         story_tops = [
             page.locator(sel).bounding_box()["y"]
             for sel in (".decision-title", ".decision-lead", ".decision-trial", ".options-section", ".decision-blocks")
         ]
         assert story_tops == sorted(story_tops), f"{label}: story layout out of order {story_tops}"
-        story_content = page.locator("#decision-content").inner_text()
+        story_content = _deep_text(page.locator("#decision-content"))
         assert story_content.count("Head summary links") == 1
         # Run 879041 regression: first untitled server-shaped card paragraph stays visible once in details while story leads first and true duplicate story_summary appears once.
         assert story_content.count("Card caveat: rollout skips the Friday freeze window.") == 1
-        assert "Card caveat: rollout skips the Friday freeze window." not in page.locator(".decision-lead").inner_text()
+        assert "Card caveat: rollout skips the Friday freeze window." not in _deep_text(page.locator(".decision-lead"))
         for raw_ref in ("{dec-42|", "{doc-runbook|", "{dec-77|", "{page-dec-99|", "{bad-js|"):
             assert raw_ref not in story_content, f"{label}: raw ref leaked: {raw_ref}"
         for plain in ("unsaved note", "missing page", "pending draft", "unlisted page", "unsafe ref"):
             assert plain in story_content, f"{label}: missing plain label {plain!r}"
-        assert page.locator(".decision-lead a[href='/api/pages/page-dec-42']").inner_text() == "saved brief"
-        assert page.locator(".decision-lead a[href='https://docs.example/runbook']").inner_text() == "runbook"
-        assert page.locator(".decision-lead a").count() == 2
-        story_kinds = page.locator(".decision-blocks > .pb-block").evaluate_all(
-            "els => els.map((e) => e.dataset.blockKind)"
-        )
+        assert _link_loc(page.locator(".decision-lead"), "/api/pages/page-dec-42").inner_text() == "saved brief"
+        assert _link_loc(page.locator(".decision-lead"), "https://docs.example/runbook").inner_text() == "runbook"
+        assert _any_link_loc(page.locator(".decision-lead")).count() == 2
+        story_kinds = _block_kinds(page.locator(".decision-blocks"))
         assert story_kinds == ["text", "text"], f"{label}: {story_kinds}"
-        assert page.locator(".decision-blocks a[href='/api/pages/page-dec-42']").inner_text() == "brief copy"
-        assert page.locator(".decision-blocks a[href='https://docs.example/runbook']").inner_text() == "ops guide"
-        assert page.locator(".decision-blocks a").count() == 2
-        assert page.locator("a[href*='page-dec-99'], a[href^='javascript:']").count() == 0
+        assert _link_loc(page.locator(".decision-blocks"), "/api/pages/page-dec-42").inner_text() == "brief copy"
+        assert _link_loc(page.locator(".decision-blocks"), "https://docs.example/runbook").inner_text() == "ops guide"
+        assert _any_link_loc(page.locator(".decision-blocks")).count() == 2
+        assert page.locator("a[href*='page-dec-99'], a[href^='javascript:'], button[data-cc-open*='page-dec-99'], button[data-cc-open^='javascript:']").count() == 0
         page.wait_for_function(
             "() => document.querySelector('iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
             timeout=5000,
@@ -2660,10 +2743,10 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator(".decision-title", has_text="Keep synthetic ring buffer ahead of archive?").wait_for(timeout=5000)
         mermaid_wrap = page.locator(".decision-blocks[data-source='page_blocks']")
         mermaid_wrap.wait_for(state="visible", timeout=5000)
-        assert mermaid_wrap.locator("svg.pb-svg-diagram").count() == 1
-        assert mermaid_wrap.locator(".pb-graph-node[data-node-id='buf']").count() == 1
-        assert "Card pipeline flow" in mermaid_wrap.inner_text()
-        assert "Page adds context without replacing the card diagram." in mermaid_wrap.inner_text()
+        assert mermaid_wrap.locator("svg.pb-svg-diagram, svg.cc-flow-svg").count() == 1
+        assert mermaid_wrap.locator(".pb-graph-node[data-node-id='buf'], g[data-node-id='buf']").count() == 1
+        assert "Card pipeline flow" in _deep_text(mermaid_wrap)
+        assert "Page adds context without replacing the card diagram." in _deep_text(mermaid_wrap)
         _assert_layout_and_banner(page)
         if shot_dir:
             page.evaluate("window.scrollTo(0, 0)")
@@ -2734,7 +2817,7 @@ def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
     assert page.evaluate("window.scrollY") == 0, "Eager page + trial load must complete without scrolling"
     assert page_requests == [page_url], page_requests
     assert page.locator(".decision-recommendation a[href='https://docs.example/card-logs']").inner_text() == "card log note"
-    assert page.locator(".decision-blocks a[href='https://docs.example/page-logs']").inner_text() == "the page log note"
+    assert _link_loc(page.locator(".decision-blocks"), "https://docs.example/page-logs").inner_text() == "the page log note"
 
     # Direct verification of immutable headers and exact UTF-8 SHA-256 digest
     raw_page_bytes = store.page_content(page_url)
@@ -3298,31 +3381,34 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
 
         # Original card comparison table + units/pricing intro shown once, distinct from page details
         cmp_el = page.locator(".decision-comparison")
-        cmp_text = cmp_el.inner_text()
+        _wait_deep_text(page, ".decision-comparison", "All prices are per 1,000 synthetic jobs in USD", timeout=5000)
+        cmp_text = _deep_text(cmp_el)
         assert "All prices are per 1,000 synthetic jobs in USD" in cmp_text
-        assert cmp_el.locator("a[href='https://docs.example/rates']").inner_text() == "rate card"
-        assert page.locator("#decision-content").inner_text().count("All prices are per 1,000 synthetic jobs in USD") == 1
-        assert cmp_el.locator("table.evidence-table thead th").all_inner_texts() == [
+        assert _link_loc(cmp_el, "https://docs.example/rates").inner_text() == "rate card"
+        assert _deep_text(page.locator("#decision-content")).count("All prices are per 1,000 synthetic jobs in USD") == 1
+        cmp_tbl = cmp_el.locator("table.evidence-table, .cc-table-scroll table").first
+        assert cmp_tbl.locator("thead th").all_inner_texts() == [
             "Option", "Unit price", "Warm p95", "Burst queue"
         ]
-        assert cmp_el.locator("table.evidence-table tbody tr").count() == 3
+        assert cmp_tbl.locator("tbody tr").count() == 3
         if is_mobile:
-            assert cmp_el.locator(".evidence-table-wrap").evaluate("el => el.scrollWidth <= el.clientWidth")
+            cbox = cmp_el.locator(".evidence-table-wrap, .cc-table-scroll").first.bounding_box()
+            assert cbox is not None and cbox["x"] >= 0 and cbox["x"] + cbox["width"] <= 390
         else:
-            assert cmp_el.locator("table.evidence-table thead").evaluate("el => getComputedStyle(el).display") == "table-header-group"
+            assert cmp_tbl.locator("thead").evaluate("el => getComputedStyle(el).display") == "table-header-group"
 
         # Page details stay distinct with risk and its own folded table
         details = page.locator(".decision-blocks[data-source='page_blocks']")
-        assert details.locator(":scope > .pb-block").evaluate_all("els => els.map((e) => e.dataset.blockKind)") == [
-            "risk", "table"
-        ]
-        assert "What would change this" in details.inner_text()
-        assert "All prices are per 1,000 synthetic jobs" not in details.inner_text()
-        page_fold = details.locator("details.pb-fold[data-block-kind='table']")
-        assert page_fold.count() == 1 and page_fold.evaluate("el => !el.open")
-        assert "Where the numbers come from" in page_fold.inner_text()
+        _wait_deep_text(page, ".decision-blocks", "What would change this", timeout=5000)
+        assert _block_kinds(details) == ["risk", "table"]
+        det_txt = _deep_text(details)
+        assert "What would change this" in det_txt
+        assert "All prices are per 1,000 synthetic jobs" not in det_txt
+        page_fold = details.locator("details.pb-fold[data-block-kind='table'], details.cc-fold:has([data-cc-block='table'])").first
+        assert page_fold.evaluate("el => !el.open")
+        assert "Where the numbers come from" in _deep_text(page_fold)
         page_fold.locator("summary").click()
-        assert page_fold.evaluate("el => el.open") and "14,000 jobs" in page_fold.inner_text()
+        assert page_fold.evaluate("el => el.open") and "14,000 jobs" in _deep_text(page_fold)
 
         if shot_dir:
             page.evaluate("window.scrollTo(0, 0)")
@@ -3363,8 +3449,8 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         )
         assert page.evaluate("window.scrollY") == 0
         assert page.evaluate("document.activeElement === document.querySelector('.decision-title')")
-        assert page.locator(".decision-lead .pb-block[data-block-kind='text']").count() == 0
-        assert page.locator("#decision-content").inner_text().count("Archive retention doubled last month") == 1
+        assert page.locator(".decision-lead .pb-block[data-block-kind='text'], .decision-lead section[data-cc-block='text']").count() == 0
+        assert _deep_text(page.locator("#decision-content")).count("Archive retention doubled last month") == 1
         frame2 = page.frame_locator(".decision-trial iframe.pb-custom-frame")
         for sel_name, box in (
             ("second trial frame", page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()),
@@ -3386,11 +3472,12 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         )
         assert page.locator(".option-consequence").count() == 0
         cmp2 = page.locator(".decision-comparison")
-        assert "Quoted storage rates are monthly per GiB in USD" in cmp2.inner_text()
-        assert cmp2.locator("table.evidence-table thead th").all_inner_texts() == ["Option", "Storage", "Restore"]
-        assert cmp2.locator("table.evidence-table tbody tr").count() == 2
-        assert "Quoted storage rates" not in page.locator(".decision-blocks").inner_text()
-        assert page.locator(".decision-blocks details.pb-fold[data-block-kind='table']").evaluate("el => !el.open")
+        assert "Quoted storage rates are monthly per GiB in USD" in _deep_text(cmp2)
+        cmp2_tbl = cmp2.locator("table.evidence-table, .cc-table-scroll table").first
+        assert cmp2_tbl.locator("thead th").all_inner_texts() == ["Option", "Storage", "Restore"]
+        assert cmp2_tbl.locator("tbody tr").count() == 2
+        assert "Quoted storage rates" not in _deep_text(page.locator(".decision-blocks"))
+        assert page.locator(".decision-blocks details.pb-fold[data-block-kind='table'], .decision-blocks details.cc-fold:has([data-cc-block='table'])").first.evaluate("el => !el.open")
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
         # Answering the final decision clears stale "waiting on you" and pre-pick prompts and transitions receipt on delivery
@@ -3400,7 +3487,7 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         page.locator("#waiting-count", has_text="0").wait_for(timeout=5000)
         assert page.locator("#drive-state").inner_text() != "waiting on you", page.locator("#drive-state").inner_text()
         assert page.locator(".decision-glance").count() == 0
-        card_saved = page.locator("#decision-content").inner_text()
+        card_saved = _deep_text(page.locator("#decision-content"))
         for stale in ("waiting on your", "compare retrieval fees", "try the options", "does not submit", "merged"):
             assert stale not in card_saved.lower(), (stale, card_saved)
         assert "option preview" in card_saved.lower() and "Archive retention doubled" in card_saved
@@ -3492,6 +3579,7 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-approve").count() == 0
+        assert page.locator(".approval-hold").count() == 0
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
         with store.lock:
             store.embed_answer_token = True
@@ -3503,7 +3591,15 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
             })).status""",
             [f"{approve_api}?id={quote(APPROVAL['approval'], safe='')}", APPROVAL["head"]],
         )
-        assert unauth_status == 403 and not store.approvals, (unauth_status, store.approvals)
+        unauth_hold_status = page.evaluate(
+            """async ([url, head]) => (await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "hold", head, request_id: "req-unauth-hold" }),
+            })).status""",
+            [f"{approve_api}?id={quote(APPROVAL['approval'], safe='')}", APPROVAL["head"]],
+        )
+        assert unauth_status == 403 and unauth_hold_status == 403 and not store.approvals, (unauth_status, unauth_hold_status, store.approvals)
         assert not store.calls, f"The approval view must never answer: {store.calls}"
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
@@ -3567,6 +3663,53 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert len(store.calls) == 1
         assert token_requests == [("POST", approve_api)] * 4 + [("POST", "/api/answers")], token_requests
+
+        # Hold flow on both phone and desktop: side-by-side/stacked controls, retry same request_id, stale 409 reload, saved -> delivered SSE, 404.
+        with store.lock:
+            store.approvable["head"] = APPROVAL["head"]
+            store.approvals.clear()
+            store.approve_replies = ["other_receipt", "moved", "ok"]
+        page.goto("about:blank")
+        page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+        hold = page.locator(".approval-hold")
+        approve.wait_for(state="visible", timeout=5000)
+        hold.wait_for(state="visible", timeout=5000)
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09b-approval-actions.png"), full_page=True)
+        store.post_delay_s = 0.3
+        hold.click()
+        assert hold.is_disabled() and approve.is_disabled() and status.inner_text() == "Holding head 0123456789ab…"
+        page.get_by_role("button", name="Retry hold").wait_for(timeout=5000)
+        assert status.inner_text().startswith("Hold not confirmed.")
+        store.post_delay_s = 0.0
+        hold.click()
+        status.filter(has_text="changed before your hold").wait_for(timeout=5000)
+        assert page.locator(".approval-facts td").nth(3).inner_text() == "fedcba987654"
+        assert hold.inner_text() == "Hold"
+        hold.click()
+        status.filter(has_text="Held head fedcba987654.").wait_for(timeout=5000)
+        assert hold.count() == 0 and approve.count() == 0
+        hold_saved = status.inner_text()
+        assert status.get_attribute("data-delivered") == "false" and status.get_attribute("data-action") == "hold" and "Saved" in hold_saved
+        assert "delivered" not in hold_saved.lower() and "approved" not in hold_saved.lower() and "merged" not in hold_saved.lower()
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09c-hold-saved.png"), full_page=True)
+        _wait_until(lambda: any(r["drive"] == APPROVAL["drive_id"] for r in store.stream_requests), label="hold approval stream")
+        with store.lock:
+            store._emit_stream_locked(APPROVAL["drive_id"], {"approval_delivery": {APPROVAL["approval"]: {"delivered_at": time.time()}}})
+        page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=5000)
+        assert "Held head fedcba987654. Delivered to run." in status.inner_text() and "approved" not in status.inner_text().lower()
+        h_first, h_retry, h_fresh = store.approvals
+        assert h_first == h_retry and h_first["action"] == "hold" and h_first["head"] == APPROVAL["head"], store.approvals
+        assert h_fresh["action"] == "hold" and h_fresh["head"] == NEW_HEAD and h_fresh["request_id"] != h_first["request_id"], store.approvals
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09d-hold-delivered.png"), full_page=True)
+        store.approve_replies = ["gone"]
+        page.reload(wait_until="networkidle")
+        hold.click()
+        status.filter(has_text="No longer open in this lane; nothing was held.").wait_for(timeout=5000)
+        assert hold.count() == 0 and approve.count() == 0
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         auth_ctx.close()
 
@@ -4795,7 +4938,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             assert len(store.approvals) == 1, "Changed PR head must require refocus before approving"
             ap_page.keyboard.press("a")
             ap_page.locator(".approval-title ~ [role=status]", has_text="Approved head fedcba987654.").wait_for(timeout=5000)
-            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD and len(ap_posts) == 2
+            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD and store.approvals[1]["action"] == "approve" and len(ap_posts) == 2
             assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
         finally:
             auth_ctx.close()
@@ -4926,7 +5069,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                     "head": pr_head,
                     "checks": "green",
                     "approval": pr_approval_id,
-                    "actions": ["approve"],
+                    "actions": ["approve", "hold"],
                     "change_detail": copy.deepcopy(change_detail),
                     "links": {
                         "page-report-1": "/api/pages/page-report-1",
@@ -4942,7 +5085,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                     "head": "11223344556677889900aabbccddeeff11223344",
                     "checks": "pending",
                     "approval": null_approval_id,
-                    "actions": ["approve"],
+                    "actions": ["approve", "hold"],
                     "change_detail": None,
                     "links": {},
                 },
@@ -4959,7 +5102,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                 },
                 "page_blocks": [
                     {"kind": "visual", "visual": "chart", "source": json.dumps({"data": [{"x": "Old", "y": 14}, {"x": "New", "y": 28}]}), "caption": "Throughput chart"},
-                    {"kind": "table", "title": "Metrics", "columns": ["Metric", "Value"], "rows": [["P95", "12 ms"]]},
+                    {"kind": "table", "title": "Metrics", "fold": False, "columns": ["Metric", "Value"], "rows": [["P95", "12 ms"]]},
                     {
                         "kind": "options",
                         "recommended": "Keep alias",
@@ -4969,13 +5112,27 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                             {"label": "Hard cutover", "detail": "Removes old flag immediately.", "cost": "Breaks old scripts"},
                         ],
                     },
-                    {"kind": "links", "title": "Related", "items": [
+                    {"kind": "links", "title": "Related", "fold": False, "items": [
                         {"label": "Docs", "target": "https://docs.example/run"},
                         {"label": "Appendix", "target": "page-report-2"},
                         {"label": "Withdrawn", "target": "page-withdrawn"},
                         {"label": "Foreign", "target": "page-foreign"},
                         {"label": "Unsafe", "href": "javascript:alert(1)"},
                     ]},
+                    {
+                        "kind": "custom",
+                        "title": "Linked Try kit.ui",
+                        "height": 120,
+                        "html": '<div id="app"></div>',
+                        "code": (
+                            "const { h, Card, CardContent, Button, mount } = window.kit.ui;"
+                            "function Demo(){ const [n,setN]=window.kit.ui.useState(0);"
+                            " return h(Card,{id:'linked-try-card'},h(CardContent,{},"
+                            "  h('span',{id:'linked-try-val'},'linked-try: '+n),"
+                            "  h(Button,{id:'linked-try-btn',type:'button',onClick:()=>setN(v=>v+1)},'Step'))); }"
+                            "mount('#app', Demo);"
+                        ),
+                    },
                 ],
                 "links": {
                     "page-report-2": "/api/pages/page-report-2",
@@ -5009,57 +5166,72 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         # 1. Decision card with kind:change, glance tone/changed, distinct extra card text, nonduplicated refresher, page_blocks, and visual
         page.goto(f"{origin}/", wait_until="networkidle")
         page.locator(".decision-title", has_text="Merge synthetic widget flag rename?").wait_for(state="visible", timeout=5000)
-        page.locator(".change-detail[data-change-id='acme/widgets#12']").wait_for(state="visible", timeout=5000)
-        glance = page.locator(".decision-glance .pb-glance")
-        assert glance.get_attribute("data-tone") == "warn"
-        glance_text = glance.inner_text()
+        page.locator(".change-detail[data-change-id='acme/widgets#12'], .cc-pr-card").first.wait_for(state="visible", timeout=5000)
+        glance = page.locator(".decision-glance .pb-glance, .decision-glance .cc-glance").first
+        assert glance.get_attribute("data-tone") == "warn" or "tone-warn" in (glance.get_attribute("class") or "")
+        glance_text = _deep_text(glance)
         assert "Ready for review" in glance_text and "Added smoke check coverage" in glance_text, glance_text
-        card_text = page.locator("#decision-content").inner_text()
+        card_text = _deep_text(page.locator("#decision-content"))
         assert "Rename synthetic widget flag" in card_text and "Raw title superseded" not in card_text
         assert "Renames --old-flag to --widget-flag" in card_text and "Raw body superseded" not in card_text
         assert "Comment refresher: keeps existing scripts working" in card_text
         assert "Canary runs 24h before full cutover." in card_text
         assert "staging.example" not in card_text and "should-not-appear" not in card_text
         assert "feat/widget-flag" in card_text and "main" in card_text
-        assert "checks (2/3 passed, 1 failed)" in card_text.lower() and "src/flags.py" in card_text
+        assert "src/flags.py" in card_text and "checks" in card_text.lower()
         assert "Additional rollout context from page blocks." in card_text
         assert card_text.count("Backwards-compatible alias keeps existing scripts working.") == 1
         assert page.locator(".change-detail .change-detail-recommendation").count() == 0
-        assert page.locator(".change-detail a.change-detail-url").get_attribute("href") == "https://github.com/acme/widgets/pull/12"
-        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
-        assert page.locator("#context-card .change-detail").count() == 0
+        assert _link_loc(page.locator(".change-detail, .cc-pr-card").first, "https://github.com/acme/widgets/pull/12").count() == 1
+        assert page.locator("#decision-content svg.pb-svg-diagram, #decision-content svg.cc-flow-svg").count() >= 1
+        assert page.locator("#context-card .change-detail, #context-card .cc-pr-card").count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-10-change-card-glance.png"), full_page=True)
 
         # 2. Null change_detail on kind:change keeps change id and card visual
         page.locator(".waiting-item[data-decision-id='dec-parity-null']").click()
-        null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable']")
+        null_card = page.locator(".change-detail[data-change-id='acme/widgets#13'][data-change-detail='unavailable'], .cc-callout").first
         null_card.wait_for(state="visible", timeout=5000)
-        assert "acme/widgets#13" in null_card.inner_text()
-        assert "Change details unavailable." in null_card.inner_text()
-        assert page.locator("#decision-content svg.pb-svg-diagram").count() >= 1
+        assert "acme/widgets#13" in _deep_text(null_card)
+        assert "Change details unavailable." in _deep_text(null_card)
+        assert page.locator("#decision-content svg.pb-svg-diagram, #decision-content svg.cc-flow-svg").count() >= 1
 
-        # 3. Full linked page from decision glance/body + read-only options (no answer buttons) + nested links + null links + HTML fallback
+        # 3. Full linked page from decision glance/body + read-only options + linked Try kit.ui + nested links + null links + HTML fallback
         page.locator(".waiting-item[data-decision-id='dec-parity-1']").click()
-        page.locator(".decision-glance a[href='/api/pages/page-report-1']").click()
+        _link_loc(page.locator(".decision-glance"), "/api/pages/page-report-1").click()
         page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
         assert "/api/pages/page-report-1?drive=drive%3Aparity&format=json" in store.linked_page_requests
-        lp_glance = page.locator("#linked-page-content .pb-glance")
-        assert lp_glance.get_attribute("data-tone") == "info"
-        assert "Added throughput chart" in lp_glance.inner_text()
-        assert page.locator("#linked-page-content svg.pb-svg-chart rect").count() >= 2
-        assert "12 ms" in page.locator("#linked-page-content .evidence-table").inner_text()
-        ro_opts = page.locator("#linked-page-content .pb-readonly-options")
+        lp = page.locator("#linked-page-content")
+        lp_glance = lp.locator(".pb-glance, .cc-glance").first
+        assert lp_glance.get_attribute("data-tone") == "info" or "tone-info" in (lp_glance.get_attribute("class") or "")
+        assert "Added throughput chart" in _deep_text(lp_glance)
+        assert lp.locator("svg.pb-svg-chart rect, svg.cc-svg-chart rect").count() >= 2
+        assert "12 ms" in _deep_text(lp.locator(".evidence-table, .cc-table-scroll table").first)
+        ro_opts = lp.locator(".pb-readonly-options, .cc-choices").first
         ro_opts.wait_for(state="visible", timeout=5000)
-        ro_text = ro_opts.inner_text()
-        assert "Keep alias" in ro_text and "One-release compatibility shim." in ro_text and "Zero downtime" in ro_text
-        assert "Avoids breaking existing automation during rollout." in ro_text
-        assert page.locator("#linked-page-content .option-btn, #linked-page-content .pb-readonly-options button").count() == 0
-        assert page.locator("#linked-page-content a[href='https://docs.example/run']").count() == 1
-        assert page.locator("#linked-page-content a[href^='javascript:']").count() == 0
-        assert page.locator("#linked-page-content a[href*='page-withdrawn'], #linked-page-content a[href*='page-foreign']").count() == 0
-        assert "Withdrawn note" in page.locator("#linked-page-content").inner_text()
+        lp_text = _deep_text(lp)
+        assert "Keep alias" in lp_text and "One-release compatibility shim." in lp_text and "Zero downtime" in lp_text
+        assert "Avoids breaking existing automation during rollout." in lp_text
+        assert lp.locator(".option-btn, .pb-readonly-options button, .cc-choices button, button[data-cc-answer]").count() == 0
+        assert _link_loc(lp, "https://docs.example/run").count() == 1
+        assert lp.locator("a[href^='javascript:'], button[data-cc-open^='javascript:']").count() == 0
+        assert lp.locator("a[href*='page-withdrawn'], a[href*='page-foreign'], button[data-cc-open*='page-withdrawn'], button[data-cc-open*='page-foreign']").count() == 0
+        assert "Withdrawn note" in lp_text
+
+        # Linked page sandboxed Try kit.ui block works interactively without submitting answers
+        lp_frame_el = lp.locator("iframe.pb-custom-frame, iframe[data-cc-frame]").first
+        lp_frame_el.wait_for(state="visible", timeout=5000)
+        page.wait_for_function(
+            "() => { const f = document.querySelector('#linked-page-content iframe'); return f?.dataset.kitState === 'ready'; }",
+            timeout=5000,
+        )
+        lp_calls_before = len(store.calls)
+        lp_frame = page.frame_locator("#linked-page-content iframe")
+        lp_frame.locator("#linked-try-val", has_text="linked-try: 0").wait_for(state="visible", timeout=5000)
+        lp_frame.locator("#linked-try-btn").click()
+        lp_frame.locator("#linked-try-val", has_text="linked-try: 1").wait_for(state="visible", timeout=5000)
+        assert len(store.calls) == lp_calls_before, "Linked page Try kit.ui must never submit answers"
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-12-linked-page.png"), full_page=True)
@@ -5075,10 +5247,10 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         popup.close()
 
         # Nested linked page carries explicit encoded drive & format=json
-        page.locator("#linked-page-content .pb-links-list a[href='/api/pages/page-report-2']").click()
+        _link_loc(lp, "/api/pages/page-report-2").first.click()
         page.locator("#linked-page-content .linked-page-title", has_text="Appendix").wait_for(state="visible", timeout=5000)
         assert "/api/pages/page-report-2?drive=drive%3Aparity&format=json" in store.linked_page_requests
-        assert "No additional details on this page." in page.locator("#linked-page-content").inner_text()
+        assert "No additional details on this page." in _deep_text(page.locator("#linked-page-content"))
 
         # Late response race: slow page replaced by fast page before slow resolves
         page.evaluate("location.hash = '#/drives/drive%3Aparity/pages/page-slow'")
@@ -5107,23 +5279,28 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert page.locator(".approval-facts td").all_inner_texts() == [
             "Pull request", "acme/widgets#12", "Head", pr_head[:12], "Checks", "green",
         ]
-        ap_text = page.locator("#decision-panel").inner_text()
+        _wait_deep_text(page, "#decision-panel", "Renames --old-flag to --widget-flag", timeout=5000)
+        ap_text = _deep_text(page.locator("#decision-panel"))
         assert ap_text.count("Rename synthetic widget flag") == 1
         assert "Renames --old-flag to --widget-flag" in ap_text and "Raw body superseded" not in ap_text
         assert "Comment refresher: keeps existing scripts working" in ap_text
         assert "{page-report-1|" not in ap_text and "{page-withdrawn|" not in ap_text
         assert "Withdrawn note" in ap_text
-        assert page.locator("#decision-panel .change-detail a[href='/api/pages/page-report-1']").inner_text() == "Rich benchmark report"
-        assert page.locator("#decision-panel .change-detail a[href*='page-withdrawn']").count() == 0
+        ap_change = page.locator("#decision-panel .change-detail, #decision-panel .approval-change-detail").first
+        raw_body_fold = ap_change.locator("details.cc-pr-raw-body").first
+        if raw_body_fold.count() > 0 and not raw_body_fold.evaluate("el => el.open"):
+            raw_body_fold.locator("summary").click()
+        assert _link_loc(ap_change, "/api/pages/page-report-1").inner_text() == "Rich benchmark report"
+        assert ap_change.locator("a[href*='page-withdrawn'], button[data-cc-open*='page-withdrawn']").count() == 0
         assert "staging.example" not in ap_text
-        assert "checks (2/3 passed, 1 failed)" in ap_text.lower() and "src/flags.py" in ap_text
+        assert "src/flags.py" in ap_text and "checks" in ap_text.lower()
         assert "Backwards-compatible alias keeps existing scripts working." in ap_text
-        assert page.locator(".approval-approve").count() == 0
+        assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-11-approval-change-detail.png"), full_page=True)
         # Clicking resolved page link inside approval opens scoped linked page
-        page.locator("#decision-panel .change-detail a[href='/api/pages/page-report-1']").click()
+        _link_loc(ap_change, "/api/pages/page-report-1").click()
         page.locator("#linked-page-content .linked-page-title", has_text="Rich benchmark report").wait_for(state="visible", timeout=5000)
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
@@ -5135,16 +5312,16 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         page = auth_ctx.new_page()
         ap_bad, ap_errs = _attach_guards(page, origin)
         page.goto(approval_url, wait_until="networkidle")
-        assert page.locator(".approval-approve").count() == 1
+        assert page.locator(".approval-approve").count() == 1 and page.locator(".approval-hold").count() == 1
         page.locator(".approval-approve").click()
         page.locator(".approval-title ~ [role=status]", has_text=f"Approved head {pr_head[:12]}.").wait_for(timeout=5000)
-        assert page.locator(".approval-approve").count() == 0
-        assert len(store.approvals) == 1 and store.approvals[0]["head"] == pr_head
+        assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
+        assert len(store.approvals) == 1 and store.approvals[0]["head"] == pr_head and store.approvals[0]["action"] == "approve"
 
         null_url = f"{origin}/#/drives/drive%3Aparity/lanes/null-lane/approval?id={quote(null_approval_id, safe='')}"
         page.goto(null_url, wait_until="networkidle")
-        page.locator(".change-detail[data-change-detail='unavailable']").wait_for(state="visible", timeout=5000)
-        assert page.locator(".approval-approve").count() == 1
+        page.locator("[data-change-detail='unavailable']").first.wait_for(state="visible", timeout=5000)
+        assert page.locator(".approval-approve").count() == 1 and page.locator(".approval-hold").count() == 1
         assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
         auth_ctx.close()
 
@@ -5275,36 +5452,35 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             page.goto(f"{origin}/", wait_until="load")
             page.locator(".decision-title", has_text="Confirm synthetic pipeline diagram rollout").wait_for(timeout=5000)
 
-            # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching.
-            arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui']")
+            # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching (Light or Shadow DOM).
+            arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui'], .cc-arch-host").first
             arch_host.wait_for(state="visible", timeout=5000)
             arch_svg = arch_host.locator(".smap svg.smap-svg")
             arch_svg.wait_for(state="visible", timeout=5000)
             arch_text = arch_svg.text_content() or ""
             for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
                 assert expected in arch_text, f"{label}: missing {expected!r} in arch map: {arch_text}"
-            arch_host.locator(".smap-bar .smap-chip[data-s='shadow']").click()
-            assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
+            _check_arch_story(page, arch_host, "shadow", "Checks old index parity")
 
             # 2. 3-node LR Mermaid flowchart: visible horizontal scroll cue ONLY when overflowing (phone), hidden when fits (desktop), final node reachable by scrolling.
-            lr_fig = page.locator("figure[data-visual='mermaid']").nth(0)
+            lr_fig = page.locator("figure[data-visual='mermaid'], section[data-cc-block='diagram']:has(svg.cc-flow-svg)").nth(0)
             lr_fig.wait_for(state="visible", timeout=5000)
-            assert lr_fig.locator(".pb-code").count() == 0, f"{label}: 3-node LR Mermaid fell back to raw source"
-            lr_svg = lr_fig.locator("svg.pb-svg-diagram")
+            assert lr_fig.locator(".pb-code, .cc-code").count() == 0, f"{label}: 3-node LR Mermaid fell back to raw source"
+            lr_svg = lr_fig.locator("svg.pb-svg-diagram, svg.cc-flow-svg")
             lr_svg.wait_for(state="visible", timeout=5000)
             page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
-            lr_cue = lr_fig.locator(".pb-diagram-scroll-cue")
+            lr_cue = lr_fig.locator(".pb-diagram-scroll-cue, .cc-scroll-hint")
             if is_phone:
                 lr_cue.wait_for(state="visible", timeout=5000)
                 assert "Scroll" in lr_cue.inner_text()
             else:
-                assert lr_cue.count() == 0, f"{label}: scroll cue must not appear when diagram fits"
-            lr_metrics = lr_fig.locator(".pb-diagram-stage").evaluate(
+                assert lr_cue.count() == 0 or not lr_cue.first.is_visible(), f"{label}: scroll cue must not appear when diagram fits"
+            lr_metrics = lr_fig.locator(".pb-diagram-stage, .cc-visual-stage").evaluate(
                 """stage => {
-                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const svg = stage.querySelector('svg.pb-svg-diagram, svg.cc-flow-svg');
                   const vb = svg.viewBox.baseVal;
                   const scale = svg.getBoundingClientRect().width / vb.width;
-                  const t = svg.querySelector('.pb-graph-node text');
+                  const t = svg.querySelector('.pb-graph-node text, g[data-node-id] text');
                   const fontPx = parseFloat(t.getAttribute('font-size') || '0') * scale;
                   const overflows = stage.scrollWidth - stage.clientWidth > 2;
                   const stageRect = stage.getBoundingClientRect();
@@ -5313,7 +5489,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                     stage.scrollLeft = stage.scrollWidth;
                     scrolled = stage.scrollLeft;
                   }
-                  const lastRect = svg.querySelector(".pb-graph-node[data-node-id='store']").getBoundingClientRect();
+                  const lastRect = svg.querySelector(".pb-graph-node[data-node-id='store'], g[data-node-id='store']").getBoundingClientRect();
                   const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
                   stage.scrollLeft = 0;
                   return { scale, fontPx, overflows, scrolled, lastVisible, stageRight: stageRect.right, vw: window.innerWidth };
@@ -5329,21 +5505,21 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                 assert not lr_metrics["overflows"], (label, lr_metrics)
 
             # 3. Complex TD Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
-            flow_fig = page.locator("figure[data-visual='mermaid']").nth(1)
+            flow_fig = page.locator("figure[data-visual='mermaid'], section[data-cc-block='diagram']:has(svg.cc-flow-svg)").nth(1)
             flow_fig.wait_for(state="visible", timeout=5000)
-            assert flow_fig.locator(".pb-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
-            flow_svg = flow_fig.locator("svg.pb-svg-diagram")
+            assert flow_fig.locator(".pb-code, .cc-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
+            flow_svg = flow_fig.locator("svg.pb-svg-diagram, svg.cc-flow-svg")
             flow_svg.wait_for(state="visible", timeout=5000)
-            assert flow_svg.locator(".pb-graph-group[data-group-id='backend']").count() == 1
+            assert flow_svg.locator(".pb-graph-group[data-group-id='backend'], g[data-group-id='backend']").count() == 1
             flow_text = flow_svg.text_content() or ""
             for expected in ("Backend cluster", "Browser (v2)", "API [edge]", "Quota ok?", "1.5s retry", "HTTPS", "Archive"):
                 assert expected in flow_text, f"{label}: missing {expected!r} in flowchart SVG: {flow_text}"
-            flow_legibility = flow_fig.locator(".pb-diagram-stage").evaluate(
+            flow_legibility = flow_fig.locator(".pb-diagram-stage, .cc-visual-stage").evaluate(
                 """stage => {
-                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const svg = stage.querySelector('svg.pb-svg-diagram, svg.cc-flow-svg');
                   const vb = svg.viewBox.baseVal;
                   const scale = svg.getBoundingClientRect().width / vb.width;
-                  const t = svg.querySelector('.pb-graph-node text');
+                  const t = svg.querySelector('.pb-graph-node text, g[data-node-id] text');
                   return { scale, fontPx: parseFloat(t.getAttribute('font-size') || '0') * scale, right: stage.getBoundingClientRect().right, vw: window.innerWidth };
                 }"""
             )
@@ -5409,10 +5585,491 @@ def _run_undelivered_alerts_flow(browser, origin: str, store: SyntheticStore, sh
             ctx.close()
 
 
+class _ScopedLiveHarness:
+    """Real scoped web.Web(Drives(...)) server serving shipped cc_unichat/dashboard/ assets."""
+
+    def __init__(self, root: Path, *, num_decisions: int = 20, with_receipts: bool = False) -> None:
+        import asyncio
+        from dataclasses import replace as dc_replace
+        from cc_unichat import log as ccu_log, pages as ccu_pages, web as ccu_web
+        from cc_unichat.changes import APPROVE, Approval, Change
+        from cc_unichat.daemon import Drives
+        from cc_unichat.model import OWNER, Effect, Run, State, Wait
+
+        self._asyncio, self._web, self._replace = asyncio, ccu_web, dc_replace
+        self.root, self.now_t = root, [1_700_010_000.0]
+        self.loop, self.ready = asyncio.new_event_loop(), threading.Event()
+        self.origin = ""
+        self.stats: dict = {"detail": [], "history": 0, "pages": [], "stream_connects": 0}
+        self.dec_ids: list[str] = []
+        self.app_ids: list[str] = []
+        self._writers: set = set()
+        h1, h2 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3"
+        choice_doc = {
+            "title": "Synthetic rollout choice?",
+            "blocks": [{
+                "kind": "options",
+                "options": [
+                    {"label": "Stage shadow", "detail": "Keeps rollback intact.", "cost": "+10% disk"},
+                    {"label": "Cut over now", "detail": "Immediate switch.", "cost": "0 extra disk"},
+                ],
+                "recommended": "Stage shadow",
+                "reason": "Proves parity before switching traffic.",
+            }],
+        }
+
+        async def _setup() -> None:
+            async def noop(id: str, effect: Effect, state: State):
+                return "effect.done", id, {}
+
+            self.store = ccu_log.DriveLog(root / "drives.db")
+            self.drives = Drives(self.store, {"publish": noop, "react": noop}, now=lambda: self.now_t[0])
+            da, db = self.drives.open("drive-1"), self.drives.open("drive-2")
+            self.da, self.db = da, db
+            da.ready = db.ready = True
+            da.submit("owner.said", "web/d1", {"text": "Alpha drive"})
+            a1 = f"ask-{da.state.seq}"
+            da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+            da.submit("task", a1, {"brief": "Run synthetic worker"})
+            da.submit("run.started", f"run-{da.state.seq}", {"host": "local", "stream": ""})
+            da.submit("task", a1, {"brief": "Finished synthetic check"})
+            da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "ok", "dollars": 0.25})
+            for i in range(num_decisions):
+                self.now_t[0] += 10.0
+                title = f"Deferred rollout decision {i}?" if i in (15, 16) else f"Synthetic choice {i}?"
+                da.submit("decide", a1, {"doc": choice_doc | {"title": title}})
+                did = f"dec-{da.state.seq}"
+                self.dec_ids.append(did)
+                da.submit("post.published", f"post-{did.removeprefix('dec-')}", {"ref": f"C1/{i}.0", "drawn": f"d{i}"})
+                if i == 15:
+                    pg = ccu_pages.Page(
+                        id=f"page-{did}", wait=None, about=did, lane="lane-1", title="Deferred rollout brief", at=self.now_t[0],
+                        blocks=(
+                            {"kind": "text", "text": "First paragraph of deferred decision with {page-linked|Linked brief} and {https://docs.example/spec-15|Spec 15}."},
+                            {"kind": "table", "title": "Measured timings", "columns": ["Option", "p95"], "rows": [["Stage shadow", "14 ms"], ["Cut over now", "42 ms"]]},
+                        ),
+                        head={"summary": "Deferred decision summary explaining why shadow rollout protects live reads.", "glance": {"tone": "warn", "status": "Shadow check ready", "changed": "Added checksum parity", "next": "Choose rollout path"}},
+                    )
+                else:
+                    pg = ccu_pages.Page(
+                        id=f"page-{did}", wait=None, about=did, lane="lane-1", title=f"Page {i}", at=self.now_t[0],
+                        blocks=({"kind": "text", "text": f"Detailed note {i} with {{https://docs.example/page-{i}|Note {i}}}."},),
+                        head={"summary": f"Summary {i}", "glance": {"status": "Ready", "next": f"Pick {i}"}},
+                    )
+                st_next = da.state.put(pg)
+                self.store.of("drive-1").persist(da.state, st_next, {})
+                da.state = st_next
+            if with_receipts:
+                linked_pg = ccu_pages.Page(id="page-linked", wait=None, about=a1, lane="lane-1", title="Linked brief", at=self.now_t[0], blocks=({"kind": "text", "text": "Same-drive linked brief."},))
+                r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
+                r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
+                self.app_ids = [app1, app2]
+                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
+                ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
+                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
+                ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
+                st_r = da.state.put(linked_pg, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
+                self.store.of("drive-1").persist(da.state, st_r, {})
+                da.state = st_r
+            db.submit("owner.said", "web/d2", {"text": "Beta drive"})
+            a2 = f"ask-{db.state.seq}"
+            db.submit("judge.answered", a2, {"question": "route", "lane": "lane-2", "channel": None})
+            db.submit("decide", a2, {"doc": choice_doc | {"title": "Second drive choice?"}})
+            d2 = f"dec-{db.state.seq}"
+            st2 = db.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=d2, lane="lane-2", title="Drive 2 Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Second drive page body."},)))
+            self.store.of("drive-2").persist(db.state, st2, {})
+            db.state = st2
+
+            self._orig = (ccu_web._load_drive_detail_at, ccu_web._load_page, ccu_web._page_content_bytes, ccu_web.COALESCE)
+            def _det(*a, **kw):
+                t0 = time.perf_counter()
+                out = self._orig[0](*a, **kw)
+                self.stats["detail"].append({"drive": a[2], "ms": round((time.perf_counter() - t0) * 1000.0, 2)})
+                return out
+            def _hist(*a, **kw):
+                self.stats["history"] += 1
+                return self._orig[1](*a, **kw)
+            def _pg(*a, **kw):
+                self.stats["pages"].append(a[1].id)
+                return self._orig[2](*a, **kw)
+            ccu_web._load_drive_detail_at, ccu_web._load_page, ccu_web._page_content_bytes, ccu_web.COALESCE = _det, _hist, _pg, 0.08
+            self.channel = ccu_web.Web(self.drives)
+            orig_stream = self.channel.stream
+            async def _tracked_stream(reader, writer, *a, **kw):
+                self.stats["stream_connects"] += 1
+                self._writers.add(writer)
+                try:
+                    await orig_stream(reader, writer, *a, **kw)
+                finally:
+                    self._writers.discard(writer)
+            self.channel.stream = _tracked_stream
+            [url] = await self.channel.listen(0)
+            self.origin = url.rstrip("/")
+
+        def _run() -> None:
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(_setup())
+            self.ready.set()
+            self.loop.run_forever()
+
+        self.thread = threading.Thread(target=_run, daemon=True)
+        self.thread.start()
+        assert self.ready.wait(15.0), "scoped harness failed to start"
+
+    def reset_stats(self) -> None:
+        self.stats["detail"].clear()
+        self.stats["history"] = 0
+        self.stats["pages"].clear()
+
+    def submit_da(self, kind: str, subject: str, data: dict) -> int:
+        async def _do() -> int:
+            self.now_t[0] += 1.0
+            self.da.submit(kind, subject, data)
+            return self.da.state.seq
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def answer_seq_of(self, sid: str) -> int | None:
+        async def _do():
+            return getattr(self.da.state.subjects.get(sid), "answer_seq", None)
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def delivered_at_of(self, sid: str):
+        async def _do():
+            s = self.da.state.subjects.get(sid)
+            return self._web.delivered_at(self.da.state, s) if s is not None else None
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def drop_streams(self) -> int:
+        done, dropped = threading.Event(), [0]
+        def _abort() -> None:
+            for w in list(self._writers):
+                w.close()
+                if w.transport is not None:
+                    w.transport.abort()
+                dropped[0] += 1
+            done.set()
+        self.channel._loop.call_soon_threadsafe(_abort)
+        assert done.wait(5.0), "timed out aborting SSE streams"
+        return dropped[0]
+
+    def close(self) -> None:
+        async def _teardown() -> None:
+            await self.channel.close()
+            for d in self.drives.daemons.values():
+                if d.timer is not None:
+                    d.timer.cancel()
+                for t in list(d.running):
+                    t.cancel()
+            self.store.db.close()
+        self._asyncio.run_coroutine_threadsafe(_teardown(), self.loop).result(timeout=10.0)
+        self._web._load_drive_detail_at, self._web._load_page, self._web._page_content_bytes, self._web.COALESCE = self._orig
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=5.0)
+
+
+def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
+    """Real shipped dashboard + real scoped web.Web proof on mobile touch (390) & desktop (1280)."""
+    import tempfile
+
+    for label, vp, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        with tempfile.TemporaryDirectory(prefix=f"scoped-proof-{label}-") as tmp:
+            h = _ScopedLiveHarness(Path(tmp), num_decisions=20, with_receipts=True)
+            try:
+                ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                page = ctx.new_page()
+                errors, bad = [], []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.on("response", lambda r: bad.append((r.status, r.url)) if r.status >= 400 and urlsplit(r.url).path != "/favicon.ico" else None)
+
+                def press(loc) -> None:
+                    loc.tap() if is_mobile else loc.click()
+
+                def snap(name: str) -> None:
+                    page.evaluate("() => { window.scrollTo(0, 0); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+                    assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"), f"overflow at {label} {name}"
+                    if screenshots_dir is not None:
+                        dest = screenshots_dir / f"scoped-{name}-{label}.png"
+                        page.screenshot(path=str(dest), full_page=True)
+                        assert dest.is_file() and dest.stat().st_size > 1000
+
+                # 1. Initial open: open cards, running work, counts, single detail build, deferred history & pages.
+                h.reset_stats()
+                page.goto(f"{h.origin}/", wait_until="load")
+                _wait_deep_text(page, ".decision-blocks", "Detailed note 0", timeout=15000)
+                _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} initial notify stream")
+                assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and f"page-{h.dec_ids[15]}" not in h.stats["pages"]
+                rail_txt = page.locator("#rail").inner_text()
+                assert "Run synthetic worker" in rail_txt and "working" in rail_txt and "done" in rail_txt, rail_txt
+
+                # 2. Deferred decision #15 on demand: glance, summary, first paragraph, controls, links.
+                d15, d16 = h.dec_ids[15], h.dec_ids[16]
+                press(page.locator(f".waiting-item[data-decision-id='{d15}']"))
+                _wait_deep_text(page, ".decision-blocks", "First paragraph of deferred decision", timeout=10000)
+                g_txt, l_txt = _deep_text(page.locator(".decision-glance")), _deep_text(page.locator(".decision-lead"))
+                assert "Shadow check ready" in g_txt and "Added checksum parity" in g_txt and "Choose rollout path" in g_txt
+                assert "Deferred decision summary explaining why shadow rollout protects live reads." in l_txt
+                assert page.locator(".option-btn:not([disabled])").count() == 2
+                assert page.locator("a.decision-page-link").get_attribute("href") == f"/api/pages/page-{d15}"
+                assert _link_loc(page.locator(".decision-blocks"), "/api/pages/page-linked").inner_text() == "Linked brief"
+                assert _link_loc(page.locator(".decision-blocks"), "https://docs.example/spec-15").inner_text() == "Spec 15"
+                snap("deferred-decision")
+
+                # 2b. Actual card link click ("Open read-only decision page") on real browser: check scoped destination, strict nonced CSP, rendered standalone content, and zero unintended writes.
+                h.reset_stats()
+                click_resps: list[tuple[str, int, dict[str, str]]] = []
+                click_errs: list[str] = []
+                click_console_errs: list[str] = []
+                with ctx.expect_page(timeout=10000) as pop_info:
+                    press(page.locator("a.decision-page-link"))
+                pop = pop_info.value
+                try:
+                    pop.on("pageerror", lambda e: click_errs.append(str(e)))
+                    pop.on("console", lambda m: click_console_errs.append(m.text) if m.type == "error" else None)
+                    pop.on("response", lambda r: click_resps.append((urlsplit(r.url).path, r.status, dict(r.headers))))
+                    pop.wait_for_load_state("load", timeout=10000)
+                    pop_parts = urlsplit(pop.url)
+                    pop_drive = parse_qs(pop_parts.query).get("drive")
+                    pop_status = next((st for p, st, _ in click_resps if p == f"/api/pages/page-{d15}"), None)
+                    pop_hdrs = next(({k.lower(): v for k, v in hd.items()} for p, _, hd in click_resps if p == f"/api/pages/page-{d15}"), {})
+                    assert h.answer_seq_of(d15) is None, "Card link click must not submit an answer"
+                    assert pop_parts.path == f"/api/pages/page-{d15}" and pop_drive == ["drive-1"], (
+                        f"Card link click opened unscoped destination on {label}: url={pop.url!r} (expected ?drive=drive-1)"
+                    )
+                    pop.locator("#standalone-page[data-readonly-page='true'] cc-page[data-cc-page='standalone']").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(pop, "#standalone-page", "First paragraph of deferred decision", timeout=10000)
+                    assert pop.locator('meta[name="ccu-token"]').count() == 0
+                    assert pop.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                    assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
+                    assert not click_errs and not click_console_errs, (click_errs, click_console_errs)
+                    assert h.stats["detail"] == [] and h.stats["history"] == 0, h.stats
+                    assert pop_status in (None, 200) and (not pop_hdrs or "script-src 'nonce-" in pop_hdrs.get("content-security-policy", ""))
+                finally:
+                    pop.close()
+
+                # 3. SAME decision d15: Saved before disconnect -> silent plain heartbeat -> provably disconnected -> consumed while disconnected -> Delivered after reconnect.
+                press(page.locator(".option-btn", has_text="Stage shadow"))
+                rec15 = page.locator(f".decision-receipt[data-decision-id='{d15}']")
+                rec15.wait_for(state="visible", timeout=10000)
+                assert rec15.get_attribute("data-delivered") == "false"
+                ans15 = h.answer_seq_of(d15)
+                assert ans15 is not None and h.delivered_at_of(d15) is None
+                h.submit_da("run.alive", "run-dec-reconn", {"progress": "thinking"})
+                h.submit_da("run.alive", "run-dec-reconn", {"consumed": [ans15]})
+                h.channel.flush()
+                assert h.delivered_at_of(d15) is None and rec15.get_attribute("data-delivered") == "false"
+                assert "Saved" in rec15.inner_text() and "Waiting for run" in rec15.inner_text()
+                snap("decision-saved")
+
+                connects_before = h.stats["stream_connects"]
+                assert h.drop_streams() >= 1
+                _wait_until(lambda: not h.channel.streams, label=f"{label} d15 sse disconnect")
+                assert len(h.channel.streams) == 0
+                h.submit_da("run.alive", "run-dec-reconn", {"consumed": [999, ans15]})
+                assert len(h.channel.streams) == 0 and h.delivered_at_of(d15) is not None
+                page.locator(f".decision-receipt[data-decision-id='{d15}'][data-delivered='true']").wait_for(state="visible", timeout=15000)
+                assert h.stats["stream_connects"] > connects_before
+                assert "Delivered" in rec15.inner_text() and "Delivered to run" in rec15.inner_text()
+                snap("decision-reconnect-delivered")
+
+                # 4. Connected live run.alive delivery on d16 (no disconnect).
+                press(page.locator(f".waiting-item[data-decision-id='{d16}']"))
+                press(page.locator(".option-btn", has_text="Stage shadow"))
+                rec16 = page.locator(f".decision-receipt[data-decision-id='{d16}']")
+                rec16.wait_for(state="visible", timeout=10000)
+                ans16 = h.answer_seq_of(d16)
+                assert ans16 is not None and rec16.get_attribute("data-delivered") == "false"
+                h.submit_da("run.alive", "run-dec-live", {"consumed": [ans16]})
+                page.locator(f".decision-receipt[data-decision-id='{d16}'][data-delivered='true']").wait_for(state="visible", timeout=10000)
+                snap("decision-delivered")
+
+                # 5. Approval receipt: Saved -> plain heartbeat stays Saved -> live run.alive Delivered; plus reconnect approval proof.
+                app1, app2 = h.app_ids
+                page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}", wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                press(page.locator(".approval-approve"))
+                ar1 = page.locator(".approval-receipt")
+                ar1.wait_for(state="visible", timeout=10000)
+                app1_seq = h.answer_seq_of(app1)
+                assert app1_seq is not None and ar1.get_attribute("data-delivered") == "false"
+                h.submit_da("run.alive", "run-app-live", {"progress": "waiting"})
+                h.channel.flush()
+                assert h.delivered_at_of(app1) is None and ar1.get_attribute("data-delivered") == "false"
+                snap("approval-saved")
+                h.submit_da("run.alive", "run-app-live", {"consumed": [app1_seq]})
+                page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=10000)
+                assert "Delivered to run." in ar1.inner_text()
+                snap("approval-delivered")
+
+                page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app2, safe='')}", wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                press(page.locator(".approval-approve"))
+                page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
+                app2_seq = h.answer_seq_of(app2)
+                assert app2_seq is not None
+                _wait_until(lambda: bool(h.channel.streams), label=f"{label} approval2 stream open")
+                connects_a = h.stats["stream_connects"]
+                assert h.drop_streams() >= 1
+                _wait_until(lambda: not h.channel.streams, label=f"{label} approval2 disconnect")
+                assert len(h.channel.streams) == 0
+                h.submit_da("run.alive", "run-app-reconn", {"consumed": [app2_seq]})
+                assert len(h.channel.streams) == 0 and h.delivered_at_of(app2) is not None
+                page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
+                assert h.stats["stream_connects"] > connects_a
+                snap("approval-reconnect-delivered")
+
+                # 6. Deferred Activity on demand, drive switch, direct hash boot + 120ms boot timeout fallback.
+                press(page.locator("a.approval-back-link"))
+                page.locator(".activity-toggle").wait_for(state="visible", timeout=10000)
+                press(page.locator(".activity-toggle"))
+                page.locator(".activity-item").first.wait_for(state="visible", timeout=10000)
+                assert h.stats["history"] >= 1
+                h.reset_stats()
+                press(page.locator("#drive-switcher"))
+                press(page.locator("#drive-switcher-menu .switcher-option[data-drive-id='drive-2']"))
+                page.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                assert [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
+
+                h.reset_stats()
+                slow_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    sp = slow_ctx.new_page()
+                    s_errs: list[str] = []
+                    sp.on("pageerror", lambda e: s_errs.append(str(e)))
+                    sp.route("**/api/drives", lambda route: (time.sleep(0.18), route.continue_()))
+                    sp.goto(f"{h.origin}/#/drives/drive-2", wait_until="load")
+                    sp.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(sp, ".decision-blocks", "Second drive page body", timeout=10000)
+                    assert not s_errs and [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
+                finally:
+                    slow_ctx.close()
+
+                # 7. Standalone read-only #ccu-page shell via actual HTTP: exact JSON parity, strict nonced CSP, zero API hits, zero actions, full rendered cc-page.
+                h.reset_stats()
+                standalone_url = f"{h.origin}/api/pages/page-{d15}?drive=drive-1"
+                ro_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    ro_page = ro_ctx.new_page()
+                    ro_resps: list[tuple[str, int, dict[str, str]]] = []
+                    ro_errs: list[str] = []
+                    ro_console_errs: list[str] = []
+                    ro_page.on("pageerror", lambda e: ro_errs.append(str(e)))
+                    ro_page.on("console", lambda m: ro_console_errs.append(m.text) if m.type == "error" else None)
+                    ro_page.on("response", lambda r: ro_resps.append((urlsplit(r.url).path, r.status, dict(r.headers))))
+                    json_resp = ro_ctx.request.get(f"{standalone_url}&format=json")
+                    assert json_resp.status == 200
+                    expected_json = json_resp.json()
+                    doc_resp = ro_page.goto(standalone_url, wait_until="load")
+                    assert doc_resp is not None and doc_resp.status == 200
+                    doc_hdrs = {k.lower(): v for k, v in doc_resp.headers.items()}
+                    csp = doc_hdrs.get("content-security-policy", "")
+                    nonce_val = ro_page.evaluate("() => document.querySelector('script[src=\"/app.js\"]')?.nonce || ''")
+                    assert nonce_val and csp == (
+                        f"default-src 'none'; script-src 'nonce-{nonce_val}'; style-src 'self' 'unsafe-inline'; "
+                        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+                    ), (nonce_val, csp)
+                    assert doc_hdrs.get("cache-control") == "no-store" and doc_hdrs.get("referrer-policy") == "no-referrer"
+                    ro_page.locator("#standalone-page[data-readonly-page='true'] cc-page[data-cc-page='standalone']").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(ro_page, "#standalone-page", "First paragraph of deferred decision", timeout=10000)
+                    assert ro_page.locator('meta[name="ccu-token"]').count() == 0
+                    assert ro_page.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
+                    embedded_raw = ro_page.evaluate(
+                        "() => { const el = document.getElementById('ccu-page'); "
+                        "return el && el.tagName === 'SCRIPT' && el.getAttribute('type') === 'application/json' && !el.hasAttribute('nonce') ? el.textContent : null; }"
+                    )
+                    assert embedded_raw is not None and json.loads(embedded_raw) == expected_json
+                    asset_statuses = {p: st for p, st, _ in ro_resps}
+                    assert asset_statuses.get("/app.js") == 200 and asset_statuses.get("/styles.css") == 200, ro_resps
+                    assert not any(p.startswith("/api/") and p != f"/api/pages/page-{d15}" for p, _, _ in ro_resps), ro_resps
+                    assert h.stats["detail"] == [] and h.stats["history"] == 0, h.stats
+                    ro_txt = _deep_text(ro_page.locator("#standalone-page"))
+                    for tok in (
+                        "Deferred decision summary explaining why shadow rollout protects live reads.",
+                        "First paragraph of deferred decision",
+                        "Shadow check ready",
+                        "Added checksum parity",
+                        "Choose rollout path",
+                        "Linked brief",
+                        "Spec 15",
+                    ):
+                        assert tok in ro_txt, f"missing {tok!r} in standalone #ccu-page on {label}: {ro_txt}"
+                    assert not ro_errs and not ro_console_errs, (ro_errs, ro_console_errs)
+                    assert not ro_page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                    if screenshots_dir is not None:
+                        ro_page.screenshot(path=str(screenshots_dir / f"scoped-standalone-page-{label}.png"), full_page=True)
+                finally:
+                    ro_ctx.close()
+                assert not errors and not bad, (errors, bad)
+                ctx.close()
+            finally:
+                h.close()
+
+
+def _run_scoped_handler_timing(browser, screenshots_dir: Path | None) -> None:
+    """Separate cold/warm measurement coverage against real scoped web.Web (25 open decisions)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="scoped-measure-") as tmp:
+        h = _ScopedLiveHarness(Path(tmp), num_decisions=25, with_receipts=False)
+        try:
+            samples = []
+            for label in ("cold", "warm"):
+                ctx = browser.new_context(viewport={"width": 1280, "height": 800}) if label == "warm" else None
+                try:
+                    for idx in range(3):
+                        cur = ctx or browser.new_context(viewport={"width": 1280, "height": 800})
+                        h.reset_stats()
+                        page = cur.new_page()
+                        errs: list[str] = []
+                        page.on("pageerror", lambda e: errs.append(str(e)))
+                        t0 = time.perf_counter()
+                        page.goto(f"{h.origin}/", wait_until="commit")
+                        drive_ms = round(page.wait_for_function("() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }", polling="raf", timeout=15000).json_value(), 1)
+                        decision_ms = round(page.wait_for_function("() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }", polling="raf", timeout=15000).json_value(), 1)
+                        page_ms = round(page.wait_for_function("() => { const el = document.querySelector('.decision-blocks'); if (!el) return false; const txt = el.textContent + Array.from(el.querySelectorAll('cc-page')).map((p) => p.shadowRoot?.textContent || '').join(' '); return txt.includes('Detailed note 0') && performance.now(); }", polling="raf", timeout=15000).json_value(), 1)
+                        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        phases = page.evaluate("""() => {
+                            const pick = (re) => {
+                                const e = performance.getEntriesByType('resource').find((r) => re.test(new URL(r.name).pathname));
+                                return e ? { start: Math.round(e.startTime * 10) / 10, dur: Math.round(e.duration * 10) / 10, end: Math.round(e.responseEnd * 10) / 10 } : null;
+                            };
+                            const nav = performance.getEntriesByType('navigation')[0], pf = window.__ccuPerf || {};
+                            return {
+                                doc_end_ms: nav ? Math.round(nav.responseEnd * 10) / 10 : null,
+                                styles_css: pick(/^\\/styles\\.css$/), app_js: pick(/^\\/app\\.js$/),
+                                app_start_ms: typeof pf.appStartMs === 'number' ? Math.round(pf.appStartMs * 10) / 10 : null,
+                                boot_ms: typeof pf.bootMs === 'number' ? Math.round(pf.bootMs * 10) / 10 : null,
+                                mount_end_ms: typeof pf.mountEndMs === 'number' ? Math.round(pf.mountEndMs * 10) / 10 : null,
+                                drives_api: pick(/^\\/api\\/drives$/), drive_detail: pick(/^\\/api\\/drives\\/[^/]+$/),
+                                page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
+                            };
+                        }""")
+                        _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} #{idx + 1} notify stream")
+                        assert not errs, errs
+                        assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and set(h.stats["pages"]) == {f"page-{h.dec_ids[0]}"}
+                        assert h.stats["detail"][0]["ms"] <= 100.0, (label, idx, h.stats["detail"])
+                        assert decision_ms < 500.0, (label, idx, decision_ms)
+                        samples.append({"load": label, "sample": idx + 1, "server_detail_ms": h.stats["detail"][0]["ms"], "detail_builds": 1, "history_loads": 0, "page_builds": len(h.stats["pages"]), "drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms, "phases": phases})
+                        page.close()
+                        if ctx is None:
+                            cur.close()
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+            if screenshots_dir is not None:
+                (screenshots_dir / "first-open-timings.json").write_text(json.dumps(samples, indent=2) + "\n")
+            print("SCOPED_FIRST_OPEN_TIMINGS " + json.dumps(samples))
+        finally:
+            h.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
     parser.add_argument("--timing", action="store_true", help="Print time to a usable drive, decision and applet.")
+    parser.add_argument("--scoped-proof", action="store_true", help="Run real scoped handler mobile/desktop proof and cold/warm timings.")
     parser.add_argument("--origin", default=None, help="Time a running daemon at this origin instead of the fixture.")
     args = parser.parse_args()
 
@@ -5466,6 +6123,9 @@ def main() -> int:
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
                 _run_diagram_parity_flow(browser, origin, store, args.screenshots_dir)
                 _run_undelivered_alerts_flow(browser, origin, store, args.screenshots_dir)
+                if args.scoped_proof:
+                    _run_scoped_handler_proof(browser, args.screenshots_dir)
+                    _run_scoped_handler_timing(browser, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

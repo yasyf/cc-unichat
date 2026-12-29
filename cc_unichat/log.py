@@ -63,13 +63,15 @@ create index if not exists subjects_ask on subjects (json_extract(data, '$.ask')
 create index if not exists subjects_about on subjects (json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
 create index if not exists subjects_run_finished on subjects (json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
 create index if not exists subjects_work on subjects (json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
+create index if not exists subjects_task_state on subjects (coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
+create index if not exists subjects_dec_answered on subjects (coalesce(json_extract(data, '$.answered_at'), 0.0) desc, coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc) where kind in ('Decision', 'Raise') and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
 create index if not exists subjects_merged on subjects (json_extract(data, '$.active')) where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged';
 create index if not exists subjects_done_post on subjects (json_extract(data, '$.at')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1;
 create index if not exists subjects_ask_source on subjects (json_extract(data, '$.source')) where kind = 'Ask' and json_valid(data);
 create index if not exists subjects_ask_parent on subjects (json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
+create index if not exists subjects_ask_project on subjects (json_extract(data, '$.lane')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.project') is not null;
 create index if not exists subjects_ask_prio on subjects (id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
 create index if not exists subjects_change_num on subjects (json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
-create index if not exists subjects_produced on subjects (json_extract(data, '$.run')) where kind in ('Record', 'Change') and json_valid(data) and json_extract(data, '$.run') is not null;
 create index if not exists subjects_post_to on subjects (json_extract(data, '$.to')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.to') is not null;
 create table if not exists state (key text primary key, value text not null);
 create table if not exists inbox (id integer primary key, kind text not null,
@@ -77,7 +79,16 @@ create table if not exists inbox (id integer primary key, kind text not null,
 create table if not exists heard (frame text primary key) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
-DRIVE_SCHEMA = """
+TASK_BUCKET_EXPR = (
+    "case when json_extract(data, '$.wait') is not null then 'working' "
+    "when (data ->> '$.outcome') = 'due' then '' "
+    "when (data ->> '$.outcome') = 'stopped' then 'stopped' "
+    "when (data ->> '$.outcome') in ('ok', 'handoff', 'forwarded', 'answered') then 'done' "
+    "when (data ->> '$.outcome') = 'held' then 'held' "
+    "else 'ask:' || coalesce(data ->> '$.ask', '') end"
+)
+OK_TASK_OUTCOMES = frozenset(("ok", "handoff", "forwarded", "answered"))
+DRIVE_SCHEMA = f"""
 pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, drive text not null check (drive != ''), at real not null,
     kind text not null, subject text not null, data text not null);
@@ -97,13 +108,16 @@ create index if not exists subjects_ask on subjects (drive, json_extract(data, '
 create index if not exists subjects_about on subjects (drive, json_extract(data, '$.about'), kind) where json_valid(data) and json_extract(data, '$.about') is not null;
 create index if not exists subjects_run_finished on subjects (drive, json_extract(data, '$.finished')) where kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null;
 create index if not exists subjects_work on subjects (drive, json_extract(data, '$.ask')) where kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work';
+create index if not exists subjects_task_state on subjects (drive, coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', data ->> '$.ask') where kind = 'Task' and json_valid(data);
+create index if not exists subjects_task_bucket on subjects (drive, {TASK_BUCKET_EXPR}) where kind = 'Task' and json_valid(data);
+create index if not exists subjects_dec_answered on subjects (drive, coalesce(json_extract(data, '$.answered_at'), 0.0) desc, coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc) where kind in ('Decision', 'Raise') and json_valid(data) and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null;
 create index if not exists subjects_merged on subjects (drive, json_extract(data, '$.active')) where kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged';
 create index if not exists subjects_done_post on subjects (drive, json_extract(data, '$.at')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1;
 create index if not exists subjects_ask_source on subjects (drive, json_extract(data, '$.source')) where kind = 'Ask' and json_valid(data);
 create index if not exists subjects_ask_parent on subjects (drive, json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
+create index if not exists subjects_ask_project on subjects (drive, json_extract(data, '$.lane')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.project') is not null;
 create index if not exists subjects_ask_prio on subjects (drive, id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
 create index if not exists subjects_change_num on subjects (drive, json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
-create index if not exists subjects_produced on subjects (drive, json_extract(data, '$.run')) where kind in ('Record', 'Change') and json_valid(data) and json_extract(data, '$.run') is not null;
 create index if not exists subjects_post_to on subjects (drive, json_extract(data, '$.to')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.to') is not null;
 create trigger if not exists one_drive before insert on subjects
     when new.kind not in ('Budget', 'Ruling', 'Heard', 'Hold', 'Follower', 'Transport')
@@ -124,6 +138,16 @@ create table if not exists unclaimed (frame text primary key, kind text not null
 create table if not exists refs (drive text not null check (drive != ''), subject text not null,
     kind text not null, target text not null, primary key (drive, subject, kind, target));
 create index if not exists refs_target on refs (kind, target, drive);
+create table if not exists task_agg (drive text primary key check (drive != ''), seq integer not null,
+    working integer not null, stopped integer not null, done integer not null, failed integer not null,
+    proven integer not null, remaining integer not null) without rowid;
+create table if not exists task_ask (drive text not null check (drive != ''), ask text not null,
+    cnt integer not null, ask_closed integer not null, min_rowid integer not null,
+    primary key (drive, ask)) without rowid;
+create index if not exists task_ask_min on task_ask (drive, ask_closed, min_rowid);
+create table if not exists task_progress (drive text not null check (drive != ''), ask text not null,
+    work text not null, node text not null, check_id text not null, demand integer not null, passed integer not null,
+    primary key (drive, ask, work, node, check_id)) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
 DRIVE_SUB = (
@@ -133,7 +157,7 @@ DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update 
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
 DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
-FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried")
+FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
 ARCHIVE_REF = "archive"
@@ -160,6 +184,12 @@ MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 class StateError(RuntimeError): ...
 
 
+_FIELD_IDX: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {
+    ("to", ("Post",)): ("subjects_post_to", " and kind = 'Post'"),
+    ("source", ("Ask",)): ("subjects_ask_source", " and kind = 'Ask'"),
+}
+
+
 def _ro_uri(path: Path) -> str:
     escaped = os.path.realpath(path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
     return f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
@@ -170,6 +200,88 @@ def _indexed(db: sqlite3.Connection, index: str, sql: str, params: Sequence[Any]
         return db.execute(sql.replace("from subjects ", f"from subjects indexed by {index} ", 1), params)
     except sqlite3.OperationalError:
         return db.execute(sql, params)
+
+
+def _base_bucket(is_open: bool, outcome: Any) -> str | None:
+    if is_open:
+        return "working"
+    if outcome == "due":
+        return None
+    if outcome == "stopped":
+        return "stopped"
+    if outcome in OK_TASK_OUTCOMES:
+        return "done"
+    return "failed" if outcome == "held" else "ask"
+
+
+def _enc_key(v: Any) -> str:
+    return json.dumps(v, sort_keys=True, separators=(",", ":"))
+
+
+def _progress_parts(
+    tid: str, ask: Any, outcome: Any, needs: Any
+) -> tuple[dict[tuple[str, str, str, str], int], tuple[str, str, str, str] | None]:
+    if not isinstance(needs, Mapping):
+        return {}, None
+    node = needs.get("node")
+    if node == "work" and not needs.get("dropped") and (crit := needs.get("criteria")):
+        ak, wk, out = _enc_key(ask), _enc_key(tid), dict[tuple[str, str, str, str], int]()
+        for c in crit:
+            k = (ak, wk, "check", _enc_key(c["check"])) if "check" in c else (ak, wk, "review", "null")
+            out[k] = out.get(k, 0) + 1
+        return out, None
+    if node in ("check", "review") and outcome == "ok":
+        return {}, (_enc_key(ask), _enc_key(needs.get("work")), node, _enc_key(needs.get("check_id")))
+    return {}, None
+
+
+def _rebuild_task_agg(db: sqlite3.Connection, drive: str, seq_n: int) -> None:
+    db.execute("delete from task_ask where drive = ?", (drive,))
+    db.execute("delete from task_progress where drive = ?", (drive,))
+    closed_asks = {
+        aid
+        for (aid,) in db.execute(
+            "select id from subjects where drive = ? and kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is null",
+            (drive,),
+        )
+    }
+    counts = {"working": 0, "stopped": 0, "done": 0, "failed": 0}
+    by_ask, prog = dict[str, list[int]](), dict[tuple[str, str, str, str], list[int]]()
+    for rowid, tid, raw_s in db.execute(
+        "select rowid, id, data from subjects where drive = ? and kind = 'Task' and json_valid(data)", (drive,)
+    ):
+        if not isinstance(raw := dec(json.loads(raw_s)), dict):
+            continue
+        ask_v = raw.get("ask")
+        ask_s = ask_v if isinstance(ask_v, str) else ""
+        b = _base_bucket(raw.get("wait") is not None, raw.get("outcome"))
+        if b == "ask":
+            counts["stopped" if ask_s in closed_asks else "failed"] += 1
+            if (cur := by_ask.get(ask_s)) is None:
+                by_ask[ask_s] = [1, int(rowid)]
+            else:
+                cur[0], cur[1] = cur[0] + 1, min(cur[1], int(rowid))
+        elif b is not None:
+            counts[b] += 1
+        dems, passed = _progress_parts(tid, ask_v, raw.get("outcome"), raw.get("needs"))
+        for k, n in dems.items():
+            prog.setdefault(k, [0, 0])[0] += n
+        if passed is not None:
+            prog.setdefault(passed, [0, 0])[1] += 1
+    proven, remaining = sum(d for d, p in prog.values() if p > 0), sum(d for d, p in prog.values() if p == 0)
+    if by_ask:
+        db.executemany(
+            "insert into task_ask values(?,?,?,?,?)",
+            [(drive, a, cnt, int(a in closed_asks), mr) for a, (cnt, mr) in by_ask.items()],
+        )
+    if prog:
+        db.executemany("insert into task_progress values(?,?,?,?,?,?,?)", [(drive, *k, d, p) for k, (d, p) in prog.items()])
+    db.execute(
+        "insert into task_agg values(?,?,?,?,?,?,?,?) on conflict(drive) do update set "
+        "seq=excluded.seq, working=excluded.working, stopped=excluded.stopped, done=excluded.done, "
+        "failed=excluded.failed, proven=excluded.proven, remaining=excluded.remaining",
+        (drive, seq_n, counts["working"], counts["stopped"], counts["done"], counts["failed"], proven, remaining),
+    )
 
 
 def scope(state: State, subject: str, data: Mapping[str, Any]) -> str | None:
@@ -404,7 +516,9 @@ class Log:
         q = f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null and json_extract(data, '$.dollars') > 0"
         return float(sum((_dec(float(v)) for (v,) in _indexed(self.db, "subjects_kind", q, d) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0")))
 
-    def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
+    def order_subs(self, subs: Mapping[str, Subject]) -> dict[str, Subject]:
+        if len(subs) <= 1:
+            return dict(subs)
         on, d = self._on
         ids, ordered = list(subs), list[tuple[int, str]]()
         for off in range(0, len(ids), 400):
@@ -412,7 +526,10 @@ class Log:
             q = f"select rowid, id from subjects where {on}id in ({','.join('?' * len(chunk))})"
             ordered.extend(self.db.execute(q, (*d, *chunk)))
         ordered.sort()
-        return State(MappingProxyType({sid: subs[sid] for _, sid in ordered}), seq_n)
+        return {sid: subs[sid] for _, sid in ordered}
+
+    def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
+        return State(MappingProxyType(self.order_subs(subs)), seq_n)
 
     def decode_rows(self, rows: Iterable[tuple[str, str, str]]) -> dict[str, Subject]:
         table = kinds()
@@ -471,20 +588,212 @@ class Log:
         vals, rows = list(dict.fromkeys(v for v in values if v)), list[tuple[str, str, str]]()
         if not vals:
             return {}
-        kf = f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else ""
+        spec = _FIELD_IDX.get((field, tuple(kinds_filter)))
+        idx = spec[0] if spec else "subjects_about" if field == "about" else None
+        kf = spec[1] if spec else (f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else "")
+        kp = () if spec else tuple(kinds_filter)
         nn = f" and json_extract(data, '$.{field}') is not null" if field != "source" else ""
         for off in range(0, len(vals), 400):
             chunk = vals[off : off + 400]
             q = f"select id, kind, data from subjects where {on}json_valid(data){nn} and json_extract(data, '$.{field}') in ({','.join('?' * len(chunk))}){kf} order by rowid"
-            rows.extend(self.db.execute(q, (*d, *chunk, *kinds_filter)))
+            rows.extend(_indexed(self.db, idx, q, (*d, *chunk, *kp)) if idx else self.db.execute(q, (*d, *chunk, *kp)))
         return self.decode_rows(rows)
 
-    def runs_finished(self, start: float, end: float | None = None) -> dict[str, Subject]:
+    def has_open_ask(self) -> bool:
         on, d = self._on
-        hi = " and json_extract(data, '$.finished') < ?" if end is not None else ""
-        params = (*d, start, end) if end is not None else (*d, start)
-        q = f"select id, kind, data from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ?{hi} order by rowid"
-        return self.decode_rows(_indexed(self.db, "subjects_run_finished", q, params))
+        q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
+        return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
+
+    def _task_agg(self) -> tuple[int, int, int, int, int, int] | None:
+        _, d = self._on
+        if not d:
+            return None
+        try:
+            got = self.db.execute(
+                "select a.working, a.stopped, a.done, a.failed, a.proven, a.remaining "
+                "from task_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+                "where a.drive = ? and a.seq = cast(s.value as integer)",
+                d,
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return (int(got[0]), int(got[1]), int(got[2]), int(got[3]), int(got[4]), int(got[5])) if got is not None else None
+
+    def _min_bucket_rowid(self, drive: str, key: str) -> int | None:
+        got = self.db.execute(
+            f"select rowid from subjects indexed by subjects_task_bucket "
+            f"where drive = ? and kind = 'Task' and json_valid(data) and ({TASK_BUCKET_EXPR}) = ? "
+            "order by rowid asc limit 1",
+            (drive, key),
+        ).fetchone()
+        return int(got[0]) if got is not None else None
+
+    def _task_counts_scan(self) -> dict[str, int]:
+        on, d = self._on
+        same, t_on = ("a.drive = t.drive and ", "t.drive = ? and ") if d else ("", "")
+        q1 = (
+            "select coalesce(json_type(data, '$.wait'), 'null'), data ->> '$.outcome', count(*), min(rowid) "
+            f"from subjects where {on}kind = 'Task' and json_valid(data) group by 1, 2"
+        )
+        buckets: dict[str, tuple[int, int]] = {}
+        check_outcomes: list[str | None] = []
+
+        def add(b: str, n: int, r: int) -> None:
+            buckets[b] = (buckets[b][0] + n, min(buckets[b][1], r)) if b in buckets else (n, r)
+
+        for wt, out, n, r in _indexed(self.db, "subjects_task_state", q1, d):
+            if wt != "null":
+                add("working", int(n), int(r))
+            elif out == "due":
+                continue
+            elif out == "stopped":
+                add("stopped", int(n), int(r))
+            elif out in ("ok", "handoff", "forwarded", "answered"):
+                add("done", int(n), int(r))
+            elif out == "held":
+                add("failed", int(n), int(r))
+            else:
+                check_outcomes.append(out)
+        if check_outcomes:
+            non_null = [o for o in check_outcomes if o is not None]
+            parts = (["(t.data ->> '$.outcome') is null"] if None in check_outcomes else []) + (
+                [f"(t.data ->> '$.outcome') in ({','.join('?' * len(non_null))})"] if non_null else []
+            )
+            q2 = (
+                "select case when exists ("
+                f"select 1 from subjects a where {same}a.id = (t.data ->> '$.ask') "
+                "and a.kind = 'Ask' and json_valid(a.data) and json_extract(a.data, '$.wait') is null"
+                ") then 'stopped' else 'failed' end, count(*), min(t.rowid) "
+                f"from subjects t where {t_on}t.kind = 'Task' and json_valid(t.data) "
+                f"and coalesce(json_type(t.data, '$.wait'), 'null') = 'null' and ({' or '.join(parts)}) group by 1"
+            )
+            for b, n, r in self.db.execute(q2, (*d, *non_null)):
+                add(b, int(n), int(r))
+        return {b: n for b, (n, _) in sorted(buckets.items(), key=lambda kv: kv[1][1])}
+
+    def task_counts(self) -> dict[str, int]:
+        if (agg := self._task_agg()) is not None:
+            drive = self._on[1][0]
+            present = [(b, n) for b, n in zip(("working", "stopped", "done", "failed"), agg[:4], strict=True) if n > 0]
+            if len(present) <= 1:
+                return dict(present)
+            try:
+                order: list[tuple[int, str, int]] = []
+                for b, n in present:
+                    cands: list[int] = []
+                    if (r := self._min_bucket_rowid(drive, "held" if b == "failed" else b)) is not None:
+                        cands.append(r)
+                    if b in ("stopped", "failed") and (
+                        r2 := self.db.execute(
+                            "select min_rowid from task_ask indexed by task_ask_min "
+                            "where drive = ? and ask_closed = ? order by min_rowid asc limit 1",
+                            (drive, 1 if b == "stopped" else 0),
+                        ).fetchone()
+                    ) is not None:
+                        cands.append(int(r2[0]))
+                    if not cands:
+                        return self._task_counts_scan()
+                    order.append((min(cands), b, n))
+                order.sort()
+                return {b: n for _, b, n in order}
+            except sqlite3.OperationalError:
+                pass
+        return self._task_counts_scan()
+
+    def spend_finished(self, start: float, end: float) -> Decimal:
+        on, d = self._on
+        q = (
+            f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) "
+            "and json_extract(data, '$.finished') is not null "
+            "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.finished') < ? "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.held') is null "
+            "and json_extract(data, '$.dollars') > 0"
+        )
+        rows = _indexed(self.db, "subjects_run_finished", q, (*d, start, end))
+        return sum((_dec(float(v)) for (v,) in rows if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0"))
+
+    def _drive_progress_scan(self) -> dict[str, int] | None:
+        on, d = self._on
+        wq = (
+            f"select id, json_extract(data, '$.ask'), json_extract(data, '$.needs.criteria') "
+            f"from subjects where {on}kind = 'Task' and json_valid(data) "
+            "and json_extract(data, '$.needs.node') = 'work' "
+            "and not coalesce(json_extract(data, '$.needs.dropped'), 0) "
+            "and json_extract(data, '$.needs.criteria') is not null"
+        )
+        works = _indexed(self.db, "subjects_work", wq, d).fetchall()
+        if not works:
+            return None
+        pq = (
+            f"select json_extract(data, '$.ask'), json_extract(data, '$.needs.work'), "
+            f"json_extract(data, '$.needs.node'), json_extract(data, '$.needs.check_id') "
+            f"from subjects where {on}kind = 'Task' and json_valid(data) "
+            "and json_extract(data, '$.outcome') = 'ok' "
+            "and json_extract(data, '$.needs.node') in ('check', 'review')"
+        )
+        passed = set(self.db.execute(pq, d))
+        proven = remaining = 0
+        for tid, ask_id, raw_c in works:
+            if not isinstance(raw_c, str):
+                continue
+            for c in dec(json.loads(raw_c)) or ():
+                proof = (ask_id, tid, "check", c["check"]) if "check" in c else (ask_id, tid, "review", None)
+                if proof in passed:
+                    proven += 1
+                else:
+                    remaining += 1
+        return {"proven": proven, "remaining": remaining} if proven or remaining else None
+
+    def drive_progress(self) -> dict[str, int] | None:
+        if (agg := self._task_agg()) is not None:
+            return {"proven": agg[4], "remaining": agg[5]} if agg[4] or agg[5] else None
+        return self._drive_progress_scan()
+
+    def read_runs(self, ids: Iterable[str]) -> dict[str, Subject]:
+        on, d = self._on
+        need, rows = list(dict.fromkeys(i for i in ids if i)), list[tuple[str, str, str]]()
+        for off in range(0, len(need), 400):
+            chunk = need[off : off + 400]
+            q = f"select id, kind, data from subjects where {on}id in ({','.join('?' * len(chunk))}) and kind = 'Run' and json_valid(data) and coalesce(json_extract(data, '$.read'), 0) > 0"
+            rows.extend(self.db.execute(q, (*d, *chunk)))
+        return self.decode_rows(rows)
+
+    def past_decisions(self, limit: int) -> list[Decision]:
+        on, d = self._on
+        q = (
+            f"select id, data from subjects where {on}kind in ('Decision', 'Raise') and json_valid(data) "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null "
+            "order by coalesce(json_extract(data, '$.answered_at'), 0.0) desc, "
+            "coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc limit ?"
+        )
+        out: list[Decision] = []
+        for sid, raw_s in _indexed(self.db, "subjects_dec_answered", q, (*d, limit)):
+            raw = json.loads(raw_s)
+            picked = raw.get("picked")
+            out.append(
+                Decision(
+                    id=sid,
+                    wait=None,
+                    title=raw.get("title"),
+                    ask=raw.get("ask"),
+                    lane=raw.get("lane", ""),
+                    doc=raw.get("doc") or {},
+                    answer=raw.get("answer"),
+                    answer_seq=raw.get("answer_seq"),
+                    answered_at=raw.get("answered_at"),
+                    picked=tuple(dec(picked)) if picked else (),
+                    run=raw.get("run"),
+                )
+            )
+        return out
+
+    def answered_approvals(self) -> dict[str, Subject]:
+        on, d = self._on
+        q = (
+            f"select id, kind, data from subjects where {on}kind = 'Approval' and json_valid(data) "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null order by rowid"
+        )
+        return self.decode_rows(_indexed(self.db, "subjects_kind", q, d))
 
     def has_finished_runs(self) -> bool:
         on, d = self._on
@@ -514,16 +823,6 @@ class Log:
         q = f"select id, kind, data from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' group by json_extract(data, '$.ask')"
         return self.decode_rows(_indexed(self.db, "subjects_work", q, d))
 
-    def merged_changes(self, start: float, end: float) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ? order by rowid"
-        return self.decode_rows(_indexed(self.db, "subjects_merged", q, (*d, start, end)))
-
-    def done_posts(self, start: float, end: float) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ? order by rowid"
-        return self.decode_rows(_indexed(self.db, "subjects_done_post", q, (*d, start, end)))
-
     def changes_by_num(self, pairs: Iterable[tuple[str, int]]) -> dict[str, Subject]:
         on, d = self._on
         rows: list[tuple[str, str, str]] = []
@@ -531,11 +830,6 @@ class Log:
         for repo, num in dict.fromkeys(pairs):
             rows.extend(self.db.execute(q, (*d, repo, num)))
         return self.decode_rows(rows)
-
-    def change_repos(self) -> list[str]:
-        on, d = self._on
-        q = f"select distinct json_extract(data, '$.repo') from subjects where {on}kind = 'Change' and json_valid(data) order by 1"
-        return [r[0] for r in self.db.execute(q, d) if r[0]]
 
     def prioritized_asks(self) -> dict[str, Subject]:
         on, d = self._on
@@ -550,22 +844,6 @@ class Log:
                 return self.decode_rows((hit,))
         return {}
 
-    def latest_owner_run(self, lane_id: str, asked: Collection[str]) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? and kind = 'Run' order by rowid desc"
-        for sid, k, raw_d in self.db.execute(q, (*d, lane_id)):
-            raw = json.loads(raw_d)
-            asks = raw.get("asks")
-            items = asks.get("~s", ()) if isinstance(asks, dict) else asks or ()
-            if not asked or set(items) & set(asked):
-                return self.decode_rows(((sid, k, raw_d),))
-        return {}
-
-    def records_with_prefix(self, prefix: str) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Record' and id >= ? and id < ? order by id"
-        return self.decode_rows(self.db.execute(q, (*d, prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1))))
-
     def lane_name_asks(self, lane_ids: Iterable[str]) -> dict[str, Subject]:
         on, d = self._on
         rows: list[tuple[str, str, str]] = []
@@ -573,7 +851,7 @@ class Log:
         q2 = f"select id, kind, data from subjects where {on}json_valid(data) and json_extract(data, '$.lane') is not null and json_extract(data, '$.lane') = ? and kind = 'Ask' and json_extract(data, '$.project') is not null limit 1"
         for lid in dict.fromkeys(lane_ids):
             rows.extend(self.db.execute(q1, (*d, lid)))
-            rows.extend(self.db.execute(q2, (*d, lid)))
+            rows.extend(_indexed(self.db, "subjects_ask_project", q2, (*d, lid)))
         return self.decode_rows(rows)
 
     def events(self, seqs: Sequence[int] | None = None, *, after: int = 0) -> list[Event]:
@@ -707,6 +985,112 @@ class Log:
         meta_rows += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
         return upserts, gone, ids, [(*d, k, v) for k, v in meta_rows]
 
+    def _sync_task_agg(
+        self, drive: str, before: State, after: State, ids: Sequence[str], full: bool
+    ) -> None:
+        if full or not before.subjects:
+            _rebuild_task_agg(self.db, drive, after.seq)
+            return
+        cur = self.db.execute(
+            "select seq, working, stopped, done, failed, proven, remaining from task_agg where drive = ?",
+            (drive,),
+        ).fetchone()
+        if cur is None or int(cur[0]) != before.seq:
+            _rebuild_task_agg(self.db, drive, after.seq)
+            return
+        if after.subjects is before.subjects:
+            if after.seq != int(cur[0]):
+                self.db.execute("update task_agg set seq = ? where drive = ?", (after.seq, drive))
+            return
+        bsub, asub = before.subjects, after.subjects
+        counts = {"working": int(cur[1]), "stopped": int(cur[2]), "done": int(cur[3]), "failed": int(cur[4])}
+        proven, remaining, dirty = int(cur[5]), int(cur[6]), False
+        for i in ids:
+            old, new = bsub.get(i), asub.get(i)
+            oc, nc = int(isinstance(old, Ask) and not old.open), int(isinstance(new, Ask) and not new.open)
+            if oc != nc and (
+                row_a := self.db.execute("select cnt, ask_closed from task_ask where drive = ? and ask = ?", (drive, i)).fetchone()
+            ) is not None and int(row_a[1]) != nc:
+                cnt = int(row_a[0])
+                self.db.execute("update task_ask set ask_closed = ? where drive = ? and ask = ?", (nc, drive, i))
+                counts["stopped"] += cnt if nc else -cnt
+                counts["failed"] += -cnt if nc else cnt
+                dirty = True
+        ask_deltas, prog_deltas = dict[str, int](), dict[tuple[str, str, str, str], list[int]]()
+        for i in ids:
+            old, new = bsub.get(i), asub.get(i)
+            if not (isinstance(old, Task) or isinstance(new, Task)):
+                continue
+            ob = _base_bucket(old.open, old.outcome) if isinstance(old, Task) else None
+            nb = _base_bucket(new.open, new.outcome) if isinstance(new, Task) else None
+            oa = (old.ask if isinstance(old.ask, str) else "") if ob == "ask" and isinstance(old, Task) else None
+            na = (new.ask if isinstance(new.ask, str) else "") if nb == "ask" and isinstance(new, Task) else None
+            if ob != nb or oa != na:
+                dirty = True
+                if ob == "ask" and oa is not None:
+                    ask_deltas[oa] = ask_deltas.get(oa, 0) - 1
+                elif ob is not None:
+                    counts[ob] -= 1
+                if nb == "ask" and na is not None:
+                    ask_deltas[na] = ask_deltas.get(na, 0) + 1
+                elif nb is not None:
+                    counts[nb] += 1
+            od, op = _progress_parts(old.id, old.ask, old.outcome, old.needs) if isinstance(old, Task) else ({}, None)
+            nd, np = _progress_parts(new.id, new.ask, new.outcome, new.needs) if isinstance(new, Task) else ({}, None)
+            if od != nd or op != np:
+                for k, v in od.items():
+                    prog_deltas.setdefault(k, [0, 0])[0] -= v
+                for k, v in nd.items():
+                    prog_deltas.setdefault(k, [0, 0])[0] += v
+                if op is not None:
+                    prog_deltas.setdefault(op, [0, 0])[1] -= 1
+                if np is not None:
+                    prog_deltas.setdefault(np, [0, 0])[1] += 1
+        for ask_id, delta in ask_deltas.items():
+            row_a = self.db.execute("select cnt, ask_closed from task_ask where drive = ? and ask = ?", (drive, ask_id)).fetchone()
+            old_cnt = int(row_a[0]) if row_a is not None else 0
+            closed = int(row_a[1]) if row_a is not None else int(isinstance(a := asub.get(ask_id), Ask) and not a.open)
+            counts["stopped" if closed else "failed"] += delta
+            if (new_cnt := old_cnt + delta) <= 0:
+                self.db.execute("delete from task_ask where drive = ? and ask = ?", (drive, ask_id))
+            else:
+                mr = self._min_bucket_rowid(drive, f"ask:{ask_id}") or 0
+                self.db.execute(
+                    "insert into task_ask values(?,?,?,?,?) on conflict(drive, ask) do update set "
+                    "cnt=excluded.cnt, ask_closed=excluded.ask_closed, min_rowid=excluded.min_rowid",
+                    (drive, ask_id, new_cnt, closed, mr),
+                )
+        for k, (dd, dp) in prog_deltas.items():
+            if dd == 0 and dp == 0:
+                continue
+            dirty = True
+            row_p = self.db.execute(
+                "select demand, passed from task_progress where drive = ? and ask = ? and work = ? and node = ? and check_id = ?",
+                (drive, *k),
+            ).fetchone()
+            d0, p0 = (int(row_p[0]), int(row_p[1])) if row_p is not None else (0, 0)
+            d1, p1 = d0 + dd, p0 + dp
+            proven += (d1 if p1 > 0 else 0) - (d0 if p0 > 0 else 0)
+            remaining += (d1 if p1 == 0 else 0) - (d0 if p0 == 0 else 0)
+            if d1 <= 0 and p1 <= 0:
+                self.db.execute(
+                    "delete from task_progress where drive = ? and ask = ? and work = ? and node = ? and check_id = ?",
+                    (drive, *k),
+                )
+            else:
+                self.db.execute(
+                    "insert into task_progress values(?,?,?,?,?,?,?) on conflict(drive, ask, work, node, check_id) "
+                    "do update set demand=excluded.demand, passed=excluded.passed",
+                    (drive, *k, d1, p1),
+                )
+        if dirty:
+            self.db.execute(
+                "update task_agg set seq=?, working=?, stopped=?, done=?, failed=?, proven=?, remaining=? where drive=?",
+                (after.seq, counts["working"], counts["stopped"], counts["done"], counts["failed"], proven, remaining, drive),
+            )
+        elif after.seq != int(cur[0]):
+            self.db.execute("update task_agg set seq = ? where drive = ?", (after.seq, drive))
+
     def persist(
         self,
         before: State,
@@ -729,6 +1113,8 @@ class Log:
             self.db.executemany(f"delete from subjects where {on}id = ?", gone)
         if d and (full or after.subjects is not before.subjects):
             self._sync_refs(d[0], before.subjects, after.subjects, ids, full)
+        if d:
+            self._sync_task_agg(d[0], before, after, ids, full)
         self.db.executemany(DRIVE_META if d else UPSERT_META, meta_rows)
 
     def replay(self, *, rebuild: bool = False) -> State:
@@ -956,6 +1342,29 @@ class DriveLog:
                 self.db.close()
                 raise StateError(f"{self.path} is fenced after carry_back and cannot be opened for writing")
             self.db.executescript(DRIVE_SCHEMA)
+            self._ensure_task_agg()
+
+    def _ensure_task_agg(self) -> None:
+        stale = self.db.execute(
+            "select s.drive, s.value from state s "
+            "left join task_agg a on a.drive = s.drive "
+            "where s.key = 'seq' and (a.drive is null or a.seq != cast(s.value as integer))"
+        ).fetchall()
+        if not stale:
+            return
+        ready: list[tuple[str, int]] = []
+        for dr, raw_v in stale:
+            try:
+                if type(seq_n := json.loads(raw_v)) is int:
+                    ready.append((dr, seq_n))
+            except ValueError:
+                continue
+        if not ready:
+            return
+        self.db.execute("begin immediate")
+        with self.db:
+            for dr, seq_n in ready:
+                _rebuild_task_agg(self.db, dr, seq_n)
 
     _committed, _tx = Log._committed, Log._tx
 

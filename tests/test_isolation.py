@@ -23,7 +23,7 @@ import pytest
 import ccu
 from ccu import ro
 from cc_unichat import cci, cli, config, context, intake, log, meta, pages, pi, reduce, run, spend, web, webhook
-from cc_unichat.changes import APPROVE, REPOS, Approval, Change, PastQueue, Repo
+from cc_unichat.changes import APPROVE, HOLD, REPOS, Approval, Change, PastQueue, Repo
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Post, Record, Release, Ruling, Run, State, Task, Wait, until
@@ -1035,7 +1035,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
             "head": head_a,
             "checks": "green",
             "approval": app_a,
-            "actions": ["approve"],
+            "actions": ["approve", "hold"],
             "change_detail": {
                 "title": "Ship alpha PR",
                 "body": "",
@@ -1120,6 +1120,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         Change(id="acme/repo#3", wait=OWNER, repo="acme/repo", number=3, ask=ask_a, lane="lane-a", head=head, active=100.0, read=head, title="Secret PR", approval=app_id),
         Approval(id=app_id, wait=OWNER, ask=ask_a, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/repo#3"),
     )
+    da.state = store.load("drive-a")
 
     [local_url] = await ch.listen(0)
     local_port = int(local_url.rsplit(":", 1)[1].rstrip("/"))
@@ -1169,6 +1170,9 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             assert code == 403 and hdrs_r["cache-control"] == "no-store", f"{path} -> {code} {hdrs_r}"
             for secret in (ch.token.encode(), b"<html", b"Secret Choice", b"secret-applet", b"Secret PR", b"step-secret"):
                 assert secret not in body
+        app_post_path = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}"
+        assert (await http_post_full(tport, app_post_path, {"action": "hold", "head": head, "request_id": "peer-hold"}, ch.token))[0] == 403
+        assert da.state[app_id].open and da.state["acme/repo#3"].approved is None and da.state["acme/repo#3"].tap is None
 
         # Fail closed on missing/malformed whois or unset server owner.
         for bad in (None, "not-json", "{}", json.dumps({"UserProfile": {"LoginName": None}})):
@@ -2979,7 +2983,7 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
 
     h1 = "1111111122222222333333334444444455555555"
     h2 = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
-    app_ok, app_unread = f"acme/app#7@{h1[:7]}", f"acme/app#8@{h2[:7]}"
+    app_ok, app_unread, app_hold = f"acme/app#7@{h1[:7]}", f"acme/app#8@{h2[:7]}", f"acme/app#10@{h1[:7]}"
     st, dr, ch, port = await boot()
     try:
         da, db, dp = dr.open("drive-a"), dr.open("drive-b"), dr.open("drive-p")
@@ -2991,37 +2995,50 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
         _persist_subjects(
             st,
             "drive-a",
+            Run(id="run-hold-1", wait=OWNER, role="find", about="task-hold", lane="lane-a"),
             Change(id="acme/app#7", wait=OWNER, repo="acme/app", number=7, ask=ask_a, lane="lane-a", head=h1, active=100.0, read=h1, title="Eligible PR", verdict="green", fresh=True, approval=app_ok),
-            Approval(id=app_ok, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#7", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Approval(id=app_ok, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#7", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
             Change(id="acme/app#8", wait=OWNER, repo="acme/app", number=8, ask=ask_a, lane="lane-a", head=h2, active=100.0, read="", title="Unread PR", verdict="pending", approval=app_unread),
-            Approval(id=app_unread, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#8", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Approval(id=app_unread, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#8", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
+            Change(id="acme/app#10", wait=OWNER, repo="acme/app", number=10, ask=ask_a, lane="lane-a", head=h1, active=100.0, read=h1, title="Holdable PR", verdict="green", fresh=True, ready=True, approval=app_hold, run="run-hold-1"),
+            Approval(id=app_hold, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#10", run="run-hold-1", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
         )
         _persist_subjects(
             st,
             "drive-p",
             Change(id="acme/app#9", wait=OWNER, repo="acme/app", number=9, ask=ask_p, lane="lane-p", head=h1, active=100.0, read=h1, title="Paused PR", verdict="green", approval=f"acme/app#9@{h1[:7]}"),
-            Approval(id=f"acme/app#9@{h1[:7]}", wait=OWNER, ask=ask_p, lane="lane-p", change="acme/app#9", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Approval(id=f"acme/app#9@{h1[:7]}", wait=OWNER, ask=ask_p, lane="lane-p", change="acme/app#9", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
         )
         st.pause("drive-p")
         da.state, dp.state = st.load("drive-a"), st.load("drive-p")
 
-        # GET eligibility: eligible -> ["approve"]; unread head -> []; paused drive -> [].
+        # GET eligibility: eligible -> ["approve", "hold"]; unread head -> []; paused drive -> [].
         url_ok = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_ok, safe='')}"
         url_un = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_unread, safe='')}"
         url_p = f"/api/drives/drive-p/lanes/lane-p/approval?id={quote(f'acme/app#9@{h1[:7]}', safe='')}"
-        assert json.loads((await http_get(port, url_ok))[1])["actions"] == ["approve"]
+        url_hold = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_hold, safe='')}"
+        assert json.loads((await http_get(port, url_ok))[1])["actions"] == ["approve", "hold"]
+        assert json.loads((await http_get(port, url_hold))[1])["actions"] == ["approve", "hold"]
         assert json.loads((await http_get(port, url_un))[1])["actions"] == []
         assert json.loads((await http_get(port, url_p))[1])["actions"] == []
 
-        # POST auth, validation, scoping, stale/unread head, paused drive.
+        # POST auth, validation, scoping, stale/unread head, paused drive (both approve and hold refused before mutation).
         assert (await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, None))[0] == 403
         assert (await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token, origin="http://other.invalid"))[0] == 403
-        assert (await http_post_full(port, url_ok, {"action": "hold", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 400
+        assert (await http_post_full(port, url_ok, {"action": "bogus", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 400
         assert (await http_post_full(port, f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_ok, safe='')}", {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 404
         assert (await http_post_full(port, f"/api/drives/drive-a/lanes/wrong/approval?id={quote(app_ok, safe='')}", {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 404
         assert (await http_post_full(port, url_ok, {"action": "approve", "head": h2, "request_id": "ap-stale"}, ch.token))[0] == 409
         assert (await http_post_full(port, url_un, {"action": "approve", "head": h2, "request_id": "ap-un"}, ch.token))[0] == 409
         assert (await http_post_full(port, url_p, {"action": "approve", "head": h1, "request_id": "ap-p"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_hold, {"action": "hold", "head": h1, "request_id": "h-unauth"}, None))[0] == 403
+        assert (await http_post_full(port, url_hold, {"action": "hold", "head": h1, "request_id": "h-origin"}, ch.token, origin="http://other.invalid"))[0] == 403
+        assert (await http_post_full(port, f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_hold, safe='')}", {"action": "hold", "head": h1, "request_id": "h-xdrv"}, ch.token))[0] == 404
+        assert (await http_post_full(port, f"/api/drives/drive-a/lanes/wrong/approval?id={quote(app_hold, safe='')}", {"action": "hold", "head": h1, "request_id": "h-xln"}, ch.token))[0] == 404
+        assert (await http_post_full(port, url_hold, {"action": "hold", "head": h2, "request_id": "h-stale"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_un, {"action": "hold", "head": h2, "request_id": "h-un"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_p, {"action": "hold", "head": h1, "request_id": "h-p"}, ch.token))[0] == 409
+        assert da.state[app_hold].open and da.state[app_hold].answer is None and da.state["acme/app#10"].approved is None and da.state["acme/app#10"].tap is None
 
         # Valid POST commits normal head-bound approval and returns real receipt.
         c_ap, _, b_ap = await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token)
@@ -3030,16 +3047,52 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
         assert rcpt == {"approved": True, "action": "approve", "head": h1, "request_id": "ap-1", "receipt": da.state[app_ok].answer_seq}
         assert not da.state[app_ok].open and da.state[app_ok].answer == APPROVE and da.state["acme/app#7"].approved == h1
         assert (await http_get(port, url_ok))[0] == 404
+
+        # Valid Hold POST commits via existing authoritative decision.answered handler, never approves/enqueues, wakes lane & mails origin run.
+        outbound.clear()
+        c_hd, _, b_hd = await http_post_full(port, url_hold, {"action": "hold", "head": h1, "request_id": "hold-1"}, ch.token)
+        assert c_hd == 200
+        h_rcpt = json.loads(b_hd)
+        hold_seq = da.state[app_hold].answer_seq
+        assert h_rcpt == {"held": True, "action": "hold", "head": h1, "request_id": "hold-1", "receipt": hold_seq, "waiting_for_run": True}
+        assert "approved" not in h_rcpt and "delivered" not in h_rcpt
+        assert not da.state[app_hold].open and da.state[app_hold].answer == HOLD
+        assert da.state["acme/app#10"].approved is None and da.state["acme/app#10"].held and da.state["acme/app#10"].tap["answer"] == HOLD
+        assert "enqueue" not in outbound
+        assert hold_seq in da.state["run-hold-1"].inbox and hold_seq in da.state["lane-a"].pending
+        assert web.delivered_at(da.state, da.state[app_hold]) is None
+        assert (await http_get(port, url_hold))[0] == 404
+        det_after_hold = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert app_hold not in [a["approval"] for a in det_after_hold["approvals"]]
+        assert det_after_hold["approval_delivery"][app_hold]["delivered_at"] is None
     finally:
         await shutdown(st, dr, ch)
 
-    # Restart: identical retry returns same 200 receipt; conflicting request_id or second request_id gets 409.
+    # Restart: identical retry returns same 200 receipt; conflicting action/head/request_id gets 409; delivered only after consumption.
     st2, dr2, ch2, port2 = await boot()
     try:
         c_retry, _, b_retry = await http_post_full(port2, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch2.token)
         assert c_retry == 200 and json.loads(b_retry) == rcpt
         assert (await http_post_full(port2, url_ok, {"action": "approve", "head": h2, "request_id": "ap-1"}, ch2.token))[0] == 409
         assert (await http_post_full(port2, url_ok, {"action": "approve", "head": h1, "request_id": "ap-2"}, ch2.token))[0] == 409
+
+        c_hretry, _, b_hretry = await http_post_full(port2, url_hold, {"action": "hold", "head": h1, "request_id": "hold-1"}, ch2.token)
+        assert c_hretry == 200 and json.loads(b_hretry) == h_rcpt
+        assert (await http_post_full(port2, url_hold, {"action": "approve", "head": h1, "request_id": "hold-1"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_hold, {"action": "hold", "head": h2, "request_id": "hold-1"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_hold, {"action": "approve", "head": h1, "request_id": "hold-2"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_hold, {"action": "hold", "head": h1, "request_id": "hold-2"}, ch2.token))[0] == 409
+        da2 = dr2.open("drive-a")
+        hold_evs = [e for e in st2.of("drive-a").events(after=0) if e.kind == "decision.answered" and e.subject == app_hold]
+        assert len(hold_evs) == 1 and da2.state["acme/app#10"].approved is None and da2.state["acme/app#10"].held
+
+        # Only after origin run consumes the receipt does delivered flip True.
+        run_h = da2.state["run-hold-1"]
+        _persist_subjects(st2, "drive-a", replace(run_h, read=len(run_h.inbox), read_at={str(hold_seq): 150.0}))
+        da2.state = st2.load("drive-a")
+        assert web.delivered_at(da2.state, da2.state[app_hold]) == 150.0
+        c_hdel, _, b_hdel = await http_post_full(port2, url_hold, {"action": "hold", "head": h1, "request_id": "hold-1"}, ch2.token)
+        assert c_hdel == 200 and json.loads(b_hdel) == {"held": True, "action": "hold", "head": h1, "request_id": "hold-1", "receipt": hold_seq, "delivered": True}
     finally:
         await shutdown(st2, dr2, ch2)
 
@@ -5266,7 +5319,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
         det_a = json.loads(body_a)
         assert det_a["spend"] == {"usd": 2.0, "window": "today America/New_York", "zone": "America/New_York"}
         assert det_a["spend"]["usd"] == spend.summary(da.state, day3_noon)["dollars"]
-        assert not any("$.dollars" in q for q in sql_log), sql_log
+        assert not any("$.dollars" in q and "$.finished" not in q for q in sql_log), sql_log
         assert not any("kind in ('run')" in q.lower() or "kind = 'run' order by" in q.lower() for q in sql_log), sql_log
 
         sql_log.clear()
@@ -5278,6 +5331,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
             "zone": "America/New_York",
             "all_time_usd": 12.25,
         }
+        assert any("$.dollars" in q and "$.finished" not in q for q in sql_log), sql_log
         assert not any("from events" in q.lower() for q in sql_log), sql_log
 
         code_b, _, body_b = await http_get_full(port, "/api/drives/drive-b")
@@ -5296,7 +5350,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
         code_next, _, body_next = await http_get_full(port, "/api/drives/drive-a")
         assert code_next == 200
         assert json.loads(body_next)["spend"] == {"usd": 0.0, "window": "today America/New_York", "zone": "America/New_York"}
-        assert not any("$.dollars" in q for q in sql_log), sql_log
+        assert not any("$.dollars" in q and "$.finished" not in q for q in sql_log), sql_log
         code_next_s, _, body_next_s = await http_get_full(port, "/api/drives/drive-a/spend")
         assert code_next_s == 200
         assert json.loads(body_next_s) == {
@@ -6112,7 +6166,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         for secret_b in forbidden_bytes:
             assert secret_b not in raw_f
         ap_f = json.loads(raw_f)
-        assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve"] and ap_f["change_detail"] == expected_full
+        assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve", "hold"] and ap_f["change_detail"] == expected_full
         assert ap_f["links"] == {
             "page-dec-valid": "/api/pages/page-dec-valid",
             "https://docs.example/spec": "https://docs.example/spec",
@@ -6156,6 +6210,215 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         cd_after = det_after["decisions"][0]["card_blocks"][2]["change_detail"]
         assert cd_after["recommended"] is None and cd_after["reason"] is None
     finally:
+        await ch.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()
+
+
+@pytest.mark.anyio
+async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from html.parser import HTMLParser
+
+    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "effect.done", id, {}
+
+    store = log.DriveLog(tmp_path / "log.db")
+    drives = Drives(store, {"publish": noop, "react": noop}, now=lambda: 1_700_030_000.0)
+    da, db = drives.open("drive:a"), drives.open("drive-b")
+    ch = web.Web(drives, owner="owner@example.invalid")
+    reply_ref: list[str | None] = [None]
+
+    async def fake_run(*args: str) -> str | None:
+        return reply_ref[0] if args[:2] == ("tailscale", "whois") else None
+
+    monkeypatch.setattr(web, "run", fake_run)
+    tailnet: asyncio.Server | None = None
+    try:
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("lane.asked", "lane-a", {"text": "Root ask A"})
+        ask_a = f"ask-{da.state.seq}"
+        da.submit("decide", ask_a, {"doc": {
+            "title": "Adopt shell?",
+            "blocks": [
+                {"kind": "text", "text": "See {#/page/page-linked|Hash linked}, {#/page/page-foreign|Hash foreign}, {#/page/page-dec-withdrawn|Hash withdrawn}, {#/page/../bad|Bad hash}."},
+                {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]},
+            ],
+        }})
+        dec_id = f"dec-{da.state.seq}"
+        page_id = f"page-{dec_id}"
+
+        shell_page = pages.Page(
+            id=page_id,
+            wait=None,
+            about=dec_id,
+            lane="lane-a",
+            post="post-shell-secret",
+            title="Shell </title><script>alert(1)</script> proof",
+            at=101.0,
+            head={
+                "summary": "See {page-linked|Linked}, {#/page/page-linked|Hash linked}, {ruling-arch-1|Rule}, {page-dec-withdrawn|Withdrawn}, {#/page/page-dec-withdrawn|Hash withdrawn}, {page-foreign|Foreign}, {#/page/page-foreign|Hash foreign}, and Authorization: Bearer secretbearer999.",
+                "glance": {"tone": "info", "status": "Ready", "changed": "Embedded shell", "next": "Verify CSP", "secret_key": "DROP_GLANCE_SECRET"},
+                "internal": "DROP_HEAD_SECRET",
+            },
+            blocks=(
+                {"kind": "text", "title": "Secrets", "text": "Signed https://s3.example.test/obj?a=1&X-Amz-Signature=deadbeef0123456789 and ghp_1234567890abcdef and ?token=topsecret123"},
+                {"kind": "text", "title": "Closing tags", "text": "</script><script>window.__xss=1</script></ScRiPt><!-- comment -->\u2028\u2029"},
+            ),
+        )
+        linked_a = pages.Page(id="page-linked", wait=None, about=ask_a, lane="lane-a", title="Linked appendix", at=102.0, blocks=({"kind": "text", "text": "Alpha scoped body."},))
+        wd_dec = Decision(id="dec-withdrawn", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Withdrawn?", [{"label": "Yes"}, {"label": "No"}]))
+        wd_post = Post(id="post-wd", wait=None, about="dec-withdrawn", channel="C1", doc=wd_dec.doc, at=99.0, returned=("withdrawn",))
+        wd_page = pages.Page(id="page-dec-withdrawn", wait=None, about="dec-withdrawn", lane="lane-a", post="post-wd", title="Withdrawn page", at=99.0, blocks=({"kind": "text", "text": "Must not serve."},))
+        _persist_subjects(store, "drive:a", shell_page, linked_a, wd_dec, wd_post, wd_page)
+        da.state = store.load("drive:a")
+
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("lane.asked", "lane-b", {"text": "Root ask B"})
+        ask_b = f"ask-{db.state.seq}"
+        foreign_p = pages.Page(id="page-foreign", wait=None, about=ask_b, lane="lane-b", title="Foreign page", at=100.0, blocks=({"kind": "text", "text": "Foreign secret body."},))
+        _persist_subjects(store, "drive-b", foreign_p)
+        db.state = store.load("drive-b")
+
+        arc_ruling = Ruling(id="ruling-arch-1", wait=None, words="Archived rule text.", scope="shell", source="ask-0", at=50.0)
+        store.of("archive-r").persist(State(), State({arc_ruling.id: arc_ruling}, 2), {})
+        store.db.execute("insert or replace into state values('archive-r', 'inert', '1')")
+        store.db.execute("insert or replace into refs values('drive:a', ?, ?, ?)", (page_id, log.ARCHIVE_REF, "ruling-arch-1"))
+        store.db.commit()
+
+        [url] = await ch.listen(0)
+        port = int(url.rsplit(":", 1)[1].rstrip("/"))
+        tailnet = await asyncio.start_server(lambda r, w: ch.handle(r, w, False), "127.0.0.1", 0)
+        tport = tailnet.sockets[0].getsockname()[1]
+
+        sql_log: list[str] = []
+        opened_drives: list[str] = []
+        writer_calls: list[Any] = []
+        assert ch._ro_store is not None and ch._loop is not None
+        orig_of = ch._ro_store.of
+        monkeypatch.setattr(ch._ro_store, "of", lambda did: (opened_drives.append(did), orig_of(did))[1])
+        orig_on_writer = ch._on_writer
+        monkeypatch.setattr(ch, "_on_writer", lambda coro: (writer_calls.append(coro), orig_on_writer(coro))[1])
+        done_trace = threading.Event()
+        ch._loop.call_soon_threadsafe(lambda: (ch._ro_store.db.set_trace_callback(sql_log.append), done_trace.set()))
+        assert await asyncio.to_thread(done_trace.wait, 5.0)
+
+        scoped_url = f"/api/pages/{page_id}?drive=drive%3Aa"
+        c_json, _, raw_json = await http_get_full(port, f"{scoped_url}&format=json")
+        assert c_json == 200
+        json_doc = json.loads(raw_json)
+
+        sql_log.clear()
+        opened_drives.clear()
+        writer_calls.clear()
+        c_html, h_html, raw_html = await http_get_full(port, scoped_url)
+        assert c_html == 200 and h_html["content-type"] == "text/html; charset=utf-8"
+        assert h_html["cache-control"] == "no-store" and h_html["referrer-policy"] == "no-referrer" and h_html["x-content-type-options"] == "nosniff"
+        assert writer_calls == [] and set(opened_drives) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        for q in (q for q in sql_log if q.lstrip().lower().startswith("select") and "from subjects" in q.lower()):
+            assert not any("SCAN " in r[3] for r in store.db.execute(f"explain query plan {q}")), q
+
+        html_text = raw_html.decode("utf-8")
+
+        class _ShellInspect(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scripts: list[tuple[dict[str, str | None], list[str]]] = []
+                self.links: list[dict[str, str | None]] = []
+                self.metas: list[dict[str, str | None]] = []
+                self._in_script = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                low, d = tag.lower(), {k.lower(): v for k, v in attrs}
+                if low == "script":
+                    self.scripts.append((d, []))
+                    self._in_script = True
+                elif low == "link":
+                    self.links.append(d)
+                elif low == "meta":
+                    self.metas.append(d)
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() == "script":
+                    self._in_script = False
+
+            def handle_data(self, data: str) -> None:
+                if self._in_script and self.scripts:
+                    self.scripts[-1][1].append(data)
+
+        insp = _ShellInspect()
+        insp.feed(html_text)
+        insp.close()
+
+        assert not any(m.get("name") == "ccu-token" for m in insp.metas)
+        assert ch.token not in html_text and "{{token}}" not in html_text
+        mod_scripts = [(a, "".join(b)) for a, b in insp.scripts if a.get("src")]
+        data_scripts = [(a, "".join(b)) for a, b in insp.scripts if not a.get("src")]
+        assert len(mod_scripts) == 1 and len(data_scripts) == 1
+        mod_attrs, mod_body = mod_scripts[0]
+        data_attrs, data_body = data_scripts[0]
+        assert mod_attrs.get("src") == "/app.js" and not mod_body.strip() and mod_attrs.get("nonce")
+        assert data_attrs.get("type") == "application/json" and data_attrs.get("id") == "ccu-page" and "nonce" not in data_attrs
+        assert any(lnk.get("rel") == "stylesheet" and lnk.get("href") == "/styles.css" for lnk in insp.links)
+        assert 'src="app.js"' not in html_text and 'href="styles.css"' not in html_text
+        assert (await http_get_full(port, "/app.js"))[0] == 200 and (await http_get_full(port, "/styles.css"))[0] == 200
+
+        csp = h_html["content-security-policy"]
+        assert csp == (
+            f"default-src 'none'; script-src 'nonce-{mod_attrs['nonce']}'; style-src 'self' 'unsafe-inline'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        )
+        c_html2, h_html2, _ = await http_get_full(port, scoped_url)
+        assert c_html2 == 200 and h_html2["content-security-policy"] != csp
+
+        embedded = json.loads(data_body)
+        assert embedded == json_doc
+        assert embedded["links"] == {
+            "page-linked": "/api/pages/page-linked",
+            "#/page/page-linked": "/api/pages/page-linked",
+            "ruling-arch-1": "/api/drives/drive%3Aa/citations/ruling-arch-1",
+            "page-dec-withdrawn": None,
+            "#/page/page-dec-withdrawn": None,
+            "page-foreign": None,
+            "#/page/page-foreign": None,
+        }
+        c_drv, _, b_drv = await http_get_full(port, "/api/drives/drive%3Aa")
+        assert c_drv == 200
+        assert json.loads(b_drv)["decisions"][0]["links"] == {
+            "#/page/page-linked": "/api/pages/page-linked",
+            "#/page/page-foreign": None,
+            "#/page/page-dec-withdrawn": None,
+            "#/page/../bad": None,
+        }
+        for bad in ("topsecret123", "deadbeef0123456789", "secretbearer999", "ghp_1234567890abcdef", "DROP_GLANCE_SECRET", "DROP_HEAD_SECRET", "post-shell-secret", "Foreign secret body", "</script><script>", "</ScRiPt>", "<!-- comment -->"):
+            assert bad not in html_text, bad
+        assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html_text
+
+        c_cit, h_cit, _ = await http_get_full(port, "/api/drives/drive%3Aa/citations/ruling-arch-1")
+        assert c_cit == 200 and h_cit["content-security-policy"] == web.PAGE_CSP
+
+        for bad_url in (
+            f"/api/pages/{page_id}?drive=drive-b",
+            "/api/pages/page-foreign?drive=drive%3Aa",
+            "/api/pages/page-dec-withdrawn?drive=drive%3Aa",
+            "/api/pages/page-missing-999?drive=drive%3Aa",
+        ):
+            c_b, h_b, b_b = await http_get_full(port, bad_url)
+            assert c_b == 404 and h_b["cache-control"] == "no-store" and b"ccu-page" not in b_b
+        reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "other@example.invalid"}})
+        c_deny, h_deny, b_deny = await http_get_full(tport, scoped_url)
+        assert c_deny == 403 and h_deny["cache-control"] == "no-store" and b"ccu-page" not in b_deny
+        reply_ref[0] = json.dumps({"UserProfile": {"LoginName": "owner@example.invalid"}})
+        assert (await http_get_full(tport, scoped_url))[0] == 200
+    finally:
+        if tailnet is not None:
+            tailnet.close()
+            await tailnet.wait_closed()
         await ch.close()
         for d in drives.daemons.values():
             if d.timer is not None:

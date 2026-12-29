@@ -14,7 +14,7 @@ import threading
 import uuid
 import zlib
 from collections import Counter, defaultdict
-from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -25,7 +25,7 @@ from ccu.ro import read_db
 
 from . import config, effects, hosts, meta, pages, prcard, speak, spend, webhook
 from . import run as runner
-from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
+from .changes import APPROVE, HOLD, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives, _first, drive_ask
 from .doc import REF, DocError
 from .effects import EXECUTORS, Outcome, Refused, executor
@@ -58,6 +58,10 @@ PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form
 NOSNIFF = {"X-Content-Type-Options": "nosniff"}
 BOARD_HTML_HDRS = {"Content-Security-Policy": DASHBOARD_CSP, "Referrer-Policy": "no-referrer", **NOSNIFF}
 PAGE_HTML_HDRS = {"Content-Security-Policy": PAGE_CSP, "Referrer-Policy": "no-referrer", **NOSNIFF}
+_SHELL_TOKEN = '    <meta name="ccu-token" content="{{token}}">\n'
+_SHELL_TITLE = "<title>Private preview — one-drive dashboard</title>"
+_SHELL_SCRIPT = '<script type="module" src="app.js" fetchpriority="high"></script>'
+_SHELL_STYLE = '<link rel="stylesheet" href="styles.css" />'
 CARD_FIELDS = {
     "text": ("text",),
     "story": ("happened", "matters", "rulings"),
@@ -91,6 +95,19 @@ CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 ANSWER_FIELDS = ("drive", "id", "option_id", "revision", "request_id")
 APPROVE_FIELDS = ("action", "head", "request_id")
+APPROVAL_ACTIONS = {"approve": APPROVE, "hold": HOLD}
+
+
+_SECRET_CS = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xapp-")
+_SECRET_CI = ("token=", "sig=", "signature=", "x-amz-credential=", "authorization", "x-ccu-token")
+_SK_RE = re.compile(r"(?:(?<![\w-])|(?<=\\[nrt]))sk-")
+
+
+def _redact(text: str) -> str:
+    if any(k in text for k in _SECRET_CS) or _SK_RE.search(text) is not None:
+        return SECRET.sub(r"\1…", text)
+    low = text.lower()
+    return SECRET.sub(r"\1…", text) if any(k in low for k in _SECRET_CI) else text
 
 
 class WebError(ValueError): ...
@@ -98,7 +115,7 @@ class WebError(ValueError): ...
 
 def _json(code: int, payload: Any, *, accept: str = "", redact: bool = False) -> bytes:
     raw = json.dumps(payload, default=sorted)
-    body = (SECRET.sub(r"\1…", raw) if redact else raw).encode()
+    body = (_redact(raw) if redact else raw).encode()
     return response(code, body, accept=accept, cache="no-store", headers=NOSNIFF)
 
 
@@ -250,13 +267,15 @@ def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -
     return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None
 
 
-def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[str, Any] | None:
+def moment(
+    event: Event, state: State | None, names: Mapping[str, str], *, by_source: Mapping[str, Ask] | None = None
+) -> dict[str, Any] | None:
     data, subject = event.data, change_id(event.subject)
     ask_id, for_title = about_title(state, subject, names)
     sub = state.subjects.get(subject) if state else None
     match event.kind:
         case "owner.said":
-            found = next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
+            found = by_source.get(event.subject) if by_source is not None else next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
             if found is not None and state and (card := pages.answered_card(state, found)) is not None:
                 text = f"{pages.ask_heading(state, found, 72)}: {pages.answer_label(card, found.words)}"
                 said, ask_id, for_title = {"label": "You decided", "text": text}, card.ask, None
@@ -345,25 +364,24 @@ def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[st
     return out
 
 
-def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8) -> None:
-    seen = set[str]()
+def _walk_refs(ro: Log, subs: dict[str, Subject], *, depth: int = 8, seen: set[str] | None = None) -> None:
+    seen, fresh = set() if seen is None else seen, list[Subject]()
     for _ in range(depth):
         need: list[str] = []
         for sid, s in list(subs.items()):
             if sid in seen:
                 continue
             seen.add(sid)
-            for attr in ("about", "ask", "parent", "lane", "change", "approval", "bypass", "decision", "source"):
+            fresh.append(s)
+            for attr in ("about", "ask", "parent", "lane", "change"):
                 if isinstance(v := getattr(s, attr, None), str) and v and v not in subs:
                     need.append(v)
             if isinstance(s, Run):
                 need.extend(a for a in s.asks if a not in subs)
-            elif isinstance(s, Task):
-                need.extend(d for d in s.after if d not in subs)
         if not need:
             break
         subs.update(ro.by_ids(need))
-    for s in list(subs.values()):
+    for s in fresh:
         if isinstance(s, Ask) and not s.open and isinstance(subs.get(s.about or ""), Decision):
             subs.update(ro.has_non_meta_ref(s.id))
 
@@ -379,8 +397,6 @@ def _load_lane_names(ro: Log, subs: dict[str, Subject], lane_ids: Iterable[str])
 def _load_posts(ro: Log, subs: dict[str, Subject], abouts: Iterable[str]) -> None:
     if ids := [a for a in abouts if a]:
         subs.update(ro.by_field("about", ids, ("Post",)))
-        if refs := [s.ref for s in subs.values() if isinstance(s, Post) and s.ref]:
-            subs.update(ro.by_field("to", refs, ("Post",)))
 
 
 def _load_page_deps(ro: Log, subs: dict[str, Subject], pgs: Iterable[Subject]) -> None:
@@ -447,7 +463,9 @@ def _in_drive_asks(state: State, ask_id: str | None) -> bool:
     return False
 
 
-def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[Any, ...]:
+def _drive_core(
+    drive_id: str, state: State, *, inert: bool = False, root_open: bool | None = None
+) -> tuple[Any, ...]:
     root, posts = _drive_root(state, drive_id), pages.posts_by(state)
     decs = sorted(
         (d for d in state.of(Decision) if d.open and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
@@ -466,20 +484,20 @@ def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[An
     open_runs = [r for r in state.live(Run) if r.role != "judge"]
     running, open_tasks, ctrl_ids = [r for r in open_runs if r.held is None], list(state.live(Task)), {c.id for c, _ in apps}
     has_work = bool(open_tasks or open_runs or any(c.id not in ctrl_ids and _in_drive_asks(state, c.ask) for c in state.live(Change)))
-    root_open = bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
+    is_root_open = root_open if root_open is not None else bool(root and root.open) or any(a.open for a in state.of(Ask) if not a.deleted)
     paused = any(ln.paused is not None for ln in state.of(Lane))
     if inert:
         st, active = "done", False
     elif paused:
         st, active = "paused", False
     else:
-        st = "waiting on you" if decs else "approval waiting" if has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
-        active = bool(decs or has_ctrl or has_work or root_open)
+        st = "waiting on you" if decs else "approval waiting" if has_ctrl else "done" if not is_root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
+        active = bool(decs or has_ctrl or has_work or is_root_open)
     return _drive_name(state, drive_id, root), posts, decs, apps, running, open_tasks, st, active
 
 
-def drive_summary(drive_id: str, state: State, *, inert: bool = False) -> dict[str, Any]:
-    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state, inert=inert)
+def drive_summary(drive_id: str, state: State, *, inert: bool = False, root_open: bool | None = None) -> dict[str, Any]:
+    name, _, decs, _, running, _, st, active = _drive_core(drive_id, state, inert=inert, root_open=root_open)
     return {"id": drive_id, "name": name, "state": st, "waiting": len(decs), "running_count": len(running), "active": active}
 
 
@@ -504,6 +522,11 @@ def _collect_targets(payload: Any) -> list[str]:
     return list(found)
 
 
+def _page_ref_id(target: str) -> str:
+    raw = target.removeprefix("#/page/")
+    return raw if raw.startswith("page-") else f"page-{raw}"
+
+
 def _board_href(
     target: str,
     state: State,
@@ -514,7 +537,7 @@ def _board_href(
 ) -> str | None:
     if target.startswith("https://"):
         return target
-    pid = target if target.startswith("page-") else f"page-{target}"
+    pid = _page_ref_id(target)
     if PAGE_REF_RE.fullmatch(pid) and isinstance(p := state.subjects.get(pid), pages.Page) and not pages.withdrawn(state, p, posts):
         return f"/api/pages/{pid}"
     if archived and drive_id and (found := archived.get(target)) is not None and isinstance(found[1], Ruling | Record):
@@ -537,7 +560,7 @@ def _load_archived_refs(ro: Log, subs: Mapping[str, Subject], payload: Any) -> d
     missing = [
         t
         for t in _collect_targets(payload)
-        if not t.startswith("https://") and t not in subs and (t if t.startswith("page-") else f"page-{t}") not in subs
+        if not t.startswith("https://") and t not in subs and _page_ref_id(t) not in subs
     ]
     return ro.archived_citations(missing) if missing else {}
 
@@ -546,7 +569,7 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
     pids = [
         pid
         for t in _collect_targets(payload)
-        if not t.startswith("https://") and PAGE_REF_RE.fullmatch(pid := t if t.startswith("page-") else f"page-{t}") and pid not in subs
+        if not t.startswith("https://") and PAGE_REF_RE.fullmatch(pid := _page_ref_id(t)) and pid not in subs
     ]
     if pids:
         loaded = ro.by_ids(pids)
@@ -573,7 +596,7 @@ def _page_content_bytes(
     links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
     body = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
     payload = ({"id": pg.id, "title": pg.title or pg.id} | body) if standalone else body
-    raw = SECRET.sub(r"\1…", json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
+    raw = _redact(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
 
@@ -623,6 +646,7 @@ def _decision_detail(
     held: Mapping[str, set[str]],
     *,
     archived: Mapping[str, tuple[str, Subject]] | None = None,
+    deferred_pages: Collection[str] = (),
 ) -> dict[str, Any]:
     cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
     norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
@@ -655,9 +679,14 @@ def _decision_detail(
     }
     labels, by_id = {o["label"] for o in options}, {o["id"]: o["label"] for o in options}
     rec_label = rec if isinstance(rec, str) and rec in labels else by_id.get(rec) if isinstance(rec, str) else None
-    pg = p if isinstance(p := state.subjects.get(f"page-{d.id}"), pages.Page) and not pages.withdrawn(state, p, posts) else None
-    split = _page_content_bytes(state, pg, posts, archived=archived, drive_id=drive_id) if pg else None
-    page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(pg.id, safe='')}/{split[1]}" if pg and split else None
+    pg_id = f"page-{d.id}"
+    if pg_id in deferred_pages:
+        pg, split, page_content_url, page_deferred = None, None, None, True
+    else:
+        pg = p if isinstance(p := state.subjects.get(pg_id), pages.Page) and not pages.withdrawn(state, p, posts) else None
+        split = _page_content_bytes(state, pg, posts, archived=archived, drive_id=drive_id) if pg else None
+        page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(pg.id, safe='')}/{split[1]}" if pg and split else None
+        page_deferred = False
     since = int(min(p.at for p in ps)) if (ps := posts.get(d.id)) else None
     bkinds = (
         (Change, 0, lambda s: s.title or "A pull request"),
@@ -665,7 +694,7 @@ def _decision_detail(
         (Decision, 2, lambda s: title(s.doc) or s.title or ("A pull request approval" if isinstance(s, Approval) else "A decision")),
     )
     b_rows = sorted((n, s.id, fn(s)) for i in blocking(held, d.id) for cls, n, fn in bkinds if isinstance(s := state.subjects.get(i), cls))
-    return {
+    out = {
         "id": d.id,
         "ask": d.ask,
         "title": title(d.doc) or d.title or "",
@@ -688,13 +717,19 @@ def _decision_detail(
             drive_id=drive_id,
         ),
     }
+    if page_deferred:
+        out["page_deferred"] = True
+    return out
 
 
-def _drive_progress(state: State) -> dict[str, int] | None:
-    tasks = [t for t in state.of(Task) if t.needs.get("node") in ("work", "check", "review")]
-    passed = {(t.ask, t.needs.get("work"), t.needs.get("node"), t.needs.get("check_id")) for t in tasks if t.outcome == "ok"}
+_UNSET: Any = object()
+
+
+def _drive_progress(tasks: Iterable[Task]) -> dict[str, int] | None:
+    nodes = [t for t in tasks if t.needs.get("node") in ("work", "check", "review")]
+    passed = {(t.ask, t.needs.get("work"), t.needs.get("node"), t.needs.get("check_id")) for t in nodes if t.outcome == "ok"}
     proven = remaining = 0
-    for t in tasks:
+    for t in nodes:
         if t.needs.get("node") != "work" or t.needs.get("dropped"):
             continue
         for c in t.needs.get("criteria") or ():
@@ -853,6 +888,87 @@ def _spend_today(state: State, at: float) -> dict[str, Any]:
     return {"usd": usd, "window": "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}", "zone": zone}
 
 
+def _spend_today_ro(ro: Log, subs: Mapping[str, Subject], at: float, zone: str) -> dict[str, Any]:
+    start, end = spend.bounds(at, zone)
+    live = sum(
+        (
+            Decimal(str(r.dollars))
+            for r in subs.values()
+            if isinstance(r, Run) and r.open and r.held is None and r.dollars > 0 and (r.finished is None or start <= r.finished < end)
+        ),
+        Decimal("0"),
+    )
+    return {"usd": float(ro.spend_finished(start, end) + live), "window": "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}", "zone": zone}
+
+
+def _load_drive_root(ro: Log, subs: dict[str, Subject], drive_id: str) -> Ask | None:
+    if drive_id not in subs:
+        subs.update(ro.by_ids((drive_id,)))
+    if isinstance(s := subs.get(drive_id), Ask) and not s.deleted:
+        return s
+    subs.update(ro.by_kind("Ask"))
+    return _drive_root(_LiteState(ro.order_subs(subs), 0), drive_id)  # type: ignore[arg-type]
+
+
+def _load_ask_chains(ro: Log, subs: dict[str, Subject], ask_ids: Iterable[str | None]) -> None:
+    seen: set[str] = set()
+    cur = [aid for aid in dict.fromkeys(ask_ids) if isinstance(aid, str) and aid]
+    while cur:
+        missing, nxt = list[str](), list[str]()
+        for aid in cur:
+            if aid in seen:
+                continue
+            seen.add(aid)
+            if (sub := subs.get(aid)) is None:
+                missing.append(aid)
+            elif isinstance(sub, Ask) and sub.parent and sub.parent not in seen:
+                nxt.append(sub.parent)
+        if missing:
+            loaded = ro.by_ids(missing)
+            subs.update(loaded)
+            nxt.extend(a.parent for a in loaded.values() if isinstance(a, Ask) and a.parent and a.parent not in seen)
+        cur = nxt
+
+
+class _LiteState:
+    __slots__ = ("subjects", "seq", "_by_type")
+
+    def __init__(self, subjects: Mapping[str, Subject], seq: int) -> None:
+        self.subjects, self.seq, self._by_type = subjects, seq, {}
+
+    def __getitem__(self, id: str) -> Subject:
+        return self.subjects[id]
+
+    def of[T: Subject](self, cls: type[T]) -> list[T]:
+        if (got := self._by_type.get(cls)) is None:
+            got = self._by_type[cls] = [s for s in self.subjects.values() if isinstance(s, cls)]
+        return got
+
+    def live[T: Subject](self, cls: type[T]) -> list[T]:
+        return [s for s in self.of(cls) if s.open]
+
+    def linked(self, kind: str, key: str) -> set[str]:
+        if kind == "of_ask":
+            return {s.id for s in self.subjects.values() if getattr(s, "ask", None) == key}
+        if kind == "post_ok":
+            return {p.id for p in self.of(Post) if p.about == key and not p.returned}
+        if kind == "post_ret":
+            return {p.id for p in self.of(Post) if p.about == key and p.returned}
+        if kind == "post_live":
+            return {p.id for p in self.of(Post) if p.about == key and (p.ref or p.open)}
+        if kind == "page_about":
+            return {p.id for p in self.of(pages.Page) if p.about == key}
+        if kind == "teardown_work":
+            return {
+                t.id
+                for t in self.of(Task)
+                if t.lane == key and t.needs.get("node") == "work" and t.needs.get("teardown") and not t.needs.get("dropped")
+            }
+        if kind == "run_of":
+            return {r.id for r in self.of(Run) if r.about == key}
+        raise ValueError(f"unsupported lite link kind: {kind!r}")
+
+
 def drive_detail(
     drive_id: str,
     state: State,
@@ -863,10 +979,18 @@ def drive_detail(
     archived: Mapping[str, tuple[str, Subject]] | None = None,
     has_finished_runs: bool | None = None,
     question_receipts: Sequence[Mapping[str, Any]] = (),
+    deferred_pages: Collection[str] = (),
+    counts: Mapping[str, int] | None = None,
+    spend_info: Mapping[str, Any] | None = None,
+    progress: Any = _UNSET,
+    past_decs: Sequence[Decision] | None = None,
 ) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
-    decisions = [_decision_detail(drive_id, state, d, posts, held, archived=archived) for d in decs]
+    decisions = [
+        _decision_detail(drive_id, state, d, posts, held, archived=archived, deferred_pages=deferred_pages)
+        for d in decs
+    ]
     approvals = [
         {
             "id": c.id,
@@ -875,7 +999,7 @@ def drive_detail(
             "checks": c.verdict or "pending",
             "approval": a.id,
             "lane": c.lane,
-            "actions": ["approve"] if _approval_eligible(state, c, a, writable=writable) else [],
+            "actions": ["approve", "hold"] if _approval_eligible(state, c, a, writable=writable) else [],
         }
         for c, a in apps
     ]
@@ -888,17 +1012,26 @@ def drive_detail(
         {"id": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120), "status": "working" if t.id in running_tasks else "queued"}
         for t in open_tasks
     ]
-    counts: dict[str, int] = defaultdict(int)
-    for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
-        sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
-        counts["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
-    past = [
-        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id), "delivered_at": delivered_at(state, d)}
-        for d in sorted(
+    if counts is None:
+        task_c: dict[str, int] = defaultdict(int)
+        for t in (t for t in state.of(Task) if t.open or t.outcome != "due"):
+            sup = not t.open and t.outcome not in (*pages.OK, "stopped", "held") and isinstance(a := state.subjects.get(t.ask), Ask) and not a.open
+            task_c["working" if t.open else "stopped" if sup or t.outcome == "stopped" else "done" if t.outcome in pages.OK else "failed"] += 1
+        counts_out = dict(task_c)
+    else:
+        counts_out = dict(counts)
+    past_src = (
+        past_decs
+        if past_decs is not None
+        else sorted(
             (d for d in state.of(Decision) if not d.open and d.answer is not None and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
             key=lambda d: (d.answered_at or 0.0, d.answer_seq or 0, d.id),
             reverse=True,
         )[:PAGE]
+    )
+    past = [
+        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id), "delivered_at": delivered_at(state, d)}
+        for d in past_src
     ]
     approval_delivery = {
         a.id: {"delivered_at": delivered_at(state, a)}
@@ -935,9 +1068,9 @@ def drive_detail(
         "queued_stoppable": _queued_stoppable(state, writable=writable),
         "questions": _drive_questions(state, posts, question_receipts),
         "work": work,
-        "counts": dict(counts),
-        "spend": _spend_today(state, at),
-        "progress": _drive_progress(state),
+        "counts": counts_out,
+        "spend": _spend_today(state, at) if spend_info is None else dict(spend_info),
+        "progress": _drive_progress(state.of(Task)) if progress is _UNSET else progress,
         "past_decisions": past,
         "history": list(hist["history"]),
         "history_more": hist["more"],
@@ -947,13 +1080,37 @@ def drive_detail(
 def _load_drive_summary(ro: Log, drive_id: str, *, inert: bool = False) -> dict[str, Any]:
     with ro.snapshot() as seq_n:
         subs: dict[str, Subject] = {}
-        subs.update(ro.by_kind("Ask", "Lane"))
+        subs.update(ro.by_kind("Lane"))
         subs.update(ro.open_subjects(("Decision", "Approval", "PastQueue", "Run", "Task", "Change")))
+        root = _load_drive_root(ro, subs, drive_id)
+        _load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
         _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
-        root = _drive_root(ro.state(subs, seq_n), drive_id)
         if tpages := [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]:
             subs.update(ro.by_ids(tpages))
-        return drive_summary(drive_id, ro.state(subs, seq_n), inert=inert)
+        root_open = bool(root and root.open) or ro.has_open_ask()
+        return drive_summary(drive_id, _LiteState(ro.order_subs(subs), seq_n), inert=inert, root_open=root_open)  # type: ignore[arg-type]
+
+
+def _existing_page_ids(ro: Log, pids: Sequence[str]) -> set[str]:
+    if not pids:
+        return set()
+    on, d = ro._on
+    found: set[str] = set()
+    for i in range(0, len(pids), 500):
+        chunk = pids[i : i + 500]
+        qs = ",".join("?" for _ in chunk)
+        rows = ro.db.execute(f"select id from subjects where {on}kind = 'Page' and id in ({qs})", (*d, *chunk)).fetchall()
+        found.update(r[0] for r in rows)
+    return found
+
+
+def _primary_decision_id(decs: Sequence[Decision], posts: Mapping[str, Sequence[Post]]) -> str | None:
+    oldest_id, oldest_since = None, None
+    for d in decs:
+        since = int(min(p.at for p in ps)) if (ps := posts.get(d.id)) else None
+        if since and since > 0 and (oldest_since is None or since < oldest_since):
+            oldest_id, oldest_since = d.id, since
+    return oldest_id or (decs[0].id if decs else None)
 
 
 def _load_drive_detail_at(
@@ -967,35 +1124,73 @@ def _load_drive_detail_at(
     include_history: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     subs: dict[str, Subject] = {}
-    subs.update(ro.by_kind("Ask", "Lane", "Task", "Decision", "Approval", "PastQueue", "Raise", "Change", "Budget", "Alert"))
+    subs.update(ro.by_kind("Lane", "Budget", "Alert"))
     plan = subs.get(spend.BUDGET)
     zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
-    subs.update(ro.open_subjects(("Run", "Undo")))
-    subs.update(ro.runs_finished(*spend.bounds(at, zone)))
-    if orig_runs := [d.run for d in subs.values() if isinstance(d, Decision) and not d.open and d.run and d.run not in subs]:
-        subs.update(ro.by_ids(orig_runs))
-    _load_posts(ro, subs, (s.id for s in subs.values() if isinstance(s, Decision)))
-    root = _drive_root(ro.state(subs, seq_n), drive_id)
-    open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open and not isinstance(s, Approval | PastQueue)]
-    pids = [*(f"page-{d.id}" for d in open_decs), *(p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p)]
+    subs.update(ro.open_subjects())
+    root = _load_drive_root(ro, subs, drive_id)
+    open_decs = [s for s in subs.values() if isinstance(s, Decision) and s.open]
+    open_cards = [d for d in open_decs if not isinstance(d, Approval | PastQueue)]
+    if card_changes := [
+        cid
+        for d in open_cards
+        for b in d.doc.get("blocks") or ()
+        if isinstance(b, Mapping) and b.get("kind") == "change" and isinstance(cid := b.get("change"), str) and cid not in subs
+    ]:
+        subs.update(ro.by_ids(card_changes))
+    _load_ask_chains(ro, subs, (s.ask for s in subs.values() if isinstance(s, Change)))
+    if run_abouts := [s.about for s in subs.values() if isinstance(s, Run) and s.about and s.about not in subs]:
+        subs.update(ro.by_ids(run_abouts))
+    _load_posts(ro, subs, (d.id for d in open_decs))
+    base_state = _LiteState(ro.order_subs(subs), seq_n)
+    posts = pages.posts_by(base_state)  # type: ignore[arg-type]
+    live_cards = sorted(
+        (d for d in open_cards if not pages.rejected(base_state, d, posts)),  # type: ignore[arg-type]
+        key=lambda d: (seq(d.id), d.id),
+    )
+    primary = _primary_decision_id(live_cards, posts)
+    eager_ids = {f"page-{primary}"} if primary else set()
+    deferred_pages = _existing_page_ids(ro, [f"page-{d.id}" for d in live_cards if f"page-{d.id}" not in eager_ids])
+    title_pids = [p for p in (f"page-{root.id}" if root else "", f"page-{root.lane}" if root and root.lane else "") if p]
+    pids = [*eager_ids, *(p for p in title_pids if p not in eager_ids)]
+    loaded_dec_pages: list[pages.Page] = []
     if pids:
         loaded_p = ro.by_ids(pids)
         subs.update(loaded_p)
-        _load_posts(ro, subs, (x for p in loaded_p.values() if isinstance(p, pages.Page) for x in (p.id, p.about)))
-    ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
+        loaded_dec_pages = [p for pid, p in loaded_p.items() if pid in eager_ids and isinstance(p, pages.Page)]
+        if loaded_dec_pages:
+            _load_page_deps(ro, subs, loaded_dec_pages)
+    ref_payload = [*(d.doc for d in live_cards), *((p.blocks, p.head) for p in loaded_dec_pages)]
     _load_ref_pages(ro, subs, ref_payload)
     archived = _load_archived_refs(ro, subs, ref_payload)
     q_recs = _load_questions(ro, subs)
-    hist = _load_page(ro, seq_n, after=after) if include_history else {"history": [], "more": None}
+    answered_apps = ro.answered_approvals()
+    subs.update(answered_apps)
+    past_decs = ro.past_decisions(PAGE)
+    if orig_runs := [d.run for d in (*past_decs, *answered_apps.values()) if isinstance(d, Decision) and d.run and d.run not in subs]:
+        subs.update(ro.read_runs(orig_runs))
+    spend_info = _spend_today_ro(ro, subs, at, zone)
+    counts = ro.task_counts()
+    progress = ro.drive_progress()
+    if include_history:
+        hist = _load_page(ro, seq_n, after=after)
+    else:
+        has_hist = seq_n > 0 and bool(ro.page(MOMENTS, 0, seq_n + 1, 1))
+        hist = {"history": [], "more": seq_n + 1 if has_hist else None}
     detail = drive_detail(
         drive_id,
-        ro.state(subs, seq_n),
+        _LiteState(ro.order_subs(subs), seq_n),  # type: ignore[arg-type]
         at,
         hist,
         inert=inert,
         archived=archived,
         has_finished_runs=ro.has_finished_runs(),
         question_receipts=q_recs,
+        deferred_pages=deferred_pages,
+        counts=counts,
+        spend_info=spend_info,
+        progress=progress,
+        past_decs=past_decs,
     )
     return detail, hist
 
@@ -1032,13 +1227,10 @@ def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] 
 
 
 def _load_drive_spend(ro: Log, at: float) -> dict[str, Any]:
-    with ro.snapshot() as seq_n:
-        subs = ro.by_ids((spend.BUDGET,))
-        plan = subs.get(spend.BUDGET)
+    with ro.snapshot():
+        plan = ro.by_ids((spend.BUDGET,)).get(spend.BUDGET)
         zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
-        subs.update(ro.open_subjects(("Run",)))
-        subs.update(ro.runs_finished(*spend.bounds(at, zone)))
-        return _spend_today(ro.state(subs, seq_n), at) | {"all_time_usd": ro.spend_total()}
+        return _spend_today_ro(ro, ro.open_subjects(("Run",)), at, zone) | {"all_time_usd": ro.spend_total()}
 
 
 def _load_live_page(
@@ -1075,7 +1267,7 @@ def _load_lane_approval(
         ch = subs.get(app.change)
         if not isinstance(ch, Change) or not ch.open or ch.status != "open" or ch.lane != lane_id or not ch.head or ch.approval != approval_id or approval_id != f"{ch.id}@{ch.head[:7]}":
             return None
-        subs.update(ro.by_kind("Ask"))
+        _load_ask_chains(ro, subs, (ch.ask,))
         _load_posts(ro, subs, (approval_id,))
         detail = _change_detail(ch, app)
         _load_ref_pages(ro, subs, detail)
@@ -1093,7 +1285,7 @@ def _load_lane_approval(
             "head": ch.head,
             "checks": ch.verdict or "pending",
             "approval": approval_id,
-            "actions": ["approve"] if _approval_eligible(st, ch, app, writable=writable) else [],
+            "actions": ["approve", "hold"] if _approval_eligible(st, ch, app, writable=writable) else [],
             "change_detail": detail,
             "links": _scoped_links(st, posts, detail, archived=archived, drive_id=drive_id),
         }
@@ -1110,20 +1302,41 @@ def _render_citation_html(target: str, arch: str, sub: Ruling | Record) -> bytes
     return doc.encode("utf-8")
 
 
-def _render_page_html(pg: pages.Page) -> bytes:
-    esc = lambda v: html.escape(SECRET.sub(r"\1…", REF.sub(r"\2", str(v))), quote=True)
-    head = pg.head or {}
-    parts = [f"<h1>{esc(pg.title or pg.id)}</h1>"]
-    if isinstance(s := head.get("summary"), str) and s.strip():
-        parts.append(f"<p>{esc(s.strip())}</p>")
-    for b in pg.blocks:
-        if isinstance(b, Mapping):
-            if isinstance(t := b.get("title"), str) and t.strip():
-                parts.append(f"<h2>{esc(t.strip())}</h2>")
-            if isinstance(tx := b.get("text"), str) and tx.strip():
-                parts.append(f"<p>{esc(tx.strip())}</p>")
-    doc = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(pg.title or pg.id)}</title></head><body><main>{"".join(parts)}</main></body></html>'
-    return doc.encode("utf-8")
+def _board_file(name: str) -> Path | None:
+    root = BOARD.resolve()
+    file = (root / name).resolve()
+    return file if file.parent == root and file.is_file() else None
+
+
+def _safe_embed_json(raw_json: bytes) -> str:
+    return (
+        raw_json.decode("utf-8")
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _render_page_shell(raw_json: bytes) -> tuple[bytes, dict[str, str]] | None:
+    if (index_file := _board_file("index.html")) is None or _board_file("app.js") is None:
+        return None
+    doc = index_file.read_text("utf-8")
+    if not all(tok in doc for tok in (_SHELL_TOKEN, _SHELL_SCRIPT, _SHELL_STYLE, "</body>")):
+        return None
+    nonce = secrets.token_urlsafe(18)
+    title = html.escape(REF.sub(r"\2", str(json.loads(raw_json).get("title") or "")), quote=True)
+    doc = doc.replace(_SHELL_TOKEN, "", 1).replace(_SHELL_STYLE, '<link rel="stylesheet" href="/styles.css" />', 1)
+    doc = doc.replace(_SHELL_SCRIPT, f'<script type="module" src="/app.js" nonce="{nonce}" fetchpriority="high"></script>', 1)
+    if title and _SHELL_TITLE in doc:
+        doc = doc.replace(_SHELL_TITLE, f"<title>{title}</title>", 1)
+    doc = doc.replace("</body>", f'    <script type="application/json" id="ccu-page">{_safe_embed_json(raw_json)}</script>\n  </body>', 1)
+    csp = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    )
+    return doc.encode("utf-8"), {"Content-Security-Policy": csp, "Referrer-Policy": "no-referrer", **NOSNIFF}
 
 
 def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -> dict[str, Any]:
@@ -1132,7 +1345,8 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
     subs.update(ro.by_kind("Lane"))
     subs.update(ro.open_subjects(("Ask", "Run")))
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
-    _walk_refs(ro, subs)
+    walked, seen_sources = set[str](), {s.source for s in subs.values() if isinstance(s, Ask)}
+    _walk_refs(ro, subs, seen=walked)
     rows: dict[str | int, dict[str, Any]] = {}
     for _ in range(SCAN):
         if len(rows) >= PAGE or not (chunk := ro.page(MOMENTS, after, cursor, PAGE)):
@@ -1141,26 +1355,36 @@ def _load_page(ro: Log, seq_n: int, after: int = 0, before: int | None = None) -
         ids, sources, nums = list[str](), list[str](), list[tuple[str, int]]()
         for e in chunk:
             cid = change_id(e.subject)
-            ids.extend((e.subject, cid))
-            if isinstance(r := e.data.get("run"), str):
-                ids.append(r)
             if e.kind == "owner.said":
-                sources.append(e.subject)
-            elif e.kind == "github" and len(ns := e.data.get("numbers") or ()) == 1:
+                if e.subject not in seen_sources:
+                    sources.append(e.subject)
+                    seen_sources.add(e.subject)
+            else:
+                if e.subject not in subs:
+                    ids.append(e.subject)
+                if cid not in subs:
+                    ids.append(cid)
+            if isinstance(r := e.data.get("run"), str) and r not in subs:
+                ids.append(r)
+            if e.kind == "github" and len(ns := e.data.get("numbers") or ()) == 1:
                 nums.append((cid, ns[0]))
             elif e.kind == "change.reported" and PR_ID.fullmatch(cid):
                 repo, _, num = cid.partition("#")
                 nums.append((repo, int(num)))
-        subs.update(ro.by_ids(ids))
+        if ids:
+            subs.update(ro.by_ids(ids))
         if sources:
             subs.update(ro.by_field("source", sources, ("Ask",)))
         if nums:
             subs.update(ro.changes_by_num(nums))
-        _walk_refs(ro, subs)
-        state = ro.state(subs, seq_n)
-        names = lane_names(state)
+        _walk_refs(ro, subs, seen=walked)
+        state = _LiteState(ro.order_subs(subs), seq_n)
+        names = lane_names(state)  # type: ignore[arg-type]
+        by_source: dict[str, Ask] = {}
+        for a in state.of(Ask):
+            by_source.setdefault(a.source, a)
         for e in reversed(chunk):
-            if m := moment(e, state, names):
+            if m := moment(e, state, names, by_source=by_source):  # type: ignore[arg-type]
                 rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
         if not full:
             break
@@ -1195,6 +1419,7 @@ class Web:
         self.token = webhook.secret(self._db_path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
+        self.notify_streams: set[asyncio.Event] = set()
         self.timer: asyncio.TimerHandle | None = None
         self._writer_loop: asyncio.AbstractEventLoop | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1274,11 +1499,21 @@ class Web:
                 return "owner.said", f"{WEB}{id}", {"text": value} | ({"about": about} if about else {})
         raise WebError(f"not a control the dashboard draws: {action}")
 
-    def _record(self, said: list[dict[str, Any]], drive: str) -> None:
+    def _record(self, said: list[dict[str, Any]], drive: str, seq_n: int = 0, notify_dirty: bool = True) -> None:
+        any_wake = False
         for woke, p in self.streams.items():
-            if said and self.drives[woke] == drive:
+            if self.drives[woke] != drive:
+                continue
+            if said:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
-        if self.streams and self.timer is None:
+            if woke in self.notify_streams:
+                if (notify_dirty or said) and seq_n > p.get("sent_seq", 0):
+                    p["dirty"] = True
+                    p["seq"] = max(p.get("seq", 0), seq_n)
+                    any_wake = True
+            else:
+                any_wake = True
+        if any_wake and self.streams and self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
 
     def _wake_tx(self, drive: str) -> None:
@@ -1296,10 +1531,15 @@ class Web:
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         said = [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
-        if (loop := self._loop) is not None and loop.is_running():
-            loop.call_soon_threadsafe(self._record, said, drive)
+        if event.kind == "run.alive":
+            b_run, a_run = before.subjects.get(event.subject), after.subjects.get(event.subject)
+            notify_dirty = isinstance(b_run, Run) and isinstance(a_run, Run) and a_run.read > b_run.read
         else:
-            self._record(said, drive)
+            notify_dirty = event.kind != "reacted"
+        if (loop := self._loop) is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._record, said, drive, event.seq, notify_dirty)
+        else:
+            self._record(said, drive, event.seq, notify_dirty)
 
     async def _wait_transcript(
         self, drive: str, subject: str, after: int, follow_turn: bool
@@ -1425,12 +1665,28 @@ class Web:
         if not self.streams:
             return
         now = self.daemon.now()
+        full_drives = {self.drives[w] for w in self.streams if w not in self.notify_streams}
         views: dict[str, tuple[dict[str, Any], dict[str, Any], int]] = {}
-        with self._ro_drives() as ro_store:
-            for d in set(self.drives.values()):
-                v = _load_drive_detail(ro_store.of(d), d, now, inert=ro_store.inert(d), include_history=False)
-                views[d] = (v, fingerprints(v), v["position"])
+        if full_drives:
+            with self._ro_drives() as ro_store:
+                for d in full_drives:
+                    v = _load_drive_detail(ro_store.of(d), d, now, inert=ro_store.inert(d), include_history=False)
+                    views[d] = (v, fingerprints(v), v["position"])
         for woke, p in self.streams.items():
+            if woke in self.notify_streams:
+                said = p.get("moments", [])
+                if not p.get("dirty") and not said:
+                    continue
+                seq_out = p.get("seq", p.get("sent_seq", 0))
+                if seq_out <= p.get("sent_seq", 0) and not said:
+                    p["dirty"] = False
+                    continue
+                p["dirty"] = False
+                p["sent_seq"] = max(p.get("sent_seq", 0), seq_out)
+                p["seq"] = seq_out
+                p["moments"] = said
+                woke.set()
+                continue
             sent, (view, shown, seq_n) = self.digests[woke], views[self.drives[woke]]
             said = p.get("moments", [])
             if shown == sent[1] and not said:
@@ -1531,7 +1787,7 @@ class Web:
         except json.JSONDecodeError:
             return None
 
-    def drives_api(self, path: str, qs: Mapping[str, list[str]], accept: str = "") -> bytes:
+    def drives_api(self, path: str, qs: Mapping[str, list[str]], accept: str = "", defer_hdr: str = "") -> bytes:
         if path == "/api/drives":
             if not all(d.ready for d in self.daemon.daemons.values()):
                 return _json(503, {"error": STARTING})
@@ -1565,6 +1821,20 @@ class Web:
             if found is None or not isinstance(found[1], Ruling | Record):
                 return _json(404, {"error": "not_found"})
             return response(200, _render_citation_html(target, found[0], found[1]), "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
+        if len(parts) == 3 and parts[1] == "pages":
+            drive_id, page_id = unquote(parts[0]), unquote(parts[2])
+            if any(not v or "/" in v or "\x00" in v for v in (drive_id, page_id)) or not PAGE_REF_RE.fullmatch(page_id):
+                return _json(404, {"error": "not_found"})
+            with self._ro_drives() as ro_store:
+                _, err = self._ready_drive(drive_id, ro_store)
+                if err:
+                    return err
+                loaded = _load_page_content(ro_store.of(drive_id), drive_id, page_id)
+            if loaded is None:
+                return _json(404, {"error": "not_found"})
+            page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(page_id, safe='')}/{loaded[1]}"
+            out = json.loads(loaded[0]) | {"page_url": f"/api/pages/{page_id}", "page_content_url": page_content_url}
+            return _json(200, out, accept=accept)
         if len(parts) == 4 and parts[1] == "pages":
             drive_id, page_id, sha = unquote(parts[0]), unquote(parts[2]), parts[3]
             if any(not v or "/" in v or "\x00" in v for v in (drive_id, page_id)) or not SHA256_RE.fullmatch(sha):
@@ -1602,7 +1872,8 @@ class Web:
             elif sub == "spend":
                 out = _load_drive_spend(ro, self.daemon.now())
             else:
-                out = _load_drive_detail(ro, drive_id, self.daemon.now(), inert=ro_store.inert(drive_id))
+                defer_history = any(t.strip().lower() == "history" for t in defer_hdr.split(","))
+                out = _load_drive_detail(ro, drive_id, self.daemon.now(), inert=ro_store.inert(drive_id), include_history=not defer_history)
         return _json(200, out, accept=accept, redact=True)
 
     def page_html_api(self, path: str, qdrive: str | None, accept: str = "", *, as_json: bool = False) -> bytes:
@@ -1622,13 +1893,17 @@ class Web:
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
                     return _json(503, {"error": STARTING})
-            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=as_json)) is None:
+            if (loaded := _load_live_page(ro_store.of(drive_id), page_id, with_refs=True)) is None:
+                return _json(404, {"error": "not_found"})
+            pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
+            if pg_bytes is None:
                 return _json(404, {"error": "not_found"})
             if as_json:
-                pg_bytes = _page_content_bytes(loaded[1], loaded[0], loaded[2], archived=loaded[3], drive_id=drive_id, standalone=True)
-                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF) if pg_bytes else _json(404, {"error": "not_found"})
-            body = _render_page_html(loaded[0])
-        return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
+                return response(200, pg_bytes[0], "application/json", accept, cache="no-store", headers=NOSNIFF)
+            if (shell := _render_page_shell(pg_bytes[0])) is None:
+                return _json(404, {"error": "not_found"})
+            body, hdrs = shell
+        return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=hdrs)
 
     def _resolve_remote_worker(
         self, node: str | None, body: Mapping[str, Any], qdrive: str | None
@@ -1756,12 +2031,21 @@ class Web:
             elif err:
                 reply = err
             elif method == "GET" and (path == "/api/drives" or path.startswith("/api/drives/")):
-                reply = self.drives_api(path, qs, headers.get("accept-encoding", ""))
+                reply = self.drives_api(path, qs, headers.get("accept-encoding", ""), headers.get("x-ccu-defer", ""))
             elif method == "GET" and path.startswith("/api/pages/"):
                 reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""), as_json=qs.get("format") == ["json"])
             elif method == "GET" and path == "/stream":
                 assert qdrive is not None
-                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), qdrive)
+                raw_mode, raw_since = qs.get("mode", [""])[0], qs.get("since", [""])[0]
+                if raw_mode not in ("", "notify"):
+                    reply = _json(400, {"error": "invalid_mode"})
+                elif raw_since and not (raw_since.isascii() and raw_since.isdigit()):
+                    reply = _json(400, {"error": "invalid_since"})
+                else:
+                    raw_last = headers.get("last-event-id") or ""
+                    after_n = int(raw_last) if raw_last.isascii() and raw_last.isdigit() else 0
+                    since_n = int(raw_since) if raw_since else None
+                    return await self.stream(reader, writer, after_n, qdrive, notify=raw_mode == "notify", since=since_n)
             elif method == "GET" and path == "/history":
                 assert qdrive is not None
                 reply = response(200, json.dumps(self.page(before=int(b) if (b := qs.get("before", [""])[0]) else None, drive=qdrive)).encode())
@@ -1847,8 +2131,8 @@ class Web:
             return None, None, (400, _json(400, {"error": f"unexpected fields: {', '.join(extra)}" if isinstance(body, dict) else "invalid body"}))
         if bad := next((k for k in fields if not (isinstance(v := body.get(k), str) and v.strip())), None):
             return None, None, (400, _json(400, {"error": f"{bad} is required"}))
-        if drive_id is not None and body["action"] != "approve":
-            return None, None, (400, _json(400, {"error": "action must be approve"}))
+        if drive_id is not None and body["action"] not in APPROVAL_ACTIONS:
+            return None, None, (400, _json(400, {"error": "action must be approve or hold"}))
         dr = body["drive"] if drive_id is None else drive_id
         dm, err = self._dm(dr)
         if err or dm is None:
@@ -1886,22 +2170,23 @@ class Web:
         body, dm, fail = self._parse_write_api(raw, allowed, APPROVE_FIELDS, drive_id)
         if fail is not None or body is None or dm is None:
             return fail or (400, _json(400, {"error": "invalid body"}))
-        head, req_id = body["head"], body["request_id"]
+        action, head, req_id = body["action"], body["head"], body["request_id"]
+        want, flag = APPROVAL_ACTIONS[action], "approved" if action == "approve" else "held"
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
             cur = dm.state.subjects.get(approval_id)
-            ok = (sub_p, dp.get("answer"), dp.get("head"), dp.get("lane")) == (approval_id, APPROVE, head, lane_id) and isinstance(cur, Approval) and cur.answer_seq == seq_p and cur.answer == APPROVE
-            return (200, _json(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur))) if ok else (409, _json(409, {"error": "request_id already used for a different approval"}))
+            ok = (sub_p, dp.get("answer"), dp.get("head"), dp.get("lane")) == (approval_id, want, head, lane_id) and isinstance(cur, Approval) and cur.answer_seq == seq_p and cur.answer == want
+            return (200, _json(200, {flag: True, "action": action, "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur))) if ok else (409, _json(409, {"error": "request_id already used for a different approval"}))
         app, ln = dm.state.subjects.get(approval_id), dm.state.subjects.get(lane_id)
         ch = dm.state.subjects.get(app.change) if isinstance(app, Approval) else None
         if not isinstance(app, Approval) or not isinstance(ln, Lane) or not isinstance(ch, Change) or ch.lane != lane_id or not _in_drive_asks(dm.state, ch.ask) or not ch.open or ch.status != "open" or pages.rejected(dm.state, app):
             return 404, _json(404, {"error": "not_found"})
         if not app.open or ch.head != head or not _approval_eligible(dm.state, ch, app, writable=True):
             return 409, _json(409, {"error": STALE})
-        committed = dm.submit("decision.answered", approval_id, {"answer": APPROVE, "source": "web", "head": head, "request_id": req_id, "lane": lane_id})[approval_id]
-        if committed.answer != APPROVE or committed.answer_seq is None:
+        committed = dm.submit("decision.answered", approval_id, {"answer": want, "source": "web", "head": head, "request_id": req_id, "lane": lane_id})[approval_id]
+        if committed.answer != want or committed.answer_seq is None:
             return 409, _json(409, {"error": STALE})
-        return 200, _json(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
+        return 200, _json(200, {flag: True, "action": action, "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
 
     async def act(self, body: Mapping[str, Any], allowed: bool, daemon: Daemon) -> tuple[int, bytes]:
         dm = daemon
@@ -2028,43 +2313,70 @@ class Web:
             return out(409, {"error": STALE})
         return out(200, {"seq": state.seq})
 
-    async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, drive: str) -> None:
-        woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
-        now = self.daemon.now()
-        with self._ro_drives() as ro_store:
-            ro, inert = ro_store.of(drive), ro_store.inert(drive)
-            with ro.snapshot() as seq_n:
-                view, hist = _load_drive_detail_at(ro, seq_n, drive, now, inert=inert, after=after, include_history=True)
-        shown = fingerprints(view)
-        payload = SECRET.sub(r"\1…", json.dumps({"view": view, **hist}, default=sorted))
-        digests, raw = [shown, shown], f"id: {seq_n}\ndata: {payload}\n\n".encode()
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
-            + gz.compress(raw)
-            + gz.flush(zlib.Z_SYNC_FLUSH)
-        )
-        self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, drive
+    async def stream(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        after: int,
+        drive: str,
+        *,
+        notify: bool = False,
+        since: int | None = None,
+    ) -> None:
+        woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(1, wbits=31)
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())
+        self.streams[woke], self.drives[woke] = pending, drive
+        if notify:
+            self.notify_streams.add(woke)
         try:
+            now = self.daemon.now()
+            with self._ro_drives() as ro_store:
+                ro, inert = ro_store.of(drive), ro_store.inert(drive)
+                with ro.snapshot() as seq_n:
+                    if notify:
+                        pending["sent_seq"] = seq_n
+                        baseline = max(after, since or 0)
+                        changed = (since is not None or after > 0) and seq_n > baseline
+                        payload = json.dumps({"seq": seq_n, "changed": changed})
+                    else:
+                        view, hist = _load_drive_detail_at(ro, seq_n, drive, now, inert=inert, after=after, include_history=True)
+                        shown = fingerprints(view)
+                        self.digests[woke] = [shown, shown]
+                        payload = _redact(json.dumps({"view": view, **hist}, default=sorted))
+            raw = f"id: {seq_n}\ndata: {payload}\n\n".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
+                + gz.compress(raw)
+                + gz.flush(zlib.Z_SYNC_FLUSH)
+            )
             await writer.drain()
             while True:
                 await woke.wait()
                 if eof.done():
                     return
                 woke.clear()
-                raw = f"id: {pending['seq']}\ndata: {SECRET.sub(r'\1…', json.dumps(pending, default=sorted))}\n\n".encode()
-                pending.clear()
-                digests[0] = digests[1]
+                if notify:
+                    seq_out = pending.get("seq", seq_n)
+                    sent_seq = pending.get("sent_seq", seq_out)
+                    frame = {"seq": seq_out, "changed": True} | ({"moments": m} if (m := pending.get("moments")) else {})
+                    pending.clear()
+                    pending["sent_seq"] = sent_seq
+                    raw = f"id: {seq_out}\ndata: {_redact(json.dumps(frame, default=sorted))}\n\n".encode()
+                else:
+                    raw = f"id: {pending['seq']}\ndata: {_redact(json.dumps(pending, default=sorted))}\n\n".encode()
+                    pending.clear()
+                    self.digests[woke][0] = self.digests[woke][1]
                 writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
                 await writer.drain()
         finally:
             eof.cancel()
             if eof.done() and not eof.cancelled():
                 eof.exception()
+            self.notify_streams.discard(woke)
             for d in (self.streams, self.digests, self.drives):
-                d.pop(woke)
+                d.pop(woke, None)
 
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
@@ -2084,9 +2396,7 @@ def served_board(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
     if (spec := BOARD_ASSETS.get(path)) is None:
         return 404, _json(404, {"error": "not_found"})
     name, ctype = spec
-    root = BOARD.resolve()
-    file = (root / name).resolve()
-    if file.parent != root or not file.is_file():
+    if (file := _board_file(name)) is None:
         return 404, _json(404, {"error": "not_found"})
     raw = file.read_bytes()
     is_html = name == "index.html"

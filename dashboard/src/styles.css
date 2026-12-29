@@ -38,6 +38,21 @@ body {
   background: transparent;
 }
 
+cc-page {
+  --cc-bg: var(--background);
+  --cc-paper: var(--card);
+  --cc-panel: var(--muted);
+  --cc-ink: var(--foreground);
+  --cc-ink-2: var(--foreground);
+  --cc-muted: var(--muted-foreground);
+  --cc-line: var(--border);
+  --cc-warn-soft: var(--warn-bg);
+  --cc-warn: var(--warn-fg);
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
 [hidden] {
   display: none !important;
 }

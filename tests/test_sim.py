@@ -418,11 +418,11 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
             assert len(q["approvals"]) == 1 and q["approvals"][0]["id"] == "acme/queue#412"
             app_id = q["approvals"][0]["approval"]
             app_res = await client.get(f"/api/drives/ask-1/lanes/lane-queue/approval?id={quote(app_id, safe='')}")
-            assert app_res.status_code == 200 and app_res.json()["actions"] == ["approve"]
+            assert app_res.status_code == 200 and app_res.json()["actions"] == ["approve", "hold"]
 
             for pid in (f"page-{inc_dec_id}", "page-dec-36"):
                 pg_res = await client.get(f"/api/pages/{pid}")
-                assert pg_res.status_code == 200 and "<h1>" in pg_res.text
+                assert pg_res.status_code == 200 and '<script type="application/json" id="ccu-page">' in pg_res.text
         assert list(prod_home.iterdir()) == []
     finally:
         t1.cancel()
@@ -535,10 +535,10 @@ async def test_live_shot_captures_scoped_drive_dashboard_with_visuals_and_links(
         "name": "handover",
         "title": "Dual-write during handover",
         "nodes": [
-            {"id": "api", "kind": "service", "name": "API"},
-            {"id": "new", "kind": "store", "name": "New store"},
+            {"id": "api", "kind": "service", "name": "API", "role": "Handles writes"},
+            {"id": "new", "kind": "store", "name": "New store", "role": "Stores claims", "medium": "disk"},
         ],
-        "edges": [{"from": "api", "to": "new", "label": "writes"}],
+        "edges": [{"from": "api", "to": "new", "kind": "sync", "label": "writes"}],
     }
     doc = {
         "title": "Move claims writes to the new store?",
@@ -568,7 +568,5 @@ async def test_live_shot_captures_scoped_drive_dashboard_with_visuals_and_links(
     m = picture.DRAWN.search(dom)
     assert m is not None and picture.SIZE.fullmatch(m[1]) is not None
     assert "Move claims writes to the new store?" in dom
-    assert "Shadow writes passed parity." in dom
-    assert "pb-arch" in dom and "Write path" in dom
+    assert "<cc-page" in dom and 'data-cc-page="dashboard"' in dom
     assert "Dual-write" in dom and "Cut over" in dom
-    assert 'href="https://example.com/runbook"' in dom

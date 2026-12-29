@@ -1,12 +1,15 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
-import { Blocks, normalizeVisualBlock, RichText, type LinkMap, type PageBlock } from "./blocks";
+import {
+  Blocks, normalizeVisualBlock, RichText, toCcPageDoc,
+  type DecisionGlance, type LinkedPageData, type LinkMap, type PageBlock,
+} from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
 import { TrialFrame, type TrialBlock } from "./trial";
 import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, revealElement } from "./types";
 
+export { type DecisionGlance, type LinkedPageData };
 export interface DecisionOption { id: string; label: string }
-export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null }
 export interface DecisionItem {
   id: string; title?: string | null; revision?: string | null; since?: number | null;
   blocking?: number | null; blockers?: readonly BlockerInput[] | null;
@@ -96,7 +99,7 @@ export const canUndoRetained = (r: { answer_seq?: number | null; undo_until?: nu
 export const normalizeOptions = (raw: unknown): DecisionOption[] =>
   Array.isArray(raw) ? raw.filter((o): o is DecisionOption => isRecord(o) && typeof o.id === "string" && Boolean(o.id) && typeof o.label === "string" && Boolean(o.label)).map((o) => ({ id: o.id, label: o.label })) : [];
 const blockKey = (b: PageBlock) => JSON.stringify([b.kind, nonEmptyText(b.text), nonEmptyText(b.happened), nonEmptyText(b.matters), b.beats]);
-const sameList = (a: readonly string[], b: readonly string[]) => a.length > 0 && a.length === b.length && a.every((v, i) => v === b[i]);
+const sameSeq = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 function storyTexts(b: PageBlock | null | undefined): string[] {
   if (!b || b.kind !== "story") return [];
@@ -112,35 +115,38 @@ function defaultFoldTitle(b: PageBlock): string {
   return FOLD_TITLES[k] ?? (k.startsWith("code:") ? "Supporting code" : b.kind.replace(/_/g, " "));
 }
 
-function tableFirstCol(b: PageBlock): string[] {
-  if (b.kind !== "table" || !Array.isArray(b.rows)) return [];
-  return b.rows.flatMap((row: unknown) => {
-    const cells = Array.isArray(row) ? row : row && typeof row === "object" && Array.isArray((row as { cells?: unknown[] }).cells) ? (row as { cells: unknown[] }).cells : null;
+function tableData(b: PageBlock | null | undefined): { cols: string[]; rows: string[][] } | null {
+  if (!b || typeof b !== "object" || b.kind !== "table" || !Array.isArray(b.rows)) return null;
+  const cols = Array.isArray(b.columns) ? b.columns.map((c: unknown) => normText(typeof c === "string" ? c : String(c ?? ""))) : [];
+  const rows = b.rows.flatMap((row: unknown) => {
+    const cells = Array.isArray(row) ? row : isRecord(row) && Array.isArray(row.cells) ? row.cells : null;
     if (!cells?.length) return [];
-    const first = cells[0];
-    const txt = first && typeof first === "object" && !Array.isArray(first) ? (first as { text?: unknown }).text : first;
-    const n = normText(typeof txt === "string" ? txt : String(txt ?? ""));
-    return n ? [n] : [];
+    const mapped = cells.map((cell: unknown) => {
+      const txt = isRecord(cell) ? cell.text : cell;
+      return normText(typeof txt === "string" ? txt : String(txt ?? ""));
+    });
+    return mapped.some(Boolean) ? [mapped] : [];
   });
+  return rows.length ? { cols, rows } : null;
 }
 
 function pageCoversCardTable(pageBlocks: readonly PageBlock[], cardTable: PageBlock): boolean {
-  const cardRows = tableFirstCol(cardTable);
-  const cardCols = Array.isArray(cardTable.columns) ? cardTable.columns.map((c: unknown) => normText(String(c ?? ""))) : [];
+  const card = tableData(cardTable);
+  if (!card) return false;
+  const cTitle = normText(cardTable.title), cIntro = normText(cardTable.text);
   return pageBlocks.some((b) => {
-    if (!b || typeof b !== "object") return false;
-    if (b.kind === "compare" || (b.kind === "visual" && b.visual === "compare")) return true;
-    if (b.kind !== "table") return false;
-    const pRows = tableFirstCol(b);
-    if (cardRows.length >= 2 && sameList(cardRows, pRows)) return true;
-    const pCols = Array.isArray(b.columns) ? b.columns.map((c: unknown) => normText(String(c ?? ""))) : [];
-    return sameList(cardCols, pCols) && sameList(cardRows, pRows);
+    const p = tableData(b);
+    if (!p || !sameSeq(card.cols, p.cols) || card.rows.length !== p.rows.length || !card.rows.every((r, i) => sameSeq(r, p.rows[i]))) return false;
+    return (!cTitle || cTitle === normText(b.title)) && (!cIntro || cIntro === normText(b.text));
   });
 }
 
+const normVisual = (b: PageBlock | null | undefined): PageBlock | null =>
+  !b || typeof b !== "object" ? null : normalizeVisualBlock(b);
+
 function visualSig(b: PageBlock | null | undefined): string | null {
-  if (!b || typeof b !== "object") return null;
-  const n = b.kind === "visual" ? normalizeVisualBlock(b) : b;
+  const n = normVisual(b);
+  if (!n) return null;
   const src = typeof n.source === "string" ? n.source.replace(/\s+/g, " ").trim() : "";
   if (n.kind === "diagram") return isRecord(n.arch) ? `arch:${JSON.stringify(n.arch)}` : `diagram:${n.format === "dot" ? "dot" : "mermaid"}:${src}`;
   if (n.kind === "chart") return `chart:${JSON.stringify(n.data ?? n.spec ?? "")}`;
@@ -149,7 +155,9 @@ function visualSig(b: PageBlock | null | undefined): string | null {
   return n.kind === "before_after" ? `ba:${JSON.stringify([n.before, n.after])}` : null;
 }
 
-function deriveDecisionView(decision: DecisionItem, keepOptions = false, answered = false) {
+const visualCaption = (b: PageBlock | null | undefined): string => nonEmptyText(normVisual(b)?.caption);
+
+export function deriveDecisionView(decision: DecisionItem, answered = false) {
   const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
   const page = Array.isArray(decision.page_blocks) ? decision.page_blocks : [];
   const hasPage = page.length > 0;
@@ -198,13 +206,13 @@ function deriveDecisionView(decision: DecisionItem, keepOptions = false, answere
         (!nonEmptyText(b.text) || normText(b.text) === statusNorm || normText(b.text) === normText(gNext)))
     ));
 
-  const tableIdx = card.findIndex((b) => b?.kind === "table" && Array.isArray(b.rows) && b.rows.length > 0);
-  const usedCardBlocks = new Set<PageBlock>(), usedCardTexts = new Set<string>();
-  const hasCardTable = tableIdx !== -1;
+  const tableIdx = card.findIndex((b) => tableData(b) !== null && (!hasPage || !pageCoversCardTable(page, b)));
+  const usedCardBlocks = new Set<PageBlock>(), usedCardTexts = new Set<string>(), keptTables: PageBlock[] = [];
   let comparisonTitle = "", comparisonBlocks: PageBlock[] = [];
-  if (hasCardTable && (!hasPage || !pageCoversCardTable(page, card[tableIdx]))) {
+  if (tableIdx !== -1) {
     const cardTable = card[tableIdx];
     usedCardBlocks.add(cardTable);
+    keptTables.push(cardTable);
     const before: PageBlock[] = [], after: PageBlock[] = [];
     const introNorm = normText(cardTable.text), seen = new Set(seenTexts);
     card.forEach((b, i) => {
@@ -221,15 +229,25 @@ function deriveDecisionView(decision: DecisionItem, keepOptions = false, answere
     comparisonTitle = nonEmptyText(cardTable.title) || "Compare options";
     comparisonBlocks = [...before, { ...cardTable, title: "", text: showIntro ? cardTable.text : "", fold: false }, ...after];
   }
+  const hasComparison = comparisonBlocks.length > 0;
 
   const detailsSource = hasPage ? "page_blocks" : card.length ? "card_blocks" : "";
   const pageVisualSigs = hasPage ? new Set(page.map(visualSig).filter((s): s is string => s !== null)) : null;
+  const cardVisualCaptions = hasPage ? new Map<string, string>() : null;
+  if (cardVisualCaptions) {
+    for (const b of card) {
+      const sig = visualSig(b), cap = sig ? visualCaption(b) : "";
+      if (sig && cap && !cardVisualCaptions.has(sig)) cardVisualCaptions.set(sig, cap);
+    }
+  }
   const representedTexts = hasPage ? new Set<string>([...seenTexts, ...usedCardTexts]) : null;
   if (representedTexts) {
     for (const b of page) {
       if (!b || typeof b !== "object") continue;
       storyTexts(b).forEach((t) => representedTexts.add(t));
       for (const f of [b.text, b.status, b.changed, b.next, b.caption, b.reason]) { const n = normText(f); if (n) representedTexts.add(n); }
+      const sig = visualSig(b), cap = sig && !visualCaption(b) ? cardVisualCaptions?.get(sig) : "";
+      if (cap) representedTexts.add(normText(cap));
     }
   }
   const cardExtras = hasPage
@@ -237,6 +255,11 @@ function deriveDecisionView(decision: DecisionItem, keepOptions = false, answere
       if (!b || typeof b !== "object" || usedCardBlocks.has(b) || isDupLead(b)) return false;
       const sig = visualSig(b);
       if (sig !== null) return !pageVisualSigs!.has(sig);
+      if (b.kind === "table") {
+        if (!tableData(b) || pageCoversCardTable([...page, ...keptTables], b)) return false;
+        keptTables.push(b);
+        return true;
+      }
       if (b.kind === "text" || b.kind === "callout" || b.kind === "risk") {
         const txt = nonEmptyText(b.text);
         if (!txt || isRedundant(txt, representedTexts!)) return false;
@@ -247,16 +270,18 @@ function deriveDecisionView(decision: DecisionItem, keepOptions = false, answere
     })
     : [];
   const filtered = (hasPage ? page : card).filter(
-    (b) => b && typeof b.kind === "string" && (keepOptions || b.kind !== "options") && !isDupLead(b) && !usedCardBlocks.has(b) && !(b.kind === "text" && isRedundant(b.text, usedCardTexts)),
+    (b) => b && typeof b.kind === "string" && b.kind !== "options" && !isDupLead(b) && !usedCardBlocks.has(b) && !(b.kind === "text" && isRedundant(b.text, usedCardTexts)),
   );
   const trialBlocks = filtered.filter((b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true);
   const tuck = hasPage && trialBlocks.length > 0;
   let detailBlocks = [
     ...cardExtras,
     ...filtered.filter((b) => !trialBlocks.includes(b)).map((b) => {
-      const k = b.kind === "visual" ? String(b.visual ?? "") : b.kind;
+      const sig = hasPage ? visualSig(b) : null, cap = sig && !visualCaption(b) ? cardVisualCaptions?.get(sig) : "";
+      const item = cap ? { ...b, caption: cap } : b;
+      const k = item.kind === "visual" ? String(item.visual ?? "") : item.kind;
       const foldable = k === "compare" || k === "table" || k === "links" || k === "code" || k.startsWith("code:");
-      return tuck && b.fold !== false && b.fold !== true && !nonEmptyText(b.group) && foldable ? { ...b, fold: true, title: defaultFoldTitle(b) } : b;
+      return tuck && item.fold !== false && item.fold !== true && !nonEmptyText(item.group) && foldable ? { ...item, fold: true, title: defaultFoldTitle(item) } : item;
     }),
   ];
   if (hasPage) {
@@ -276,22 +301,28 @@ function deriveDecisionView(decision: DecisionItem, keepOptions = false, answere
     }
   }
 
-  const optionsBlock = [...card, ...page].find((b) => b?.kind === "options") ?? null;
+  const optionsBlocks = [...card, ...page].filter((b) => b?.kind === "options");
   const recommended =
     (typeof decision.recommended === "string" && decision.recommended) ||
-    (nonEmptyText(optionsBlock?.recommended) ? optionsBlock!.recommended! : null);
-  const reason = nonEmptyText(decision.reason) || nonEmptyText(optionsBlock?.reason);
+    optionsBlocks.map((b) => nonEmptyText(b.recommended)).find(Boolean) || null;
+  const reason = nonEmptyText(decision.reason) || optionsBlocks.map((b) => nonEmptyText(b.reason)).find(Boolean) || "";
   const links = isRecord(decision.links) ? (decision.links as LinkMap) : null;
-  return { leadBlocks, glanceBlock, trialBlocks, comparisonTitle, comparisonBlocks, hasCardTable, detailsSource, detailBlocks, optionsBlock, recommended, reason, links };
+  return { leadBlocks, glanceBlock, trialBlocks, comparisonTitle, comparisonBlocks, hasComparison, detailsSource, detailBlocks, optionsBlocks, recommended, reason, links };
 }
 
-function getOptionNote(decision: DecisionItem, option: DecisionOption, optionsBlock: PageBlock | null, hideTable: boolean): string {
-  if (hideTable && Array.isArray(optionsBlock?.options)) {
-    const entry = optionsBlock.options.find((o) => o?.label === option.label);
-    return entry ? [nonEmptyText(entry.detail), nonEmptyText(entry.cost) ? `Cost: ${nonEmptyText(entry.cost)}` : ""].filter(Boolean).join("; ") : "";
+function getOptionNote(decision: DecisionItem, option: DecisionOption, optionsBlocks: readonly PageBlock[], hasComparison: boolean): string {
+  let hasOptions = false, optNote = "";
+  for (const b of optionsBlocks) {
+    if (!Array.isArray(b.options)) continue;
+    hasOptions = true;
+    const entry = b.options.find((o) => o?.label === option.label);
+    const note = entry ? [nonEmptyText(entry.detail), nonEmptyText(entry.cost) ? `Cost: ${nonEmptyText(entry.cost)}` : ""].filter(Boolean).join("; ") : "";
+    if (note) { optNote = note; break; }
   }
+  if (hasComparison && hasOptions) return optNote;
   const map = decision.consequences;
-  return map && typeof map === "object" && Object.prototype.hasOwnProperty.call(map, option.label) ? nonEmptyText(map[option.label]) : "";
+  const cons = map && typeof map === "object" && Object.prototype.hasOwnProperty.call(map, option.label) ? nonEmptyText(map[option.label]) : "";
+  return cons || optNote;
 }
 
 export const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
@@ -327,18 +358,21 @@ export function DecisionPanel({
     const keyChanged = receiptKey !== lastReceipt.current.key;
     const tokenBumped = receiptScrollToken > 0 && receiptScrollToken !== lastReceipt.current.token;
     lastReceipt.current = { key: receiptKey, token: receiptScrollToken };
-    if (keyChanged || tokenBumped) revealElement(receiptRef.current, { block: "nearest" });
+    if (keyChanged || tokenBumped) {
+      window.scrollTo(0, 0);
+      revealElement(receiptRef.current, { block: "nearest" });
+    }
   }, [receiptKey, receiptScrollToken, hasTitle]);
 
   const answered = Boolean(retainedAnswer);
-  const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision, false, answered) : null), [activeDecision, answered]);
+  const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision, answered) : null), [activeDecision, answered]);
   const slots = React.useMemo(() => {
     if (!view) return null;
     const changeCtx = { title: activeDecision?.title ?? null, recommended: view.recommended, reason: view.reason };
-    const run = (blocks: readonly PageBlock[]) =>
-      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} renderCustom={renderCustomTrial} /> : null;
-    const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
-    const trial = run(view.trialBlocks), comparison = run(view.comparisonBlocks), details = run(view.detailBlocks);
+    const run = (blocks: readonly PageBlock[], deferMount: boolean) =>
+      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} deferMount={deferMount} renderCustom={renderCustomTrial} /> : null;
+    const lead = run(view.leadBlocks, false), glance = view.glanceBlock ? run([view.glanceBlock], false) : null;
+    const trial = run(view.trialBlocks, false), comparison = run(view.comparisonBlocks, true), details = run(view.detailBlocks, true);
     return { lead, glance, trial, comparison, details };
   }, [view, activeDecision?.title]);
 
@@ -450,7 +484,7 @@ export function DecisionPanel({
                     {options.map((option, idx) => {
                       const isRec = view.recommended !== null && option.label === view.recommended;
                       const isPending = inFlight?.kind === "answer" && inFlight.payload.id === activeDecision.id && inFlight.payload.option_id === option.id && (!notice || notice.kind === "pending");
-                      const consequence = getOptionNote(activeDecision, option, view.optionsBlock, view.hasCardTable);
+                      const consequence = getOptionNote(activeDecision, option, view.optionsBlocks, view.hasComparison);
                       const cId = consequence ? `option-consequence-${idx}` : undefined;
                       return (
                         <div key={option.id} className="option-item flex flex-col gap-1" data-option-id={option.id} data-choice={option.label} data-recommended={isRec ? "true" : undefined}>
@@ -531,14 +565,6 @@ export function DecisionPanel({
   );
 }
 
-export interface LinkedPageData {
-  id: string;
-  title: string;
-  story: string | null;
-  glance: DecisionGlance | null;
-  page_blocks: readonly PageBlock[];
-  links: LinkMap | null;
-}
 export interface LinkedPageViewProps {
   driveId: string;
   driveName?: string | null;
@@ -567,26 +593,21 @@ export function LinkedPageView({
     </div>
   ) : null;
 
-  const view = React.useMemo(
-    () => (page ? deriveDecisionView({ id: page.id, title: page.title, story: page.story, glance: page.glance, page_blocks: page.page_blocks, links: page.links }, true) : null),
-    [page],
-  );
-  const slots = React.useMemo(() => {
-    if (!view || !page) return null;
-    const changeCtx = { title: page.title };
-    const run = (blocks: readonly PageBlock[]) =>
-      blocks.length ? <Blocks blocks={blocks} links={view.links} changeContext={changeCtx} renderCustom={renderCustomTrial} /> : null;
-    const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
-    const trial = run(view.trialBlocks), details = run(view.detailBlocks);
-    return { lead, glance, trial, details, hasContent: Boolean(lead || glance || trial || details) };
-  }, [view, page]);
+  const title = page ? nonEmptyText(page.title) || nonEmptyText(page.id) || "Page" : "";
+  const hasContent = React.useMemo(() => {
+    if (!page) return false;
+    const rawBlocks = Array.isArray(page.page_blocks) ? page.page_blocks : [];
+    if (rawBlocks.some((b) => b && typeof b === "object" && b.kind === "custom")) return true;
+    const doc = toCcPageDoc(page);
+    return Boolean(doc.summary || doc.glance || doc.blocks.length > 0);
+  }, [page]);
 
   return (
     <Card id="linked-page-content" className="decision-card linked-page-card min-w-0 gap-[0.55rem]! px-3 py-2.5! sm:gap-3! sm:px-5 sm:py-4! md:px-[1.375rem]" data-page-id={safeId || undefined} data-drive-id={driveId || undefined}>
       {backLink}
       {loading && !page ? (
         <p className="muted-state m-0 text-sm text-muted-foreground">Loading page…</p>
-      ) : !page || !slots ? (
+      ) : !page ? (
         <div className="empty-state flex flex-col items-start gap-2">
           <h2 className="state-title m-0 text-lg font-semibold">{errorStatus === 404 ? "Page not found" : "Could not load page"}</h2>
           <p className="muted-state m-0 text-sm text-muted-foreground">{error || (errorStatus === 404 ? "This page is not available in this drive." : `HTTP ${errorStatus || "unreachable"}`)}</p>
@@ -595,12 +616,14 @@ export function LinkedPageView({
         </div>
       ) : (
         <>
-          <h2 className={`${CLS.title} linked-page-title`}>{nonEmptyText(page.title) || page.id}</h2>
-          {slots.lead && <div className="decision-lead linked-page-lead flex min-w-0 flex-col gap-[0.3rem] sm:gap-[0.45rem]">{slots.lead}</div>}
-          {slots.glance && <div className="decision-glance min-w-0">{slots.glance}</div>}
-          {slots.trial && <div className="decision-trial flex min-w-0 flex-col gap-1.5">{slots.trial}</div>}
-          {slots.details && <div className="decision-blocks linked-page-blocks flex min-w-0 flex-col gap-3">{slots.details}</div>}
-          {!slots.hasContent && <p className="muted-state m-0 text-sm text-muted-foreground">No additional details on this page.</p>}
+          <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
+          {hasContent ? (
+            <div className="decision-blocks linked-page-blocks flex min-w-0 flex-col gap-3">
+              <Blocks story={page.story} glance={page.glance} blocks={page.page_blocks} links={page.links} deferMount={false} renderCustom={renderCustomTrial} />
+            </div>
+          ) : (
+            <p className="muted-state m-0 text-sm text-muted-foreground">No additional details on this page.</p>
+          )}
           {htmlLink}
         </>
       )}
