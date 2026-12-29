@@ -164,24 +164,9 @@ def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
         raise
 
 
-def ccu_daemon_registered() -> bool:
-    tdir = Path(e) if (e := os.environ.get("AGENT_CORE_TOOLS_DIR")) else Path.home() / ".local/state/agent-core/tools"
-    if (tdir / "ccu.sock").exists():
-        return True
-    if (p := tdir / "ccu.json").is_file() and (row := parse_json(p.read_bytes())).get("v") == 1:
-        if row.get("name") == "ccu" and isinstance(sock := row.get("socket"), str) and sock:
-            return True
-    return any(
-        (s.partition("=")[0].strip() if "=" in s and not s.startswith("=") else Path(s).name.removesuffix(".sock"))
-        == "ccu"
-        for part in os.environ.get("AGENT_CORE_TOOL_SOCKETS", "").split(",")
-        if (s := part.strip())
-    )
-
-
 def mcp_flags(profile: Mapping[str, Any], *, local: bool = True) -> tuple[bool, bool]:
     want = bool(profile.get("pi_mcp", (PROFILES.get("pi") or {}).get("mcp", True)))
-    ccu = want and local and not ccu_daemon_registered()
+    ccu = want and local
     return want and (ccu or bool(profile.get("mcp"))), ccu
 
 
