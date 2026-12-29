@@ -994,6 +994,8 @@ class _LiteState:
             }
         if kind == "run_of":
             return {r.id for r in self.of(Run) if r.about == key}
+        if kind == "live_run":
+            return {r.id for r in self.live(Run)}
         raise ValueError(f"unsupported lite link kind: {kind!r}")
 
 
@@ -1044,13 +1046,14 @@ def drive_detail(
         for r in running_runs
     ]
     running_tasks = {r.about for r in running_runs}
-    runs_by_task = pages.grouped(state.live(Run), lambda r: r.about)
+    live_runs = state.live(Run)
+    runs_by_task, occ = pages.grouped(live_runs, lambda r: r.about), hosts.occupancy(state, live_runs)
     work = [
         {
             "id": t.id,
             "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120),
             "status": "working" if t.id in running_tasks else "queued",
-            **({"wait_reason": wr} if t.id not in running_tasks and (wr := pages.wait_reason(state, t, runs_by_task.get(t.id, ()), at)) else {}),
+            **({"wait_reason": wr} if t.id not in running_tasks and (wr := pages.wait_reason(state, t, runs_by_task.get(t.id, ()), at, occ=occ)) else {}),
         }
         for t in open_tasks
     ]

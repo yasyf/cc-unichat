@@ -24,7 +24,7 @@ from . import context, doc, model, prcard, reduce
 from .changes import Approval, Change
 from .doc import CTRL, MANUAL, REF, clean_title, usable_title
 from .effects import HOME
-from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_ancestor, local, reachable, running, seq
+from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_ancestor, local, occupancy, reachable, running, seq
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Run, State, Subject, Task, Wait
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, unheard
@@ -280,7 +280,9 @@ def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str 
     return ("stopped", ask.stopped) if ask.stopped is not None else ("done", None)
 
 
-def wait_reason(state: State, task: Task, runs: Sequence[Run] = (), at: float = 0.0) -> str | None:
+def wait_reason(
+    state: State, task: Task, runs: Sequence[Run] = (), at: float = 0.0, *, occ: Mapping[str | None, list[tuple[str, Task | None]]] | None = None
+) -> str | None:
     if not task.open:
         return None
     if due := due_at(state, task, at):
@@ -288,7 +290,7 @@ def wait_reason(state: State, task: Task, runs: Sequence[Run] = (), at: float = 
     live = [r for r in runs if r.open]
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
     held = held_on(state, task.wait.until, at) or held
-    if others := slotless(state, task):
+    if others := slotless(state, task, occ=occ):
         held = f"Waiting for {'a job' if task.role == JOB else 'an agent'} slot, all {len(others)} in use"
     if not live and (blk := blocked_by(state, task)):
         parts = [f"{id} ({st})" if st not in ("running", "queued") else id for id, st in blk.items()]
@@ -296,11 +298,11 @@ def wait_reason(state: State, task: Task, runs: Sequence[Run] = (), at: float = 
     return held
 
 
-def slotless(state: State, task: Task) -> list[Run]:
+def slotless(state: State, task: Task, *, occ: Mapping[str | None, list[tuple[str, Task | None]]] | None = None) -> list[Run]:
     ids = task.wait.until if task.wait else ()
     if not ids or any(not isinstance(r := state.subjects.get(id), Run) or r.about == task.id for id in ids):
         return []
-    held = running(state, task)[0]
+    held = running(state, task, occ=occupancy(state, state.live(Run)) if occ is None else occ)[0]
     return [state[id] for id in held] if ids == set(held) else []
 
 
