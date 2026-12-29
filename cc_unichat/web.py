@@ -82,7 +82,7 @@ RAW_PATH = re.compile(
     r"|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\b|\$[A-Z_][A-Z0-9_]*"
 )
 SHA256_RE, PAGE_REF_RE = re.compile(r"[0-9a-f]{64}"), re.compile(r"page-[A-Za-z0-9._-]+")
-COALESCE = 2.0
+COALESCE = 0.25
 MOMENTS = (
     "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
     "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged'"
