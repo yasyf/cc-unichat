@@ -5359,14 +5359,6 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             ctx.close()
 
 
-def _wait_until(pred, msg: str, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not pred():
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"timed out waiting for {msg}")
-        time.sleep(0.01)
-
-
 class _ScopedLiveHarness:
     """Real scoped web.Web(Drives(...)) server serving shipped cc_unichat/dashboard/ assets."""
 
@@ -5583,7 +5575,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 h.reset_stats()
                 page.goto(f"{h.origin}/", wait_until="load")
                 page.locator(".decision-blocks", has_text="Detailed note 0").wait_for(state="visible", timeout=15000)
-                _wait_until(lambda: bool(h.channel.notify_streams), f"{label} initial notify stream")
+                _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} initial notify stream")
                 assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and f"page-{h.dec_ids[15]}" not in h.stats["pages"]
                 rail_txt = page.locator("#rail").inner_text()
                 assert "Run synthetic worker" in rail_txt and "working" in rail_txt and "done" in rail_txt, rail_txt
@@ -5617,7 +5609,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
 
                 connects_before = h.stats["stream_connects"]
                 assert h.drop_streams() >= 1
-                _wait_until(lambda: not h.channel.streams, f"{label} d15 sse disconnect")
+                _wait_until(lambda: not h.channel.streams, label=f"{label} d15 sse disconnect")
                 assert len(h.channel.streams) == 0
                 h.submit_da("run.alive", "run-dec-reconn", {"consumed": [999, ans15]})
                 assert len(h.channel.streams) == 0 and h.delivered_at_of(d15) is not None
@@ -5661,10 +5653,10 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
                 app2_seq = h.answer_seq_of(app2)
                 assert app2_seq is not None
-                _wait_until(lambda: bool(h.channel.streams), f"{label} approval2 stream open")
+                _wait_until(lambda: bool(h.channel.streams), label=f"{label} approval2 stream open")
                 connects_a = h.stats["stream_connects"]
                 assert h.drop_streams() >= 1
-                _wait_until(lambda: not h.channel.streams, f"{label} approval2 disconnect")
+                _wait_until(lambda: not h.channel.streams, label=f"{label} approval2 disconnect")
                 assert len(h.channel.streams) == 0
                 h.submit_da("run.alive", "run-app-reconn", {"consumed": [app2_seq]})
                 assert len(h.channel.streams) == 0 and h.delivered_at_of(app2) is not None
@@ -5742,7 +5734,7 @@ def _run_scoped_handler_timing(browser, screenshots_dir: Path | None) -> None:
                                 page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
                             };
                         }""")
-                        _wait_until(lambda: bool(h.channel.notify_streams), f"{label} #{idx + 1} notify stream")
+                        _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} #{idx + 1} notify stream")
                         assert not errs, errs
                         assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and set(h.stats["pages"]) == {f"page-{h.dec_ids[0]}"}
                         assert h.stats["detail"][0]["ms"] <= 100.0, (label, idx, h.stats["detail"])
