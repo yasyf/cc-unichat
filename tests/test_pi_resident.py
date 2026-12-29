@@ -2770,7 +2770,98 @@ with sync_playwright() as p:
             assert "1 waiting on you" in glance_open and "Choose rollout strategy" in glance_open, glance_open
             assert page.locator(".decision-trial-eyebrow").inner_text().strip().lower() == "try the options"
             frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
-            frame.locator("#sim-btn").click()
+            try_mark = "try-frame-1"
+            page.evaluate(
+                "(m) => { const el = document.querySelector('.decision-trial iframe.pb-custom-frame'); "
+                "if (!el) throw new Error('missing trial iframe'); "
+                "window.__tryFrame = { el, m, ccFrame: el.dataset.ccFrame ?? null }; }",
+                try_mark,
+            )
+
+            def read_try_state(hovers, probe_ready=True):
+                parent = page.evaluate(
+                    "() => { const o = window.__tryFrame, els = document.querySelectorAll('.decision-trial iframe.pb-custom-frame'), cur = els[0] ?? null; "
+                    "return { count: els.length, origConnected: Boolean(o?.el?.isConnected), "
+                    "sameIframeEl: Boolean(els.length === 1 && cur && o?.el === cur), "
+                    "origCcFrame: o?.ccFrame ?? null, curCcFrame: cur?.dataset.ccFrame ?? null, "
+                    "kitState: cur?.dataset.kitState ?? null, kitError: cur?.dataset.kitError ?? null }; }"
+                )
+                inner, inner_err = None, None
+                if parent["count"] == 1:
+                    try:
+                        inner = frame.locator(":root").evaluate(
+                            "(_el, m) => { const p = window.__tryProbe ?? null, btn = document.getElementById('sim-btn'), out = document.getElementById('sim-out'); "
+                            "return { sameDoc: Boolean(p && p.m === m), probe: p, hasBtn: Boolean(btn), "
+                            "onclickBoundNow: Boolean(btn && typeof btn.onclick === 'function'), "
+                            "simOut: out ? out.textContent : null, frameErrors: Array.isArray(window.pageErrors) ? [...window.pageErrors] : [] }; }",
+                            try_mark,
+                            timeout=3000,
+                        )
+                    except Exception as exc:
+                        inner_err = str(exc)
+                probe = (inner or {}).get("probe") or {}
+                same_el = bool(parent["origConnected"] and parent["sameIframeEl"])
+                same_frame = bool(same_el and (not probe_ready or (inner and inner.get("sameDoc"))))
+                return {
+                    "same_frame": same_frame, "hovers": hovers, "parent": parent, "inner": inner, "inner_err": inner_err,
+                    "trusted_moves": int(probe.get("trustedMoves", 0)), "trusted_clicks": int(probe.get("trustedClicks", 0)),
+                    "sim_out": (inner or {}).get("simOut"), "page_errors": list(page_errors),
+                }
+
+            def fail_try_exc(stage, hovers, exc, probe_ready=True):
+                diag = read_try_state(hovers, probe_ready=probe_ready)
+                kind_err = "input never arriving" if diag["same_frame"] else "frame replacement"
+                raise AssertionError(f"try-input {kind_err} during {stage}: {diag} (exc={exc})") from exc
+
+            sim_btn, probe_ready = frame.locator("#sim-btn"), False
+            try:
+                sim_btn.wait_for(state="visible", timeout=5000)
+                sim_btn.evaluate(
+                    "(btn, m) => { const p = { m, trustedMoves: 0, untrustedMoves: 0, trustedClicks: 0, untrustedClicks: 0, "
+                    "onclickBound: typeof btn.onclick === 'function', errors: [] }; window.__tryProbe = p; "
+                    "btn.addEventListener('pointermove', (e) => { p[e.isTrusted ? 'trustedMoves' : 'untrustedMoves'] += 1; }, true); "
+                    "btn.addEventListener('click', (e) => { p[e.isTrusted ? 'trustedClicks' : 'untrustedClicks'] += 1; }, true); "
+                    "window.addEventListener('error', (e) => p.errors.push(e.message || String(e.error))); }",
+                    try_mark,
+                )
+                probe_ready = True
+                box = sim_btn.bounding_box(timeout=5000)
+            except Exception as exc:
+                fail_try_exc("setup", 0, exc, probe_ready=probe_ready)
+            hover_deadline, hovers = time.monotonic() + 5.0, 0
+            for attempt in range(20):
+                rem_ms = int((hover_deadline - time.monotonic()) * 1000)
+                if rem_ms <= 0:
+                    break
+                hovers += 1
+                pos = {"x": max(1.0, box["width"] * (0.35 if attempt % 2 == 0 else 0.65)), "y": max(1.0, box["height"] * 0.5)} if box and box["width"] > 2 and box["height"] > 2 else None
+                try:
+                    sim_btn.hover(position=pos, timeout=rem_ms) if pos is not None else sim_btn.hover(timeout=rem_ms)
+                    moves = frame.locator(":root").evaluate(
+                        "(_el, m) => new Promise((r) => { const f = () => (window.__tryProbe?.m === m ? window.__tryProbe.trustedMoves : -1); "
+                        "const n = f(); if (n !== 0) { r(n); return; } requestAnimationFrame(() => requestAnimationFrame(() => r(f()))); })",
+                        try_mark,
+                        timeout=min(2000, max(200, rem_ms)),
+                    )
+                except Exception as exc:
+                    fail_try_exc("hover", hovers, exc)
+                if moves != 0:
+                    break
+            pre_diag = read_try_state(hovers)
+            assert pre_diag["same_frame"], f"try-input frame replacement before click: {pre_diag}"
+            assert pre_diag["trusted_moves"] >= 1, f"try-input input never arriving (no trusted pointermove on #sim-btn): {pre_diag}"
+            assert pre_diag["trusted_clicks"] == 0, f"try-input unexpected click before single click: {pre_diag}"
+            try:
+                sim_btn.click(timeout=5000)
+            except Exception as exc:
+                fail_try_exc("click", hovers, exc)
+            post_diag = read_try_state(hovers)
+            assert post_diag["same_frame"], f"try-input frame replacement after click: {post_diag}"
+            if post_diag["trusted_clicks"] == 0:
+                raise AssertionError(f"try-input input never arriving (click did not reach #sim-btn): {post_diag}")
+            assert post_diag["trusted_clicks"] == 1, f"try-input unexpected trusted click count: {post_diag}"
+            if "previewed" not in (post_diag["sim_out"] or ""):
+                raise AssertionError(f"try-input handler failure (#sim-out={post_diag['sim_out']!r}): {post_diag}")
             assert "previewed" in frame.locator("#sim-out").inner_text()
             res = ev.pick_native_decision(page, option_id=cfg["option_id"], timeout_ms=10000)
             page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
