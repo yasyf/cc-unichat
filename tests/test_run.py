@@ -8286,6 +8286,7 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     async def fake_fifo(_host: str, _fifo: str, payload: bytes) -> None:
         sent.append(payload)
 
+    (fakes / "bx_2" / "box" / "r" / ".git").mkdir(parents=True)
     before = story.state
     monkeypatch.setattr(run, "detach_step", fake_detach)
     monkeypatch.setattr(run, "remote_fifo_write", fake_fifo)
@@ -8293,7 +8294,7 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
     try:
         # Path 1: failed resume + successful single suspend -> left stopped, never destroyed or reselected.
         k, _, d = await run.start("10.0", start2, story.state)
-        assert (k, d["host"], d["workspace"]) == ("run.started", "bx_2", "w-2")
+        assert (k, d.get("host"), d.get("workspace")) == ("run.started", "bx_2", "w-2"), (k, d)
         calls = (fakes / "cc-remote").read_text().splitlines()
         assert calls.count("resume w-1 --config c.yaml") == 1 and calls.count("suspend w-1 --config c.yaml") == 1
         assert not any(c.startswith("destroy ") for c in calls)
