@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_DIR = ROOT / "dashboard"
 ANSWER_KEYS = frozenset(("drive", "id", "option_id", "revision", "request_id"))
 ACT_KEYS = frozenset(("drive", "action", "answer_seq"))
+ASK_KEYS = frozenset(("drive", "action", "value", "request_id", "lane"))
+STOP_KEYS = frozenset(("drive", "action", "value", "expected_run", "request_id"))
 APPROVAL = {
     "drive_id": "ask-1001",
     "lane_id": "widget-lane",
@@ -495,12 +497,30 @@ class SyntheticStore:
         with self.lock:
             self.acts.append(dict(body))
             action = body.get("action", "")
-            if not isinstance(action, str) or not action.startswith("undo:"):
-                return 400, {"error": "invalid_action"}
-            dec_id = action[5:]
             drv = self.items.get(body.get("drive", ""))
             if drv is None:
                 return 404, {"error": "not_found"}
+            if action == "ask":
+                coord = drv.get("coordinator")
+                if not coord or body.get("lane") != coord:
+                    return 409, {"error": "wrong coordinator for selected drive"}
+                self.seq += 1
+                return 200, {"status": "queued", "seq": self.seq, "lane": coord, "request_id": body["request_id"]}
+            if isinstance(action, str) and action.startswith("stop:"):
+                task_id = action[5:]
+                expected_run = body.get("expected_run")
+                stoppable = drv.get("stoppable") or {}
+                if stoppable.get(expected_run) != task_id:
+                    return 409, {"error": f"{task_id} is not on {expected_run}"}
+                self.seq += 1
+                drv["stoppable"] = {k: v for k, v in stoppable.items() if k != expected_run}
+                drv["running"] = [r for r in drv.get("running", []) if r.get("id") != expected_run]
+                drv["position"] = drv.get("position", 0) + 1
+                self._emit_stream_locked(body["drive"], {"runs": {expected_run: None}})
+                return 200, {"seq": self.seq, "task": task_id, "expected_run": expected_run, "request_id": body["request_id"]}
+            if not isinstance(action, str) or not action.startswith("undo:"):
+                return 400, {"error": "invalid_action"}
+            dec_id = action[5:]
             if any(d["id"] == dec_id for d in drv.get("decisions", [])):
                 return 409, {"error": "Already open", "answer": None, "answer_seq": None}
             past = drv.get("past_decisions") or []
@@ -730,7 +750,7 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 self._send_json(403, {"error": "forbidden"})
                 return
             if path == "/act":
-                ok = (
+                is_undo = (
                     isinstance(body, dict)
                     and body.keys() == ACT_KEYS
                     and isinstance(body.get("drive"), str)
@@ -740,7 +760,21 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                     and isinstance(body.get("answer_seq"), int)
                     and not isinstance(body.get("answer_seq"), bool)
                 )
-                if not ok:
+                is_ask = (
+                    isinstance(body, dict)
+                    and body.keys() == ASK_KEYS
+                    and body.get("action") == "ask"
+                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in ASK_KEYS)
+                )
+                is_stop = (
+                    isinstance(body, dict)
+                    and body.keys() == STOP_KEYS
+                    and isinstance(body.get("action"), str)
+                    and body["action"].startswith("stop:")
+                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in ("drive", "action", "expected_run", "request_id"))
+                    and isinstance(body.get("value"), str)
+                )
+                if not (is_undo or is_ask or is_stop):
                     self._send_json(400, {"error": "invalid_body"})
                     return
                 self._send_json(*store.act(body))
@@ -3575,6 +3609,72 @@ def _run_timing(browser, origin: str, source: str, *, path: str = "/", milestone
         ctx.close()
 
 
+def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore) -> None:
+    store.reset()
+    with store.lock:
+        store.items["orbiter"]["coordinator"] = "lane-orbiter"
+        store.items["orbiter"]["running"] = [
+            {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner"},
+            {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement"},
+        ]
+        store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
+        store.items["harbor"]["coordinator"] = None
+        store.items["harbor"]["stoppable"] = {}
+
+    ctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    page = ctx.new_page()
+    bad_requests, page_errors = _attach_guards(page, origin)
+    try:
+        page.goto(f"{origin}/", wait_until="load")
+        page.locator("#ask-form").wait_for(state="visible", timeout=5000)
+        _assert_layout_and_banner(page)
+        # Decisions come before the context rail controls on phone.
+        dec_box = page.locator("#decision-panel").bounding_box()
+        ask_box = page.locator("#ask-form").bounding_box()
+        assert dec_box and ask_box and dec_box["y"] < ask_box["y"]
+        # Only eligible running worker gets Stop (not coordinator run).
+        assert page.locator(".stop-worker-trigger").count() == 1
+        assert page.locator(".stop-worker-control[data-task-id='task-w1'][data-run-id='run-w1']").count() == 1
+
+        # Ask sends coordinator-scoped POST /act and resets input.
+        page.locator("#ask-input").fill("Prioritize staging probe")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+            page.locator("#ask-submit").click()
+        page.locator(".ask-status[data-kind='ok']").wait_for(state="visible", timeout=5000)
+        assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "ask"
+        assert store.acts[-1]["lane"] == "lane-orbiter" and store.acts[-1]["value"] == "Prioritize staging probe"
+
+        # Stale expected_run -> 409 conflict refreshes drive without stopping replacement run.
+        with store.lock:
+            store.items["orbiter"]["running"] = [
+                {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner"},
+                {"id": "run-w2", "title": "Build preview assets", "about": "task-w1", "role": "implement"},
+            ]
+            store.items["orbiter"]["stoppable"] = {"run-w2": "task-w1"}
+        page.locator(".stop-worker-trigger").click()
+        page.locator(".stop-reason-input").fill("stale attempt")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+            page.locator(".stop-confirm-btn").click()
+        assert store.acts[-1]["action"] == "stop:task-w1" and store.acts[-1]["expected_run"] == "run-w1"
+        page.locator(".stop-worker-control[data-run-id='run-w2']").wait_for(state="visible", timeout=5000)
+
+        # Valid stop on current replacement run succeeds and removes worker.
+        page.locator(".stop-worker-trigger").click()
+        page.locator(".stop-reason-input").fill("no longer needed")
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+            page.locator(".stop-confirm-btn").click()
+        assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "stop:task-w1"
+        assert store.acts[-1]["expected_run"] == "run-w2" and store.acts[-1]["value"] == "no longer needed"
+        page.locator(".stop-worker-control").wait_for(state="hidden", timeout=5000)
+
+        # Switching to Harbor (no coordinator) hides Ask cleanly and keeps orbiter draft isolated.
+        _switch_drive(page, "harbor")
+        page.locator("#context-card").wait_for(state="hidden", timeout=5000)
+        assert not bad_requests and not page_errors, (bad_requests, page_errors)
+    finally:
+        ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -3626,6 +3726,7 @@ def main() -> int:
                 _run_stream_flow(browser, origin, store)
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
+                _run_scoped_controls_flow(browser, origin, store)
                 if args.timing:
                     store.reset()
                     with store.lock:

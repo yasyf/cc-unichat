@@ -2833,3 +2833,150 @@ async def test_pre_transfer_legacy_worker_calls_without_drive_through_adoption(
         await pi.terminate_residents(home)
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(_run.read_pid(p))
+
+
+@pytest.mark.anyio
+async def test_scoped_controls_ask_coordinator_and_stop_worker_delivery_and_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped, worker_steered = list[str](), list[dict[str, Any]]()
+
+    async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["run"]
+        return "run.started", rid, {"host": "local", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 1}
+
+    async def stop_run(_id: str, effect: Effect, _state: State) -> None:
+        stopped.append(effect.data["run"])
+
+    async def steer_run(_id: str, effect: Effect, _state: State) -> None:
+        worker_steered.append(dict(effect.data))
+
+    async def noop(_id: str, _effect: Effect, _state: State) -> None:
+        return None
+
+    execs = {
+        "run.start": start_run,
+        "run.stop": stop_run,
+        "run.steer": steer_run,
+        **{k: noop for k in ("run.follow", "judge", "title", "publish", "react", "cci.follow", "cci.reads", "host.release")},
+    }
+    store = log.DriveLog(tmp_path / "scoped-controls.db")
+    drives = Drives(store, execs, now=lambda: 100.0, slots=PhysicalSlots(local=6, jobs=2))
+    channel = web.Web(drives, owner="owner@example.test")
+    whois_login = ["other@example.test"]
+
+    async def fake_whois(*_args: str) -> str:
+        return json.dumps({"UserProfile": {"LoginName": whois_login[0]}})
+
+    monkeypatch.setattr(web, "run", fake_whois)
+    urls = await channel.listen(port=0)
+    port = int(urls[0].rsplit(":", 1)[1].rstrip("/"))
+    tsrv = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+    tport = tsrv.sockets[0].getsockname()[1]
+    try:
+        da, db, dp = drives.open("drive-a"), drives.open("drive-b"), drives.open("drive-p")
+        da.submit("lane.configured", "lane-a", {"channel": "C1"})
+        da.submit("drive.started", "lane-a", {"drive": {"deliverable": "Alpha", "items": [{"id": "w1", "worker": "operator", "brief": "alpha work"}]}})
+        db.submit("lane.configured", "lane-b", {"channel": "C2"})
+        db.submit("drive.started", "lane-b", {"drive": {"deliverable": "Beta", "items": [{"id": "w1", "worker": "operator", "brief": "beta work"}]}})
+        dp.submit("lane.configured", "lane-p", {"channel": "C3"})
+        dp.submit("drive.started", "lane-p", {"drive": {"deliverable": "Paused", "items": [{"id": "w1", "worker": "operator", "brief": "paused work"}]}})
+        while da.running or db.running or dp.running:
+            await asyncio.gather(*list(da.running), *list(db.running), *list(dp.running))
+        store.pause("drive-p", "paused", 100.0)
+
+        task_a = next(t.id for t in da.state.live(Task))
+        run_a = next(r.id for r in da.state.live(Run) if r.about == task_a)
+        task_b = next(t.id for t in db.state.live(Task))
+        run_b = next(r.id for r in db.state.live(Run) if r.about == task_b)
+        asks_a = {a.id for a in da.state.of(Ask)}
+
+        det_a = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert det_a["coordinator"] == "lane-a" and det_a["stoppable"] == {run_a: task_a}
+        det_p = json.loads((await http_get(port, "/api/drives/drive-p"))[1])
+        assert det_p["coordinator"] is None and det_p["stoppable"] == {}
+
+        # Existing Origin, token, fromCustom, and Tailscale owner checks apply to both Ask and Stop.
+        ask_body = {"drive": "drive-a", "action": "ask", "value": "Check shard plan", "request_id": "ask-1", "lane": "lane-a"}
+        stop_body = {"drive": "drive-a", "action": f"stop:{task_a}", "value": "no longer needed", "expected_run": run_a, "request_id": "stop-1"}
+        for payload in (ask_body, stop_body):
+            assert (await http_post_full(port, "/act", payload, None))[0] == 403
+            assert (await http_post_full(port, "/act", payload, channel.token, origin="http://evil.invalid"))[0] == 403
+            assert (await http_post_full(port, "/act", payload | {"fromCustom": True}, channel.token))[0] == 403
+            assert (await http_post_full(tport, "/act", payload, channel.token))[0] == 403
+
+        # Ask validation & wrong-drive / paused refusals write nothing.
+        seq_a0, seq_b0 = da.state.seq, db.state.seq
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "ask", "value": "   ", "request_id": "ask-blank"}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "ask", "value": "hi"}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "ask", "value": "wrong lane", "request_id": "ask-w", "lane": "lane-b"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-p", "action": "ask", "value": "paused", "request_id": "ask-p", "lane": "lane-p"}, channel.token))[0] == 409
+        assert da.state.seq == seq_a0 and db.state.seq == seq_b0
+
+        # Valid Ask delivers cci.record to drive-a coordinator only (no new Ask, no worker steer), idempotent retry, conflict on changed text.
+        c_ask, _, b_ask = await http_post_full(port, "/act", ask_body, channel.token)
+        assert c_ask == 200
+        ask_res = json.loads(b_ask)
+        assert ask_res["status"] == "queued" and ask_res["lane"] == "lane-a" and ask_res["request_id"] == "ask-1"
+        while da.running or db.running:
+            await asyncio.gather(*list(da.running), *list(db.running))
+        [ev_ask] = da.log.events([ask_res["seq"]])
+        assert ev_ask.kind == "cci.record" and ev_ask.data["text"] == "Check shard plan" and ev_ask.data["request_id"] == "ask-1"
+        assert da.state["lane-a"].run is not None and db.state["lane-b"].run is None
+        assert {a.id for a in da.state.of(Ask)} == asks_a and worker_steered == []
+        # Exact retry is idempotent; changed text with same request_id is 409.
+        c_dup, _, b_dup = await http_post_full(port, "/act", ask_body, channel.token)
+        assert c_dup == 200 and json.loads(b_dup)["seq"] == ask_res["seq"]
+        assert (await http_post_full(port, "/act", ask_body | {"value": "different"}, channel.token))[0] == 409
+        # Coordinator run itself is NEVER stoppable.
+        det_a_coord = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert det_a_coord["stoppable"] == {run_a: task_a} and da.state["lane-a"].run not in det_a_coord["stoppable"]
+
+        # Stop requires non-empty expected_run scoped; wrong drive, non-task, and stale replaced run are refused with zero writes.
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "x"}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "x", "expected_run": "   "}, channel.token))[0] == 400
+        assert (await http_post_full(port, "/act", {"drive": "drive-b", "action": f"stop:{task_a}", "value": "x", "expected_run": run_a, "request_id": "stop-wd"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": "stop:lane-a", "value": "x", "expected_run": da.state["lane-a"].run, "request_id": "stop-ln"}, channel.token))[0] == 409
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "x", "expected_run": run_b, "request_id": "stop-rb"}, channel.token))[0] == 409
+
+        # Replace run_a -> stale expected_run=run_a is refused without writing or stopping replacement rep_a.
+        da.submit("run.ended", run_a, {"outcome": "lost"})
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        rep_a = next(r.id for r in da.state.live(Run) if r.about == task_a)
+        assert rep_a != run_a
+        seq_before_stale = da.state.seq
+        assert (await http_post_full(port, "/act", stop_body, channel.token))[0] == 409
+        assert da.state.seq == seq_before_stale and da.state[task_a].open and da.state[rep_a].open and stopped == []
+
+        # Valid stop with current expected_run=rep_a stops only task_a/rep_a and records expected_run + request_id.
+        c_st, _, b_st = await http_post_full(
+            port,
+            "/act",
+            {"drive": "drive-a", "action": f"stop:{task_a}", "value": "replaced enough", "expected_run": rep_a, "request_id": "stop-ok"},
+            channel.token,
+        )
+        assert c_st == 200
+        st_res = json.loads(b_st)
+        [ev_stop] = da.log.events([st_res["seq"]])
+        assert (ev_stop.kind, ev_stop.subject, ev_stop.data) == (
+            "task.stopped",
+            task_a,
+            {"why": "replaced enough", "source": "web", "expected_run": rep_a, "request_id": "stop-ok"},
+        )
+        while da.running:
+            await asyncio.gather(*list(da.running))
+        assert not da.state[task_a].open and da.state[task_a].outcome == "stopped" and stopped == [rep_a]
+        assert db.state[task_b].open and db.state[run_b].open
+        # Already-stopped task refuses a second stop.
+        assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"stop:{task_a}", "value": "again", "expected_run": rep_a, "request_id": "stop-2"}, channel.token))[0] == 409
+    finally:
+        tsrv.close()
+        await tsrv.wait_closed()
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+            for t in list(d.running):
+                t.cancel()
+        store.db.close()

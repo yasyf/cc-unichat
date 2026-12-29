@@ -14,6 +14,7 @@ import { TrialFrame, type TrialBlock } from "./trial";
 import { isPositiveInt } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
 
+export { CoordinatorAsk, StopWorkerControl, type ActionResult, type AskPayload, type StopPayload } from "./actions";
 export { Blocks, RichText, hasLinkMap, mergeLinkMaps, resolveLinkTarget, resolveSafeHref } from "./blocks";
 export { ApprovalView, DecisionBlockers, DriveContext } from "./context";
 export { DecisionPanel, WaitingList } from "./decision";
@@ -131,7 +132,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.askCoordinator} onStop={board.stopWorker} onRefreshDrive={board.refreshContext} />
             </aside>
           </>
         )}

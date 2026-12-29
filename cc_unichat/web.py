@@ -1133,6 +1133,27 @@ def _approval_eligible(state: State, ch: Change, app: Approval, *, writable: boo
     )
 
 
+def _ask_coordinator(state: State, drive_id: str, *, writable: bool) -> str | None:
+    if not writable or (drv := drive_ask(state, drive_id)) is None or not (drv.open and drv.mail and drv.lane):
+        return None
+    return None if stopped_msg(state.subjects, drv.lane) else drv.lane
+
+
+def _stop_eligible(state: State, r: Run, *, writable: bool) -> bool:
+    t = state.subjects.get(r.about)
+    return (
+        writable
+        and r.open
+        and r.held is None
+        and r.role not in ("owner", "judge")
+        and not task_stopped(state, r)
+        and isinstance(t, Task)
+        and t.open
+        and t.role != "parent"
+        and current_task_run(state.subjects, t) == r
+    )
+
+
 def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
@@ -1185,6 +1206,8 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
         "decisions": decisions,
         "approvals": approvals,
         "running": running,
+        "coordinator": _ask_coordinator(state, drive_id, writable=writable),
+        "stoppable": {r.id: r.about for r in running_runs if _stop_eligible(state, r, writable=writable)},
         "work": work,
         "counts": dict(counts),
         "spend": {"usd": sum(r.dollars for r in today_runs), "window": win} if today_runs else None,
@@ -2276,13 +2299,57 @@ class Web:
         dm = daemon or self.daemon
 
         def out(code: int, data: Mapping[str, Any]) -> tuple[int, bytes]:
-            return code, response(code, json.dumps(data).encode())
+            return code, response(
+                code,
+                json.dumps(data).encode(),
+                cache="no-store" if self.multi else "no-cache",
+                headers=NOSNIFF if self.multi else None,
+            )
 
         if not allowed or body.get("fromCustom"):
             return out(403, {"error": FORBIDDEN if not allowed else CUSTOM})
         if dm._is_paused():
             return out(409, {"error": f"drive {dm.drive} is paused"})
         action = body.get("action")
+        if self.multi and isinstance(action, str) and (action == "ask" or action.startswith("ask:")):
+            text, req_id = body.get("value"), body.get("request_id")
+            if not isinstance(text, str) or not text.strip():
+                return out(400, {"error": "ask text is required"})
+            if not isinstance(req_id, str) or not req_id.strip():
+                return out(400, {"error": "request_id is required"})
+            explicit = action[4:] if action.startswith("ask:") else body.get("lane")
+            if explicit is not None and (not isinstance(explicit, str) or not explicit.strip()):
+                return out(400, {"error": "coordinator lane must be a non-empty string"})
+            dm.flush()
+            dm.drain()
+            if (coord := _ask_coordinator(dm.state, dm.drive, writable=True)) is None:
+                return out(409, {"error": f"drive {dm.drive} has no active coordinator"})
+            target = explicit or coord
+            res = dm.answer({"kind": "steer", "subject": target, "data": {"text": text, "request_id": req_id}}, local=True)
+            if "refused" in res:
+                return out(409, {"error": res["refused"]})
+            return out(200, res | {"lane": target, "request_id": req_id})
+        if isinstance(action, str) and action.startswith("stop:") and (self.multi or "expected_run" in body):
+            task_id, why, expected_run, req_id = action[5:], body.get("value", ""), body.get("expected_run"), body.get("request_id")
+            if not task_id.strip():
+                return out(400, {"error": "task id is required"})
+            if not isinstance(why, str):
+                return out(400, {"error": "stop reason must be a string"})
+            if not isinstance(expected_run, str) or not expected_run.strip():
+                return out(400, {"error": "expected_run is required"})
+            if req_id is not None and (not isinstance(req_id, str) or not req_id.strip()):
+                return out(400, {"error": "request_id must be a non-empty string"})
+            dm.flush()
+            dm.drain()
+            t = dm.state.subjects.get(task_id)
+            cur = current_task_run(dm.state.subjects, t) if isinstance(t, Task) else None
+            if not isinstance(t, Task) or (t.open and cur is not None and cur.id == expected_run and not _stop_eligible(dm.state, cur, writable=True)):
+                return out(409, {"error": f"{task_id} is not an eligible running worker task"})
+            data = {"why": why, "source": "web", "expected_run": expected_run} | ({"request_id": req_id} if req_id else {})
+            res = dm.answer({"kind": "task.stopped", "subject": task_id, "data": data}, local=True)
+            if "refused" in res:
+                return out(409, {"error": res["refused"]})
+            return out(200, res | {"task": task_id, "expected_run": expected_run} | ({"request_id": req_id} if req_id else {}))
         if isinstance(action, str) and action.startswith("steer:"):
             run_id, text = action[6:], body.get("value")
             if not isinstance(text, str) or not text.strip():

@@ -1,5 +1,6 @@
 import * as React from "react";
 import { createRequestId, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, pickDefaultDriveId, type DriveHeaderProps, type DriveSummaryItem } from "./types";
+import type { ActionResult, AskPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
 import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionNoticeKind, type DecisionOption } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
@@ -71,6 +72,9 @@ export interface UseBoardResult extends BoardState {
   undoAnswer: () => Promise<void>;
   postApproval: (payload: ApproveRequest) => Promise<ApproveResult>;
   reloadApproval: (notice: string) => Promise<void>;
+  askCoordinator: (payload: AskPayload) => Promise<ActionResult>;
+  stopWorker: (payload: StopPayload) => Promise<ActionResult>;
+  refreshContext: () => void;
 }
 
 interface InternalRefs {
@@ -627,10 +631,19 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       }
     };
 
+    const postScopedAct = async (payload: AskPayload | StopPayload): Promise<ActionResult> => {
+      if (!s.selectedDriveId || payload.drive !== s.selectedDriveId) return { status: 409, ok: false, data: { error: "Selected drive changed." } };
+      const res = await postJson("/act", payload);
+      return res ?? { status: 0, ok: false, data: null };
+    };
+
     return {
       applyRoute, closeStream, cancelPageFetch,
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval,
+        askCoordinator: (payload: AskPayload) => postScopedAct(payload),
+        stopWorker: (payload: StopPayload) => postScopedAct(payload),
+        refreshContext: () => { if (s.selectedDriveId && !s.inFlight) void refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }); },
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
         refresh: async () => {
           if (s.inFlight) return;

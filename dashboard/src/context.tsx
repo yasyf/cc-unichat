@@ -1,4 +1,5 @@
 import * as React from "react";
+import { CoordinatorAsk, StopWorkerControl, type ActionResult, type AskPayload, type StopPayload } from "./actions";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from "./ui";
 import { createRequestId, formatTimestampSec, isDriveActive, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, type DriveData } from "./types";
 
@@ -23,12 +24,17 @@ export interface DriveContextData extends DriveData {
   spend?: SpendValue | number | null;
   approvals?: readonly ApprovalSummaryInput[] | null;
   progress?: DriveProgressInput | null;
+  coordinator?: OptStr;
+  stoppable?: Record<string, string> | null;
 }
 export interface ApprovalRoute { driveId: string; laneId: string; approvalId: string; href: string; }
 export interface DriveContextProps {
   drive: DriveContextData | null | undefined;
   loading?: boolean; error?: string | boolean | null; nowSec?: number;
   onApproval?: (route: ApprovalRoute) => void;
+  onAsk?: (payload: AskPayload) => Promise<ActionResult>;
+  onStop?: (payload: StopPayload) => Promise<ActionResult>;
+  onRefreshDrive?: () => void;
 }
 export interface ApprovalDetail {
   drive_id?: OptStr; drive_title?: OptStr; drive_name?: OptStr; lane_id?: OptStr; lane_title?: OptStr;
@@ -163,11 +169,12 @@ function ContextGroup({ className = "", label, right, children }: { className?: 
   return <div className={`context-group flex flex-col gap-1.5 ${className}`.trim()}>{right ? <div className="approval-header flex items-center justify-between gap-2">{heading}{right}</div> : heading}{children}</div>;
 }
 
-export function DriveContext({ drive, loading = false, error = null, nowSec, onApproval }: DriveContextProps) {
+export function DriveContext({ drive, loading = false, error = null, nowSec, onApproval, onAsk, onStop, onRefreshDrive }: DriveContextProps) {
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
   const running = normalizeRunning(drive), past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
-  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length));
+  const coordinator = nonEmptyText(drive?.coordinator), stoppable = isRecord(drive?.stoppable) ? drive.stoppable : null;
+  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || past.length || spend || approvals.length || (coordinator && onAsk)));
   const now = nowSec ?? Date.now() / 1000;
   const status = show && drive && (typeof drive.active === "boolean" || nonEmptyText(drive.state)) ? formatSummaryStatus(drive) : null;
 
@@ -202,14 +209,23 @@ export function DriveContext({ drive, loading = false, error = null, nowSec, onA
           {running.length > 0 && (
             <ContextGroup className="running-group" label="Running now">
               <ul className={`running-list ${LIST_CLS} gap-1.5`}>
-                {running.map((item, i) => (
-                  <li key={item.id || `${item.title}-${i}`} className="running-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-run-id={item.id || undefined} data-about={item.about || undefined}>
-                    <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
-                    {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
-                    <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
-                  </li>
-                ))}
+                {running.map((item, i) => {
+                  const stopTask = onStop && item.id && stoppable ? nonEmptyText(stoppable[item.id]) : "";
+                  return (
+                    <li key={item.id || `${item.title}-${i}`} className="running-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-run-id={item.id || undefined} data-about={item.about || undefined}>
+                      <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
+                      {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
+                      <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
+                      {stopTask && onStop && <StopWorkerControl driveId={drive.id} taskId={stopTask} runId={item.id} title={item.title} onStop={onStop} onRefresh={onRefreshDrive} />}
+                    </li>
+                  );
+                })}
               </ul>
+            </ContextGroup>
+          )}
+          {coordinator && onAsk && (
+            <ContextGroup className="ask-group" label="Ask coordinator">
+              <CoordinatorAsk driveId={drive.id} coordinator={coordinator} onAsk={onAsk} onRefresh={onRefreshDrive} />
             </ContextGroup>
           )}
           {counts.length > 0 && (
