@@ -911,10 +911,8 @@ def schedule(state: State, event: Event) -> Result:
         h = "local" if task.role == JOB and task.needs.get("host") == "local" else None
         evs = list(task.needs.get("reply_seqs") or ())
         clean = {k: v for k, v in task.needs.items() if k != "reply_seqs"} if evs else task.needs
-        run, effect = start(
-            event, task.role, task.id, task.lane, None if own else f"run-{event.seq}-{task.id}",
-            host=h, **({"events": evs} if evs else {}),
-        )
+        kw: dict[str, Any] = {"host": h} | ({"events": evs} if evs else {})
+        run, effect = start(event, task.role, task.id, task.lane, None if own else f"run-{event.seq}-{task.id}", **kw)
         if capped(run.role):
             occ.setdefault(None if run.role == JOB else task.lane, []).append((run.id, task))
         updates += [run, replace(task, wait=until(run.id), needs=clean)]
@@ -1009,18 +1007,12 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             fence = task.needs.get("fence_seq", 0)
             unread = run.inbox[run.read :]
             yielded = task.needs.get("yielded_run") == run.id and bool(blockers(state, task)[0] or unread)
-            asked = task.needs.get("asked") == run.id and outcome == "ok"
-            asked_unread = task.needs.get("asked_live") == run.id and outcome == "ok" and bool(unread)
             if task.open and seq(run.id) >= fence:
                 if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
                     state, _ = sync_waits(state.put(replace(task, wait=OWNER, needs=clean)))
-                elif asked:
+                elif task.needs.get("asked") == run.id and outcome == "ok":
                     state = state.put(replace(task, wait=OWNER))
-                elif asked_unread:
-                    base = {k: v for k, v in task.needs.items() if k != "asked_live"}
-                    seqs = (*base.get("reply_seqs", ()), *unread)
-                    state = state.put(replace(task, wait=OWNER, needs=base | {"reply_seqs": seqs}))
                 elif holding:
                     state = state.put(replace(task, wait=until(hosts.HOLD_BOX)))
                 else:
@@ -1041,7 +1033,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 effects += told
             if (keep_ws := kept and not ls) or (run.stream is None and boxed(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
-            drain = not (retry or yielded or holding or asked or asked_unread)
+            drain = not (retry or yielded or holding)
             state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, drain)
             return state, [*effects, *more, *released]
 
@@ -1582,16 +1574,12 @@ def answer_task(state: State, event: Event) -> Result:
             return state, []
         return state.put(replace(cur, inbox=(*cur.inbox, event.seq))), []
     if task.role != "parent":
-        run = next((r for r in state.live(Run) if r.about == task.id and reads_mail(r, task)), None)
         clean = {k: v for k, v in task.needs.items() if k != "asked"}
-        if run is not None:
-            if task.needs.get("asked") == run.id:
-                state = state.put(replace(task, needs=clean | {"asked_live": run.id}))
+        if (run := next((r for r in state.live(Run) if r.about == task.id and reads_mail(r, task)), None)) is not None:
+            state = state.put(replace(task, needs=clean)) if "asked" in task.needs else state
             return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
-        if task.needs.get("asked"):
-            seqs = (*clean.get("reply_seqs", ()), event.seq)
-            return schedule(state.put(replace(task, wait=OWNER, needs=clean | {"reply_seqs": seqs})), event)
-        return state, []
+        seqs = (*clean.get("reply_seqs", ()), event.seq)
+        return schedule(state.put(replace(task, wait=OWNER, needs=clean | {"reply_seqs": seqs})), event)
     state = state.put(replace(task, wait=None, outcome="answered", why=event.data["text"]))
     state, more = schedule(state, event)
     state, effects = settle(deliver(state, task.lane, event, task.ask), task.lane, event)
@@ -1616,10 +1604,9 @@ def tell(state: State, event: Event) -> Result:
         to = {"to": event.data["to"]} if "to" in event.data else {}
         return state, [mail(drive, event.subject, lane.id, event.data["text"], **to)]
     if event.data.get("wake"):
-        run = state[event.subject]
-        task = state.subjects.get(run.about)
-        if isinstance(task, Task) and task.open and run.role != "owner":
-            state = state.put(replace(task, needs={**task.needs, "asked": run.id}))
+        task = state.subjects.get(state[event.subject].about)
+        if isinstance(task, Task) and task.open:
+            state = state.put(replace(task, needs={**task.needs, "asked": event.subject}))
         ask = task.ask if isinstance(task, Task) else None
         return settle(deliver(state, lane.id, event, ask, wake=True, live=True), lane.id, event)
     return deliver(state, lane.id, event, wake=False, live=True), []

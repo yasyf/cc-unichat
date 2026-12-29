@@ -2295,25 +2295,13 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
-def _forward_ui_ask(run: Run, raw_ev: Mapping[str, Any], seen: set[str]) -> None:
-    if raw_ev.get("type") != "extension_ui_request" or (method := raw_ev.get("method")) not in ("select", "input"):
+def _forward_ui_ask(run: Run, ev: Mapping[str, Any]) -> None:
+    if run.role == "owner" or ev.get("method") not in ("select", "input") or (answer := ANSWER.get()) is None:
         return
-    key = str(raw_ev.get("id") or raw_ev.get("title") or "")
-    if not key or key in seen or (answer := ANSWER.get()) is None or (get_state := CURRENT.get()) is None:
-        return
-    cur = get_state()
-    if not (isinstance(live := cur.subjects.get(run.id), Run) and live.open and live.role != "owner"):
-        return
-    if reduce.task_stopped(cur, live) or not (live.lane and live.lane in cur.subjects):
-        return
-    seen.add(key)
-    if isinstance(t := cur.subjects.get(live.about), Task) and t.needs.get("asked") == live.id:
-        return
-    q = str(raw_ev.get("title") or "").strip()
-    opts = [str(o) for o in raw] if method == "select" and isinstance(raw := raw_ev.get("options"), list) else []
-    choices = f" Options: {', '.join(repr(o) for o in opts)}." if opts else ""
-    msg = f'{live.about} asked: "{q}".{choices} Reply with: ccu reply {live.about} <answer>'
-    answer({"kind": "tell", "subject": live.id, "data": {"text": msg, "wake": True}}, local=hosts.local(live))
+    q, raw = str(ev.get("title") or "").strip(), ev.get("options") if ev["method"] == "select" else None
+    opts = f" Options: {', '.join(repr(str(o)) for o in raw)}." if isinstance(raw, list) and raw else ""
+    msg = f'{run.about} asked: "{q}".{opts} Reply with: ccu reply {run.about} <answer>'
+    answer({"kind": "tell", "subject": run.id, "data": {"text": msg, "wake": True}}, local=hosts.local(run))
 
 
 async def appended(
@@ -2331,7 +2319,7 @@ async def appended(
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
     result = at = exited = progress = None
-    settled_sent, consumed, sent_consumed, seen_ui = False, set(), set(run.inbox[: run.read]), set[str]()
+    settled_sent, consumed, sent_consumed = False, set(), set(run.inbox[: run.read])
     if head:
         tr.translate(head)
     spool.seek(start_at)
@@ -2342,8 +2330,8 @@ async def appended(
             raw_ev = parse_json(line.removesuffix(b"\r"))
             if is_pi:
                 consumed.update(pi.consumed_seqs(raw_ev))
-                if pos > start:
-                    _forward_ui_ask(run, raw_ev, seen_ui)
+                if pos > start and raw_ev.get("type") == "extension_ui_request":
+                    _forward_ui_ask(run, raw_ev)
             event = tr.translate(raw_ev)
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])

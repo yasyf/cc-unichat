@@ -603,7 +603,7 @@ class Daemon:
             return
         pairs: list[tuple[Any, Any]] = [(hosts.DRIVE, self.drive), (runner.LOG_PATH, self.log.path)]
         if effect.kind == "run.follow":
-            pairs.extend([(runner.PROGRESS, self.progress), (runner.CURRENT, lambda: self.state), (runner.ANSWER, self.answer)])
+            pairs.extend([(runner.PROGRESS, self.progress), (runner.ANSWER, self.answer)])
         if effect.kind == "run.start":
             pairs.extend([(runner.CURRENT, lambda: self.state), (runner.EMIT, self.submit)])
             if self.sent is not None:

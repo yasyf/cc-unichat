@@ -277,15 +277,13 @@ while not stop_ev.is_set():
         "history": len(history), "model": model_arg, "thinking": think_arg, "len": len(msg),
     })
     prompt_ans = ""
-    try:
+    if msg.startswith("{"):
         pm = json.loads(msg)
-        if isinstance(pm, dict) and isinstance(pevs := pm.get("events"), list) and pevs:
+        if isinstance(pevs := pm.get("events"), list) and pevs:
             record({"pid": os.getpid(), "op": "prompt_events", "run": run_id, "events": pevs})
             for pe in pevs:
-                if isinstance(pe, dict) and pe.get("kind") == "task.answered":
+                if pe.get("kind") == "task.answered":
                     prompt_ans = str((pe.get("data") or {}).get("text") or "")
-    except Exception:
-        pass
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
     emit({"type": "message_end", "message": {"role": "user", "content": msg}})
@@ -316,7 +314,7 @@ while not stop_ev.is_set():
         pathlib.Path("work.txt").write_text("committed\n")
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "work.txt"], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"], check=True)
-    if "ASK_SELECT" in msg and not resumed:
+    if "ASK_BOTH" in msg and not resumed:
         emit({"type": "extension_ui_request", "id": "n-1", "method": "notify", "message": "info"})
         emit({"type": "extension_ui_request", "id": "c-1", "method": "confirm", "title": "Ignore confirm?", "message": "no"})
         emit({"type": "extension_ui_request", "id": "e-1", "method": "editor", "title": "Ignore editor", "prefill": "x"})
@@ -324,14 +322,6 @@ while not stop_ev.is_set():
             "type": "extension_ui_request", "id": "ask-sel-1", "method": "select",
             "title": "Which cache backend?", "options": ["Redis", "SQLite"],
         })
-        emit({
-            "type": "message_end",
-            "message": {
-                "role": "toolResult", "toolCallId": call_id, "isError": False,
-                "content": [{"type": "text", "text": "asked"}],
-            },
-        })
-    elif "ASK_INPUT" in msg and not resumed:
         emit({"type": "extension_ui_request", "id": "ask-inp-1", "method": "input", "title": "Which listen port?"})
         emit({
             "type": "message_end",
@@ -2563,8 +2553,8 @@ async def test_pi_ask_wakes_coordinator_ends_turn_and_delivers_plain_reply_to_ne
         c0 = await wait_until(lambda: next((r for r in da.state.of(Run) if r.role == "owner" and not r.open), None))
         ask_a = next(a.id for a in da.state.of(Ask))
 
-        # 1. Worker emits actual pi-harness ask (select) and ends its turn through agent_settled.
-        da.submit("task", ask_a, {"brief": "ASK_SELECT choose cache", "role": "find"})
+        # 1. Worker emits both select and input ask events in one turn and ends through agent_settled.
+        da.submit("task", ask_a, {"brief": "ASK_BOTH choose cache and port", "role": "find"})
         t1 = f"task-{da.state.seq}"
         w1 = await wait_until(
             lambda: next((r for r in da.state.of(Run) if r.about == t1 and not r.open), None)
@@ -2572,63 +2562,44 @@ async def test_pi_ask_wakes_coordinator_ends_turn_and_delivers_plain_reply_to_ne
         c1 = await wait_until(
             lambda: next((r for r in da.state.of(Run) if r.role == "owner" and r.id != c0.id and not r.open), None)
         )
+        await wait_until(lambda: da.state["lane-alpha"].run is None and not da.state["lane-alpha"].pending)
         assert w1.outcome == "ok" and da.state[t1].open and list(da.state.of(Decision)) == []
-        # Exactly one waking coordinator tell (notify/confirm/editor ignored), no second worker run yet.
+        # Both distinct asks forwarded as one waking tell each (notify/confirm/editor ignored); no second run yet.
         assert [r.id for r in da.state.of(Run) if r.about == t1] == [w1.id]
-        assert [r.id for r in da.state.of(Run) if r.role == "owner"] == [c0.id, c1.id]
         tells = [e for e in da.log.events() if e.kind == "tell"]
-        assert len(tells) == 1 and tells[0].subject == w1.id and tells[0].data.get("wake") is True
-        tell_txt = tells[0].data["text"]
-        assert '"Which cache backend?"' in tell_txt and "'Redis'" in tell_txt and "'SQLite'" in tell_txt
-        assert f"ccu reply {t1} <answer>" in tell_txt
+        assert len(tells) == 2 and all(e.subject == w1.id and e.data.get("wake") is True for e in tells)
+        sel_txt, inp_txt = tells[0].data["text"], tells[1].data["text"]
+        assert '"Which cache backend?"' in sel_txt and "'Redis'" in sel_txt and "'SQLite'" in sel_txt
+        assert f"ccu reply {t1} <answer>" in sel_txt
+        assert '"Which listen port?"' in inp_txt and "Options:" not in inp_txt and f"ccu reply {t1} <answer>" in inp_txt
 
-        # 2. Plain ccu reply after the worker turn ended spawns the next run with the answer in events.
-        ans = drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t1, "data": {"run": c1.id, "text": "Redis"}})
+        # 2. Plain ccu reply after the worker turn ended spawns the resumed next run with the answer in events.
+        ans = drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t1, "data": {"run": c1.id, "text": "Redis on 8080"}})
         assert "seq" in ans
         w2 = await wait_until(
             lambda: next((r for r in da.state.of(Run) if r.about == t1 and r.id != w1.id and not r.open), None)
         )
-        assert w2.outcome == "ok" and "resumed=True" in (w2.result or "") and "answered=Redis" in (w2.result or "")
+        assert w2.outcome == "ok" and "resumed=True" in (w2.result or "") and "answered=Redis on 8080" in (w2.result or "")
         assert not da.state[t1].open and da.state[t1].outcome == "ok"
         assert "not an open task" in str(
             drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t1, "data": {"run": c1.id, "text": "late"}}).get("refused")
         )
         rows = [json.loads(ln) for ln in log_file.read_text().splitlines()]
-        assert any(
-            r.get("op") == "prompt_events"
-            and r.get("run") == c1.id
-            and any(e.get("kind") == "tell" and f"ccu reply {t1} <answer>" in e.get("data", {}).get("text", "") for e in r["events"])
+        coord_tells = [
+            e.get("data", {}).get("text", "")
             for r in rows
-        )
+            if r.get("op") == "prompt_events" and r.get("run") != w2.id
+            for e in r["events"]
+            if e.get("kind") == "tell"
+        ]
+        assert any('"Which cache backend?"' in txt for txt in coord_tells)
+        assert any('"Which listen port?"' in txt and "Options:" not in txt for txt in coord_tells)
         assert any(
             r.get("op") == "prompt_events"
             and r.get("run") == w2.id
-            and any(e.get("kind") == "task.answered" and e.get("data", {}).get("text") == "Redis" for e in r["events"])
+            and any(e.get("kind") == "task.answered" and e.get("data", {}).get("text") == "Redis on 8080" for e in r["events"])
             for r in rows
         )
-
-        # 3. Input ask (no options) also forwards one waking tell and delivers plain reply after end.
-        c_done = await wait_until(
-            lambda: next((r for r in da.state.of(Run) if r.role == "owner" and r.id not in (c0.id, c1.id) and not r.open), None)
-        )
-        da.submit("task", ask_a, {"brief": "ASK_INPUT choose port", "role": "find"})
-        t2 = f"task-{da.state.seq}"
-        w3 = await wait_until(lambda: next((r for r in da.state.of(Run) if r.about == t2 and not r.open), None))
-        c2 = await wait_until(
-            lambda: next(
-                (r for r in da.state.of(Run) if r.role == "owner" and r.id not in (c0.id, c1.id, c_done.id) and not r.open),
-                None,
-            )
-        )
-        inp_tells = [e for e in da.log.events() if e.kind == "tell" and e.subject == w3.id]
-        assert len(inp_tells) == 1 and '"Which listen port?"' in inp_tells[0].data["text"]
-        assert "Options:" not in inp_tells[0].data["text"] and f"ccu reply {t2} <answer>" in inp_tells[0].data["text"]
-        ans2 = drives.answer({"drive": "drive-alpha", "kind": "task.answered", "subject": t2, "data": {"run": c2.id, "text": "8080"}})
-        assert "seq" in ans2
-        w4 = await wait_until(
-            lambda: next((r for r in da.state.of(Run) if r.about == t2 and r.id != w3.id and not r.open), None)
-        )
-        assert w4.outcome == "ok" and "answered=8080" in (w4.result or "") and not da.state[t2].open
     finally:
         pending = [t for dm in drives.daemons.values() for t in dm.running]
         for t in pending:
