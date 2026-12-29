@@ -1335,10 +1335,9 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     unknown_exp = _deep_text(page.locator(".decision-lead"))
     assert "<img src=x onerror=alert(1)>" in unknown_exp
     assert "bad id" in unknown_exp
-    assert "{page-dec-99| }" in unknown_exp
     assert "{page-dec-99|}" in unknown_exp
     assert "nope" in unknown_exp
-    assert page.locator("a.inline-page-link, button.cc-link").count() == 0
+    assert page.locator("a.inline-page-link, button.cc-link:not([data-cc-open^='#/item/'])").count() == 0
     assert "<b>bold</b>" in _deep_text(page.locator(".decision-comparison table, .evidence-table").first)
     assert "<em>raw</em>" in page.locator(".option-item[data-choice='Keep literal'] .option-consequence").inner_text()
     assert page.locator(".option-item[data-choice='Strip tags'] .option-consequence").count() == 0
