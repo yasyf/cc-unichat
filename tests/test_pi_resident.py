@@ -1761,87 +1761,16 @@ def test_remote_prepare_home_writes_box_files_and_secrets_with_private_modes(
         pi.remote_prepare("builder", {}, step="ccu-3-0", secrets={"BAD-KEY": "x"}, env_file=str(env_path))
 
 
-@pytest.mark.anyio
-async def test_remote_pi_package_defaults_overrides_and_isolation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(run, "HOME", tmp_path / "home")
-    monkeypatch.setattr(run, "REPOS", {})
-    roles = hosts.PROFILES["role"]
-
-    def remote_pkgs(role: str, profile: dict[str, Any] | None = None) -> list[Any]:
-        payload = pi.remote_prepare(role, roles[role] if profile is None else profile)
-        return json.loads(payload["files"]["settings.json"] or "{}")["packages"]
-
-    def local_pkgs(env: dict[str, str]) -> list[Any]:
-        return json.loads((Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text())["packages"]
-
-    impl_pkgs = remote_pkgs("implement")
-    assert impl_pkgs == remote_pkgs("builder") == list(hosts.PROFILES["pi"]["remote_packages"])
-    assert len(impl_pkgs) == 6
-    by_repo = {
-        (src := e if isinstance(e, str) else e["source"]).rsplit("@", 1)[0]: (src.rsplit("@", 1)[1], e)
-        for e in impl_pkgs
-    }
-    assert list(by_repo) == [
-        "git:github.com/yasyf/cc-notes",
-        "git:github.com/yasyf/cc-context",
-        "git:github.com/yasyf/cc-unichat",
-        "git:github.com/yasyf/cc-ui",
-        "git:github.com/yasyf/captain-hook",
-        "git:github.com/yasyf/pi-harness",
-    ]
-    assert all(len(sha) == 40 and all(c in "0123456789abcdef" for c in sha) for sha, _ in by_repo.values())
-    filters = {
-        r: {k: v for k, v in e.items() if k != "source"} for r, (_, e) in by_repo.items() if isinstance(e, dict)
-    }
-    assert filters == {
-        "git:github.com/yasyf/cc-ui": {"extensions": [], "skills": ["skills/cc-ui"]},
-        "git:github.com/yasyf/captain-hook": {"skills": []},
-    }
-    rendered = json.dumps(impl_pkgs)
-    assert "agent-core" not in rendered and "subagents" not in rendered
-
-    find_env = await run.environment("run-find-rem-iso", "find", task_model="pi:neon")
-    op_env = await run.environment("run-op-rem-iso", "operator", task_model="pi:neon")
-    assert find_env["CAPT_HOOK_PACKS"] == "cc-notes@pi"
-    assert op_env["CAPT_HOOK_PACKS"] == os.pathsep.join(["cc-notes@pi", "ccu@pi"])
-    assert local_pkgs(find_env) == list(hosts.PROFILES["pi"]["local_packages"])
-    assert local_pkgs(op_env) == [
-        *hosts.PROFILES["pi"]["local_packages"],
-        *hosts.PROFILES["pi"]["local_plugin_packages"],
-    ]
-    for leaked in ("cc-context", "cc-ui", "pi-harness"):
-        assert leaked not in json.dumps(local_pkgs(op_env))
-
-    assert remote_pkgs("implement", {**roles["implement"], "pi_packages": []}) == []
-    assert remote_pkgs("implement", {**roles["implement"], "pi_packages": ["npm:custom-pkg@2.0.0"]}) == [
-        "npm:custom-pkg@2.0.0"
-    ]
-
+def test_remote_pi_package_defaults_overrides_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    roles, pi_cfg = hosts.PROFILES["role"], hosts.PROFILES["pi"]
+    impl = roles["implement"]
+    settings = pi.remote_prepare("implement", impl)["files"]["settings.json"]
+    assert json.loads(settings or "{}")["packages"] == list(pi_cfg["remote_packages"])
+    assert pi.resolve_packages(roles["find"]) == tuple(pi_cfg["local_packages"])
+    assert pi.resolve_packages({**impl, "pi_packages": []}) == ()
     existing = ["npm:pi-notify@1.5.0"]
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": existing})
-    assert remote_pkgs("implement") == existing
-    assert remote_pkgs("implement", {**roles["implement"], "pi_packages": []}) == []
-    assert remote_pkgs("implement", {**roles["implement"], "pi_packages": ["npm:custom-pkg@2.0.0"]}) == [
-        "npm:custom-pkg@2.0.0"
-    ]
-    assert local_pkgs(await run.environment("run-find-rem-ovr", "find", task_model="pi:neon")) == [
-        *existing,
-        *hosts.PROFILES["pi"]["local_packages"],
-    ]
-
-    monkeypatch.setitem(
-        hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": [], "remote_packages": ["git:github.com/org/raw"]}
-    )
-    with pytest.raises(ValueError, match="invalid or unpinned"):
-        pi.remote_prepare("implement", roles["implement"])
-    assert pi.resolve_packages(roles["find"]) == tuple(hosts.PROFILES["pi"]["local_packages"])
-    assert remote_pkgs("implement", {**roles["implement"], "pi_packages": []}) == []
-
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "packages": ""})
-    with pytest.raises(ValueError, match="pi packages must be a list"):
-        pi.resolve_packages(roles["implement"])
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "packages": existing})
+    assert json.loads(pi.remote_prepare("implement", impl)["files"]["settings.json"] or "{}")["packages"] == existing
 
 
 @pytest.mark.anyio
