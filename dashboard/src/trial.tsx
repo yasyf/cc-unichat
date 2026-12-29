@@ -94,7 +94,7 @@ export function TrialFrame({ block, frameId, assets }: TrialFrameProps) {
     [id, block.html, block.css, block.code, assets?.css, assets?.runtimeJs],
   );
 
-  React.useEffect(() => {
+  (typeof window !== "undefined" ? React.useLayoutEffect : React.useEffect)(() => {
     if (!listenerBound && typeof window !== "undefined") { listenerBound = true; window.addEventListener("message", handleFrameMessage); }
     const iframe = iframeRef.current;
     if (!iframe) return;
