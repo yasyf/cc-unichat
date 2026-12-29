@@ -376,8 +376,10 @@ async def _load_drive_notes(
                 resolved = cand.resolve(strict=True)
             except OSError as error:
                 raise ValueError(f"[notes.drives.{drive_id}] repo path does not exist") from error
-            if not resolved.is_dir() or (await spawned("git", "-C", str(resolved), "rev-parse", "--git-dir"))[0] != 0:
-                raise ValueError(f"[notes.drives.{drive_id}] repo path is not a git repository")
+            cmd = ("git", "-C", str(resolved), "rev-parse", "--show-toplevel")
+            code, top = await spawned(*cmd) if resolved.is_dir() else (1, "")
+            if code != 0 or not (root := top.rstrip("\r\n")) or Path(root).resolve() != resolved:
+                raise ValueError(f"[notes.drives.{drive_id}] repo path is not a git repository root")
             paths.append(resolved)
         standing: list[str] = []
         for item in raw_standing:

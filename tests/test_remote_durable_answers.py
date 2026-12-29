@@ -111,6 +111,8 @@ async def test_load_validates_private_notes_config_once_and_rejects_malformed(
     link.symlink_to(notes_repo)
     plain_dir = tmp_path / "not-git"
     plain_dir.mkdir()
+    child_dir = notes_repo / "sub"
+    child_dir.mkdir()
     cfg = tmp_path / "config.toml"
 
     # Missing [notes] section is valid.
@@ -138,6 +140,7 @@ async def test_load_validates_private_notes_config_once_and_rejects_malformed(
         '[notes.drives."drive-a"]\nrepos = ["relative/repo"]\n',
         f'[notes.drives."drive-a"]\nrepos = ["{tmp_path / "missing"}"]\n',
         f'[notes.drives."drive-a"]\nrepos = ["{plain_dir}"]\n',
+        f'[notes.drives."drive-a"]\nrepos = ["{child_dir}"]\n',
         '[notes.drives."drive-a"]\nstanding = "57a4d01"\n',
         '[notes.drives."drive-a"]\nstanding = [""]\n',
         '[notes.drives."drive-a"]\nstanding = ["not-hex"]\n',
