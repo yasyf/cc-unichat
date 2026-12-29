@@ -4817,82 +4817,47 @@ async def test_start_fails_immediately_when_required_keys_are_missing_without_ex
     secret = "secret-value-do-not-leak"
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     monkeypatch.setenv(
-        "FAKE_KEYS",
-        json.dumps({"machine": "m-1", "missing": {"anthropic": secret, "github": "secret-2", "github_app": "sec-3"}}),
+        "FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": secret, "github": "secret-2"}})
     )
     story = routed()
-    story("task", "ask-1", brief="build it", repo="o/r")
+    story("task", "ask-1", brief="build it")
     effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
     kind, _, data = await run.start("6.0", effect, story.state)
     assert (kind, data["outcome"]) == ("run.ended", "unstarted")
-    assert "m-1 missing required keys: anthropic, github" in data["result"]
+    assert "m-1 missing required keys: github" in data["result"]
     assert "github_app" not in data["result"]
-    assert secret not in data["result"] and "secret-2" not in data["result"] and "sec-3" not in data["result"]
+    assert secret not in data["result"] and "secret-2" not in data["result"]
     assert "grant-token-1" not in data["result"]
     assert "destroy w-1" in (fakes / "cc-remote").read_text()
 
 
-async def test_start_notes_optional_missing_keys_and_requires_selected_model_and_repo_github(
+async def test_start_ignores_optional_github_app_but_refuses_missing_anthropic(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_repo": "o/r", "box_checkout": ""})
-    # 1. Repo run starts when only optional keys (github_app, non-selected openai) are missing.
-    monkeypatch.setenv(
-        "FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": "sec-app", "openai": "sec-oai"}})
-    )
-    story = routed()
-    story("task", "ask-1", brief="build repo", repo="o/r")
-    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
-    try:
+    grant_cfg = (run.HOME / "config.toml").read_text()
+    plain_cfg = "\n".join(grant_cfg.splitlines()[:3]) + "\n"
+    for cfg_idx, cfg in enumerate((grant_cfg, plain_cfg)):
+        (run.HOME / "config.toml").write_text(cfg)
+        monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": "sec-app"}}))
+        story = routed()
+        story("task", "ask-1", brief="build it")
         eff = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
-        kind, _, data = await run.start("6.0", eff, story.state)
-        assert (kind, data["missing_keys"]) == ("run.started", ["github_app", "openai"])
-        assert story.state["run-3"].progress == "missing optional keys: github_app, openai"
-        assert "sec-app" not in str(data) and "sec-oai" not in str(data)
-        assert "sec-app" not in (story.state["run-3"].progress or "")
-    finally:
-        run.EMIT.reset(tok)
+        kind, _, _ = await run.start(f"6.{cfg_idx * 3}", eff, story.state)
+        assert kind == "run.started"
 
-    # 2. Non-repo run starts even when github and github_app are missing (despite box_repo being configured).
-    monkeypatch.setenv(
-        "FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github": "sec-gh", "github_app": "sec-app"}})
-    )
-    story2 = routed()
-    story2("task", "ask-1", brief="no repo")
-    tok2 = run.EMIT.set(lambda kind, subject, data: story2(kind, subject, **data))
-    try:
-        eff2 = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
-        kind2, _, data2 = await run.start("6.1", eff2, story2.state)
-        assert (kind2, data2["missing_keys"]) == ("run.started", ["github", "github_app"])
-        assert story2.state["run-3"].progress == "missing optional keys: github, github_app"
-        assert "sec-gh" not in str(data2) and "sec-app" not in str(data2)
-    finally:
-        run.EMIT.reset(tok2)
-
-    # 3. Missing selected model key refuses start (pi:neon -> gemini; codex + repo -> github, openai).
-    cases = (
-        ("implement", None, None, {"gemini": "sec-gem", "github": "sec-gh", "github_app": "sec-app"}, "gemini"),
-        (
-            "builder",
-            "gpt-6.3-astra",
-            "o/r",
-            {"openai": "sec-oai", "github": "sec-gh", "github_app": "sec-app"},
-            "github, openai",
-        ),
-    )
-    for idx, (role, model, repo, missing, want) in enumerate(cases):
-        monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": missing}))
-        st = routed()
-        kw: dict[str, Any] = {"brief": "need key", "role": role}
-        kw |= ({"model": model} if model else {}) | ({"repo": repo} if repo else {})
-        st("task", "ask-1", **kw)
-        ef = Effect("run.start", {"run": "run-3", "role": role, "about": "task-3", "lane": "lane-a"})
-        k, _, d = await run.start(f"6.{idx + 2}", ef, st.state)
-        assert (k, d["outcome"]) == ("run.ended", "unstarted")
-        assert f"m-1 missing required keys: {want}" in d["result"]
-        assert "github_app" not in d["result"]
-        assert all(v not in d["result"] for v in missing.values())
+        for case_idx, missing in enumerate(
+            ({"anthropic": "sec-ant"}, {"anthropic": "sec-ant", "github_app": "sec-app"})
+        ):
+            monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": missing}))
+            st = routed()
+            st("task", "ask-1", brief="need model key")
+            ef = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+            k, _, d = await run.start(f"6.{cfg_idx * 3 + case_idx + 1}", ef, st.state)
+            assert (k, d["outcome"]) == ("run.ended", "unstarted")
+            assert "m-1 missing required keys: anthropic" in d["result"]
+            assert "github_app" not in d["result"]
+            assert all(v not in d["result"] for v in missing.values())
 
 
 async def test_start_fails_and_destroys_workspace_when_grant_signing_fails(

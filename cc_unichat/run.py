@@ -634,23 +634,7 @@ def box_script(command: str | None, ref: str | None = None, repo: str | None = N
     return f"{got} && {command}" if command is not None else got
 
 
-def model_key(
-    role: str, profile: Mapping[str, Any], lane_model: str | None = None, *, task_model: str | None = None
-) -> str:
-    if pi.is_pi(role, profile, lane_model, task_model=task_model):
-        prov, mod = pi.resolve_model(role, profile, lane_model, task_model=task_model)
-        return "gemini" if prov == "google" or (prov is None and mod.startswith("gemini")) else prov or "anthropic"
-    return "openai" if codex.is_codex(task_model or profile["model"]) else "anthropic"
-
-
-async def keyed(
-    machine: str,
-    run_id: str,
-    repo_name: str | None = None,
-    *,
-    only: Sequence[str] | None = None,
-    required: Collection[str] | None = None,
-) -> list[str]:
+async def keyed(machine: str, run_id: str, repo_name: str | None = None, *, only: Sequence[str] | None = None) -> None:
     cc = remote_config()
     url, signer = cc.get("credential_url"), cc.get("credential_grant")
     scoped = ["--only", ",".join(only)] if only else []
@@ -667,16 +651,8 @@ async def keyed(
             raise RuntimeError(f"credential grant command returned empty output for {machine}")
         push = remote("keys", "push", *scoped, "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
         raw = await output(*push, stdin=f"{grant}\n")
-    if not (missing := parse_json(raw).get("missing")):
-        return []
-    names = set(missing)
-    need = names if required is None else set(required) | ({"github"} if repo_name else set())
-    if blocked := sorted(names & need):
-        raise RuntimeError(f"{machine} missing required keys: {', '.join(blocked)}")
-    if optional := sorted(names - need):
-        if emit := EMIT.get():
-            emit("run.alive", run_id, {"progress": f"missing optional keys: {', '.join(optional)}"})
-    return optional
+    if missing := sorted(set(parse_json(raw).get("missing") or ()) - {"github_app"}):
+        raise RuntimeError(f"{machine} missing required keys: {', '.join(missing)}")
 
 
 Read = dict[str, tuple[int, list[str], int | None]]
@@ -959,10 +935,9 @@ async def start_job(
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         prep = box_script(None, ref=ref, repo=task.repo) if check else ""
         head = head or await claim_box(step, driver=BOX)
-        missing_keys: list[str] = []
         if not (step_gate.exists() or gate.exists()):
             write_private(stream, json.dumps(head) + "\n")
-            missing_keys = await keyed(head["host"], data["run"], task.repo, only=JOB_KEYS, required=())
+            await keyed(head["host"], data["run"], task.repo, only=JOB_KEYS)
             spec = remote_config().get("ccu", CCU)
             await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
             args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
@@ -974,7 +949,6 @@ async def start_job(
         held = quota_hold(str(error)) if kind != "local" and "workspace" not in head else {}
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
-    extra |= {"missing_keys": missing_keys} if isinstance(missing_keys, list) and missing_keys else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": read_pid(gate), "host": head["host"]} | extra
 
 
@@ -1306,11 +1280,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
         want_trees = head.get("host") == "local" and profile.get("checkout") and not gate.exists()
         trees = await checkouts(id, repo_name, ref) if want_trees else []
-        missing_keys: list[str] = []
         if sprite:
             if not already:
-                need = (model_key(role, profile, picked, task_model=task_model),)
-                missing_keys = await keyed(head["host"], data["run"], repo_name, required=need)
+                await keyed(head["host"], data["run"], repo_name)
                 tree, baked = box_tree(repo_name)
                 at = shell_path(tree) if tree else ""
                 if not head.get("kept"):
@@ -1402,7 +1374,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= ({"driver": pi.DRIVER} if is_pi else {}) | ({"session": resume} if is_pi and resume else {})
-    extra |= {"missing_keys": missing_keys} if isinstance(missing_keys, list) and missing_keys else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
