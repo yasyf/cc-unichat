@@ -1051,15 +1051,14 @@ def _any_link_loc(parent):
 
 def _check_arch_story(page, host, story_id: str, expected: str) -> None:
     host.locator(".smap svg.smap-svg").wait_for(state="visible", timeout=5000)
+    host.evaluate("el => new Promise(r => { const check = () => el.dataset.archState === 'ready' ? r() : requestAnimationFrame(check); check(); })")
     bar_chip = host.locator(f".smap-bar .smap-chip[data-s='{story_id}']")
     if bar_chip.is_visible():
-        bar_chip.scroll_into_view_if_needed()
         bar_chip.click()
         assert expected in _deep_text(host.locator(".smap-readout").first)
     else:
         glimpse_chip = host.locator(f".smap-glimpse .smap-chip[data-s='{story_id}']")
         glimpse_chip.wait_for(state="visible", timeout=5000)
-        glimpse_chip.scroll_into_view_if_needed()
         glimpse_chip.click()
         readout = page.locator("dialog[open] .smap-readout, .smap-sheet .smap-readout").first
         readout.wait_for(state="visible", timeout=5000)
