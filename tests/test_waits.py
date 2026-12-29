@@ -321,7 +321,12 @@ def test_blocked_by_scans_once_queues_on_put_and_keeps_title_rules_unchanged(
 
 
 def test_impossible_prerequisite_wakes_coordinator_immediately_once_or_queues_when_busy() -> None:
-    story, ask = setup_story(caps=10, job_caps=10)
+    story = Story()
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 10, "job_caps": 10}))
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Run drive", deliverable="Finish drive")
+    ask = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
     story("task", ask, brief="unrelated active", role="builder")
     story("decide", ask, doc=card_doc("Unrelated pending"))
     dec_open = f"dec-{story.state.seq}"
