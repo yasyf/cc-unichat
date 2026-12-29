@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { project as projectArch, validate as validateArch, type ArchDoc } from "cc-ui/arch-map";
 import { Blocks, RichText, mergeLinkMaps, resolveLinkTarget, type PageBlock } from "./blocks";
 
 test("RichText and split link maps enforce 4497c093 semantics and explicit {} deny-all", () => {
@@ -83,8 +84,8 @@ test("Blocks renders native evidence, pictures, folds, shared ./ui controls, and
   expect(withoutCustom).toContain(">plain</p>");
 });
 
-test("Blocks renders architecture status, badges, and groups plus public Mermaid flowchart forms without falling back to source", () => {
-  const archDoc = {
+test("Blocks validates pinned cc-ui arch-map metadata and renders public Mermaid flowchart forms without falling back to source", () => {
+  const archDoc: ArchDoc = {
     arch: 1,
     name: "pipeline-map",
     title: "Pipeline architecture: settled vs planned",
@@ -105,6 +106,20 @@ test("Blocks renders architecture status, badges, and groups plus public Mermaid
     stories: [{ id: "happy", label: "Write path", steps: [{ from: "gw", to: "wal", say: "Appends durably" }] }],
     notes: [{ on: "wal", text: "Target < 10 ms fsync" }],
   };
+
+  // Pinned cc-ui/arch-map validates and preserves status, badges, groups, stories, and notes without parallel reimplementation
+  expect(validateArch(archDoc)).toEqual([]);
+  const projected = projectArch(archDoc, null);
+  expect(projected.groups?.map((g) => [g.id, g.label, g.in])).toEqual([
+    ["edge", "Edge zone", undefined],
+    ["host-a", "Worker host", undefined],
+    ["proc-a", "Compactor process", "host-a"],
+  ]);
+  expect(projected.blocks.map((b) => [b.id, b.group, b.status, b.badges?.map((x) => `${x.tone}:${x.text}`)])).toEqual([
+    ["gw", "edge", "live", ["ok:Ruled"]],
+    ["wal", "proc-a", "planned", ["ask:Open: batch"]],
+    ["old", "host-a", "retired", ["warn:Retiring"]],
+  ]);
 
   const flowSrc = [
     "flowchart TD",
@@ -134,19 +149,8 @@ test("Blocks renders architecture status, badges, and groups plus public Mermaid
     />,
   );
 
-  // Architecture status, badges, and groups rendered explicitly without inventing LIVE pill
-  expect(html).toContain('data-group-id="edge"');
-  expect(html).toContain("Edge zone");
-  expect(html).toContain('data-group-id="host-a"');
-  expect(html).toContain("Worker host");
-  expect(html).toContain('data-group-id="proc-a"');
-  expect(html).toContain("Compactor process");
-  expect(html).toContain("PLANNED");
-  expect(html).toContain("RETIRED");
-  expect(html).not.toContain(">LIVE<");
-  expect(html).toContain("Ruled");
-  expect(html).toContain("? Open: batch");
-  expect(html).toContain("Retiring");
+  // SSR arch block renders title/stories safely before client cc-ui/arch-map mount
+  expect(html).toContain("Pipeline architecture: settled vs planned");
   expect(html).toContain("Appends durably");
 
   // Flowchart rendered as SVG (not raw code fallback) with inline group, multiline label, diamond, inline & pipe labels
