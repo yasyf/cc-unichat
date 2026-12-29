@@ -2883,7 +2883,7 @@ async def test_scoped_controls_ask_coordinator_and_stop_worker_delivery_and_refu
         dp.submit("drive.started", "lane-p", {"drive": {"deliverable": "Paused", "items": [{"id": "w1", "worker": "operator", "brief": "paused work"}]}})
         while da.running or db.running or dp.running:
             await asyncio.gather(*list(da.running), *list(db.running), *list(dp.running))
-        store.pause("drive-p", "paused", 100.0)
+        store.pause("drive-p")
 
         task_a = next(t.id for t in da.state.live(Task))
         run_a = next(r.id for r in da.state.live(Run) if r.about == task_a)
