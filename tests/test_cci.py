@@ -966,8 +966,14 @@ async def test_closed_drive_reopens_on_addressed_mail_and_owned_slack_reply_pres
             Follower(id="cci:ccu-ask-hold", wait=None, cursor=500, anchored=True),
         )
         for did, st in (("ask-meta-1", meta_st), ("ask-fin", fin_st), ("ask-stop", stop_st), ("ask-paused", paused_st), ("ask-hold", hold_st)):
-            st0.of(did).persist(State(), st, {}, full=True)
-            st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+            if did == "ask-paused":
+                st_unpaused = st.put(replace(st["lane-paused"], paused=None))
+                st0.of(did).persist(State(), st_unpaused, {}, full=True)
+                st_b, _ = st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
+                st0.of(did).persist(st_b, st_b.put(replace(st_b["lane-paused"], paused="holding")), {})
+            else:
+                st0.of(did).persist(State(), st, {}, full=True)
+                st0.of(did).append(st0.load(did), at, "budget.configured", BUDGET, DEFAULT | {"scoped": True})
     finally:
         st0.db.close()
 
