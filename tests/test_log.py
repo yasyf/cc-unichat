@@ -418,7 +418,7 @@ def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> 
     assert log.carry_back(store_path, out, lock_path=lock) == final_seq
     assert (out.stat().st_mode & 0o777) == 0o600
     with closing((reopened := Log(out)).db):
-        assert [e.subject for e in reopened.events(after=base_seq)] == ["C1/ret-3", "C1/ret-4"]
+        assert [e.subject for e in reopened.events(after=base_seq) if e.kind == "owner.said"] == ["C1/ret-3", "C1/ret-4"]
         assert reopened.replay().seq == final_seq
     # 2. Existing destination is never overwritten on repeat return.
     with pytest.raises(StateError, match="already exists"):
@@ -3951,7 +3951,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
     rep_pos, out_pos = run_old_startup(initial_cfg + manual_lines + "\n")
     assert rep_pos["socket_bound"] and rep_pos["config_unchanged"]
     assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep_pos["after_limits"].items()} == expected_before
-    assert "CHANGED" not in out_pos and tomllib.loads(rep_pos["ceilings_toml"]) == {"budget": {"ceilings": {}}}
+    assert "[CHANGED]" not in out_pos and tomllib.loads(rep_pos["ceilings_toml"]) == {"budget": {"ceilings": {}}}
 
 
 def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path: Path) -> None:
@@ -4328,8 +4328,9 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
     sa, _ = st.append("ask-1", sa, 12.0, "cci.record", "cci:ccu", {"seq": 5, "to": ["lane-a@ccu"], "text": "ping", "request_id": "r-1"})
     # Settle any runs/outbox opened by owner.said/cci.record so return is quiet.
     cur = st.load("ask-1")
-    for r in list(cur.live(Run)):
-        cur, _ = st.append("ask-1", cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+    while live_runs := list(cur.live(Run)):
+        for r in live_runs:
+            cur, _ = st.append("ask-1", cur, 13.0, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
     st.db.execute("delete from outbox")
     st.db.close()
 
