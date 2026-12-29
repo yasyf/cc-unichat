@@ -143,7 +143,8 @@ def read(verb: str, subject: str, opts: Mapping[str, Any], send: Any = rpc) -> l
         case "log":
             return [json.dumps(ev, default=sorted) for ev in send("log", subject, **LOGGED | opts)["events"]]
         case "spend":
-            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got) for got in [send("spend", subject)]]
+            got = send("spend", subject, **({} if opts.get("json") else {"brief": True}))
+            return [json.dumps(got, default=sorted) if opts.get("json") else brief(got)]
         case _:
             who = subject or current_run() or os.environ["CCU_RUN"]
             return [f"{i['kind']}: {i['text']}" for i in send("inbox", who)["items"]]
