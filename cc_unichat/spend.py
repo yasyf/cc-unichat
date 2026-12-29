@@ -583,7 +583,7 @@ def live(state: State, at: float) -> str:
 
 
 def attention(state: State, top: int = 10) -> str:
-    subs = list(state.opened.values())
+    subs = list(state.live(Subject))
     runs = [s for s in subs if isinstance(s, Run) and s.role != "judge"]
     held = Counter(why_held(r) for r in runs if r.held is not None)
     stops = sorted((why, n) for why, n in held.items() if why != "slot")

@@ -27,7 +27,7 @@ HANDLERS: dict[str, Callable[[State, Event], Result]] = {}
 BEFORE: list[Callable[[State, Event, str], State]] = []
 AFTER: list[Callable[[State, State, Event, list[Effect]], Result]] = []
 WAKE: dict[type, Callable[[State, Event, Any], Result]] = {}
-RULES: dict[str, Callable[[Mapping[str, Subject], str, Mapping[str, Any]], str | None]] = {}
+RULES: dict[str, Callable[[model.Subjects, str, Mapping[str, Any]], str | None]] = {}
 
 
 def on(kind: str) -> Callable[[Callable[[State, Event], Result]], Callable[[State, Event], Result]]:
@@ -253,7 +253,7 @@ def owning(state: State, id: str) -> Ask | None:
     return ask if isinstance(ask, Ask) else None
 
 
-def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
+def drive_of(subjects: model.Subjects, id: str | None) -> Ask | None:
     match sub := subjects.get(id or ""):
         case Ask(mail=str()):
             return sub
@@ -266,16 +266,16 @@ def drive_of(subjects: Mapping[str, Subject], id: str | None) -> Ask | None:
         case Task(ask=up) | Run(about=up):
             return drive_of(subjects, up)
         case Lane(id=lane):
-            drives = (a for a in subjects.values() if isinstance(a, Ask) and a.lane == lane and a.mail)
-            return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
+            drives = (a for i in subjects.links.get(("ask_mail_any", ""), ()) if (a := subjects[i]).lane == lane)
+            return max(drives, key=lambda a: (a.open, seq(a.id), -subjects.ordinal(a.id)), default=None)
     return None
 
 
-def drive_named(subjects: Mapping[str, Subject], ref: str) -> Ask | None:
+def drive_named(subjects: model.Subjects, ref: str) -> Ask | None:
     if (found := drive_of(subjects, ref)) is not None:
         return found
-    drives = (a for a in subjects.values() if isinstance(a, Ask) and a.mail == ref)
-    return max(drives, key=lambda a: (a.open, seq(a.id)), default=None)
+    drives = (a for i in subjects.links.get(("ask_mail_any", ""), ()) if (a := subjects[i]).mail == ref)
+    return max(drives, key=lambda a: (a.open, seq(a.id), -subjects.ordinal(a.id)), default=None)
 
 
 def drive_mail(ask_id: str) -> dict[str, str]:
@@ -573,12 +573,6 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
     if not wake:
         return state if ev.seq in about.held + about.pending else state.put(replace(about, held=(*about.held, ev.seq)))
     return state.put(replace(about, pending=(*about.pending, ev.seq), asks=about.asks | ({ask} if ask else set())))
-
-
-def child_of(s: Subject) -> str | None:
-    if isinstance(s, Post):
-        return s.about if s.draft or s.done else None
-    return s.parent if isinstance(s, Ask) else getattr(s, "ask", None)
 
 
 def ask_kids(state: State, ask: Ask) -> list[Subject]:
@@ -1226,7 +1220,7 @@ def label(state: State, doc: Mapping[str, Any]) -> str:
     return prcard.card(asdict(state[change]), "", None)["title"]
 
 
-def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+def decide_rule(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
     if why := stopped_msg(subjects, subject):
         return why
     if (req := data.get("request_id")) is not None:
@@ -1472,20 +1466,15 @@ def update_task(state: State, event: Event) -> Result:
     return schedule(state.put(replace(state[event.subject], **fields)), event)
 
 
-def current_task_run(subjects: Mapping[str, Subject], task: Task) -> Run | None:
+def current_task_run(subjects: model.Subjects, task: Task) -> Run | None:
     if not task.open:
         return None
-    fence, tid = task.needs.get("fence_seq", 0), task.id
-    cand = (
-        (subjects[i] for i in sorted(subjects.links.get(("run_about", tid), ()), key=subjects.ordinal))
-        if isinstance(subjects, model.Subjects)
-        else (s for s in subjects.values() if isinstance(s, Run) and s.open and s.about == tid and s.role != "judge")
-    )
-    runs = [r for r in cand if isinstance(r, Run) and seq(r.id) >= fence]
-    return runs[-1] if runs else None
+    fence = task.needs.get("fence_seq", 0)
+    ids = [i for i in subjects.links.get(("run_about", task.id), ()) if seq(i) >= fence]
+    return subjects[max(ids, key=subjects.ordinal)] if ids else None
 
 
-def expected_run_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+def expected_run_refusal(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
     if (expected := data.get("expected_run")) is None:
         return None
     if not isinstance(expected, str) or not expected:
@@ -1543,7 +1532,7 @@ def can_steer(state: State, run: Run) -> bool:
     return pi_steerable(run) and not task_stopped(state, run) and isinstance(t, Task) and t.role != "parent"
 
 
-def answer_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+def answer_rule(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
     if why := expected_run_refusal(subjects, subject, data):
         return why
     if not (isinstance(t := subjects.get(subject), Task) and t.open):
@@ -1597,7 +1586,7 @@ def tell(state: State, event: Event) -> Result:
     return deliver(state, lane.id, event, wake=False, live=True), []
 
 
-def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+def tell_refusal(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
     if not isinstance(run := subjects.get(subject), Run):
         return "ccu tell runs inside a ccu run"
     ask = subjects.get(data.get("done", ""))
@@ -1616,7 +1605,7 @@ RULES["tell"] = tell_refusal
 HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(r := s[e.subject], read=max(r.read, e.data["read"]))), [])
 
 
-def operator_bound_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+def operator_bound_rule(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
     if (drv := drive_named(subjects, subject)) is None or not (drv.mail and drv.operator):
         return f"{subject} names no drive"
     if (session := data.get("session")) in (None, ""):
@@ -1640,7 +1629,7 @@ def operator_bound_rule(subjects: Mapping[str, Subject], subject: str, data: Map
     return f"session {sid!r} is already bound to {other}" if other else None
 
 
-def drive_pause_target(subjects: Mapping[str, Subject], subject: str) -> tuple[Ask | None, Lane | None]:
+def drive_pause_target(subjects: model.Subjects, subject: str) -> tuple[Ask | None, Lane | None]:
     if (drv := drive_named(subjects, subject)) is not None:
         return drv, ln if drv.lane and isinstance(ln := subjects.get(drv.lane), Lane) else None
     if isinstance(sub := subjects.get(subject), Ask) and sub.lane and isinstance(ln := subjects.get(sub.lane), Lane):
@@ -1651,7 +1640,7 @@ def drive_pause_target(subjects: Mapping[str, Subject], subject: str) -> tuple[A
     return None, None
 
 
-def drive_pause_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+def drive_pause_rule(subjects: model.Subjects, subject: str, data: Mapping[str, Any]) -> str | None:
     drv, ln = drive_pause_target(subjects, subject)
     if drv is None or ln is None:
         return f"{subject} names no drive"
@@ -1853,7 +1842,7 @@ def stop_lane(state: State, event: Event) -> Result:
     owner_run: Run | None = None
     stopping_owner = False
     keep = {t.id for t in state.live(Task) if t.lane == lane_id and (t.ask, t.needs.get("item")) in tds}
-    for s in state.opened.values():
+    for s in state.live(Subject):
         match s:
             case Task(lane=ln) if ln == lane_id and s.id not in keep:
                 updates.append(replace(s, wait=None, outcome="stopped", why=why))
