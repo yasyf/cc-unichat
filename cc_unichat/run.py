@@ -38,7 +38,7 @@ from .speak import ROLES, flat, system, told
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-STEP_TTL, WATCH_LIMIT, FIFO_TIMEOUT = "24h", 16 * 1024 * 1024, 20.0
+STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
 SIGNAL_WRAPPER = (
     'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
     '&& case "$(ps -ww -o command= -p "$w" 2>/dev/null)" in *" $1 "*) kill -USR1 "$w" 2>/dev/null;; esac; :'
@@ -1002,7 +1002,6 @@ async def pi_rpc(
         step = min(step * 1.5, 0.05)
     if not out_file.is_file():
         return fail(pi.err_tail(out_file, f"{command} failed"))
-    end_types = ("ccu.exit", "agent_settled") if command in ("steer", "follow_up") else ("ccu.exit",)
     with out_file.open("rb") as spool, watched(spool) as wake:
         spool.seek(pos)
         held = b""
@@ -1012,7 +1011,7 @@ async def pi_rpc(
                 ev = parse_json(line.removesuffix(b"\r"))
                 if ev.get("type") == "response" and ev.get("id") == rid:
                     return ev
-                if ev.get("type") in end_types:
+                if ev.get("type") == "ccu.exit":
                     return fail(pi.err_tail(out_file, f"pi exited ({ev.get('code')})"))
             if stopped and (why := stopped()):
                 raise RuntimeError(why)
@@ -1593,9 +1592,8 @@ def exit_code(ev: Mapping[str, Any]) -> int | None:
 
 
 async def remote_fifo_write(host: str, fifo: str, data: bytes) -> None:
-    write = '[ -p "$1" ] || exit 69; exec timeout "$2" sh -c \'cat > "$1"\' _ "$1"'
-    cmd = (*remote("step", "--stdin", host), "--", "sh", "-c", write, "_", fifo, str(FIFO_TIMEOUT))
-    await asyncio.wait_for(output(*cmd, stdin=data), FIFO_TIMEOUT + 15.0)
+    cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", 'exec cat > "$1"', "_", fifo)
+    await output(*cmd, stdin=data)
 
 
 def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
