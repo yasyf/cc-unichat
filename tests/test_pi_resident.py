@@ -1886,10 +1886,10 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
         entry = watch_entries[(host, step_id)] = run.WatchEntry(stream, pid, off)
         return entry
 
-    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if "destroy" in argv:
             destroyed.append(argv[-1])
-            return b""
+            return 0, ""
         if "python3" in argv and pi.REMOTE_PREP in argv:
             assert stdin is not None
             if fail_prep:
@@ -1907,7 +1907,7 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
             )
             if proc.returncode:
                 raise RuntimeError(proc.stderr.strip())
-            return proc.stdout.encode()
+            return 0, proc.stdout
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
             raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
             fifo_writes.append((list(argv), raw))
@@ -1918,19 +1918,19 @@ async def test_remote_pi_builder_start_and_kept_session_resume(tmp_path: Path, m
                     resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
                     out.write((json.dumps(resp) + "\n").encode())
             entry.changed.set()
-            return b""
+            return 0, ""
         if "git" in argv and "rev-parse" in argv:
             git_checks.append(list(argv))
             sha = argv[-1].removesuffix("^{commit}")
-            return f"{sha}\n{sha}\n".encode()
+            return 0, f"{sha}\n{sha}\n"
         if argv[1:3] == ("step", "--detach"):
             launched.append((list(argv), stdin if isinstance(stdin, bytes) else (stdin or "").encode()))
-            return json.dumps({"pid": "4242"}).encode()
-        return b""
+            return 0, json.dumps({"pid": "4242"})
+        return 0, ""
 
     monkeypatch.setattr(run, "remember_secrets", no_secrets)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)

@@ -133,10 +133,9 @@ def validate_package(entry: object) -> str | dict[str, Any]:
 
 def resolve_packages(profile: Mapping[str, Any]) -> tuple[str | dict[str, Any], ...]:
     cfg, raw, host = PROFILES.get("pi") or {}, profile.get("pi_packages"), profile.get("host")
-    base = cfg.get("packages", ())
     extra = ("local_packages", *(f"local_{k}_packages" for k in ("plugin", "web") if profile.get(k)))
-    more = extra if host == "local" else ("remote_packages",) if host == "remote" and not base else ()
-    seqs = [raw] if raw is not None else [base, *(cfg.get(k, ()) for k in more)]
+    more = extra if host == "local" else ("remote_packages",) if host == "remote" and not cfg.get("packages") else ()
+    seqs = [raw] if raw is not None else [cfg.get(k, ()) for k in ("packages", *more)]
     if any(isinstance(seq, str | bytes) or not isinstance(seq, Sequence) for seq in seqs):
         raise ValueError("pi packages must be a list")
     items = [validate_package(entry) for seq in seqs for entry in seq]
