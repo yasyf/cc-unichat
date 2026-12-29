@@ -590,6 +590,19 @@ def closed_line(
     return f"Closed{stamp}: {doc.MARKDOWN_LINK.sub(r'\1', REF.sub(r'\2', why)) if why else 'withdrawn'}"
 
 
+def answered_line(
+    state: State, dec: Decision, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
+) -> str | None:
+    if dec.open or dec.answer is None or rejected(state, dec, posts):
+        return None
+    when = dec.answered_at
+    same = bool(when and at) and clock(state, when, "%Y-%m-%d") == clock(state, at, "%Y-%m-%d")
+    stamp = f" {clock(state, when, '%-I:%M %p' if same else '%b %-d %-I:%M %p')}" if when else ""
+    raw, lbl = dec.answer.strip(), answer_label(dec)
+    actual = raw if lbl == "answered" and raw else lbl
+    return f"Answered{stamp}: {doc.MARKDOWN_LINK.sub(r'\1', REF.sub(r'\2', actual)) if actual else 'answered'}"
+
+
 def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
     dec = page.id.startswith("page-dec-")
     s = state.subjects.get(page.id.removeprefix("page-") if dec else page.about)

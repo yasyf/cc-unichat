@@ -3,7 +3,7 @@ import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, non
 import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
 import { canUndoRetained, normalizeOptions, type AnswerPayload, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption, type FocusedItem, type InFlightAction, type LinkedPageData, type PendingRetry } from "./decision";
-import { mergeLinkMaps, type LinkMap, type PageBlock } from "./cc-page";
+import { mergeLinkMaps, parseStandalonePagePayload, type PageBlock } from "./cc-page";
 
 interface Decision extends DecisionItem {
   page_content_url?: string | null;
@@ -910,18 +910,10 @@ export function useBoard() {
       if (drive === null && typeof location !== "undefined" && typeof history !== "undefined") {
         history.replaceState(null, "", linkedPageRouteHref(resolvedDrive, id));
       }
-      const d = result.data;
-      const withdrawnReason = nonEmptyText(d.withdrawn_reason) || null;
-      const data: LinkedPageData = withdrawnReason
-        ? { id: nonEmptyText(d.id) || id, title: nonEmptyText(d.title) || nonEmptyText(d.id) || id, story: null, glance: null, page_blocks: [], links: {}, withdrawn_reason: withdrawnReason }
-        : {
-          id: nonEmptyText(d.id) || id,
-          title: nonEmptyText(d.title) || nonEmptyText(d.id) || id,
-          story: typeof d.story === "string" && d.story.trim() ? d.story : null,
-          glance: isRecord(d.glance) ? (d.glance as DecisionGlance) : null,
-          page_blocks: Array.isArray(d.page_blocks) ? (d.page_blocks as PageBlock[]) : [],
-          links: isRecord(d.links) ? (d.links as LinkMap) : {},
-        };
+      const parsed = parseStandalonePagePayload(result.data);
+      const data: LinkedPageData = parsed
+        ? { ...parsed, id: nonEmptyText(result.data.id) || id, title: nonEmptyText(result.data.title) || nonEmptyText(result.data.id) || id }
+        : { id, title: id, story: null, glance: null, page_blocks: [], links: {} };
       patch({
         ...(drive === null ? { route: { kind: "page" as const, drive: encodeURIComponent(resolvedDrive), pageId: encodeURIComponent(id) }, selectedDriveId: resolvedDrive } : {}),
         linkedPage: { driveId: resolvedDrive, pageId: id, loading: false, status: null, data, error: null },

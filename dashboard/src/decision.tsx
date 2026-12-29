@@ -1,7 +1,7 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
 import {
-  Blocks, normalizeVisualBlock, RichText, toCcPageDoc,
+  Blocks, mergeCardAndPageBlocks, normalizeVisualBlock, RichText, toCcPageDoc,
   type DecisionGlance, type LinkedPageData, type LinkMap, type PageBlock,
 } from "./cc-page";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
@@ -601,13 +601,17 @@ export function LinkedPageView({
 
   const title = page ? nonEmptyText(page.title) || nonEmptyText(page.id) || "Page" : "";
   const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
+  const answeredLine = nonEmptyText(page?.answered_line);
+  const mergedBlocks = React.useMemo(
+    () => (page ? mergeCardAndPageBlocks(page.card_blocks, page.page_blocks, page.story) : []),
+    [page],
+  );
   const hasContent = React.useMemo(() => {
-    if (!page || withdrawnReason) return false;
-    const rawBlocks = Array.isArray(page.page_blocks) ? page.page_blocks : [];
-    if (rawBlocks.some((b) => b && typeof b === "object" && b.kind === "custom")) return true;
-    const doc = toCcPageDoc(page);
+    if (!page) return false;
+    if (mergedBlocks.some((b) => b && typeof b === "object" && b.kind === "custom")) return true;
+    const doc = toCcPageDoc({ ...page, card_blocks: undefined, page_blocks: mergedBlocks });
     return Boolean(doc.summary || doc.glance || doc.blocks.length > 0);
-  }, [page, withdrawnReason]);
+  }, [page, mergedBlocks]);
 
   return (
     <Card id="linked-page-content" className="decision-card linked-page-card min-w-0 gap-[0.55rem]! px-3 py-2.5! sm:gap-3! sm:px-5 sm:py-4! md:px-[1.375rem]" data-page-id={safeId || undefined} data-drive-id={driveId || undefined}>
@@ -621,22 +625,26 @@ export function LinkedPageView({
           {onRetry && errorStatus !== 404 && <Button type="button" onClick={onRetry}>Try again</Button>}
           {errorStatus !== 404 && htmlLink}
         </div>
-      ) : withdrawnReason ? (
-        <>
-          <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
-          <p className="withdrawn-reason m-0 text-sm text-muted-foreground [overflow-wrap:anywhere]">{withdrawnReason}</p>
-          {htmlLink}
-        </>
       ) : (
         <>
+          {withdrawnReason && (
+            <p className="withdrawn-reason m-0 rounded-md border border-border bg-secondary/50 px-3 py-2 text-sm font-medium text-muted-foreground [overflow-wrap:anywhere]" role="status">
+              {withdrawnReason}
+            </p>
+          )}
+          {answeredLine && (
+            <p className="answered-reason m-0 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-950 [overflow-wrap:anywhere] dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100" role="status">
+              {answeredLine}
+            </p>
+          )}
           <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
           {hasContent ? (
             <div className="decision-blocks linked-page-blocks flex min-w-0 flex-col gap-3">
-              <Blocks story={page.story} glance={page.glance} blocks={page.page_blocks} links={page.links} deferMount={false} renderCustom={renderCustomTrial} />
+              <Blocks story={page.story} glance={page.glance} blocks={mergedBlocks} links={page.links} deferMount={false} renderCustom={renderCustomTrial} />
             </div>
-          ) : (
+          ) : !withdrawnReason && !answeredLine ? (
             <p className="muted-state m-0 text-sm text-muted-foreground">No additional details on this page.</p>
-          )}
+          ) : null}
           {htmlLink}
         </>
       )}

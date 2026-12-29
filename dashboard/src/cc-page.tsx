@@ -28,7 +28,8 @@ export interface PageBlock {
 }
 export interface LinkedPageData {
   id: string; title: string; story: string | null; glance: DecisionGlance | null;
-  page_blocks: readonly PageBlock[]; links: LinkMap | null; withdrawn_reason?: string | null; live_decision_href?: string | null;
+  page_blocks: readonly PageBlock[]; card_blocks?: readonly PageBlock[] | null; links: LinkMap | null;
+  withdrawn_reason?: string | null; answered_line?: string | null; live_decision_href?: string | null;
 }
 export interface RichTextProps { text?: string | null; links?: LinkMap | null; }
 export interface BlocksProps {
@@ -38,7 +39,7 @@ export interface BlocksProps {
 }
 export interface CcPageDocInput {
   id?: string | null; title?: string | null; story?: string | null; glance?: DecisionGlance | null;
-  page_blocks?: readonly PageBlock[] | null; links?: LinkMap | null; changeContext?: ChangeRenderContext | null;
+  page_blocks?: readonly PageBlock[] | null; card_blocks?: readonly PageBlock[] | null; links?: LinkMap | null; changeContext?: ChangeRenderContext | null;
 }
 
 type Rec = Record<string, unknown>;
@@ -409,6 +410,65 @@ function convertBlock(
   }
 }
 
+function blockDedupKey(raw: PageBlock): string | null {
+  const b = normalizeVisualBlock(raw), norm = (v: unknown) => nonEmptyText(v).replace(/\s+/g, " ").toLowerCase();
+  switch (b.kind) {
+    case "text":
+    case "callout":
+    case "risk":
+      return norm(b.text) ? `text:${norm(b.text)}` : null;
+    case "story": {
+      const h = norm(b.happened), m = norm(b.matters);
+      return h || m ? `story:${h}\0${m}` : null;
+    }
+    case "options": {
+      const opts = Array.isArray(b.options)
+        ? b.options.map((o) => (isRecord(o) ? `${norm(o.label)}|${norm(o.detail)}|${norm(o.cost)}` : norm(o))).filter(Boolean)
+        : [];
+      return opts.length ? `options:${norm(b.recommended)}:${norm(b.reason)}:${opts.join("\x1f")}` : null;
+    }
+    case "table": {
+      const cols = Array.isArray(b.columns) ? b.columns.map(norm) : [];
+      const rows = Array.isArray(b.rows)
+        ? b.rows.map((r) => (Array.isArray(r) ? r.map(norm) : isRecord(r) && Array.isArray(r.cells) ? r.cells.map((c) => norm(isRecord(c) ? c.text : c)) : []))
+        : [];
+      return rows.length ? `table:${norm(b.title)}:${JSON.stringify([cols, rows])}` : null;
+    }
+    case "diagram":
+      return isRecord(b.arch) ? `arch:${JSON.stringify(b.arch)}` : `diagram:${b.format === "dot" ? "dot" : "mermaid"}:${norm(b.source)}`;
+    case "chart":
+      return `chart:${JSON.stringify(b.data ?? b.spec ?? "")}`;
+    case "compare":
+      return `compare:${JSON.stringify(b.options ?? [])}`;
+    case "code":
+      return `code:${norm(b.language)}:${norm(b.source)}`;
+    case "change":
+      return nonEmptyText(b.change) ? `change:${nonEmptyText(b.change)}` : null;
+    default:
+      return null;
+  }
+}
+
+export function mergeCardAndPageBlocks(
+  cardBlocks: readonly PageBlock[] | null | undefined,
+  pageBlocks: readonly PageBlock[] | null | undefined,
+  story?: string | null,
+): PageBlock[] {
+  const card = Array.isArray(cardBlocks) ? cardBlocks.filter((b): b is PageBlock => Boolean(b && typeof b === "object" && typeof b.kind === "string")) : [];
+  const page = Array.isArray(pageBlocks) ? pageBlocks.filter((b): b is PageBlock => Boolean(b && typeof b === "object" && typeof b.kind === "string")) : [];
+  if (!card.length) return page;
+  const seen = new Set<string>(), storyNorm = nonEmptyText(story).replace(/\s+/g, " ").toLowerCase();
+  if (storyNorm) seen.add(`text:${storyNorm}`);
+  const out: PageBlock[] = [];
+  for (const b of [...card, ...page]) {
+    const key = blockDedupKey(b);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(b);
+  }
+  return out;
+}
+
 export function toCcPageDoc(input: CcPageDocInput, opts: { standalone?: boolean } = {}): PageDoc {
   const links = isRecord(input.links) ? (input.links as LinkMap) : null;
   const title = nonEmptyText(input.title) || nonEmptyText(input.id) || "Page";
@@ -421,14 +481,12 @@ export function toCcPageDoc(input: CcPageDocInput, opts: { standalone?: boolean 
     if (status || changed || next || why) glance = { tone: normalizeTone(input.glance.tone, "info"), status, ...(changed ? { changed } : {}), next, ...(why ? { why } : {}) };
   }
   const blocks: Block[] = [];
-  for (const raw of Array.isArray(input.page_blocks) ? input.page_blocks : []) {
-    if (raw && typeof raw === "object" && typeof raw.kind === "string") {
-      blocks.push(...convertBlock(raw, links, {
-        standalone: opts.standalone,
-        changeContext: input.changeContext,
-        onHoistGlance: (g) => (glance ? false : ((glance = g), true)),
-      }));
-    }
+  for (const raw of mergeCardAndPageBlocks(input.card_blocks, input.page_blocks, input.story)) {
+    blocks.push(...convertBlock(raw, links, {
+      standalone: opts.standalone,
+      changeContext: input.changeContext,
+      onHoistGlance: (g) => (glance ? false : ((glance = g), true)),
+    }));
   }
   return { title, ...(summary ? { summary } : {}), ...(glance ? { glance } : {}), blocks };
 }
@@ -615,19 +673,21 @@ export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null 
   if (!isRecord(raw)) return null;
   const id = nonEmptyText(raw.id), title = nonEmptyText(raw.title) || id;
   const withdrawnReason = nonEmptyText(raw.withdrawn_reason) || null;
-  if (!title && !withdrawnReason && !Array.isArray(raw.page_blocks) && !Array.isArray(raw.blocks)) return null;
-  if (withdrawnReason) {
-    return { id: id || "page", title: title || "Page", story: null, glance: null, page_blocks: [], links: {}, withdrawn_reason: withdrawnReason };
-  }
+  const answeredLine = nonEmptyText(raw.answered_line) || null;
   const rawBlocks = Array.isArray(raw.page_blocks) ? raw.page_blocks : Array.isArray(raw.blocks) ? raw.blocks : [];
-  const liveDecisionHref = resolveLiveDecisionHref(raw.live_decision_href);
+  const cardBlocks = Array.isArray(raw.card_blocks) ? (raw.card_blocks as PageBlock[]) : [];
+  if (!title && !withdrawnReason && !answeredLine && !rawBlocks.length && !cardBlocks.length) return null;
+  const liveDecisionHref = withdrawnReason || answeredLine ? null : resolveLiveDecisionHref(raw.live_decision_href);
   return {
     id: id || "page",
     title: title || "Page",
     story: typeof raw.story === "string" && raw.story.trim() ? raw.story : typeof raw.summary === "string" && raw.summary.trim() ? raw.summary : null,
     glance: isRecord(raw.glance) ? (raw.glance as DecisionGlance) : null,
     page_blocks: rawBlocks as PageBlock[],
+    ...(cardBlocks.length ? { card_blocks: cardBlocks } : {}),
     links: isRecord(raw.links) ? (raw.links as LinkMap) : {},
+    ...(withdrawnReason ? { withdrawn_reason: withdrawnReason } : {}),
+    ...(answeredLine ? { answered_line: answeredLine } : {}),
     ...(liveDecisionHref ? { live_decision_href: liveDecisionHref } : {}),
   };
 }
@@ -654,8 +714,9 @@ export function readStandalonePage(
 
 export function StandalonePageApp({ page, error = null, search }: { page: LinkedPageData | null; error?: string | null; search?: string }) {
   const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
-  const doc = React.useMemo(() => (page && !withdrawnReason ? toCcPageDoc(page, { standalone: true }) : null), [page, withdrawnReason]);
-  const liveDecisionHref = withdrawnReason ? null : resolveLiveDecisionHref(page?.live_decision_href);
+  const answeredLine = nonEmptyText(page?.answered_line);
+  const doc = React.useMemo(() => (page ? toCcPageDoc(page, { standalone: true }) : null), [page]);
+  const liveDecisionHref = withdrawnReason || answeredLine ? null : resolveLiveDecisionHref(page?.live_decision_href);
   const driveId = readDriveFromSearch(search);
   return (
     <main id="standalone-page" className="standalone-page mx-auto flex w-full max-w-[56rem] flex-col gap-3 px-3 py-4 sm:px-5 sm:py-6" data-readonly-page="true" data-page-id={page?.id || undefined}>
@@ -668,12 +729,17 @@ export function StandalonePageApp({ page, error = null, search }: { page: Linked
           ← Back to drive
         </a>
       )}
-      {withdrawnReason ? (
-        <section className="withdrawn-card-page rounded-lg border border-border bg-card p-5 text-card-foreground">
-          <h1 className="m-0 text-lg font-semibold [overflow-wrap:anywhere]">{nonEmptyText(page?.title) || nonEmptyText(page?.id) || "Withdrawn card"}</h1>
-          <p className="withdrawn-reason mt-1.5 mb-0 text-sm text-muted-foreground [overflow-wrap:anywhere]">{withdrawnReason}</p>
+      {withdrawnReason && (
+        <section className="withdrawn-card-page rounded-lg border border-border bg-card px-4 py-3 text-card-foreground" role="status">
+          <p className="withdrawn-reason m-0 text-sm font-medium text-muted-foreground [overflow-wrap:anywhere]">{withdrawnReason}</p>
         </section>
-      ) : doc ? (
+      )}
+      {answeredLine && (
+        <section className="answered-card-page rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100" role="status">
+          <p className="answered-reason m-0 text-sm font-medium [overflow-wrap:anywhere]">{answeredLine}</p>
+        </section>
+      )}
+      {doc ? (
         <CcPageView doc={doc} mode="standalone" />
       ) : (
         <section className="rounded-lg border border-border bg-card p-5 text-card-foreground">
