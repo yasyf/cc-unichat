@@ -191,7 +191,7 @@ test("DriveContext renders scoped undelivered alerts without retry controls and 
       }}
     />,
   );
-  expect(html).not.toContain("hidden=\"\"");
+  expect(html).toContain('id="context-card" role="region" aria-labelledby="context-heading">');
   expect(html).toContain("Undelivered alerts (2)");
   expect(html).toContain("Problem reported");
   expect(html).toContain("Repeated fault");

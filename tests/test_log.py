@@ -32,7 +32,7 @@ from cc_unichat.daemon import Daemon, Drives, logged
 from cc_unichat.hosts import META
 from cc_unichat.intake import Follower, Heard, Transport, mailboxes
 from cc_unichat.log import DriveLog, Log, StateError
-from cc_unichat.meta import Defect
+from cc_unichat.meta import Alert, Defect
 from cc_unichat.model import (
     OWNER,
     Ask,
@@ -878,6 +878,20 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             id="o/r#1@aaaaaaa.past", wait=OWNER, ask="ask-1", lane="lane-1", doc={}, change="o/r#1", head="a" * 40
         ),
         Defect(id="defect-1.0", wait=None, signatures=("a:KeyError", "b:ValueError"), tasked=2, ask="ask-1"),
+        Alert(
+            id="ccu-drive-a-4.0",
+            wait=None,
+            category="problem",
+            summary="Problem reported",
+            post_id="ccu-drive-a-4.0",
+            about="problem-4",
+            lane="lane-1",
+            at=10.0,
+            code=1,
+            drive="drive-a",
+            run="run-1",
+            seq=4,
+        ),
         Page(
             id="page-1",
             wait=None,
