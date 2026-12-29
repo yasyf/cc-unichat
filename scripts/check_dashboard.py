@@ -5883,7 +5883,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     assert "Drive 2 colliding d15 body." not in pop_txt
                     assert pop.locator('meta[name="ccu-token"]').count() == 0
                     assert pop.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
-                    assert pop.locator("a[href='/#/drives/drive-1']").count() >= 1
+                    assert pop.locator(f"a.standalone-live-decision-link[href='/#/drives/drive-1/decisions/{d15}']").count() == 1
+                    assert pop.locator("a.standalone-back-link").count() == 0
                     assert _link_loc(pop.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1").inner_text() == "Linked brief"
                     assert not click_errs and not click_console_errs, (click_errs, click_console_errs)
                     assert not any((p.startswith("/api/") and p != f"/api/pages/page-{d15}") or p == "/stream" for p, _, _ in click_resps), click_resps
