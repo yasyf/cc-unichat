@@ -42,7 +42,7 @@ def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mappin
 
 
 def prepare(
-    state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False
+    state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False, base_seq: int | None = None
 ) -> str | Mapping[str, Any]:
     if kind not in TOOLS:
         return kind
@@ -122,7 +122,9 @@ def prepare(
             return f"{subject} is outside this run's lane"
         try:
             plan = (
-                drive.plan_start(subjects, subject, data.get("drive"), local=local, base_seq=state.seq + 1)
+                drive.plan_start(
+                    subjects, subject, data.get("drive"), local=local, base_seq=state.seq + 1 if base_seq is None else base_seq
+                )
                 if kind == "drive.started"
                 else drive.plan_revise(subjects, subject, data.get("revise"), local=local)
             )
@@ -472,6 +474,7 @@ class Daemon:
                 runner.SENT_SCOPE.reset(tok)
         self.timer: asyncio.TimerHandle | None = None
         self.running, self.follows = set[asyncio.Task[None]](), dict[str, asyncio.Task[None]]()
+        self._listeners = set[asyncio.Task[None]]()
         self.followers, self.awake = dict[asyncio.Event, str](), asyncio.Event()
         self.publishing = dict[str, str]()
         self.prep: dict[str, asyncio.Semaphore] = {} if prep is None else prep
@@ -513,14 +516,30 @@ class Daemon:
             self.append("host.woke", "host", {}, None, None)
         self.drift = drift
 
-    def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
+    def append(
+        self,
+        kind: str,
+        subject: str,
+        data: Mapping[str, Any],
+        done: str | None,
+        queued: int | None,
+        *,
+        build: Callable[[int], Mapping[str, Any]] | None = None,
+    ) -> State:
         was_paused = self._is_paused()
         if not was_paused:
             self.wake()
-        before, at = self.state, self.now()
+        before, at, ev_data = self.state, self.now(), data
         slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
         try:
-            self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+            if build is not None:
+                def _capture(seq: int) -> Mapping[str, Any]:
+                    nonlocal ev_data
+                    ev_data = build(seq)
+                    return ev_data
+                self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued, build=_capture)
+            else:
+                self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         finally:
             if slot_tok is not None:
                 hosts.SLOT_COUNTS.reset(slot_tok)
@@ -539,7 +558,7 @@ class Daemon:
             if subject == task or (isinstance(moved, Run) and moved.about == task) or task in started or before.subjects.get(task) is not self.state.subjects.get(task):
                 woke.set()
         for watch in self.watchers:
-            watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
+            watch(before, self.state, Event(self.state.seq, at, kind, subject, ev_data))
         if kind in ("run.ended", "deadline.fired") and isinstance(moved, Run):
             if not moved.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}):
                 self.log.drop(*ids)
@@ -553,6 +572,10 @@ class Daemon:
         }:
             self.drop({eid for eid, e in self.log.pending("cci.follow") if e.data.get("drive") in gone})
         now_paused = self._is_paused()
+        if not was_paused and now_paused:
+            for task in list(self._listeners):
+                if task is not asyncio.current_task():
+                    task.cancel()
         freed = self.slots.sync(self.drive, self.state, paused=now_paused, at=at) if self.slots else False
         if not now_paused:
             for id, effect in outbox:
@@ -582,6 +605,9 @@ class Daemon:
             self.publishing[id] = effect.data["post"]
         task = asyncio.create_task(self.execute(id, effect), name=id)
         self.running.add(task)
+        if effect.kind in ("subscribe", "cci.follow"):
+            self._listeners.add(task)
+            task.add_done_callback(self._listeners.discard)
         task.add_done_callback(lambda t: (self.running.discard(t), self.publishing.pop(id, None)))
 
     def live_run(self, run_id: str) -> bool:
@@ -638,6 +664,8 @@ class Daemon:
             self.publishing.pop(id, None)
             for var, tok in tokens:
                 var.reset(tok)
+        if self._is_paused():
+            return
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
@@ -954,9 +982,10 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local), str):
+        next_seq = self.log.next_seq(self.state.seq)
+        if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local, base_seq=next_seq), str):
             return {"refused": ev_data}
-        trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
+        trial = Event(next_seq, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
             reduce.applied(self.state, trial)
         except Exception as error:  # still tallied, so a handler bug earns its fix
@@ -967,12 +996,23 @@ class Daemon:
             return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
         if check:
             return drive.check_summary(self.state, ev_data["plan"])
-        state = self.append(kind, subject, ev_data, None, None)
+        committed: list[Mapping[str, Any]] = [ev_data]
+
+        def _build_start(seq: int) -> Mapping[str, Any]:
+            if seq == next_seq:
+                return ev_data
+            rebuilt = prepare(self.state, "drive.started", subject, data, local=local, base_seq=seq)
+            if isinstance(rebuilt, str):
+                raise ValueError(rebuilt)
+            committed[0] = rebuilt
+            return rebuilt
+
+        state = self.append(kind, subject, ev_data, None, None, build=_build_start if kind == "drive.started" else None)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         if kind in ("drive.started", "drive.revised"):
-            return drive.reply(state, ev_data["plan"]["ask_id"])
+            return drive.reply(state, committed[0]["plan"]["ask_id"])
         if kind == "lane.stopped":
             return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
@@ -1089,6 +1129,10 @@ class Daemon:
             pass
         finally:
             writer.close()
+
+
+def _valid_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not any(c.isspace() or c in "/\x00" for c in value)
 
 
 class Drives:
@@ -1317,22 +1361,115 @@ class Drives:
             return None, f"{rid} is a remote run and must call the daemon over the tailnet"
         return owned_drive, None
 
-    def _get(self, req: Mapping[str, Any], *, local: bool = True) -> Daemon | str:
-        dr, why = self._resolve_drive(req, local=local)
-        if why is not None or dr is None:
-            return why or "drive id is required"
-        if dr in self.daemons:
-            return self.daemons[dr]
-        return f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"
+    def _prestart_drive(self, subject: Any) -> tuple[str | None, str | None]:
+        if not _valid_id(subject):
+            return None, "drive id is required"
+        rows = [(dr, k) for dr, k in self.store.subject_drives(subject) if k == "Lane"]
+        if len(rows) != 1:
+            return None, f"ambiguous drive for lane {subject}" if rows else "drive id is required"
+        dr = rows[0][0]
+        if self.store.inert(dr):
+            return None, f"drive {dr} is inert"
+        if (dm := self.daemons.get(dr)) is not None and not any(dm.state.of(Ask)):
+            return dr, None
+        return None, "drive id is required"
+
+    def _boot_listeners(self, dm: Daemon, *, created: bool = False) -> None:
+        if self.store.paused(dm.drive) or not dm.ready:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        from . import cci, intake
+
+        if created and "subscribe" in self.executors and intake.TRANSPORT not in dm.state.subjects:
+            dm.submit("transport.start", intake.TRANSPORT, {})
+        if "cci.follow" in self.executors:
+            drives = cci.drives()
+            want = ({"ccu"} | {d for d in drives if d != "context"}) if created else set()
+            if (created or intake.CCU in dm.state.subjects) and "context" in drives and any(ln.context for ln in dm.state.of(Lane)):
+                want.add("context")
+            for d in sorted(want):
+                if (sid := f"cci:{d}") not in dm.state.subjects:
+                    dm.submit("cci.start", sid, {})
+
+    def _configure_lane(self, request: Mapping[str, Any], *, local: bool) -> dict[str, Any]:
+        raw_data = request.get("data")
+        if raw_data is not None and not isinstance(raw_data, Mapping):
+            return {"refused": "data must be an object"}
+        data, subject = raw_data or {}, request.get("subject", "")
+        dr, why = self._resolve_drive(request, local=local)
+        if not local or data.get("run"):
+            if why is not None or dr is None:
+                return {"refused": why or "drive id is required"}
+            if dr not in self.daemons:
+                return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}
+            return self.daemons[dr].answer(request, local=local)
+        if why is not None and why != "drive id is required":
+            return {"refused": why}
+        if not _valid_id(subject):
+            return {"refused": f"invalid lane id {subject!r}"}
+        rows = self.store.subject_drives(subject)
+        if len(rows) > 1:
+            return {"refused": f"ambiguous drive for lane {subject}"}
+        created = False
+        if rows:
+            owner, skind = rows[0]
+            if dr is not None and owner != dr:
+                return {"refused": f"{subject} belongs to drive {owner}, not {dr}"}
+            if skind != "Lane":
+                return {"refused": f"{subject} is not a lane"}
+            if self.store.inert(owner):
+                return {"refused": f"drive {owner} is inert"}
+            if (dm := self.daemons.get(owner)) is None:
+                return {"refused": f"unknown drive {owner}"}
+            if dr is None and any(dm.state.of(Ask)):
+                return {"refused": "drive id is required"}
+            target = owner
+        else:
+            target = subject if dr is None else dr
+            if not _valid_id(target):
+                return {"refused": f"invalid drive id {target!r}"}
+            if self.store.inert(target):
+                return {"refused": f"drive {target} is inert"}
+            if (dm := self.daemons.get(target)) is not None:
+                if roots := [ln.id for ln in dm.state.of(Lane) if ln.parent is None and ln.id != subject]:
+                    return {"refused": f"drive {target} already has lane {roots[0]} (one lane per drive)"}
+                if dr is None:
+                    return {"refused": f"drive {target} already exists"}
+            else:
+                if isinstance(ev_data := prepare(State(), "lane.configured", subject, data, local=True), str):
+                    return {"refused": ev_data}
+                try:
+                    reduce.applied(State(), Event(1, self.now(), "lane.configured", subject, json.loads(json.dumps(ev_data))))
+                except Exception as error:
+                    return {"refused": f"lane.configured {subject} cannot be applied: {type(error).__name__}: {error}"}
+                dm, created = self.open(target), True
+        out = dm.answer(request, local=True)
+        if created and "refused" in out and dm.state.seq == 0:
+            self.daemons.pop(target, None)
+            return out
+        if "refused" not in out:
+            self._boot_listeners(dm, created=created)
+            return out | {"drive": target}
+        return out
 
     def answer(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+        kind = request.get("kind")
+        if kind == "lane.configured":
+            return self._configure_lane(request, local=local)
         dr, why = self._resolve_drive(request, local=local)
+        if why == "drive id is required" and local and kind in ("drive.check", "drive.started"):
+            raw = request.get("data")
+            if not (isinstance(raw, Mapping) and raw.get("run")):
+                dr, why = self._prestart_drive(request.get("subject", ""))
         if why is not None or dr is None:
             return {"refused": why or "drive id is required"}
-        if self.store.inert(dr) and request.get("kind") in ("show", "spend", "log"):
+        if self.store.inert(dr) and kind in ("show", "spend", "log"):
             return read_db(
                 self.store.db,
-                request["kind"],
+                kind,
                 request.get("subject", ""),
                 request.get("data") or {},
                 now=self.now(),
@@ -1341,9 +1478,12 @@ class Drives:
             )
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}
-        return self.daemons[dr].answer(request, local=local)
+        out = self.daemons[dr].answer(request, local=local)
+        return out | {"drive": dr} if kind == "drive.started" and "refused" not in out else out
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+        if request.get("kind") in ("lane.configured", "drive.check", "drive.started"):
+            return self.answer(request, local=local)
         dr, why = self._resolve_drive(request, local=local)
         if why is not None or dr is None:
             return {"refused": why or "drive id is required"}

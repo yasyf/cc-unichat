@@ -12,7 +12,7 @@ from .changes import REPOS, named, spawned
 from .daemon import Daemon, Drives
 from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower
-from .model import Effect, State
+from .model import Effect, Lane, State
 from .reduce import HANDLERS
 from .webhook import deliver
 
@@ -52,11 +52,23 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
     if isinstance(drive := record.get("drive"), str) and (drive == "ccu" or drive.startswith("ccu-")):
         if isinstance(raw_seq := record["seq"], bool):
             raise TypeError("ccu record seq must be an int")
-        data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": int(raw_seq)}
-        if path := (record.get("refs") or {}).get("path"):
-            data["text"] = Path(path).read_text()
         if (to := record.get("to")) is not None and not isinstance(to, list):
             raise TypeError("ccu record to must be a list")
+        seq_n = int(raw_seq)
+        if drive == "ccu" and getattr(daemon, "drive", ""):
+            if isinstance(fl := daemon.state.subjects.get(CCU), Follower) and seq_n <= fl.cursor:
+                return
+            box = f"@{drive}"
+            if not any(
+                isinstance(daemon.state.subjects.get(t.removesuffix(box)), Lane)
+                for t in (to or ())
+                if isinstance(t, str) and ("@" not in t or t.endswith(box))
+            ):
+                daemon.submit("cci.record", CCU, {"seq": seq_n})
+                return
+        data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": seq_n}
+        if path := (record.get("refs") or {}).get("path"):
+            data["text"] = Path(path).read_text()
         daemon.submit("cci.record", f"cci:{drive}", data)
     elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
         body, path = record["body"], (record.get("refs") or {}).get("path") or ""
@@ -85,15 +97,16 @@ def follower(daemon: Daemon | Drives) -> Executor:
         drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
         subject = f"cci:{drive}"
         cur_dr = hosts.DRIVE.get()
-        target: Daemon | None = (
-            (daemon.daemons.get(cur_dr) if cur_dr and not daemon.store.paused(cur_dr) else None)
-            or next(
-                (d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr) and subject in d.state.subjects),
-                None,
-            )
-            if isinstance(daemon, Drives)
-            else daemon
-        )
+        if isinstance(daemon, Drives):
+            if cur_dr:
+                target: Daemon | None = daemon.daemons.get(cur_dr) if not daemon.store.paused(cur_dr) else None
+            else:
+                subs = [
+                    d for dr, d in daemon.daemons.items() if not daemon.store.paused(dr) and subject in d.state.subjects
+                ]
+                target = subs[0] if len(subs) == 1 else None
+        else:
+            target = daemon
         if target is None:
             return None
         params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES.get(drive, ()))]
@@ -106,10 +119,14 @@ def follower(daemon: Daemon | Drives) -> Executor:
             status = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)).split(b" ", 2)[1]
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
+            if isinstance(daemon, Drives) and daemon.store.paused(target.drive):
+                return None
             target.submit("cci.up", subject, attempt)
             if drive == "github":
                 target.submit("github.missed", drive, {})
             async for line in reader:
+                if isinstance(daemon, Drives) and daemon.store.paused(target.drive):
+                    return None
                 if not line.startswith(b"data: "):
                     continue
                 try:

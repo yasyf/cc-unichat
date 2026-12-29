@@ -3726,3 +3726,479 @@ def test_carry_keeps_search_fill_off_outage_path_and_search_is_exact_while_filli
         check_search(want_a)
     finally:
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_serve_new_drive_create_start_once_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from click.testing import CliRunner
+
+    legacy_path, db_path = tmp_path / "legacy.db", tmp_path / "log.db"
+    legacy = Log(legacy_path)
+    st, _ = legacy.append(State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+    st, out = legacy.append(st, 2.0, "lane.asked", "lane-a", {"text": "Existing work"})
+    ask_a = f"ask-{st.seq}"
+    out_id, run_a = next((i, e.data["run"]) for i, e in out if e.kind == "run.start")
+    st, _ = legacy.append(st, 3.0, "run.started", run_a, {"stream": "/s/a.jsonl", "pid": 1}, done=out_id)
+    st, _ = legacy.append(st, 4.0, "run.ended", run_a, {"outcome": "ok"})
+    st, _ = legacy.append(st, 5.0, "lane.configured", "lane-archived", {"channel": "C9"})
+    legacy.db.close()
+
+    store = log.DriveLog(db_path)
+    log.carry(Log(legacy_path, readonly=True), store, {"lane-a": ask_a}, archive="archive")
+    store.db.close()
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    defn = {"deliverable": "Ship new drive", "items": [{"id": "w1", "worker": "builder", "brief": "first unit"}]}
+    defn_path = tmp_path / "defn.json"
+    defn_path.write_text(json.dumps(defn))
+
+    starts, follows = list[str](), list[str]()
+    follow_hit = asyncio.Event()
+
+    async def inert_start(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        starts.append(rid := effect.data["run"])
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 42}
+
+    async def inert_follow(_id: str, effect: Effect, _state: State) -> None:
+        follows.append(effect.data["run"])
+        follow_hit.set()
+        await asyncio.sleep(60)
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop) | {"run.start": inert_start, "run.follow": inert_follow})
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def run_entry() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    async def run_cli(args: list[str], *, env: dict[str, str] | None = None) -> Any:
+        return await asyncio.to_thread(CliRunner().invoke, cli.main, args, env=env)
+
+    t1, dr1 = await run_entry()
+    try:
+        sock = tmp_path / "ccu.sock"
+        assert dr1.store.drives() == [ask_a] and list(dr1.daemons) == [ask_a]
+
+        r_cfg1 = await run_cli(["lane", "lane-new", "--model", "opus", "--brief", "Initial goal"])
+        assert r_cfg1.exit_code == 0 and json.loads(r_cfg1.output)["drive"] == "lane-new", r_cfg1.output
+        assert "lane-new" in dr1.daemons
+
+        r_cfg2 = await run_cli(["lane", "lane-new", "--ledger", "configured before start"])
+        assert r_cfg2.exit_code == 0 and json.loads(r_cfg2.output)["drive"] == "lane-new", r_cfg2.output
+
+        r_chk = await run_cli(["drive", "check", "lane-new", str(defn_path)])
+        assert r_chk.exit_code == 0 and r_chk.output.startswith("ok: 1 item") and starts == [], r_chk.output
+
+        r_start = await run_cli(["drive", "start", "lane-new", str(defn_path)])
+        assert r_start.exit_code == 0, r_start.output
+        started = json.loads(r_start.output)
+        assert started["drive"] == "lane-new" and started["ask"] != ask_a
+        new_ask, new_task = started["ask"], started["tasks"]["w1"]
+        await asyncio.wait_for(follow_hit.wait(), 5.0)
+        new_run = next(r.id for r in dr1.daemons["lane-new"].state.live(Run) if r.about == new_task)
+        assert starts == [new_run] and follows == [new_run]
+        assert dr1.store.pending("lane-new", "run.start") == [] and len(dr1.store.pending("lane-new", "run.follow")) == 1
+
+        assert (await _unix_rpc(sock, {"kind": "show", "subject": new_ask})) == {"refused": "drive id is required"}
+        assert (await _unix_rpc(sock, {"drive": "ghost", "kind": "show", "subject": ""})) == {"refused": "unknown drive ghost"}
+        assert (await _unix_rpc(sock, {"drive": "ghost", "kind": "drive.started", "subject": "lane-ghost", "data": {"drive": defn}})) == {
+            "refused": "unknown drive ghost"
+        }
+        assert (await _unix_rpc(sock, {"kind": "drive.started", "subject": "lane-unconfigured", "data": {"drive": defn}})) == {
+            "refused": "drive id is required"
+        }
+        assert (await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-a", "data": {"brief": "no"}})) == {
+            "refused": "drive id is required"
+        }
+        assert (await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-new", "data": {"brief": "no"}})) == {
+            "refused": "drive id is required"
+        }
+        assert "one lane per drive" in (
+            await _unix_rpc(sock, {"drive": ask_a, "kind": "lane.configured", "subject": "lane-second", "data": {"brief": "no"}})
+        ).get("refused", "")
+        assert "is inert" in (
+            await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-archived", "data": {"brief": "no"}})
+        ).get("refused", "")
+        assert "is inert" in (
+            await _unix_rpc(sock, {"drive": "archive", "kind": "lane.configured", "subject": "lane-z", "data": {"brief": "no"}})
+        ).get("refused", "")
+        assert "unknown model" in (
+            await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-bad", "data": {"model": "bogus"}})
+        ).get("refused", "")
+        assert dr1.answer({"kind": "lane.configured", "subject": "lane-rem", "data": {"brief": "no"}}, local=False) == {
+            "refused": "drive id is required"
+        }
+        assert (await _unix_rpc(sock, {"drive": ask_a, "kind": "show", "subject": new_ask})) == {"unknown": new_ask}
+        assert (await _unix_rpc(sock, {"drive": "lane-new", "kind": "show", "subject": ask_a})) == {"unknown": ask_a}
+        assert sorted(dr1.daemons) == sorted([ask_a, "lane-new"])
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    follow_hit.clear()
+    t2, dr2 = await run_entry()
+    try:
+        await asyncio.wait_for(follow_hit.wait(), 5.0)
+        assert sorted(dr2.store.drives()) == sorted([ask_a, "lane-new"])
+        assert sorted(dr2.daemons) == sorted([ask_a, "lane-new"])
+        assert starts == [new_run] and follows == [new_run, new_run]
+        assert [e.subject for e in dr2.store.events("lane-new") if e.kind == "run.started" and e.subject == new_run] == [new_run]
+        assert dr2.store.pending("lane-new", "run.start") == [] and len(dr2.store.pending("lane-new", "run.follow")) == 1
+        r_re = await run_cli(["lane", "lane-new", "--brief", "phase 2"], env={"CCU_DRIVE": "lane-new"})
+        assert r_re.exit_code == 0 and json.loads(r_re.output)["drive"] == "lane-new", r_re.output
+        r_dup = await run_cli(["drive", "check", "lane-new", str(defn_path)], env={"CCU_DRIVE": "lane-new"})
+        assert r_dup.exit_code != 0 and "already has an active drive" in r_dup.output
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+
+
+@pytest.mark.anyio
+async def test_joined_new_drive_intake_atomic_allocation_and_shared_cci_mailbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove through real cli.serve()/_serve_drives:
+    1. Interleaved two-drive drive.started allocates seq/ask/task atomically under shared writer lock (even if another
+       drive claims drive-local last+1 or advances events between prepare and Log.append).
+    2. Newly created drive joins the single transport.sock, updates hear/cci.reads unions, and receives its own
+       targeted Slack, shared cci:ccu, and per-drive cci:ccu-<ask> messages once without restart.
+    3. Two drives sharing cci:ccu deliver interleaved targeted records and one targeting both once to each intended
+       recipient with no broadcast or cross-drive log/search leak, preserve independent cursor positions across
+       pause and restart, and keep paused work completely quiet until drive.resumed."""
+    import contextlib
+
+    from cc_unichat.intake import Follower, Transport
+
+    legacy_path, db_path = tmp_path / "legacy.db", tmp_path / "log.db"
+    legacy = Log(legacy_path)
+    st = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1", asks=frozenset({"ask-2"})),
+        Ask(id="ask-2", wait=OWNER, words="Alpha", source="ask-2", lane="lane-a", mail="ccu-ask-2", operator="operator"),
+        Transport(id="transport", wait=None, attempt=1, up=10.0),
+        Follower(id="cci:ccu", wait=None, attempt=1, up=10.0, cursor=10),
+        Follower(id="cci:ccu-ask-2", wait=None, attempt=1, up=10.0, cursor=0),
+    )
+    legacy.persist(State(), st, {}, full=True)
+    legacy.db.execute("insert into events values(2, 10.0, 'lane.asked', 'lane-a', '{}')")
+    legacy.db.execute("insert into state values('seq', '2') on conflict(key) do update set value='2'")
+    legacy.db.close()
+
+    store = log.DriveLog(db_path)
+    log.carry(Log(legacy_path, readonly=True), store, {"lane-a": "ask-2"}, at=20.0)
+    store.db.close()
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    defn = {"deliverable": "Joined new drive", "items": [{"id": "w1", "worker": "builder", "brief": "first unit"}]}
+
+    # Live pushable cci SSE server honoring since= per subscriber.
+    cci_records: dict[str, list[dict[str, Any]]] = {"ccu": []}
+    cci_waiters: list[asyncio.Event] = []
+    cci_reqs: list[tuple[str, str | None]] = []
+    stop_srv = asyncio.Event()
+
+    def push_cci(drv: str, rec: dict[str, Any]) -> None:
+        cci_records.setdefault(drv, []).append(rec)
+        for ev in list(cci_waiters):
+            ev.set()
+
+    async def cci_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        wake = asyncio.Event()
+        cci_waiters.append(wake)
+        try:
+            line = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n", 1)[0].decode()
+            query = line.split(" ", 2)[1].partition("?")[2]
+            params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+            drv, since_raw = params["drive"], params.get("since")
+            since = int(since_raw) if since_raw and since_raw.isdigit() else 0
+            cci_reqs.append((drv, since_raw))
+            writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            await writer.drain()
+            sent = 0
+            while not stop_srv.is_set():
+                wake.clear()
+                recs = cci_records.get(drv, ())
+                while sent < len(recs):
+                    rec = recs[sent]
+                    sent += 1
+                    if int(rec["seq"]) > since:
+                        writer.write(f"data: {json.dumps(rec)}\n".encode())
+                        await writer.drain()
+                wait_t = asyncio.create_task(wake.wait())
+                stop_t = asyncio.create_task(stop_srv.wait())
+                _, pending = await asyncio.wait({wait_t, stop_t}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            cci_waiters.remove(wake)
+            writer.close()
+
+    # Live pushable single shared transport.sock server.
+    slack_frames: list[dict[str, Any]] = []
+    slack_wake = asyncio.Event()
+    slack_conns, slack_acks = 0, list[str]()
+
+    def push_slack(frame: dict[str, Any]) -> None:
+        slack_frames.append(frame)
+        slack_wake.set()
+
+    async def slack_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal slack_conns
+        slack_conns += 1
+        try:
+            if not await reader.readline():
+                return
+            writer.write(b'{"ok":true}\n')
+            await writer.drain()
+            sent = 0
+
+            async def pump_acks() -> None:
+                while raw_ack := await reader.readline():
+                    slack_acks.append(json.loads(raw_ack)["ack"])
+
+            ack_t = asyncio.create_task(pump_acks())
+            try:
+                while not stop_srv.is_set() and not ack_t.done():
+                    slack_wake.clear()
+                    while sent < len(slack_frames):
+                        writer.write((json.dumps(slack_frames[sent]) + "\n").encode())
+                        await writer.drain()
+                        sent += 1
+                    wt = asyncio.create_task(slack_wake.wait())
+                    st_t = asyncio.create_task(stop_srv.wait())
+                    _, pend = await asyncio.wait({wt, st_t, ack_t}, return_when=asyncio.FIRST_COMPLETED)
+                    for p in pend:
+                        if p is not ack_t:
+                            p.cancel()
+            finally:
+                ack_t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await ack_t
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    cci_srv = await asyncio.start_server(cci_handler, "127.0.0.1", 0)
+    sock_path = tmp_path / "transport.sock"
+    slack_srv = await asyncio.start_unix_server(slack_handler, sock_path)
+
+    heard_channels: list[list[str]] = []
+    announced_reads: list[list[str]] = []
+    woken_events: dict[tuple[str, str], list[int]] = {}
+
+    async def rec_hear(_id: str, eff: Effect, _st: State) -> None:
+        heard_channels.append(list(eff.data["channels"]))
+
+    async def rec_reads(_id: str, eff: Effect, _st: State) -> tuple[str, str, dict[str, Any]]:
+        announced_reads.append(list(eff.data["lanes"]))
+        return "cci.read", "cci:ccu", {}
+
+    async def rec_start(_id: str, eff: Effect, _st: State) -> None:
+        if eff.data.get("role") == "owner" and (ln := eff.data.get("lane")):
+            woken_events.setdefault((hosts.DRIVE.get(), ln), []).extend(eff.data.get("events") or ())
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli.cci, "ADDRESS", ("127.0.0.1", cci_srv.sockets[0].getsockname()[1]))
+    monkeypatch.setattr(cli.intake, "SOCKET", sock_path)
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", lambda: {"ccu"})
+    monkeypatch.setattr(
+        cli,
+        "EXECUTORS",
+        dict.fromkeys(cli.EXECUTORS, noop) | {"hear": rec_hear, "cci.reads": rec_reads, "run.start": rec_start},
+    )
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def wait_for(pred: Any, limit: float = 10.0) -> None:
+        deadline = asyncio.get_running_loop().time() + limit
+        while not pred():
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+
+    async def run_entry() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    def delivered_cci_texts(dr: Drives, drive_id: str, lane_id: str) -> list[str]:
+        dm = dr.daemons[drive_id]
+        seqs = [
+            *woken_events.get((drive_id, lane_id), ()),
+            *dm.state[lane_id].pending,
+            *dm.state[lane_id].held,
+            *(s for r in dm.state.of(Run) if r.about == lane_id for s in r.inbox),
+        ]
+        ev_by_seq = {e.seq: e for e in dm.log.events(seqs)}
+        return [ev_by_seq[s].data["text"] for s in seqs if s in ev_by_seq and ev_by_seq[s].kind == "cci.record"]
+
+    try:
+        t1, dr1 = await run_entry()
+        try:
+            sock = tmp_path / "ccu.sock"
+            await wait_for(lambda: slack_conns == 1 and dr1.daemons["ask-2"].state["cci:ccu"].up is not None)
+
+            # 1. Configure new drive lane-new, then have ask-2 claim lane-new's drive-local last+1 seq (Replay 861595!).
+            cfg_new = await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-new", "data": {"channel": "C2"}})
+            assert cfg_new.get("drive") == "lane-new"
+            await wait_for(
+                lambda: dr1.daemons["lane-new"].state.subjects.get("transport") is not None
+                and dr1.daemons["lane-new"].state["transport"].up is not None
+                and dr1.daemons["lane-new"].state.subjects.get("cci:ccu") is not None
+                and dr1.daemons["lane-new"].state["cci:ccu"].up is not None
+                and any("lane-new@ccu" in rs for rs in announced_reads)
+            )
+            assert (await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-new", "data": {"brief": "ready"}})).get("drive") == "lane-new"
+            local_next = dr1.daemons["lane-new"].state.seq + 1
+            taken = await _unix_rpc(sock, {"drive": "ask-2", "kind": "lane.asked", "subject": "lane-a", "data": {"text": "claim seq"}})
+            assert taken["seq"] == local_next and taken["id"] == f"ask-{local_next}"
+
+            # Starting lane-new atomically allocates shared seq > taken["seq"] with zero IntegrityError; retry refuses cleanly.
+            started = await _unix_rpc(sock, {"kind": "drive.started", "subject": "lane-new", "data": {"drive": defn}})
+            assert started.get("drive") == "lane-new" and started["seq"] > taken["seq"]
+            new_ask = started["ask"]
+            assert new_ask == f"ask-{started['seq']}" and started["tasks"]["w1"] == f"task-{started['seq']}.w1"
+            retry = await _unix_rpc(sock, {"drive": "lane-new", "kind": "drive.started", "subject": "lane-new", "data": {"drive": defn}})
+            assert "already has an active drive" in retry.get("refused", "")
+
+            # Also prove atomic re-plan inside Log.append's BEGIN IMMEDIATE if an interleaved event sneaks in after prepare().
+            assert (await _unix_rpc(sock, {"kind": "lane.configured", "subject": "lane-c", "data": {"channel": "C3"}})).get("drive") == "lane-c"
+            dm_c = dr1.daemons["lane-c"]
+            orig_append = dm_c.log.append
+
+            def racing_append(*a: Any, **kw: Any) -> Any:
+                dr1.daemons["ask-2"].submit("ruling", "lane-a", {"words": "interleaved before begin immediate"})
+                return orig_append(*a, **kw)
+
+            monkeypatch.setattr(dm_c.log, "append", racing_append)
+            started_c = await _unix_rpc(sock, {"kind": "drive.started", "subject": "lane-c", "data": {"drive": defn}})
+            assert started_c["ask"] == f"ask-{started_c['seq']}" and started_c["tasks"]["w1"] == f"task-{started_c['seq']}.w1"
+            monkeypatch.setattr(dm_c.log, "append", orig_append)
+
+            # 2. Joined listeners without restart: STILL 1 transport.sock, hear/cci.reads unions include lane-new,
+            # and lane-new receives its own targeted Slack & per-drive cci:ccu-<ask> messages once without restart.
+            new_mail = f"ccu-{new_ask}"
+            await wait_for(
+                lambda: any({"C1", "C2"} <= set(chs) for chs in heard_channels)
+                and any({f"lane-new@{new_mail}", f"operator@{new_mail}", "lane-new@ccu", "lane-a@ccu"} <= set(rs) for rs in announced_reads)
+                and any(d == new_mail for d, _ in cci_reqs)
+            )
+            assert slack_conns == 1
+
+            push_slack({"id": "f-new-1", "kind": "message", "user": "U1", "channel": "C2", "link": "https://acme.slack.com/archives/C2/p1", "text": "hello new slack"})
+            push_cci(new_mail, {"drive": new_mail, "seq": 1, "kind": "note", "lane": "operator", "text": "direct new mail", "to": [f"lane-new@{new_mail}"]})
+            await wait_for(
+                lambda: "f-new-1" in slack_acks
+                and any(a.words == "hello new slack" for a in dr1.daemons["lane-new"].state.of(Ask))
+                and "direct new mail" in delivered_cci_texts(dr1, "lane-new", "lane-new")
+            )
+            assert [a.words for a in dr1.daemons["lane-new"].state.of(Ask)].count("hello new slack") == 1
+            assert not any(a.words == "hello new slack" for a in dr1.daemons["ask-2"].state.of(Ask))
+            assert "direct new mail" not in delivered_cci_texts(dr1, "ask-2", "lane-a")
+
+            # 3. Two drives sharing cci:ccu: interleaved targeted, one targeting both, untargeted (no broadcast),
+            # zero cross-drive text leak, independent positions across pause & restart, paused work quiet.
+            push_cci("ccu", {"drive": "ccu", "seq": 11, "kind": "note", "lane": "operator", "text": "alpha-only-11", "to": ["lane-a@ccu"]})
+            push_cci("ccu", {"drive": "ccu", "seq": 12, "kind": "note", "lane": "operator", "text": "new-only-12", "to": ["lane-new@ccu"]})
+            push_cci("ccu", {"drive": "ccu", "seq": 13, "kind": "note", "lane": "operator", "text": "both-13", "to": ["lane-a@ccu", "lane-new@ccu"]})
+            push_cci("ccu", {"drive": "ccu", "seq": 14, "kind": "note", "lane": "operator", "text": "other-14", "to": ["nobody@ccu"]})
+            push_cci("ccu", {"drive": "ccu", "seq": 15, "kind": "note", "lane": "operator", "text": "empty-15", "to": []})
+            await wait_for(
+                lambda: dr1.daemons["ask-2"].state["cci:ccu"].cursor == 15
+                and dr1.daemons["lane-new"].state["cci:ccu"].cursor == 15
+            )
+            assert delivered_cci_texts(dr1, "ask-2", "lane-a") == ["alpha-only-11", "both-13"]
+            assert delivered_cci_texts(dr1, "lane-new", "lane-new") == ["direct new mail", "new-only-12", "both-13"]
+            assert ro.read_request(db_path, "log", "", {"text": "new-only-12"}, drive="ask-2")["events"] == []
+            assert ro.read_request(db_path, "log", "", {"text": "alpha-only-11"}, drive="lane-new")["events"] == []
+
+            # Pause lane-new while running: lane-new stays quiet at cursor 15 while ask-2 advances to 17.
+            assert "seq" in dr1.answer({"drive": "lane-new", "kind": "drive.paused", "subject": "lane-new", "data": {"why": "hold"}})
+            paused_ev_count = dr1.store.db.execute("select count(*) from events where drive = 'lane-new'").fetchone()[0]
+            push_cci("ccu", {"drive": "ccu", "seq": 16, "kind": "note", "lane": "operator", "text": "alpha-paused-16", "to": ["lane-a@ccu"]})
+            push_cci("ccu", {"drive": "ccu", "seq": 17, "kind": "note", "lane": "operator", "text": "new-paused-17", "to": ["lane-new@ccu"]})
+            await wait_for(lambda: dr1.daemons["ask-2"].state["cci:ccu"].cursor == 17)
+            assert delivered_cci_texts(dr1, "ask-2", "lane-a") == ["alpha-only-11", "both-13", "alpha-paused-16"]
+            assert dr1.daemons["lane-new"].state["cci:ccu"].cursor == 15
+            assert dr1.store.db.execute("select count(*) from events where drive = 'lane-new'").fetchone()[0] == paused_ev_count
+
+            # Direct cci.follower guard: paused cur_dr never falls back to another drive; unset cur_dr never picks first of many.
+            tok = hosts.DRIVE.set("lane-new")
+            try:
+                assert await cci.follower(dr1)("x", Effect("cci.follow", {"drive": "ccu", "attempt": 1}), dr1.daemons["lane-new"].state) is None
+            finally:
+                hosts.DRIVE.reset(tok)
+            assert await cci.follower(dr1)("x", Effect("cci.follow", {"drive": "ccu", "attempt": 1}), dr1.daemons["ask-2"].state) is None
+        finally:
+            t1.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t1
+
+        # 4. Restart: ask-2 resumes at since=17; paused lane-new stays quiet at cursor 15; resuming lane-new
+        # reconnects at its own independent since=15 and delivers seq 17 once without repeating earlier records.
+        cci_reqs.clear()
+        t2, dr2 = await run_entry()
+        try:
+            push_cci("ccu", {"drive": "ccu", "seq": 18, "kind": "note", "lane": "operator", "text": "alpha-reopen-18", "to": ["lane-a@ccu"]})
+            await wait_for(lambda: dr2.daemons["ask-2"].state["cci:ccu"].cursor == 18)
+            assert ("ccu", "17") in cci_reqs and ("ccu", "15") not in cci_reqs
+            assert delivered_cci_texts(dr2, "ask-2", "lane-a") == ["alpha-only-11", "both-13", "alpha-paused-16", "alpha-reopen-18"]
+            assert dr2.daemons["lane-new"].state["cci:ccu"].cursor == 15
+            assert dr2.store.db.execute("select count(*) from events where drive = 'lane-new'").fetchone()[0] == paused_ev_count
+
+            assert "seq" in dr2.answer({"drive": "lane-new", "kind": "drive.resumed", "subject": "lane-new", "data": {}})
+            await wait_for(lambda: dr2.daemons["lane-new"].state["cci:ccu"].cursor == 18)
+            assert ("ccu", "15") in cci_reqs
+            assert delivered_cci_texts(dr2, "lane-new", "lane-new") == ["direct new mail", "new-only-12", "both-13", "new-paused-17"]
+            assert delivered_cci_texts(dr2, "ask-2", "lane-a") == ["alpha-only-11", "both-13", "alpha-paused-16", "alpha-reopen-18"]
+        finally:
+            t2.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t2
+    finally:
+        stop_srv.set()
+        for ev in list(cci_waiters):
+            ev.set()
+        slack_wake.set()
+        cci_srv.close()
+        slack_srv.close()
+        await cci_srv.wait_closed()
+        await slack_srv.wait_closed()
+

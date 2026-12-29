@@ -726,6 +726,9 @@ class Log:
         sql = f"select id, kind, subject, data from inbox where {cond} order by id{f' limit {limit}' if limit else ''}"
         return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in self.db.execute(sql, params)]
 
+    def next_seq(self, seq: int) -> int:
+        return max(seq, int(self.db.execute("select coalesce(max(seq), 0) from events").fetchone()[0])) + 1
+
     def append(
         self,
         state: State,
@@ -735,23 +738,27 @@ class Log:
         data: Mapping[str, Any],
         done: str | None = None,
         queued: int | None = None,
+        *,
+        build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> tuple[State, Outbox]:
         on, d = self._on
-        qs, encoded, routed = ("?, " if d else ""), json.dumps(data), ()
+        qs, routed = ("?, " if d else ""), ()
         self.routed: tuple[str, ...] = ()
         tok = meta.DRIVE.set(d[0] if d else "")
         mb = self.store.fault_mailbox if isinstance(self, DriveSlice) else None
         mb_tok = meta.MAILBOX.set(mb) if mb is not None else None
         try:
-            seq = (self.db.execute("select max(seq) from events").fetchone()[0] or 0) + 1
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
-            box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
-            sent_map = projected(began) if (began := owned(after, effects)) else {}
-            pre = self._diff(state, after, sent_map)
-            idx_drive = f"\x1f{d[0]}\x1f" if d else scope(after, subject, data)
-            out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
             self.db.execute("begin immediate")
             with self.db:
+                seq = self.next_seq(state.seq)
+                payload = build(seq) if build is not None else data
+                encoded = json.dumps(payload)
+                after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+                box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
+                sent_map = projected(began) if (began := owned(after, effects)) else {}
+                pre = self._diff(state, after, sent_map)
+                idx_drive = f"\x1f{d[0]}\x1f" if d else scope(after, subject, payload)
+                out_rows = [(*d, i, e.kind, json.dumps(e.data)) for i, e in box]
                 self.db.execute(f"insert into events values(?,{qs}?,?,?,?)", (seq, *d, at, kind, subject, encoded))
                 if idx_drive:
                     self.db.execute(INDEX, (seq, idx_drive, encoded))
@@ -760,8 +767,8 @@ class Log:
                 self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
                 self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
                 self.persist(state, after, sent_map, _pre=pre)
-                if kind == "cci.record" and isinstance(rid := data.get("request_id"), str):
-                    rec = json.dumps({"seq": seq, "lane": (data.get("to") or [""])[0].partition("@")[0], "text": data.get("text", "")})
+                if kind == "cci.record" and isinstance(rid := payload.get("request_id"), str):
+                    rec = json.dumps({"seq": seq, "lane": (payload.get("to") or [""])[0].partition("@")[0], "text": payload.get("text", "")})
                     self.db.execute(DRIVE_META if d else UPSERT_META, (*d, f"steer:{rid}", rec))
                 if d:
                     routed = self._route_refs(d[0], seq, state, after)
@@ -802,12 +809,14 @@ class DriveSlice(Log):
         data: Mapping[str, Any],
         done: str | None = None,
         queued: int | None = None,
+        *,
+        build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> tuple[State, Outbox]:
         if self.store.inert(self.drive):
             raise StateError(f"drive {self.drive} is inert")
         if self.store.paused(self.drive) and kind != "drive.resumed":
             raise StateError(f"drive {self.drive} is paused")
-        return super().append(state, at, kind, subject, data, done, queued)
+        return super().append(state, at, kind, subject, data, done, queued, build=build)
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         if self.store.inert(self.drive):
@@ -893,6 +902,9 @@ class DriveLog:
     def run_drives(self, run_id: str) -> list[tuple[str, dict[str, Any]]]:
         q = "select drive, data from subjects where id = ? and kind = 'Run'"
         return [(dr, json.loads(raw)) for dr, raw in self.db.execute(q, (run_id,))]
+
+    def subject_drives(self, id: str) -> list[tuple[str, str]]:
+        return [(dr, kind) for dr, kind in self.db.execute("select drive, kind from subjects where id = ?", (id,))]
 
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)
