@@ -408,6 +408,32 @@ test("Blocks renders invisible-link flowcharts in reading order without edges an
   const ra = rectOf(grouped, "a"), rb = rectOf(grouped, "b");
   expect(ra && rb && ra.y + ra.h < rb.y).toBe(true);
 
+  const linkFirst = renderToStaticMarkup(
+    <Blocks
+      blocks={[{
+        kind: "visual",
+        visual: "mermaid",
+        source: [
+          "flowchart LR",
+          "  Before ~~~ After",
+          '  subgraph Before["Before (today)"]',
+          "    b1[Ingest] --> b2[Check]",
+          "  end",
+          '  subgraph After["After (next)"]',
+          "    a1[Ingest] --> a2[Fast check]",
+          "  end",
+        ].join("\n"),
+      }]}
+    />,
+  );
+  expect(linkFirst.match(/pb-diagram-group-title/g)?.length).toBe(2);
+  expect(linkFirst).toContain("Before (today)");
+  expect(linkFirst).toContain("After (next)");
+  expect(linkFirst).not.toContain('data-node-id="Before"');
+  expect(linkFirst).not.toContain('data-node-id="After"');
+  expect(linkFirst).toContain('data-node-id="b1"');
+  expect(linkFirst).toContain('data-node-id="a2"');
+
   const inline = renderToStaticMarkup(
     <Blocks
       blocks={[

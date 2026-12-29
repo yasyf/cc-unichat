@@ -564,56 +564,61 @@ function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
   }
 
   type Sub = { id: string; title: string; parentId?: string; nodes: Map<string, GraphNode>; edges: GraphEdge[]; depth: number };
+  const stmts = lines.flatMap(splitFlowLine), declaredSubs = new Set<string>();
+  for (const stmt of stmts) {
+    const sm = stmt.match(/^subgraph\s+(.+)$/i);
+    if (!sm) continue;
+    const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), ref = bm ? bm[1] : cleanFlowLabel(sm[1]);
+    if (bm || /^[A-Za-z0-9_.-]+$/.test(ref)) declaredSubs.add(ref);
+  }
   const allSubs: Sub[] = [], stack: Sub[] = [], subByRef = new Map<string, Sub>(), subOrder: Array<{ from: string; to: string }> = [];
   let hasUngrouped = false, sawHead = false, hasNested = false;
-  for (const raw of lines) {
-    for (const stmt of splitFlowLine(raw)) {
-      if (!sawHead) {
-        if (NON_FLOW_RE.test(stmt)) return null;
-        const hm = stmt.match(/^(?:flowchart|graph)(?:\s+(LR|RL|TD|TB|BT))?$/i);
-        sawHead = true;
-        if (hm) { const d = (hm[1] || "LR").toUpperCase(); direction = d === "TB" ? "TD" : (d as FlowDir); continue; }
-      }
-      const sm = stmt.match(/^subgraph\s+(.+)$/i);
-      if (sm) {
-        const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), parent = stack[stack.length - 1];
-        if (parent) hasNested = true;
-        const title = bm ? cleanFlowLabel(bm[2]) : cleanFlowLabel(sm[1]), id = bm ? bm[1] : `sub-${allSubs.length + 1}`;
-        const rec: Sub = { id, title: title || id, parentId: parent?.id, nodes: new Map(), edges: [], depth: stack.length };
-        allSubs.push(rec); stack.push(rec); subByRef.set(id, rec);
-        if (!bm && /^[A-Za-z0-9_.-]+$/.test(title)) subByRef.set(title, rec);
-        continue;
-      }
-      if (/^end$/i.test(stmt)) { if (stack.length) stack.pop(); continue; }
-      if (FLOW_DIRECTIVE_RE.test(stmt)) continue;
-      const cur = stack[stack.length - 1], top = stack[0];
-      const reg = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => {
-        addNode(nodes, tok.id, tok.label, tok.shape, cur?.id);
-        for (const s of stack) addNode(s.nodes, tok.id, tok.label, tok.shape, cur?.id);
-        if (!top && !nodes.get(tok.id)?.group) hasUngrouped = true;
-      };
-      const lhs0 = readFlowNodes(stmt, 0);
-      if (!lhs0) continue;
-      let pos = lhs0.next;
+  for (const stmt of stmts) {
+    if (!sawHead) {
+      if (NON_FLOW_RE.test(stmt)) return null;
+      const hm = stmt.match(/^(?:flowchart|graph)(?:\s+(LR|RL|TD|TB|BT))?$/i);
+      sawHead = true;
+      if (hm) { const d = (hm[1] || "LR").toUpperCase(); direction = d === "TB" ? "TD" : (d as FlowDir); continue; }
+    }
+    const sm = stmt.match(/^subgraph\s+(.+)$/i);
+    if (sm) {
+      const bm = sm[1].trim().match(/^([A-Za-z0-9_.-]+)\s*\[(.+)\]$/), parent = stack[stack.length - 1];
+      if (parent) hasNested = true;
+      const title = bm ? cleanFlowLabel(bm[2]) : cleanFlowLabel(sm[1]), id = bm ? bm[1] : `sub-${allSubs.length + 1}`;
+      const rec: Sub = { id, title: title || id, parentId: parent?.id, nodes: new Map(), edges: [], depth: stack.length };
+      allSubs.push(rec); stack.push(rec); subByRef.set(id, rec);
+      if (!bm && /^[A-Za-z0-9_.-]+$/.test(title)) subByRef.set(title, rec);
+      continue;
+    }
+    if (/^end$/i.test(stmt)) { if (stack.length) stack.pop(); continue; }
+    if (FLOW_DIRECTIVE_RE.test(stmt)) continue;
+    const cur = stack[stack.length - 1], top = stack[0];
+    const reg = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => {
+      addNode(nodes, tok.id, tok.label, tok.shape, cur?.id);
+      for (const s of stack) addNode(s.nodes, tok.id, tok.label, tok.shape, cur?.id);
+      if (!top && !nodes.get(tok.id)?.group) hasUngrouped = true;
+    };
+    const lhs0 = readFlowNodes(stmt, 0);
+    if (!lhs0) continue;
+    let pos = lhs0.next;
+    while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
+    if (pos >= stmt.length) { lhs0.list.forEach(reg); continue; }
+    let lhs = lhs0.list, ok = true;
+    const pNodes = [...lhs], pEdges: GraphEdge[] = [];
+    while (pos < stmt.length) {
+      const arr = readFlowArrow(stmt, pos), rhs = arr ? readFlowNodes(stmt, arr.next) : null;
+      if (!arr || !rhs) { ok = false; break; }
+      for (const a of lhs) for (const b of rhs.list) pEdges.push({ from: a.id, to: b.id, label: arr.label, dashed: arr.dashed, thick: arr.thick, directed: arr.directed, bidir: arr.bidir, invisible: arr.invisible });
+      pNodes.push(...rhs.list); lhs = rhs.list; pos = rhs.next;
       while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
-      if (pos >= stmt.length) { lhs0.list.forEach(reg); continue; }
-      let lhs = lhs0.list, ok = true;
-      const pNodes = [...lhs], pEdges: GraphEdge[] = [];
-      while (pos < stmt.length) {
-        const arr = readFlowArrow(stmt, pos), rhs = arr ? readFlowNodes(stmt, arr.next) : null;
-        if (!arr || !rhs) { ok = false; break; }
-        for (const a of lhs) for (const b of rhs.list) pEdges.push({ from: a.id, to: b.id, label: arr.label, dashed: arr.dashed, thick: arr.thick, directed: arr.directed, bidir: arr.bidir, invisible: arr.invisible });
-        pNodes.push(...rhs.list); lhs = rhs.list; pos = rhs.next;
-        while (pos < stmt.length && /\s/.test(stmt[pos])) pos += 1;
-      }
-      if (!ok || !pEdges.length) continue;
-      const isSubRef = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => !tok.label && !tok.shape && !nodes.has(tok.id) && subByRef.has(tok.id);
-      for (const tok of pNodes) if (!isSubRef(tok)) reg(tok);
-      for (const e of pEdges) {
-        const subRef = (!nodes.has(e.from) && subByRef.has(e.from)) || (!nodes.has(e.to) && subByRef.has(e.to));
-        if (subRef) { if (e.invisible) subOrder.push({ from: e.from, to: e.to }); continue; }
-        edges.push(e); if (top) top.edges.push(e); else hasUngrouped = true;
-      }
+    }
+    if (!ok || !pEdges.length) continue;
+    const isSubRef = (tok: { id: string; label: string; shape?: GraphNode["shape"] }) => !tok.label && !tok.shape && !nodes.has(tok.id) && declaredSubs.has(tok.id);
+    for (const tok of pNodes) if (!isSubRef(tok)) reg(tok);
+    for (const e of pEdges) {
+      const subRef = (!nodes.has(e.from) && declaredSubs.has(e.from)) || (!nodes.has(e.to) && declaredSubs.has(e.to));
+      if (subRef) { if (e.invisible) subOrder.push({ from: e.from, to: e.to }); continue; }
+      edges.push(e); if (top) top.edges.push(e); else hasUngrouped = true;
     }
   }
   const hasSubOrder = subOrder.some((o) => (nodes.has(o.from) || (subByRef.get(o.from)?.nodes.size ?? 0) > 0) && (nodes.has(o.to) || (subByRef.get(o.to)?.nodes.size ?? 0) > 0));
