@@ -6721,3 +6721,140 @@ async def test_terminal_cli_drive_resolution_steer_reads_writes_collisions_and_s
             for t in list(d.running):
                 t.cancel()
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_unanswered_owner_dm_falls_back_to_drive_root_lane_across_reopen(tmp_path: Path) -> None:
+    """20s unanswered owner DM in lane-meta drive falls back to lane-meta (not archive's lane-main);
+    subsequent title/say save cleanly, reopen has zero stray pending run.start, and child stop uses lane-meta."""
+    from cc_unichat import effects, hosts, judge
+
+    db_path = tmp_path / "dm-fallback.db"
+    now = [1_000.0]
+    st0 = log.DriveLog(db_path)
+    st0.persist(
+        "archive",
+        State(),
+        State(seq=1).put(Lane(id=reduce.MAIN, wait=None, channel="C_ARCH", stopped="archived")),
+        {},
+        full=True,
+    )
+    st0.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
+    st0.persist(
+        "ask-meta",
+        State(),
+        State(seq=5).put(
+            Lane(id=hosts.META, wait=None, channel="D_META", asks=frozenset({"ask-meta"})),
+            Lane(id="lane-child", wait=None, channel="C_CHILD", parent=hosts.META),
+            Ask(
+                id="ask-meta",
+                wait=OWNER,
+                words="meta drive",
+                source="ask-meta",
+                lane=hosts.META,
+                mail="ccu-ask-meta",
+                operator="operator",
+            ),
+            spend.Budget(
+                id=spend.BUDGET,
+                wait=None,
+                ceilings={"0": 400.0, "1": 200.0, "2": 100.0},
+                meta=0.25,
+                zone="UTC",
+                scoped=True,
+            ),
+        ),
+        {},
+        full=True,
+    )
+    st0.db.close()
+
+    started_runs: list[tuple[str, str]] = []
+    started_events: list[dict[str, Any]] = []
+    judge_seen: list[tuple[str, set[str], str]] = []
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def silent_judge(_id: str, eff: Effect, st: State) -> None:
+        if eff.data.get("question") == "route":
+            ctx, _ = judge.route(st, eff.data)
+            judge_seen.append((hosts.DRIVE.get(), set(ctx["lanes"]), judge.routed(st, eff.data, {"opens": "none"})["lane"]))
+        await asyncio.Event().wait()
+
+    async def fake_start(_id: str, eff: Effect, _st: State) -> None:
+        started_runs.append((eff.data["run"], eff.data["lane"]))
+        started_events.extend(eff.data.get("events", ()))
+
+    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"judge": silent_judge, "run.start": fake_start}
+    store1 = log.DriveLog(db_path)
+    dr1 = Drives(store1, execs, now=lambda: now[0])
+    try:
+        dm1 = dr1.daemons["ask-meta"]
+        dm1.ready = True
+        dr1.started()
+        assert dr1.route_event(
+            "owner.said",
+            "https://slack.example/archives/D_META/p100",
+            {"text": "check status", "channel": "D_META", "frame": "fr-meta-dm-1"},
+        )
+        ask_dm = f"ask-{dm1.state.seq}"
+        assert dm1.state[ask_dm].lane is None and dm1.state[ask_dm].wait.deadline == 1_000.0 + reduce.JUDGE_LEASE
+        await asyncio.sleep(0)
+        assert judge_seen == [("ask-meta", {hosts.META, "lane-child"}, hosts.META)]
+
+        # Router never answers -> 20s judge lease expires and falls back to lane-meta (NOT archive's lane-main).
+        now[0] = 1_025.0
+        dm1.drain()
+        await asyncio.sleep(0)
+        assert reduce.MAIN not in dm1.state.subjects
+        assert store1.subject_drives(reduce.MAIN) == [("archive", "Lane")]
+        assert dm1.state[ask_dm].lane == hosts.META
+        run_id = dm1.state[hosts.META].run
+        assert run_id is not None and started_runs == [(run_id, hosts.META)]
+        assert ask_dm in dm1.state[run_id].asks
+        assert len(started_events) == 1 and dm1.log.events(started_events)[0].subject == ask_dm
+
+        # Subsequent title and say save cleanly on ask-meta without one_drive collision.
+        r_title = dm1.answer({"kind": "ask.title", "subject": ask_dm, "data": {"title": "DM status check", "run": run_id}})
+        assert "seq" in r_title and dm1.state[ask_dm].title == "DM status check"
+        r_say = dm1.answer(
+            {
+                "kind": "say",
+                "subject": ask_dm,
+                "data": {"doc": {"blocks": [{"kind": "text", "text": "All clear"}]}, "done": True, "run": run_id},
+            }
+        )
+        assert "seq" in r_say
+        post_id = f"post-{r_say['seq']}"
+        assert post_id in dm1.state.subjects
+        dm1.submit("run.ended", run_id, {"outcome": "ok", "read": len(dm1.state[run_id].inbox)})
+        assert dm1.state[hosts.META].run is None and dm1.state[hosts.META].pending == ()
+        assert dm1.log.pending("run.start") == []
+    finally:
+        await dr1.close()
+        store1.db.close()
+
+    # Reopen: lane-main still absent, saved title/say intact, zero stray pending run.start;
+    # stopping child lane sets cleanup_owner to lane-meta (not archive's lane-main).
+    store2 = log.DriveLog(db_path)
+    dr2 = Drives(store2, execs, now=lambda: 1_050.0)
+    try:
+        dm2 = dr2.daemons["ask-meta"]
+        dm2.ready = True
+        dr2.started()
+        dr2.resume()
+        await asyncio.sleep(0)
+        assert reduce.MAIN not in dm2.state.subjects
+        assert dm2.state[ask_dm].lane == hosts.META
+        assert dm2.state[ask_dm].title == "DM status check" and post_id in dm2.state.subjects
+        assert dm2.state[hosts.META].run is None and dm2.state[hosts.META].pending == ()
+        assert dm2.log.pending("run.start") == []
+        assert started_runs == [(run_id, hosts.META)]
+        r_stop = dm2.answer({"kind": "lane.stopped", "subject": "lane-child", "data": {"why": "done"}})
+        assert "seq" in r_stop and dm2.state["lane-child"].cleanup_owner == hosts.META
+        assert reduce.MAIN not in dm2.state.subjects
+        assert store2.subject_drives(reduce.MAIN) == [("archive", "Lane")]
+    finally:
+        await dr2.close()
+        store2.db.close()

@@ -330,6 +330,18 @@ def stopped_msg(s: Mapping[str, Subject], id: str | None) -> str | None:
     return f"{lid} is stopped: {ln.stopped}" if isinstance(ln, Lane) and ln.stopped is not None else None
 
 
+def drive_root_lane(subjects: model.Subjects) -> str:
+    dr = hosts.DRIVE.get()
+    if not dr:
+        return MAIN
+    if isinstance(root := subjects.get(dr), Ask) and root.lane:
+        return root.lane
+    found = (a for i in subjects.links.get(("ask_mail_any", ""), ()) if (a := subjects[i]).lane)
+    if (root := max(found, key=lambda a: (a.parent is None, a.open, hosts.seq(a.id)), default=None)) is not None:
+        return root.lane
+    raise LookupError(f"drive {dr} has no root lane")
+
+
 def surviving_fallback(state: State, lane_id: str) -> str:
     cur, seen = lane_id, set()
     while cur and cur not in seen and isinstance(ln := state.subjects.get(cur), Lane):
@@ -337,7 +349,7 @@ def surviving_fallback(state: State, lane_id: str) -> str:
             return cur
         seen.add(cur)
         cur = ln.parent or ""
-    return MAIN
+    return drive_root_lane(state.subjects)
 
 
 def post_key(post: Post) -> tuple[int, int, float, str]:
@@ -1108,7 +1120,7 @@ def fired(state: State, event: Event) -> Result:
     match subject:
         case Ask():
             card = state.subjects.get(subject.about or "")
-            return route(state, event, subject, card.lane if isinstance(card, Decision) else MAIN)
+            return route(state, event, subject, card.lane if isinstance(card, Decision) else drive_root_lane(state.subjects))
         case Run(stream=None):
             if task_stopped(state, subject):
                 out = stopped_outcome(state, subject)
@@ -1879,12 +1891,13 @@ def host_released(state: State, event: Event) -> Result:
     return state.drop(event.subject), []
 
 
-def cleanup_owner(subjects: Mapping[str, Subject], lane_id: str, *candidates: Any) -> str:
+def cleanup_owner(subjects: model.Subjects, lane_id: str, *candidates: Any) -> str:
+    default = drive_root_lane(subjects)
     for raw in candidates:
         if isinstance(raw, str) and (who := raw.strip()) and who != lane_id:
-            if who == MAIN or (isinstance(ln := subjects.get(who), Lane) and ln.stopped is None):
+            if who == default or (isinstance(ln := subjects.get(who), Lane) and ln.stopped is None):
                 return who
-    return MAIN
+    return default
 
 
 def lane_stop_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
