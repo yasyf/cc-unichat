@@ -2582,3 +2582,33 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
     finally:
         committed.log.db.close()
         daemon.log.db.close()
+
+
+def test_cli_help_and_errors_defer_cc_unichat_imports_and_preserve_click_output() -> None:
+    guard = (
+        "import sys, ccu\n"
+        "try:\n"
+        "    ccu.main()\n"
+        "except SystemExit as e:\n"
+        "    code = e.code if isinstance(e.code, int) else 0\n"
+        "else:\n"
+        "    code = 0\n"
+        "bad = {'httpx', 'asyncio', 'jsonschema', 'spawnllm'}\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    bad.add('ccu.ro')\n"
+        "hit = sorted((bad & sys.modules.keys()) | {m for m in sys.modules if m.startswith('cc_unichat')})\n"
+        "if hit:\n"
+        "    sys.stderr.write(f'unexpected imports: {hit}\\n')\n"
+        "    sys.exit(99)\n"
+        "sys.exit(code)\n"
+    )
+    runner = CliRunner()
+    for argv in (["--help"], ["--version"], ["task", "--help"], ["drive", "check", "--help"], ["no-such-cmd"]):
+        ran = subprocess.run([sys.executable, "-c", guard, *argv], capture_output=True, text=True, timeout=15.0)
+        want = runner.invoke(main, argv, prog_name="-c")
+        assert ran.returncode == want.exit_code, (argv, ran.stderr)
+        if want.exit_code == 0:
+            assert ran.stdout == want.output, argv
+        else:
+            assert "No such command 'no-such-cmd'" in ran.stderr
+

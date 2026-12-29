@@ -1,0 +1,201 @@
+name: help-latency
+
+on:
+  push:
+    branches: [daemon-help-latency]
+  workflow_dispatch:
+
+concurrency:
+  group: help-latency-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: 02126407f888c3c1f431dd05b46d3be53a64d0cd
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+
+      - name: Install base and candidate into separate venvs on the same runner
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          uv venv "$RUNNER_TEMP/base-env"
+          uv venv "$RUNNER_TEMP/cand-env"
+          uv pip install --python "$RUNNER_TEMP/base-env/bin/python" "$RUNNER_TEMP/base"
+          uv pip install --python "$RUNNER_TEMP/cand-env/bin/python" .
+
+      - name: Verify parity and measure CLI help latency (base vs candidate)
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import os
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          home = tmp / "fake-home"
+          state = tmp / "state"
+          cfg = tmp / "config"
+          for d in (home, state / "cc-unichat", cfg / "unichat"):
+              d.mkdir(parents=True, exist_ok=True)
+
+          env = {
+              "PATH": "/usr/bin:/bin",
+              "HOME": str(home),
+              "LANG": "C.UTF-8",
+              "XDG_STATE_HOME": str(state),
+              "XDG_CONFIG_HOME": str(cfg),
+          }
+
+          base_venv, cand_venv = tmp / "base-env", tmp / "cand-env"
+          base_bin, cand_bin = base_venv / "bin/ccu", cand_venv / "bin/ccu"
+          base_py, cand_py = base_venv / "bin/python", cand_venv / "bin/python"
+
+          PARITY_CASES = [
+              ["--help"],
+              [],
+              ["--version"],
+              ["show", "--help"],
+              ["task", "--help"],
+              ["drive", "--help"],
+              ["drive", "check", "--help"],
+              ["say", "--help"],
+              ["daemon", "--help"],
+              ["no-such-cmd"],
+              ["task", "--bad-flag"],
+          ]
+
+          print(f"Runner: {platform.platform()} python={sys.version.split()[0]} cpus={os.cpu_count()}")
+          print(f"Base SHA: {os.environ['BASE_SHA']}")
+          print(f"Cand SHA: {subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()}")
+          print()
+
+          print("=== PARITY CHECK (base vs candidate) ===")
+          for argv in PARITY_CASES:
+              rb = subprocess.run([str(base_bin), *argv], env=env, capture_output=True, text=True)
+              rc = subprocess.run([str(cand_bin), *argv], env=env, capture_output=True, text=True)
+              ok = (rb.returncode, rb.stdout, rb.stderr) == (rc.returncode, rc.stdout, rc.stderr)
+              print(f"  {'PASS' if ok else 'FAIL'} ccu {' '.join(argv) or '(no-args)'} rc={rc.returncode} stdout={len(rc.stdout)}B stderr={len(rc.stderr)}B")
+              if not ok:
+                  print(f"    BASE rc={rb.returncode} stdout={rb.stdout[:200]!r} stderr={rb.stderr[:200]!r}")
+                  print(f"    CAND rc={rc.returncode} stdout={rc.stdout[:200]!r} stderr={rc.stderr[:200]!r}")
+                  sys.exit(1)
+          print()
+
+          def clear_pkg_pyc(venv: Path) -> None:
+              for pkg in ("ccu", "cc_unichat"):
+                  for p in venv.glob(f"lib/python*/site-packages/{pkg}/**/__pycache__"):
+                      shutil.rmtree(p, ignore_errors=True)
+                  for p in venv.glob(f"lib/python*/site-packages/{pkg}/__pycache__"):
+                      shutil.rmtree(p, ignore_errors=True)
+
+          def time_cmd(argv: list[str], n: int, *, cold_venv: Path | None = None, expect_rc: int | None = 0) -> list[float]:
+              xs: list[float] = []
+              for _ in range(n):
+                  if cold_venv is not None:
+                      clear_pkg_pyc(cold_venv)
+                  t0 = time.perf_counter()
+                  r = subprocess.run(argv, env=env, capture_output=True, text=True)
+                  t1 = time.perf_counter()
+                  if expect_rc is not None and r.returncode != expect_rc:
+                      raise RuntimeError(f"{argv} exited {r.returncode}: {r.stderr}")
+                  xs.append((t1 - t0) * 1000.0)
+              return xs
+
+          def fmt_stats(xs: list[float]) -> str:
+              s = sorted(xs)
+              p95 = s[min(len(s) - 1, int(0.95 * (len(s) - 1)))]
+              p99 = s[min(len(s) - 1, int(0.99 * (len(s) - 1)))]
+              over = sum(1 for x in s if x > 100.0)
+              return f"n={len(s):2d} min={s[0]:6.2f} med={statistics.median(s):6.2f} p95={p95:6.2f} p99={p99:6.2f} max={s[-1]:6.2f} >100ms={over}"
+
+          def top_imports(py: Path, argv: list[str], top_n: int = 15) -> list[tuple[float, float, str]]:
+              code = "import sys, ccu\ntry:\n    ccu.main()\nexcept SystemExit:\n    pass\n"
+              r = subprocess.run([str(py), "-X", "importtime", "-c", code, *argv], env=env, capture_output=True, text=True)
+              rows: list[tuple[float, float, str]] = []
+              for line in r.stderr.splitlines():
+                  if not line.startswith("import time:"):
+                      continue
+                  parts = [p.strip() for p in line.split("|")]
+                  if len(parts) == 3 and parts[0].removeprefix("import time:").strip().isdigit():
+                      self_us = int(parts[0].removeprefix("import time:").strip())
+                      cum_us = int(parts[1])
+                      rows.append((cum_us / 1000.0, self_us / 1000.0, parts[2].strip()))
+              rows.sort(key=lambda x: -x[0])
+              return rows[:top_n]
+
+          def mod_summary(py: Path, argv: list[str]) -> str:
+              code = (
+                  "import sys, ccu\n"
+                  "try:\n"
+                  "    ccu.main()\n"
+                  "except SystemExit:\n"
+                  "    pass\n"
+                  "ms = sys.modules\n"
+                  "ccu_mods = sum(1 for m in ms if m == 'cc_unichat' or m.startswith('cc_unichat.'))\n"
+                  "flags = ' '.join(f'{k}={k in ms}' for k in ('click', 'ccu.ro', 'asyncio', 'httpx', 'jsonschema', 'spawnllm', 'loguru', 'sqlite3', 'subprocess'))\n"
+                  "sys.stderr.write(f'TOTAL={len(ms)} CC_UNICHAT={ccu_mods} {flags}\\n')\n"
+              )
+              r = subprocess.run([str(py), "-c", code, *argv], env=env, capture_output=True, text=True)
+              return r.stderr.strip().splitlines()[-1]
+
+          TIMED_CASES = [
+              ("ccu --help", ["--help"], 5, 30, 0),
+              ("ccu (no args)", [], 3, 20, None),
+              ("ccu --version", ["--version"], 3, 20, 0),
+              ("ccu show --help", ["show", "--help"], 3, 20, 0),
+              ("ccu task --help", ["task", "--help"], 3, 20, 0),
+              ("ccu drive --help", ["drive", "--help"], 3, 20, 0),
+              ("ccu drive check --help", ["drive", "check", "--help"], 3, 20, 0),
+              ("ccu no-such-cmd", ["no-such-cmd"], 3, 20, 2),
+          ]
+
+          results: dict[str, dict[str, tuple[float, float]]] = {"base": {}, "cand": {}}
+
+          for label, venv, py, binp in (("base", base_venv, base_py, base_bin), ("cand", cand_venv, cand_py, cand_bin)):
+              print(f"==================== {label.upper()} ====================")
+              print(f"{'python -S -c pass':24s} warm: {fmt_stats(time_cmd([str(py), '-S', '-c', 'pass'], 20))}")
+              print(f"{'python -c pass':24s} warm: {fmt_stats(time_cmd([str(py), '-c', 'pass'], 20))}")
+              print()
+              for desc, argv, nc, nw, rc in TIMED_CASES:
+                  cold = time_cmd([str(binp), *argv], nc, cold_venv=venv, expect_rc=rc)
+                  warm = time_cmd([str(binp), *argv], nw, expect_rc=rc)
+                  results[label][desc] = (statistics.median(cold), statistics.median(warm))
+                  print(f"{desc:24s} cold: {fmt_stats(cold)}")
+                  print(f"{desc:24s} warm: {fmt_stats(warm)}")
+              print()
+              for argv in (["--help"], ["task", "--help"], ["drive", "check", "--help"]):
+                  print(f"modules ({' '.join(argv)}): {mod_summary(py, argv)}")
+              print("top imports (-X importtime 'ccu --help'):")
+              for cum, slf, mod in top_imports(py, ["--help"], 15):
+                  print(f"  cum={cum:6.2f}ms self={slf:6.2f}ms  {mod}")
+              print("top imports (-X importtime 'ccu task --help'):")
+              for cum, slf, mod in top_imports(py, ["task", "--help"], 10):
+                  print(f"  cum={cum:6.2f}ms self={slf:6.2f}ms  {mod}")
+              print()
+
+          print("=== SUMMARY (median ms: base -> candidate) ===")
+          print(f"{'command':24s} {'base_cold':>10s} {'cand_cold':>10s} {'delta':>8s}   {'base_warm':>10s} {'cand_warm':>10s} {'delta':>8s}")
+          for desc, *_ in TIMED_CASES:
+              bc, bw = results["base"][desc]
+              cc, cw = results["cand"][desc]
+              dc = (cc - bc) / max(bc, 0.1) * 100
+              dw = (cw - bw) / max(bw, 0.1) * 100
+              print(f"{desc:24s} {bc:10.1f} {cc:10.1f} {dc:+7.1f}%   {bw:10.1f} {cw:10.1f} {dw:+7.1f}%")
+          PY
