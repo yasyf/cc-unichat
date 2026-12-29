@@ -16,7 +16,6 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from pathlib import Path
 from typing import IO, Any
 
@@ -31,7 +30,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over, is_drive_log, load_state
+from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over, is_drive_log
 from .model import Effect
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
@@ -901,18 +900,6 @@ def problem(words: str) -> None:
 def logged(subject: str, kind: str, text: str, drive: str, after: int, before: int, limit: int) -> None:
     """Print the event log's rows about SUBJECT, or every subject, one JSON line each, oldest first."""
     echo_read("log", subject, dict(of=kind, text=text, drive=drive, after=after, before=before, limit=limit))
-
-
-@main.command(name="index", hidden=True)
-@click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-def index_history(path: Path) -> None:
-    """Index the text of events logged at PATH before it had a search index, newest first; rerun to resume."""
-    if is_drive_log(path):
-        with closing((store := DriveLog(path)).db):
-            click.echo(f"indexed {store.fill()} events")
-        return
-    with closing((log := Log(path)).db):
-        click.echo(f"indexed {log.fill(load_state(log.db)[0])} events")
 
 
 @main.command(name="spend")

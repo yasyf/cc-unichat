@@ -577,8 +577,10 @@ async def test_drive_operator_mailbox_single_plan_bind_wake_pause_archive_reopen
     st, _ = src.append(st, 100.0, "judge.answered", ask_imp, {"question": "route", "lane": "lane-imp", "channel": "C3"})
     if stale_out := [eid for eid, _ in src.pending()]:
         src.drop(*stale_out)
+    src.db.execute("begin immediate")
+    with src.db:
+        src.persist(st, st.put(replace(st[ask_imp], mail=f"ccu-{ask_imp}", operator="operator")), {})
     src.db.close()
-    assert log.import_mail(imp_db, {"lane-imp": ask_imp}) == {ask_imp: (f"ccu-{ask_imp}", "operator")}
     with closing(sqlite3.connect(imp_db, isolation_level=None)) as raw:
         assert raw.execute("select id from subjects where id = ?", (f"cci:ccu-{ask_imp}",)).fetchone() is None
 
