@@ -1,16 +1,15 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ItemQuestionsSection, normalizeQuestions, OPEN_QUESTION_COMPOSER_EVENT, QuestionsCard, useScopedQuestions, type QuestionTarget } from "./actions";
+import { ItemQuestionsSection, normalizeQuestions, QuestionsCard, useScopedQuestions } from "./actions";
 import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
 import { DecisionPanel, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
 import { DriveHeader } from "./drive-header";
+import { KeyboardShortcuts, type QuestionComposerHandle } from "./shortcuts";
 import { TrialFrame, type TrialBlock } from "./trial";
-import { isPositiveInt, isRecord, nonEmptyText } from "./types";
+import { isPositiveInt, nonEmptyText } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
-
-export { dispatchOpenQuestionComposer, OPEN_QUESTION_COMPOSER_EVENT, useScopedQuestions, type QuestionTarget } from "./actions";
 
 const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
 
@@ -47,7 +46,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   const driveId = board.selectedDriveId ?? "";
   const driveName = nonEmptyText(board.driveData?.name) || nonEmptyText(board.drives.find((d) => d.id === driveId)?.name) || driveId;
   const questions = React.useMemo(() => normalizeQuestions(board.driveData?.questions), [board.driveData?.questions]);
-  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext);
+  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext, board.driveData);
   const itemTitles = React.useMemo(() => {
     const map = new Map<string, string>();
     const add = (id: unknown, title: unknown) => { const k = nonEmptyText(id), v = nonEmptyText(title); if (k && v && !map.has(k)) map.set(k, v); };
@@ -64,29 +63,24 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   const activeItemId = canAskQuestions && board.activeDecision ? board.activeDecision.id : null;
   const activeItemTitle = activeItemId ? (nonEmptyText(board.activeDecision?.title) || activeItemId) : "";
 
-  const openRef = React.useRef<(target?: string | QuestionTarget | null) => boolean>(() => false);
-  openRef.current = (target) => {
-    if (!canAskQuestions) return false;
-    if (target === undefined) {
+  const questionComposer: QuestionComposerHandle = {
+    open: () => {
+      if (!canAskQuestions) return false;
+      const ctxEl = document.activeElement instanceof Element
+        ? document.activeElement.closest("#context-card [data-pr-id], #context-card [data-decision-id], #context-card [data-task-id], #context-card [data-about]")
+        : null;
+      const ctxId = ctxEl
+        ? nonEmptyText(ctxEl.getAttribute("data-pr-id") || ctxEl.getAttribute("data-decision-id") || ctxEl.getAttribute("data-task-id") || ctxEl.getAttribute("data-about"))
+        : "";
+      if (ctxId) {
+        questionsCtrl.openComposer({ about: ctxId, title: resolveTitle(ctxId) }, ctxId !== activeItemId);
+        return true;
+      }
       questionsCtrl.openComposer(activeItemId ? { about: activeItemId, title: activeItemTitle } : null, false);
-    } else if (target === null) {
-      questionsCtrl.openComposer(null, false);
-    } else {
-      const id = typeof target === "string" ? nonEmptyText(target) : isRecord(target) ? nonEmptyText(target.about) : "";
-      const title = isRecord(target) ? nonEmptyText(target.title) || resolveTitle(id) : resolveTitle(id);
-      questionsCtrl.openComposer(id ? { about: id, title } : null, Boolean(id && id !== activeItemId));
-    }
-    return true;
+      return true;
+    },
+    close: () => questionsCtrl.closeOpen(),
   };
-  React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onOpen = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ target?: string | QuestionTarget | null }>).detail;
-      if (openRef.current(detail?.target)) ev.preventDefault();
-    };
-    window.addEventListener(OPEN_QUESTION_COMPOSER_EVENT, onOpen);
-    return () => window.removeEventListener(OPEN_QUESTION_COMPOSER_EVENT, onOpen);
-  }, []);
 
   return (
     <>
@@ -171,6 +165,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
           </>
         )}
       </main>
+      <KeyboardShortcuts board={board} composer={questionComposer} />
     </>
   );
 }

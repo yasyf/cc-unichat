@@ -1,10 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  dispatchOpenQuestionComposer,
   ItemQuestionsSection,
   normalizeQuestions,
-  OPEN_QUESTION_COMPOSER_EVENT,
   QuestionsCard,
   useScopedQuestions,
 } from "./actions";
@@ -137,6 +135,4 @@ test("Scoped questions normalize cleanly, separate active item replies from driv
   expect(html).toContain("Waiting for reply");
   expect(html).toContain("Ask general question");
   expect(html).not.toContain('id="ask-form"');
-  expect(OPEN_QUESTION_COMPOSER_EVENT).toBe("ccu:open-question-composer");
-  expect(dispatchOpenQuestionComposer()).toBe(false);
 });

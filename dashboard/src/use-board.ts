@@ -596,7 +596,8 @@ export function useBoard(options: UseBoardOptions = {}) {
         askCoordinator: (payload: AskPayload) => postScopedAct(payload),
         askQuestion: (payload: QuestionPayload) => postScopedAct(payload),
         stopWorker: (payload: StopPayload) => postScopedAct(payload),
-        refreshContext: () => { if (s.selectedDriveId && !s.inFlight) void refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }); },
+        refreshContext: () =>
+          s.selectedDriveId && !s.inFlight ? refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }).then(() => undefined) : Promise.resolve(),
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
         refresh: async () => {
           if (s.inFlight) return;

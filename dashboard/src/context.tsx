@@ -43,7 +43,7 @@ export interface DriveContextProps {
   fetchSpend?: FetchDriveSpend;
   onAsk?: (payload: AskPayload) => Promise<ActionResult>;
   onStop?: (payload: StopPayload) => Promise<ActionResult>;
-  onRefreshDrive?: () => void;
+  onRefreshDrive?: () => Promise<void> | void;
 }
 export interface ApprovalDetail {
   drive_id?: OptStr; drive_title?: OptStr; drive_name?: OptStr; lane_id?: OptStr; lane_title?: OptStr;
@@ -59,6 +59,7 @@ export interface ApprovalViewProps {
 }
 
 const STALE_NOTICE = "This pull request changed before your approval. Review the new head, then approve again.";
+const WORKER_ROW_CLS = "flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]";
 const BACK_CLS = "approval-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]";
 const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.slice(0, 7) : h);
 const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
@@ -205,8 +206,8 @@ function SpendDisclosure({ driveId, spend, fetchSpend = fetchDriveSpend }: {
 export function DriveContext({ drive, loading = false, error = null, fetchSpend, onAsk, onStop, onRefreshDrive }: DriveContextProps) {
   const driveId = drive?.id ?? "";
   const coordinator = nonEmptyText(drive?.coordinator);
-  const ask = useDriveAsk(driveId, coordinator, onAsk, onRefreshDrive);
-  const stop = useDriveStop(driveId, onStop, onRefreshDrive);
+  const ask = useDriveAsk(driveId, coordinator, onAsk, onRefreshDrive, drive);
+  const stop = useDriveStop(driveId, onStop, onRefreshDrive, drive);
 
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
   const running = normalizeRunning(drive), queued = onStop ? normalizeQueuedStoppable(drive?.queued_stoppable) : [], past = normalizePastDecisions(drive?.past_decisions);
@@ -252,7 +253,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                 {running.map((item, i) => {
                   const stopTask = onStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
                   return (
-                    <li key={item.id || `${item.title}-${i}`} className="running-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-run-id={item.id || undefined} data-about={item.about || undefined}>
+                    <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}`} data-run-id={item.id || undefined} data-about={item.about || undefined}>
                       <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                       {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
                       <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
@@ -268,7 +269,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
             <ContextGroup className="queued-group" label="Queued">
               <ul className={`queued-list ${LIST_CLS} gap-1.5`}>
                 {queued.map((item) => (
-                  <li key={item.task} className="queued-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-task-id={item.task}>
+                  <li key={item.task} className={`queued-item ${WORKER_ROW_CLS}`} data-task-id={item.task}>
                     <span className="queued-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                     <Badge variant="waiting" className="queued-badge">Queued</Badge>
                     <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />
@@ -277,7 +278,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
               </ul>
             </ContextGroup>
           )}
-          <ActionStatusLine cls="stop-status" status={stop.status} />
+          <ActionStatusLine cls="stop-status" status={stop.status} revealToken={stop.revealSeq} />
           {hasFinished && <FinishedWorkers key={`fin:${drive.id}`} driveId={drive.id} />}
           {ask.visible && (
             <ContextGroup className="ask-group" label="Ask coordinator">

@@ -913,6 +913,22 @@ def _assert_layout_and_banner(page) -> None:
     assert not overflow, "Horizontal overflow detected"
 
 
+def _assert_in_viewport(page, selector: str) -> dict:
+    page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    info = page.locator(selector).evaluate(
+        """(el) => {
+            const r = el.getBoundingClientRect();
+            const vh = window.innerHeight || document.documentElement.clientHeight;
+            const vw = window.innerWidth || document.documentElement.clientWidth;
+            return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height, width: r.width, vh, vw, scrollY: window.scrollY };
+        }"""
+    )
+    assert info["height"] > 0 and info["width"] > 0, (selector, info)
+    assert info["top"] >= 0 and info["bottom"] <= info["vh"], f"{selector} out of vertical viewport: {info}"
+    assert info["left"] >= 0 and info["right"] <= info["vw"], f"{selector} out of horizontal viewport: {info}"
+    return info
+
+
 def _attach_guards(page, origin: str) -> tuple[list[str], list[str]]:
     bad_requests: list[str] = []
     page_errors: list[str] = []
@@ -3722,6 +3738,11 @@ def _run_timing(browser, origin: str, source: str, *, path: str = "/", milestone
 
 
 def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    extra_workers = [
+        {"id": f"run-extra-{i}", "title": f"Synthetic shard worker {i}", "about": f"task-extra-{i}", "role": "implement", "model": "sonnet"}
+        for i in range(1, 9)
+    ]
+
     def seed() -> None:
         store.reset()
         with store.lock:
@@ -3730,6 +3751,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             store.items["orbiter"]["running"] = [
                 {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner"},
                 {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+                *copy.deepcopy(extra_workers),
             ]
             store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
             store.items["orbiter"]["has_finished_runs"] = True
@@ -3816,29 +3838,37 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             _assert_layout_and_banner(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-{label}.png"), full_page=True)
-            # 5. Ask coordinator: coordinator change 409 preserves draft + explanation after refresh without auto-retargeting.
+            # 5. Ask coordinator: coordinator change 409 keeps draft + unclipped refusal in viewport after refresh.
             with store.lock:
                 store.items["orbiter"]["coordinator"] = "lane-orbiter-2"
             acts_before_ask = len(store.acts)
             page.locator("#ask-input").fill("Prioritize staging probe")
+            # Position submit near bottom edge of viewport to reproduce Review 869337 bottom clipping.
+            page.locator("#ask-submit").evaluate(
+                "(el) => { const r = el.getBoundingClientRect(); window.scrollBy(0, r.bottom - window.innerHeight + 2); }"
+            )
             with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
                 with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
                     page.locator("#ask-submit").click()
             page.locator("#ask-form[data-coordinator='lane-orbiter-2']").wait_for(state="visible", timeout=5000)
             page.locator(".ask-status[data-kind='conflict']").wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".ask-status[data-kind='conflict']")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-board-ask-conflict-viewport-{label}.png"), full_page=False)
             assert page.locator("#ask-input").input_value() == "Prioritize staging probe"
             assert "wrong coordinator for selected drive" in page.locator(".ask-status").inner_text()
             assert page.locator("#ask-submit").inner_text() == "Ask"
             assert len(store.acts) == acts_before_ask + 1
             stale_ask_req_id = store.acts[-1]["request_id"]
             assert store.acts[-1]["lane"] == "lane-orbiter"
-            # 6. Stop worker: changed-run 409 preserves reason + refusal outside replaced row without auto-retargeting.
+            # 6. Stop worker with 8 extra workers: changed-run 409 keeps reason + refusal in viewport after row refresh.
             assert page.locator(".stop-worker-trigger").count() == 1
             assert page.locator(".stop-worker-control[data-task-id='task-w1'][data-run-id='run-w1']").count() == 1
             with store.lock:
                 store.items["orbiter"]["running"] = [
                     {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter-2", "role": "owner"},
                     {"id": "run-w2", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+                    *copy.deepcopy(extra_workers),
                 ]
                 store.items["orbiter"]["stoppable"] = {"run-w2": "task-w1"}
             acts_before_stop = len(store.acts)
@@ -3853,6 +3883,8 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             page.locator(".stop-worker-control[data-run-id='run-w2']").wait_for(state="visible", timeout=5000)
             stop_conflict = page.locator(".stop-status[data-kind='conflict']")
             stop_conflict.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".stop-status[data-kind='conflict']")
+            _assert_in_viewport(page, ".stop-status .stop-unsent-reason")
             conflict_text = stop_conflict.inner_text()
             assert "task-w1 is not on run-w1" in conflict_text and "stale attempt" in conflict_text, conflict_text
             assert page.locator(".stop-confirm-form").count() == 0
@@ -3860,41 +3892,57 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             assert page.locator(".ask-status[data-kind='conflict']").is_visible()
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             if screenshots_dir is not None:
-                page.evaluate("window.scrollTo(0, 0)")
-                _assert_layout_and_banner(page)
+                page.screenshot(path=str(screenshots_dir / f"scoped-board-stop-conflict-viewport-{label}.png"), full_page=False)
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-conflicts-{label}.png"), full_page=True)
+            # Unrelated stream update must not jump scroll back down to prior Ask/Stop status.
+            with store.lock:
+                store.items["orbiter"]["counts"] = {"active": 9}
+            store.emit_stream("orbiter", {"counts": {"active": 9}})
+            page.locator(".count-chip-val", has_text="9").wait_for(state="visible", timeout=5000)
+            page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            assert page.evaluate("window.scrollY") == 0, "Unrelated stream update must not jump scroll"
             # Fresh Ask intent succeeds against replacement coordinator with a fresh request_id and resets draft.
             with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
                 with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
                     page.locator("#ask-submit").click()
             page.locator(".ask-status[data-kind='ok']").wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".ask-status[data-kind='ok']")
             assert page.locator("#ask-input").input_value() == ""
             assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "ask"
             assert store.acts[-1]["lane"] == "lane-orbiter-2" and store.acts[-1]["value"] == "Prioritize staging probe"
             assert store.acts[-1]["request_id"] != stale_ask_req_id
-            # Fresh Stop intent on replacement run-w2 starts empty and keeps Stop success visible after row unmounts.
+            # Fresh Stop intent on replacement run-w2 starts empty and keeps Stop success in viewport with 8 extra workers.
             page.locator(".stop-worker-trigger").click()
             assert page.locator(".stop-reason-input").input_value() == ""
             page.locator(".stop-reason-input").fill("no longer needed")
-            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
-                page.locator(".stop-confirm-btn").click()
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                    page.locator(".stop-confirm-btn").click()
             assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "stop:task-w1"
             assert store.acts[-1]["expected_run"] == "run-w2" and store.acts[-1]["value"] == "no longer needed"
             assert store.acts[-1]["request_id"] != stale_stop_req_id
             page.locator(".stop-worker-control").wait_for(state="hidden", timeout=5000)
             stop_ok = page.locator(".stop-status[data-kind='ok']")
             stop_ok.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".stop-status[data-kind='ok']")
             assert "Stopped Build preview assets" in stop_ok.inner_text()
             assert page.locator(".ask-status[data-kind='ok']").is_visible()
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-board-stop-success-viewport-{label}.png"), full_page=False)
             page.evaluate("window.scrollTo(0, 0)")
             _assert_layout_and_banner(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-results-{label}.png"), full_page=True)
-            # Switching to idle Harbor clears Orbiter Ask/Stop feedback and shows real $0.00 today Pacific.
+            # Switching to idle Harbor clears Orbiter Ask/Stop feedback without jumping scroll and shows $0.00 today Pacific.
             _switch_drive(page, "harbor")
             page.locator("#drive-name", has_text="Harbor").wait_for(timeout=5000)
             page.locator("#context-spend").wait_for(state="visible", timeout=5000)
+            page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            assert page.evaluate("window.scrollY") == 0, "Drive switch must not jump scroll"
             assert "$0.00" in page.locator("#context-spend").inner_text()
             assert "today Pacific" in page.locator("#context-spend").inner_text()
             assert page.locator(".stop-status").count() == 0
@@ -3970,14 +4018,19 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert gen_item.locator(".question-reply").inner_text() == "Yes, <b>literal</b> text only."
             assert gen_item.locator("b").count() == 0 and page.locator("script").count() == 1
 
-            # 2. Item-linked question opened via exported sibling / hook, 503 retry keeps request_id, SSE reply appears on item.
-            handled = page.evaluate("() => !window.dispatchEvent(new CustomEvent('ccu:open-question-composer', { cancelable: true }))")
-            assert handled is True
+            # 2. Item-linked question opened via real / shortcut (never #ask-input), Esc preserves draft, 503 retry keeps request_id, SSE reply appears on item.
+            page.keyboard.press("/")
             item_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
             item_form.wait_for(state="visible", timeout=5000)
             assert "About: Pick staging region for synthetic rollout" in item_form.locator(".question-target").inner_text()
             assert page.evaluate("() => document.activeElement === document.querySelector(\".decision-questions[data-about='d-oldest'] .question-input\")")
+            assert page.evaluate("() => document.activeElement?.id !== 'ask-input'")
             item_form.locator(".question-input").fill("Is US-West warm standby funded?")
+            page.keyboard.press("Escape")
+            item_form.wait_for(state="hidden", timeout=5000)
+            page.keyboard.press("/")
+            item_form.wait_for(state="visible", timeout=5000)
+            assert item_form.locator(".question-input").input_value() == "Is US-West warm standby funded?"
             store.fail_next_act_status = 503
             with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 503):
                 item_form.locator(".question-submit").click()
@@ -4000,7 +4053,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-replies-{label}.png"), full_page=True)
 
-            # 3. Switching decisions moves item-linked reply to Questions card; 409 refusal preserves draft without silent retarget.
+            # 3. Switching decisions moves item-linked reply to Questions card; 409 refusal preserves draft in viewport without silent retarget.
             page.locator(".waiting-item[data-decision-id='d-unknown']").click()
             page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
             moved = page.locator(f"#questions-card .question-item[data-request-id='{retry_req_id}']")
@@ -4023,10 +4076,11 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert page.locator("#questions-card .question-form[data-target-kind='general']").count() == 0
             preserved = page.locator("#questions-card .question-preserved-refusal[data-about='d-unknown']")
             preserved.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, "#questions-card .question-preserved-refusal[data-about='d-unknown']")
             pres_text = preserved.inner_text()
             assert "d-unknown is no longer open" in pres_text and "Does Strip tags alter markdown?" in pres_text, pres_text
 
-            # 4. Queued non-parent Stop: stale queue 409 sends explicit expected_run: null, preserves reason, never stops replacement.
+            # 4. Queued non-parent Stop: stale queue 409 sends explicit expected_run: null, keeps refusal in viewport, never stops replacement.
             q1_ctrl = page.locator(".queued-item[data-task-id='task-q1'] .stop-worker-control[data-task-id='task-q1'][data-queued='true']")
             q1_ctrl.wait_for(state="visible", timeout=5000)
             assert q1_ctrl.get_attribute("data-run-id") is None
@@ -4047,6 +4101,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             page.locator(".running-item[data-run-id='run-q1-started'] .stop-worker-control[data-run-id='run-q1-started']").wait_for(state="visible", timeout=5000)
             q_conflict = page.locator(".stop-status[data-kind='conflict']")
             q_conflict.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".stop-status[data-kind='conflict']")
             assert "task-q1 is no longer queued" in q_conflict.inner_text() and "superseded by new build" in q_conflict.inner_text()
             assert page.locator(".stop-confirm-form").count() == 0
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
@@ -4055,18 +4110,20 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-stale-queue-{label}.png"), full_page=True)
 
-            # 5. Queued non-parent Stop success: explicit expected_run: null, row unmounts, persistent result stays visible.
+            # 5. Queued non-parent Stop success: explicit expected_run: null, row unmounts, persistent result stays in viewport.
             q2_ctrl = page.locator(".queued-item[data-task-id='task-q2'] .stop-worker-control[data-task-id='task-q2'][data-queued='true']")
             q2_ctrl.locator(".stop-worker-trigger").click()
             q2_ctrl.locator(".stop-reason-input").fill("duplicate check")
-            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
-                q2_ctrl.locator(".stop-confirm-btn").click()
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                    q2_ctrl.locator(".stop-confirm-btn").click()
             ok_q_act = store.acts[-1]
             assert ok_q_act["action"] == "stop:task-q2" and "expected_run" in ok_q_act and ok_q_act["expected_run"] is None
             assert ok_q_act["value"] == "duplicate check"
             page.locator(".queued-group").wait_for(state="hidden", timeout=5000)
             q_ok = page.locator(".stop-status[data-kind='ok']")
             q_ok.wait_for(state="visible", timeout=5000)
+            _assert_in_viewport(page, ".stop-status[data-kind='ok']")
             assert "Stopped Verify warm cache" in q_ok.inner_text()
             assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             page.evaluate("window.scrollTo(0, 0)")
@@ -4092,6 +4149,272 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert not bad_requests and not page_errors, (bad_requests, page_errors)
         finally:
             ctx.close()
+
+
+def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    """Keyboard shortcuts: ?, g+q/n/a/h, j/k, o, / (item or drive composer, never Ask), 1-9 (<=9), a, u, Esc, Cmd/Ctrl+Enter, refocus guards."""
+    def seed() -> None:
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["coordinator"] = "lane-orbiter"
+            store.items["orbiter"]["running"] = [
+                {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+            ]
+            store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
+            store.items["orbiter"]["has_finished_runs"] = True
+            store.items["orbiter"]["history"] = [
+                {"seq": 12, "at": 1700000200, "kind": "merged", "subject": "acme/demo#21", "label": "PR merged", "text": "Merge synthetic index"},
+            ]
+            store.items["orbiter"]["decisions"].append(
+                {
+                    "id": "d-ten",
+                    "title": "Pick synthetic shard bucket (10 options)",
+                    "explanation": "Synthetic ten-option guard.",
+                    "reason": "",
+                    "tables": [],
+                    "consequences": {},
+                    "page_url": None,
+                    "since": 1700009000,
+                    "options": [_opt(f"opt-b{i}", f"Bucket {i}") for i in range(1, 11)],
+                    "recommended": None,
+                    "blocking": None,
+                    "bundle": None,
+                    "revision": "rev-ten-1",
+                }
+            )
+            store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
+            store.items[APPROVAL["drive_id"]] = {
+                "id": APPROVAL["drive_id"],
+                "name": "Synthetic widgets",
+                "waiting": 0,
+                "active": True,
+                "state": "reviewing widget flag",
+                "position": 99,
+                "coordinator": "lane-widgets",
+                "decisions": [],
+                "counts": {"review": 1},
+                "running": [],
+                "spend": None,
+            }
+
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        seed()
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="load")
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+            _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="shortcuts orbiter stream")
+            _assert_layout_and_banner(page)
+
+            # 1. ? opens shared shadcn help dialog; dialog blocks board shortcuts; Esc closes it.
+            page.keyboard.press("?")
+            dlg = page.locator("#keys-dialog[role='dialog'][aria-modal='true']")
+            dlg.wait_for(state="visible", timeout=5000)
+            assert dlg.locator("[data-slot='card']").count() == 1
+            assert dlg.locator("[data-slot='button']").count() >= 1
+            assert dlg.locator("[data-slot='badge']").count() >= 10
+            page.keyboard.press("1")
+            page.keyboard.press("j")
+            assert len(store.calls) == 0
+            assert "Pick staging region for synthetic rollout" in page.locator(".decision-title").inner_text()
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-help-{label}.png"), full_page=False)
+            page.keyboard.press("Escape")
+            dlg.wait_for(state="hidden", timeout=5000)
+
+            # 2. Modifiers and key repeats are ignored.
+            page.keyboard.press("Control+1")
+            page.keyboard.press("Alt+1")
+            page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat: true, bubbles: true, cancelable: true }))")
+            assert len(store.calls) == 0
+
+            # 3. / opens real item question composer (never #ask-input); editable ignores shortcuts; Esc closes keeping draft; Ctrl+Enter submits real question.
+            page.keyboard.press("/")
+            item_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
+            item_form.wait_for(state="visible", timeout=5000)
+            assert page.evaluate("document.activeElement === document.querySelector(\".decision-questions[data-about='d-oldest'] .question-input\")")
+            assert page.evaluate("document.activeElement?.id !== 'ask-input'")
+            page.keyboard.type("123jko?gu")
+            assert item_form.locator(".question-input").input_value() == "123jko?gu"
+            assert len(store.calls) == 0 and dlg.count() == 0
+            page.keyboard.press("Escape")
+            item_form.wait_for(state="hidden", timeout=5000)
+            page.keyboard.press("/")
+            item_form.wait_for(state="visible", timeout=5000)
+            assert item_form.locator(".question-input").input_value() == "123jko?gu"
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["action"] == "question" and store.acts[-1]["about"] == "d-oldest" and store.acts[-1]["value"] == "123jko?gu"
+            item_form.wait_for(state="hidden", timeout=5000)
+            # Coordinator Ask still submits on Ctrl+Enter and blurs on Escape when focused explicitly.
+            page.locator("#ask-input").click()
+            page.keyboard.type("coordinator check")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["action"] == "ask" and store.acts[-1]["value"] == "coordinator check"
+            page.keyboard.press("Escape")
+            assert page.evaluate("document.activeElement?.id !== 'ask-input'")
+
+            # 4. g then n / a / h / q within 1.5s jump inside selected drive only; stale context focus blocks 1-9 until refocused.
+            page.keyboard.press("g")
+            page.keyboard.press("n")
+            assert page.evaluate("Boolean(document.activeElement?.closest('.running-group'))")
+            page.keyboard.press("g")
+            page.keyboard.press("a")
+            assert page.evaluate("Boolean(document.activeElement?.closest('.finished-workers-group'))")
+            page.keyboard.press("g")
+            page.keyboard.press("h")
+            assert page.evaluate("Boolean(document.activeElement?.closest('.activity-group'))")
+            page.keyboard.press("1")
+            assert len(store.calls) == 0, "Stale context focus must require refocus before answering"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            assert page.evaluate("document.activeElement === document.querySelector('#decision-content .decision-title')")
+            page.keyboard.press("g")
+            time.sleep(1.55)
+            page.keyboard.press("n")
+            assert not page.evaluate("Boolean(document.activeElement?.closest('.running-group'))"), "g chord must expire after 1.5s"
+            page.keyboard.press("g")
+            page.keyboard.press("q")
+            assert page.evaluate("Boolean(document.activeElement?.closest('#waiting-card, #decision-content'))")
+
+            # 5. j / k move across waiting items ([d-unknown, d-oldest, d-ten]); 1-9 disabled for >9 options; o opens full view page.
+            page.keyboard.press("j")
+            page.locator(".decision-title", has_text="Pick synthetic shard bucket (10 options)").wait_for(timeout=5000)
+            page.keyboard.press("1")
+            page.keyboard.press("9")
+            assert len(store.calls) == 0, "1-9 must not fire when decision has >9 options"
+            page.keyboard.press("k")
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+            page.keyboard.press("k")
+            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            page.keyboard.press("j")
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+            with page.expect_popup() as popup_info:
+                page.keyboard.press("o")
+            popup = popup_info.value
+            assert urlsplit(popup.url).path == "/api/pages/page-dec-42"
+            popup.close()
+
+            # 6. Stream change mutating question/options requires refocus (+1 step), never retargets, then 1 answers with current revision and u undoes.
+            with store.lock:
+                dec = next(d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-oldest")
+                dec["revision"] = "rev-o2"
+                dec["options"].append(_opt("opt-hybrid", "Hybrid"))
+            store.emit_stream("orbiter", {"decisions": {"d-oldest": {"revision": "rev-o2"}}})
+            page.locator(".option-btn[data-option-id='opt-hybrid']").wait_for(state="visible", timeout=5000)
+            page.locator("#status-banner[data-kind='updated']").wait_for(state="visible", timeout=5000)
+            page.keyboard.press("1")
+            assert len(store.calls) == 0, "Changed options/revision must require refocus first"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            assert page.evaluate("document.activeElement === document.querySelector('#decision-content .decision-title')")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-refocus-{label}.png"), full_page=False)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/answers" and r.status == 200):
+                page.keyboard.press("1")
+            assert len(store.calls) == 1
+            assert store.calls[-1]["id"] == "d-oldest" and store.calls[-1]["option_id"] == "opt-us-west" and store.calls[-1]["revision"] == "rev-o2"
+            page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("u")
+            assert store.acts[-1]["action"] == "undo:d-oldest" and store.acts[-1]["drive"] == "orbiter"
+            page.locator(".option-btn[data-option-id='opt-us-west']:not(:disabled)").wait_for(timeout=5000)
+
+            # 7. Stream replacement removes focused decision -> 1 must not retarget to replacement without refocus.
+            with store.lock:
+                store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-unknown"]
+                store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
+            store.emit_stream("orbiter", {"decisions": {"d-oldest": None, "d-ten": None}})
+            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            calls_before = len(store.calls)
+            page.keyboard.press("1")
+            assert len(store.calls) == calls_before, "Replacement decision must not be answered without refocus"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+
+            # 8. Stop form Escape closes and Ctrl+Enter submits.
+            page.locator(".stop-worker-trigger").click()
+            page.locator(".stop-reason-input").focus()
+            page.keyboard.press("Escape")
+            page.locator(".stop-confirm-form").wait_for(state="hidden", timeout=5000)
+            page.locator(".stop-worker-trigger").click()
+            page.locator(".stop-reason-input").fill("keyboard stop")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["action"] == "stop:task-w1" and store.acts[-1]["expected_run"] == "run-w1" and store.acts[-1]["value"] == "keyboard stop"
+
+            # 9. Drive switch blocks immediate 1 retargeting until refocused; 'a' on drive view never approves.
+            _switch_drive(page, "harbor")
+            page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+            page.keyboard.press("a")
+            assert not store.approvals
+            page.keyboard.press("1")
+            assert len(store.calls) == calls_before, "Drive switch must require refocus before 1-9 answers"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/answers" and r.status == 200):
+                page.keyboard.press("1")
+            assert store.calls[-1]["drive"] == "harbor" and store.calls[-1]["id"] == "h-stale"
+
+            # 9b. On drive with no focused item and a coordinator present, / opens general drive composer (never #ask-input).
+            _switch_drive(page, APPROVAL["drive_id"])
+            page.locator("#ask-form").wait_for(state="visible", timeout=5000)
+            page.locator("#questions-card").wait_for(state="visible", timeout=5000)
+            page.keyboard.press("/")
+            gen_form = page.locator("#questions-card .question-form[data-target-kind='general']")
+            gen_form.wait_for(state="visible", timeout=5000)
+            assert page.evaluate("document.activeElement === document.querySelector(\"#questions-card .question-form[data-target-kind='general'] .question-input\")")
+            assert page.evaluate("document.activeElement?.id !== 'ask-input'")
+            page.keyboard.type("general drive check")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["drive"] == APPROVAL["drive_id"] and store.acts[-1]["action"] == "question"
+            assert "about" not in store.acts[-1] and store.acts[-1]["value"] == "general drive check"
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+        # 10. Approval 'a' shortcut: read-only does nothing; authorized approves current head and requires refocus after stale head reload.
+        token = f"synthetic-{secrets.token_hex(16)}"
+        store.set_approval_token(token)
+        store.approve_replies = ["moved", "ok"]
+        auth_ctx = browser.new_context(**ctx_kwargs)
+        auth_ctx.add_init_script(
+            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
+            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
+        )
+        ap_page = auth_ctx.new_page()
+        ap_bad, ap_errs = _attach_guards(ap_page, origin)
+        try:
+            ap_page.goto(origin + APPROVAL_PATH.format(lane="widget-lane"), wait_until="networkidle")
+            ap_page.locator(".approval-title").wait_for(state="visible", timeout=5000)
+            ap_page.keyboard.press("a")
+            assert not store.approvals
+
+            ap_page.goto("about:blank")
+            ap_page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+            ap_page.locator(".approval-approve").wait_for(state="visible", timeout=5000)
+            ap_page.keyboard.press("a")
+            ap_page.locator(".approval-facts td", has_text="fedcba987654").wait_for(timeout=5000)
+            assert len(store.approvals) == 1 and store.approvals[0]["head"] == APPROVAL["head"]
+            # Stale head changed -> first 'a' refocuses instead of approving new head
+            ap_page.keyboard.press("a")
+            assert len(store.approvals) == 1, "Changed PR head must require refocus before approving"
+            ap_page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            ap_page.keyboard.press("a")
+            ap_page.locator(".approval-title ~ [role=status]", has_text="Approved head fedcba987654.").wait_for(timeout=5000)
+            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD
+            assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
+        finally:
+            auth_ctx.close()
 
 
 def main() -> int:
@@ -4147,6 +4470,7 @@ def main() -> int:
                 _run_trial_dark_controls_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
+                _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:
