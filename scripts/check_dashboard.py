@@ -5359,6 +5359,55 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             ctx.close()
 
 
+def _run_undelivered_alerts_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path | None) -> None:
+    """Undelivered refused alerts render on the owning drive only, with no retry controls and both-width captures."""
+    for label, viewport, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["alerts"] = [
+                {
+                    "id": "ccu-orbiter-4.0",
+                    "category": "problem",
+                    "summary": "Problem reported",
+                    "drive": "orbiter",
+                    "run": "run-7",
+                    "lane": "lane-a",
+                    "at": 1700000100,
+                },
+                {
+                    "id": "ccu-orbiter-6.0",
+                    "category": "fault",
+                    "summary": "Repeated fault",
+                    "drive": "orbiter",
+                    "lane": "lane-a",
+                    "defect": "defect-5.0",
+                    "seen": 2,
+                    "at": 1700000200,
+                },
+            ]
+            store.items["harbor"]["alerts"] = []
+        ctx = browser.new_context(viewport=viewport, is_mobile=is_mobile, has_touch=is_mobile)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="networkidle")
+            group = page.locator("#context-card .alerts-group")
+            group.wait_for(state="visible", timeout=5000)
+            text = group.inner_text()
+            assert "Undelivered alerts (2)" in text and "Problem reported" in text and "Repeated fault" in text, text
+            assert "drive orbiter · run run-7 · lane lane-a" in text and "defect defect-5.0 · 2x" in text, text
+            assert group.locator(".alert-item").count() == 2 and group.locator("button").count() == 0
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / f"{label}-12-undelivered-alerts.png"), full_page=True)
+            _switch_drive(page, "harbor")
+            page.locator("#drive-name", has_text="Harbor").wait_for(timeout=5000)
+            assert page.locator("#context-card .alerts-group").count() == 0
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -5415,6 +5464,7 @@ def main() -> int:
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
                 _run_diagram_parity_flow(browser, origin, store, args.screenshots_dir)
+                _run_undelivered_alerts_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

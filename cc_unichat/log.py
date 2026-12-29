@@ -1079,10 +1079,10 @@ class DriveLog:
         rows = self.db.execute("select frame, kind, subject, data, at from unclaimed where sent = 0 order by at, frame")
         return [(f, k, s, json.loads(d), a) for f, k, s, d, a in rows]
 
-    def mark_unclaimed_sent(self, frame: str) -> None:
+    def mark_unclaimed_sent(self, frame: str, status: int = 1) -> None:
         self.db.execute("begin immediate")
         with self.db:
-            self.db.execute("update unclaimed set sent = 1 where frame = ?", (frame,))
+            self.db.execute("update unclaimed set sent = ? where frame = ?", (status, frame))
 
     def __getattr__(self, name: str) -> Any:
         if name in (

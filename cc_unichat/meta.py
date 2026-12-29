@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -14,7 +15,58 @@ from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, drive_o
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 ALERT_KINDS = frozenset(("problem", "fault", "unclaimed"))
+ALERT_TTL = "336h"
+ALERT_SUMMARY = {"problem": "Problem reported", "fault": "Repeated fault", "unclaimed": "Unclaimed event"}
+ALERT_KEYS = {
+    "problem": ("drive", "run", "lane", "ask", "origin", "about", "seq"),
+    "fault": ("drive", "run", "lane", "ask", "origin", "defect", "seen", "seq"),
+    "unclaimed": ("frame", "event_kind", "channel", "lane"),
+}
+SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:#/@-]{0,127}$")
 MAILBOX: ContextVar[str | None] = ContextVar("ccu_fault_mailbox", default=None)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Alert(Subject):
+    category: str
+    summary: str
+    post_id: str
+    about: str
+    lane: str
+    at: float = 0.0
+    code: int = 1
+    drive: str = ""
+    run: str = ""
+    ask: str = ""
+    origin: str = ""
+    defect: str = ""
+    seq: int | None = None
+    seen: int | None = None
+
+
+def _safe_val(value: Any) -> str | int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and SAFE_TOKEN.fullmatch(s := value.strip()):
+        return s
+    return None
+
+
+def alert_fields(kind: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ALERT_KEYS.get(kind, ()):
+        raw = data.get(key)
+        if key == "drive" and not raw and kind != "unclaimed":
+            raw = DRIVE.get()
+        if (val := _safe_val(raw)) is not None:
+            out[key] = val
+    return out
+
+
+def alert_text(kind: str, data: Mapping[str, Any]) -> str:
+    summary = ALERT_SUMMARY[kind]
+    refs = ", ".join(f"{k}={v}" for k, v in alert_fields(kind, data).items())
+    return f"[{kind}] {summary} ({refs})" if refs else f"[{kind}] {summary}"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -93,7 +145,7 @@ def fault_mail(
     corr = {k: v for k, v in (("drive", dr), ("ask", found.id if found else ""), ("run", run_id)) if v}
     if isinstance(r := state.subjects.get(run_id), Run) and r.about and r.about != corr.get("ask"):
         corr["origin"] = r.about
-    if event.subject and event.subject not in ("problem", about):
+    if event.subject and event.subject not in ("problem", about) and _safe_val(event.subject) is not None:
         corr["subject"] = event.subject
     refs = ", ".join(f"{k}={v}" for k, v in (*corr.items(), ("lane", lane), ("seq", event.seq)))
     payload = {"about": about, "lane": lane, "kind": kind, "text": f"{text} ({refs})", "mail": box, "operator": op}
@@ -103,9 +155,8 @@ def fault_mail(
 def earn(state: State, event: Event, defect: Defect) -> Result:
     seen = (total := count(state, defect)) - defect.tasked
     if isolated(state):
-        text = f"Repeated fault {', '.join(defect.signatures)} happened {seen} times"
         extra = {"defect": defect.id, "signatures": list(defect.signatures), "seen": seen}
-        effect = fault_mail(state, event, about=defect.id, kind="fault", text=text, extra=extra)
+        effect = fault_mail(state, event, about=defect.id, kind="fault", text=ALERT_SUMMARY["fault"], extra=extra)
         return state.put(replace(defect, tasked=total, ask=f"mail-{event.seq}.{defect.id}")), [effect]
     words = (
         f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log, which `ccu log`"
@@ -191,21 +242,55 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
     raw_kind = data.get("kind")
     kind, text, post_id = raw_kind or "report", data["text"], f"ccu-{id}"
     if raw_kind in ALERT_KINDS:
-        kind = "report"
-        if not text.startswith(tag := f"[{raw_kind}] "):
-            text = f"{tag}{text}"
+        kind, text = "report", alert_text(raw_kind, data)
         if scope := ("" if raw_kind == "unclaimed" else (data.get("drive") or DRIVE.get() or box.removeprefix("ccu-"))):
             post_id = f"ccu-{scope}-{id}"
     argv = ["--drive", box, "--lane", data["lane"], "--kind", kind, "--id", post_id]
+    if raw_kind in ALERT_KINDS:
+        argv += ["--ttl", ALERT_TTL]
     argv += ["--to", data.get("to") or op, "--path", "-"]
     while (posted := await spawned("cci", "post", *argv, stdin=text, warned=True))[0] == BUS_DOWN:
         await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
     code, said = posted
+    if code and raw_kind in ALERT_KINDS and "to" not in data:
+        return "alert.refused", post_id, {
+            "category": raw_kind,
+            "summary": ALERT_SUMMARY[raw_kind],
+            "post_id": post_id,
+            "about": _safe_val(data.get("about")) or "",
+            "lane": _safe_val(data.get("lane")) or "",
+            "code": code,
+            **alert_fields(raw_kind, data),
+        }
     if code and "to" not in data:
         raise RuntimeError(f"cci post: {said.strip() or f'exited {code}'}")
     how = "did not deliver to {}:" if code else "stored the tell to {} and said:"
     told = {"text": f"cci {how.format(data['to'])} {said.strip()}"} if "to" in data and (code or said.strip()) else {}
     return "operator.told", data["about"], told
+
+
+@on("alert.refused")
+def refused_alert(state: State, event: Event) -> Result:
+    data = event.data
+    alert = Alert(
+        id=event.subject,
+        wait=None,
+        category=str(data.get("category") or ""),
+        summary=str(data.get("summary") or "Undelivered alert"),
+        post_id=str(data.get("post_id") or event.subject),
+        about=str(data.get("about") or ""),
+        lane=str(data.get("lane") or ""),
+        at=event.at,
+        code=data["code"] if isinstance(data.get("code"), int) else 1,
+        drive=str(data.get("drive") or DRIVE.get() or ""),
+        run=str(data.get("run") or ""),
+        ask=str(data.get("ask") or ""),
+        origin=str(data.get("origin") or ""),
+        defect=str(data.get("defect") or ""),
+        seq=data["seq"] if isinstance(data.get("seq"), int) else None,
+        seen=data["seen"] if isinstance(data.get("seen"), int) else None,
+    )
+    return state.put(alert), []
 
 
 HANDLERS["operator.told"] = lambda state, event: HANDLERS["tell"](state, event) if "text" in event.data else (state, [])
@@ -216,8 +301,7 @@ HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signat
 def reported(state: State, event: Event) -> Result:
     words = event.data["words"]
     if isolated(state):
-        text = f"Problem reported: {words}"
-        return state, [fault_mail(state, event, about=f"problem-{event.seq}", kind="problem", text=text, extra={"words": words})]
+        return state, [fault_mail(state, event, about=f"problem-{event.seq}", kind="problem", text=ALERT_SUMMARY["problem"], extra={"words": words})]
     return state.defect(f"{REPORTED}{words}"), []
 
 

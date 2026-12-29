@@ -177,3 +177,29 @@ test("ApprovalView reuses ChangeDetailView with top-level links, nonduplicated s
   });
   expect(linkedPageJsonUrl("drive:a", "page-report-1")).toBe("/api/pages/page-report-1?drive=drive%3Aa&format=json");
 });
+
+test("DriveContext renders scoped undelivered alerts without retry controls and hides section when empty", () => {
+  const html = renderToStaticMarkup(
+    <DriveContext
+      drive={{
+        id: "drive-a",
+        name: "Alpha",
+        alerts: [
+          { id: "ccu-drive-a-4.0", category: "problem", summary: "Problem reported", drive: "drive-a", run: "run-7", lane: "lane-a", at: 1700000100 },
+          { id: "ccu-drive-a-6.0", category: "fault", summary: "Repeated fault", drive: "drive-a", lane: "lane-a", defect: "defect-5.0", seen: 2, at: 1700000200 },
+        ],
+      }}
+    />,
+  );
+  expect(html).not.toContain("hidden=\"\"");
+  expect(html).toContain("Undelivered alerts (2)");
+  expect(html).toContain("Problem reported");
+  expect(html).toContain("Repeated fault");
+  expect(html).toContain("drive drive-a · run run-7 · lane lane-a");
+  expect(html).toContain("drive drive-a · lane lane-a · defect defect-5.0 · 2x");
+  expect(html).toContain(">Undelivered<");
+  expect(html).not.toContain("Retry");
+
+  const emptyHtml = renderToStaticMarkup(<DriveContext drive={{ id: "drive-b", name: "Beta", active: true, alerts: [] }} />);
+  expect(emptyHtml).not.toContain("alerts-group");
+});
