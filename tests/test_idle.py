@@ -919,7 +919,7 @@ async def test_own_lane_coordinator_guard_preserves_sibling_alerts_handoffs_and_
             "route": {"lane": "lane-a", "channel": "C1"},
             "post": {"waits": False, "breaks": []},
             "advice": {"note": None},
-            "picks": {"picks": []},
+            "picks": {"answer": effect.data.get("answer"), "picked": []},
             "compatible": {"carried": []},
         }
         return "judge.answered", effect.data["about"], {"question": q, **ans.get(q, {})}
