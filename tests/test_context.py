@@ -22,7 +22,7 @@ from cc_unichat.reduce import RULES, reduce
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_cci import record, served
 from tests.test_changes import H2
-from tests.test_run import prompt
+from tests.test_run import prompt, stub_remote_rpc
 from tests.test_webhook import KEY, PULL, Recorder, headers
 
 DEC_DOC = {
@@ -791,12 +791,7 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     monkeypatch.setattr(run, "HOME", tmp_path)
 
     sent: dict[str, Any] = {}
-    entries: list[run.WatchEntry] = []
-
-    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
-        entry = run.WatchEntry(stream, pid, off)
-        entries.append(entry)
-        return entry
+    ack = stub_remote_rpc(monkeypatch)
 
     async def fake_claim(step: str, **kw: Any) -> dict[str, Any]:
         return {"type": "ccu.start", **kw, "host": "bx_1", "workspace": "w-1", "step": step}
@@ -804,39 +799,27 @@ async def test_run_command_and_implement_start_apply_lane_model_and_project_rule
     async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
-    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
             assert stdin is not None
             sent["prep"] = json.loads(stdin)
-            return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
+            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
-            entry = entries[-1]
-            with entry.stream.open("ab") as out:
-                for ln in raw.decode().splitlines():
-                    req = json.loads(ln)
-                    sent.setdefault("fifo", []).append(req)
-                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
-                    out.write((json.dumps(resp) + "\n").encode())
-            entry.changed.set()
-            return 0, ""
-        if "git" in argv and "rev-parse" in argv:
-            sha = argv[-1].removesuffix("^{commit}")
-            return 0, f"{sha}\n{sha}\n"
+            sent.setdefault("fifo", []).extend(ack(stdin))
+            return b""
         if argv[1:3] == ("step", "--detach"):
             sent["detach"] = list(argv)
-            return 0, json.dumps({"pid": "42"})
-        return 0, ""
+            return json.dumps({"pid": "42"}).encode()
+        return b""
 
     async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
         return {}
 
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "spawned", fake_spawned)
+    monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
-    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
     log = Log(tmp_path / "log.db")
     state, _ = replay(
         log,

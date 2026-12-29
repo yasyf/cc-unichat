@@ -1363,7 +1363,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         except BaseException:
                             with suppress(RuntimeError, TimeoutError, OSError):
                                 await BOX_HOST.stop(cur, stream, head, state)
-                            WATCHER.remove(host, head["step"])
                             step_gate.unlink(missing_ok=True)
                             raise
             pid: int | None = read_pid(gate)

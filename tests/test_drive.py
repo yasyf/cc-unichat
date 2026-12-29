@@ -17,7 +17,7 @@ from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
-from tests.test_run import prompt
+from tests.test_run import prompt, stub_remote_rpc
 
 
 def refuse_start(state: State, subject: str, raw: dict[str, Any]) -> str | None:
@@ -4512,33 +4512,18 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     async def fake_keyed(*_: Any, **__: Any) -> None:
         return None
 
-    entries: list[run.WatchEntry] = []
+    ack = stub_remote_rpc(monkeypatch)
 
-    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
-        entry = run.WatchEntry(stream, pid, off)
-        entries.append(entry)
-        return entry
-
-    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
+    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
         if "python3" in argv and pi.REMOTE_PREP in argv:
-            return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
+            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
-            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
-            entry = entries[-1]
-            with entry.stream.open("ab") as out:
-                for ln in raw.decode().splitlines():
-                    req = json.loads(ln)
-                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
-                    out.write((json.dumps(resp) + "\n").encode())
-            entry.changed.set()
-            return 0, ""
-        if "git" in argv and "rev-parse" in argv:
-            sha = argv[-1].removesuffix("^{commit}")
-            return 0, f"{sha}\n{sha}\n"
+            ack(stdin)
+            return b""
         if argv[1:3] == ("step", "--detach"):
             launched.append(list(argv))
-            return 0, json.dumps({"pid": "42"})
-        return 0, ""
+            return json.dumps({"pid": "42"}).encode()
+        return b""
 
     async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
         return {}
@@ -4546,10 +4531,9 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     monkeypatch.setattr(run, "kept", no_kept)
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "spawned", fake_spawned)
+    monkeypatch.setattr(run, "output", fake_output)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
-    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
 
     eff0 = story("run.ended", live_run(story.state, w), outcome="ok", result="v0")
     st0 = next(e for e in eff0 if e.kind == "run.start" and e.data["about"] == rev)
@@ -8415,11 +8399,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
     monkeypatch.setattr(run, "pi_secrets", fake_pi_secrets)
     claims: list[str] = []
     hold_until, hold_iso = [frees_at], [frees_iso]
-    entries: dict[str, run.WatchEntry] = {}
-
-    async def fake_watch_add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
-        entry = entries[host] = run.WatchEntry(stream, pid, off)
-        return entry
+    ack = stub_remote_rpc(monkeypatch)
 
     async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if argv[:3] == ("cc-remote", "pool", "claim"):
@@ -8430,24 +8410,13 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         if "python3" in argv and pi.REMOTE_PREP in argv:
             return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
         if argv[:3] == ("cc-remote", "step", "--stdin") and "sh" in argv:
-            raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
-            entry = entries[argv[3]]
-            with entry.stream.open("ab") as out:
-                for ln in raw.decode().splitlines():
-                    req = json.loads(ln)
-                    resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
-                    out.write((json.dumps(resp) + "\n").encode())
-            entry.changed.set()
+            ack(stdin, argv[3])
             return 0, ""
-        if "git" in argv and "rev-parse" in argv:
-            sha = argv[-1].removesuffix("^{commit}")
-            return 0, f"{sha}\n{sha}\n"
         if argv[:3] == ("cc-remote", "step", "--detach"):
             return 0, json.dumps({"pid": "42"})
         return 0, ""
 
     monkeypatch.setattr(run, "spawned", fake_spawned)
-    monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)
     started_other: list[tuple[str, str]] = []
 
     async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:

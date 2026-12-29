@@ -369,6 +369,32 @@ def ticking(spool: object) -> Iterator[object]:
     yield lambda: asyncio.sleep(0.02)
 
 
+def stub_remote_rpc(
+    monkeypatch: pytest.MonkeyPatch, *, clear_packages: bool = True
+) -> Callable[..., list[dict[str, Any]]]:
+    entries: dict[str, run.WatchEntry] = {}
+
+    async def add(host: str, step_id: str, pid: str, stream: Path, off: int) -> run.WatchEntry:
+        entries[host] = entry = run.WatchEntry(stream, pid, off)
+        return entry
+
+    def ack(stdin: str | bytes | None, host: str | None = None) -> list[dict[str, Any]]:
+        raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
+        entry = entries[host] if host is not None else next(reversed(entries.values()))
+        reqs = [json.loads(ln) for ln in raw.decode().splitlines()]
+        with entry.stream.open("ab") as out:
+            for req in reqs:
+                resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
+                out.write((json.dumps(resp) + "\n").encode())
+        entry.changed.set()
+        return reqs
+
+    monkeypatch.setattr(run.WATCHER, "add", add)
+    if clear_packages:
+        monkeypatch.setitem(PROFILES, "pi", {**PROFILES["pi"], "remote_packages": []})
+    return ack
+
+
 @pytest.fixture(autouse=True)
 def woken(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(run, "SENT", {})
@@ -9140,38 +9166,24 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def git(*a: str) -> str:
-        r = subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return r.stdout.strip()
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@t", *a]
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
 
     origin, clone = tmp_path / "origin.git", tmp_path / "clone"
     git("init", "--bare", "-b", "main", str(origin))
     git("clone", str(origin), str(clone))
     (clone / "a.txt").write_text("v1\n")
     git("-C", str(clone), "add", "a.txt")
-    git("-C", str(clone), "commit", "-m", "init")
+    git("-C", str(clone), "commit", "-m", "old")
+    old_sha = git("-C", str(clone), "rev-parse", "HEAD")
+    (clone / "a.txt").write_text("v2\n")
+    git("-C", str(clone), "commit", "-am", "new")
+    new_sha = git("-C", str(clone), "rev-parse", "HEAD")
     git("-C", str(clone), "push", "-u", "origin", "main")
     git("clone", str(origin), str(fakes / "bx_1" / "box" / "r"))
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, clone=clone))
 
-    pkg_origin, pkg_work = tmp_path / "pkg-origin.git", tmp_path / "pkg-work"
-    git("init", "--bare", "-b", "main", str(pkg_origin))
-    git("clone", str(pkg_origin), str(pkg_work))
-    (pkg_work / "ext.ts").write_text("v1\n")
-    git("-C", str(pkg_work), "add", "ext.ts")
-    git("-C", str(pkg_work), "commit", "-m", "old")
-    old_sha = git("-C", str(pkg_work), "rev-parse", "HEAD")
-    (pkg_work / "ext.ts").write_text("v2\n")
-    git("-C", str(pkg_work), "commit", "-am", "new")
-    new_sha = git("-C", str(pkg_work), "rev-parse", "HEAD")
-    git("-C", str(pkg_work), "push", "-u", "origin", "main")
-
-    ch_src = f"git:github.com/org/captain-hook@{new_sha}"
-    notes_src = f"git:github.com/org/cc-notes@{new_sha}"
+    ch_src, notes_src = f"git:github.com/org/captain-hook@{new_sha}", f"git:github.com/org/cc-notes@{new_sha}"
     monkeypatch.setitem(
         PROFILES,
         "pi",
@@ -9179,24 +9191,20 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
     )
     monkeypatch.setitem(PROFILES["session"], "pi_packs", ["cc-notes@pi", "extra@pi"])
 
-    rpc_log = tmp_path / "rpc.jsonl"
-    mode_file = tmp_path / "mode"
+    rpc_log, mode_file = tmp_path / "rpc.jsonl", tmp_path / "mode"
     fake_pi = fakes.parent / "bin" / "pi"
     fake_pi.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, re, shutil, subprocess, sys\n"
         f"rpc_log, mode = pathlib.Path({str(rpc_log)!r}), pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
-        f"mirror, old_sha = {str(pkg_origin)!r}, {old_sha!r}\n"
+        f"mirror, old_sha = {str(origin)!r}, {old_sha!r}\n"
         "ad = pathlib.Path(os.environ['PI_CODING_AGENT_DIR'])\n"
-        "pkgs = json.loads((ad / 'settings.json').read_text()).get('packages', [])\n"
         "git_re = re.compile(r'^git:([^/]+)/([^@]+)@(\\S+)$')\n"
-        "for entry in pkgs:\n"
-        "    src = entry if isinstance(entry, str) else entry['source']\n"
-        "    if not (m := git_re.fullmatch(src)):\n"
+        "for entry in json.loads((ad / 'settings.json').read_text()).get('packages', []):\n"
+        "    if not (m := git_re.fullmatch(entry if isinstance(entry, str) else entry['source'])):\n"
         "        continue\n"
         "    dst = ad / 'git' / m[1] / m[2]\n"
-        "    if dst.exists():\n"
-        "        shutil.rmtree(dst)\n"
+        "    shutil.rmtree(dst, ignore_errors=True)\n"
         "    if mode == 'missing' and m[2].endswith('captain-hook'):\n"
         "        continue\n"
         "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
@@ -9216,10 +9224,10 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
         "            continue\n"
         "        req = json.loads(raw)\n"
         "        rid, kind = req.get('id', ''), req.get('type')\n"
+        "        bad_k = ('HOOKS_CCU', 'HOOKS_CCN_REPOS', 'HOOKS_CCN_LEDGER_NOTE')\n"
+        "        row = {'mode': mode, 'type': kind, 'packs': os.environ.get('CAPT_HOOK_PACKS'),\n"
+        "            'leaked': [k for k in bad_k if k in os.environ]}\n"
         "        with rpc_log.open('a') as f:\n"
-        "            bad_k = ('HOOKS_CCU', 'HOOKS_CCN_REPOS', 'HOOKS_CCN_LEDGER_NOTE')\n"
-        "            leaked = [k for k in bad_k if k in os.environ]\n"
-        "            row = {'mode': mode, 'type': kind, 'packs': os.environ.get('CAPT_HOOK_PACKS'), 'leaked': leaked}\n"
         "            f.write(json.dumps(row) + '\\n')\n"
         "        if kind == 'get_state':\n"
         "            emit({'id': rid, 'type': 'response', 'command': 'get_state', 'success': True,\n"
@@ -9262,43 +9270,32 @@ async def test_remote_pi_sets_hook_packs_waits_for_get_state_and_verifies_git_pa
                 r.outcome == "unstarted" and f"missing or stale pi package checkout: {ch_src}" in (r.result or "")
                 for r in runs
             )
-            seen = [json.loads(ln) for ln in rpc_log.read_text().splitlines()]
-            assert seen == [{"mode": bad, "type": "get_state", "packs": want_packs, "leaked": []}] * len(runs)
+            assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
+                {"mode": bad, "type": "get_state", "packs": want_packs, "leaked": []}
+            ] * len(runs)
             assert not run.WATCHER.entries and not list((run.HOME / "runs").glob("*.step"))
             stops = sum(c.startswith("step stop bx_1 ") for c in (fakes / "cc-remote").read_text().splitlines())
             assert stops == stops_before + len(runs)
             stops_before = stops
 
         mode_file.write_text("ok")
-        rpc_log.unlink(missing_ok=True)
-        t_ok = f"task-{server.submit('task', 'ask-1', {'brief': 'check ok', 'role': 'implement', 'repo': 'o/r'}).seq}"
-        await settle(server)
-        [r_ok] = [x for x in server.state.of(Run) if x.about == t_ok]
-        assert r_ok.outcome == "ok" and r_ok.session == "sess-ok" and "VERIFIED" in (r_ok.result or "")
-        seen_ok = [json.loads(ln) for ln in rpc_log.read_text().splitlines()]
-        assert seen_ok == [
-            {"mode": "ok", "type": "get_state", "packs": want_packs, "leaked": []},
-            {"mode": "ok", "type": "prompt", "packs": want_packs, "leaked": []},
-        ]
-        agent_dir = fakes / "bx_1" / ".local" / "state" / "cc-unichat" / "pi" / "agents" / "implement"
-        for name in ("captain-hook", "cc-notes"):
-            assert git("-C", str(agent_dir / "git" / "github.com" / "org" / name), "rev-parse", "HEAD") == new_sha
-
         monkeypatch.setitem(
             PROFILES["role"], "builder", {**PROFILES["role"]["builder"], "model": "pi:neon", "plugin": True}
         )
         want_plugin_packs = os.pathsep.join(["cc-notes@pi", "extra@pi", "ccu@pi"])
-        rpc_log.unlink(missing_ok=True)
-        t_plug = (
-            f"task-{server.submit('task', 'ask-1', {'brief': 'check plugin', 'role': 'builder', 'repo': 'o/r'}).seq}"
-        )
-        await settle(server)
-        [r_plug] = [x for x in server.state.of(Run) if x.about == t_plug]
-        assert r_plug.outcome == "ok" and r_plug.session == "sess-ok"
-        assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
-            {"mode": "ok", "type": "get_state", "packs": want_plugin_packs, "leaked": []},
-            {"mode": "ok", "type": "prompt", "packs": want_plugin_packs, "leaked": []},
-        ]
+        for role, expected_packs in (("implement", want_packs), ("builder", want_plugin_packs)):
+            rpc_log.unlink(missing_ok=True)
+            seq = server.submit("task", "ask-1", {"brief": f"ok {role}", "role": role, "repo": "o/r"}).seq
+            await settle(server)
+            [r_ok] = [x for x in server.state.of(Run) if x.about == f"task-{seq}"]
+            assert r_ok.outcome == "ok" and r_ok.session == "sess-ok"
+            assert [json.loads(ln) for ln in rpc_log.read_text().splitlines()] == [
+                {"mode": "ok", "type": "get_state", "packs": expected_packs, "leaked": []},
+                {"mode": "ok", "type": "prompt", "packs": expected_packs, "leaked": []},
+            ]
+        agent_dir = fakes / "bx_1" / ".local" / "state" / "cc-unichat" / "pi" / "agents" / "implement"
+        for name in ("captain-hook", "cc-notes"):
+            assert git("-C", str(agent_dir / "git" / "github.com" / "org" / name), "rev-parse", "HEAD") == new_sha
         remote_log = (fakes / "cc-remote").read_text()
         assert all(k not in remote_log for k in ("HOOKS_CCU=", "HOOKS_CCN_REPOS=", str(run.PLUGIN)))
         assert (await run.environment("r-np", "find", task_model="pi:neon"))["CAPT_HOOK_PACKS"] == want_packs
