@@ -2143,7 +2143,7 @@ def test_post_switch_cleanup_removes_forward_transfer_and_fill_while_keeping_rev
         "carry_back", "carry_back_preflight", "OLD_RETURN_SHA", "DRIVE_TABLES", "FENCE_TABLES",
     ):
         assert hasattr(log, kept)
-    assert hasattr(Log, "past_decisions") and hasattr(Log, "spend_between")
+    assert hasattr(Log, "past_decisions") and hasattr(Log, "spend_finished")
     with closing((store := log.DriveLog(tmp_path / "drives.db")).db):
         tbls = {n for (n,) in store.db.execute("select name from sqlite_schema where type = 'table'")}
         assert {"events", "outbox", "subjects", "state", "inbox", "carried"} <= tbls
