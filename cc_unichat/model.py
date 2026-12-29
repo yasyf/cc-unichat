@@ -220,7 +220,6 @@ class Decision(Subject):
     answer: str | None = None
     answered_at: float | None = None
     answer_seq: int | None = None
-    delivered_at: float | None = None
     picked: tuple[str, ...] = ()
     closed: str | None = None
     closed_at: float | None = None

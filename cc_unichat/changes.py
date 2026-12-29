@@ -889,7 +889,7 @@ def tapped(state: State, event: Event) -> Result:
         return advance(state, event, replace(change, past=change.head, bypass=None, queued=None), drawn)
     if event.data.get("head") != change.head or change.read != change.head:
         return redraw(state, event, approval.id)
-    updated = replace(approval, wait=None, answer=answer, answered_at=event.at, answer_seq=event.seq, delivered_at=None)
+    updated = replace(approval, wait=None, answer=answer, answered_at=event.at, answer_seq=event.seq)
     state = reduce.put_decision(state, event, updated)
     tap = {**event.data, "seq": event.seq, "at": event.at}
     approved, scope = change.head if answer == APPROVE else None, "" if answer in (APPROVE, HOLD) else answer
@@ -897,8 +897,9 @@ def tapped(state: State, event: Event) -> Result:
     stale = approved and not (change.verdict == "green" and change.fresh)
     change, follow = judge(change, event) if scope else (change, [read(change)] if stale else [])
     state, drawn = redraw(state, event, approval.id)
-    delivered = reduce.deliver_answer_effect(state, approval, answer, event.seq, {"head": change.head, "change": change.id})
-    return advance(state, event, change, [*drawn, *follow, *delivered], tell=answer != APPROVE)
+    state, origin = reduce.mail_origin(state, approval, event)
+    tell = answer != APPROVE and not (origin is not None and origin.id == state[change.lane].run)
+    return advance(state, event, change, [*drawn, *follow], tell=tell)
 
 
 @on("decision.undone")
@@ -916,7 +917,7 @@ def untapped(state: State, event: Event) -> Result:
         change = replace(change, past=None, bypass=approval.id)
     else:
         body = offer(change)
-        updated = replace(approval, wait=OWNER, answer=None, answered_at=None, answer_seq=None, delivered_at=None, doc=body)
+        updated = replace(approval, wait=OWNER, answer=None, answered_at=None, answer_seq=None, doc=body)
         state = reduce.put_decision(state, event, updated)
         change = replace(change, tap=None, approved=None, scope="", judging=None, active=event.at, idles=0)
         same = asks(change) and approval.id == f"{change.id}@{change.head[:7]}"

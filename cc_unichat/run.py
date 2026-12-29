@@ -514,6 +514,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
         art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
+    if event.kind == "decision.answered" and isinstance(d := state.subjects.get(event.subject), Decision):
+        return ({"question_request_id": d.request_id} if d.request_id else {}) | ({"change": d.change} if isinstance(d, Approval) else {})
     return {}
 
 
@@ -2121,15 +2123,9 @@ class PiHost(Host):
             if (worker and is_res) or not await ours(pgid, out_file):
                 return
             sent = pi.acked_seqs(stream)
-            if isinstance(ans_seq := data.get("answer_seq"), int):
-                if ans_seq in sent:
-                    return
-                ev_data = {k: data[k] for k in ("request_id", "decision", "answer", "option_id", "head", "change") if k in data}
-                unsent, events = [ans_seq], {ans_seq: {"seq": ans_seq, "kind": "decision.answered", "subject": data.get("decision", ""), "data": ev_data}}
-            else:
-                if not (unsent := [s for s in run.inbox[run.read :] if s not in sent]):
-                    return
-                events = {ev["seq"]: ev for ev in load_events(state, unsent, drive=drive_id)}
+            if not (unsent := [s for s in run.inbox[run.read :] if s not in sent]):
+                return
+            events = {ev["seq"]: ev for ev in load_events(state, unsent, drive=drive_id)}
             now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
             for s in unsent:
                 if (ev := events.get(s)) is None or any(inspect_stream(stream)[2:4]):
@@ -2137,7 +2133,7 @@ class PiHost(Host):
                 st = await pi_state(out_file, pgid=pgid)
                 if not st or not (st.get("isStreaming") or st.get("isCompacting")):
                     break
-                mode = "steer" if worker or "answer_seq" in data or s in run.wakes else "follow_up"
+                mode = "steer" if worker or s in run.wakes else "follow_up"
                 payload, rid = (
                     json.dumps({"now": now, "events": [ev]}, default=sorted),
                     f"ccu-s{s}-{uuid.uuid4().hex[:8]}",
@@ -2410,7 +2406,6 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
 
 
 @executor("run.steer")
-@executor("deliver_answer")
 async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
     await PI_HOST.steer(state, effect.data)
     return None

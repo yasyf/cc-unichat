@@ -28,10 +28,6 @@
       "default": true,
       "type": "float | None"
     },
-    "delivered_at": {
-      "default": true,
-      "type": "float | None"
-    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -566,10 +562,6 @@
       "default": true,
       "type": "float | None"
     },
-    "delivered_at": {
-      "default": true,
-      "type": "float | None"
-    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -938,10 +930,6 @@
       "default": true,
       "type": "float | None"
     },
-    "delivered_at": {
-      "default": true,
-      "type": "float | None"
-    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -1159,10 +1147,6 @@
     "day": {
       "default": false,
       "type": "str"
-    },
-    "delivered_at": {
-      "default": true,
-      "type": "float | None"
     },
     "doc": {
       "default": false,

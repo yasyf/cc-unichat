@@ -2287,8 +2287,9 @@ async def test_expected_run_refuses_stale_reply_and_stop_after_replacement_witho
 @pytest.mark.anyio
 async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_scoped_stream(tmp_path: Path) -> None:
     import re as _re
+    from cc_unichat import run as runner
 
-    clock, db_path, delivered = [100.0], tmp_path / "drives.db", list[dict[str, Any]]()
+    clock, db_path = [100.0], tmp_path / "drives.db"
 
     async def start_run(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         rid = effect.data["run"]
@@ -2298,14 +2299,11 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
         pid = effect.data["post"]
         return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
 
-    async def deliver(_id: str, effect: Effect, _state: State) -> None:
-        delivered.append(dict(effect.data))
-
     async def noop(_id: str, _effect: Effect, _state: State) -> None:
         return None
 
-    inert = ("run.follow", "run.check", "run.stop", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell", "change.read")
-    executors = {"run.start": start_run, "publish": publish, "deliver_answer": deliver, **{k: noop for k in inert}}
+    inert = ("run.follow", "run.check", "run.stop", "run.steer", "react", "judge", "title", "cci.follow", "cci.reads", "operator.tell", "change.read")
+    executors = {"run.start": start_run, "publish": publish, **{k: noop for k in inert}}
 
     async def boot() -> tuple[log.DriveLog, Drives, web.Web, int]:
         st = log.DriveLog(db_path)
@@ -2363,11 +2361,14 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
         da.submit("lane.asked", "lane-a", {"text": "nested child ask", "parent": da_ask})
         nested_ask = next(a.id for a in da.state.live(Ask) if a.parent == da_ask)
         assert nested_ask != "drive-a" and nested_ask != da_ask
+        assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_b, "doc": YES_NO}}, local=False)
         assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_b, "request_id": "req-cross", "doc": YES_NO}}, local=False)
         assert "refused" in dr.answer({"drive": "drive-a", "kind": "decide", "subject": "lane-a", "data": {"run": run_a, "request_id": "req-bad", "doc": YES_NO}}, local=False)
 
-        # Validated decide with request_id + originating run on nested ask succeeds via dr.answer;
-        # stored equal-label doc tests distinct option IDs through commit, retry, and deliver_answer.
+        # Shipped CLI shape (run without request_id) and optional request_id both record originating run;
+        # stored equal-label doc tests distinct option IDs through commit, durable inbox mail, and retry.
+        asked_cli = dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_a, "doc": YES_NO}}, local=False)
+        assert "seq" in asked_cli and da.state[f"dec-{asked_cli['seq']}"].run == run_a and da.state[f"dec-{asked_cli['seq']}"].request_id is None
         asked_yn = dr.answer({"drive": "drive-a", "kind": "decide", "subject": nested_ask, "data": {"run": run_a, "request_id": "req-orig-yn", "doc": YES_NO}}, local=False)
         assert "seq" in asked_yn
         dup_doc = {
@@ -2420,7 +2421,7 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": app_id, "option_id": second_opt, "revision": rev, "request_id": "r-app"}, shell_token))[0] == 400
             assert (await http_post_full(port, "/api/answers", {"drive": "drive-a", "id": pq_id, "option_id": second_opt, "revision": rev, "request_id": "r-pq"}, shell_token))[0] == 400
 
-            # Authenticated POST /api/answers using joined shell token -> delivers actual selected drive "drive-a" + option_id + original question request_id!
+            # Authenticated POST /api/answers using joined shell token -> queues durable logged mail in exact originating run's inbox & wakes!
             code_a, _, body_a = await http_post_full(
                 port, "/api/answers",
                 {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "ans-req-1"},
@@ -2428,38 +2429,53 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             )
             assert code_a == 200
             rcpt = json.loads(body_a)
+            seq1 = rcpt["receipt"]
             assert rcpt == {"saved": True, "private": True, "receipt": da.state[dec_id].answer_seq, "option_id": second_opt, "label": "Proceed"}
             while da.running:
                 await asyncio.gather(*list(da.running))
-            assert delivered == [{
-                "drive": "drive-a",
-                "run": run_a,
-                "request_id": "req-orig-nested",
-                "decision": dec_id,
-                "answer": "Proceed",
-                "answer_seq": rcpt["receipt"],
-                "option_id": second_opt,
-            }]
+            assert da.state[run_a].inbox.count(seq1) == 1 and seq1 in da.state[run_a].wakes
+            assert seq1 not in db.state[run_b].inbox
+            lp_tok = runner.LOG_PATH.set(db_path)
+            try:
+                [loaded] = runner.load_events(da.state, [seq1], drive="drive-a")
+            finally:
+                runner.LOG_PATH.reset(lp_tok)
+            assert loaded["seq"] == seq1 and loaded["kind"] == "decision.answered" and loaded["subject"] == dec_id
+            assert loaded["data"]["answer"] == "Proceed" and loaded["data"]["option_id"] == second_opt
+            assert loaded["question_request_id"] == "req-orig-nested"
 
-            # Scoped stream change reaches drive-a board after answer, NOT drive-b.
+            # Scoped stream change reaches drive-a board after answer, NOT drive-b; receipt is NOT delivered yet.
             ch.flush()
             delta_ans = await next_sse(ra, bufa)
             assert delta_ans["view"]["decisions"][dec_id]["answer"] == "Proceed"
-            assert delta_ans["view"]["decisions"][dec_id]["answer_seq"] == rcpt["receipt"]
+            assert delta_ans["view"]["decisions"][dec_id]["answer_seq"] == seq1
+            assert delta_ans["view"]["decisions"][dec_id]["delivered_at"] is None
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
+            # Other reader (lane coordinator) consuming seq1 does NOT claim delivery for run_a; exact run_a consumption updates SSE.
+            coord_a = da.state["lane-a"].run
+            assert coord_a and coord_a != run_a and seq1 in da.state[coord_a].inbox
+            da.submit("run.alive", coord_a, {"consumed": [seq1]})
+            assert seq1 in da.state[coord_a].inbox[: da.state[coord_a].read] and web.delivered_at(da.state, da.state[dec_id]) is None
+            da.submit("run.alive", run_a, {"consumed": [seq1]})
+            assert seq1 in da.state[run_a].inbox[: da.state[run_a].read] and web.delivered_at(da.state, da.state[dec_id]) is not None
+            ch.flush()
+            delta_del = await next_sse(ra, bufa)
+            assert delta_del["view"]["decisions"][dec_id]["delivered_at"] is not None
+
             # Receipt-bound Undo via existing /act with answer_seq (wrong seq -> 409, matching seq -> 200 & scoped stream update).
-            assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": rcpt["receipt"] + 99}, shell_token))[0] == 409
-            c_u, _, _ = await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": rcpt["receipt"]}, shell_token)
+            assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": seq1 + 99}, shell_token))[0] == 409
+            c_u, _, _ = await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": seq1}, shell_token)
             assert c_u == 200 and da.state[dec_id].open and da.state[dec_id].answer is None
             ch.flush()
             delta_undo = await next_sse(ra, bufa)
             assert delta_undo["view"]["decisions"][dec_id]["open"] is True and delta_undo["view"]["decisions"][dec_id]["answer"] is None
+            assert delta_undo["view"]["decisions"][dec_id]["delivered_at"] is None
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
-            # Answer again with new request_id, then restart and prove idempotent retry + conflict refusal.
+            # Answer again with new request_id -> stale consumed seq1 NEVER claims delivery for new seq2; exact once in inbox.
             c_a2, _, b_a2 = await http_post_full(
                 port, "/api/answers",
                 {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "ans-req-2"},
@@ -2467,32 +2483,54 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             )
             assert c_a2 == 200
             rcpt2 = json.loads(b_a2)
+            seq2 = rcpt2["receipt"]
             while da.running:
                 await asyncio.gather(*list(da.running))
-            assert len(delivered) == 2
+            assert da.state[run_a].inbox.count(seq2) == 1 and web.delivered_at(da.state, da.state[dec_id]) is None
+
+            # Coordinator overlap dedup: coordinator asking a decision or holding its own approval gets mail exactly once and no duplicate lane.pending.
+            da.submit("decide", nested_ask, {"run": coord_a, "doc": YES_NO})
+            c_dec = f"dec-{da.state.seq}"
+            da.submit("decision.answered", c_dec, {"answer": "Yes", "source": "web"})
+            c_ans = da.state[c_dec].answer_seq
+            assert da.state[coord_a].inbox.count(c_ans) == 1
+            h_ov = "b2c3d4e5f60718293a4b5c6d7e8f901234567890"
+            ov_app = f"acme/repo#2@{h_ov[:7]}"
+            _persist_subjects(
+                st,
+                "drive-a",
+                Change(id="acme/repo#2", wait=OWNER, repo="acme/repo", number=2, ask=da_ask, lane="lane-a", head=h_ov, active=100.0, read=h_ov, approval=ov_app, run=coord_a),
+                Approval(id=ov_app, wait=OWNER, ask=da_ask, lane="lane-a", change="acme/repo#2", run=coord_a, doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": "Hold"}]}]}),
+            )
+            da.state = st.load("drive-a")
+            da.submit("decision.answered", ov_app, {"answer": "Hold", "head": h_ov, "source": "web"})
+            ov_seq = da.state[ov_app].answer_seq
+            assert da.state[coord_a].inbox.count(ov_seq) == 1 and ov_seq not in da.state["lane-a"].pending
         finally:
             wa.close()
             wb.close()
     finally:
         await shutdown(st, dr, ch)
 
-    # Restart and verify idempotent retry returns original receipt with zero extra delivery, conflicting reuse returns 409.
+    # Restart and verify idempotent retry returns original receipt with zero duplicate mail, conflicting reuse returns 409.
     st2, dr2, ch2, port2 = await boot()
     try:
         dr2.started()
         dr2.resume()
+        assert dr2.daemons["drive-a"].state[run_a].inbox.count(rcpt2["receipt"]) == 1
         c_rep, _, b_rep = await http_post_full(
             port2, "/api/answers",
             {"drive": "drive-a", "id": dec_id, "option_id": second_opt, "revision": rev, "request_id": "ans-req-2"},
             ch2.token,
         )
-        assert c_rep == 200 and json.loads(b_rep) == rcpt2 and len(delivered) == 2
+        assert c_rep == 200 and json.loads(b_rep) == rcpt2
+        assert dr2.daemons["drive-a"].state[run_a].inbox.count(rcpt2["receipt"]) == 1
         c_conf, _, _ = await http_post_full(
             port2, "/api/answers",
             {"drive": "drive-a", "id": dec_id, "option_id": opts[0]["id"], "revision": rev, "request_id": "ans-req-2"},
             ch2.token,
         )
-        assert c_conf == 409 and len(delivered) == 2
+        assert c_conf == 409 and dr2.daemons["drive-a"].state[run_a].inbox.count(rcpt2["receipt"]) == 1
     finally:
         await shutdown(st2, dr2, ch2)
 

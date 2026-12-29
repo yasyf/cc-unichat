@@ -555,7 +555,7 @@ class SyntheticStore:
             a = self.approvable
             if key != (a["drive_id"], a["lane_id"], [a["approval"]]):
                 return 404, {"error": "not_found"}
-            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True}
+            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True, "waiting_for_run": True}
             match self.approve_replies.pop(0) if self.approve_replies else "ok":
                 case "gone":
                     return 404, {"error": "not_found"}

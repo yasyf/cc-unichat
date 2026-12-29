@@ -148,7 +148,7 @@ async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
 
 
 def mail(ev: Event) -> dict[str, str]:
-    d, body = ev.data, next((str(v) for k in ("text", "note", "result", "outcome") if (v := ev.data.get(k))), "")
+    d, body = ev.data, next((str(v) for k in ("text", "note", "answer", "result", "outcome") if (v := ev.data.get(k))), "")
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}

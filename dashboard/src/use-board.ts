@@ -591,7 +591,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       patch({ inFlight: flight });
       const res = await postJson(url, payload, token);
       finishSubmit(flight);
-      if (rt.mounted && res && res.status === 200 && res.data?.approved === true) {
+      if (rt.mounted && res && res.status === 200 && res.data?.approved === true && res.data?.waiting_for_run === true) {
         connectApprovalStream(safeDecode(ar.drive), safeDecode(ar.id));
       }
       return res ? { status: res.status, data: res.data } : { status: 0, data: null };

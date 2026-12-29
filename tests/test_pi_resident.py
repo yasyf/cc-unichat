@@ -37,7 +37,7 @@ def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 FAKE_PI = r"""
-import json, os, pathlib, queue, signal, socket, subprocess, sys, threading, time, uuid
+import json, os, pathlib, queue, signal, subprocess, sys, threading, time, uuid
 
 args = sys.argv[1:]
 mode_arg = sess_dir = sess_id = resume_arg = model_arg = think_arg = sys_prompt_arg = None
@@ -312,32 +312,20 @@ while not stop_ev.is_set():
         spec_path = msg.split("ASK_ARRIVAL:", 1)[1].split()[0].strip('",}]')
         spec = json.loads(pathlib.Path(spec_path).read_text())
         drive = os.environ.get("CCU_DRIVE", "")
-        def wire_call(req):
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.connect(spec["sock"])
-                s.sendall(json.dumps(req).encode() + b"\n")
-                s.shutdown(socket.SHUT_WR)
-                raw = b""
-                while chunk := s.recv(65536):
-                    raw += chunk
-            return json.loads(raw.decode())
         if spec["kind"] == "decision":
-            res_ask = wire_call({"drive": drive, "kind": "decide", "subject": spec["subject"], "data": {"run": run_id, "request_id": spec["request_id"], "doc": spec["doc"]}})
-            if "seq" not in res_ask:
-                write_gate("ask_err.json", json.dumps(res_ask))
-                raise RuntimeError(f"decide refused: {res_ask}")
-            dec_id = f"dec-{res_ask['seq']}"
-            res_pg = wire_call({"drive": drive, "kind": "page", "subject": dec_id, "data": spec["page"]})
-            if "seq" not in res_pg:
-                write_gate("ask_err.json", json.dumps(res_pg))
-                raise RuntimeError(f"page refused: {res_pg}")
-            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "decision": dec_id, "request_id": spec["request_id"], "seq": res_ask["seq"]}))
+            proc = subprocess.run([*spec["ccu_cmd"], "decide", spec["subject"], json.dumps(spec["doc"])], capture_output=True, text=True)
+            if proc.returncode != 0:
+                write_gate("ask_err.json", json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}))
+                raise RuntimeError(f"ccu decide failed: {proc.stderr or proc.stdout}")
+            res_ask = json.loads(proc.stdout)
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "decision": res_ask["decision"], "seq": res_ask["seq"]}))
         else:
-            res_ask = wire_call({"drive": drive, "kind": "change.reported", "subject": spec["subject"], "data": {"run": run_id, "head": spec["head"], "request_id": spec["request_id"], "ready": True}})
-            if "seq" not in res_ask:
-                write_gate("ask_err.json", json.dumps(res_ask))
-                raise RuntimeError(f"change.reported refused: {res_ask}")
-            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "change": spec["subject"], "head": spec["head"], "request_id": spec["request_id"], "seq": res_ask["seq"]}))
+            proc = subprocess.run([*spec["ccu_cmd"], "change", spec["subject"], "--head", spec["head"], "--ready"], capture_output=True, text=True)
+            if proc.returncode != 0:
+                write_gate("ask_err.json", json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}))
+                raise RuntimeError(f"ccu change failed: {proc.stderr or proc.stdout}")
+            res_ask = json.loads(proc.stdout)
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "change": spec["subject"], "head": spec["head"], "seq": res_ask["seq"]}))
         while not (gate_dir / "ack.go").exists() and not aborted and not stop_ev.is_set():
             time.sleep(0.005)
         while not aborted and not stop_ev.is_set():
@@ -356,8 +344,9 @@ while not stop_ev.is_set():
                         ask_echo = {
                             "run": run_id, "drive": drive, "decision": ev0.get("subject"),
                             "answer": d0.get("answer"), "answer_seq": ev0.get("seq"),
-                            "question_request_id": d0.get("request_id"),
-                            **({k: d0[k] for k in ("option_id", "head", "change") if k in d0}),
+                            "post_request_id": d0.get("request_id"),
+                            **({k: d0[k] for k in ("option_id", "head") if k in d0}),
+                            **({"change": ev0["change"]} if "change" in ev0 else {}),
                         }
                         write_gate("echo.json", json.dumps(ask_echo, sort_keys=True))
                 break
@@ -2613,8 +2602,14 @@ with sync_playwright() as p:
             page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=15000)
             delivered_text = status_el.inner_text().strip()
             assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered" in delivered_text.lower(), delivered_text
+            uncorr_url = f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['uncorr_approval_id'], safe='')}"
+            page.goto(uncorr_url, wait_until="load")
+            uncorr_res = ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+            uncorr_text = status_el.inner_text().strip()
+            assert "waiting for run" not in uncorr_text.lower() and "delivered" not in uncorr_text.lower(), uncorr_text
+            assert status_el.get_attribute("data-delivered") is None, status_el.get_attribute("data-delivered")
             assert not page_errors, page_errors
-            write_gate("browser_done.json", {"visible_receipt_delivered": delivered_text})
+            write_gate("browser_done.json", {"visible_receipt_delivered": delivered_text, "uncorr_receipt": uncorr_text})
         ctx.close()
     finally:
         browser.close()
@@ -2629,17 +2624,31 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """End-to-end browser answer arrival via shipped ccu decide / ccu change and existing run inbox/steer_live/advance_read.
+
+    Synthetic Pi limits: uses local Python fake-pi JSON-RPC subprocess (not a real LLM/live Pi binary), inert external
+    adapters (publish/change.read/change.grade/enqueue/withdraw), synthetic local git repo, and deterministic ack.go
+    gating to separate pi_rpc dispatch from turn consumption.
+    """
     import importlib.util
     import shutil
     from urllib.request import urlopen
 
+    import ccu
     from cc_unichat import web
     from cc_unichat.daemon import Drives, PhysicalSlots
     from cc_unichat.log import DriveLog
 
-    home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    _, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    home = tmp_path / "cc-unichat"
+    home.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(cli, "HOME", home)
     monkeypatch.setattr(effects, "HOME", home)
+    monkeypatch.setattr(ccu, "HOME", home)
     monkeypatch.setitem(hosts.PROFILES["role"], "find", {**hosts.PROFILES["role"]["find"], "model": "pi:neon"})
+    ccu_exe = Path(sys.executable).with_name("ccu")
+    ccu_cmd = [str(ccu_exe)] if ccu_exe.is_file() else [sys.executable, "-c", "import ccu; ccu.main()"]
 
     # Synthetic local git repo (no live repo or remote writes).
     synth_repo = tmp_path / "synth-repo"
@@ -2694,7 +2703,6 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
     urls = await channel.listen(port=0)
     origin = urls[0].rstrip("/")
     drive_id, lane_id = "drive-arrival", "lane-pi"
-    orig_req_id = f"qcorr-{kind}-001"
     browser_proc: asyncio.subprocess.Process | None = None
     try:
         da = drives.open(drive_id)
@@ -2704,10 +2712,11 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         ask_id = next(a.id for a in da.state.of(Ask))
 
         spec_path = tmp_path / "ask-spec.json"
+        page_doc: dict[str, Any] = {}
         if kind == "decision":
             dec_title = "Pick synthetic rollout strategy?"
             spec_obj: dict[str, Any] = {
-                "kind": "decision", "sock": str(sock), "subject": ask_id, "request_id": orig_req_id,
+                "kind": "decision", "ccu_cmd": ccu_cmd, "subject": ask_id,
                 "doc": {
                     "title": dec_title,
                     "blocks": [
@@ -2721,20 +2730,18 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
                         },
                     ],
                 },
-                "page": {
-                    "title": dec_title, "summary": "Interactive synthetic applet comparison.",
-                    "glance": {"tone": "warn", "status": "1 waiting on you", "next": "Choose rollout strategy"},
-                    "blocks": [{
-                        "kind": "custom", "title": "Preview rollout mode", "height": 110,
-                        "html": '<button id="sim-btn" type="button">Try mode</button><span id="sim-out">idle</span>',
-                        "code": 'document.getElementById("sim-btn").onclick=()=>{document.getElementById("sim-out").textContent="previewed";};',
-                    }],
-                },
+            }
+            page_doc = {
+                "title": dec_title, "summary": "Interactive synthetic applet comparison.",
+                "glance": {"tone": "warn", "status": "1 waiting on you", "next": "Choose rollout strategy"},
+                "blocks": [{
+                    "kind": "custom", "title": "Preview rollout mode", "height": 110,
+                    "html": '<button id="sim-btn" type="button">Try mode</button><span id="sim-out">idle</span>',
+                    "code": 'document.getElementById("sim-btn").onclick=()=>{document.getElementById("sim-out").textContent="previewed";};',
+                }],
             }
         else:
-            spec_obj = {
-                "kind": "approval", "sock": str(sock), "subject": "acme/synth#42", "head": head_sha, "request_id": orig_req_id,
-            }
+            spec_obj = {"kind": "approval", "ccu_cmd": ccu_cmd, "subject": "acme/synth#42", "head": head_sha}
         spec_path.write_text(json.dumps(spec_obj))
 
         da.submit("task", ask_id, {"brief": f"ASK_ARRIVAL:{spec_path} wait for browser answer", "role": "find"})
@@ -2750,10 +2757,12 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         asking_run = await wait_until(
             lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
         )
-        assert asked["run"] == asking_run.id and asked["request_id"] == orig_req_id
+        assert asked["run"] == asking_run.id and asked["drive"] == drive_id
 
         if kind == "decision":
             target_id = asked["decision"]
+            assert da.state[target_id].run == asking_run.id and da.state[target_id].request_id is None
+            da.submit("page", target_id, page_doc)
             await wait_until(lambda: (p := da.state.subjects.get(f"page-{target_id}")) is not None and bool(p.blocks))
             detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
             dec_json = next(d for d in detail["decisions"] if d["id"] == target_id)
@@ -2769,13 +2778,20 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             }
         else:
             target_id = f"acme/synth#42@{head_sha[:7]}"
-            await wait_until(lambda: (a := da.state.subjects.get(target_id)) is not None and a.open and a.run == asking_run.id and a.request_id == orig_req_id)
+            await wait_until(lambda: (a := da.state.subjects.get(target_id)) is not None and a.open and a.run == asking_run.id and a.request_id is None)
+            uncorr_id = f"acme/synth#43@{head_sha[:7]}"
+            st_u = da.state.put(
+                changes.Change(id="acme/synth#43", wait=OWNER, repo="acme/synth", number=43, ask=ask_id, lane=lane_id, head=head_sha, active=100.0, read=head_sha, title="Ordinary uncorrelated PR", verdict="green", fresh=True, ready=True, approval=uncorr_id),
+                changes.Approval(id=uncorr_id, wait=OWNER, ask=ask_id, lane=lane_id, change="acme/synth#43", doc={"blocks": [{"kind": "options", "options": [{"label": changes.APPROVE}]}]}),
+            )
+            store.of(drive_id).persist(da.state, st_u, {})
+            da.state = st_u
             detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
             assert detail["waiting"] == 0 and detail["state"] != "waiting on you", detail
             assert any(a["approval"] == target_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
             browser_cfg = {
                 "kind": "approval", "origin": origin, "drive": drive_id, "lane": lane_id,
-                "approval_id": target_id, "head": head_sha, "gate_dir": str(gate_dir),
+                "approval_id": target_id, "uncorr_approval_id": uncorr_id, "head": head_sha, "gate_dir": str(gate_dir),
                 "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
             }
 
@@ -2806,24 +2822,30 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         )
         ans_seq = da.state[target_id].answer_seq
         assert isinstance(ans_seq, int)
+        assert da.state[asking_run.id].inbox.count(ans_seq) == 1 and ans_seq in da.state[asking_run.id].wakes
 
-        # Prove outbox deliver_answer + pi_rpc dispatch callback ran, yet receipt is STILL NOT delivered while waiting!
+        # Prove run.steer + load_events + pi_rpc dispatch ran, yet receipt is STILL NOT delivered before consumption!
         await wait_until(
             lambda: log_file.is_file()
             and any(
                 (row := json.loads(ln)).get("op") == "steer" and row.get("pid") == asking_run.pid and row.get("seq") == ans_seq
                 for ln in log_file.read_text().splitlines()
                 if ln.strip()
-            ),
+            )
+            and ans_seq in pi.acked_seqs(Path(asking_run.stream)),
             timeout=15.0,
         )
-        assert da.state[target_id].delivered_at is None
+        if kind == "decision":
+            # Negative check: coordinator turn (other reader) finishes processing ans_seq, yet asking_run has not consumed it.
+            await wait_until(lambda: any(r.role == "owner" and not r.open and hosts.seq(r.id) >= ans_seq for r in da.state.of(Run)))
+        assert ans_seq not in da.state[asking_run.id].inbox[: da.state[asking_run.id].read]
+        assert web.delivered_at(da.state, da.state[target_id]) is None
         channel.flush()
         (gate_dir / "wait_checked.go").write_text("go")
         wait_conf = await wait_until(lambda: (p := gate_dir / "wait_confirmed.json").is_file() and json.loads(p.read_text()))
-        assert da.state[target_id].delivered_at is None
+        assert web.delivered_at(da.state, da.state[target_id]) is None
 
-        # Release asking run so it wakes through normal delivery, consumes message, and echoes from inside the run!
+        # Release asking run so it wakes through normal delivery, consumes logged event, and echoes from inside the run!
         (gate_dir / "ack.go").write_text("go")
         done_browser = await wait_until(
             lambda: (
@@ -2840,18 +2862,21 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
 
         await wait_until(lambda: not da.state[asking_run.id].open, timeout=15.0)
         done_run = da.state[asking_run.id]
-        assert done_run.outcome == "ok" and da.state[target_id].delivered_at is not None
+        assert done_run.outcome == "ok" and ans_seq in done_run.inbox[: done_run.read]
+        assert web.delivered_at(da.state, da.state[target_id]) is not None
         echo = json.loads((gate_dir / "echo.json").read_text())
         assert f"ECHO={json.dumps(echo, sort_keys=True)}" in (done_run.result or ""), done_run.result
-        assert echo["run"] == asking_run.id and echo["decision"] == target_id and echo["answer_seq"] == ans_seq
-        assert echo["question_request_id"] == orig_req_id
         browser_res = picked_data["result"]
+        assert echo["run"] == asking_run.id and echo["decision"] == target_id and echo["answer_seq"] == ans_seq
+        assert echo["post_request_id"] == browser_res["request_id"]
         if kind == "decision":
             assert echo["option_id"] == opaque_id and echo["answer"] == browser_res["label"] == "Update in place"
             assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
             assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] != "waiting on you"
         else:
-            assert echo["head"] == head_sha and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
+            assert echo["head"] == head_sha and echo["change"] == "acme/synth#42" and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
+            assert "waiting for run" in wait_conf["visible_receipt_waiting"].lower()
+            assert "waiting for run" not in done_browser["uncorr_receipt"].lower()
             assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
         proof = {
             "kind": kind,
@@ -2860,7 +2885,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             "visible_receipt_delivered": done_browser["visible_receipt_delivered"],
             "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "approve"},
             "echo": echo,
-            "original_correlation": orig_req_id,
+            "cli_run_identity": asking_run.id,
         }
         with capsys.disabled():
             print(f"ANSWER_ARRIVAL_PROOF {json.dumps(proof, sort_keys=True)}")
