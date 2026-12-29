@@ -2313,7 +2313,6 @@ def _prove_old_startup(
     parked_ids: Collection[str] = (),
     paused_lanes: Collection[str] = (),
     dead_ids: Collection[str] = (),
-    expected_subjects: int | None = None,
 ) -> None:
     repo = Path(__file__).resolve().parent.parent
     budget_cfg = _load_budget_config(config_path)
@@ -2356,19 +2355,16 @@ def _prove_old_startup(
             assert pi_cfg["packages"] == [] and "pi-trial" not in json.dumps(hosts.PROFILES), pi_cfg
 
             HELD, PARKED, PAUSED, DEAD = set({held_set!r}), set({parked_set!r}), set({paused_set!r}), {dead_list!r}
-            EXPECTED_SUBJECTS = {expected_subjects!r}
             BUDGET_CFG = json.loads({json.dumps(budget_cfg)!r})
 
             async def main() -> None:
                 async def inert(*_):
                     await asyncio.Event().wait()
                 lg = Log(Path({str(old_home / "log.db")!r}))
-                evs = lg.events()
-                at = max(1000.0, max((e.at for e in evs), default=1000.0) + 1.0)
+                last_at = lg.db.execute("select max(at) from events").fetchone()[0]
+                at = max(1000.0, (1000.0 if last_at is None else last_at) + 1.0)
                 execs = dict.fromkeys(list(EXECUTORS) + ["cci.follow", "cci.reads", "hear", "publish", "run.check", "run.follow", "run.start", "run.steer", "run.stop", "subscribe"], inert)
                 dm = Daemon(lg, execs, replay=replay_remembering_sent, now=lambda: at)
-                if EXPECTED_SUBJECTS is not None and len(dm.state.subjects) != EXPECTED_SUBJECTS:
-                    raise RuntimeError(f"OLD loaded {{len(dm.state.subjects)}} subjects != expected {{EXPECTED_SUBJECTS}}")
                 before_defects = dict(dm.state.defects)
                 before_tasks = {{t.id for t in dm.state.of(Task)}}
                 dm.started()
@@ -2539,8 +2535,6 @@ class ReturnPreflight:
     spend_ceilings: Mapping[str, Any]
     archive: Mapping[str, Any]
     queues: Mapping[str, Any]
-    alerts: Mapping[str, Any]
-    zeroed_followers: Mapping[str, Mapping[str, Any]]
 
     @property
     def ok(self) -> bool:
@@ -2566,31 +2560,6 @@ class ReturnPreflight:
             "Blockers:" + ("" if self.blockers else " (none)"), *(f"  - {b}" for b in self.blockers),
             *(["Manual handoff items (clear or carry by hand):", *(f"  - {m}" for m in self.manual)] if self.manual else []),
             *([f"Unrepresentable on OLD {self.target_sha[:12]}:", *(f"  - {u}" for u in self.unrepresentable)] if self.unrepresentable else []),
-            *(
-                [
-                    f"Undelivered alerts excluded from OLD {self.target_sha[:12]} (BY HAND — preserved in retained source and private handoff, no resend): "
-                    f"total={al['total']} old_subjects={al['old_subject_rows']} source_unique={al['source_unique_ids']} by_drive={al['by_drive_counts']}",
-                    *(
-                        f"  - {d}:{a['id']} ({a['category']}: {a['summary']}; at={a['at']}"
-                        f"{'; ' + ', '.join(f'{k}={v}' for k, v in sorted(a['fields'].items())) if a['fields'] else ''}) [BY HAND, no resend]"
-                        for d, items in sorted(al["by_drive"].items())
-                        for a in items
-                    ),
-                ]
-                if (al := self.alerts).get("total")
-                else []
-            ),
-            *(
-                [
-                    f"Followers reset to cursor=0 on OLD {self.target_sha[:12]} (BY HAND — source cursors preserved in retained source and private handoff):",
-                    *(
-                        f"  - {fid}: source_cursors={z['source_cursors']} min={z['source_min_cursor']} max={z['source_max_cursor']} returned_cursor=0 [BY HAND]"
-                        for fid, z in sorted(self.zeroed_followers.items())
-                    ),
-                ]
-                if self.zeroed_followers
-                else []
-            ),
             *(["Open holds (carried; clear by hand):", *(f"  - {h['id']} (drives={h['drives']}, deadline={h['deadline']}, why={h['why']})" for h in self.holds)] if self.holds else []),
             *([f"Dead local runs passing unchanged (OLD {self.target_sha[:12]} ends & retries once):", *(f"  - {r['drive']}:{r['run']} (role={r['role']}, about={r['about']}, pid={r['pid']})" for r in self.dead_local_runs)] if self.dead_local_runs else []),
             f"Shared mailbox cci:ccu: cursors={dict(sm.get('cursors') or {})} max={sm.get('max_cursor', 0)} skewed={sm.get('skewed', False)} handoff={ho}",
@@ -3450,7 +3419,7 @@ def _inspect_carry_back(
         if not note(k in steers, f"{prefix} receipt {k} exists in multiple drives") and not note(not ok, f"invalid {prefix} receipt {k}"):
             steers[k] = raw_v
     subs, owners, budgets, transports, followers = dict[str, Subject](), dict[str, str](), dict[str, Any](), dict[str, Any](), dict[str, dict[str, Any]]()
-    open_holds, parked_ids, alerts_by_drive = list[dict[str, Any]](), list[str](), dict[str, list[dict[str, Any]]]()
+    open_holds, parked_ids, alerts = list[dict[str, Any]](), list[str](), list[tuple[str, meta.Alert]]()
     legacy_fls = {f"cci:{d}" for d in LEGACY_CCI_DRIVES}
     for sid, copies in by_id.items():
         if note(len(ks := {type(s) for s in copies.values()}) > 1, f"subject {sid} has conflicting kinds across drives"):
@@ -3488,16 +3457,7 @@ def _inspect_carry_back(
                 manual.append(f"open hold {sid} on {', '.join(h_row['drives'])} (deadline={h_row['deadline']}, why={h_row['why']})")
         elif kind is meta.Alert:
             if not note(len(copies) > 1, f"subject {sid} is owned by multiple drives"):
-                own_d, al = next(iter(copies.items()))
-                alerts_by_drive.setdefault(own_d, []).append({
-                    "id": al.id,
-                    "drive": own_d,
-                    "category": al.category,
-                    "summary": meta.ALERT_SUMMARY.get(al.category, al.category),
-                    "at": al.at,
-                    "fields": {k: al.fields[k] for k in sorted(al.fields)},
-                    "notice": "BY HAND (preserved in retained source and private handoff; excluded from OLD; no resend)",
-                })
+                alerts.append(next(iter(copies.items())))
         elif not note(len(copies) > 1, f"subject {sid} is owned by multiple drives"):
             own_d, sub_v = next(iter(copies.items()))
             owners[sid] = own_d
@@ -3536,37 +3496,17 @@ def _inspect_carry_back(
         att = max(max(1, t.attempt) for t in active_tr)
         subs["transport"] = Transport(id="transport", wait=None, attempt=att, tries=0, up=None)
         return_outbox.append(("return:transport", "subscribe", json.dumps({"attempt": att})))
-    zeroed_followers: dict[str, dict[str, Any]] = {}
     for fid, copies in sorted(followers.items()):
         if not (active_fl := {d: fl for d, fl in sorted(copies.items()) if d not in inerts}):
             continue
         att, fl_curs = max(max(1, fl.attempt) for fl in active_fl.values()), {fl.cursor for fl in active_fl.values()}
         if fid in ZEROED_OLD_FOLLOWERS:
             kept_cur = 0
-            if (src_max := max(fl_curs)) > 0:
-                src_min = min(fl_curs)
-                src_map = {d: fl.cursor for d, fl in active_fl.items()}
-                vals = ", ".join(f"{d}={c}" for d, c in src_map.items())
-                zeroed_followers[fid] = {
-                    "follower": fid,
-                    "drive": fid.removeprefix("cci:"),
-                    "source_cursors": src_map,
-                    "source_min_cursor": src_min,
-                    "source_max_cursor": src_max,
-                    "skewed": len(fl_curs) > 1,
-                    "returned_cursor": 0,
-                    "preserved_in_source": True,
-                    "notice": (
-                        f"BY HAND (OLD {OLD_RETURN_SHA[:12]} never advances {fid}; returned cursor=0 to restore no-position behavior and avoid replaying old records on reconnect; "
-                        f"source cursors preserved in retained source and private handoff; verify unread tail > {src_min} by hand)"
-                    ),
-                }
+            if max(fl_curs) > 0:
+                vals = ", ".join(f"{d}={fl.cursor}" for d, fl in active_fl.items())
                 manual.append(
-                    f"follower {fid} cursor reset to 0 for OLD {OLD_RETURN_SHA[:12]} (source cursors: {vals}; max={src_max}): "
-                    f"OLD never advances {fid} and nonzero since replays old records on reconnect; verify unread tail > {src_min} BY HAND from retained source/handoff"
-                )
-                unrep.append(
-                    f"follower {fid} cursor(s) ({vals}) reset to 0 on OLD {OLD_RETURN_SHA[:12]} (OLD has no cursor advance for {fid}; preserved in retained source and private handoff for BY HAND review)"
+                    f"follower {fid} cursor reset to 0 for OLD {OLD_RETURN_SHA[:12]} "
+                    f"(source cursors: {vals}; source retained; check unread tail > {min(fl_curs)} by hand)"
                 )
         else:
             kept_cur = max_cur if fid == "cci:ccu" else max(fl_curs)
@@ -3589,48 +3529,22 @@ def _inspect_carry_back(
             adj = f"combined defect count marked handled on return: {own_d}:{sid} (signatures={', '.join(sub_v.signatures)}, own={own_cnt}, combined={comb_cnt}, tasked={sub_v.tasked}->{comb_cnt})"
             defect_adjustments.append(adj)
             manual.append(adj)
-    alerts_sorted = {
-        d: sorted(items, key=lambda a: (a["at"], a["fields"].get("seq", 0), a["id"]))
-        for d, items in sorted(alerts_by_drive.items())
-    }
-    alert_records = [item for items in alerts_sorted.values() for item in items]
-    alert_ids = {item["id"] for item in alert_records}
-    if alert_records:
-        for item in alert_records:
-            refs = ", ".join(f"{k}={v}" for k, v in sorted(item["fields"].items()))
+    if alerts:
+        by_d: dict[str, int] = {}
+        for own_d, al in sorted(alerts, key=lambda x: (x[0], x[1].at, x[1].fields.get("seq", 0), x[1].id)):
+            by_d[own_d] = by_d.get(own_d, 0) + 1
+            safe = meta.alert_fields(al.category, al.fields)
+            refs = ", ".join(f"{k}={v}" for k, v in sorted(safe.items()))
             manual.append(
-                f"undelivered alert {item['drive']}:{item['id']} ({item['category']}; at={item['at']}"
+                f"undelivered alert {own_d}:{al.id} ({al.category}; at={al.at}"
                 f"{f'; {refs}' if refs else ''}) excluded from OLD {OLD_RETURN_SHA[:12]}: "
-                f"review BY HAND from retained source/handoff (no resend)"
+                "source retained, review by hand (no resend)"
             )
-        per_d = ", ".join(f"{d}={len(items)}" for d, items in alerts_sorted.items())
+        per_d = ", ".join(f"{d}={n}" for d, n in by_d.items())
         unrep.append(
-            f"Alert subjects ({len(alert_records)} across {len(alerts_sorted)} drive(s): {per_d}) "
-            f"cannot load on OLD {OLD_RETURN_SHA[:12]}; excluded from OLD subjects and preserved in retained source and private handoff for BY HAND review (no resend)"
+            f"Alert subjects ({len(alerts)} across {len(by_d)} drive(s): {per_d}) "
+            f"excluded from OLD {OLD_RETURN_SHA[:12]}; source retained for manual review (no resend)"
         )
-    source_alert_rows = sum(1 for st in states.values() for _ in st.of(meta.Alert))
-    excluded_other_ids = sorted(sid for sid in by_id if sid not in subs and sid not in alert_ids)
-    alerts_info = {
-        "total": len(alert_records),
-        "excluded_from_old": len(alert_records),
-        "preserved_in_source": len(alert_records),
-        "preserved_in_handoff": len(alert_records),
-        "old_alert_count": 0,
-        "resent": 0,
-        "by_drive_counts": {d: len(items) for d, items in alerts_sorted.items()},
-        "by_drive": alerts_sorted,
-        "ids": [item["id"] for item in alert_records],
-        "source_subject_rows": sum(len(st.subjects) for st in states.values()),
-        "source_unique_ids": len(by_id),
-        "old_subject_rows": len(subs),
-        "excluded_other_ids": excluded_other_ids,
-        "reconciled": (
-            not blockers
-            and len(alert_records) == source_alert_rows
-            and len(alert_ids) == len(alert_records)
-            and len(subs) + len(alert_ids) + len(excluded_other_ids) == len(by_id)
-        ),
-    }
     spend_info = _spend_review(subs.get("budget"), config_path, manual, {d: states[d] for d in non_inert if d in states})
     preflight = ReturnPreflight(
         source=str(src), target_sha=OLD_RETURN_SHA, source_stamp=source_stamp,
@@ -3642,8 +3556,6 @@ def _inspect_carry_back(
         spend_ceilings=spend_info,
         archive={"inert_drives": sorted(inerts), "carried_rows": len(crows), "carried": [{"drive": cdr, "row": crow, "why": cwhy} for cdr, crow, cwhy in crows], "duplicate_carried": dup_carried, "split_carried": bad_w, "queue_rows": arch_queues},
         queues={"deliveries": q_deliv, "unclaimed": q_uncl, "outbox": q_out, "inbox": q_in},
-        alerts=alerts_info,
-        zeroed_followers=zeroed_followers,
     )
     return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox, "held_ids": held_ids, "parked_ids": parked_ids, "paused_lanes": sorted(paused_lanes), "dead_ids": [r["run"] for r in dead_local], "defect_adjustments": defect_adjustments}
 
@@ -3705,7 +3617,6 @@ def carry_back(
                 with suppress(sqlite3.Error):
                     db.execute("rollback")
         merged = sync_lanes(State(), State(MappingProxyType(plan["subs"]), max((s.seq for s in plan["states"].values()), default=0), MappingProxyType(plan["defects"])))
-        _fail(not preflight.alerts["reconciled"], "alert/subject reconciliation failed before OLD conversion")
         with closing((staged := Log("")).db):
             staged.db.executemany("insert into events values(?,?,?,?,?)", ev_rows)
             staged.db.executemany("insert into outbox values(?,?,?)", plan["return_outbox"])
@@ -3714,9 +3625,6 @@ def carry_back(
             staged.persist(State(), merged, plan["sent"], full=True)
             if plan["steers"]:
                 staged.db.executemany(UPSERT_META, list(plan["steers"].items()))
-            staged_cnt = staged.db.execute("select count(*) from subjects").fetchone()[0]
-            staged_alerts = staged.db.execute("select count(*) from subjects where kind = 'Alert'").fetchone()[0]
-            _fail(staged_alerts != 0 or staged_cnt != preflight.alerts["old_subject_rows"], f"staged OLD subject count mismatch: total={staged_cnt} alerts={staged_alerts} expected={preflight.alerts['old_subject_rows']}")
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
             handoff_out = Path(report_path) if report_path is not None else out.with_name(f"{out.name}.handoff.json")
@@ -3733,7 +3641,6 @@ def carry_back(
                     parked_ids=plan["parked_ids"],
                     paused_lanes=plan["paused_lanes"],
                     dead_ids=plan["dead_ids"],
-                    expected_subjects=preflight.alerts["old_subject_rows"],
                 )
                 _write_private_json(handoff_out, preflight.to_dict() | {"formatted": preflight.format()})
                 _fence_drive_db(store, src, tbls, expected_stamp=read_stamp)

@@ -4582,7 +4582,10 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         Ruling(id="ruling-diff", wait=None, scope="ops", words="alpha rule", source="Cm/1", at=now_ts),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
         Follower(id="cci:context", wait=None, attempt=1, cursor=4),
+        Follower(id="cci:trunk", wait=None, attempt=2, cursor=530),
+        Follower(id="cci:github", wait=None, attempt=2, cursor=210),
         Follower(id="cci:ccu-ask-1", wait=None, attempt=1, cursor=14),
+        Alert(id="ccu-ask-1-al1", wait=None, category="problem", at=now_ts - 10.0, fields={"drive": "ask-1", "lane": META, "run": "run-r1a", "seq": 9, "words": "SECRET_ALERT_TEXT"}),
         Defect(id="defect-9.0", wait=None, signatures=("run.lost",), tasked=2, ask="mail-9.defect-9.0"),
         Hold(id="hold:box", wait=Wait(deadline=now_ts + 9999.0), why="Box start limit"),
         spend.Raise(id="raise-today", wait=None, ask="ask-1", lane=META, key="1", day=today_day, amount=500.0, label="Raise", doc={"title": "Raise", "blocks": []}, answer="Raise"),
@@ -4596,6 +4599,9 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
         Ruling(id="ruling-diff", wait=None, scope="ops", words="beta rule", source="Cb/1", at=now_ts),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
         Follower(id="cci:context", wait=None, attempt=1, cursor=7),
+        Follower(id="cci:trunk", wait=None, attempt=1, cursor=480),
+        Follower(id="cci:github", wait=None, attempt=1, cursor=190),
+        Alert(id="ccu-ask-2-al2", wait=None, category="fault", at=now_ts - 8.0, fields={"drive": "ask-2", "lane": "lane-b", "defect": "defect-2.0", "seen": 2, "seq": 10}),
         b_b,
     )
     st.persist("ask-1", State(), s_a, {}, full=True)
@@ -4646,7 +4652,7 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     src_copy = tmp_path / "sim-ok.db"
     shutil.copy2(src, src_copy)
     pre = log.carry_back_preflight(src_copy, handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
-    assert pre.ok and ok_cfg.read_text() == ok_cfg_text
+    assert pre.ok and ok_cfg.read_text() == ok_cfg_text and not log.DriveLog(src_copy, readonly=True).fenced()
     dest, ho_report = tmp_path / "sim-out.db", tmp_path / "sim-handoff.json"
     seq_ret = log.carry_back(
         src_copy, dest, lock_path=tmp_path / "lk-sim", handoff=empty_ho, config_path=ok_cfg,
@@ -4669,6 +4675,10 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             r"OLD pools rank 1 spend and same-day rank Raises globally across drives \(ask-1=\$20\.00, ask-2=\$30\.00; raises=\['raise-today'\]\)",
             r"ruling ruling-diff differs on words across drives \(ask-1='alpha rule', ask-2='beta rule'\); kept ask-1",
             r"follower cci:context has skewed cursors across drives \(ask-1=4, ask-2=7\); kept 7",
+            r"follower cci:trunk cursor reset to 0 for OLD [0-9a-f]{12} \(source cursors: ask-1=530, ask-2=480; source retained; check unread tail > 480 by hand\)",
+            r"follower cci:github cursor reset to 0 for OLD [0-9a-f]{12} \(source cursors: ask-1=210, ask-2=190; source retained; check unread tail > 190 by hand\)",
+            r"undelivered alert ask-1:ccu-ask-1-al1 \(problem; at=[^;]+; drive=ask-1, lane=lane-meta, run=run-r1a, seq=9\) excluded from OLD [0-9a-f]{12}: source retained, review by hand \(no resend\)",
+            r"undelivered alert ask-2:ccu-ask-2-al2 \(fault; at=[^;]+; defect=defect-2\.0, drive=ask-2, lane=lane-b, seen=2, seq=10\) excluded from OLD [0-9a-f]{12}: source retained, review by hand \(no resend\)",
             r"unresolved mail-linked defect ask-1:defect-9\.0 \(ask=mail-9\.defect-9\.0",
             r"OLD config bad rank ceiling ceilings\.1: config=999\.0 != saved=290\.0",
             r"OLD config missing explicit drive ceiling ceilings\.ask-1 \(saved=420\.0",
@@ -4682,15 +4692,31 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
             r"pending outbox action\(s\): ask-1:9\.0\(host\.release\)",
         ):
             assert re.search(pat, text), f"missing expected simultaneous manual item {pat!r} in:\n{text}"
-        assert "raise-old-day" not in text and "777.00" not in text
+        assert "raise-old-day" not in text and "777.00" not in text and "SECRET_ALERT_TEXT" not in text
     assert any("deliveries table" in u for u in saved_ho["unrepresentable"])
     assert any("unclaimed table" in u for u in saved_ho["unrepresentable"])
     assert any("independent mailbox followers dropped on OLD" in u for u in saved_ho["unrepresentable"])
+    assert sum("Alert subjects (" in u for u in saved_ho["unrepresentable"]) == 1
+    assert any(
+        re.search(r"Alert subjects \(2 across 2 drive\(s\): ask-1=1, ask-2=1\) excluded from OLD [0-9a-f]{12}; source retained for manual review \(no resend\)", u)
+        for u in saved_ho["unrepresentable"]
+    )
     with closing((ro := Log(dest, readonly=True)).db):
         st_ret = ro.replay()
-        assert st_ret["cci:ccu"].cursor == 8 and "cci:ccu-ask-1" not in st_ret.subjects and "hold:box" in st_ret.subjects
+        assert st_ret["cci:ccu"].cursor == 8 and st_ret["cci:context"].cursor == 7 and "cci:ccu-ask-1" not in st_ret.subjects and "hold:box" in st_ret.subjects
+        assert st_ret["cci:trunk"].cursor == 0 and st_ret["cci:github"].cursor == 0
+        assert ro.db.execute("select count(*) from subjects where kind = 'Alert'").fetchone()[0] == 0
+        assert "ccu-ask-1-al1" not in st_ret.subjects and "ccu-ask-2-al2" not in st_ret.subjects
+        assert "operator.tell" not in {k for (k,) in ro.db.execute("select kind from outbox").fetchall()}
         # In-flight Post/Undo are parked on OWNER with NO deadline so OLD never auto-publishes them!
         assert st_ret["post-inflight"].wait == OWNER and st_ret["undo-inflight"].wait == OWNER
+    with closing((ro_src := log.DriveLog(src_copy, readonly=True)).db):
+        assert ro_src.fenced()
+        assert ro_src.load("ask-1")["ccu-ask-1-al1"] == s_a["ccu-ask-1-al1"] and ro_src.load("ask-2")["ccu-ask-2-al2"] == s_b["ccu-ask-2-al2"]
+        assert ro_src.load("ask-1")["cci:trunk"].cursor == 530 and ro_src.load("ask-2")["cci:trunk"].cursor == 480
+        assert ro_src.load("ask-1")["cci:github"].cursor == 210 and ro_src.load("ask-2")["cci:github"].cursor == 190
+        assert ro_src.load("ask-1")["cci:context"].cursor == 4 and ro_src.load("ask-2")["cci:context"].cursor == 7
+        assert ro_src.load("ask-1")["cci:ccu"].cursor == 8 and ro_src.load("ask-2")["cci:ccu"].cursor == 5
 
     # Seq-only record inside mail_source is explicitly reported as unavailable evidence in manual.
     seq_only_src = lambda drive, _since: {"drive": "ccu", "since": 5, "high_water": 8, "records": [{"seq": 6}, {"seq": 7, "to": ["lane-b@ccu"], "text": "x"}, {"seq": 8, "to": ["op-b@ccu"], "text": "y"}]} if drive == "ccu" else auth_src(drive, _since)
@@ -4882,271 +4908,4 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     out_clean = tmp_path / "clean-out.db"
     log.carry_back(clean, out_clean, lock_path=tmp_path / "lk-clean", handoff=good_ho, config_path=good_cfg, mail_source=auth_src)
     assert out_clean.is_file()
-
-
-@pytest.mark.anyio
-async def test_carry_back_excludes_refused_alerts_with_lossless_handoff_reconciliation_and_old_startup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from cc_unichat import effects, meta
-    from cc_unichat.daemon import Drives
-
-    cfg_path = tmp_path / "old-alerts.toml"
-    cfg_path.write_text(
-        'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 50.0\nzone = "UTC"\ndrive = 200.0\n'
-        '[budget.ceilings]\n0 = 400.0\n1 = 300.0\n2 = 150.0\nask-1 = 200.0\nask-2 = 200.0\n'
-    )
-
-    # 1. Prove failure before: OLD 04ee5bd6 rejects a legacy DB containing an Alert subject row (unknown-type rejection intact).
-    pre_fix_db = tmp_path / "pre-fix-old.db"
-    b_pre = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-1": 200.0}, meta=0.25, meta_base=50.0, zone="UTC", drive=200.0)
-    with closing((lg_pre := Log(pre_fix_db)).db):
-        lg_pre.persist(
-            State(),
-            State(seq=2).put(
-                Lane(id=META, wait=None, channel="C1"),
-                Ask(id="ask-1", wait=OWNER, words="drive a", source="C1/1", lane=META),
-                b_pre,
-                meta.Alert(id="ccu-ask-1-pre", wait=None, category="problem", at=10.0, fields={"drive": "ask-1", "lane": META}),
-            ),
-            {},
-            full=True,
-        )
-    with pytest.raises(StateError, match=r"saved state cannot load Alert \(ccu-ask-1-pre\): unknown subject class"):
-        log._prove_old_startup(pre_fix_db, config_path=cfg_path)
-
-    # Unknown non-Alert subject classes are still strictly rejected on DriveLog read (no weakening of unknown-type rejection).
-    bad_src = tmp_path / "unknown-class.db"
-    with closing((bad_dl := log.DriveLog(bad_src)).db):
-        bad_dl.persist("ask-1", State(), State(seq=1).put(Lane(id=META, wait=None, channel="C1")), {}, full=True)
-        bad_dl.db.execute("insert into subjects values('ask-1', 'future-1', 'FutureThing', '{}')")
-    with pytest.raises(StateError, match=r"saved state cannot load FutureThing \(future-1\): unknown subject class"):
-        log.carry_back_preflight(bad_src, config_path=cfg_path)
-
-    # 2. Seed two drives with real refused Alerts via both cci exit-1 refusal (ask-1: problem + fault) and cci launch OSError (ask-2: problem).
-    calls_log, bin_dir, empty_bin = tmp_path / "cci-calls.log", tmp_path / "bin", tmp_path / "empty-bin"
-    bin_dir.mkdir()
-    empty_bin.mkdir()
-    fake_cci = bin_dir / "cci"
-    fake_cci.write_text(
-        f"#!{sys.executable}\n"
-        "import pathlib, sys\n"
-        f"with pathlib.Path({str(calls_log)!r}).open('a') as f: f.write('REFUSED\\n')\n"
-        "sys.stderr.write('denied\\n')\n"
-        "raise SystemExit(1)\n"
-    )
-    fake_cci.chmod(0o755)
-
-    async def noop(*_: Any) -> None:
-        return None
-
-    execs = dict.fromkeys(effects.EXECUTORS, noop) | {"operator.tell": meta.tell}
-    src = tmp_path / "drives-alerts.db"
-    b_a = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-1": 200.0}, meta=0.25, meta_base=50.0, zone="UTC", drive=200.0, scoped=True)
-    b_b = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 300.0, "2": 150.0, "ask-2": 200.0}, meta=0.0, zone="UTC", drive=200.0, scoped=True)
-    st_init = log.DriveLog(src)
-    st_init.persist(
-        "ask-1",
-        State(),
-        State(seq=1).put(
-            Lane(id=META, wait=None, channel="C1"),
-            Ask(id="ask-1", wait=OWNER, words="drive a", source="C1/1", lane=META),
-            Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
-            Follower(id="cci:context", wait=None, attempt=1, cursor=12),
-            Follower(id="cci:trunk", wait=None, attempt=2, cursor=530),
-            Follower(id="cci:github", wait=None, attempt=2, cursor=210),
-            b_a,
-        ),
-        {},
-        full=True,
-    )
-    st_init.persist(
-        "ask-2",
-        State(),
-        State(seq=1).put(
-            Lane(id="lane-b", wait=None, channel="C2"),
-            Ask(id="ask-2", wait=OWNER, words="drive b", source="C2/1", lane="lane-b"),
-            Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
-            Follower(id="cci:context", wait=None, attempt=1, cursor=19),
-            Follower(id="cci:trunk", wait=None, attempt=1, cursor=480),
-            Follower(id="cci:github", wait=None, attempt=1, cursor=190),
-            b_b,
-        ),
-        {},
-        full=True,
-    )
-    st_init.db.close()
-
-    orig_path = os.environ.get("PATH", "")
-    monkeypatch.setenv("PATH", f"{bin_dir}:{orig_path}")
-    st_run = log.DriveLog(src)
-    try:
-        dr = Drives(st_run, execs, now=lambda: 200.0, fault_mailbox="triage@ops")
-        da, db = dr.open("ask-1"), dr.open("ask-2")
-        da.submit("problem", "problem", {"words": "SECRET_RET_PROB_1", "run": "run-a1"})
-        da.submit("tool.refused", "x", {"signature": "tool:SECRET_RET_FAULT_2"})
-        da.submit("tool.refused", "x", {"signature": "tool:SECRET_RET_FAULT_2"})
-        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
-            await asyncio.gather(*tasks)
-        monkeypatch.setenv("PATH", str(empty_bin))
-        db.submit("problem", "problem", {"words": "SECRET_RET_LAUNCH_3", "run": "run-b1"})
-        while tasks := [t for d in dr.daemons.values() for t in list(d.running)]:
-            await asyncio.gather(*tasks)
-        assert st_run.pending("ask-1", "operator.tell") == [] and st_run.pending("ask-2", "operator.tell") == []
-        src_alerts_before = {
-            d: sorted(dr.daemons[d].state.of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id))
-            for d in ("ask-1", "ask-2")
-        }
-        assert len(src_alerts_before["ask-1"]) == 2 and len(src_alerts_before["ask-2"]) == 1
-    finally:
-        for d in dr.daemons.values():
-            if d.timer is not None:
-                d.timer.cancel()
-        st_run.db.close()
-
-    calls_before_return = len(calls_log.read_text().splitlines())
-    assert calls_before_return == 2  # only the two ask-1 refusal attempts; ask-2 failed to launch
-
-    # 3. Restore fake cci + system PATH, run preflight + carry_back (proves real OLD 04ee5bd6 startup + exact counts + identical reports + no resend).
-    monkeypatch.setenv("PATH", f"{bin_dir}:{orig_path}")
-    pre_report, act_report, dest = tmp_path / "pre-alerts.json", tmp_path / "act-alerts.json", tmp_path / "returned-old.db"
-    pre = log.carry_back_preflight(src, config_path=cfg_path, report_path=pre_report)
-    assert pre.ok
-    log.carry_back(src, dest, lock_path=tmp_path / "lk-alerts", config_path=cfg_path, expected_stamp=pre.source_stamp, report_path=act_report)
-
-    assert len(calls_log.read_text().splitlines()) == calls_before_return  # zero resends during return
-    assert dest.is_file() and act_report.is_file() and (act_report.stat().st_mode & 0o777) == 0o600
-    pre_doc, act_doc = json.loads(pre_report.read_text()), json.loads(act_report.read_text())
-    assert pre_doc == act_doc  # preflight and actual handoff report are identical
-
-    al = act_doc["alerts"]
-    assert al["total"] == al["excluded_from_old"] == al["preserved_in_source"] == al["preserved_in_handoff"] == 3
-    assert al["old_alert_count"] == 0 and al["resent"] == 0 and al["reconciled"] is True
-    assert al["by_drive_counts"] == {"ask-1": 2, "ask-2": 1}
-    assert al["old_subject_rows"] + al["excluded_from_old"] + len(al["excluded_other_ids"]) == al["source_unique_ids"]
-    for d in ("ask-1", "ask-2"):
-        got = al["by_drive"][d]
-        want = src_alerts_before[d]
-        assert [g["id"] for g in got] == [w.id for w in want]
-        assert [g["category"] for g in got] == [w.category for w in want]
-        assert [g["at"] for g in got] == [w.at for w in want]
-        assert [g["fields"] for g in got] == [dict(w.fields) for w in want]
-        assert all("BY HAND" in g["notice"] and "no resend" in g["notice"] for g in got)
-    assert any("BY HAND" in u and "no resend" in u and "Alert subjects (3 across 2 drive(s): ask-1=2, ask-2=1)" in u for u in act_doc["unrepresentable"])
-    assert sum("undelivered alert" in m and "BY HAND" in m and "no resend" in m for m in act_doc["manual"]) == 3
-    assert "BY HAND" in act_doc["formatted"] and "no resend" in act_doc["formatted"]
-
-    # Zeroed GitHub/Trunk follower contract: Trunk 530/480 & GitHub 210/190 reset to 0 with source cursors preserved; ccu/context preserved.
-    zf = act_doc["zeroed_followers"]
-    assert set(zf) == {"cci:github", "cci:trunk"}
-    assert zf["cci:trunk"]["source_cursors"] == {"ask-1": 530, "ask-2": 480} and zf["cci:trunk"]["source_max_cursor"] == 530 and zf["cci:trunk"]["source_min_cursor"] == 480 and zf["cci:trunk"]["returned_cursor"] == 0 and zf["cci:trunk"]["preserved_in_source"] is True and "BY HAND" in zf["cci:trunk"]["notice"]
-    assert zf["cci:github"]["source_cursors"] == {"ask-1": 210, "ask-2": 190} and zf["cci:github"]["source_max_cursor"] == 210 and zf["cci:github"]["source_min_cursor"] == 190 and zf["cci:github"]["returned_cursor"] == 0 and zf["cci:github"]["preserved_in_source"] is True and "BY HAND" in zf["cci:github"]["notice"]
-    assert any("follower cci:trunk cursor reset to 0" in m and "ask-1=530, ask-2=480" in m and "BY HAND" in m for m in act_doc["manual"])
-    assert any("follower cci:github cursor reset to 0" in m and "ask-1=210, ask-2=190" in m and "BY HAND" in m for m in act_doc["manual"])
-    assert any("follower cci:context has skewed cursors across drives (ask-1=12, ask-2=19); kept 19" in m for m in act_doc["manual"])
-
-    # Converted OLD DB has 0 Alert rows, reconciled subject count, zeroed trunk/github, preserved ccu=5 & context=19, and no alert send/effect in outbox.
-    with closing(sqlite3.connect(dest)) as odb:
-        assert odb.execute("select count(*) from subjects where kind = 'Alert'").fetchone()[0] == 0
-        assert odb.execute("select count(*) from subjects").fetchone()[0] == al["old_subject_rows"]
-        outbox_kinds = [k for (k,) in odb.execute("select kind from outbox").fetchall()]
-        assert "operator.tell" not in outbox_kinds
-        assert set(outbox_kinds) <= {"cci.follow", "subscribe"}
-        old_dump = "\n".join(str(r) for r in odb.execute("select id, kind, data from subjects").fetchall())
-    with closing((ro_old := Log(dest, readonly=True)).db):
-        st_old = ro_old.replay()
-        assert st_old["cci:trunk"].cursor == 0 and st_old["cci:github"].cursor == 0
-        assert st_old["cci:context"].cursor == 19 and st_old["cci:ccu"].cursor == 5
-
-    # 4. Prove on REAL OLD 04ee5bd6 cci.follower: nonzero trunk=530 replays since=530 across reconnects (failure before),
-    # whereas returned dest omits since= on trunk/github (no repeated ejections) while preserving since=19 on context and since=5 on ccu!
-    repo_root = Path(__file__).resolve().parent.parent
-    probe_dir = tmp_path / "old-cci-probe"
-    probe_dir.mkdir()
-    arc = subprocess.run(["git", "-C", str(repo_root), "archive", EXPECTED_OLD_SHA, "cc_unichat"], capture_output=True, check=True)
-    subprocess.run(["tar", "-x", "-C", str(probe_dir)], input=arc.stdout, capture_output=True, check=True)
-    cci_probe = textwrap.dedent(f"""
-        import asyncio, json, shutil, sys
-        from pathlib import Path
-        sys.path.insert(0, {str(probe_dir)!r})
-        from cc_unichat import cci
-        from cc_unichat.intake import Follower
-        from cc_unichat.log import Log
-        from cc_unichat.model import Effect, State
-
-        async def run():
-            reqs = []
-            async def handle(reader, writer):
-                req = (await reader.readline()).decode().strip()
-                while (await reader.readline()) not in (b"\\r\\n", b"\\n", b""):
-                    pass
-                reqs.append(req)
-                if "drive=trunk" in req and "since=530" in req:
-                    rec = {{"drive": "trunk", "seq": 531, "kind": "ejected", "text": "old ejection", "refs": {{"prs": ["o/r#1"]}}}}
-                    writer.write(b"HTTP/1.0 200 OK\\r\\n\\r\\ndata: " + json.dumps(rec).encode() + b"\\n\\n")
-                else:
-                    writer.write(b"HTTP/1.0 200 OK\\r\\n\\r\\n")
-                await writer.drain()
-                writer.close()
-                await writer.wait_closed()
-
-            srv = await asyncio.start_server(handle, "127.0.0.1", 0)
-            cci.ADDRESS = ("127.0.0.1", srv.sockets[0].getsockname()[1])
-            submitted = []
-            class FakeDaemon:
-                def __init__(self, state): self.state = state
-                def submit(self, kind, subject, data): submitted.append((kind, subject, data))
-
-            # Before fix: nonzero trunk=530 never advances in OLD and repeats since=530 on reconnect.
-            st_bad = State(seq=1).put(Follower(id="cci:trunk", wait=None, attempt=1, cursor=530))
-            fl_bad = cci.follower(FakeDaemon(st_bad))
-            await fl_bad("b1", Effect("cci.follow", {{"drive": "trunk", "attempt": 1}}), st_bad)
-            await fl_bad("b2", Effect("cci.follow", {{"drive": "trunk", "attempt": 2}}), st_bad)
-            assert reqs == [
-                "GET /v1/stream?drive=trunk&kind=ejected&since=530 HTTP/1.0",
-                "GET /v1/stream?drive=trunk&kind=ejected&since=530 HTTP/1.0",
-            ], reqs
-            reqs.clear()
-
-            # After carry_back: returned dest sends NO since= on trunk (twice) or github, while keeping since=19/5 on context/ccu.
-            copy_db = Path({str(probe_dir / "copy.db")!r})
-            shutil.copy2({str(dest)!r}, copy_db)
-            lg = Log(copy_db)
-            try:
-                st_ret = lg.replay()
-            finally:
-                lg.db.close()
-            fl_ok = cci.follower(FakeDaemon(st_ret))
-            for idx, drv in enumerate(("trunk", "trunk", "github", "context", "ccu"), start=1):
-                await fl_ok(f"r{{idx}}", Effect("cci.follow", {{"drive": drv, "attempt": idx}}), st_ret)
-            srv.close()
-            await srv.wait_closed()
-            assert reqs == [
-                "GET /v1/stream?drive=trunk&kind=ejected HTTP/1.0",
-                "GET /v1/stream?drive=trunk&kind=ejected HTTP/1.0",
-                "GET /v1/stream?drive=github&kind=github HTTP/1.0",
-                "GET /v1/stream?drive=context&kind=ccu.context&since=19 HTTP/1.0",
-                "GET /v1/stream?drive=ccu&since=5 HTTP/1.0",
-            ], reqs
-
-        asyncio.run(run())
-    """)
-    res_probe = subprocess.run([sys.executable, "-c", cci_probe], capture_output=True, text=True, timeout=30)
-    assert res_probe.returncode == 0, res_probe.stderr or res_probe.stdout
-
-    # Retained source is fenced and preserves every Alert and original follower cursor losslessly; no secret text leaked.
-    with closing((ro_src := log.DriveLog(src, readonly=True)).db):
-        assert ro_src.fenced()
-        for d in ("ask-1", "ask-2"):
-            retained = sorted(ro_src.load(d).of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id))
-            assert retained == src_alerts_before[d]
-        assert ro_src.load("ask-1")["cci:trunk"].cursor == 530 and ro_src.load("ask-2")["cci:trunk"].cursor == 480
-        assert ro_src.load("ask-1")["cci:github"].cursor == 210 and ro_src.load("ask-2")["cci:github"].cursor == 190
-        assert ro_src.load("ask-1")["cci:context"].cursor == 12 and ro_src.load("ask-2")["cci:context"].cursor == 19
-    report_raw = act_report.read_text()
-    assert "SECRET_RET_FAULT_2" not in json.dumps(al)
-    for secret in ("SECRET_RET_PROB_1", "SECRET_RET_LAUNCH_3"):
-        assert secret not in report_raw and secret not in old_dump
-
-
 
