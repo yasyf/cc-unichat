@@ -11,6 +11,7 @@ import re
 import secrets
 import ssl
 import threading
+import uuid
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Coroutine, Iterable, Iterator, Mapping, Sequence
@@ -22,19 +23,19 @@ from urllib.parse import parse_qs, quote, unquote
 
 from ccu.ro import read_db
 
-from . import config, context, effects, hosts, pages, prcard, spend, webhook
+from . import config, context, effects, hosts, pages, prcard, speak, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import HOLD_WAIT, MAX_HELD_TRANSCRIPTS, STARTING, Daemon, Drives, _first, drive_ask
-from .doc import REF
+from .doc import REF, DocError
 from .effects import EXECUTORS, Outcome, Refused, executor
 from .hosts import META, seq
-from .log import DriveLog, Log
+from .log import DriveLog, DriveSlice, Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import (
     HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, current_task_run, digest, drive_of, lane_of, on, owning, route,
-    stopped_msg, task_stopped, undo_until,
+    stopped_msg, task_runs, task_stopped, undo_until,
 )
 from .run import SECRET, steps, transcript, transcript_source
 from .threads import placed
@@ -104,12 +105,25 @@ core_said = HANDLERS["owner.said"]
 core_publish, core_react = EXECUTORS["publish"], EXECUTORS["react"]
 
 
+def _question_target(state: State, about: str | None) -> tuple[Ask | None, str | None]:
+    if not about:
+        return None, None
+    sub = state.subjects.get(about)
+    under = (sub.id[5:] if sub.id.startswith("page-dec-") else sub.about) if isinstance(sub, pages.Page) else sub.about if isinstance(sub, Run) else None
+    home = owning(state, about) or (owning(state, under) if under else None)
+    lane = (
+        (home.lane if home is not None else None)
+        or (lane_of(state, about) if isinstance(sub, Decision | Task | Change | Run | Lane) else None)
+        or (lane_of(state, under) if under else None)
+    )
+    return home, lane
+
+
 @on("owner.said")
 def said(state: State, event: Event) -> Result:
     data, about = event.data, event.data.get("about")
-    home = owning(state, about) if about else None
-    card = state.subjects.get(about) if about else None
-    lane = home.lane if home is not None else lane_of(state, about) if isinstance(card, Decision) else None
+    home, lane = _question_target(state, about)
+    lane = lane or data.get("lane")
     if lane is None or any(ask.source == event.subject for ask in state.of(Ask)):
         return core_said(state, event)
     wait = Wait(deadline=event.at + JUDGE_LEASE)
@@ -1141,6 +1155,95 @@ def _ask_coordinator(state: State, drive_id: str, *, writable: bool) -> str | No
     return None if stopped_msg(state.subjects, drv.lane) else drv.lane
 
 
+def _question_lane(state: State, drive_id: str, about: str | None) -> str | None:
+    if about is not None:
+        sub = state.subjects.get(about)
+        if not isinstance(sub, Ask | Decision | Change | Task | Run | pages.Page | Lane):
+            return None
+        if (isinstance(sub, Ask) and sub.deleted) or (isinstance(sub, Decision) and pages.rejected(state, sub)):
+            return None
+        if isinstance(sub, pages.Page) and pages.withdrawn(state, sub):
+            return None
+        _, lane = _question_target(state, about)
+        if lane is not None:
+            ln = state.subjects.get(lane)
+            return ln.id if isinstance(ln, Lane) and ln.stopped is None else None
+    if (root := _drive_root(state, drive_id)) is not None and root.lane:
+        ln = state.subjects.get(root.lane)
+        return ln.id if isinstance(ln, Lane) and ln.stopped is None else None
+    lanes = sorted((ln for ln in state.of(Lane) if ln.stopped is None), key=lambda ln: (seq(ln.id), ln.id))
+    return lanes[0].id if lanes else None
+
+
+def _queued_stop_eligible(state: State, t: Task, *, writable: bool) -> bool:
+    return writable and t.open and t.role != "parent" and not task_runs(state.subjects, t.id)
+
+
+def _queued_stoppable(state: State, *, writable: bool) -> list[dict[str, str]]:
+    return [
+        {"task": t.id, "title": pages.heading(t.title, t.advances or t.needs.get("item") or t.brief, 120)}
+        for t in state.live(Task)
+        if _queued_stop_eligible(state, t, writable=writable)
+    ]
+
+
+def _post_text(doc: Mapping[str, Any]) -> str:
+    try:
+        return speak.flat(doc).strip()
+    except DocError:
+        return title(doc).strip()
+
+
+def _drive_questions(
+    state: State, posts: Mapping[str, Sequence[Post]], receipts: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    by_to: dict[str, list[Post]] = defaultdict(list)
+    for p in state.of(Post):
+        if p.to:
+            by_to[p.to].append(p)
+    rows: list[dict[str, Any]] = []
+    for rec in sorted(receipts, key=lambda r: (r.get("seq", 0), r.get("request_id", ""))):
+        req_id, ask_id = rec.get("request_id"), rec.get("ask")
+        if not isinstance(req_id, str) or not req_id:
+            continue
+        ask = state.subjects.get(ask_id) if isinstance(ask_id, str) else None
+        if isinstance(ask, Ask) and ask.deleted:
+            continue
+        src = ask.source if isinstance(ask, Ask) else rec.get("source")
+        about = ask.about if isinstance(ask, Ask) else rec.get("about")
+        text = ask.words if isinstance(ask, Ask) else rec.get("text", "")
+        cand = {
+            p.id: p
+            for p in (*(posts.get(ask_id, ()) if isinstance(ask_id, str) else ()), *(by_to.get(src, ()) if isinstance(src, str) else ()))
+            if p.ref and not (p.gone or p.folded or p.returned)
+        }
+        sup = {p.supersedes for p in cand.values() if p.supersedes}
+        live = sorted((p for p in cand.values() if p.id not in sup), key=lambda p: (p.at, seq(p.id), p.id))
+        reply = "\n\n".join(t for p in live if (t := _post_text(p.doc)))
+        row: dict[str, Any] = {"request_id": req_id, "text": text}
+        if isinstance(about, str) and about:
+            row["about"] = about
+        if reply:
+            row["reply"] = reply
+        rows.append(row)
+    return rows
+
+
+def _load_questions(ro: Log, subs: dict[str, Subject]) -> list[dict[str, Any]]:
+    recs = ro.receipts("question")
+    if not recs:
+        return []
+    q_asks = [r["ask"] for r in recs if isinstance(r.get("ask"), str)]
+    q_sources = [r["source"] for r in recs if isinstance(r.get("source"), str)]
+    if missing := [i for i in q_asks if i not in subs]:
+        subs.update(ro.by_ids(missing))
+    if q_asks:
+        subs.update(ro.by_field("about", q_asks, ("Post",)))
+    if q_sources:
+        subs.update(ro.by_field("to", q_sources, ("Post",)))
+    return recs
+
+
 def _stop_eligible(state: State, r: Run, *, writable: bool) -> bool:
     t = state.subjects.get(r.about)
     return (
@@ -1181,7 +1284,14 @@ def _spend_today(state: State, at: float) -> dict[str, Any]:
 
 
 def drive_detail(
-    drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False, has_finished_runs: bool | None = None
+    drive_id: str,
+    state: State,
+    at: float,
+    hist: Mapping[str, Any],
+    *,
+    inert: bool = False,
+    has_finished_runs: bool | None = None,
+    question_receipts: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
@@ -1230,6 +1340,8 @@ def drive_detail(
         "running": running,
         "coordinator": _ask_coordinator(state, drive_id, writable=writable),
         "stoppable": {r.id: r.about for r in running_runs if _stop_eligible(state, r, writable=writable)},
+        "queued_stoppable": _queued_stoppable(state, writable=writable),
+        "questions": _drive_questions(state, posts, question_receipts),
         "work": work,
         "counts": dict(counts),
         "spend": _spend_today(state, at),
@@ -1280,8 +1392,11 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
                 _load_post_replies(ro, subs)
         ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
         _load_ref_pages(ro, subs, ref_payload)
+        q_recs = _load_questions(ro, subs)
         hist = _load_page(ro, seq_n, drive=drive_id, multi=True)
-        return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert, has_finished_runs=ro.has_finished_runs())
+        return drive_detail(
+            drive_id, ro.state(subs, seq_n), at, hist, inert=inert, has_finished_runs=ro.has_finished_runs(), question_receipts=q_recs
+        )
 
 
 def _load_drive_runs(ro: Log, limit: int = RUNS_PAGE, before: tuple[float, str] | None = None) -> dict[str, Any]:
@@ -1522,8 +1637,14 @@ def _load_project(
             subs.update(ro.by_ids(extra_refs))
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
-    view = project(ro.state(subs, seq_n), at, drive, about, **({"isolated": True} if isolated else {}))
+    q_recs = _load_questions(ro, subs) if isolated else []
+    st = ro.state(subs, seq_n)
+    view = project(st, at, drive, about, **({"isolated": True} if isolated else {}))
     view["repos"] = ro.change_repos()
+    if isolated:
+        writable = not (isinstance(ro, DriveSlice) and ro.store.paused(ro.drive)) and not any(ln.paused is not None for ln in st.of(Lane))
+        view["questions"] = _drive_questions(st, pages.posts_by(st), q_recs)
+        view["queued_stoppable"] = _queued_stoppable(st, writable=writable)
     return view
 
 
@@ -2388,6 +2509,26 @@ class Web:
         if dm._is_paused():
             return out(409, {"error": f"drive {dm.drive} is paused"})
         action = body.get("action")
+        if self.multi and action == "question":
+            text, req_id, about = body.get("value"), body.get("request_id"), body.get("about")
+            if not isinstance(text, str) or not text.strip():
+                return out(400, {"error": "question text is required"})
+            if not isinstance(req_id, str) or not req_id.strip():
+                return out(400, {"error": "request_id is required"})
+            if about is not None and (not isinstance(about, str) or not about.strip()):
+                return out(400, {"error": "about must be a non-empty string"})
+            dm.flush()
+            dm.drain()
+            if seen := dm.log.receipt("question", req_id):
+                if (seen.get("text"), seen.get("about")) == (text, about):
+                    return out(200, {"seq": seen["seq"], "request_id": req_id})
+                return out(409, {"error": f"request_id {req_id} already used for a different question"})
+            if (lane := _question_lane(dm.state, dm.drive, about)) is None:
+                msg = f"{about} is not an item in {dm.drive}" if about else f"drive {dm.drive} has no active lane"
+                return out(409, {"error": msg})
+            ev_data = {"text": text, "request_id": req_id, "lane": lane} | ({"about": about} if about is not None else {})
+            state = dm.submit("owner.said", f"{WEB}{uuid.uuid4()}", ev_data)
+            return out(200, {"seq": state.seq, "request_id": req_id})
         if self.multi and isinstance(action, str) and (action == "ask" or action.startswith("ask:")):
             text, req_id = body.get("value"), body.get("request_id")
             if not isinstance(text, str) or not text.strip():
@@ -2407,21 +2548,40 @@ class Web:
                 return out(409, {"error": res["refused"]})
             return out(200, res | {"lane": target, "request_id": req_id})
         if isinstance(action, str) and action.startswith("stop:") and (self.multi or "expected_run" in body):
-            task_id, why, expected_run, req_id = action[5:], body.get("value", ""), body.get("expected_run"), body.get("request_id")
+            task_id, why, has_exp, expected_run, req_id = (
+                action[5:],
+                body.get("value", ""),
+                "expected_run" in body,
+                body.get("expected_run"),
+                body.get("request_id"),
+            )
             if not task_id.strip():
                 return out(400, {"error": "task id is required"})
             if not isinstance(why, str):
                 return out(400, {"error": "stop reason must be a string"})
-            if not isinstance(expected_run, str) or not expected_run.strip():
-                return out(400, {"error": "expected_run is required"})
-            if req_id is not None and (not isinstance(req_id, str) or not req_id.strip()):
+            if not has_exp or (expected_run is not None and (not isinstance(expected_run, str) or not expected_run.strip())):
+                return out(400, {"error": "expected_run must be a non-empty run id or null"})
+            if expected_run is None:
+                if not why.strip():
+                    return out(400, {"error": "stop reason is required"})
+                if not isinstance(req_id, str) or not req_id.strip():
+                    return out(400, {"error": "request_id is required"})
+            elif req_id is not None and (not isinstance(req_id, str) or not req_id.strip()):
                 return out(400, {"error": "request_id must be a non-empty string"})
             dm.flush()
             dm.drain()
+            if req_id is not None and (seen := dm.log.receipt("stop", req_id)):
+                if (seen.get("task"), seen.get("expected_run"), seen.get("why")) == (task_id, expected_run, why):
+                    return out(200, {"seq": seen["seq"], "task": task_id, "expected_run": expected_run, "request_id": req_id})
+                return out(409, {"error": f"request_id {req_id} already used for a different stop"})
             t = dm.state.subjects.get(task_id)
-            cur = current_task_run(dm.state.subjects, t) if isinstance(t, Task) else None
-            if not isinstance(t, Task) or (t.open and cur is not None and cur.id == expected_run and not _stop_eligible(dm.state, cur, writable=True)):
-                return out(409, {"error": f"{task_id} is not an eligible running worker task"})
+            if expected_run is None:
+                if not (isinstance(t, Task) and _queued_stop_eligible(dm.state, t, writable=True)):
+                    return out(409, {"error": f"{task_id} is not an eligible queued task"})
+            else:
+                cur = current_task_run(dm.state.subjects, t) if isinstance(t, Task) else None
+                if not isinstance(t, Task) or (t.open and cur is not None and cur.id == expected_run and not _stop_eligible(dm.state, cur, writable=True)):
+                    return out(409, {"error": f"{task_id} is not an eligible running worker task"})
             data = {"why": why, "source": "web", "expected_run": expected_run} | ({"request_id": req_id} if req_id else {})
             res = dm.answer({"kind": "task.stopped", "subject": task_id, "data": data}, local=True)
             if "refused" in res:

@@ -681,10 +681,18 @@ class Log:
         row = self.db.execute(q, (*d, request_id)).fetchone()
         return (row[0], row[1], json.loads(row[2])) if row else None
 
-    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
+    def receipt(self, prefix: str, request_id: str) -> dict[str, Any] | None:
         on, d = self._on
-        found = self.db.execute(f"select value from state where {on}key = ?", (*d, f"steer:{request_id}")).fetchone()
+        found = self.db.execute(f"select value from state where {on}key = ?", (*d, f"{prefix}:{request_id}")).fetchone()
         return json.loads(found[0]) if found else None
+
+    def receipts(self, prefix: str) -> list[dict[str, Any]]:
+        on, d = self._on
+        rows = self.db.execute(f"select value from state where {on}key >= ? and key < ?", (*d, f"{prefix}:", f"{prefix};")).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def steer_receipt(self, request_id: str) -> dict[str, Any] | None:
+        return self.receipt("steer", request_id)
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         _, d = self._on
@@ -729,9 +737,17 @@ class Log:
                 self.db.execute(f"delete from outbox where {on}id = ?", (*d, done))
                 self.db.execute(f"delete from inbox where {on}id = ?", (*d, queued))
                 self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
-                if kind == "cci.record" and isinstance(rid := data.get("request_id"), str):
-                    rec = json.dumps({"seq": seq, "lane": (data.get("to") or [""])[0].partition("@")[0], "text": data.get("text", "")})
-                    self.db.execute(DRIVE_META if d else UPSERT_META, (*d, f"steer:{rid}", rec))
+                if isinstance(rid := data.get("request_id"), str):
+                    if kind == "cci.record":
+                        key, rec = f"steer:{rid}", {"seq": seq, "lane": (data.get("to") or [""])[0].partition("@")[0], "text": data.get("text", "")}
+                    elif kind == "owner.said":
+                        key, rec = f"question:{rid}", {"seq": seq, "ask": f"ask-{seq}", "source": subject, "about": data.get("about"), "text": data.get("text", ""), "request_id": rid}
+                    elif kind == "task.stopped":
+                        key, rec = f"stop:{rid}", {"seq": seq, "task": subject, "expected_run": data.get("expected_run"), "why": data.get("why", ""), "request_id": rid}
+                    else:
+                        key, rec = "", None
+                    if rec is not None:
+                        self.db.execute(DRIVE_META if d else UPSERT_META, (*d, key, json.dumps(rec)))
                 if d:
                     routed = self._route_refs(d[0], seq, state, after)
         finally:
