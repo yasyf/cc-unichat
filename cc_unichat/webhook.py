@@ -252,6 +252,8 @@ class Reconciler:
                 self._pending.difference_update(repos)
 
         def on_event(before: State, after: State, event: Event) -> None:
+            if getattr(daemon, "_closing", False):
+                return
             sub = after.subjects.get(event.subject)
             if event.kind in ("change.reported", "change.read") and isinstance(sub, Change):
                 repo = sub.home or sub.repo

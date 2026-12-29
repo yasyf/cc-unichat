@@ -954,19 +954,13 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
             ready_loop["ready"].set()
         finally:
             store.fan_out_delivery = lambda _ds: False  # type: ignore[method-assign]
-            store.has_deliveries = lambda: False  # type: ignore[method-assign]
-            if srv is not None:
-                loop.run_until_complete(srv.wait_closed())
-            pending = [*(t for d in drives.daemons.values() for t in d.running), *drives.tasks]
-            for t in pending:
-                t.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            for d in drives.daemons.values():
-                if d.timer:
-                    d.timer.cancel()
-            store.db.close()
-            loop.close()
+            try:
+                if srv is not None:
+                    loop.run_until_complete(srv.wait_closed())
+                loop.run_until_complete(drives.close())
+            finally:
+                store.db.close()
+                loop.close()
 
     ready_loop["ready"] = threading.Event()
     th = threading.Thread(target=daemon_thread, daemon=True)
@@ -1053,15 +1047,10 @@ async def test_joined_drives_webhook_reconciles_once_acks_100_stalled_and_dedups
         assert raw_marker not in json.dumps([e.data for d in ("drive-a", "drive-b") for e in st2.events(d)])
         assert st2.db.execute("select count(*) from subjects where instr(data, ?) > 0", (raw_marker,)).fetchone()[0] == 0
     finally:
-        pending = [*(t for d in dr2.daemons.values() for t in d.running), *dr2.tasks]
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        for d in dr2.daemons.values():
-            if d.timer:
-                d.timer.cancel()
-        st2.db.close()
+        try:
+            await dr2.close()
+        finally:
+            st2.db.close()
 
 
 @pytest.mark.anyio
@@ -1140,15 +1129,10 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
         raise AssertionError("timed out draining deliveries")
 
     async def close(dr: Drives, st: DriveLog) -> None:
-        pending = [*(t for d in dr.daemons.values() for t in d.running), *dr.tasks]
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        for d in dr.daemons.values():
-            if d.timer:
-                d.timer.cancel()
-        st.db.close()
+        try:
+            await dr.close()
+        finally:
+            st.db.close()
 
     # Phase 1: live drain with queued synchronize (H1 -> H2) unapplied when status(H2) without PR numbers arrives.
     st1 = DriveLog(db_path)
@@ -1224,3 +1208,229 @@ async def test_ordered_status_behind_queued_synchronize_preserves_attribution_ac
             assert not [e for e in st2.events(held) if e.kind == "github"]
     finally:
         await close(dr2, st2)
+
+
+@pytest.mark.anyio
+async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserves_backlog_exact_once(
+    tmp_path: Path,
+) -> None:
+    """Deterministic real shutdown ordering: already-done inbox & drives.inbox callbacks, late thread wakes,
+    and armed timers cannot respawn work or touch a closed DB; acknowledged writes & queued backlog survive
+    reopen exact-once; real task errors are never swallowed."""
+    import types
+
+    from cc_unichat.changes import Change
+    from cc_unichat.model import OWNER, Ask, Lane
+
+    db_path, key = tmp_path / "shutdown-race.db", b"shutdown-secret"
+    loop = asyncio.get_running_loop()
+
+    @types.coroutine
+    def yield_once() -> Any:
+        yield
+
+    async def next_tick() -> None:
+        fut: asyncio.Future[None] = loop.create_future()
+        loop.call_soon(fut.set_result, None)
+        await fut
+
+    def seed(store: DriveLog) -> None:
+        s0 = State(seq=1).put(
+            Lane(id="lane-a", wait=None, channel="C-drive-a"),
+            Ask(id="drive-a", wait=OWNER, words="drive-a", source="C-drive-a/1", lane="lane-a"),
+            Change(id="acme/app#10", wait=OWNER, ask="drive-a", lane="lane-a", repo="acme/app", number=10, branch="feat", head=H1, read=H1, active=1.0),
+        )
+        store.persist("drive-a", State(), s0, {}, full=True)
+        store.db.execute("insert into events values(1, 'drive-a', 1.0, 'seed', 'drive-a', '{}')")
+        store.db.commit()
+
+    def check_doc(name: str) -> dict[str, Any]:
+        return {
+            "action": "completed",
+            "check_run": {
+                "name": name,
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": H1,
+                "pull_requests": [{"number": 10}],
+            },
+            "repository": {"full_name": "acme/app"},
+        }
+
+    async def send_signed_http(port: int, guid: str, name: str) -> int:
+        body = json.dumps(check_doc(name)).encode()
+        sig = "sha256=" + hmac.new(key, body, hashlib.sha256).hexdigest()
+        req = (
+            f"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"X-GitHub-Event: check_run\r\nX-GitHub-Delivery: {guid}\r\n"
+            f"X-Hub-Signature-256: {sig}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        ).encode() + body
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(req)
+            await writer.drain()
+            head = await reader.readuntil(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    init = DriveLog(db_path)
+    seed(init)
+    init.db.close()
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = {"change.grade": noop, "context.read": noop}
+
+    loop_errors: list[Mapping[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(ctx))
+
+    try:
+        # Phase 1A: Exact 896100 race — already-done Daemon inbox task with done() callback still pending in loop._ready,
+        # backlog queued in inbox & deliveries, armed timer, and late thread wakes -> dr1.close() -> st1.db.close().
+        st1 = DriveLog(db_path)
+        dr1 = Drives(st1, execs, now=lambda: 100.0)
+        dm1 = dr1.daemons["drive-a"]
+        applied_g1 = asyncio.Event()
+        dm1.watchers.append(lambda _b, _a, ev: ev.kind == "github" and ev.data.get("guid") == "g-first" and applied_g1.set())
+        fired_timer = False
+
+        def mark_timer() -> None:
+            nonlocal fired_timer
+            fired_timer = True
+
+        try:
+            assert (parsed1 := facts("check_run", check_doc("ci-1"))) is not None
+            st1.receive_delivery("acme/app", "g-first", {"guid": "g-first", "event": "check_run", **parsed1})
+            assert st1.fan_out_delivery(["drive-a"])
+            dm1.wake_inbox()
+            inbox_t = next(t for t in dm1.running if t.get_name() == "inbox")
+            await asyncio.wait_for(applied_g1.wait(), 5.0)
+            while not inbox_t.done():
+                await yield_once()
+            assert inbox_t.done() and not inbox_t.cancelled() and inbox_t in dm1.running
+
+            # Synchronously (no await!) queue backlog, arm timer, and schedule late wakes BEFORE done(inbox_t) executes.
+            assert (parsed2 := facts("check_run", check_doc("ci-inbox-backlog"))) is not None
+            st1.receive_delivery("acme/app", "g-inbox-backlog", {"guid": "g-inbox-backlog", "event": "check_run", **parsed2})
+            assert st1.fan_out_delivery(["drive-a"])
+            assert (parsed3 := facts("check_run", check_doc("ci-deliv-backlog"))) is not None
+            st1.receive_delivery("acme/app", "g-deliv-backlog", {"guid": "g-deliv-backlog", "event": "check_run", **parsed3})
+            dm1.timer = loop.call_later(0.0, mark_timer)
+            loop.call_soon_threadsafe(dr1.wake_inbox)
+            loop.call_soon_threadsafe(dm1.wake_inbox)
+
+            await dr1.close()
+            assert dr1.tasks == set() and dm1.running == set() and dm1.timer is None and not fired_timer
+        finally:
+            if not dr1._closing:
+                await dr1.close()
+            st1.db.close()
+
+        # Extra FIFO turns after st1.db.close() prove zero stray callbacks survive to touch the closed DB.
+        await next_tick()
+        await next_tick()
+        assert loop_errors == []
+        chk1 = DriveLog(db_path, readonly=True)
+        try:
+            assert chk1.db.execute("select count(*) from inbox where drive = 'drive-a'").fetchone()[0] == 1
+            assert chk1.db.execute("select count(*) from deliveries").fetchone()[0] == 1
+        finally:
+            chk1.db.close()
+
+        # Phase 1B: Exact 896344 race — real HTTP 200 webhook Server shutdown + already-done drives.inbox callback pending in loop._ready.
+        st1b = DriveLog(db_path)
+        dr1b = Drives(st1b, execs, now=lambda: 150.0)
+        dr1b.daemons["drive-a"].ready = False  # keeps inbox rows queued while webhook HTTP 200 writes durably
+        srv1b: Any = await listen(dr1b, key, port=0)
+        try:
+            assert await send_signed_http(srv1b.sockets[0].getsockname()[1], "g-http-acked", "ci-http-acked") == 200
+            await srv1b.wait_closed()
+            srv1b = None
+            # Drain HTTP-woken drives.inbox cleanly before seeding g-before-close & catching done(drives_t) pending in loop._ready.
+            for _ in range(20):
+                if not st1b.has_deliveries() and not dr1b.tasks:
+                    break
+                await next_tick()
+            assert not st1b.has_deliveries() and not dr1b.tasks
+            assert (parsed4 := facts("check_run", check_doc("ci-before-close"))) is not None
+            st1b.receive_delivery("acme/app", "g-before-close", {"guid": "g-before-close", "event": "check_run", **parsed4})
+            real_fan = st1b.fan_out_delivery
+            st1b.fan_out_delivery = lambda _ds: False  # type: ignore[method-assign]
+            dr1b.wake_inbox()
+            drives_t = next(t for t in dr1b.tasks if t.get_name() == "drives.inbox")
+            await yield_once()
+            assert drives_t.done() and not drives_t.cancelled() and drives_t in dr1b.tasks
+            st1b.fan_out_delivery = real_fan  # type: ignore[method-assign]
+            loop.call_soon_threadsafe(dr1b.wake_inbox)
+            loop.call_soon_threadsafe(dr1b.daemons["drive-a"].wake_inbox)
+            await dr1b.close()
+            assert dr1b.tasks == set() and dr1b.daemons["drive-a"].running == set()
+        finally:
+            if srv1b is not None:
+                await srv1b.wait_closed()
+            if not dr1b._closing:
+                await dr1b.close()
+            st1b.db.close()
+
+        await next_tick()
+        await next_tick()
+        assert loop_errors == []
+
+        # Phase 2: reopen and verify every acknowledged/queued delivery applies exact-once with zero duplicates and zero losses.
+        st2 = DriveLog(db_path)
+        dr2 = Drives(st2, execs, now=lambda: 200.0)
+        dm2 = dr2.daemons["drive-a"]
+        want_guids = {"g-first", "g-inbox-backlog", "g-deliv-backlog", "g-http-acked", "g-before-close"}
+        all_done = asyncio.Event()
+
+        def check_done(_b: State, _a: State, ev: Any) -> None:
+            if ev.kind == "github" and want_guids <= {e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"}:
+                all_done.set()
+
+        dm2.watchers.append(check_done)
+        try:
+            dr2.resume()
+            if not (want_guids <= {e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"}):
+                await asyncio.wait_for(all_done.wait(), 5.0)
+            for _ in range(10):
+                if st2.db.execute("select count(*) from deliveries").fetchone()[0] == 0 and st2.db.execute("select count(*) from inbox").fetchone()[0] == 0:
+                    break
+                await next_tick()
+            gh_guids = [e.data["guid"] for e in st2.events("drive-a") if e.kind == "github"]
+            assert set(gh_guids) == want_guids and len(gh_guids) == len(want_guids)
+            assert dm2.state["acme/app#10"].checks == {
+                "ci-1": "success",
+                "ci-inbox-backlog": "success",
+                "ci-deliv-backlog": "success",
+                "ci-http-acked": "success",
+                "ci-before-close": "success",
+            }
+        finally:
+            await dr2.close()
+            st2.db.close()
+
+        # Phase 3: Drives.close() never swallows real non-CancelledError task exceptions while still draining cleanly.
+        st3 = DriveLog(db_path)
+        dr3 = Drives(st3, execs, now=lambda: 300.0)
+        try:
+            async def boom() -> None:
+                raise RuntimeError("shutdown-boom")
+
+            bad = asyncio.create_task(boom(), name="boom")
+            dr3.tasks.add(bad)
+            bad.add_done_callback(dr3.tasks.discard)
+            await yield_once()
+            assert bad.done() and bad in dr3.tasks
+            with pytest.raises(RuntimeError, match="shutdown-boom"):
+                await dr3.close()
+            assert dr3.tasks == set() and dr3.daemons["drive-a"].running == set()
+        finally:
+            st3.db.close()
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+

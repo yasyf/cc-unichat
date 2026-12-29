@@ -515,6 +515,7 @@ class Daemon:
         self._coord_runs: dict[str, list[tuple[int, str]]] = {}
         self._coord_ref: Any = None
         self.reader: Any = None
+        self._closing = False
 
     def finish(self, state: State) -> None:
         before, self.state, self.ready = self.state, state, True
@@ -622,16 +623,16 @@ class Daemon:
                 if task is not asyncio.current_task():
                     task.cancel()
         freed = self.slots.sync(self.drive, self.state, paused=now_paused, at=at) if self.slots else False
-        if not now_paused:
+        if not now_paused and not self._closing:
             for id, effect in outbox:
                 self.spawn(id, effect)
-        if was_paused and not now_paused:
+        if was_paused and not now_paused and not self._closing:
             self.resume()
         else:
             self.arm()
-        if (freed or (was_paused and not now_paused)) and self._on_slot_free:
+        if not self._closing and (freed or (was_paused and not now_paused)) and self._on_slot_free:
             self._on_slot_free()
-        if self.notify and (routed := getattr(self.log, "routed", ())):
+        if not self._closing and self.notify and (routed := getattr(self.log, "routed", ())):
             self.log.routed = ()
             self.notify(routed)
         return self.state
@@ -644,7 +645,7 @@ class Daemon:
                 task.cancel()
 
     def spawn(self, id: str, effect: Effect) -> None:
-        if any(task.get_name() == id for task in self.running):
+        if self._closing or any(task.get_name() == id for task in self.running):
             return
         if effect.kind == "publish":
             self.publishing[id] = effect.data["post"]
@@ -732,22 +733,34 @@ class Daemon:
         if self.timer:
             self.timer.cancel()
             self.timer = None
-        if self._is_paused():
+        if self._closing or self._is_paused():
             return
         if (at := next((d for d, id in clock.deadlines(self.state) if id not in self.publishing.values()), None)) is not None:
             with suppress(RuntimeError):
                 self.timer = asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
 
     def drain(self) -> None:
-        if self._is_paused():
+        if self._closing or self._is_paused():
             return
         for deadline, id in clock.deadlines(self.state):
             if deadline <= self.now() and id not in self.publishing.values():
                 self.submit("deadline.fired", id, {"deadline": deadline})
 
     def fire(self) -> None:
+        if self._closing:
+            return
         self.drain()
         self.arm()
+
+    def _begin_close(self) -> None:
+        self._closing = True
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+    async def close(self) -> None:
+        self._begin_close()
+        await _drain_tasks((self.running,))
 
     def _apply_row(self, row_id: int, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         if kind != "github.delivery":
@@ -769,14 +782,14 @@ class Daemon:
             self._apply_row(*rows[0])
 
     def wake_inbox(self) -> None:
-        if not self.ready or self._is_paused() or any(t.get_name() == "inbox" and not t.done() for t in self.running):
+        if self._closing or not self.ready or self._is_paused() or any(t.get_name() == "inbox" and not t.done() for t in self.running):
             return
 
         async def apply() -> None:
             loop = asyncio.get_running_loop()
-            while rows := self.log.queued(limit=1):
+            while not self._closing and (rows := self.log.queued(limit=1)):
                 self._apply_row(*rows[0])
-                loop.call_soon((fut := loop.create_future()).set_result, None)
+                loop.call_soon(lambda f=(fut := loop.create_future()): f.done() or f.set_result(None))
                 await fut
 
         task = asyncio.create_task(apply(), name="inbox")
@@ -784,7 +797,7 @@ class Daemon:
 
         def done(t: asyncio.Task[None]) -> None:
             self.running.discard(t)
-            if not t.cancelled() and not self._is_paused() and self.log.queued(limit=1):
+            if not self._closing and not t.cancelled() and not self._is_paused() and self.log.queued(limit=1):
                 self.wake_inbox()
 
         task.add_done_callback(done)
@@ -1073,6 +1086,31 @@ def _valid_id(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and not any(c.isspace() or c in "/\x00" for c in value)
 
 
+async def _drain_tasks(pools: Sequence[set[asyncio.Task[Any]]]) -> None:
+    loop = asyncio.get_running_loop()
+    errors: list[BaseException] = []
+    seen: set[asyncio.Task[Any]] = set()
+    for _ in range(4):
+        pending = [t for pool in pools for t in list(pool) if t not in seen]
+        if not pending:
+            break
+        seen.update(pending)
+        for task in pending:
+            task.cancel()
+        for res in await asyncio.gather(*pending, return_exceptions=True):
+            if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                errors.append(res)
+        loop.call_soon(lambda f=(turn := loop.create_future()): f.done() or f.set_result(None))
+        await turn
+    loop.call_soon(lambda f=(turn := loop.create_future()): f.done() or f.set_result(None))
+    await turn
+    for pool in pools:
+        if stray := [t for t in pool if not t.done()]:
+            raise RuntimeError(f"background tasks survived shutdown: {[t.get_name() for t in stray]}")
+    if errors:
+        raise errors[0]
+
+
 class Drives:
     """One process, disk, socket and physical slot arbiter hosting strictly isolated per-drive Daemons."""
 
@@ -1095,6 +1133,7 @@ class Drives:
         self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
         self.tasks, self._unclaimed_busy = set[asyncio.Task[Any]](), set[str]()
         self.reader: Any = None
+        self._closing = False
         [self.open(d) for d in store.drives()]
 
     def open(self, drive: str) -> Daemon:
@@ -1112,13 +1151,14 @@ class Drives:
                 notify=self._wake,
                 on_slot_free=self._dispatch_slots,
             )
+            d._closing = self._closing
             d.watchers.append(lambda b, a, e, dr=drive: [w(dr, b, a, e) for w in self.watchers])
             self.daemons[drive] = d
             self.slots.sync(drive, d.state, paused=self.store.paused(drive), at=self.now(), adopt_only=True)
         return self.daemons[drive]
 
     def _dispatch_slots(self) -> None:
-        if self.slots._dispatching:
+        if self._closing or self.slots._dispatching:
             return
         self.slots._dispatching = True
         try:
@@ -1174,7 +1214,7 @@ class Drives:
 
     def _deliver_unclaimed(self) -> None:
         mailbox = self._fault_mailbox()
-        if not mailbox or "operator.tell" not in self.executors:
+        if self._closing or not mailbox or "operator.tell" not in self.executors:
             return
         try:
             asyncio.get_running_loop()
@@ -1237,14 +1277,14 @@ class Drives:
         return True
 
     def wake_inbox(self) -> None:
-        if any(t.get_name() == "drives.inbox" and not t.done() for t in self.tasks):
+        if self._closing or any(t.get_name() == "drives.inbox" and not t.done() for t in self.tasks):
             return
 
         async def drain_deliveries() -> None:
             from .webhook import deliveries
 
             loop = asyncio.get_running_loop()
-            while (row := self.store.db.execute("select repo, data from deliveries order by id limit 1").fetchone()) is not None:
+            while not self._closing and (row := self.store.db.execute("select repo, data from deliveries order by id limit 1").fetchone()) is not None:
                 data = json.loads(row[1])
                 fields, commit = {k: v for k, v in data.items() if k != "commit"}, data.get("commit")
                 queued = {dr for (dr,) in self.store.db.execute("select distinct drive from inbox")}
@@ -1256,25 +1296,34 @@ class Drives:
                 if not self.store.fan_out_delivery(targets):
                     break
                 for dr in targets:
-                    if (dm := self.daemons.get(dr)) is not None and dm.ready and not self.store.paused(dr):
+                    if not self._closing and (dm := self.daemons.get(dr)) is not None and dm.ready and not self.store.paused(dr):
                         dm.wake_inbox()
-                loop.call_soon((fut := loop.create_future()).set_result, None)
+                loop.call_soon(lambda f=(fut := loop.create_future()): f.done() or f.set_result(None))
                 await fut
-            for dr, dm in self.daemons.items():
-                if dm.ready and not self.store.paused(dr) and dm.log.queued(limit=1):
-                    dm.wake_inbox()
+            if not self._closing:
+                for dr, dm in self.daemons.items():
+                    if dm.ready and not self.store.paused(dr) and dm.log.queued(limit=1):
+                        dm.wake_inbox()
 
         task = asyncio.create_task(drain_deliveries(), name="drives.inbox")
         self.tasks.add(task)
 
         def done(t: asyncio.Task[None]) -> None:
             self.tasks.discard(t)
-            if not t.cancelled() and self.store.has_deliveries():
+            if not self._closing and not t.cancelled() and self.store.has_deliveries():
                 self.wake_inbox()
 
         task.add_done_callback(done)
 
+    async def close(self) -> None:
+        self._closing = True
+        for d in self.daemons.values():
+            d._begin_close()
+        await _drain_tasks([self.tasks, *(d.running for d in self.daemons.values())])
+
     def _wake(self, drives: Collection[str]) -> None:
+        if self._closing:
+            return
         for dr in drives:
             if (dm := self.daemons.get(dr)) is not None and dm.ready and not self.store.paused(dr):
                 dm.flush(skip="github.delivery")
@@ -1321,7 +1370,7 @@ class Drives:
         return None, "drive id is required"
 
     def _boot_listeners(self, dm: Daemon, *, created: bool = False) -> None:
-        if self.store.paused(dm.drive) or not dm.ready:
+        if self._closing or self.store.paused(dm.drive) or not dm.ready:
             return
         try:
             asyncio.get_running_loop()
