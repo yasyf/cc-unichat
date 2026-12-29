@@ -927,7 +927,8 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         dec1, dec2 = det_a["decisions"]
         assert dec1["options"] == [{"id": "opt-east", "label": "Retry"}, {"id": "opt-west", "label": "Retry"}, {"id": "opt-hold", "label": "Pause"}]
         assert dec1["recommended"] == "Retry" and dec1["revision"] == web.decision_revision(da.state[d1])
-        assert not ({"page_blocks", "story", "glance"} & set(dec1))
+        assert not ({"page_blocks", "story", "glance", "explanation", "tables"} & set(dec1))
+        assert "P95: 18 ms" in (dec1["consequences"]["Retry"] or "") and "P95: 0 ms" in (dec1["consequences"]["Pause"] or "")
         assert dec1["card_blocks"][0] == {"kind": "text", "text": "Compare {https://card-note.example/1|Card brief} before picking."}
         assert dec1["card_blocks"][1]["title"] == "Latency table" and dec1["card_blocks"][1]["text"] == "Measured across two regions."
         assert dec1["card_blocks"][2] == card_visual

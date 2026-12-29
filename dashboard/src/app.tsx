@@ -1,35 +1,14 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { Blocks, RichText, type LinkMap, type PageBlock } from "./blocks";
+import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
+import { Blocks, PageLinkProvider, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
-import {
-  DecisionPanel,
-  WaitingList,
-  type InFlightAction as PanelInFlight,
-  type RenderBlocksOptions,
-} from "./decision";
+import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
-import { TrialFrame, type TrialBlock } from "./trial";
-import { isPositiveInt } from "./types";
-import { useBoard, type UseBoardOptions } from "./use-board";
-
-export { Blocks, RichText, hasLinkMap, mergeLinkMaps, resolveLinkTarget, resolveSafeHref } from "./blocks";
-export { ApprovalView, DecisionBlockers, DriveContext } from "./context";
-export { DecisionPanel, WaitingList } from "./decision";
-export { DriveHeader, DriveSwitcherMenu, type DriveSwitcherMenuProps } from "./drive-header";
-export { CUSTOM_CSP, TrialFrame, trialDocument, type TrialAssets, type TrialBlock, type TrialFrameProps } from "./trial";
-export * from "./types";
-export * from "./ui";
-export * from "./use-board";
-
-const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
-const renderBlocksNode = (blocks: readonly PageBlock[], opts?: RenderBlocksOptions): React.ReactNode => (
-  <Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />
-);
-const renderRichTextNode = (text: string, links?: LinkMap | null): React.ReactNode => (
-  <RichText text={text} links={links ?? null} />
-);
+import { KeyboardShortcuts } from "./shortcuts";
+import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
+import { useBoard } from "./use-board";
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -43,24 +22,36 @@ export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: Link
   return frag;
 }
 
-export function DashboardApp(options: UseBoardOptions = {}) {
-  const board = useBoard(options);
-  const retainedForPanel = React.useMemo(
-    () => (board.retainedAnswer ? { ...board.retainedAnswer, decision: board.activeDecision } : null),
-    [board.retainedAnswer, board.activeDecision],
-  );
-  const panelInFlight: PanelInFlight | null =
-    board.inFlight?.kind === "answer"
-      ? { kind: "answer", decisionId: board.inFlight.payload.id, optionId: board.inFlight.payload.option_id }
-      : board.inFlight?.kind === "undo"
-        ? { kind: "undo", decisionId: board.inFlight.id, answerSeq: board.inFlight.answer_seq }
-        : null;
-  const pendingRetry =
-    board.pendingRetry && board.pendingRetry.payload.drive === board.selectedDriveId
-      ? { decisionId: board.pendingRetry.payload.id, optionId: board.pendingRetry.payload.option_id }
-      : null;
+export function DashboardApp() {
+  const board = useBoard();
   const hasOtherWaiting = board.drives.some((d) => d.id !== board.selectedDriveId && isPositiveInt(d.waiting));
   const hideWaiting = Boolean(board.drivesError || board.driveError || (!board.drivesLoading && board.drives.length === 0));
+  const driveId = board.selectedDriveId ?? "";
+  const driveName = nonEmptyText(board.driveData?.name) || nonEmptyText(board.drives.find((d) => d.id === driveId)?.name) || driveId;
+  const drivePaused = isDrivePaused(board.driveData);
+  const questions = board.driveData?.questions ?? [];
+  const questionsCtrl = useScopedQuestions(driveId, board.postAct, board.refreshContext, board.driveData, drivePaused);
+  const itemTitles = React.useMemo(() => {
+    const map = new Map<string, string>();
+    const d = board.driveData;
+    const rows: readonly { id?: unknown; about?: unknown; approval?: unknown; title?: unknown }[] = [
+      ...board.waitingDecisions, ...(board.activeDecision ? [board.activeDecision] : []),
+      ...(d?.past_decisions ?? []), ...(d?.running ?? []), ...(d?.work ?? []), ...(d?.approvals ?? []),
+    ];
+    for (const r of rows) {
+      const title = nonEmptyText(r.title);
+      if (!title) continue;
+      for (const k of [r.id, r.about, r.approval].map(nonEmptyText)) if (k && !map.has(k)) map.set(k, title);
+    }
+    return map;
+  }, [board.activeDecision, board.driveData, board.waitingDecisions]);
+  const resolveTitle = React.useCallback((id: string) => itemTitles.get(id) ?? id, [itemTitles]);
+  const canAskQuestions = Boolean(board.route.kind === "drive" && driveId && board.driveData && !board.drivesError && !board.driveError && !board.driveLoading);
+  const activeItemId = canAskQuestions && board.activeDecision ? board.activeDecision.id : null;
+  const activeItemTitle = activeItemId ? (nonEmptyText(board.activeDecision?.title) || activeItemId) : "";
+  const openItemQuestion = canAskQuestions && !drivePaused
+    ? (target: { about: string | null; title?: string }) => questionsCtrl.openComposer(target, target.about !== activeItemId)
+    : undefined;
 
   return (
     <>
@@ -77,7 +68,9 @@ export function DashboardApp(options: UseBoardOptions = {}) {
       </div>
 
       <DriveHeader {...board.headerProps} />
+      <KeyboardShortcuts board={board} />
 
+      <PageLinkProvider onOpenPage={board.openLinkedPage}>
       <main id="workspace" className="container workspace mx-auto grid w-full max-w-[66rem] grid-cols-1 items-start gap-2 px-2.5 pt-1.5 pb-5 sm:gap-3.5 sm:px-4 sm:pt-3 sm:pb-8 min-[860px]:grid-cols-[minmax(0,1fr)_19.5rem] min-[860px]:gap-5">
         {board.route.kind === "approval" ? (
           <>
@@ -96,14 +89,30 @@ export function DashboardApp(options: UseBoardOptions = {}) {
             </section>
             <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
           </>
+        ) : board.route.kind === "page" ? (
+          <>
+            <section id="decision-panel" className="panel decision-panel flex min-w-0 flex-col gap-1.5 sm:gap-2.5" aria-label="Linked page">
+              <LinkedPageView
+                driveId={board.linkedPage?.driveId ?? driveId}
+                driveName={driveName}
+                pageId={board.linkedPage?.pageId ?? ""}
+                page={board.linkedPage?.data ?? null}
+                loading={board.linkedPage?.loading ?? true}
+                errorStatus={board.linkedPage?.status ?? null}
+                error={board.linkedPage?.error ?? null}
+                onRetry={board.retryLinkedPage}
+              />
+            </section>
+            <aside id="rail" className="rail" aria-label="Waiting decisions and drive context" hidden />
+          </>
         ) : (
           <>
             <DecisionPanel
               decision={board.activeDecision}
-              retainedAnswer={retainedForPanel}
+              retainedAnswer={board.retainedAnswer}
               notice={board.notice}
-              pendingRetry={pendingRetry}
-              inFlight={panelInFlight}
+              pendingRetry={board.pendingRetry}
+              inFlight={board.inFlight}
               loading={board.drivesLoading || board.driveLoading}
               hasDrives={board.drives.length > 0}
               hasOtherWaitingDrives={hasOtherWaiting}
@@ -111,8 +120,12 @@ export function DashboardApp(options: UseBoardOptions = {}) {
               driveError={board.driveError}
               focusToken={board.focusTitleSeq}
               receiptScrollToken={board.scrollReceiptSeq}
-              renderBlocks={renderBlocksNode}
-              renderRichText={renderRichTextNode}
+              footer={activeItemId ? (
+                <ItemQuestionsSection
+                  driveId={driveId} itemId={activeItemId} itemTitle={activeItemTitle}
+                  questions={questions} controller={questionsCtrl}
+                />
+              ) : null}
               onAnswer={(_id, _optId, opt) => { if (board.activeDecision) void board.submitAnswer(board.activeDecision, opt); }}
               onUndo={() => { void board.undoAnswer(); }}
               onRetry={() => { void board.retryAnswer(); }}
@@ -132,22 +145,22 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 hidden={hideWaiting}
                 onSelect={board.selectDecision}
               />
-              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} />
+              <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.postAct} onStop={board.postAct} onAskItem={openItemQuestion} onRefreshDrive={board.refreshContext} />
+              <QuestionsCard
+                driveId={driveId} driveName={driveName} activeItemId={activeItemId}
+                questions={questions} controller={questionsCtrl} resolveTitle={resolveTitle}
+                hidden={!canAskQuestions}
+              />
             </aside>
           </>
         )}
       </main>
+      </PageLinkProvider>
     </>
   );
 }
 
-export function mountDashboard(container: HTMLElement, options: UseBoardOptions = {}): () => void {
-  const root = createRoot(container);
-  root.render(<DashboardApp {...options} />);
-  return () => root.unmount();
-}
-
 if (typeof document !== "undefined") {
-  const mountNode = document.getElementById("root") ?? document.getElementById("drive-header-root");
-  if (mountNode) mountDashboard(mountNode);
+  const mountNode = document.getElementById("root");
+  if (mountNode) createRoot(mountNode).render(<DashboardApp />);
 }

@@ -621,7 +621,7 @@ def _decision_detail(
 ) -> dict[str, Any]:
     cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
     norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
-    texts, tables, opt_items, card_blks, rec, reason, seen_opts = [], [], [], [], None, None, False
+    notes, opt_items, card_blks, rec, reason, seen_opts = defaultdict(list), [], [], None, None, False
     for b in (b for b in d.doc.get("blocks") or () if isinstance(b, Mapping)):
         if fields := CARD_FIELDS.get(kind := b.get("kind") or ""):
             blk = {k: b[k] for k in ("kind", *fields) if k in b}
@@ -631,20 +631,15 @@ def _decision_detail(
                 ch = state.subjects.get(cid) if isinstance(cid := b.get("change"), str) else None
                 blk["change_detail"] = _change_detail(ch, _exact_approval(state, ch, posts)) if isinstance(ch, Change) and _in_drive_asks(state, ch.ask) else None
             card_blks.append(blk)
-        if kind == "text" and isinstance(t := b.get("text"), str) and t.strip():
-            texts.append(t.strip())
-        elif kind == "options" and not seen_opts:
+        if kind == "options" and not seen_opts:
             seen_opts, opt_items = True, [o for o in b.get("options") or () if isinstance(o, Mapping) and isinstance(o.get("label"), str)]
             rec, reason = b.get("recommended"), r.strip() if isinstance(r := b.get("reason"), str) and r.strip() else None
         elif kind == "table":
-            cols, rows = [cell(c) for c in b.get("columns") or ()], [[cell(c) for c in r] for r in b.get("rows") or () if isinstance(r, list | tuple) and r]
-            if cols or rows:
-                tables.append({"columns": cols, "rows": rows})
-    options, notes = decision_options(d), defaultdict(list)
-    for tbl in tables:
-        for row in tbl["rows"]:
-            if k := norm(row[0]):
-                notes[k].extend(f"{tbl['columns'][i]}: {v}" if i < len(tbl["columns"]) and tbl["columns"][i] else v for i, v in enumerate(row[1:], 1) if v)
+            cols = [cell(c) for c in b.get("columns") or ()]
+            for row in ([cell(c) for c in r] for r in b.get("rows") or () if isinstance(r, list | tuple) and r):
+                if k := norm(row[0]):
+                    notes[k].extend(f"{cols[i]}: {v}" if i < len(cols) and cols[i] else v for i, v in enumerate(row[1:], 1) if v)
+    options = decision_options(d)
     consequences = {
         o["label"]: "; ".join([
             *(v.strip() for v in (o.get("detail"),) if isinstance(v, str) and v.strip()),
@@ -675,10 +670,8 @@ def _decision_detail(
         "revision": decision_revision(d),
         "blockers": [{"id": i, "title": lbl} for _, i, lbl in b_rows],
         "bundle": None,
-        "explanation": "\n\n".join(texts) or None,
         "reason": reason,
         "consequences": consequences,
-        "tables": tables,
         "page_url": f"/api/pages/{pg.id}" if pg and split else None,
         "page_content_url": page_content_url,
         "card_blocks": card_blks,
