@@ -1024,7 +1024,7 @@ def _block_kinds(container) -> list[str]:
               continue;
             }
             if (child.tagName.toLowerCase() === 'cc-page' && child.shadowRoot) {
-              const art = child.shadowRoot.querySelector('article.cc-page') || child.shadowRoot;
+              const art = child.shadowRoot.querySelector('.cc-blocks') || child.shadowRoot.querySelector('article.cc-page') || child.shadowRoot;
               for (const el of Array.from(art.children)) {
                 if (el.classList.contains('cc-tabs')) out.push('group');
                 else if (el.classList.contains('cc-fold')) {
