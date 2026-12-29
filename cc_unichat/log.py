@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -20,6 +20,7 @@ from .model import (
     Decision,
     Effect,
     Event,
+    Hold,
     Lane,
     Ruling,
     Run,
@@ -120,6 +121,24 @@ DRIVE_SUB = (
 DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update set value=excluded.value"
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
+DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
+LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
+LEGACY_STATE_KEYS = frozenset("seq schema defects inert source_log search.below".split())
+LEGACY_CARRIED_EXACT = frozenset(
+    (
+        "closed lane", "closed ask", "closed history", "unowned", "explicitly archived",
+        "global", "archived outbox", "closed mail", "stale heard", "archived inbox",
+    )
+)
+LEGACY_CARRIED_PREFIX = ("cross-lane: ", "closed scope: ", "closed source: ", "multi-lane: ", "refetch on demand: ")
+LEGACY_ONLY_REREAD = frozenset(("config.fetch", "context.read"))
+NEW_ONLY_HANDLERS = frozenset("drive.paused drive.resumed operator.bound ref.changed slots.available".split())
+LEGACY_EXECUTORS = frozenset(
+    "cci.reads change.compare change.grade change.port change.read channel.create config.fetch context.file "
+    "context.pr context.read context.write enqueue hear host.release judge lane.stop operator.tell publish react "
+    "run.check run.follow run.start run.steer run.stop status title withdraw subscribe cci.follow canvas rewrite".split()
+)
+OLD_RETURN_SHA = "14c08725b2b272297ee0b177d40253a895d5009f"
 RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -1700,6 +1719,398 @@ def carry(
     return report
 
 
+def _fail(bad: object, msg: str) -> None:
+    if bad:
+        raise StateError(msg)
+
+
+def _same[S: Subject](label: str, items: Collection[S], skip: Collection[str]) -> S:
+    first = next(iter(items))
+    diff = [f.name for f in dataclasses.fields(first) if f.name not in skip and any(getattr(x, f.name) != getattr(first, f.name) for x in items)]
+    _fail(diff, f"{label} has conflicting {', '.join(diff)} across drives")
+    return first
+
+
+@contextmanager
+def _open_drive_db(store: DriveLog | Path | str) -> Iterator[sqlite3.Connection]:
+    is_log = isinstance(store, DriveLog)
+    src = store.path if is_log else Path(store)
+    _fail(not is_log and not src.exists(), f"{src} does not exist")
+    with nullcontext(store.db) if is_log else closing(open_live_read(src)) as db:
+        tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
+        cols = {r[1] for r in db.execute("pragma table_info(subjects)")}
+        _fail(DRIVE_TABLES - tbls or "drive" not in cols, f"{src} is not a DriveLog")
+        yield db
+
+
+def _drive_states(db: sqlite3.Connection) -> tuple[list[str], set[str], list[str], dict[str, State]]:
+    inerts: set[str] = set()
+    for d, raw_v in db.execute("select drive, value from state where key = 'inert'"):
+        try:
+            _fail(json.loads(raw_v) is not True, f"invalid inert flag on drive {d}")
+        except ValueError as e:
+            raise StateError(f"invalid inert flag on drive {d}: {e}") from e
+        inerts.add(d)
+    drives = [d for (d,) in db.execute("select drive from state where key = 'seq' order by drive")]
+    seen = {d for t in ("subjects", "state", "events", "outbox", "inbox") for (d,) in db.execute(f"select distinct drive from {t}")}
+    _fail(no_seq := sorted(seen - set(drives)), f"drives missing state seq: {', '.join(no_seq)}")
+    states = {d: st for d in drives if (st := load_state(db, d)[0]) is not None}
+    return drives, inerts, [d for d in drives if d not in inerts], states
+
+
+def _ccu_meta(db: sqlite3.Connection, states: Mapping[str, State], non_inert: Sequence[str]) -> tuple[Any, ...]:
+    from .intake import Follower
+
+    cursors, lanes_by_drive, lane_to_drive, paused = dict[str, int](), dict[str, set[str]](), dict[str, str](), []
+    for d in non_inert:
+        fl = (st := states[d]).subjects.get("cci:ccu")
+        _fail(fl is not None and not isinstance(fl, Follower), f"drive {d} has invalid cci:ccu subject")
+        cur = fl.cursor if isinstance(fl, Follower) else 0
+        _fail(type(cur) is not int or cur < 0, f"drive {d} has invalid cci:ccu cursor {cur!r}")
+        cursors[d], lanes_by_drive[d] = cur, (d_lanes := {s.id for s in st.of(Lane)})
+        for lid in sorted(d_lanes):
+            _fail(lid in lane_to_drive, f"lane {lid} is owned by multiple drives")
+            lane_to_drive[lid] = d
+        if any(s.paused is not None for s in st.of(Lane)):
+            paused.append(d)
+    min_cur, max_cur = min(cursors.values(), default=0), max(cursors.values(), default=0)
+    known_seqs, known_full, active_set = set[int](), dict[int, dict[str, Any]](), set(non_inert)
+    if min_cur < max_cur:
+        q = "select drive, data from events where kind = 'cci.record' and subject = 'cci:ccu' order by seq"
+        for dr, raw_d in db.execute(q):
+            if dr not in active_set:
+                continue
+            ev_data = json.loads(raw_d)
+            if type(rseq := ev_data.get("seq")) is int and min_cur < rseq <= max_cur:
+                known_seqs.add(rseq)
+                if "to" in ev_data:
+                    prev = known_full.get(rseq)
+                    clash = prev is not None and any(k in prev and k in ev_data and prev[k] != ev_data[k] for k in ("to", "text", "id", "lane", "kind"))
+                    _fail(clash, f"ambiguous cci:ccu event payload for seq {rseq}")
+                    known_full[rseq] = ev_data
+    return cursors, min_cur, max_cur, sorted(paused), lanes_by_drive, lane_to_drive, known_seqs, known_full
+
+
+def _record_evidence(rec: Mapping[str, Any], seq_n: int) -> tuple[str, str | None]:
+    raw_text, refs = rec.get("text"), rec.get("refs")
+    _fail(raw_text is not None and not isinstance(raw_text, str), f"invalid text for cci:ccu seq {seq_n}")
+    _fail(refs is not None and not isinstance(refs, Mapping), f"invalid refs for cci:ccu seq {seq_n}")
+    raw_path = refs.get("path") if isinstance(refs, Mapping) and "path" in refs else rec.get("path")
+    path_val, file_text = None, ""
+    if raw_path is not None:
+        _fail(not isinstance(raw_path, str) or not raw_path.strip(), f"invalid evidence path for cci:ccu seq {seq_n}")
+        _fail(not (p := Path(raw_path)).is_file(), f"missing retrievable record evidence file {raw_path!r} for cci:ccu seq {seq_n}")
+        try:
+            file_text = p.read_text()
+        except OSError as e:
+            raise StateError(f"unreadable record evidence file {raw_path!r} for cci:ccu seq {seq_n}: {e}") from e
+        _fail(not file_text.strip(), f"empty record evidence file {raw_path!r} for cci:ccu seq {seq_n}")
+        path_val = raw_path
+    text_val = raw_text if isinstance(raw_text, str) and raw_text.strip() else file_text
+    _fail(not text_val.strip(), f"missing retrievable record evidence for cci:ccu seq {seq_n}")
+    return text_val, path_val
+
+
+def _ccu_targets(raw_to: Any, seq_n: int, lane_to_drive: Mapping[str, str]) -> list[tuple[str, str]]:
+    _fail(not isinstance(raw_to, list | tuple) or any(not isinstance(t, str) for t in raw_to), f"missing or invalid target list for cci:ccu seq {seq_n}")
+    out: dict[str, str] = {}
+    for t in raw_to:
+        if ("@" not in t or t.endswith("@ccu")) and (drv := lane_to_drive.get(lid := t.removesuffix("@ccu"))) is not None:
+            out.setdefault(drv, lid)
+    return list(out.items())
+
+
+def _parse_ccu_records(
+    records: Iterable[Mapping[str, Any]], lane_to_drive: Mapping[str, str], cursors: Mapping[str, int],
+    paused: Collection[str], min_cur: int, max_cur: int, known_seqs: Collection[int],
+    known_full: Mapping[int, Mapping[str, Any]], since: int | None, through: int | None,
+) -> dict[str, Any]:
+    by_seq: dict[int, tuple[Mapping[str, Any], dict[str, Any]]] = {}
+    for rec in records:
+        _fail(not isinstance(rec, Mapping), "cci:ccu record must be a mapping")
+        _fail("drive" in rec and rec["drive"] != "ccu", f"independent mailbox {rec.get('drive')!r} cannot be combined with cci:ccu")
+        _fail("mailbox" in rec and rec["mailbox"] != "cci:ccu", f"independent mailbox {rec.get('mailbox')!r} cannot be combined with cci:ccu")
+        _fail(type(rseq := rec.get("seq")) is not int or rseq <= 0, f"invalid cci:ccu record seq {rseq!r}")
+        canon = {k: rec[k] for k in ("drive", "seq", "id", "kind", "lane", "to", "text", "refs", "re", "topic") if k in rec}
+        if rseq in by_seq:
+            _fail(canon != by_seq[rseq][1], f"ambiguous duplicate cci:ccu record seq {rseq}")
+            continue
+        by_seq[rseq] = (rec, canon)
+    eff_since, eff_through = (min_cur if since is None else since), (max(by_seq, default=0) if through is None else through)
+    _fail(type(eff_since) is not int or eff_since < 0, f"invalid since cursor {since!r}")
+    _fail(type(eff_through) is not int or eff_through < 0, f"invalid through cursor {through!r}")
+    covered = sorted(s for s in by_seq if min_cur < s <= max_cur)
+    if min_cur < max_cur:
+        _fail(eff_since > min_cur, f"incomplete cci:ccu source coverage: since {eff_since} > min cursor {min_cur}")
+        _fail(eff_through < max_cur, f"incomplete cci:ccu source coverage: through {eff_through} < max cursor {max_cur}")
+        _fail(miss := sorted(set(known_seqs) - set(covered)), f"incomplete cci:ccu source coverage: missing seqs {miss}")
+    paused_set, entries = set(paused), list[dict[str, Any]]()
+    for rseq in covered:
+        rec = by_seq[rseq][0]
+        _fail("to" not in rec, f"incomplete cci:ccu record seq {rseq}: missing 'to' targets")
+        targets = _ccu_targets(rec["to"], rseq, lane_to_drive)
+        if (ev_full := known_full.get(rseq)) is not None:
+            for k in ("to", "id", "lane", "kind"):
+                _fail(k in ev_full and k in rec and ev_full[k] != rec[k], f"ambiguous cci:ccu record seq {rseq} ({k})")
+            _fail(isinstance(ev_full.get("text"), str) and isinstance(rec.get("text"), str) and ev_full["text"] != rec["text"], f"ambiguous cci:ccu record seq {rseq} (text)")
+        if not (unread := [(drv, lid) for drv, lid in targets if cursors[drv] < rseq <= max_cur]):
+            continue
+        text_val, path_val = _record_evidence(rec, rseq)
+        _fail((ev_full := known_full.get(rseq)) is not None and isinstance(ev_full.get("text"), str) and ev_full["text"] != text_val, f"ambiguous cci:ccu record seq {rseq} (text)")
+        extra = {dst: rec[src] for src, dst in (("id", "id"), ("lane", "from"), ("kind", "kind")) if isinstance(rec.get(src), str) and rec[src]}
+        if path_val is not None:
+            extra["path"] = path_val
+        for drv, lid in sorted(unread):
+            entries.append({"seq": rseq, "drive": drv, "lane": lid, "paused": drv in paused_set, "mailbox": "cci:ccu", "to": list(rec["to"]), "text": text_val} | extra)
+    return {
+        "mailbox": "cci:ccu", "cursor": max_cur, "min_cursor": min_cur, "cursors": dict(sorted(cursors.items())),
+        "paused": sorted(paused_set), "since": eff_since, "through": max(eff_through, max_cur) if min_cur == max_cur else eff_through,
+        "covered_seqs": covered, "entries": entries,
+    }
+
+
+def build_cci_handoff(
+    store: DriveLog | Path | str, records: Iterable[Mapping[str, Any]], dest: Path | str,
+    *, since: int | None = None, through: int | None = None,
+) -> dict[str, Any]:
+    """Write a durable private handoff list of unread targeted cci:ccu (seq, drive) records through max cursor."""
+    _fail((out := Path(dest)).exists(), f"{out} already exists; handoff writes a fresh file")
+    with _open_drive_db(store) as db:
+        _, _, non_inert, states = _drive_states(db)
+        cursors, min_cur, max_cur, paused, _, lane_to_drive, known_seqs, known_full = _ccu_meta(db, states, non_inert)
+        payload = _parse_ccu_records(records, lane_to_drive, cursors, paused, min_cur, max_cur, known_seqs, known_full, since, through)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+            f.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return payload
+
+
+def _check_handoff(
+    handoff: Path | str | None, cursors: Mapping[str, int], lanes_by_drive: Mapping[str, set[str]],
+    lane_to_drive: Mapping[str, str], paused: Sequence[str], min_cur: int, max_cur: int,
+    known_seqs: Collection[int], known_full: Mapping[int, Mapping[str, Any]], cci_records: Iterable[Mapping[str, Any]] | None,
+) -> None:
+    _fail(handoff is None, f"skewed cci:ccu cursors ({dict(sorted(cursors.items()))}) require a durable private handoff list before return")
+    _fail(not (hpath := Path(handoff)).is_file(), f"missing cci:ccu handoff list: {hpath}")  # type: ignore[arg-type]
+    try:
+        doc = json.loads(hpath.read_text())
+    except (OSError, ValueError) as e:
+        raise StateError(f"invalid cci:ccu handoff list {hpath}: {e}") from e
+    _fail(not isinstance(doc, dict), f"invalid cci:ccu handoff list {hpath}: expected JSON object")
+    _fail(doc.get("mailbox") != "cci:ccu", f"handoff list mailbox must be 'cci:ccu', got {doc.get('mailbox')!r}")
+    _fail(type(doc.get("cursor")) is not int or doc["cursor"] != max_cur, f"handoff cursor must equal {max_cur}")
+    _fail(doc.get("cursors") != dict(sorted(cursors.items())), "handoff cursors do not match non-inert drives")
+    _fail(type(doc.get("since")) is not int or doc["since"] > min_cur, "handoff list has incomplete source coverage (since)")
+    _fail(type(doc.get("through")) is not int or doc["through"] < max_cur, "handoff list has incomplete source coverage (through)")
+    cov = doc.get("covered_seqs")
+    _fail(not isinstance(cov, list) or any(type(s) is not int for s in cov) or len(set(cov)) != len(cov), "handoff list has invalid or duplicate covered_seqs")
+    cov_set = set(cov)
+    _fail(miss := sorted(set(known_seqs) - cov_set), f"handoff list has incomplete source coverage: missing seqs {miss}")
+    _fail(not isinstance(entries := doc.get("entries"), list), "handoff list entries must be a list")
+    seen_pairs: dict[tuple[int, str], dict[str, Any]] = {}
+    for entry in entries:
+        _fail(not isinstance(entry, dict), "handoff list entry must be an object")
+        _fail(entry.get("mailbox") != "cci:ccu", f"handoff entry uses independent mailbox {entry.get('mailbox')!r}")
+        rseq, drv, lid = entry.get("seq"), entry.get("drive"), entry.get("lane")
+        _fail(type(rseq) is not int or rseq <= 0, f"invalid handoff entry seq {rseq!r}")
+        _fail(not isinstance(drv, str) or drv not in cursors, f"handoff entry names unknown drive {drv!r}")
+        _fail(not isinstance(lid, str) or lid not in lanes_by_drive[drv], f"handoff entry lane {lid!r} not on {drv}")
+        _fail(not (cursors[drv] < rseq <= max_cur) or rseq not in cov_set, f"handoff entry ({rseq}, {drv}) outside unread window")
+        _fail((pair := (rseq, drv)) in seen_pairs, f"duplicate handoff entry ({rseq}, {drv})")
+        text_val, _ = _record_evidence(entry, rseq)
+        if (ev_full := known_full.get(rseq)) is not None:
+            _fail(isinstance(ev_full.get("text"), str) and ev_full["text"] != text_val, f"ambiguous handoff entry ({rseq}, {drv}): text mismatch")
+            _fail(isinstance(ev_full.get("id"), str) and "id" in entry and ev_full["id"] != entry["id"], f"ambiguous handoff entry ({rseq}, {drv}): id mismatch")
+        seen_pairs[pair] = entry | {"text": text_val}
+    for rseq, ev_full in known_full.items():
+        for drv, _ in _ccu_targets(ev_full.get("to"), rseq, lane_to_drive):
+            _fail(cursors[drv] < rseq <= max_cur and (rseq, drv) not in seen_pairs, f"handoff list missing unread targeted record ({rseq}, {drv})")
+    if cci_records is not None:
+        exp = _parse_ccu_records(cci_records, lane_to_drive, cursors, paused, min_cur, max_cur, known_seqs, known_full, doc["since"], doc["through"])
+        exp_pairs = {(e["seq"], e["drive"]): e for e in exp["entries"]}
+        _fail(seen_pairs.keys() != exp_pairs.keys(), "handoff list entries do not match cci:ccu source records")
+        for pair, want in exp_pairs.items():
+            got = seen_pairs[pair]
+            _fail(got["lane"] != want["lane"] or got["text"] != want["text"], f"ambiguous handoff entry {pair}: evidence does not match cci:ccu source")
+
+
+def carry_back(
+    store: DriveLog | Path | str, dest: Path | str, *,
+    lock_path: Path | None = None, handoff: Path | str | None = None,
+    cci_records: Iterable[Mapping[str, Any]] | None = None,
+) -> int:
+    """Merge a one-lane-one-drive DriveLog back into a fresh legacy Log for OLD_RETURN_SHA under writer exclusion."""
+    from . import spend
+    from .intake import Follower, Heard, Transport
+    from .reduce import HANDLERS
+
+    with WriterLock("carry_back", path=lock_path):
+        is_log, out = isinstance(store, DriveLog), Path(dest)
+        src = store.path if is_log else Path(store)
+        _fail(out.exists(), f"{out} already exists; reverse transfer writes a fresh file")
+        _fail(not is_log and not src.exists(), f"{src} does not exist")
+        _fail(src.resolve() == out.resolve(), f"{src} and {out} are the same file")
+        with _open_drive_db(store) as db:
+            tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
+            _fail("deliveries" in tbls and db.execute("select 1 from deliveries limit 1").fetchone(), f"pending webhook deliveries must be drained before return to {OLD_RETURN_SHA}")
+            _fail("unclaimed" in tbls and db.execute("select 1 from unclaimed where sent = 0 limit 1").fetchone(), "unsent unclaimed frames must be delivered before return")
+            extra = sorted(k for (k,) in db.execute("select distinct key from state") if k not in LEGACY_STATE_KEYS and not k.startswith(("sent:", "steer:")))
+            _fail(extra, f"unsupported state keys: {', '.join(extra)}")
+            drives, inerts, non_inert, states = _drive_states(db)
+            ev_top = db.execute("select drive, max(seq) from events group by drive").fetchall()
+            _fail(behind := [f"{d} ({t})" for d, t in ev_top if d not in states or t > states[d].seq], f"behind: {behind}")
+            crows = db.execute("select row, why from carried order by rowid").fetchall()
+            _fail(len({r for r, _ in crows}) < len(crows), "carried row exists in multiple drives")
+            _fail(bad_w := [r for r, w in crows if w not in LEGACY_CARRIED_EXACT and not w.startswith(LEGACY_CARRIED_PREFIX)], f"unsupported carried provenance: {', '.join(bad_w)}")
+            cursors, min_cur, max_cur, paused, lanes_by_drive, lane_to_drive, known_seqs, known_full = _ccu_meta(db, states, non_inert)
+            if min_cur < max_cur or handoff is not None:
+                _check_handoff(handoff, cursors, lanes_by_drive, lane_to_drive, paused, min_cur, max_cur, known_seqs, known_full, cci_records)
+            _fail(
+                paused,
+                f"cannot return paused drive(s) {', '.join(paused)} to {OLD_RETURN_SHA}: old daemon strips Lane.paused "
+                "in log.decode and lacks pause guards in reduce (schedule/settle/deliver), intake (cci_record/reading), "
+                "daemon (resume/started), and clock.deadlines; paused work and incoming mail would silently resume",
+            )
+            _fail(any(type(n) is not int or n < 0 for st in states.values() for n in st.defects.values()), "invalid defect")
+            defects = {k: sum(st.defects.get(k, 0) for st in states.values()) for st in states.values() for k in st.defects}
+            q_s = "select key, value from state where drive = ? and key like 'sent:%' order by rowid"
+            srows = [(a, p) for d in drives for a, p in baselines(db.execute(q_s, (d,))).items()]
+            _fail(len({a for a, _ in srows}) < len(srows), "sent baseline exists in multiple drives")
+            sent, steers = dict(srows), dict[str, str]()
+            for _, k, raw_v in db.execute("select drive, key, value from state where key like 'steer:%' order by rowid"):
+                _fail(k in steers, f"steer receipt {k} exists in multiple drives")
+                try:
+                    rec = json.loads(raw_v)
+                except ValueError as e:
+                    raise StateError(f"invalid steer receipt {k}: {e}") from e
+                _fail(not isinstance(rec, dict) or type(rec.get("seq")) is not int or not isinstance(rec.get("lane"), str) or not isinstance(rec.get("text"), str), f"invalid steer receipt {k}")
+                steers[k] = raw_v
+            by_id: dict[str, dict[str, Subject]] = {}
+            for d, st in states.items():
+                for sid, s in st.subjects.items():
+                    by_id.setdefault(sid, {})[d] = s
+            subs, owners, budgets, transports, followers = dict[str, Subject](), dict[str, str](), dict[str, Any](), dict[str, Any](), dict[str, dict[str, Any]]()
+            legacy_fls = {f"cci:{d}" for d in LEGACY_CCI_DRIVES}
+            for sid, copies in by_id.items():
+                _fail(len(ks := {type(s) for s in copies.values()}) > 1, f"subject {sid} has conflicting kinds across drives")
+                kind = next(iter(ks))
+                if kind.__name__ == "Budget" and sid == "budget":
+                    budgets = copies
+                elif kind is Transport and sid == "transport":
+                    transports = copies
+                elif kind is Follower:
+                    if not sid.startswith("cci:ccu-"):
+                        _fail(sid not in legacy_fls, f"unsupported follower {sid} for {OLD_RETURN_SHA}")
+                        followers[sid] = copies
+                elif kind is Ruling:
+                    subs[sid] = _same(f"ruling {sid}", copies.values(), ())
+                elif kind is Heard:
+                    subs[sid] = dataclasses.replace(_same(f"heard {sid}", copies.values(), ("at",)), at=max(h.at for h in copies.values()))
+                elif kind is Hold:
+                    opens = [h for h in copies.values() if h.open]
+                    subs[sid] = max(opens, key=lambda h: (h.wait.deadline is not None, h.wait.deadline or 0.0)) if opens else next(iter(copies.values()))
+                else:
+                    _fail(len(copies) > 1, f"subject {sid} is owned by multiple drives")
+                    owners[sid], subs[sid] = next(iter(copies.items()))
+            if active_b := {d: b for d, b in budgets.items() if d not in inerts}:
+                b0 = _same("budget", active_b.values(), ("wait", "ceilings", "meta", "meta_base", "drive", "scoped"))
+                ranks = {k: v for k, v in b0.ceilings.items() if k in RANKS}
+                _fail(any({k: v for k, v in b.ceilings.items() if k in RANKS} != ranks for b in active_b.values()), "budget has conflicting rank ceilings across drives")
+                if (meta_owner := owners.get(spend.META)) in active_b:
+                    meta_val, meta_base_val = active_b[meta_owner].meta, active_b[meta_owner].meta_base
+                    _fail(bad_m := [d for d, b in active_b.items() if d != meta_owner and (b.meta != 0.0 or b.meta_base is not None)], f"budget has non-zero meta authority outside {spend.META}: {', '.join(sorted(bad_m))}")
+                else:
+                    _same("budget", active_b.values(), ("wait", "ceilings", "drive", "scoped"))
+                    meta_val, meta_base_val = b0.meta, b0.meta_base
+                ceilings = dict(ranks)
+                for d, b in active_b.items():
+                    for k, v in ((k, v) for k, v in b.ceilings.items() if k not in RANKS):
+                        other = (o := owners.get(k)) and o != d and o in active_b and active_b[o].ceilings.get(k) != v
+                        _fail(ceilings.get(k, v) != v or other, f"budget has conflicting ceiling for {k} across drives")
+                        ceilings[k] = v
+                no_work = [d for d in active_b if not spend.drives(states[d])]
+                drive_val = active_b[meta_owner].drive if meta_owner in active_b else active_b[no_work[0]].drive if no_work else b0.drive
+                for d, b in active_b.items():
+                    if b.drive != drive_val:
+                        _fail(b.drive is None or not (d_works := spend.drives(states[d])), "budget has conflicting drive ceiling across drives")
+                        for w in sorted(d_works):
+                            ceilings.setdefault(w, float(b.drive))
+                deadlines = [b.wait.deadline for b in active_b.values() if b.wait and b.wait.deadline is not None]
+                subs["budget"] = dataclasses.replace(b0, wait=Wait(deadline=max(deadlines)) if deadlines else None, ceilings=ceilings, meta=meta_val, meta_base=meta_base_val, drive=drive_val, scoped=False)
+            return_outbox: list[tuple[str, str, str]] = []
+            if active_tr := [t for d, t in transports.items() if d not in inerts]:
+                att = max(max(1, t.attempt) for t in active_tr)
+                subs["transport"] = Transport(id="transport", wait=None, attempt=att, tries=0, up=None)
+                return_outbox.append(("return:transport", "subscribe", json.dumps({"attempt": att})))
+            for fid, copies in sorted(followers.items()):
+                if not (active_fl := {d: fl for d, fl in copies.items() if d not in inerts}):
+                    continue
+                att = max(max(1, fl.attempt) for fl in active_fl.values())
+                if fid == "cci:ccu":
+                    cur = max_cur
+                else:
+                    _fail(len(fl_curs := {fl.cursor for fl in active_fl.values()}) > 1, f"follower {fid} has skewed cursors across drives")
+                    cur = next(iter(fl_curs))
+                subs[fid] = Follower(id=fid, wait=None, attempt=att, tries=0, up=None, cursor=cur)
+                return_outbox.append((f"return:{fid}", "cci.follow", json.dumps({"drive": fid.removeprefix("cci:"), "attempt": att})))
+            outbox_rows, seen_outbox = list[tuple[str, str, str]](), set[str]()
+            for dr, oid, kind, raw_data in db.execute("select drive, id, kind, data from outbox order by rowid"):
+                if kind in LISTENER_OUTBOX or (dr in inerts and kind in LEGACY_ONLY_REREAD):
+                    continue
+                _fail(dr in inerts, f"inert drive {dr} has waiting outbox action {oid} ({kind})")
+                _fail(kind not in LEGACY_EXECUTORS, f"unsupported outbox action {oid} ({kind}) for {OLD_RETURN_SHA}")
+                _fail(oid in seen_outbox, f"duplicate outbox id {oid} across drives")
+                seen_outbox.add(oid)
+                outbox_rows.append((oid, kind, raw_data))
+            for oid, kind, raw_data in return_outbox:
+                _fail(oid in seen_outbox, f"outbox id collision on {oid}")
+                outbox_rows.append((oid, kind, raw_data))
+            legacy_handlers = HANDLERS.keys() - NEW_ONLY_HANDLERS
+            inbox_rows, seen_frames = list[tuple[int, str, str, str, str | None]](), set[str]()
+            for iid, dr, kind, subject, raw_data, frame in db.execute("select id, drive, kind, subject, data, frame from inbox order by id"):
+                _fail(dr in inerts, f"inert drive {dr} has queued inbox row {iid} ({kind})")
+                _fail(kind not in legacy_handlers, f"unsupported queued inbox kind {kind} for {OLD_RETURN_SHA}")
+                _fail(kind == "cci.record" and (subject != "cci:ccu" or "seq" not in json.loads(raw_data)), f"incompatible queued cci.record ({subject}) for {OLD_RETURN_SHA}")
+                if frame is not None:
+                    _fail(frame in seen_frames, f"duplicate queued inbox frame {frame} across drives")
+                    seen_frames.add(frame)
+                inbox_rows.append((iid, kind, subject, raw_data, frame))
+            heard_rows = db.execute("select distinct frame from heard order by frame").fetchall() if "heard" in tbls else []
+            ev_rows = db.execute("select seq, at, kind, subject, data from events order by seq").fetchall()
+            merged = sync_lanes(State(), State(MappingProxyType(subs), max((s.seq for s in states.values()), default=0), MappingProxyType(defects)))
+            with closing((staged := Log("")).db):
+                staged.db.executemany("insert into events values(?,?,?,?,?)", ev_rows)
+                staged.db.executemany("insert into outbox values(?,?,?)", outbox_rows)
+                staged.db.executemany("insert into inbox values(?,?,?,?,?)", inbox_rows)
+                if heard_rows:
+                    staged.db.executemany("insert or ignore into heard values(?)", heard_rows)
+                staged.persist(State(), merged, sent, full=True)
+                if steers:
+                    staged.db.executemany(UPSERT_META, list(steers.items()))
+                try:
+                    staged.replay(), staged.events(), staged.pending(), staged.queued()
+                except ValueError as e:
+                    raise StateError(f"reverse transfer produced unreadable legacy log: {e}") from e
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+                try:
+                    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+                    with closing(sqlite3.connect(tmp, isolation_level=None)) as dst:
+                        staged.db.backup(dst)
+                    os.replace(tmp, out)
+                except BaseException:
+                    for p in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm")):
+                        p.unlink(missing_ok=True)
+                    raise
+            return merged.seq
+
+
 def writer_lock_path(path: Path | None = None) -> Path:
     if path is not None:
         return path
@@ -1830,7 +2241,7 @@ def give_back(copy: Path, live: Path, *, lock_path: Path | None = None) -> int:
         if not copy.exists() or not live.exists():
             raise StateError(f"{copy if not copy.exists() else live} does not exist")
         if is_drive_log(copy) or is_drive_log(live):
-            raise StateError("legacy handover --back supports single-log stores only; DriveLog has no reverse path")
+            raise StateError("legacy handover --back supports single-log stores only; use carry_back() for DriveLog")
         if copy.resolve() == live.resolve():
             raise StateError(f"{copy} and {live} are the same file")
         with closing((back := Log(copy)).db) as src:
