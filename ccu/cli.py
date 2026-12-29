@@ -113,15 +113,25 @@ DEFAULT_VERBS = (
     *"context put|drive check|drive start|drive revise|drive stop".split("|"),
 )
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
-WAL_CHECKPOINT_INTERVAL = 0.5
+WAL_CHECKPOINT_INTERVAL, WAL_CHECKPOINT_MAX_ERRORS = 0.5, 3
 
 
 class _WalCheckpointer:
-    def __init__(self, path: Path, interval: float = WAL_CHECKPOINT_INTERVAL) -> None:
+    def __init__(
+        self,
+        path: Path,
+        interval: float | None = None,
+        *,
+        max_errors: int | None = None,
+        on_fail: Any = None,
+    ) -> None:
         import threading
 
-        self._path, self._interval = path, interval
-        self._stop, self._ready = threading.Event(), threading.Event()
+        self._path = path
+        self._interval = WAL_CHECKPOINT_INTERVAL if interval is None else interval
+        self._max_errors = WAL_CHECKPOINT_MAX_ERRORS if max_errors is None else max_errors
+        self._on_fail = on_fail
+        self._stop, self._wake, self._ready = threading.Event(), threading.Event(), threading.Event()
         self._error: BaseException | None = None
         self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
 
@@ -136,12 +146,22 @@ class _WalCheckpointer:
         row = db.execute("pragma wal_checkpoint(passive)").fetchone()
         return (int(row[0]), int(row[1]), int(row[2])) if row else None
 
+    def kick(self) -> None:
+        if not self._stop.is_set():
+            self._wake.set()
+
+    def _fail(self, err: BaseException) -> None:
+        self._error = err
+        if self._on_fail is not None:
+            self._on_fail(err)
+
     def _run(self) -> None:
         import sqlite3
         from contextlib import suppress
 
         wal = Path(f"{self._path}-wal")
         db: Any = None
+        errors = 0
         try:
             db = self._open()
         except BaseException as err:
@@ -150,17 +170,31 @@ class _WalCheckpointer:
             return
         self._ready.set()
         try:
-            while not self._stop.wait(self._interval):
+            while not self._stop.is_set():
+                self._wake.wait()
+                if self._stop.is_set():
+                    break
+                if self._interval > 0 and self._stop.wait(self._interval):
+                    break
+                self._wake.clear()
                 try:
                     if db is None:
                         db = self._open()
                     self._step(db, wal)
+                    errors = 0
                 except (OSError, sqlite3.Error) as err:
-                    click.echo(f"wal checkpoint failed: {err}", err=True)
+                    errors += 1
+                    click.echo(f"wal checkpoint failed ({errors}/{self._max_errors}): {err}", err=True)
                     if db is not None:
                         with suppress(sqlite3.Error):
                             db.close()
                         db = None
+                    if errors >= self._max_errors:
+                        self._fail(err)
+                        return
+                    self._wake.set()
+        except BaseException as err:
+            self._fail(err)
         finally:
             if db is not None:
                 with suppress(sqlite3.Error):
@@ -176,6 +210,7 @@ class _WalCheckpointer:
     async def close(self) -> None:
         aio = _lazy("asyncio")
         self._stop.set()
+        self._wake.set()
         try:
             if self._thread.is_alive():
                 await aio.to_thread(self._thread.join)
@@ -453,18 +488,40 @@ async def serve() -> None:
                 )
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
             running.started()
-            checkpointer = _WalCheckpointer(store.path)
+            loop = aio.get_running_loop()
+            ckpt_failed: Any = loop.create_future()
+
+            def on_ckpt_fail(err: BaseException) -> None:
+                from contextlib import suppress
+
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(lambda: not ckpt_failed.done() and ckpt_failed.set_exception(err))
+
+            checkpointer = _WalCheckpointer(store.path, on_fail=on_ckpt_fail)
             checkpointer.start()
+            store.on_commit = checkpointer.kick
             store.db.execute("pragma wal_autocheckpoint = 0")
+            checkpointer.kick()
             gc.freeze()
-            async with await running.listen(HOME / "ccu.sock") as server:
-                async with await wh.listen(running, key):
-                    if reconciler is not None:
-                        row = store.db.execute("select at from events order by seq desc limit 1").fetchone()
-                        reconciler.attach(running, since=row[0] if row else None)
-                    running.tasks.add(task := aio.create_task(install_ui(running), name="ui.install"))
-                    task.add_done_callback(running.tasks.discard)
-                    await server.serve_forever()
+            try:
+                async with await running.listen(HOME / "ccu.sock") as server:
+                    async with await wh.listen(running, key):
+                        if reconciler is not None:
+                            row = store.db.execute("select at from events order by seq desc limit 1").fetchone()
+                            reconciler.attach(running, since=row[0] if row else None)
+                        running.tasks.add(task := aio.create_task(install_ui(running), name="ui.install"))
+                        task.add_done_callback(running.tasks.discard)
+                        serving = aio.create_task(server.serve_forever(), name="ccu.serve")
+                        try:
+                            done, _ = await aio.wait({serving, ckpt_failed}, return_when=aio.FIRST_COMPLETED)
+                            for fin in done:
+                                fin.result()
+                        finally:
+                            serving.cancel()
+                            await aio.gather(serving, return_exceptions=True)
+            finally:
+                if ckpt_failed.done() and not ckpt_failed.cancelled():
+                    ckpt_failed.exception()
         finally:
             try:
                 tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
@@ -477,6 +534,7 @@ async def serve() -> None:
                 await dashboard.close()
                 await _lazy("WATCHER").close()
             finally:
+                store.on_commit = None
                 try:
                     if checkpointer is not None:
                         await checkpointer.close()

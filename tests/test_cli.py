@@ -2641,146 +2641,32 @@ def test_cli_help_and_errors_defer_cc_unichat_imports_and_preserve_click_output(
 
 
 @pytest.mark.anyio
-async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import gc
-    import threading
-
-    DriveLog(tmp_path / "log.db").db.close()
-    (tmp_path / "config.toml").write_text('owner = "U1"\n')
-    seen: dict[str, int] = {}
-    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-    real_start = asyncio.start_server
-    servers: list[asyncio.Server] = []
-
-    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
-        server = await real_start(callback, host, 0, **kw)
-        servers.append(server)
-        return server
-
-    async def noop(*_: Any, **__: Any) -> None:
-        return None
-
-    async def on_webhook(running: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
-        seen["frozen"] = gc.get_freeze_count()
-        seen["autockpt"] = int(running.store.db.execute("pragma wal_autocheckpoint").fetchone()[0])
-        seen["ckpt_alive"] = sum(1 for t in threading.enumerate() if t.name == "ccu-wal-checkpoint" and t.is_alive())
-        if not ready.done():
-            ready.set_result(None)
-        return contextlib.nullcontext()
-
-    monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
-    monkeypatch.setattr(cli, "install_ui", noop)
-    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
-    monkeypatch.setattr(changes, "REPOS", {})
-    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
-    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
-    monkeypatch.setattr(web, "tailscale", noop)
-    monkeypatch.setattr(asyncio, "start_server", start_server)
-    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
-
-    gc.unfreeze()
-    task = asyncio.create_task(cli.serve())
-    try:
-        await asyncio.wait_for(ready, 5.0)
-        assert seen["frozen"] > 0
-        assert seen["autockpt"] == 0
-        assert seen["ckpt_alive"] == 1
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        for server in servers:
-            server.close()
-            await server.wait_closed()
-    assert gc.get_freeze_count() == 0
-    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())
-
-
-@pytest.mark.anyio
-async def test_wal_checkpointer_recovers_after_pinned_reader_and_failed_checkpoint(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import sqlite3
-
-    path = tmp_path / "log.db"
-    writer = sqlite3.connect(path, isolation_level=None)
-    reader = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
-    try:
-        writer.execute("pragma journal_mode = wal")
-        writer.execute("pragma synchronous = normal")
-        writer.execute("pragma wal_autocheckpoint = 0")
-        writer.execute("create table t (id integer primary key, body text)")
-        writer.execute("insert into t values (1, ?)", ("a" * 4096,))
-
-        # Pin an older read snapshot so passive checkpoint cannot pass frame 1 yet.
-        reader.execute("begin")
-        assert reader.execute("select count(*) from t").fetchone() == (1,)
-        for i in range(2, 12):
-            writer.execute("insert into t values (?, ?)", (i, "x" * 4096))
-
-        results: list[tuple[int, int, int]] = []
-        failed_once = False
-        orig_step = cli._WalCheckpointer._step
-
-        def traced_step(self: cli._WalCheckpointer, db: sqlite3.Connection, wal: Path) -> tuple[int, int, int] | None:
-            nonlocal failed_once
-            if not failed_once:
-                failed_once = True
-                raise sqlite3.OperationalError("simulated transient checkpoint error")
-            res = orig_step(self, db, wal)
-            if res is not None:
-                results.append(res)
-            return res
-
-        ckpt = cli._WalCheckpointer(path, interval=0.02)
-        ckpt._step = traced_step.__get__(ckpt, cli._WalCheckpointer)  # type: ignore[method-assign]
-        ckpt.start()
-        try:
-            deadline = asyncio.get_running_loop().time() + 2.0
-            while not results and asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(0.02)
-            assert failed_once and results
-            assert "simulated transient checkpoint error" in capsys.readouterr().err
-            assert any(log_f > ckpt_f for _, log_f, ckpt_f in results)
-
-            # Release the pinned reader and verify passive checkpoint catches up completely.
-            reader.execute("commit")
-            reader.close()
-            deadline = asyncio.get_running_loop().time() + 2.0
-            while not any(b == 0 and log_f == ckpt_f for b, log_f, ckpt_f in results):
-                assert asyncio.get_running_loop().time() < deadline, results
-                await asyncio.sleep(0.02)
-        finally:
-            await ckpt.close()
-            assert not ckpt._thread.is_alive()
-    finally:
-        with contextlib.suppress(sqlite3.Error):
-            reader.close()
-        writer.close()
-
-    with contextlib.closing(sqlite3.connect(path)) as reopened:
-        assert reopened.execute("select count(*) from t").fetchone() == (11,)
-
-    # Connect failure surfaces visibly in start() with zero orphan thread.
-    bad = cli._WalCheckpointer(tmp_path / "no-such-dir" / "log.db", interval=0.02)
-    with pytest.raises(sqlite3.OperationalError):
-        bad.start()
-    assert not bad._thread.is_alive()
-
-
-@pytest.mark.anyio
-async def test_serve_joins_checkpointer_even_when_teardown_raises(
+async def test_serve_event_driven_wal_checkpoint_gc_freeze_and_unconditional_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import gc
+    import sqlite3
     import threading
 
-    DriveLog(tmp_path / "log.db").db.close()
+    store_init = DriveLog(tmp_path / "log.db")
+    store_init.db.execute("insert into state values ('ask-1', 'seq', '1')")
+    store_init.db.execute("insert into events values (1, 'ask-1', 1.0, 'owner.said', 'C1/1', '{\"text\":\"hello\"}')")
+    store_init.db.execute("insert into state values ('ask-1', 'search.below', '2')")
+    store_init.db.commit()
+    store_init.db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
-    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    seen: dict[str, Any] = {}
+    steps: list[tuple[int, int, int] | None] = []
+    ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
     real_start = asyncio.start_server
     servers: list[asyncio.Server] = []
+    orig_step = cli._WalCheckpointer._step
+
+    def traced_step(self: cli._WalCheckpointer, db: sqlite3.Connection, wal: Path) -> tuple[int, int, int] | None:
+        res = orig_step(self, db, wal)
+        steps.append(res)
+        return res
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
         server = await real_start(callback, host, 0, **kw)
@@ -2793,12 +2679,18 @@ async def test_serve_joins_checkpointer_even_when_teardown_raises(
     async def boom_close(self: Any) -> None:
         raise RuntimeError("dashboard close boom")
 
-    async def on_webhook(*_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+    async def on_webhook(running: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        seen["frozen"] = gc.get_freeze_count()
+        seen["autockpt"] = int(running.store.db.execute("pragma wal_autocheckpoint").fetchone()[0])
+        seen["ckpt_alive"] = sum(1 for t in threading.enumerate() if t.name == "ccu-wal-checkpoint" and t.is_alive())
+        seen["running"] = running
         if not ready.done():
-            ready.set_result(None)
+            ready.set_result(running)
         return contextlib.nullcontext()
 
     monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "WAL_CHECKPOINT_INTERVAL", 0.02)
+    monkeypatch.setattr(cli._WalCheckpointer, "_step", traced_step)
     monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
     monkeypatch.setattr(cli, "install_ui", noop)
     monkeypatch.setattr(cli.webhook, "listen", on_webhook)
@@ -2813,13 +2705,104 @@ async def test_serve_joins_checkpointer_even_when_teardown_raises(
     gc.unfreeze()
     task = asyncio.create_task(cli.serve())
     try:
-        await asyncio.wait_for(ready, 5.0)
+        running = await asyncio.wait_for(ready, 5.0)
+        assert seen["frozen"] > 0 and seen["autockpt"] == 0 and seen["ckpt_alive"] == 1
+        assert running.store.on_commit is not None
+
+        async def wait_steps(above: int) -> None:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while len(steps) <= above:
+                assert asyncio.get_running_loop().time() < deadline, steps
+                await asyncio.sleep(0.01)
+
+        # Startup kick runs once, then idle produces zero further checkpoint polling.
+        await wait_steps(0)
+        idle_n = len(steps)
+        await asyncio.sleep(0.12)
+        assert len(steps) == idle_n, "idle checkpointer should not poll"
+
+        # Actual append, search backfill, and webhook receive_delivery each kick checkpointing.
+        running.open("ask-1").submit("owner.said", "web/1", {"text": "kick append"})
+        await wait_steps(idle_n)
+        n_append = len(steps)
+        assert running.store.fill(steps=1) >= 1
+        await wait_steps(n_append)
+        n_fill = len(steps)
+        running.store.receive_delivery("acme/app", "guid-1", {"event": "status"})
+        await wait_steps(n_fill)
+
+        # Unconditional teardown joins checkpointer and unfreezes GC even when dashboard.close() raises.
         task.cancel()
         with pytest.raises(RuntimeError, match="dashboard close boom"):
             await task
     finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
         for server in servers:
             server.close()
             await server.wait_closed()
+    assert gc.get_freeze_count() == 0
+    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())
+
+
+@pytest.mark.anyio
+async def test_wal_checkpointer_fails_loudly_and_stops_serving_on_repeated_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import gc
+    import sqlite3
+    import threading
+
+    # Startup connect failure raises with zero orphan thread.
+    bad = cli._WalCheckpointer(tmp_path / "no-such-dir" / "log.db", interval=0.01)
+    with pytest.raises(sqlite3.OperationalError):
+        bad.start()
+    assert not bad._thread.is_alive()
+
+    # Repeated runtime errors while autocheckpoint=0 stop serve() loudly instead of serving silently.
+    DriveLog(tmp_path / "log.db").db.close()
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    real_start = asyncio.start_server
+    servers: list[asyncio.Server] = []
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def noop(*_: Any, **__: Any) -> None:
+        return None
+
+    async def on_webhook(*_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+        return contextlib.nullcontext()
+
+    def always_fail(self: cli._WalCheckpointer, db: sqlite3.Connection, wal: Path) -> None:
+        raise sqlite3.OperationalError("persistent checkpoint failure")
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "WAL_CHECKPOINT_INTERVAL", 0.01)
+    monkeypatch.setattr(cli, "WAL_CHECKPOINT_MAX_ERRORS", 2)
+    monkeypatch.setattr(cli._WalCheckpointer, "_step", always_fail)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "install_ui", noop)
+    monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(web, "tailscale", noop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    gc.unfreeze()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="persistent checkpoint failure"):
+            await asyncio.wait_for(cli.serve(), 5.0)
+    finally:
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+    assert "persistent checkpoint failure" in capsys.readouterr().err
     assert gc.get_freeze_count() == 0
     assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())

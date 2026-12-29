@@ -355,9 +355,10 @@ def is_drive_log(path: Path | str) -> bool:
 
 class Log:
     _on: tuple[str, tuple[str, ...]] = ("", ())
+    on_commit: Callable[[], None] | None = None
 
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
-        self.path = Path(path)
+        self.path, self.on_commit = Path(path), None
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
@@ -365,6 +366,17 @@ class Log:
                 self.db.close()
                 raise StateError(f"{self.path} is a multi-drive DriveLog; open it with DriveLog, not legacy Log")
             self.db.executescript(SCHEMA)
+
+    def _committed(self) -> None:
+        if (cb := self.store.on_commit if isinstance(self, DriveSlice) else self.on_commit) is not None:
+            cb()
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        self.db.execute("begin immediate")
+        with self.db:
+            yield
+        self._committed()
 
     @contextmanager
     def snapshot(self) -> Iterator[int]:
@@ -599,8 +611,7 @@ class Log:
             filled = 0
             while rows := self.db.execute(query, (d[0], batch)).fetchall():
                 found = [(seq, f"\x1f{d[0]}\x1f", data) for seq, data in rows]
-                self.db.execute("begin immediate")
-                with self.db:
+                with self._tx():
                     self.db.executemany(INDEX, found)
                 filled += len(found)
             return filled
@@ -609,8 +620,7 @@ class Log:
         query = "select seq, subject, data from events where seq < ? order by seq desc limit ?"
         while rows := self.db.execute(query, (below, batch)).fetchall():
             found = [(seq, to, data) for seq, subject, data in rows if (to := scope(state, subject, json.loads(data)))]
-            self.db.execute("begin immediate")
-            with self.db:
+            with self._tx():
                 self.db.executemany(INDEX, found)
             below, filled = rows[-1][0], filled + len(found)
         return filled
@@ -733,8 +743,7 @@ class Log:
         cand = {k: saved.get(k, {}) | cur.get(k, {}) for k in saved | cur} if loaded is not None else None
         merged = cand if cand is not None and cand != saved else None
         if rebuild or (loaded is None and state.seq) or state.seq > base.seq or merged is not None:
-            self.db.execute("begin immediate")
-            with self.db:
+            with self._tx():
                 self.persist(base, state, projected(began) if began else {}, full=loaded is None, refresh=merged)
                 if moved:
                     rows = [row(s) for s in state.subjects.values() if type(s).__name__ in moved]
@@ -767,24 +776,21 @@ class Log:
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
         _, d = self._on
         cols, qs = ("drive, ", "?, ") if d else ("", "")
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             sql = f"insert or ignore into inbox ({cols}kind, subject, data, frame) values ({qs}?, ?, ?, ?)"
             self.db.execute(sql, (*d, kind, subject, json.dumps(data), data.get("frame")))
 
     def receive(self, frame: str, rows: Sequence[Row]) -> None:
         if not rows:
             return
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             if self.db.execute("insert or ignore into heard values (?)", (frame,)).rowcount:
                 self.db.executemany(INBOX_INS, [(k, s, json.dumps(d)) for k, s, d in rows])
 
     def replace_queued(self, row_id: int, rows: Sequence[Row] = ()) -> None:
         on, d = self._on
         cols, qs = ("drive, ", "?, ") if d else ("", "")
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             self.db.execute(f"delete from inbox where {on}id = ?", (*d, row_id))
             self.db.executemany(
                 f"insert into inbox ({cols}kind, subject, data) values ({qs}?, ?, ?)",
@@ -820,8 +826,7 @@ class Log:
         mb = self.store.fault_mailbox if isinstance(self, DriveSlice) else None
         mb_tok = meta.MAILBOX.set(mb) if mb is not None else None
         try:
-            self.db.execute("begin immediate")
-            with self.db:
+            with self._tx():
                 seq = self.next_seq(state.seq)
                 payload = build(seq) if build is not None else data
                 encoded = json.dumps(payload)
@@ -869,6 +874,7 @@ class Log:
             return
         on, d = self._on
         self.db.execute(f"delete from outbox where {on}id in ({', '.join('?' * len(ids))})", (*d, *ids))
+        self._committed()
 
 
 class DriveSlice(Log):
@@ -914,7 +920,7 @@ class DriveLog:
     """The event log with every row owned by one drive, named by its root ask id; each call names its drive."""
 
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
-        self.path, self.readonly, self.fault_mailbox = Path(path), readonly, None
+        self.path, self.readonly, self.fault_mailbox, self.on_commit = Path(path), readonly, None, None
         target = _ro_uri(self.path) if readonly else path
         self.db = sqlite3.connect(target, uri=readonly, isolation_level=None, timeout=30.0)
         if not readonly:
@@ -926,6 +932,14 @@ class DriveLog:
                 self.db.close()
                 raise StateError(f"{self.path} is fenced after carry_back and cannot be opened for writing")
             self.db.executescript(DRIVE_SCHEMA)
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        self.db.execute("begin immediate")
+        with self.db:
+            yield
+        if self.on_commit is not None:
+            self.on_commit()
 
     def fenced(self) -> bool:
         return bool(self.db.execute(FENCE_CHECK).fetchone())
@@ -950,8 +964,7 @@ class DriveLog:
         return bool(self.db.execute(q, (drive,)).fetchone())
 
     def _set_paused(self, drive: str, value: str | None) -> None:
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             rows = self.db.execute("select id, data from subjects where drive = ? and kind = 'Lane'", (drive,)).fetchall()
             updates = []
             for sid, raw in rows:
@@ -995,8 +1008,7 @@ class DriveLog:
     def load(self, drive: str) -> State:
         loaded, saved, current, _ = load_state(self.db, drive)
         if loaded is not None and saved != current and not self.readonly:
-            self.db.execute("begin immediate")
-            with self.db:
+            with self._tx():
                 self.persist(drive, State(), loaded, {})
         return State() if loaded is None else loaded
 
@@ -1012,8 +1024,7 @@ class DriveLog:
                     (dr, below, batch),
                 ).fetchall()
                 done_steps += 1
-                self.db.execute("begin immediate")
-                with self.db:
+                with self._tx():
                     if rows:
                         self.db.executemany(INDEX, [(seq, f"\x1f{dr}\x1f", data) for seq, data in rows])
                     if len(rows) < batch or rows[-1][0] <= 1:
@@ -1031,15 +1042,13 @@ class DriveLog:
         while (steps is None or done_steps < steps) and (rows := self.db.execute(query, (batch,)).fetchall()):
             done_steps += 1
             found = [(seq, f"\x1f{dr}\x1f", data) for seq, dr, data in rows]
-            self.db.execute("begin immediate")
-            with self.db:
+            with self._tx():
                 self.db.executemany(INDEX, found)
             filled += len(found)
         return filled
 
     def receive_delivery(self, repo: str, guid: str, data: Mapping[str, Any]) -> None:
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             self.db.execute(
                 "insert or ignore into deliveries (repo, guid, data) values (?, ?, ?)",
                 (repo, guid, json.dumps(data)),
@@ -1054,8 +1063,7 @@ class DriveLog:
             return False
         del_id, repo, guid, raw = row_d
         frame = f"github:{repo}:{guid}"
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             for dr in sorted(drives):
                 if self.db.execute("insert or ignore into heard values (?, ?)", (dr, frame)).rowcount:
                     self.db.execute(
@@ -1066,8 +1074,7 @@ class DriveLog:
         return True
 
     def save_unclaimed(self, frame: str, kind: str, subject: str, data: Mapping[str, Any], at: float) -> bool:
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             return bool(
                 self.db.execute(
                     "insert or ignore into unclaimed (frame, kind, subject, data, at, sent) values (?, ?, ?, ?, ?, 0)",
@@ -1080,8 +1087,7 @@ class DriveLog:
         return [(f, k, s, json.loads(d), a) for f, k, s, d, a in rows]
 
     def mark_unclaimed_sent(self, frame: str) -> None:
-        self.db.execute("begin immediate")
-        with self.db:
+        with self._tx():
             self.db.execute("update unclaimed set sent = 1 where frame = ?", (frame,))
 
     def __getattr__(self, name: str) -> Any:
