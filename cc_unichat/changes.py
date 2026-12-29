@@ -61,7 +61,7 @@ PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0
 PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
 PR_ID = re.compile(rf"{PR_REPO}#[1-9]\d*")
 CHANGE_ID = re.compile(rf"{PR_REPO}#[1-9]\d*(?:\.[1-9]\d*)?")
-REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue")
+REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue", "request_id")
 PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
 MERGES: dict[str, str] = {}
 NO_CLONE = f"{{}} has no clone under [repos] in {HOME}/config.toml; use --host box"
@@ -80,6 +80,7 @@ class Change(Subject):
     head: str
     active: float
     run: str | None = None
+    request_id: str | None = None
     title: str = ""
     body: str = ""
     status: str = "open"
@@ -483,7 +484,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
             post_id = f"post-{id}.{event.seq}"
             old = [p for p in state.of(Post) if p.about == id and not (p.gone or p.folded)]
             state, folded = fold_posts(state, event, old, post_id)
-            fresh = Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id)
+            fresh = Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id, run=change.run, request_id=change.request_id)
             state = reduce.put_decision(state, event, fresh)
             state, posted = publish(state, event, addressed(state, event, post_id, id, body))
             change, effects, updated = replace(change, approval=id), [*effects, *folded, *posted], id
@@ -607,7 +608,7 @@ def apply_report(
         change, judged = moved(change, data["head"], event)
         change, effects = replace(change, head_seq=seq), [*judged, read(change)]
     bound = data.get("head", change.head) == change.head
-    new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
+    new = [k for k in ("lead", "staging", "stored", "request_id") if k in data and (seq >= change.head_seq or not getattr(change, k))]
     extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
     if bound and "ready" in data and seq >= change.ready_seq:
         clear = {"queued": None, "holder": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
@@ -640,7 +641,7 @@ def reported(state: State, event: Event) -> Result:
         return state, [Effect("change.read", {"change": found.id, "head": data["head"], "report": report})]
     task, (name, _, number) = state[state[r := data["run"]].about], id.partition("#")
     kw = {"id": id, "wait": None, "repo": name, "number": int(number), "ask": task.ask, "lane": task.lane}
-    found = Change(**kw, head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
+    found = Change(**kw, head=data["head"], active=event.at, run=r, request_id=data.get("request_id"), port_of=data.get("port_of"), head_seq=event.seq)
     return apply_report(state, event, found, data)
 
 
@@ -896,7 +897,9 @@ def tapped(state: State, event: Event) -> Result:
     stale = approved and not (change.verdict == "green" and change.fresh)
     change, follow = judge(change, event) if scope else (change, [read(change)] if stale else [])
     state, drawn = redraw(state, event, approval.id)
-    return advance(state, event, change, [*drawn, *follow], tell=answer != APPROVE)
+    state, origin = reduce.mail_origin(state, approval, event)
+    tell = answer != APPROVE and not (origin is not None and origin.id == state[change.lane].run)
+    return advance(state, event, change, [*drawn, *follow], tell=tell)
 
 
 @on("decision.undone")

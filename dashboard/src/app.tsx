@@ -89,6 +89,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 errorStatus={board.approval?.status ?? null}
                 notice={board.approval?.notice ?? null}
                 authorized={board.approval?.hasToken ?? false}
+                delivered={Boolean(board.approval?.deliveredAt)}
                 onApprove={board.postApproval}
                 onStale={(msg) => { void board.reloadApproval(msg); }}
               />

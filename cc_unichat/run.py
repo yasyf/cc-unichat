@@ -39,6 +39,10 @@ WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
+SIGNAL_WRAPPER = (
+    'w=$(cat "$1" 2>/dev/null); case "$w" in ""|*[!0-9]*) exit 0;; esac; [ "$w" != "$$" ] '
+    '&& case "$(ps -ww -o command= -p "$w" 2>/dev/null)" in *" $1 "*) kill -USR1 "$w" 2>/dev/null;; esac; :'
+)
 JOB_KEYS = ("github", "github_app")
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 STEERING: dict[Any, asyncio.Lock] = {}
@@ -343,7 +347,7 @@ def command(
     if pi.is_pi(role, profile, model, task_model=task_model):
         pi.resolve_packages(profile)
         prov, mod = pi.resolve_model(role, profile, model, task_model=task_model)
-        return pi.argv(prov, mod, effort, rules, profile, resume=resume, local=local)
+        return pi.pi_argv(prov, mod, effort, profile, resume=resume, local=local), rules.encode()
     if codex.is_codex(picked := task_model or profile["model"]):
         raw = profile.get("instructions")
         inst = (p if (p := Path(raw)).is_absolute() else codex.PACKAGE / p) if raw else None
@@ -519,6 +523,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
         art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
+    if event.kind == "decision.answered" and isinstance(d := state.subjects.get(event.subject), Decision):
+        return ({"question_request_id": d.request_id} if d.request_id else {}) | ({"change": d.change} if isinstance(d, Approval) else {})
     return {}
 
 
@@ -859,7 +865,7 @@ def shell_path(path: str) -> str:
     return f'"$HOME/"{shlex.quote(path[2:])}' if path.startswith("~/") else shlex.quote(path)
 
 
-def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
+def head_hooks(tree: str, ref: str, *, base: bool = True, pushes: bool = False) -> tuple[str, str]:
     t, hook = shell_path(tree), "'hook.ccu-head.event'='pre-push' 'hook.ccu-head.command'='cat >> $ccu_r; :'"
     pre, nb = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if ref and base else ("", "")
     push = (
@@ -868,9 +874,27 @@ def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
         f"ccu_p=$(git -C {t} log -g --remotes --grep-reflog='update by push' --format=%H 2>/dev/null | "
         """awk 'NR == FNR {s[$1]; next} $2 in s {h = $2} END {print h}' - "$ccu_r"); rm -f "$ccu_r"; """
     )
+    no_push = '[ "$rc" = 0 ] && { [ "$ccu_b" ] && [ -z "$ccu_p" ] || [ "$ccu_f" ]; } && rc=1; ' * pushes
     return (f'ccu_r=$(mktemp); export GIT_CONFIG_PARAMETERS="{hook} $GIT_CONFIG_PARAMETERS"; ' if ref else "") + pre, (
         f"ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); {push if ref else 'ccu_p=$ccu_h; '}"
-        """[ -n "$ccu_p" ] && printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_p"; """
+        f"""[ -n "$ccu_p" ] && printf '{{"type":"ccu.head","head":"%s"}}\\n' "$ccu_p"; {no_push}"""
+    )
+
+
+def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str = "", fifo: str = "") -> str:
+    claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
+    if fifo:
+        run_cmd = (
+            's=0; trap \'trap "" USR1; s=1; kill -TERM "$p" 2>/dev/null\' USR1; '
+            f'"$@" 0<>{shlex.quote(fifo)} & p=$!; printf \'{{"type":"ccu.pid","pid":%s}}\\n\' "$p"; '
+            'wait "$p"; rc=$?; [ "$s" = 1 ] && { wait "$p" 2>/dev/null; rc=0; }'
+        )
+        kill_p = 'kill -TERM "$p" 2>/dev/null; '
+    else:
+        run_cmd, kill_p = '"$@"; rc=$?', ""
+    return (
+        f"{claim}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
+        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\"; exit \"$rc\""
     )
 
 
@@ -889,7 +913,6 @@ def detach(
     if gate.exists():
         return int(gate.read_text())
     fed, err, cwd = stream.with_suffix(".in"), stream.with_suffix(".log"), trees[0] if trees else stream.parent
-    claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
     tidy = "cd /; " * bool(trees) + "".join(
         (f"git -C {q} worktree remove --force {q}; " if (t / ".git").is_file() else f"rm -rf {q}; ")
         for t in trees
@@ -898,19 +921,7 @@ def detach(
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
     tidy += "".join(f"rm -f {shlex.quote(str(p))}; " for p in (*(fed,) * fifo, *cleanup))
     pre, post = head_hooks(str(trees[0]), record) if trees and record is not None else ("", "")
-    if fifo:
-        run_cmd = (
-            's=0; trap \'trap "" USR1; s=1; kill -TERM "$p" 2>/dev/null\' USR1; '
-            f'"$@" 0<>{shlex.quote(str(fed))} & p=$!; printf \'{{"type":"ccu.pid","pid":%s}}\\n\' "$p"; '
-            'wait "$p"; rc=$?; [ "$s" = 1 ] && { wait "$p" 2>/dev/null; rc=0; }'
-        )
-        kill_p = 'kill -TERM "$p" 2>/dev/null; '
-    else:
-        run_cmd, kill_p = '"$@"; rc=$?', ""
-    script = (
-        f"{claim}; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
-        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\""
-    )
+    script = detach_script(pre=pre, post=post, tidy=tidy, fifo=str(fed) if fifo else "")
     cmd = ["sh", "-c", script, str(gate), *argv]
     made = fifo and not fed.exists()
     if made:
@@ -1010,6 +1021,7 @@ async def pi_rpc(
     pgid: int | None = None,
     boot: bool = False,
     stopped: Callable[[], str | None] | None = None,
+    box: tuple[str, str] | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
     fifo, loop = out_file.with_suffix(".in"), asyncio.get_running_loop()
@@ -1024,6 +1036,13 @@ async def pi_rpc(
         if stopped and (why := stopped()):
             raise RuntimeError(why)
         pos = out_file.stat().st_size if out_file.is_file() else 0
+        if box is not None:
+            try:
+                await remote_fifo_write(box[0], box[1], payload)
+            except (RuntimeError, TimeoutError, OSError) as err:
+                return fail(str(err))
+            deadline = loop.time() + timeout
+            break
         if await pi.fifo_write(fifo, payload, timeout=max(0.1, deadline - loop.time())):
             break
         if not boot or (pgid is not None and not pi.alive(pgid)) or loop.time() >= deadline:
@@ -1200,6 +1219,7 @@ async def start_local_pi(
             pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
             if is_res and lane_id is not None:
                 pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid}, drive_id)
+        await pi.verify_packages(HOME / "pi" / "agents" / role, profile, spawned)
         guard_stopped(state, cur)
         if is_res:
             pi.write_atomic(out_file.with_suffix(".run"), run_id + "\n", mode=0o600)
@@ -1295,9 +1315,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
-            head |= {"step": found["step"] or step} | ({"driver": pi.DRIVER} if is_pi else {})
+            head |= {"step": found["step"] or step} | ({"driver": pi.DRIVER, "run": data["run"]} if is_pi else {})
             head |= {"session": resume} if is_pi and resume else {}
             head |= {"resumed": True} if found.get("resumed") else {}
+            head |= {"fifo": found["fifo"]} if is_pi and found.get("fifo") else {}
+            head |= {"drive": drive_id} if is_pi and drive_id else {}
         elif not head:
             head = await claim_box(step, **({"driver": pi.DRIVER} if is_pi else {}))
         if not (already := gate.exists() or step_gate.exists()):
@@ -1338,32 +1360,51 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         | ({"CCU_DRIVE": drive_id} if drive_id else {})
                     )
                     extra = base_env | identities()[1]
-                    pi_env, env_file = {}, ""
+                    pi_env, fifo = {}, ""
+                    want = bool(at) and (node == "work" or (role == "implement" and not fresh))
+                    ref_out, pushes = f"refs/heads/ccu/{id}", bool(profile.get("pushes"))
+                    hooks = head_hooks(tree, ref_out, base=not head.get("kept"), pushes=pushes) if want else None
                     if is_pi:
                         secrets = await pi_secrets(role, profile, picked, task_model=task_model)
-                        env_file = f"/dev/shm/{head['step']}.env"
-                        payload = pi.remote_prepare(role, profile, secrets=secrets, env_file=env_file)
+                        ef = f"/dev/shm/{head['step']}.env"
+                        payload = pi.remote_prepare(
+                            role, profile, step=head["step"], secrets=secrets, env_file=ef, rules=lead.decode()
+                        )
                         prep_cmd = (*remote("step", "--stdin", head["host"]), "--", "python3", "-c", pi.REMOTE_PREP)
                         got = json.loads(await output(*prep_cmd, stdin=json.dumps(payload)))
-                        pi_env, env_file = PROFILES["pi"].get("env", {}), payload["env_file"]
+                        pi_env, ef = PROFILES["pi"].get("env", {}), payload["env_file"]
                         extra |= {"PI_CODING_AGENT_DIR": got["agent_dir"]}
                         extra["PI_CODING_AGENT_SESSION_DIR"] = got["sess_dir"]
+                        sdir = Path(got["sess_dir"]).parent / "steps" / head["step"]
+                        fifo, w_pid = str(sdir / "rpc"), str(sdir / "pid")
+                        argv += ["--append-system-prompt", str(sdir / "sys.md")] if lead else []
+                        head |= {"run": data["run"], "fifo": fifo} | ({"drive": drive_id} if drive_id else {})
+                        pi.write_atomic(stream, json.dumps(head) + "\n", mode=0o600)
+                        load = f". {shlex.quote(ef)}; rm -f {shlex.quote(ef)}; " if ef else ""
+                        setup = f"exec 2>{shlex.quote(str(sdir / 'pi.err'))}; " + (f"cd {at}; " if at else "") + load
+                        pre, post = hooks or ("", "")
+                        tidy = f"rm -rf {shlex.quote(str(sdir))}; "
+                        script = detach_script(setup=setup, pre=pre, post=post, tidy=tidy, fifo=fifo)
+                        argv = ["sh", "-c", script, w_pid, *argv]
+                    elif at:
+                        cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}exit "$rc"' if hooks else 'exec "$@"'
+                        argv = ["sh", "-c", f"cd {at}; {cmd}", "_", *argv]
                     all_env = PROFILES["session"]["env"] | pi_env | profile.get("env", {}) | extra
                     env = ["env", *(f"{k}={v}" for k, v in all_env.items())]
-                    load = f". {shlex.quote(env_file)}; rm -f {shlex.quote(env_file)}; " if env_file else ""
-                    if at:
-                        want = node == "work" or (role == "implement" and not fresh)
-                        hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if want else None
-                        no_push = '[ "$rc" = 0 ] && { [ "$ccu_b" ] && [ -z "$ccu_p" ] || [ "$ccu_f" ]; } && rc=1; '
-                        none = no_push * profile.get("pushes", False)
-                        cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}{none}exit "$rc"' if hooks else 'exec "$@"'
-                        argv = ["sh", "-c", f"cd {at}; {load}{cmd}", "_", *argv]
-                    elif load:
-                        argv = ["sh", "-c", f'{load}exec "$@"', "_", *argv]
                     guard_stopped(state, cur)
                     if owner and current is not None:
                         _sent()[data["about"]] = (data["run"], current)
-                    await detach_step(stream, head, [*env, *argv], lead + body)
+                    await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
+                    if is_pi:
+                        prompt = json.dumps({"type": "prompt", "message": body.decode("utf-8")}, ensure_ascii=False)
+                        init = f'{{"type":"get_state"}}\n{prompt}\n'.encode()
+                        try:
+                            await remote_fifo_write(head["host"], fifo, init)
+                        except BaseException:
+                            with suppress(RuntimeError, TimeoutError, OSError):
+                                await BOX_HOST.stop(cur, stream, head, state)
+                            step_gate.unlink(missing_ok=True)
+                            raise
             pid: int | None = read_pid(gate)
         else:
             roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
@@ -1676,6 +1717,11 @@ def exit_code(ev: Mapping[str, Any], saved: int | None = None) -> int | None:
     return 128 if ev.get("signal") or ev.get("oomKilled") else None
 
 
+async def remote_fifo_write(host: str, fifo: str, data: bytes) -> None:
+    cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", 'exec cat > "$1"', "_", fifo)
+    await output(*cmd, stdin=data)
+
+
 def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
     if inspect_stream(stream)[3] is not None:
         return
@@ -1927,11 +1973,12 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
         with suppress(Exception):
             if not any(w.get("name") == last.workspace for w in await box_workspaces()):
                 return None
-        if not (step := header(stream := Path(last.stream))[0].get("step")):
+        lost_head = header(stream := Path(last.stream))[0]
+        if not (step := lost_head.get("step")):
             return None
         step_pid, _ = read_step(stream, 0, 0)
         at: dict[str, Any] = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
-        at |= {"pid": step_pid} if step_pid else {}
+        at |= ({"pid": step_pid} if step_pid else {}) | ({"fifo": f} if (f := lost_head.get("fifo")) else {})
         try:
             st = await step_status(last.host, step, step_pid)
         except Exception:
@@ -1940,10 +1987,13 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
             return at | ({"pid": pid} if (pid := str(st.get("pid") or step_pid)) else {})
         if st.get("state") == "lost" and "sandbox" in str(st.get("error") or "").lower():
             return None
-        evs = (parse_json(line) for line in stream.read_bytes().splitlines())
-        sids = (e.get("session_id") or (e.get("id") if e.get("type") == "session" else None) for e in evs)
-        session = next((s for s in sids if isinstance(s, str) and s), None) or last.session
-        return {"host": last.host, "workspace": last.workspace, "step": None, "session": session}
+        session, tr = None, pi.Translator()
+        for e in pi.iter_ndjson(stream.read_bytes()):
+            tr.translate(e)
+            if isinstance(s := e.get("session_id") or tr.session, str) and s:
+                session = s
+                break
+        return {"host": last.host, "workspace": last.workspace, "step": None, "session": session or last.session}
     if not resume_pi or (prior := reduce.prior_pi(state, about)) is None:
         return None
     try:
@@ -1980,6 +2030,9 @@ class Host:
         if (pid := run.pid or read_pid(stream.with_suffix(".pid"))) is not None and await ours(pid, stream):
             with suppress(ProcessLookupError):
                 os.killpg(pid, signal.SIGTERM)
+
+    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+        return None
 
     async def release(
         self, stream: Path, head: Mapping[str, Any], state: State, *, run: Run | None = None
@@ -2026,6 +2079,13 @@ class BoxHost(Host):
         task = WATCHER.syncing[key] = asyncio.create_task(run_sync())
         task.add_done_callback(lambda t: WATCHER.syncing.pop(key, None) if WATCHER.syncing.get(key) is t else None)
         return await asyncio.shield(task)
+
+    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+        if not isinstance(fifo := head.get("fifo"), str):
+            return
+        cmd = (*remote("step", head["host"]), "--", "sh", "-c", SIGNAL_WRAPPER, "_", str(Path(fifo).with_name("pid")))
+        with suppress(RuntimeError, TimeoutError, OSError):
+            await asyncio.wait_for(output(*cmd), 30.0)
 
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await self.sync(run, stream, info)
@@ -2140,44 +2200,11 @@ class PiHost(Host):
             resp = await pi_rpc(out_file, "steer", message=text, pgid=pgid)
             return {"run": run_id, "status": "queued"} if resp.get("success") else {"run": run_id, "status": "refused", "reason": str(resp.get("error") or "pi steer failed")}
 
-    async def steer(self, state: State, data: Mapping[str, Any]) -> None:
-        if "text" in data and "seqs" not in data:
-            res = await self.steer_run(data, state=state)
-            if res.get("status") != "queued":
-                raise Refused(str(res.get("reason") or "steer refused"))
-            return
-        run = state.subjects.get(data.get("run", ""))
-        if not isinstance(run, Run) or not run.open or not run.stream or not reduce.can_steer(state, run):
-            return
-        drive_id = data.get("drive") if isinstance(data.get("drive"), str) and data.get("drive") else hosts.DRIVE.get()
-        stream, worker = Path(run.stream), run.role != "owner"
-        async with STEERING.setdefault(_steer_key(run.id, drive_id), asyncio.Lock()):
-            head, _, res, exited, _, _, _ = inspect_stream(stream)
-            if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run.id:
-                return
-            if drive_id and head.get("drive") and head["drive"] != drive_id:
-                return
-            is_res, out_file, pgid = self._target(stream, head)
-            if (worker and is_res) or not await ours(pgid, out_file):
-                return
-            sent = pi.acked_seqs(stream)
-            if not (unsent := [s for s in run.inbox[run.read :] if s not in sent]):
-                return
-            events = {ev["seq"]: ev for ev in load_events(state, unsent, drive=drive_id)}
-            now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
-            for s in unsent:
-                if (ev := events.get(s)) is None or any(inspect_stream(stream)[2:4]):
-                    break
-                st = await pi_state(out_file, pgid=pgid)
-                if not st or not (st.get("isStreaming") or st.get("isCompacting")):
-                    break
-                mode = "steer" if worker or s in run.wakes else "follow_up"
-                payload, rid = (
-                    json.dumps({"now": now, "events": [ev]}, default=sorted),
-                    f"ccu-s{s}-{uuid.uuid4().hex[:8]}",
-                )
-                if not (await pi_rpc(out_file, mode, id=rid, message=payload, pgid=pgid)).get("success"):
-                    break
+    async def settle(self, stream: Path, head: Mapping[str, Any]) -> None:
+        is_res, out_file, pgid = self._target(stream, head)
+        if not is_res and pgid is not None and await ours(pgid, out_file):
+            with suppress(ProcessLookupError, PermissionError):
+                os.kill(pgid, signal.SIGUSR1)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         if done := ended_from(run, info := inspect_stream(stream), stream):
@@ -2204,9 +2231,8 @@ class PiHost(Host):
                 return "run.alive", run.id, out | ({"progress": fresh[4]} if fresh[4] else {})
             if done := ended_from(run, fresh := inspect_stream(stream), stream):
                 return done
-            if not is_res and fresh[2] is not None and pgid is not None:
-                with suppress(ProcessLookupError, PermissionError):
-                    os.kill(pgid, signal.SIGUSR1)
+            if not is_res and fresh[2] is not None:
+                await self.settle(stream, head)
                 return "run.alive", run.id, {"progress": fresh[4]} if fresh[4] else {}
             if st is not None:
                 if not is_res:
@@ -2285,7 +2311,6 @@ async def appended(
     loop, tr, paid = asyncio.get_running_loop(), pi.Translator() if is_pi else codex.Translator(), {}
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
-    settle_gate = Path(spool.name).with_suffix(".pid") if is_pi and not resident else None
     result = at = exited = progress = None
     settled_sent, consumed, sent_consumed = False, set(), set(run.inbox[: run.read])
     if head:
@@ -2315,11 +2340,9 @@ async def appended(
                         break
                 case _ if pos > start:
                     progress = summary(event) or progress
-        if result and not exited and not settled_sent and settle_gate is not None:
+        if result and not exited and not settled_sent and is_pi and not resident:
             settled_sent = True
-            if (pgid := read_pid(settle_gate)) is not None and await ours(pgid, Path(spool.name)):
-                with suppress(ProcessLookupError, PermissionError):
-                    os.kill(pgid, signal.SIGUSR1)
+            await host_driver(h, target := stream or Path(spool.name)).settle(target, h)
         if not exited and resident and stream is not None:
             tail = pi.span_lines(stream)[1]
             if tail and tail[-1].get("type") == "ccu.exit":
@@ -2445,7 +2468,47 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("run.steer")
 async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
-    await PI_HOST.steer(state, effect.data)
+    if "text" in effect.data and "seqs" not in effect.data:
+        res = await PI_HOST.steer_run(effect.data, state=state)
+        if res.get("status") != "queued":
+            raise Refused(str(res.get("reason") or "steer refused"))
+        return None
+    run = state.subjects.get(effect.data.get("run", ""))
+    if not isinstance(run, Run) or not run.open or not run.stream or not reduce.can_steer(state, run):
+        return None
+    drive_id = d if isinstance(d := effect.data.get("drive"), str) and d else hosts.DRIVE.get()
+    stream, worker = Path(run.stream), run.role != "owner"
+    async with STEERING.setdefault(_steer_key(run.id, drive_id), asyncio.Lock()):
+        head, _, res, exited, _, _, _ = inspect_stream(stream)
+        if res is not None or exited is not None or head.get("driver") != pi.DRIVER or head.get("run") != run.id:
+            return None
+        if drive_id and head.get("drive") and head["drive"] != drive_id:
+            return None
+        if "step" in head:
+            if not isinstance(fifo := head.get("fifo"), str):
+                return None
+            out_file, pgid, box = stream, None, (head["host"], fifo)
+        else:
+            is_res, out_file, pgid = PI_HOST._target(stream, head)
+            if (worker and is_res) or not await ours(pgid, out_file):
+                return None
+            box = None
+        sent = pi.acked_seqs(stream)
+        if unsent := [s for s in run.inbox[run.read :] if s not in sent]:
+            events = {ev["seq"]: ev for ev in load_events(state, unsent, drive=drive_id)}
+            now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
+            for s in unsent:
+                if (ev := events.get(s)) is None or any(inspect_stream(stream)[2:4]):
+                    break
+                if box is None:
+                    st = await pi_state(out_file, pgid=pgid)
+                    if not st or not (st.get("isStreaming") or st.get("isCompacting")):
+                        break
+                mode = "steer" if worker or s in run.wakes else "follow_up"
+                payload = json.dumps({"now": now, "events": [ev]}, default=sorted)
+                rid = f"ccu-s{s}-{uuid.uuid4().hex[:8]}"
+                if not (await pi_rpc(out_file, mode, id=rid, message=payload, pgid=pgid, box=box)).get("success"):
+                    break
     return None
 
 
