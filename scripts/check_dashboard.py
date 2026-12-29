@@ -4674,9 +4674,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             arch_text = arch_svg.text_content() or ""
             for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
                 assert expected in arch_text, f"{label}: missing {expected!r} in arch map: {arch_text}"
-            chips = arch_host.locator(".smap-chip")
-            assert chips.count() >= 2, f"{label}: expected >=2 story chips"
-            chips.nth(1).click()
+            arch_host.locator(".smap-chip", has_text="Shadow read").click()
             assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
 
             # 2. Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
