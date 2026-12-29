@@ -6520,26 +6520,31 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
 
     monkeypatch.setitem(changes.REPOS, "org/repo", changes.Repo("org/repo", {"hear": ["C_HEAR"]}, tmp_path))
 
-    pending_frames: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    conns: list[asyncio.Queue[dict[str, Any]]] = []
     acked: list[str] = []
     drop_conn = asyncio.Event()
 
     async def slack_sock(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         try:
             if not await reader.readline():
                 return
             writer.write(b'{"ok":true}\n')
             await writer.drain()
+            conns.append(q)
 
             async def reader_loop() -> None:
                 while raw := await reader.readline():
                     acked.append(json.loads(raw)["ack"])
 
             async def writer_loop() -> None:
-                while True:
-                    fr = await pending_frames.get()
-                    writer.write((json.dumps(fr) + "\n").encode())
-                    await writer.drain()
+                try:
+                    while True:
+                        fr = await q.get()
+                        writer.write((json.dumps(fr) + "\n").encode())
+                        await writer.drain()
+                except (ConnectionError, asyncio.IncompleteReadError):
+                    pass
 
             rt, wt, dt = asyncio.create_task(reader_loop()), asyncio.create_task(writer_loop()), asyncio.create_task(drop_conn.wait())
             _, rest = await asyncio.wait({rt, wt, dt}, return_when=asyncio.FIRST_COMPLETED)
@@ -6617,8 +6622,9 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
             dr1.started()
             dr1.resume()
             dr1.daemons["ask-alpha"].submit("transport.start", intake.TRANSPORT, {})
+            await wait_for(lambda: len(conns) == 1)
             for fr in (f_person, f_foreign, f_chatter, f_dm, f_mention, f_hear, f_pick_closed, f_pick_ambig, f_pick_bad):
-                pending_frames.put_nowait(fr)
+                conns[-1].put_nowait(fr)
             await wait_for(lambda: len(replies) == 6 and len(reacts) == 3 and "f-pick-bad" in acked)
             assert "f-person" in acked and "f-foreign" in acked and "f-chatter" not in acked
             assert {r[0] for r in reacts} == {dm_link, mention_link, hear_link}
@@ -6647,17 +6653,17 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
         try:
             dr2.started()
             dr2.resume()
-            # Ensure shared transport connects on restart even if ask-alpha's outbox row wasn't left pending.
             if dr2.daemons["ask-alpha"].state.subjects.get(intake.TRANSPORT) is None:
                 dr2.daemons["ask-alpha"].submit("transport.start", intake.TRANSPORT, {})
+            await wait_for(lambda: len(conns) == 2)
             acked.clear()
             for fr in (f_dm, f_mention, f_pick_closed, f_pick_ambig, f_pick_bad):
-                pending_frames.put_nowait(fr)
+                conns[-1].put_nowait(fr)
             await wait_for(lambda: set(acked) >= {"f-dm-1", "f-mention-1", "f-pick-closed", "f-pick-ambig", "f-pick-bad"})
             await asyncio.sleep(0.05)
             assert len(reacts) == reacts_before and len(replies) == replies_before
-            pending_frames.put_nowait(f_pick_ok)
-            pending_frames.put_nowait(f_pick_mention)
+            conns[-1].put_nowait(f_pick_ok)
+            conns[-1].put_nowait(f_pick_mention)
             await wait_for(
                 lambda: any(a.words == "check billing latency" for a in dr2.daemons["ask-alpha"].state.of(Ask))
                 and any(a.words == "<@U0BOT01> start a new project for billing" for a in dr2.daemons["ask-beta"].state.of(Ask))
@@ -6687,9 +6693,10 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
         try:
             dr3.started()
             dr3.resume()
+            await wait_for(lambda: len(conns) == 3)
             acked.clear()
             for fr in (f_dm, f_pick_ok, f_dm_follow):
-                pending_frames.put_nowait(fr)
+                conns[-1].put_nowait(fr)
             await wait_for(lambda: any(a.words == "also check EU latency" for a in dr3.daemons["ask-alpha"].state.of(Ask)))
             assert len(replies) == replies_p2
             alpha_words = [a.words for a in dr3.daemons["ask-alpha"].state.of(Ask)]
