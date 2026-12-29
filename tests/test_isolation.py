@@ -4225,3 +4225,192 @@ async def test_joined_new_drive_intake_atomic_allocation_and_shared_cci_mailbox(
         await cci_srv.wait_closed()
         await slack_srv.wait_closed()
 
+
+@pytest.mark.anyio
+async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New drives created via real cli.serve()/_serve_drives + ccu lane get configured agent/budget settings before
+    scheduling (past fallback 3), persist them across reopen without lost/duplicated starts, and keep carried drive
+    overrides, per-drive spend, plan limits, repo caps, paused behavior and shared host limits."""
+    import contextlib
+    from click.testing import CliRunner
+
+    from cc_unichat import hosts
+
+    now_ts, legacy_path, db_path = time.time(), tmp_path / "legacy.db", tmp_path / "log.db"
+    legacy = Log(legacy_path)
+    st, _ = legacy.append(
+        State(), now_ts - 60, "budget.configured", BUDGET,
+        DEFAULT | {"ceilings": {"0": 80.0, "1": 40.0, "2": 20.0}, "drive": 25.0, "caps": 2, "zone": "UTC"},
+    )
+    st, _ = legacy.append(st, now_ts - 50, "lane.configured", "lane-a", {"channel": "C1"})
+    st, _ = legacy.append(st, now_ts - 49, "lane.asked", "lane-a", {"text": "Carried alpha"})
+    ask_a = f"ask-{st.seq}"
+    st, out = legacy.append(st, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
+    run_a = f"run-{st.seq}"
+    st, _ = legacy.append(
+        st, now_ts - 47, "run.started", run_a,
+        {"host": "local", "stream": str(tmp_path / "ra.jsonl"), "pid": 11},
+        done=next(i for i, e in out if e.kind == "run.start"),
+    )
+    st, out = legacy.append(st, now_ts - 46, "task", ask_a, {"brief": "alpha paid", "role": "builder", "needs": {"node": "work"}})
+    st, _ = legacy.append(
+        st, now_ts - 45, "run.ended", f"run-{st.seq}", {"outcome": "ok", "dollars": 4.0},
+        done=next(i for i, e in out if e.kind == "run.start"),
+    )
+    st, _ = legacy.append(st, now_ts - 30, "lane.configured", "lane-p", {"channel": "C3"})
+    st, _ = legacy.append(st, now_ts - 29, "lane.asked", "lane-p", {"text": "Carried paused"})
+    ask_p = f"ask-{st.seq}"
+    st, _ = legacy.append(st, now_ts - 28, "task", ask_p, {"brief": "paused work", "role": "builder"})
+    run_p = f"run-{st.seq}"
+    legacy.db.close()
+
+    store = log.DriveLog(db_path)
+    log.carry(Log(legacy_path, readonly=True), store, {"lane-a": ask_a, "lane-p": ask_p}, paused=[ask_p], at=now_ts)
+    sa = store.load(ask_a)
+    store.persist(
+        ask_a, sa,
+        sa.put(replace(sa[BUDGET], ceilings={"0": 60.0, "1": 35.0, "2": 18.0, ask_a: 15.0}, drive=22.0, caps=2, scoped=True)),
+        {},
+    )
+    store.db.close()
+
+    cfg_root = tmp_path / "xdg-cfg"
+    (cfg_root / "unichat").mkdir(parents=True)
+    (cfg_root / "unichat/config.toml").write_text('[budget]\nzone = "America/Los_Angeles"\nlong_run_hours = 6.5\n')
+    (tmp_path / "config.toml").write_text(
+        'owner = "U1"\n\n[budget]\ncaps = 5\njob_caps = 4\ndrive = 18.0\nceilings = { 0 = 90.0, 1 = 45.0, 2 = 24.0 }\n'
+    )
+
+    defs = {
+        "six": {"deliverable": "New", "limits": {"workers": 6}, "items": [{"id": f"w{i}", "worker": "builder", "brief": f"u{i}"} for i in range(1, 8)]},
+        "plan4": {"deliverable": "Plan", "limits": {"workers": 4}, "items": [{"id": f"p{i}", "worker": "builder", "brief": f"p{i}"} for i in range(1, 6)]},
+        "repo": {"deliverable": "Repo", "items": [{"id": "r1", "worker": "builder", "repo": "acme/cap-repo", "brief": "r1"}]},
+        "local": {"deliverable": "Loc", "items": [{"id": f"l{i}", "worker": "find", "brief": f"l{i}"} for i in range(1, 3)]},
+    }
+    paths = {n: tmp_path / f"{n}.json" for n in defs}
+    for n, body in defs.items():
+        paths[n].write_text(json.dumps(body))
+
+    starts, follows = list[tuple[str, str]](), list[tuple[str, str]]()
+
+    async def inert_start(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        starts.append((hosts.DRIVE.get(), rid := effect.data["run"]))
+        return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 42}
+
+    async def inert_follow(_id: str, effect: Effect, _state: State) -> None:
+        follows.append((hosts.DRIVE.get(), effect.data["run"]))
+        await asyncio.sleep(60)
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    async def wait_for(pred: Any, timeout: float = 5.0) -> None:
+        end = asyncio.get_running_loop().time() + timeout
+        while not pred():
+            assert asyncio.get_running_loop().time() < end
+            await asyncio.sleep(0.01)
+
+    for name in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop) | {"run.start": inert_start, "run.follow": inert_follow})
+    monkeypatch.setattr(cli.changes, "REPOS", {"acme/cap-repo": Repo("acme/cap-repo", {"caps": {"agents": 4}}, tmp_path)})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: noop)
+    monkeypatch.setattr(cli.cci, "follower", lambda *_: noop)
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+    monkeypatch.setitem(hosts.PROFILES["hosts"], "local", 2)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg_root))
+    monkeypatch.setenv("CCU_LOG_LOCK", str(tmp_path / "log.lock"))
+
+    async def run_entry() -> tuple[asyncio.Task[None], Drives]:
+        ready: asyncio.Future[Drives] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+            ready.set_result(d)
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        return task, await asyncio.wait_for(ready, 5.0)
+
+    async def run_cli(args: list[str]) -> Any:
+        return await asyncio.to_thread(CliRunner().invoke, cli.main, args)
+
+    t1, dr1 = await run_entry()
+    try:
+        sock = tmp_path / "ccu.sock"
+        assert dr1.daemons[ask_a].state[BUDGET].caps == 2 and dr1.daemons[ask_a].state[BUDGET].drive == 22.0
+        assert [e for e in dr1.store.events(ask_a) if e.kind == "budget.configured"] == []
+        assert all(rid != run_p for _, rid in starts)
+
+        r_cfg = await run_cli(["lane", "lane-new", "--brief", "Synthetic limits"])
+        assert r_cfg.exit_code == 0 and json.loads(r_cfg.output)["drive"] == "lane-new", r_cfg.output
+        b_new = dr1.daemons["lane-new"].state.subjects.get(BUDGET)
+        assert isinstance(b_new, spend.Budget) and b_new.scoped is True and spend.META not in dr1.daemons["lane-new"].state.subjects
+        assert (b_new.caps, b_new.job_caps, b_new.drive, b_new.long_run_hours, b_new.zone) == (5, 4, 18.0, 6.5, "America/Los_Angeles")
+        assert b_new.ceilings == {"0": 90.0, "1": 45.0, "2": 24.0} and b_new.repo_caps == {"acme/cap-repo": {"agents": 4}}
+
+        assert "worker limit 5" in (await run_cli(["drive", "check", "lane-new", str(paths["six"])])).output
+        assert "worker limit 4" in (await run_cli(["drive", "check", "lane-new", str(paths["plan4"])])).output
+        assert "worker limit 4" in (await run_cli(["drive", "check", "lane-new", str(paths["repo"])])).output
+
+        r_start = await run_cli(["drive", "start", "lane-new", str(paths["six"])])
+        assert r_start.exit_code == 0, r_start.output
+        new_ask = json.loads(r_start.output)["ask"]
+        await wait_for(lambda: sum(1 for d, _ in follows if d == "lane-new") == 5)
+        assert len([rid for d, rid in starts if d == "lane-new"]) == 5
+        assert len([r for r in dr1.daemons["lane-new"].state.live(Run) if r.held is not None]) == 2
+
+        sp_new = await _unix_rpc(sock, {"drive": "lane-new", "kind": "spend", "subject": ""})
+        sc_new = await _unix_rpc(sock, {"drive": "lane-new", "kind": "spend", "subject": new_ask})
+        sc_a = await _unix_rpc(sock, {"drive": ask_a, "kind": "spend", "subject": ask_a})
+        assert "meta" not in sp_new["ceilings"] and (sc_new["ceiling"], sc_new["dollars"]) == (18.0, 0.0)
+        assert (sc_a["ceiling"], sc_a["dollars"]) == (15.0, 4.0)
+
+        assert (await run_cli(["lane", "lane-local", "--brief", "Shared local"])).exit_code == 0
+        assert (await run_cli(["drive", "start", "lane-local", str(paths["local"])])).exit_code == 0
+        await wait_for(lambda: sum(1 for d, _ in follows if d == "lane-local") == 1)
+        assert len([rid for d, rid in starts if d == "lane-local"]) == 1
+        assert len([r for r in dr1.daemons["lane-local"].state.live(Run) if r.held is not None]) == 1
+        assert all(rid != run_p for _, rid in starts)
+    finally:
+        t1.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t1
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n\n[budget]\ncaps = 9\ndrive = 999.0\n')
+    follows.clear()
+    t2, dr2 = await run_entry()
+    try:
+        await wait_for(lambda: sum(1 for d, _ in follows if d == "lane-new") == 5)
+        b_re = dr2.daemons["lane-new"].state[BUDGET]
+        assert (b_re.caps, b_re.job_caps, b_re.drive, b_re.long_run_hours, b_re.zone, b_re.scoped) == (
+            5, 4, 18.0, 6.5, "America/Los_Angeles", True
+        )
+        assert b_re.repo_caps == {"acme/cap-repo": {"agents": 4}}
+        assert len([e for e in dr2.store.events("lane-new") if e.kind == "budget.configured"]) == 1
+        assert [e for e in dr2.store.events(ask_a) if e.kind == "budget.configured"] == []
+        assert dr2.daemons[ask_a].state[BUDGET].caps == 2 and dr2.daemons[ask_a].state[BUDGET].drive == 22.0
+        assert len([rid for d, rid in starts if d == "lane-new"]) == 5
+        assert len([r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None]) == 2
+
+        active_new = sorted(r.id for r in dr2.daemons["lane-new"].state.live(Run) if r.held is None)
+        dr2.daemons["lane-new"].submit("run.ended", active_new[0], {"outcome": "ok", "dollars": 5.0})
+        await wait_for(lambda: sum(1 for d, _ in starts if d == "lane-new") == 6)
+        assert len([r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None]) == 1
+
+        dr2.daemons["lane-new"].submit("run.ended", active_new[1], {"outcome": "ok", "dollars": 13.0})
+        await asyncio.sleep(0.05)
+        assert sum(1 for d, _ in starts if d == "lane-new") == 6
+        last_held = [r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None]
+        assert len(last_held) == 1 and last_held[0].wait == until(BUDGET)
+        assert all(rid != run_p for _, rid in starts)
+        assert [e.kind for e in dr2.store.events(ask_p) if e.kind in ("daemon.started", "budget.configured")] == []
+    finally:
+        t2.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t2
+

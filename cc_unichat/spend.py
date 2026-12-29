@@ -8,8 +8,8 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import changes, config, model, reduce
 from . import hosts as host
-from . import model, reduce
 from .changes import RED, Approval, Change, PastQueue, read, setting
 from .hosts import JOB, META, PROFILES, capped, local, seq
 from .meta import Defect
@@ -46,6 +46,16 @@ class Raise(Decision):
 
     def edges(self) -> set[tuple[str, str]]:
         return super().edges() | {("raise_day", self.day)}
+
+
+def config_data(raw: Mapping[str, Any] | None = None, *, scoped: bool = False) -> dict[str, Any]:
+    rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
+    cfg = config.merged(DEFAULT, mb) if isinstance(mb := config.machine().get("budget"), Mapping) else dict(DEFAULT)
+    if isinstance(rb := (raw or {}).get("budget"), Mapping):
+        cfg = config.merged(cfg, rb)
+    if rc:
+        cfg["repo_caps"] = config.merged(cur, rc) if isinstance(cur := cfg.get("repo_caps"), Mapping) else rc
+    return cfg | {"scoped": True} if scoped else cfg
 
 
 def budget(state: State) -> Budget:

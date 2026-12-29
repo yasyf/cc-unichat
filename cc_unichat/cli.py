@@ -260,7 +260,9 @@ async def _serve_drives(db_path: Path) -> None:
     mailbox = _fault_mailbox(raw)
     table = dict(EXECUTORS)
     store = DriveLog(db_path)
-    running = Drives(store, table, replay=replay_remembering_sent, fault_mailbox=mailbox)
+    running = Drives(
+        store, table, replay=replay_remembering_sent, fault_mailbox=mailbox, budget_config=spend.config_data(raw, scoped=True)
+    )
     dashboard = web.Web(running)
     try:
         table["subscribe"] = intake.subscriber(running, raw["owner"])
@@ -353,10 +355,8 @@ async def serve() -> None:
                 pre.cancel()
                 await asyncio.gather(pre, return_exceptions=True)
                 running.finish(state)
-                rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-                cfg = spend.DEFAULT | raw.get("budget", {}) | ({"repo_caps": rc} if rc else {})
                 running.started()
-                running.submit("budget.configured", spend.BUDGET, cfg)
+                running.submit("budget.configured", spend.BUDGET, spend.config_data(raw))
                 running.resume()
                 running.submit("transport.start", intake.TRANSPORT, {})
                 for drive in cci.drives():

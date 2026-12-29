@@ -689,8 +689,9 @@ class Daemon:
             self.timer = None
         if self._is_paused():
             return
-        at = next((d for d, id in clock.deadlines(self.state) if id not in self.publishing.values()), None)
-        self.timer = None if at is None else asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
+        if (at := next((d for d, id in clock.deadlines(self.state) if id not in self.publishing.values()), None)) is not None:
+            with suppress(RuntimeError):
+                self.timer = asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
 
     def drain(self) -> None:
         if self._is_paused():
@@ -1147,11 +1148,13 @@ class Drives:
         *,
         slots: PhysicalSlots | None = None,
         fault_mailbox: str | None = None,
+        budget_config: Mapping[str, Any] | None = None,
     ) -> None:
         self.store, self.executors, self.now, self._replay = store, executors, now, replay
         self.slots = slots or PhysicalSlots()
         if fault_mailbox is not None:
             store.fault_mailbox = fault_mailbox
+        self._budget_config = dict(budget_config) if budget_config is not None else None
         self.prep, self.daemons, self.watchers = dict[str, asyncio.Semaphore](), dict[str, Daemon](), list[Any]()
         self.tasks, self._unclaimed_busy = set[asyncio.Task[Any]](), set[str]()
         self.reader: Any = None
@@ -1446,11 +1449,15 @@ class Drives:
                 except Exception as error:
                     return {"refused": f"lane.configured {subject} cannot be applied: {type(error).__name__}: {error}"}
                 dm, created = self.open(target), True
+        fresh = created or dm.state.seq == 0
         out = dm.answer(request, local=True)
         if created and "refused" in out and dm.state.seq == 0:
             self.daemons.pop(target, None)
             return out
         if "refused" not in out:
+            if fresh and spend.BUDGET not in dm.state.subjects:
+                cfg = (self._budget_config | {"scoped": True}) if self._budget_config is not None else spend.config_data(scoped=True)
+                dm.submit("budget.configured", spend.BUDGET, cfg)
             self._boot_listeners(dm, created=created)
             return out | {"drive": target}
         return out
