@@ -303,6 +303,7 @@ class Run(Subject):
     context: int = 0
     inbox: tuple[int, ...] = ()
     read: int = 0
+    read_at: Mapping[str, float] = field(default_factory=dict)
     wakes: frozenset[int] = frozenset()
     warned: bool = False
     released: bool | None = None

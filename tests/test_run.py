@@ -4829,10 +4829,40 @@ async def test_start_fails_immediately_when_required_keys_are_missing_without_ex
     effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
     kind, _, data = await run.start("6.0", effect, story.state)
     assert (kind, data["outcome"]) == ("run.ended", "unstarted")
-    assert "m-1 missing required keys: github, github_app" in data["result"]
+    assert "m-1 missing required keys: github" in data["result"]
+    assert "github_app" not in data["result"]
     assert secret not in data["result"] and "secret-2" not in data["result"]
     assert "grant-token-1" not in data["result"]
     assert "destroy w-1" in (fakes / "cc-remote").read_text()
+
+
+async def test_start_ignores_optional_github_app_but_refuses_missing_anthropic(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    grant_cfg = (run.HOME / "config.toml").read_text()
+    plain_cfg = "\n".join(grant_cfg.splitlines()[:3]) + "\n"
+    for cfg_idx, cfg in enumerate((grant_cfg, plain_cfg)):
+        (run.HOME / "config.toml").write_text(cfg)
+        monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": "sec-app"}}))
+        story = routed()
+        story("task", "ask-1", brief="build it")
+        eff = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+        kind, _, _ = await run.start(f"6.{cfg_idx * 3}", eff, story.state)
+        assert kind == "run.started"
+
+        for case_idx, missing in enumerate(
+            ({"anthropic": "sec-ant"}, {"anthropic": "sec-ant", "github_app": "sec-app"})
+        ):
+            monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": missing}))
+            st = routed()
+            st("task", "ask-1", brief="need model key")
+            ef = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+            k, _, d = await run.start(f"6.{cfg_idx * 3 + case_idx + 1}", ef, st.state)
+            assert (k, d["outcome"]) == ("run.ended", "unstarted")
+            assert "m-1 missing required keys: anthropic" in d["result"]
+            assert "github_app" not in d["result"]
+            assert all(v not in d["result"] for v in missing.values())
 
 
 async def test_start_fails_and_destroys_workspace_when_grant_signing_fails(

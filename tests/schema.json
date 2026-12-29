@@ -1396,6 +1396,10 @@
       "default": true,
       "type": "int"
     },
+    "read_at": {
+      "default": true,
+      "type": "Mapping[str, float]"
+    },
     "released": {
       "default": true,
       "type": "bool | None"

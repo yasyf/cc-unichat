@@ -682,19 +682,19 @@ async def keyed(machine: str, run_id: str, repo_name: str | None = None, *, only
     scoped = ["--only", ",".join(only)] if only else []
     if url is None and signer is None:
         # TODO: delete when the live config carries a credential grant
-        if missing := parse_json(await output(*remote("keys", "push", *scoped, machine))).get("missing"):
-            raise RuntimeError(f"{machine} missing required keys: {', '.join(sorted(missing))}")
-        return
-    valid_signer = isinstance(signer, list) and bool(signer) and all(isinstance(a, str) and a for a in signer)
-    if not (isinstance(url, str) and url.strip() and valid_signer):
-        raise RuntimeError("remote credential_url and credential_grant must both be configured")
-    repo_args = ["--repo", r] if (r := repo_name or PROFILES["hosts"].get("box_repo")) else []
-    argv = [*signer, "--run", run_id, "--box", machine, *repo_args, "--ttl", STEP_TTL]
-    if not (grant := (await output(*argv, err_only=True)).decode().strip()):
-        raise RuntimeError(f"credential grant command returned empty output for {machine}")
-    push = remote("keys", "push", *scoped, "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
-    if missing := parse_json(await output(*push, stdin=f"{grant}\n")).get("missing"):
-        raise RuntimeError(f"{machine} missing required keys: {', '.join(sorted(missing))}")
+        raw = await output(*remote("keys", "push", *scoped, machine))
+    else:
+        valid_signer = isinstance(signer, list) and bool(signer) and all(isinstance(a, str) and a for a in signer)
+        if not (isinstance(url, str) and url.strip() and valid_signer):
+            raise RuntimeError("remote credential_url and credential_grant must both be configured")
+        repo_args = ["--repo", r] if (r := repo_name or PROFILES["hosts"].get("box_repo")) else []
+        argv = [*signer, "--run", run_id, "--box", machine, *repo_args, "--ttl", STEP_TTL]
+        if not (grant := (await output(*argv, err_only=True)).decode().strip()):
+            raise RuntimeError(f"credential grant command returned empty output for {machine}")
+        push = remote("keys", "push", *scoped, "--credential-url", url.strip(), "--credential-grant-file", "-", machine)
+        raw = await output(*push, stdin=f"{grant}\n")
+    if missing := sorted(set(parse_json(raw).get("missing") or ()) - {"github_app"}):
+        raise RuntimeError(f"{machine} missing required keys: {', '.join(missing)}")
 
 
 Read = dict[str, tuple[int, list[str], int | None]]

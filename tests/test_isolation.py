@@ -2472,16 +2472,31 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(rb.read(1), 0.05)
 
-            # Other reader (lane coordinator) consuming seq1 does NOT claim delivery for run_a; exact run_a consumption updates SSE.
+            # Other reader (lane coordinator) consuming seq1 does NOT claim delivery for run_a; delayed run_a consumption records actual consumption time.
             coord_a = da.state["lane-a"].run
             assert coord_a and coord_a != run_a and seq1 in da.state[coord_a].inbox
+            ans1_at = da.state[dec_id].answered_at
+            clock[0] += 37.0
             da.submit("run.alive", coord_a, {"consumed": [seq1]})
             assert seq1 in da.state[coord_a].inbox[: da.state[coord_a].read] and web.delivered_at(da.state, da.state[dec_id]) is None
+            clock[0] += 5.0
+            del1_at = clock[0]
             da.submit("run.alive", run_a, {"consumed": [seq1]})
-            assert seq1 in da.state[run_a].inbox[: da.state[run_a].read] and web.delivered_at(da.state, da.state[dec_id]) is not None
+            assert seq1 in da.state[run_a].inbox[: da.state[run_a].read]
+            assert web.delivered_at(da.state, da.state[dec_id]) == del1_at and del1_at > ans1_at
+            clock[0] += 10.0
+            da.submit("run.alive", run_a, {"consumed": [seq1]})
+            assert web.delivered_at(da.state, da.state[dec_id]) == del1_at
             ch.flush()
             delta_del = await next_sse(ra, bufa)
-            assert delta_del["view"]["decisions"][dec_id]["delivered_at"] is not None
+            assert delta_del["view"]["decisions"][dec_id]["delivered_at"] == del1_at
+            code_dd, body_dd = await http_get(port, "/api/drives/drive-a")
+            assert code_dd == 200
+            past_row = next(p for p in json.loads(body_dd)["past_decisions"] if p["id"] == dec_id)
+            assert past_row["delivered_at"] == del1_at
+            # Legacy pre-read_at snapshot fallback still preserves positive delivered_at gated on confirmed consumption.
+            legacy_st = da.state.put(replace(da.state[run_a], read_at={}))
+            assert web.delivered_at(legacy_st, legacy_st[dec_id]) == ans1_at
 
             # Receipt-bound Undo via existing /act with answer_seq (wrong seq -> 409, matching seq -> 200 & scoped stream update).
             assert (await http_post_full(port, "/act", {"drive": "drive-a", "action": f"undo:{dec_id}", "answer_seq": seq1 + 99}, shell_token))[0] == 409
@@ -2524,7 +2539,13 @@ async def test_joined_answers_option_identity_nested_ask_shell_token_undo_and_sc
             da.state = st.load("drive-a")
             da.submit("decision.answered", ov_app, {"answer": "Hold", "head": h_ov, "source": "web"})
             ov_seq = da.state[ov_app].answer_seq
+            ov_ans_at = da.state[ov_app].answered_at
             assert da.state[coord_a].inbox.count(ov_seq) == 1 and ov_seq not in da.state["lane-a"].pending
+            assert web.delivered_at(da.state, da.state[ov_app]) is None
+            clock[0] += 23.0
+            ov_del_at = clock[0]
+            da.submit("inbox.read", coord_a, {"read": len(da.state[coord_a].inbox)})
+            assert web.delivered_at(da.state, da.state[ov_app]) == ov_del_at and ov_del_at > ov_ans_at
         finally:
             wa.close()
             wb.close()

@@ -242,6 +242,9 @@ def _origin(state: State, d: Decision) -> Run | None:
 def delivered_at(state: State, d: Decision) -> float | None:
     if (o := _origin(state, d)) is None or d.answer_seq not in o.inbox[: o.read]:
         return None
+    if isinstance(at := o.read_at.get(str(d.answer_seq)), int | float) and at > 0:
+        return float(at)
+    # Legacy fallback for pre-read_at runs: answer time gated on confirmed consumption.
     return d.answered_at if d.answered_at and d.answered_at > 0 else 1.0
 
 

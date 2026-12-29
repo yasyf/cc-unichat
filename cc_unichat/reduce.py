@@ -707,6 +707,13 @@ def advance_read(run: Run, consumed: Collection[int]) -> int:
     return read
 
 
+def mark_read(run: Run, new_read: int, at: float) -> Run:
+    if new_read <= run.read:
+        return run
+    times = dict(run.read_at) | {str(s): at for s in run.inbox[run.read : new_read] if str(s) not in run.read_at}
+    return replace(run, read=new_read, read_at=times)
+
+
 def mail_origin(state: State, d: Decision, event: Event, *, wake_owner: bool = True) -> tuple[State, Run | None]:
     if not d.run or lane_stopped(state, d.lane):
         return state, None
@@ -983,7 +990,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     outcome = "held" if holding else outcome
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     if consumed := data.get("consumed"):
-        run = replace(run, read=advance_read(run, consumed))
+        run = mark_read(run, advance_read(run, consumed), event.at)
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session") or run.session, result=text)
     run = replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head"))
@@ -1212,7 +1219,7 @@ def alive(state: State, event: Event) -> Result:
     run = replace(run, wait=lease, progress=step, stepped=stepped, pid=data.get("pid", run.pid))
     run = replace(run, lapses=0, context=data.get("context", run.context))
     if consumed := data.get("consumed"):
-        run = replace(run, read=advance_read(run, consumed))
+        run = mark_read(run, advance_read(run, consumed), event.at)
     effects = [follow(run, data["offset"])] if "offset" in data else []
     hours = getattr(state.subjects.get("budget"), "long_run_hours", None)
     over = hours and hours > 0 and not run.warned and run.started is not None
@@ -1531,12 +1538,11 @@ RULES["task.stopped"] = expected_run_refusal
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
         return state, []
-    if (expected := event.data.get("expected_run")) is not None:
-        if (cur := current_task_run(state.subjects, task)) is None or cur.id != expected:
-            return state, []
-        runs = [cur]
-    else:
-        runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    runs = (
+        [state[expected]]
+        if (expected := event.data.get("expected_run")) is not None
+        else [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    )
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     state = state.put(replace(task, wait=None, outcome="stopped", why=event.data["why"]), *stopped)
@@ -1592,9 +1598,8 @@ RULES["task.answered"] = answer_rule
 def answer_task(state: State, event: Event) -> Result:
     task = state[event.subject]
     if (expected := event.data.get("expected_run")) is not None:
-        if (cur := current_task_run(state.subjects, task)) is None or cur.id != expected or not reads_mail(cur, task):
-            return state, []
-        return state.put(replace(cur, inbox=(*cur.inbox, event.seq))), []
+        run = state[expected]
+        return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
     if task.role != "parent":
         run = next(r for r in state.live(Run) if r.about == task.id and reads_mail(r, task))
         return state.put(replace(run, inbox=(*run.inbox, event.seq))), []
@@ -1640,7 +1645,7 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
 
 
 RULES["tell"] = tell_refusal
-HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(r := s[e.subject], read=max(r.read, e.data["read"]))), [])
+HANDLERS["inbox.read"] = lambda s, e: (s.put(mark_read(r := s[e.subject], max(r.read, e.data["read"]), e.at)), [])
 
 
 def operator_bound_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
