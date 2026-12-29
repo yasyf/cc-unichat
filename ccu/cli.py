@@ -458,15 +458,13 @@ async def serve() -> None:
                         await aio.gather(serving, return_exceptions=True)
         finally:
             try:
-                tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
-                for task in tasks:
-                    task.cancel()
-                await aio.gather(*tasks, return_exceptions=True)
-                for d in running.daemons.values():
-                    if d.timer is not None:
-                        d.timer.cancel()
-                await dashboard.close()
-                await _lazy("WATCHER").close()
+                try:
+                    await dashboard.close()
+                finally:
+                    try:
+                        await running.close()
+                    finally:
+                        await _lazy("WATCHER").close()
             finally:
                 store.on_commit = None
                 try:
@@ -1098,13 +1096,10 @@ async def shown(scenario: Scenario, home: Path, port: int) -> None:
         click.echo(f"dashboard: {' '.join(await dashboard.listen(port))}")
         await aio.Event().wait()
     finally:
-        for d in running.daemons.values():
-            if d.timer is not None:
-                d.timer.cancel()
-        tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await aio.gather(*tasks, return_exceptions=True)
-        await dashboard.close()
-        store.db.close()
+        try:
+            try:
+                await dashboard.close()
+            finally:
+                await running.close()
+        finally:
+            store.db.close()
