@@ -165,10 +165,20 @@ export function DashboardApp() {
 if (typeof document !== "undefined") {
   const mountNode = document.getElementById("root");
   if (mountNode) {
-    const bootMs = startBoardBoot();
-    if (typeof window !== "undefined") window.__ccuPerf = { bootMs, appStartMs: APP_START_MS, mountEndMs: 0 };
-    const root = createRoot(mountNode);
-    flushSync(() => { root.render(<DashboardApp />); });
-    if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
+    const boot = startBoardBoot();
+    if (typeof window !== "undefined") window.__ccuPerf = { bootMs: boot?.t0 ?? null, appStartMs: APP_START_MS, mountEndMs: 0 };
+    const mount = () => {
+      const root = createRoot(mountNode);
+      flushSync(() => { root.render(<DashboardApp />); });
+      if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
+    };
+    if (boot) {
+      let done = false;
+      const go = () => { if (!done) { done = true; mount(); } };
+      const timer = setTimeout(go, 120);
+      void boot.readyP.finally(() => { clearTimeout(timer); go(); });
+    } else {
+      mount();
+    }
   }
 }

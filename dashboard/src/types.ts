@@ -37,10 +37,11 @@ export interface DriveHeaderProps {
   onRefresh: () => void;
 }
 
-const DATE_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const USD_FMT = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+let dateFmt: Intl.DateTimeFormat | null = null;
+let usdFmt: Intl.NumberFormat | null = null;
 
-export const formatUsd = (usd: number): string => USD_FMT.format(usd);
+export const formatUsd = (usd: number): string =>
+  (usdFmt ??= new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 })).format(usd);
 
 export function joinDistinct(values: readonly unknown[]): string {
   const seen = new Set<string>();
@@ -66,7 +67,10 @@ export function isPositiveSec(v: unknown): v is number {
 export function formatTimestampSec(v: unknown): { label: string; iso: string } | null {
   if (!isPositiveSec(v)) return null;
   const d = new Date(v * 1000);
-  return Number.isNaN(d.getTime()) ? null : { label: DATE_FMT.format(d), iso: d.toISOString() };
+  return Number.isNaN(d.getTime()) ? null : {
+    label: (dateFmt ??= new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })).format(d),
+    iso: d.toISOString(),
+  };
 }
 
 export function readCcuToken(): string {

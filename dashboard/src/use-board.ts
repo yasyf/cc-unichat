@@ -59,11 +59,13 @@ interface InternalRefs {
   approvalSeq: number;
   approvalRoute: { drive: string; lane: string; id: string } | null;
   boot: BootState | null;
+  booted: { driveId: string; pos: number | null } | null;
 }
 
 type BootFetch = { status: number; ok: boolean; data: Record<string, unknown> | null } | null;
 interface BootState {
   hash: string; t0: number; driveId: string | null;
+  drives: BootFetch; detail: BootFetch;
   drivesP: Promise<BootFetch> | null; detailP: Promise<BootFetch> | null;
   pageUrl: string | null; pageP: Promise<BootFetch> | null;
 }
@@ -190,26 +192,33 @@ async function postJson(url: string, body: unknown): Promise<{ status: number; o
   }
 }
 
-export function startBoardBoot(): number | null {
+export function startBoardBoot(): { t0: number; readyP: Promise<void> } | null {
   if (typeof location === "undefined" || typeof fetch !== "function") return null;
   const hash = location.hash || "", route = parseRoute(hash);
   if (route.kind !== "drive") return null;
   const t0 = typeof performance !== "undefined" ? performance.now() : 0;
-  const boot: BootState = { hash, t0, driveId: null, drivesP: null, detailP: null, pageUrl: null, pageP: null };
+  const boot: BootState = { hash, t0, driveId: null, drives: null, detail: null, drivesP: null, detailP: null, pageUrl: null, pageP: null };
   boot.drivesP = fetchJson<Record<string, unknown>>("/api/drives").then((res) => {
+    boot.drives = res;
     const raw = res.ok && isRecord(res.data) && Array.isArray(res.data.drives) ? (res.data.drives as DriveSummaryItem[]) : null;
     const list = raw ? raw.filter((d) => Boolean(d && typeof d.id === "string" && d.id)) : [];
     const id = route.driveId && list.some((d) => d.id === route.driveId) ? route.driveId : pickDefaultDriveId(list);
     if (id) {
       boot.driveId = id;
       boot.detailP = fetchJson<Record<string, unknown>>(`/api/drives/${encodeURIComponent(id)}`, { headers: { "X-CCU-Defer": "history" } }).then((det) => {
+        boot.detail = det;
         const decs = det.ok && isRecord(det.data) && Array.isArray(det.data.decisions) ? (det.data.decisions as Decision[]) : [];
         const target = decs.find((d) => d.id === pickOldestKnownDecisionId(decs)) ?? null;
         if (target && isValidPageContentUrl(target.page_content_url) && !pageContentCache.has(target.page_content_url)) {
           const url = target.page_content_url;
           boot.pageUrl = url;
           boot.pageP = fetch(url, { cache: "force-cache", credentials: "same-origin", headers: { Accept: "application/json" } })
-            .then(async (r) => { let d: Record<string, unknown> | null = null; try { const j = await r.json(); if (isRecord(j)) d = j; } catch {} return { status: r.status, ok: r.ok, data: d }; }, () => null);
+            .then(async (r) => {
+              let d: Record<string, unknown> | null = null;
+              try { const j = await r.json(); if (isRecord(j)) d = j; } catch {}
+              if (r.ok && d) cachePageData(url, d);
+              return { status: r.status, ok: r.ok, data: d };
+            }, () => null);
         }
         return det;
       }, () => null);
@@ -217,7 +226,8 @@ export function startBoardBoot(): number | null {
     return res;
   }, () => null);
   pendingBoot = boot;
-  return t0;
+  const readyP = boot.drivesP.then(() => boot.detailP).then(() => boot.pageP).then(() => undefined);
+  return { t0, readyP };
 }
 
 export function useBoard() {
@@ -225,20 +235,58 @@ export function useBoard() {
   const rtRef = React.useRef<InternalRefs | null>(null);
   if (!stateRef.current || !rtRef.current) {
     const hash = typeof location !== "undefined" ? location.hash || "" : "";
+    const route = parseRoute(hash);
     const rawBoot = pendingBoot;
     pendingBoot = null;
-    stateRef.current = {
-      route: parseRoute(hash), drives: [], drivesLoading: true, drivesError: null,
+    const boot = rawBoot && rawBoot.hash === hash && route.kind === "drive" ? rawBoot : null;
+
+    let initState: BoardState = {
+      route, drives: [], drivesLoading: true, drivesError: null,
       selectedDriveId: null, driveData: null, driveLoading: false, driveError: null,
       selectedDecisionId: null, retainedAnswer: null, inFlight: null, pendingRetry: null, notice: null,
       approval: null, linkedPage: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
     };
+    let initRowOrder: string[] = [];
+    let initBoot: BootState | null = boot;
+    let initBooted: { driveId: string; pos: number | null } | null = null;
+
+    if (boot?.drives?.ok && isRecord(boot.drives.data) && Array.isArray(boot.drives.data.drives) && boot.detail?.ok && isRecord(boot.detail.data) && boot.driveId) {
+      const list = (boot.drives.data.drives as DriveSummaryItem[]).filter((d) => Boolean(d && typeof d.id === "string" && d.id));
+      const d = boot.detail.data, driveId = boot.driveId;
+      const ordered = Array.isArray(d.decisions) ? (d.decisions as Decision[]).slice() : [];
+      const past = Array.isArray(d.past_decisions) ? normalizePastDecisions(d.past_decisions) : [];
+      const nextDrives = list.map((x) => x.id !== driveId ? x : {
+        ...x, waiting: ordered.length,
+        ...(typeof d.name === "string" && d.name ? { name: d.name } : {}),
+        ...(typeof d.state === "string" ? { state: d.state } : {}),
+        ...(typeof d.active === "boolean" ? { active: d.active } : {}),
+      });
+      const nextId = ordered.length > 0 ? pickOldestKnownDecisionId(ordered) : null;
+      const recent = nextId ? null : pickRecentUndoablePast(past);
+      const retained: RetainedAnswer | null = !nextId && recent && isPositiveInt(recent.answer_seq) ? {
+        drive: driveId, id: recent.id, decision: { id: recent.id, title: recent.title },
+        title: recent.title, label: recent.answer, option_id: null, answer_seq: recent.answer_seq,
+        undo_until: recent.undo_until, delivered_at: recent.delivered_at ?? null,
+      } : null;
+      initRowOrder = ordered.map((x) => x.id);
+      initState = {
+        ...initState, route: { kind: "drive", driveId }, drives: nextDrives, drivesLoading: false,
+        selectedDriveId: driveId,
+        driveData: { ...(d as unknown as BoardDriveData), id: nonEmptyText(d.id) || driveId, decisions: ordered, past_decisions: past },
+        selectedDecisionId: nextId ?? retained?.id ?? null, retainedAnswer: retained,
+      };
+      const pos = typeof d.position === "number" && Number.isInteger(d.position) && d.position >= 0 ? d.position : null;
+      initBooted = { driveId, pos };
+      initBoot = boot.pageP && boot.pageUrl && !pageContentCache.has(boot.pageUrl) ? { ...boot, drivesP: null, detailP: null } : null;
+    }
+
+    stateRef.current = initState;
     rtRef.current = {
-      mounted: true, rowOrder: [], drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
+      mounted: true, rowOrder: initRowOrder, drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
       pageFetchSeq: 0, pageAbort: null, resolvedPages: new Map(), linkedPageSeq: 0, linkedPageAbort: null,
       stream: null, streamDriveId: null, streamSawSnapshot: false,
       streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0, approvalRoute: null,
-      boot: rawBoot && rawBoot.hash === hash ? rawBoot : null,
+      boot: initBoot, booted: initBooted,
     };
   }
   const [snap, setSnap] = React.useState<BoardState>(() => stateRef.current!);
@@ -799,6 +847,13 @@ export function useBoard() {
 
     return {
       applyRoute, closeStream, cancelPageFetch, cancelLinkedPage,
+      finishBoot: (driveId: string, pos: number | null) => {
+        if (typeof location !== "undefined" && typeof history !== "undefined" && DRIVE_HASH_RE.test(location.hash) && safeDecode(DRIVE_HASH_RE.exec(location.hash)![1]) !== driveId) {
+          history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
+        }
+        connectStream(driveId, pos);
+        void ensurePageContent(getRetained()?.decision ?? getSelected());
+      },
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval, openLinkedPage,
         retryLinkedPage: () => { if (s.route.kind === "page") void loadLinkedPage(s.route.drive, s.route.pageId); },
@@ -830,7 +885,13 @@ export function useBoard() {
   React.useEffect(() => {
     const rt = rtRef.current!;
     rt.mounted = true;
-    ctrl.applyRoute();
+    if (rt.booted) {
+      const { driveId, pos } = rt.booted;
+      rt.booted = null;
+      ctrl.finishBoot(driveId, pos);
+    } else {
+      ctrl.applyRoute();
+    }
     if (typeof window === "undefined") return;
     window.addEventListener("hashchange", ctrl.applyRoute);
     window.addEventListener("pagehide", ctrl.closeStream);
