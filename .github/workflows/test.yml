@@ -18,37 +18,6 @@ jobs:
         # Exit 1 lists each match; exit 2 means the check could not run. Either fails the job.
         run: python3 .github/denylist.py
 
-  first-open-proof:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v8.2.0
-        with:
-          python-version: "3.14"
-          cache-dependency-glob: uv.lock
-
-      - name: Sync (dev) and install Playwright (setup only, no runtime downloads)
-        run: |
-          uv sync --extra dev
-          uv pip install --python .venv/bin/python playwright
-
-      - name: Run real-dashboard phone/desktop functional proof and captures
-        run: .venv/bin/python scripts/prove_first_open.py --mode proof --out first-open-artifacts
-
-      - name: Run separate cold/warm first-open measurement coverage
-        run: .venv/bin/python scripts/prove_first_open.py --mode measure --out first-open-artifacts
-
-      - name: Publish first-open phone/desktop captures and timings artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: first-open-receipts-artifacts
-          path: first-open-artifacts/
-          if-no-files-found: error
-
   test:
     runs-on: ubuntu-latest
     strategy:

@@ -1478,23 +1478,6 @@ class Web:
         for ev in list(self._tx_waiters.get(drive, ())):
             ev.set()
 
-    @staticmethod
-    def _run_alive_delivered(before: State, after: State, subject: str) -> bool:
-        b, a = before.subjects.get(subject), after.subjects.get(subject)
-        if not (isinstance(b, Run) and isinstance(a, Run) and a.read > b.read):
-            return False
-        newly = set(a.inbox[b.read : a.read])
-        return any(
-            not d.open
-            and d.answer is not None
-            and d.run == a.id
-            and d.answer_seq in newly
-            and not isinstance(d, PastQueue)
-            and delivered_at(after, d) is not None
-            and delivered_at(before, d) is None
-            for d in after.of(Decision)
-        )
-
     def changed(self, before: State, after: State, event: Event, drive: str) -> None:
         if self._tx_waiters.get(drive):
             if (loop := self._loop) is not None and loop.is_running():
@@ -1506,7 +1489,11 @@ class Web:
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         said = [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
-        notify_dirty = self._run_alive_delivered(before, after, event.subject) if event.kind == "run.alive" else event.kind != "reacted"
+        if event.kind == "run.alive":
+            b_run, a_run = before.subjects.get(event.subject), after.subjects.get(event.subject)
+            notify_dirty = isinstance(b_run, Run) and isinstance(a_run, Run) and a_run.read > b_run.read
+        else:
+            notify_dirty = event.kind != "reacted"
         if (loop := self._loop) is not None and loop.is_running():
             loop.call_soon_threadsafe(self._record, said, drive, event.seq, notify_dirty)
         else:

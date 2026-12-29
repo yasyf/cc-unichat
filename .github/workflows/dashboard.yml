@@ -5,6 +5,10 @@ on:
     paths:
       - "dashboard/**"
       - "cc_unichat/dashboard/**"
+      - "cc_unichat/web.py"
+      - "cc_unichat/log.py"
+      - "cc_unichat/reduce.py"
+      - "cc_unichat/picture.py"
       - "scripts/check_dashboard.py"
       - ".github/workflows/dashboard.yml"
 
@@ -52,8 +56,13 @@ jobs:
               assert (pkg / name).read_bytes() == src.read_bytes(), f"packaged dashboard drift in cc_unichat/dashboard/{name}; rebuild with bun run build"
           '
 
-      - name: Phone and desktop browser check and timings against invented fixtures
-        run: uv run --no-project --with playwright python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing
+      - name: Sync Python dev environment with pinned Playwright
+        run: |
+          uv sync --extra dev
+          uv pip install --python .venv/bin/python playwright==1.66.1
+
+      - name: Phone and desktop browser check, real scoped handler proof, and timings
+        run: .venv/bin/python scripts/check_dashboard.py --screenshots-dir dashboard-screenshots --timing --scoped-proof
 
       - name: Upload screenshots for the visual review
         if: always()
@@ -61,4 +70,4 @@ jobs:
         with:
           name: dashboard-screenshots
           path: dashboard-screenshots/
-          if-no-files-found: ignore
+          if-no-files-found: error

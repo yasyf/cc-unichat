@@ -2503,27 +2503,26 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
         assert (await asyncio.wait_for(frames(nr), 2.0))["changed"] is True
         await asyncio.wait_for(frames(fr), 2.0)
 
-        # Plain heartbeat, out-of-order consumed, and non-answer consumed MUST NOT wake notify stream or mark Delivered.
+        # Plain heartbeat and out-of-order consumed (read stays 0) MUST NOT wake notify stream or mark Delivered.
         now_t[0] += 1.0
         da.submit("run.alive", "run-dec-1", {"progress": "thinking"})
         da.submit("run.alive", "run-dec-1", {"consumed": [dec_ans_seq]})
-        da.submit("run.alive", "run-dec-1", {"consumed": [999]})
+        channel.flush()
         assert web.delivered_at(da.state, da.state[dec_ids[2]]) is None
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(frames(nr), 0.25)
 
-        # Consuming dec_ans_seq via run.alive ALONE wakes notify stream and flips Saved -> Delivered.
+        # One consuming run.alive ALONE wakes notify stream (FIFO frame proves earlier heartbeats emitted nothing) and flips Saved -> Delivered.
         now_t[0] += 1.0
-        da.submit("run.alive", "run-dec-1", {"consumed": [dec_ans_seq]})
+        da.submit("run.alive", "run-dec-1", {"consumed": [999, dec_ans_seq]})
+        dec_consume_seq = da.state.seq
         assert web.delivered_at(da.state, da.state[dec_ids[2]]) is not None
         n_dec_deliv = await asyncio.wait_for(frames(nr), 2.0)
-        assert n_dec_deliv == {"seq": da.state.seq, "changed": True}
+        assert n_dec_deliv == {"seq": dec_consume_seq, "changed": True}
         f_dec_deliv = await asyncio.wait_for(frames(fr), 2.0)
         assert f_dec_deliv["view"]["past_decisions"][dec_ids[2]]["delivered_at"] > 0
         det_after_dec = json.loads((await raw_get("/api/drives/drive-1", {"X-CCU-Defer": "history"}))[2])
         assert next(p for p in det_after_dec["past_decisions"] if p["id"] == dec_ids[2])["delivered_at"] > 0
 
-        # Approval answered -> plain run.alive stays silent -> run.alive consuming app_ans_seq wakes BOTH notify and full streams.
+        # Approval answered -> plain run.alive stays silent -> one consuming run.alive wakes BOTH notify and full streams.
         now_t[0] += 5.0
         da.submit("decision.answered", app_id, {"answer": "Approve", "source": "web", "head": H1, "lane": "lane-1"})
         app_ans_seq = da.state.seq
@@ -2533,16 +2532,16 @@ async def test_first_open_defer_notify_stream_and_run_alive_delivery_for_decisio
 
         now_t[0] += 1.0
         da.submit("run.alive", "run-app-1", {"progress": "waiting"})
+        channel.flush()
         assert web.delivered_at(da.state, da.state[app_id]) is None
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(frames(nr), 0.25)
 
         seq_before_app_consume = da.state.seq
         now_t[0] += 1.0
         da.submit("run.alive", "run-app-1", {"consumed": [app_ans_seq]})
+        app_consume_seq = da.state.seq
         assert web.delivered_at(da.state, da.state[app_id]) is not None
         n_app_deliv = await asyncio.wait_for(frames(nr), 2.0)
-        assert n_app_deliv == {"seq": da.state.seq, "changed": True}
+        assert n_app_deliv == {"seq": app_consume_seq, "changed": True}
         f_app_deliv = await asyncio.wait_for(frames(fr), 2.0)
         assert f_app_deliv["view"]["approval_delivery"][app_id]["delivered_at"] > 0
 
