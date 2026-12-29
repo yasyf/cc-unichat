@@ -402,7 +402,8 @@ test("DecisionPanel keeps distinct card tables alongside compare/same-first-col 
   expect(keptHtml).toContain("Active");
   expect(keptHtml).toContain("Migration effort");
   expect(keptHtml).toContain("Reindex");
-  expect(keptHtml.match(/pb-arch-map/g)?.length).toBe(1);
+  expect(keptHtml.match(/data-visual="arch"/g)?.length).toBe(1);
+  expect(keptHtml).toContain("pb-caption");
   expect(keptHtml).toContain("Card architecture overview");
 
   const dupHtml = renderToStaticMarkup(
