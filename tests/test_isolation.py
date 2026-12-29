@@ -4298,10 +4298,10 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
     for n, body in defs.items():
         paths[n].write_text(json.dumps(body))
 
-    starts, follows = list[tuple[str, str]](), list[tuple[str, str]]()
+    starts, follows = list[tuple[str, str, str]](), list[tuple[str, str]]()
 
     async def inert_start(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
-        starts.append((hosts.DRIVE.get(), rid := effect.data["run"]))
+        starts.append((hosts.DRIVE.get(), effect.data["role"], rid := effect.data["run"]))
         return "run.started", rid, {"host": "bx-1", "stream": str(tmp_path / f"{rid}.jsonl"), "pid": 42}
 
     async def inert_follow(_id: str, effect: Effect, _state: State) -> None:
@@ -4349,7 +4349,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         sock = tmp_path / "ccu.sock"
         assert dr1.daemons[ask_a].state[BUDGET].caps == 2 and dr1.daemons[ask_a].state[BUDGET].drive == 22.0
         assert [e for e in dr1.store.events(ask_a) if e.kind == "budget.configured"] == []
-        assert all(rid != run_p for _, rid in starts)
+        assert all(rid != run_p for _, _, rid in starts)
 
         r_cfg = await run_cli(["lane", "lane-new", "--brief", "Synthetic limits"])
         assert r_cfg.exit_code == 0 and json.loads(r_cfg.output)["drive"] == "lane-new", r_cfg.output
@@ -4366,7 +4366,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert r_start.exit_code == 0, r_start.output
         new_ask = json.loads(r_start.output)["ask"]
         await wait_for(lambda: sum(1 for d, _ in follows if d == "lane-new") == 5)
-        assert len([rid for d, rid in starts if d == "lane-new"]) == 5
+        assert len([rid for d, role, rid in starts if (d, role) == ("lane-new", "builder")]) == 5
         assert len(hosts.queued(dr1.daemons["lane-new"].state)) == 2
 
         sp_new = await _unix_rpc(sock, {"drive": "lane-new", "kind": "spend", "subject": ""})
@@ -4378,9 +4378,9 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert (await run_cli(["lane", "lane-local", "--brief", "Shared local"])).exit_code == 0
         assert (await run_cli(["drive", "start", "lane-local", str(paths["local"])])).exit_code == 0
         await wait_for(lambda: sum(1 for d, _ in follows if d == "lane-local") == 1)
-        assert len([rid for d, rid in starts if d == "lane-local"]) == 1
+        assert len([rid for d, role, rid in starts if (d, role) == ("lane-local", "find")]) == 1
         assert len([r for r in dr1.daemons["lane-local"].state.live(Run) if r.held is not None]) == 1
-        assert all(rid != run_p for _, rid in starts)
+        assert all(rid != run_p for _, _, rid in starts)
     finally:
         t1.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -4399,20 +4399,20 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert len([e for e in dr2.store.events("lane-new") if e.kind == "budget.configured"]) == 1
         assert [e for e in dr2.store.events(ask_a) if e.kind == "budget.configured"] == []
         assert dr2.daemons[ask_a].state[BUDGET].caps == 2 and dr2.daemons[ask_a].state[BUDGET].drive == 22.0
-        assert len([rid for d, rid in starts if d == "lane-new"]) == 5
+        assert len([rid for d, role, rid in starts if (d, role) == ("lane-new", "builder")]) == 5
         assert len(hosts.queued(dr2.daemons["lane-new"].state)) == 2
 
-        active_new = sorted(r.id for r in dr2.daemons["lane-new"].state.live(Run) if r.held is None)
+        active_new = sorted(r.id for r in dr2.daemons["lane-new"].state.live(Run) if r.held is None and r.role == "builder")
         dr2.daemons["lane-new"].submit("run.ended", active_new[0], {"outcome": "ok", "dollars": 5.0})
-        await wait_for(lambda: sum(1 for d, _ in starts if d == "lane-new") == 6)
+        await wait_for(lambda: sum(1 for d, role, _ in starts if (d, role) == ("lane-new", "builder")) == 6)
         assert len(hosts.queued(dr2.daemons["lane-new"].state)) == 1
 
         dr2.daemons["lane-new"].submit("run.ended", active_new[1], {"outcome": "ok", "dollars": 13.0})
         await asyncio.sleep(0.05)
-        assert sum(1 for d, _ in starts if d == "lane-new") == 6
-        last_held = [r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None]
+        assert sum(1 for d, role, _ in starts if (d, role) == ("lane-new", "builder")) == 6
+        last_held = [r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None and r.role == "builder"]
         assert len(last_held) == 1 and last_held[0].wait == until(BUDGET)
-        assert all(rid != run_p for _, rid in starts)
+        assert all(rid != run_p for _, _, rid in starts)
         assert [e.kind for e in dr2.store.events(ask_p) if e.kind in ("daemon.started", "budget.configured")] == []
     finally:
         t2.cancel()
