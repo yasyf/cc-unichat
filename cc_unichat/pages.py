@@ -747,6 +747,19 @@ def idle_scope(before: State, after: State, actual: Sequence[str]) -> tuple[set[
     return asks, idles
 
 
+def _lane_coordinator_busy(state: State, lane_id: str | None) -> bool:
+    if not isinstance(ln := state.subjects.get(lane_id or ""), Lane):
+        return False
+    return (
+        bool(ln.pending)
+        or (isinstance(r := state.subjects.get(ln.run or ""), Run) and r.open)
+        or any(
+            isinstance(r := state.subjects.get(rid), Run) and r.open and r.role == "owner"
+            for rid in state.linked("run_about", ln.id)
+        )
+    )
+
+
 def stranded_notices(
     before: State, after: State, event: Event, by_id: Mapping[str, tuple[Ask, str, list[str], bool]], drops: set[str]
 ) -> tuple[list[Idle], list[Effect]]:
@@ -759,7 +772,7 @@ def stranded_notices(
         and not now.open
         and now.role == "owner"
         and now.outcome == "ok"
-    ):
+    ) or _lane_coordinator_busy(after, now.lane):
         return [], []
     idles, notices = [], []
     for i, (a, st, failed, _) in by_id.items():

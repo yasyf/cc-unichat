@@ -533,3 +533,75 @@ async def test_impossible_prerequisite_wake_dedupes_across_daemon_restart_withou
     finally:
         check_log.db.close()
         d2.log.db.close()
+
+
+def test_named_dependency_vs_unrelated_sibling_and_own_lane_coordinator_handoff_wait() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 10, "job_caps": 10}))
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Primary drive", deliverable="Ship primary")
+    ask_a = f"ask-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[ask_a], mail=f"ccu-{ask_a}", operator="operator"))
+    r0 = story.state["lane-a"].run
+    assert r0 is not None
+    story("run.ended", r0, outcome="ok")
+    assert story.state[f"idle-{ask_a}"].open
+
+    # Unrelated sibling ask + active builder worker on the same lane does NOT count as movement for ask_a.
+    story("lane.asked", "lane-a", text="Unrelated sibling")
+    ask_sib = f"ask-{story.state.seq}"
+    r_sib_c = story.state["lane-a"].run
+    assert r_sib_c is not None
+    story("task", ask_sib, brief="sibling worker", role="builder")
+    t_sib = f"task-{story.state.seq}"
+    r_sib = next(r.id for r in story.state.live(Run) if r.about == t_sib)
+    story("run.ended", r_sib_c, outcome="ok")
+    assert story.state[r_sib].open and pages.ask_activity(story.state, story.state[ask_a]) == ("stranded", [], False)
+
+    # Fire stranded timer -> wakes coordinator wake1 with reported=True, notified=False.
+    due = story.state[f"idle-{ask_a}"].wait.deadline
+    assert due is not None
+    story.at = due
+    story("deadline.fired", f"idle-{ask_a}", deadline=due)
+    wake1 = story.state["lane-a"].run
+    assert wake1 is not None
+    assert story.state[f"idle-{ask_a}"] == pages.Idle(
+        id=f"idle-{ask_a}", wait=None, target=ask_a, lane="lane-a", reported=True
+    )
+
+    # Queue an impossible-prerequisite wake on the sibling while wake1 is busy -> ending wake1 settles into wake2;
+    # own-lane coordinator guard suppresses premature stranded notice and preserves reported Idle without rearming!
+    story("task", ask_sib, brief="sibling downstream", role="builder", after=[t_sib])
+    t_sib_down = f"task-{story.state.seq}"
+    story("task.stopped", t_sib, why="cancelled")
+    assert story.state["lane-a"].pending and blocked_by(story.state, story.state[t_sib_down]) == {t_sib: "stopped"}
+    eff_handoff = story("run.ended", wake1, outcome="ok")
+    wake2 = story.state["lane-a"].run
+    assert wake2 is not None and wake2 != wake1
+    assert not any(e.kind == "operator.tell" for e in eff_handoff)
+    assert story.state[f"idle-{ask_a}"] == pages.Idle(
+        id=f"idle-{ask_a}", wait=None, target=ask_a, lane="lane-a", reported=True
+    )
+
+    # Actual named dependency from ask_a onto a live task counts as real movement and clears the reported timer.
+    story("task", ask_sib, brief="shared prereq", role="builder")
+    t_prereq = f"task-{story.state.seq}"
+    story("task", ask_a, brief="depends on shared prereq", role="builder", after=[t_prereq])
+    t_dep = f"task-{story.state.seq}"
+    assert pages.ask_activity(story.state, story.state[ask_a]) == ("active", [], True)
+    assert f"idle-{ask_a}" not in story.state.subjects
+    story("run.ended", wake2, outcome="ok")
+    assert f"idle-{ask_a}" not in story.state.subjects
+
+    # Stopping that named prerequisite immediately wakes coordinator and marks ask_a stranded with failed dep reason.
+    eff_stop = story("task.stopped", t_prereq, why="upstream failed")
+    assert any(e.kind == "run.start" and e.data["role"] == "owner" and e.data["lane"] == "lane-a" for e in eff_stop)
+    assert blocked_by(story.state, story.state[t_dep]) == {t_prereq: "stopped"}
+    assert pages.ask_activity(story.state, story.state[ask_a])[0] == "active"
+    wake3 = story.state["lane-a"].run
+    assert wake3 is not None
+    story("run.ended", wake3, outcome="ok")
+    st, reasons, work_live = pages.ask_activity(story.state, story.state[ask_a])
+    assert st == "stranded" and not work_live and any(t_dep in r and t_prereq in r for r in reasons)
+    assert story.state[f"idle-{ask_a}"].open
+    assert_sound(story)

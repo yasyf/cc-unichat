@@ -886,3 +886,192 @@ async def test_stranded_drive_notifies_own_operator_once_across_restart_and_supp
     assert Log(db_path).replay() == d3.state
     assert Log(db_path).replay(rebuild=True) == d3.state
     d3.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_own_lane_coordinator_guard_preserves_sibling_alerts_handoffs_and_reported_timers_across_restart(
+    tmp_path: Path,
+) -> None:
+    now, tells, owner_starts = [1000.0], [], []
+    spec = {"deliverable": "Ship release", "items": [{"id": "w", "worker": "builder", "brief": "build"}]}
+
+    async def stub_start(id: str, effect: Effect, st: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            owner_starts.append(dict(effect.data))
+        return "run.started", effect.data["run"], {"host": "local", "stream": "/s/stub.jsonl", "pid": 1}
+
+    async def stub_tell(id: str, effect: Effect, st: State) -> Outcome:
+        tells.append(dict(effect.data))
+        return "operator.told", effect.data["about"], {}
+
+    async def stub_alive(id: str, effect: Effect, st: State) -> Outcome:
+        return "run.alive", effect.data["run"], {"progress": "ok"}
+
+    async def stub_follow(id: str, effect: Effect, st: State) -> Outcome:
+        return "cci.up", f"cci:{effect.data['drive']}", {"attempt": effect.data["attempt"]}
+
+    async def stub_reads(id: str, effect: Effect, st: State) -> Outcome:
+        return "cci.read", "cci:ccu", {}
+
+    execs = {
+        **EXECUTORS,
+        "cci.follow": stub_follow,
+        "cci.reads": stub_reads,
+        "operator.tell": stub_tell,
+        "run.start": stub_start,
+        "run.check": stub_alive,
+        "run.follow": stub_alive,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+    }
+    db_path = tmp_path / "log.db"
+
+    async def reopen(*, drain: bool = False) -> Daemon:
+        d = Daemon(Log(db_path), execs, now=lambda: now[0])
+        d.started()
+        d.resume()
+        if drain:
+            d.drain()
+        await settle(d)
+        return d
+
+    d1 = Daemon(Log(db_path), execs, now=lambda: now[0])
+    d1.submit("budget.configured", BUDGET, DEFAULT)
+    d1.submit("cci.start", "cci:ccu", {})
+    asks: dict[str, str] = {}
+    for lane, ch in (("lane-a", "C1"), ("lane-b", "C2"), ("lane-c", "C3")):
+        d1.submit("lane.configured", lane, {"channel": ch})
+        rep = d1.answer({"kind": "drive.started", "subject": lane, "data": {"drive": spec}})
+        asks[lane] = rep["ask"]
+        w_run = next(r.id for r in d1.state.live(Run) if r.about == rep["tasks"]["w"])
+        await settle(d1)
+        d1.submit("run.ended", w_run, {"outcome": "ok"})
+        await settle(d1)
+        c_run = d1.state[lane].run
+        assert c_run is not None
+        d1.submit("run.ended", c_run, {"outcome": "ok"})
+        await settle(d1)
+        assert d1.state[f"idle-{asks[lane]}"].open
+
+    ask_a, ask_b, ask_c = asks["lane-a"], asks["lane-b"], asks["lane-c"]
+
+    # 1. True owner-only wait on lane-a with an unrelated sibling worker active on the same lane:
+    #    unrelated sibling worker does NOT prevent stranding, wake, or genuine operator notice.
+    d1.submit("lane.asked", "lane-a", {"text": "Sibling work"})
+    ask_a_sib = f"ask-{d1.state.seq}"
+    c_sib = d1.state["lane-a"].run
+    assert c_sib is not None
+    await settle(d1)
+    d1.submit("task", ask_a_sib, {"brief": "unrelated sibling builder", "role": "builder"})
+    sib_run = next(r.id for r in d1.state.live(Run) if r.about == f"task-{d1.state.seq}")
+    await settle(d1)
+    d1.submit("run.ended", c_sib, {"outcome": "ok"})
+    await settle(d1)
+    assert d1.state[sib_run].open and ask_activity(d1.state, d1.state[ask_a]) == ("stranded", [], False)
+    assert d1.state[f"idle-{ask_a}"].open
+
+    now[0] += IDLE_GRACE + 1.0
+    d1.drain()
+    await settle(d1)
+    wake_a, wake_b, wake_c = d1.state["lane-a"].run, d1.state["lane-b"].run, d1.state["lane-c"].run
+    assert wake_a and wake_b and wake_c and tells == []
+    assert all(d1.state[f"idle-{aid}"] == Idle(id=f"idle-{aid}", wait=None, target=aid, lane=ln, reported=True) for ln, aid in asks.items())
+
+    # lane-a wake ends with no own-lane coordinator running/queued while unrelated sibling worker is STILL active ->
+    # genuine stranded notice fires once and sibling worker stays untouched.
+    now[0] += 5.0
+    d1.submit("run.ended", wake_a, {"outcome": "ok"})
+    await settle(d1)
+    assert len(tells) == 1 and tells[0]["about"] == ask_a and tells[0]["lane"] == "lane-a"
+    assert d1.state[f"idle-{ask_a}"].notified and d1.state[sib_run].open
+
+    # Real ask-specific progress clears reported timer so a genuinely new wait later arms normally.
+    d1.submit("decide", ask_a, {"doc": QUESTION})
+    await settle(d1)
+    assert f"idle-{ask_a}" not in d1.state.subjects
+    dec_a = next(d.id for d in d1.state.live(Decision) if d.ask == ask_a)
+    d1.submit("decision.answered", dec_a, {"answer": "Continue"})
+    await settle(d1)
+    c_a2 = d1.state["lane-a"].run
+    assert c_a2 is not None
+    d1.submit("run.ended", c_a2, {"outcome": "ok"})
+    await settle(d1)
+    assert d1.state[f"idle-{ask_a}"].open
+
+    # 2. Coordinator settles into another (lane-b: unread steer settles into unscoped successor wake_b2;
+    #    lane-c: unread sibling ask settles into sibling-scoped successor wake_c2).
+    d1.submit("cci.record", "cci:ccu", {"seq": 1, "to": ["lane-b@ccu"], "text": "keep investigating"})
+    d1.submit("lane.asked", "lane-c", {"text": "Sibling on lane-c"})
+    ask_c_sib = f"ask-{d1.state.seq}"
+    await settle(d1)
+    now[0] += 5.0
+    d1.submit("run.ended", wake_b, {"outcome": "ok"})
+    d1.submit("run.ended", wake_c, {"outcome": "ok"})
+    await settle(d1)
+    wake_b2, wake_c2 = d1.state["lane-b"].run, d1.state["lane-c"].run
+    assert wake_b2 and wake_b2 != wake_b and wake_c2 and wake_c2 != wake_c
+    assert len(tells) == 1  # NO premature notice on lane-b or lane-c while successor coordinator is running!
+    assert d1.state[f"idle-{ask_b}"] == Idle(id=f"idle-{ask_b}", wait=None, target=ask_b, lane="lane-b", reported=True)
+    assert d1.state[f"idle-{ask_c}"] == Idle(id=f"idle-{ask_c}", wait=None, target=ask_c, lane="lane-c", reported=True)
+
+    # 3. Direct check: coordinator already running or queued (ln.pending or held owner Run, even when scoped to
+    #    another ask so ask_activity still reports "stranded") suppresses notice without mutating or rearming Idle.
+    for tag, patch_lane in (
+        (
+            "queued-pending",
+            lambda st: st.put(
+                replace(st["lane-b"], run=None, pending=(999,), asks=frozenset({"ask-other"})),
+                replace(st[wake_b2], wait=None, outcome="ok", finished=now[0]),
+            ),
+        ),
+        (
+            "queued-held",
+            lambda st: st.put(
+                replace(
+                    st[wake_b2],
+                    asks=frozenset({"ask-other"}),
+                    held={"run": wake_b2, "role": "owner", "lane": "lane-b"},
+                )
+            ),
+        ),
+        ("already-running", lambda st: st.put(replace(st[wake_b2], asks=frozenset({"ask-other"})))),
+    ):
+        before_s = d1.state.put(replace(d1.state[wake_b], wait=Wait(deadline=now[0] + 60.0), outcome=None, finished=None))
+        after_s = patch_lane(d1.state)
+        by_id = pages.stranded_for(after_s, (ask_b,))
+        assert by_id[f"idle-{ask_b}"][1] == "stranded", tag
+        ev = Event(after_s.seq + 1, now[0], "run.ended", wake_b, {"outcome": "ok"})
+        assert pages.stranded_notices(before_s, after_s, ev, by_id, set()) == ([], []), tag
+
+    # 4. End lane-c's sibling-scoped successor (ask_c_sib only) and restart mid-handoff for lane-b:
+    #    reported Idle timers survive coordinator handoffs and restart without rearming or spawning new wakes,
+    #    while lane-a's genuinely new wait still fires normally.
+    d1.submit("run.ended", wake_c2, {"outcome": "ok"})
+    await settle(d1)
+    assert d1.state["lane-c"].run is None and d1.state["lane-c"].pending == ()
+    assert d1.state[f"idle-{ask_c}"] == Idle(id=f"idle-{ask_c}", wait=None, target=ask_c, lane="lane-c", reported=True)
+    starts_before_restart = len(owner_starts)
+    d1.log.db.close()
+
+    now[0] += IDLE_GRACE + 100.0
+    d2 = await reopen(drain=True)
+    assert d2.state[f"idle-{ask_b}"] == Idle(id=f"idle-{ask_b}", wait=None, target=ask_b, lane="lane-b", reported=True)
+    assert d2.state[f"idle-{ask_c}"] == Idle(id=f"idle-{ask_c}", wait=None, target=ask_c, lane="lane-c", reported=True)
+    assert d2.state["lane-c"].run is None and len(tells) == 1
+    assert any(s["lane"] == "lane-a" for s in owner_starts[starts_before_restart:])
+    assert not any(s["lane"] in ("lane-b", "lane-c") for s in owner_starts[starts_before_restart:])
+
+    # When lane-b's unscoped successor finally ends leaving ask-b stranded and lane-b quiet -> notifies once!
+    now[0] += 5.0
+    d2.submit("run.ended", wake_b2, {"outcome": "ok"})
+    await settle(d2)
+    assert len(tells) == 2 and tells[1]["about"] == ask_b and tells[1]["lane"] == "lane-b"
+    assert d2.state[f"idle-{ask_b}"] == Idle(
+        id=f"idle-{ask_b}", wait=None, target=ask_b, lane="lane-b", reported=True, notified=True
+    )
+    assert d2.state.defects == {} and dangling(d2.state) == [] and stalled(d2.state) == []
+    assert Log(db_path).replay() == d2.state
+    assert Log(db_path).replay(rebuild=True) == d2.state
+    d2.log.db.close()
