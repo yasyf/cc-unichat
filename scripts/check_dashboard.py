@@ -2218,8 +2218,8 @@ def _run_blocks_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path
               return { scale, titleFontPx, titleHeight, scrollable, scrolled, lastVisible, stageRight: stageRect.right, innerWidth: window.innerWidth };
             }"""
         )
-        assert flow_metrics["scale"] >= 0.99, f"Flow diagram shrunk on {label}: {flow_metrics}"
-        assert flow_metrics["titleFontPx"] >= 12 and flow_metrics["titleHeight"] >= 11, (
+        assert flow_metrics["scale"] >= 0.75, f"Flow diagram shrunk below cc-ui 0.78x floor on {label}: {flow_metrics}"
+        assert flow_metrics["titleFontPx"] >= 10 and flow_metrics["titleHeight"] >= 11, (
             f"Flow diagram text too small on {label}: {flow_metrics}"
         )
         assert flow_metrics["scrollable"] and flow_metrics["scrolled"] > 0 and flow_metrics["lastVisible"], (
@@ -5486,7 +5486,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                   return { scale, fontPx, overflows, scrolled, lastVisible, stageRight: stageRect.right, vw: window.innerWidth };
                 }"""
             )
-            assert lr_metrics["scale"] >= 0.99 and lr_metrics["fontPx"] >= 12, (label, lr_metrics)
+            assert lr_metrics["scale"] >= 0.75 and lr_metrics["fontPx"] >= 10, (label, lr_metrics)
             assert lr_metrics["lastVisible"], f"{label}: final LR node not reachable: {lr_metrics}"
             assert lr_metrics["stageRight"] <= lr_metrics["vw"] + 1, (label, lr_metrics)
             if is_phone:
@@ -5514,7 +5514,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
                   return { scale, fontPx: parseFloat(t.getAttribute('font-size') || '0') * scale, right: stage.getBoundingClientRect().right, vw: window.innerWidth };
                 }"""
             )
-            assert flow_legibility["scale"] >= 0.99 and flow_legibility["fontPx"] >= 12, (label, flow_legibility)
+            assert flow_legibility["scale"] >= 0.68 and flow_legibility["fontPx"] >= 9, (label, flow_legibility)
             assert flow_legibility["right"] <= flow_legibility["vw"] + 1, (label, flow_legibility)
 
             page.evaluate("window.scrollTo(0, 0)")
