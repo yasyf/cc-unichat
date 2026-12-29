@@ -97,7 +97,7 @@ def run_row(
     a, extra = state.subjects.get(r.about), {}
     if isinstance(a, Task):
         extra = {"task_title": pages.heading(a.title, a.brief)} | ({"task_brief": a.brief} if full else {})
-    row = {f: getattr(r, f) for f in "id role about host attach outcome dollars started finished".split()}
+    row = {f: getattr(r, f) for f in "id role about host attach outcome dollars started stepped finished".split()}
     if full or r.open or st == "failed" or not r.result:
         row["result"] = r.result
     row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}

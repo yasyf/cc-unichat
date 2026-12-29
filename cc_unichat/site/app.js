@@ -2074,7 +2074,8 @@ function runChip(run) {
   const label = run.label || roleLabel(run.role);
   const status = run.status ?? (run.live ? 'working' : 'done');
   const dot = statusDot(status);
-  const detail = run.progress || run.reason || status;
+  const stepAge = run.live && run.progress && run.stepped != null && typeof relative === 'function' ? relative(run.stepped) : '';
+  const detail = (run.progress && stepAge ? `${run.progress} · ${stepAge}` : run.progress) || run.reason || status;
   return `<span class="run-chip-wrap" data-key="chip-${esc(run.id)}">${link(itemHref(run.id), `<span class="status-dot ${dot}"></span>${esc(label)}`, 'run-chip')}<span class="run-tooltip" role="tooltip"><strong>${esc(label)}${run.model ? ` · ${esc(run.model)}` : ''}</strong><span>${esc(detail)}</span>${run.for_title ? `<small>For ${esc(headingCase(run.for_title))}</small>` : ''}<small>${esc(status)}${run.dollars ? ` · ${money(run.dollars)}` : ''}${run.host ? ` · ${esc(run.host)}` : ''}</small></span></span>`;
 }
 
@@ -2423,7 +2424,9 @@ function runRowHTML(run, { showTarget = true } = {}) {
   const summary = run.summary ? headingCase(run.summary) : '';
   const forTitle = run.for_title ? headingCase(run.for_title) : '';
   const taskTitle = task?.title ? headingCase(task.title) : '';
-  const what = status === 'failed' || status === 'stopped' ? (run.reason || summary) : (run.progress || summary || (status === 'held' ? workstreamLabel(run.lane) : ''));
+  const stepAge = run.live && run.progress && run.stepped != null && typeof relative === 'function' ? relative(run.stepped) : '';
+  const stepText = run.progress && stepAge ? `${run.progress} · ${stepAge}` : run.progress;
+  const what = status === 'failed' || status === 'stopped' ? (run.reason || summary) : (stepText || summary || (status === 'held' ? workstreamLabel(run.lane) : ''));
   const dup = what && what === forTitle;
   const target = !showTarget
     ? (task && taskTitle !== what ? link(itemHref(task.id), esc(taskTitle)) : '')
@@ -3353,7 +3356,7 @@ function itemHTML() {
     if (closed && data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
     const tail = closed
       ? relatedItems(data.ask ? [data.ask] : [], 'The original ask')
-      : `${actionReceipt(`review:${route.id}`)}${actionReceipt(`ask:${cardId}`)}${reviewRuns.length ? `<section class="inline-review">${reviewRuns.map((r) => `<div class="run-progress">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}</section>` : ''}${thread(route.id, formatPrTitle(data.title), { composer: false })}`;
+      : `${actionReceipt(`review:${route.id}`)}${actionReceipt(`ask:${cardId}`)}${reviewRuns.length ? `<section class="inline-review">${reviewRuns.map((r) => `<div class="run-progress">${runChip(r)}<p>${esc((r.progress && r.live && r.stepped != null && typeof relative === 'function' ? `${r.progress} · ${relative(r.stepped)}` : r.progress) || r.reason || r.status)}</p></div>`).join('')}</section>` : ''}${thread(route.id, formatPrTitle(data.title), { composer: false })}`;
     return `<article class="item-page pr-item-page" data-key="item-${esc(route.id)}">${prCardPage(data, `pr-item-${route.id}`, decision, queued)}${undo}${tail}</article>`;
   }
   if (item.kind === 'Ask') {
@@ -3398,7 +3401,7 @@ function itemHTML() {
     if (!('brief' in data) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
     const attempts = (data.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${route.id}-att-${i}`)).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc((r.progress && r.live && r.stepped != null && typeof relative === 'function' ? `${r.progress} · ${relative(r.stepped)}` : r.progress) || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
   }
   const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
@@ -3703,11 +3706,11 @@ function renderContext() {
     const kindLabel = { change: 'PR', task: 'Task', decision: 'Decision', ask: 'Ask' };
     html += `<section class="context-section"><h2 class="eyebrow">What your call unlocks</h2>${unlocks.map((u) => `<a class="blocker-link" href="${esc(itemHref(u.id))}"${u.kind === 'change' ? ` title="${esc(u.title)}"` : ''}><strong>${esc(u.kind === 'change' ? formatPrTitle(u.title) : (u.kind === 'task' || u.kind === 'ask') ? headingCase(u.title) : u.title)}</strong><span>${esc(kindLabel[u.kind] ?? u.kind)}</span></a>`).join('')}${queued.since != null ? `<p class="muted">Waiting ${relative(queued.since)}</p>` : ''}</section>`;
   }
-  if (runs.length) html += `<section class="context-section"><h2 class="eyebrow">On it</h2>${runs.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.progress)}</p>` : ''}</div>`).join('')}</section>`;
+  if (runs.length) html += `<section class="context-section"><h2 class="eyebrow">On it</h2>${runs.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.live && r.stepped != null && typeof relative === 'function' ? `${r.progress} · ${relative(r.stepped)}` : r.progress)}</p>` : ''}</div>`).join('')}</section>`;
   if (!ask && !selected && ['now', 'agents'].includes(route.page)) {
     const live = view.runs.filter((r) => r.live);
     const held = view.runs.filter((r) => r.status === 'held');
-    html += `<section class="context-section"><h2 class="eyebrow">Moving now</h2>${live.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.progress)}</p>` : ''}${r.for_title ? `<p class="context-for">${r.ask ? link(itemHref(r.ask), esc(headingCase(r.for_title))) : esc(headingCase(r.for_title))}</p>` : ''}</div>`).join('') || '<p class="muted">No agents running.</p>'}</section>`;
+    html += `<section class="context-section"><h2 class="eyebrow">Moving now</h2>${live.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.stepped != null && typeof relative === 'function' ? `${r.progress} · ${relative(r.stepped)}` : r.progress)}</p>` : ''}${r.for_title ? `<p class="context-for">${r.ask ? link(itemHref(r.ask), esc(headingCase(r.for_title))) : esc(headingCase(r.for_title))}</p>` : ''}</div>`).join('') || '<p class="muted">No agents running.</p>'}</section>`;
     if (held.length) {
       const grouped = new Map();
       for (const r of held) {
