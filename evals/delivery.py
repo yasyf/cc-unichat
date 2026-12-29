@@ -310,6 +310,7 @@ class PhaseResult:
     missing: int
     skipped: int
     errors: list[str]
+    samples: list[tuple[int, float, float, int]]
 
 
 async def send_one(frame: bytes, timeout: float = REQ_TIMEOUT) -> tuple[float | None, str | None]:
@@ -336,17 +337,24 @@ async def send_one(frame: bytes, timeout: float = REQ_TIMEOUT) -> tuple[float | 
 
 
 async def run_paced(
-    frames: Sequence[tuple[str, bytes]], *, rate_hz: float | None, max_in_flight: int = MAX_IN_FLIGHT
+    frames: Sequence[tuple[str, bytes]],
+    *,
+    rate_hz: float | None,
+    max_in_flight: int = MAX_IN_FLIGHT,
+    origin: float | None = None,
 ) -> PhaseResult:
-    latencies, acked, errors = [], [], []
+    latencies, acked, errors, samples = [], [], [], []
     cold_ms, missing, skipped = None, 0, 0
+    base_t = time.perf_counter() if origin is None else origin
 
-    async def fire(idx: int, guid: str, frame: bytes) -> None:
+    async def fire(idx: int, guid: str, frame: bytes, active: int) -> None:
         nonlocal cold_ms, missing
+        t_rel = time.perf_counter() - base_t
         ms, err = await send_one(frame)
         if err is None and ms is not None:
             latencies.append(ms)
             acked.append(guid)
+            samples.append((idx, round(t_rel, 4), round(ms, 3), active))
             if idx == 0:
                 cold_ms = ms
         else:
@@ -355,7 +363,7 @@ async def run_paced(
 
     if rate_hz is None:
         for i, (guid, frame) in enumerate(frames):
-            await fire(i, guid, frame)
+            await fire(i, guid, frame, 1)
     else:
         start, period, in_flight = time.perf_counter(), 1.0 / rate_hz, set()
         for i, (guid, frame) in enumerate(frames):
@@ -365,26 +373,32 @@ async def run_paced(
             if len(in_flight) >= max_in_flight:
                 skipped += 1
                 continue
-            in_flight.add(asyncio.create_task(fire(i, guid, frame)))
+            in_flight.add(asyncio.create_task(fire(i, guid, frame, len(in_flight) + 1)))
         if in_flight:
             await asyncio.gather(*in_flight)
-    return PhaseResult(len(frames), latencies, cold_ms, acked, missing, skipped, errors)
+    return PhaseResult(len(frames), latencies, cold_ms, acked, missing, skipped, errors, samples)
 
 
 class SearchWorker:
-    def __init__(self, sock: Path, absent: str, drive: str = DRIVE, *, scope: str | None = None) -> None:
+    def __init__(
+        self, sock: Path, absent: str, drive: str = DRIVE, *, scope: str | None = None, origin: float | None = None
+    ) -> None:
         self.sock, self.absent, self.drive, self.scope = sock, absent, drive, scope
+        self.origin = time.perf_counter() if origin is None else origin
+        self.phase = "idle"
         self.stop_ev, self.pause_ev, self.idle_ev = threading.Event(), threading.Event(), threading.Event()
         self.pause_ev.set()
         self.idle_ev.set()
         self.latencies: list[float] = []
+        self.samples: list[tuple[str, int, float, float]] = []
         self.errors: list[str] = []
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
         self.thread.start()
 
-    def resume(self) -> None:
+    def resume(self, phase: str = "burst") -> None:
+        self.phase = phase
         self.pause_ev.clear()
 
     def pause(self, timeout: float = 35.0) -> None:
@@ -397,6 +411,7 @@ class SearchWorker:
         self.thread.join(timeout=timeout)
 
     def _run(self) -> None:
+        idx = 0
         while not self.stop_ev.is_set():
             if self.pause_ev.is_set():
                 self.idle_ev.set()
@@ -404,6 +419,7 @@ class SearchWorker:
                 continue
             self.idle_ev.clear()
             t0 = time.perf_counter()
+            phase = self.phase
             res = call_sock(
                 self.sock, "log", "", scope=self.scope, text=self.absent, drive=self.drive, limit=5, timeout=30.0
             )
@@ -413,9 +429,89 @@ class SearchWorker:
                 continue
             if isinstance(res, dict) and "events" in res and "refused" not in res:
                 self.latencies.append(ms)
+                self.samples.append((phase, idx, round(t0 - self.origin, 4), round(ms, 3)))
+                idx += 1
             else:
                 self.errors.append(f"{res!r}"[:120])
             self.stop_ev.wait(0.05)
+
+
+class ProcSampler:
+    def __init__(self, pid: int, wal_path: Path, origin: float, phase: str) -> None:
+        self.pid, self.wal_path, self.origin, self.phase = pid, wal_path, origin, phase
+        self.stop_ev = threading.Event()
+        self.rows: list[tuple[float, int, int, int, float, int, int]] = []
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def close(self) -> None:
+        self.stop_ev.set()
+        self.thread.join(timeout=5.0)
+
+    def _run(self) -> None:
+        stat_p, status_p = Path(f"/proc/{self.pid}/stat"), Path(f"/proc/{self.pid}/status")
+        while not self.stop_ev.is_set():
+            t_rel = round(time.perf_counter() - self.origin, 4)
+            wal_b = self.wal_path.stat().st_size if self.wal_path.exists() else 0
+            ut, st, rss_mb, vcs, nvcs = 0, 0, 0.0, 0, 0
+            with suppress(OSError, IndexError, ValueError):
+                parts = stat_p.read_text().rpartition(")")[2].split()
+                ut, st = int(parts[11]), int(parts[12])
+                txt = status_p.read_text()
+                if m := re.search(r"VmRSS:\s+(\d+)", txt):
+                    rss_mb = round(int(m[1]) / 1024, 1)
+                if m := re.search(r"voluntary_ctxt_switches:\s+(\d+)", txt):
+                    vcs = int(m[1])
+                if m := re.search(r"nonvoluntary_ctxt_switches:\s+(\d+)", txt):
+                    nvcs = int(m[1])
+            self.rows.append((t_rel, wal_b, ut, st, rss_mb, vcs, nvcs))
+            self.stop_ev.wait(0.1)
+
+
+def _pct(vals: Sequence[float], q: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    return round(s[min(len(s) - 1, int(q * (len(s) - 1)))], 3)
+
+
+def _db_stats(db_path: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "db_mb": round(db_path.stat().st_size / (1024 * 1024), 2) if db_path.exists() else 0.0,
+        "wal_kb": round(p.stat().st_size / 1024, 1) if (p := Path(f"{db_path}-wal")).exists() else 0.0,
+    }
+    with suppress(sqlite3.Error):
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
+            tbls = {r[0] for r in db.execute("select name from sqlite_master where type = 'table'")}
+            for t in ("events", "subjects", "refs", "carried", "deliveries", "inbox", "outbox"):
+                if t in tbls:
+                    out[t] = int(db.execute(f"select count(*) from {t}").fetchone()[0])
+    return out
+
+
+def _stall_windows(
+    proc_rows: Sequence[tuple[float, int, int, int, float, int, int]],
+    events_ts: Sequence[tuple[float, float]],
+) -> list[dict[str, Any]]:
+    windows: list[tuple[float, float]] = []
+    for t0, t1 in sorted(events_ts):
+        if windows and t0 <= windows[-1][1] + 0.5:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], t1))
+        else:
+            windows.append((t0, t1))
+    out = []
+    for t0, t1 in windows[:10]:
+        snaps = []
+        for idx, r in enumerate(proc_rows):
+            if t0 - 0.25 <= r[0] <= t1 + 0.25:
+                prev = proc_rows[idx - 1] if idx > 0 else r
+                snaps.append([
+                    r[0], round(r[1] / 1024, 1), r[2] - prev[2], r[3] - prev[3], r[4], r[5] - prev[5], r[6] - prev[6]
+                ])
+        out.append({"t0": round(t0, 4), "t1": round(t1, 4), "proc": snaps})
+    return out
 
 
 def audit_db(db_path: Path, seq0: int, expected_guids: set[str]) -> dict[str, float]:
@@ -452,8 +548,10 @@ def measure(
     perf = load_perf()
     metrics: dict[str, float] = {}
     errors: dict[str, str] = {}
+    diagnostics: dict[str, Any] = {}
     procs: list[subprocess.Popen[bytes]] = []
     search: SearchWorker | None = None
+    sampler: ProcSampler | None = None
     peak_mb = 0.0
 
     with tempfile.TemporaryDirectory(prefix="ccu-delivery-eval-") as tmp:
@@ -468,6 +566,7 @@ def measure(
             stub.chmod(0o755)
         (home := root / "state" / "cc-unichat").mkdir(parents=True)
         db_path = home / "log.db"
+        wal_path = Path(f"{db_path}-wal")
         (home / "config.toml").write_text(perf.CONFIG)
         with os.fdopen(os.open(home / "webhook-secret", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fp:
             fp.write(SYNTH_SECRET)
@@ -480,16 +579,21 @@ def measure(
         }
         env |= dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"), closed)
         build = subprocess.run([ccu, "--version"], env=env, capture_output=True, text=True, timeout=30).stdout.strip()
+        timings: dict[str, float] = {}
         scoped_drive: str | None = None
         try:
+            t_c = time.perf_counter()
             scoped_drive = prepare_db(ccu, fix, db_path, root, env)
+            timings["carry"] = round((time.perf_counter() - t_c) * 1000, 1)
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
             errors["carry"] = str(err)
 
         if "carry" not in errors and subprocess.run(
             [ccu, "index", "--help"], env=env, capture_output=True, timeout=30
         ).returncode == 0:
+            t_i = time.perf_counter()
             idx = subprocess.run([ccu, "index", str(db_path)], env=env, capture_output=True, text=True, timeout=180)
+            timings["index"] = round((time.perf_counter() - t_i) * 1000, 1)
             if idx.returncode != 0:
                 errors["index"] = idx.stderr.strip()[-200:]
 
@@ -520,31 +624,48 @@ def measure(
         try:
             if "carry" in errors:
                 raise RuntimeError(errors["carry"])
-            proc1, _ = start_daemon()
+            proc1, start1_ms = start_daemon()
+            timings["start1"] = round(start1_ms, 1)
+            t_s = time.perf_counter()
             drain(db_path, proc1, timeout=SETTLE_TIMEOUT)
+            timings["settle1"] = round((time.perf_counter() - t_s) * 1000, 1)
             with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
                 seq0 = db.execute("select max(seq) from events").fetchone()[0] or 0
 
-            search = SearchWorker(sock, perf.ABSENT, scoped_drive or DRIVE, scope=scoped_drive)
+            origin = time.perf_counter()
+            search = SearchWorker(sock, perf.ABSENT, scoped_drive or DRIVE, scope=scoped_drive, origin=origin)
             search.start()
-            search.resume()
-            burst = asyncio.run(run_paced(burst_frames, rate_hz=BURST_HZ))
+            sampler = ProcSampler(proc1.pid, wal_path, origin, "burst")
+            sampler.start()
+            search.resume("burst")
+            burst = asyncio.run(run_paced(burst_frames, rate_hz=BURST_HZ, origin=origin))
             search.pause()
+            sampler.close()
+            burst_proc = list(sampler.rows)
+            sampler = None
+            post_burst_db = _db_stats(db_path)
 
-            pre = asyncio.run(run_paced(pre_frames, rate_hz=None))
+            pre = asyncio.run(run_paced(pre_frames, rate_hz=None, origin=origin))
             peak_mb = max(peak_mb, memory(proc1.pid, "VmHWM"))
             stop_proc(proc1)
 
             proc2, restart_ms = start_daemon()
-            restart_cold = asyncio.run(run_paced(restart_frame, rate_hz=None))
+            restart_cold = asyncio.run(run_paced(restart_frame, rate_hz=None, origin=origin))
             acked_pre = set(pre.acked_guids)
-            redelivery = asyncio.run(run_paced([(g, f) for g, f in pre_frames if g in acked_pre], rate_hz=None))
+            redelivery = asyncio.run(run_paced([(g, f) for g, f in pre_frames if g in acked_pre], rate_hz=None, origin=origin))
 
-            search.resume()
-            sustained = asyncio.run(run_paced(sustained_frames, rate_hz=SUSTAINED_HZ))
+            sampler = ProcSampler(proc2.pid, wal_path, origin, "sustained")
+            sampler.start()
+            search.resume("sustained")
+            sustained = asyncio.run(run_paced(sustained_frames, rate_hz=SUSTAINED_HZ, origin=origin))
             search.pause()
+            sampler.close()
+            sustained_proc = list(sampler.rows)
+            sampler = None
 
+            t_d = time.perf_counter()
             drain(db_path, proc2, timeout=DRAIN_TIMEOUT)
+            timings["drain2"] = round((time.perf_counter() - t_d) * 1000, 1)
             peak_mb = max(peak_mb, memory(proc2.pid, "VmHWM"))
             stop_proc(proc2)
 
@@ -586,6 +707,60 @@ def measure(
             expected = set(burst.acked_guids + pre.acked_guids + restart_cold.acked_guids + sustained.acked_guids)
             metrics |= audit_db(db_path, seq0, expected)
 
+            all_proc = burst_proc + sustained_proc
+            wal_drops = [
+                [r[0], round(prev[1] / 1024, 1), round(r[1] / 1024, 1)]
+                for prev, r in zip(all_proc, all_proc[1:])
+                if prev[1] - r[1] > 65536
+            ]
+            s_by_phase: dict[str, list[float]] = {}
+            for ph, _, _, ms in search.samples:
+                s_by_phase.setdefault(ph, []).append(ms)
+            stall_ev = [
+                (t0, t0 + ms / 1000.0) for _, t0, ms, _ in burst.samples if ms >= 25.0
+            ] + [
+                (t0, t0 + ms / 1000.0) for _, _, t0, ms in search.samples if ms >= 80.0
+            ]
+            diagnostics = {
+                "timings_ms": timings,
+                "post_burst_db": post_burst_db,
+                "burst": {
+                    "p50": _pct(burst.latencies, 0.50),
+                    "p95": _pct(burst.latencies, 0.95),
+                    "p99": _pct(burst.latencies, 0.99),
+                    "max": _pct(burst.latencies, 1.0),
+                    "over_10ms": sum(v > 10.0 for v in burst.latencies),
+                    "over_50ms": sum(v > 50.0 for v in burst.latencies),
+                    "over_100ms": sum(v > 100.0 for v in burst.latencies),
+                    "top": sorted(burst.samples, key=lambda x: x[2], reverse=True)[:8],
+                },
+                "search": {
+                    "p50": _pct(search.latencies, 0.50),
+                    "p95": _pct(search.latencies, 0.95),
+                    "p99": _pct(search.latencies, 0.99),
+                    "max": _pct(search.latencies, 1.0),
+                    "over_20ms": sum(v > 20.0 for v in search.latencies),
+                    "over_50ms": sum(v > 50.0 for v in search.latencies),
+                    "over_100ms": sum(v > 100.0 for v in search.latencies),
+                    "by_phase": {
+                        ph: {"n": len(vs), "p50": _pct(vs, 0.50), "p99": _pct(vs, 0.99), "max": _pct(vs, 1.0)}
+                        for ph, vs in s_by_phase.items()
+                    },
+                    "top": sorted(search.samples, key=lambda x: x[3], reverse=True)[:8],
+                },
+                "sustained": {
+                    "p50": _pct(sustained.latencies, 0.50),
+                    "p95": _pct(sustained.latencies, 0.95),
+                    "max": _pct(sustained.latencies, 1.0),
+                    "top": sorted(sustained.samples, key=lambda x: x[2], reverse=True)[:3],
+                },
+                "wal": {
+                    "max_kb": round(max((r[1] for r in all_proc), default=0) / 1024, 1),
+                    "drops": wal_drops[:16],
+                },
+                "stalls": _stall_windows(all_proc, stall_ev),
+            }
+
             for label, phase in phases:
                 if phase.errors:
                     errors[label] = f"{len(phase.errors)} failed; first: {phase.errors[0]}"
@@ -594,6 +769,8 @@ def measure(
         except (RuntimeError, OSError, sqlite3.Error) as err:
             errors["run"] = str(err)
         finally:
+            if sampler is not None:
+                sampler.close()
             if search is not None:
                 search.close()
             for proc in procs:
@@ -601,7 +778,10 @@ def measure(
 
     with closing(sqlite3.connect(f"file:{fix}?mode=ro", uri=True)) as db:
         total = db.execute("select max(seq) from events").fetchone()[0]
-    out.write_text(json.dumps({"build": build, "events": total, "metrics": metrics, "errors": errors}, indent=1))
+    payload: dict[str, Any] = {"build": build, "events": total, "metrics": metrics, "errors": errors}
+    if diagnostics:
+        payload["diagnostics"] = diagnostics
+    out.write_text(json.dumps(payload, indent=1))
 
 
 def compare(base: Mapping[str, Any], cand: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -692,6 +872,8 @@ def main() -> None:
         compared.add_argument(arg, type=Path)
     accepted = sub.add_parser("accept")
     accepted.add_argument("candidate", type=Path)
+    diaged = sub.add_parser("diag")
+    diaged.add_argument("candidate", type=Path)
     a = parser.parse_args()
     match a.command:
         case "fixture":
@@ -723,6 +905,9 @@ def main() -> None:
                 head = "missing candidate result"
             print(head, *rows, sep="\n")
             sys.exit(f"acceptance failed: {'; '.join(failures)}" if failures else 0)
+        case "diag":
+            data = json.loads(a.candidate.read_text())
+            print(json.dumps({"metrics": data.get("metrics"), "errors": data.get("errors"), "diagnostics": data.get("diagnostics")}, indent=2))
 
 
 if __name__ == "__main__":
