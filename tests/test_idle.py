@@ -913,6 +913,17 @@ async def test_own_lane_coordinator_guard_preserves_sibling_alerts_handoffs_and_
     async def stub_reads(id: str, effect: Effect, st: State) -> Outcome:
         return "cci.read", "cci:ccu", {}
 
+    async def stub_judge(id: str, effect: Effect, st: State) -> Outcome:
+        q = effect.data["question"]
+        ans = {
+            "route": {"lane": "lane-a", "channel": "C1"},
+            "post": {"waits": False, "breaks": []},
+            "advice": {"note": None},
+            "picks": {"picks": []},
+            "compatible": {"carried": []},
+        }
+        return "judge.answered", effect.data["about"], {"question": q, **ans.get(q, {})}
+
     execs = {
         **EXECUTORS,
         "cci.follow": stub_follow,
@@ -921,7 +932,7 @@ async def test_own_lane_coordinator_guard_preserves_sibling_alerts_handoffs_and_
         "run.start": stub_start,
         "run.check": stub_alive,
         "run.follow": stub_alive,
-        "judge": judge,
+        "judge": stub_judge,
         "react": react,
         "publish": publish,
         "title": title,
