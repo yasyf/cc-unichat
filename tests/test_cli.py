@@ -2592,6 +2592,7 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
 @pytest.mark.anyio
 async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import gc
+    import threading
 
     DriveLog(tmp_path / "log.db").db.close()
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
@@ -2608,8 +2609,10 @@ async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: py
     async def noop(*_: Any, **__: Any) -> None:
         return None
 
-    async def on_webhook(*_: Any) -> contextlib.AbstractAsyncContextManager[None]:
+    async def on_webhook(running: Any, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
         seen["frozen"] = gc.get_freeze_count()
+        seen["autockpt"] = int(running.store.db.execute("pragma wal_autocheckpoint").fetchone()[0])
+        seen["ckpt_alive"] = sum(1 for t in threading.enumerate() if t.name == "ccu-wal-checkpoint" and t.is_alive())
         if not ready.done():
             ready.set_result(None)
         return contextlib.nullcontext()
@@ -2630,6 +2633,8 @@ async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: py
     try:
         await asyncio.wait_for(ready, 5.0)
         assert seen["frozen"] > 0
+        assert seen["autockpt"] == 0
+        assert seen["ckpt_alive"] == 1
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -2638,3 +2643,67 @@ async def test_serve_freezes_startup_heap_for_gc(tmp_path: Path, monkeypatch: py
             server.close()
             await server.wait_closed()
     assert gc.get_freeze_count() == 0
+    assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())
+
+
+@pytest.mark.anyio
+async def test_wal_checkpointer_recovers_after_pinned_reader_and_failed_checkpoint(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "log.db"
+    writer = sqlite3.connect(path, isolation_level=None)
+    reader = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+    try:
+        writer.execute("pragma journal_mode = wal")
+        writer.execute("pragma synchronous = normal")
+        writer.execute("pragma wal_autocheckpoint = 0")
+        writer.execute("create table t (id integer primary key, body text)")
+        writer.execute("insert into t values (1, ?)", ("a" * 4096,))
+
+        # Pin an older read snapshot so passive checkpoint cannot pass frame 1 yet.
+        reader.execute("begin")
+        assert reader.execute("select count(*) from t").fetchone() == (1,)
+        for i in range(2, 12):
+            writer.execute("insert into t values (?, ?)", (i, "x" * 4096))
+
+        results: list[tuple[int, int, int]] = []
+        failed_once = False
+        orig_step = cli._WalCheckpointer._step
+
+        def traced_step(self: cli._WalCheckpointer, db: sqlite3.Connection, wal: Path) -> tuple[int, int, int] | None:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise sqlite3.OperationalError("simulated transient checkpoint error")
+            res = orig_step(self, db, wal)
+            if res is not None:
+                results.append(res)
+            return res
+
+        ckpt = cli._WalCheckpointer(path, interval=0.02)
+        ckpt._step = traced_step.__get__(ckpt, cli._WalCheckpointer)  # type: ignore[method-assign]
+        ckpt.start()
+        try:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not results and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            assert failed_once and results
+            assert any(log_f > ckpt_f for _, log_f, ckpt_f in results)
+
+            # Release the pinned reader and verify passive checkpoint catches up completely.
+            reader.execute("commit")
+            reader.close()
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not any(b == 0 and log_f == ckpt_f for b, log_f, ckpt_f in results):
+                assert asyncio.get_running_loop().time() < deadline, results
+                await asyncio.sleep(0.02)
+        finally:
+            await ckpt.close()
+            assert not ckpt._thread.is_alive()
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            reader.close()
+        writer.close()
+
+    with contextlib.closing(sqlite3.connect(path)) as reopened:
+        assert reopened.execute("select count(*) from t").fetchone() == (11,)

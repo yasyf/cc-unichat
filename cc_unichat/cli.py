@@ -10,13 +10,15 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import IO, Any
 
@@ -47,6 +49,38 @@ DEFAULT_VERBS = (
     *"context put|drive check|drive start|drive revise|drive stop".split("|"),
 )
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
+WAL_CHECKPOINT_INTERVAL = 0.5
+
+
+class _WalCheckpointer:
+    def __init__(self, path: Path, interval: float = WAL_CHECKPOINT_INTERVAL) -> None:
+        self._path, self._interval, self._stop = path, interval, threading.Event()
+        self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
+
+    def _step(self, db: sqlite3.Connection, wal: Path) -> tuple[int, int, int] | None:
+        if not (wal.exists() and wal.stat().st_size > 0):
+            return None
+        row = db.execute("pragma wal_checkpoint(passive)").fetchone()
+        return (int(row[0]), int(row[1]), int(row[2])) if row else None
+
+    def _run(self) -> None:
+        wal = Path(f"{self._path}-wal")
+        with suppress(sqlite3.Error), closing(sqlite3.connect(self._path, isolation_level=None, timeout=0.0)) as db:
+            while not self._stop.wait(self._interval):
+                with suppress(OSError, sqlite3.Error):
+                    self._step(db, wal)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    async def close(self) -> None:
+        self._stop.set()
+        try:
+            if self._thread.is_alive():
+                await asyncio.to_thread(self._thread.join)
+        finally:
+            if self._thread.is_alive():
+                self._thread.join()
 
 
 def check_doc(kind: str, value: str, *, reasons: bool = False) -> Any:
@@ -256,6 +290,7 @@ async def serve() -> None:
         except BaseException:
             store.db.close()
             raise
+        checkpointer: _WalCheckpointer | None = None
         dashboard = web.Web(running)
         try:
             table["subscribe"] = intake.subscriber(running, raw["owner"])
@@ -304,7 +339,10 @@ async def serve() -> None:
                 )
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
             running.started()
+            store.db.execute("pragma wal_autocheckpoint = 0")
             gc.freeze()
+            checkpointer = _WalCheckpointer(store.path)
+            checkpointer.start()
             async with await running.listen(HOME / "ccu.sock") as server:
                 async with await webhook.listen(running, key):
                     if reconciler is not None:
@@ -323,6 +361,8 @@ async def serve() -> None:
                     d.timer.cancel()
             await dashboard.close()
             await WATCHER.close()
+            if checkpointer is not None:
+                await checkpointer.close()
             store.db.close()
             gc.unfreeze()
 
