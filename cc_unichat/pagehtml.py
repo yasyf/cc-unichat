@@ -15,7 +15,7 @@ from .run import SECRET
 _CTRL_BAD = re.compile(r"[\x00-\x1f\x7f\s\\\"'<>]")
 _REL_PATH = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9._~/%-]*$")
 _INLINE_RE = re.compile(r"`([^`\n]+)`|\{([^{}|\r\n\s]+)\|([^{}|\r\n]+)\}|\[([^\]\r\n]+)\]\(([^\s)\r\n]+)\)")
-_EMPH_RE = re.compile(r"\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|(?<=^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)")
+_EMPH_RE = re.compile(r"\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|(?:(?<=^)|(?<=[\s(]))\*([^*\n]+)\*(?=[\s).,;:!?]|$)")
 _NON_FLOW = re.compile(
     r"^(?:sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|gantt|pie|journey|gitGraph|mindmap|timeline|quadrantChart|requirementDiagram|C4\w+|sankey-beta|xychart-beta|block-beta|packet-beta)\b",
     re.I,
