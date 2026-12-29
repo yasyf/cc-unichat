@@ -14,7 +14,7 @@ from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower
 from .model import Effect, Lane, State
 from .reduce import HANDLERS
-from .webhook import deliver
+from .webhook import deliveries
 
 ADDRESS = ("127.0.0.1", 7377)
 DRIVES = {"github": ("github",), "trunk": ("ejected",), "context": ("ccu.context",), "ccu": ()}
@@ -48,6 +48,28 @@ def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
     return repo, {"guid": record["id"], "event": EVENTS[record["topic"]], "numbers": numbers, **found}
 
 
+def _seen(state: State, stream_id: str, seq_n: int) -> bool:
+    return isinstance(fl := state.subjects.get(stream_id), Follower) and seq_n <= fl.cursor
+
+
+def _emit(
+    daemon: Daemon,
+    stream_id: str,
+    seq_n: int | None,
+    rows: list[tuple[str, str, Mapping[str, Any]]],
+    *,
+    advance_empty: bool = False,
+) -> None:
+    if not rows:
+        if seq_n is not None and advance_empty:
+            daemon.submit("cci.record", stream_id, {"seq": seq_n})
+        return
+    if seq_n is not None:
+        k, s, d = rows[-1]
+        rows = [*rows[:-1], (k, s, dict(d) | {"_cci": [stream_id, seq_n]})]
+    daemon.submit_batch(rows)
+
+
 def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
     if isinstance(drive := record.get("drive"), str) and (drive == "ccu" or drive.startswith("ccu-")):
         if isinstance(raw_seq := record["seq"], bool):
@@ -55,8 +77,8 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         if (to := record.get("to")) is not None and not isinstance(to, list):
             raise TypeError("ccu record to must be a list")
         seq_n = int(raw_seq)
-        if drive == "ccu" and getattr(daemon, "drive", ""):
-            if isinstance(fl := daemon.state.subjects.get(CCU), Follower) and seq_n <= fl.cursor:
+        if drive == "ccu" and daemon.drive:
+            if _seen(daemon.state, CCU, seq_n):
                 return
             box = f"@{drive}"
             if not any(
@@ -84,12 +106,21 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         data = {"text": text, "cci": record["seq"]} | ({"name": name} if name else {})
         daemon.submit("context.put", record.get("lane") or "", data)
     elif record["drive"] == "trunk":
+        seq_n = int(raw) if (raw := record.get("seq")) is not None else None
+        if seq_n is not None and _seen(daemon.state, "cci:trunk", seq_n):
+            return
         name, _, num = record["refs"]["prs"][0].partition("#")
-        for change in named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []}):
-            if change.queued:
-                daemon.submit("change.landing", change.id, {"head": change.queued, "error": record["text"]})
-    elif (found := github(record)) is not None:
-        deliver(daemon, *found)
+        matched = named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []})
+        rows = [("change.landing", c.id, {"head": c.queued, "error": record["text"]}) for c in matched if c.queued]
+        _emit(daemon, "cci:trunk", seq_n, rows, advance_empty=bool(matched))
+    elif record.get("drive") == "github" or "topic" in record:
+        seq_n = int(raw) if (raw := record.get("seq")) is not None else None
+        if seq_n is not None and _seen(daemon.state, "cci:github", seq_n):
+            return
+        if (found := github(record)) is None:
+            return
+        rows = deliveries(daemon.state, *found, isolated=bool(daemon.drive))
+        _emit(daemon, "cci:github", seq_n, rows)
 
 
 def follower(daemon: Daemon | Drives) -> Executor:
@@ -110,18 +141,29 @@ def follower(daemon: Daemon | Drives) -> Executor:
         if target is None:
             return None
         params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES.get(drive, ()))]
-        if isinstance(stream := state.subjects.get(subject), Follower) and stream.cursor:
+        stream = state.subjects.get(subject)
+        anchored = isinstance(stream, Follower) and (stream.cursor > 0 or stream.anchored)
+        if anchored:
             params.append(f"since={stream.cursor}")
         writer: asyncio.StreamWriter | None = None
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(*ADDRESS, limit=25 * 1024 * 1024), CONNECT)
             writer.write(f"GET /v1/stream?{'&'.join(params)} HTTP/1.0\r\nAccept: text/event-stream\r\n\r\n".encode())
-            status = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)).split(b" ", 2)[1]
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)
+            lines_h = raw_head.split(b"\r\n")
+            status = lines_h[0].split(b" ", 2)[1]
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
             if isinstance(daemon, Drives) and daemon.store.paused(target.drive):
                 return None
-            target.submit("cci.up", subject, attempt)
+            up_data = dict(attempt)
+            if not anchored:
+                for hdr in lines_h[1:]:
+                    name, sep, val = hdr.partition(b":")
+                    if sep and name.strip().lower() == b"x-cci-head" and (raw_v := val.strip()).isdigit():
+                        up_data["cursor"] = int(raw_v)
+                        break
+            target.submit("cci.up", subject, up_data)
             if drive == "github":
                 target.submit("github.missed", drive, {})
             async for line in reader:

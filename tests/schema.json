@@ -106,6 +106,10 @@
       "default": true,
       "type": "str | None"
     },
+    "mail_anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "mail_cursor": {
       "default": true,
       "type": "int"
@@ -630,6 +634,10 @@
     }
   },
   "Follower": {
+    "anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "attempt": {
       "default": true,
       "type": "int"
@@ -1562,6 +1570,10 @@
     }
   },
   "Transport": {
+    "anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "attempt": {
       "default": true,
       "type": "int"

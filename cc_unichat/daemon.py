@@ -7,7 +7,7 @@ import json
 import re
 import socket
 import time
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -19,7 +19,7 @@ from . import changes, clock, config, context, curate, doc, drive, hosts, pictur
 from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
-from .log import DriveLog, DriveSlice, Log
+from .log import DriveLog, DriveSlice, Log, Row
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
@@ -541,6 +541,25 @@ class Daemon:
             self.append("host.woke", "host", {}, None, None)
         self.drift = drift
 
+    def _commit(self, write: Callable[[State, float], tuple[State, list[tuple[str, Effect]], list[Event]]]) -> State:
+        was_paused = self._is_paused()
+        if not was_paused:
+            self.wake()
+        before, at = self.state, self.now()
+        slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
+        try:
+            self.state, outbox, evs = write(before, at)
+        finally:
+            if slot_tok is not None:
+                hosts.SLOT_COUNTS.reset(slot_tok)
+        return self._finish_append(before, was_paused, at, outbox, evs) if evs else self.state
+
+    def submit_batch(self, rows: Sequence[Row]) -> State:
+        if not self.ready:
+            raise RuntimeError(STARTING)
+        self.drain()
+        return self._commit(lambda before, at: self.log.append_batch(before, at, rows))
+
     def append(
         self,
         kind: str,
@@ -551,23 +570,23 @@ class Daemon:
         *,
         build: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> State:
-        was_paused = self._is_paused()
-        if not was_paused:
-            self.wake()
-        before, at, ev_data = self.state, self.now(), data
-        slot_tok = hosts.SLOT_COUNTS.set(self.slots.view(self.drive)) if self.slots else None
-        try:
+        def write(before: State, at: float) -> tuple[State, list[tuple[str, Effect]], list[Event]]:
+            ev_data = data
             if build is not None:
                 def _capture(seq: int) -> Mapping[str, Any]:
                     nonlocal ev_data
                     ev_data = build(seq)
                     return ev_data
-                self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued, build=_capture)
+                after, outbox = self.log.append(before, at, kind, subject, data, done, queued, build=_capture)
             else:
-                self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
-        finally:
-            if slot_tok is not None:
-                hosts.SLOT_COUNTS.reset(slot_tok)
+                after, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+            return after, outbox, [Event(after.seq, at, kind, subject, ev_data)]
+
+        return self._commit(write)
+
+    def _finish_append(
+        self, before: State, was_paused: bool, at: float, outbox: list[tuple[str, Effect]], evs: list[Event]
+    ) -> State:
         if self._coord_ref is before.subjects:
             for _, eff in outbox:
                 if eff.kind == "run.start" and eff.data.get("role") == "owner" and (ln := eff.data.get("about")):
@@ -577,19 +596,20 @@ class Daemon:
                     elif turns[(i := bisect.bisect_left(turns, item)) : i + 1] != [item]:
                         turns.insert(i, item)
             self._coord_ref = self.state.subjects
-        moved = self.state.subjects.get(subject)
         self.awake.set()
-        for woke, task in self.followers.items():
-            if subject == task or (isinstance(moved, Run) and moved.about == task) or before.subjects.get(task) is not self.state.subjects.get(task):
-                woke.set()
-        for watch in self.watchers:
-            watch(before, self.state, Event(self.state.seq, at, kind, subject, ev_data))
-        if kind in ("run.ended", "deadline.fired") and isinstance(moved, Run):
-            if not moved.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}):
-                self.log.drop(*ids)
-                for id in ids:
-                    if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
-                        task.cancel()
+        for ev in evs:
+            moved = self.state.subjects.get(ev.subject)
+            for woke, task in self.followers.items():
+                if ev.subject == task or (isinstance(moved, Run) and moved.about == task) or before.subjects.get(task) is not self.state.subjects.get(task):
+                    woke.set()
+            for watch in self.watchers:
+                watch(before, self.state, ev)
+            if ev.kind in ("run.ended", "deadline.fired") and isinstance(moved, Run):
+                if not moved.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == ev.subject}):
+                    self.log.drop(*ids)
+                    for id in ids:
+                        if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
+                            task.cancel()
         if gone := {
             id.removeprefix("cci:")
             for id in (self.state.changed(before) or ())

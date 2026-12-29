@@ -146,7 +146,7 @@ def subject_row(s: Subject) -> dict[str, Any]:
     skip = (
         ("brief", "ledger", "briefed", "paused")
         if isinstance(s, Lane)
-        else ("kinds", "mail", "operator", "operator_session", "mail_cursor")
+        else ("kinds", "mail", "operator", "operator_session", "mail_cursor", "mail_anchored")
         if isinstance(s, Ask)
         else ()
     )
