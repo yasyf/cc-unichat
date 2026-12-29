@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from .changes import Approval
 from .doc import Doc
-from .model import OWNER, Ask, Decision, Event, Lane, State, Subject, dashboard
+from .model import OWNER, Ask, Decision, Event, Lane, State, Subject, dashboard, until
 from .reduce import HANDLERS, Result, about, lane_of, on, owning, route
 
 core_said, core_routed = HANDLERS["owner.said"], HANDLERS["judge:route"]
@@ -47,7 +47,13 @@ def said(state: State, event: Event) -> Result:
     thread = event.data.get("thread")
     found = bound(state, event.data["channel"], thread) if thread else None
     if thread and found is None:
-        return state, []
+        root = about(state, f"{event.data['channel']}/{thread.replace('.', '')}")
+        if not (isinstance(root, Ask) and root.open and root.lane is None and root.about is None):
+            return state, []
+        if any(a.source == event.subject for a in state.of(Ask)):
+            return state, []
+        ask = Ask(id=f"ask-{event.seq}", wait=until(root.id), words=event.data["text"], source=event.subject, about=root.id)
+        return state.put(ask), []
     state, effects = core_said(state, event)
     ask = state.subjects.get(f"ask-{event.seq}")
     if found is None or ask is None:

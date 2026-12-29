@@ -6461,3 +6461,301 @@ async def test_linked_page_shell_isolation_closing_tags_redaction_links_and_csp(
                 t.cancel()
         store.db.close()
 
+
+@pytest.mark.anyio
+async def test_early_thread_replies_before_judge_placement_survive_delay_restart_and_redelivery(tmp_path: Path) -> None:
+    """Real intake over transport.sock proves early thread replies arriving before judge placement
+    survive placement delay, restart, and redelivery in exact order once, while foreign/unowned stay silent."""
+    at = 1_700_050_000.0
+    drives_db = tmp_path / "drives.db"
+    st0 = log.DriveLog(drives_db)
+    for dr, ln, ch, words in (
+        ("ask-10", "lane-a", "C1", "Alpha"),
+        ("ask-20", "lane-b", "C2", "Beta"),
+        ("ask-30", "lane-c", "C3", "Gamma"),
+    ):
+        s = State().put(
+            Lane(id=ln, wait=OWNER, channel=ch),
+            Ask(id=dr, wait=OWNER, words=words, source=dr, lane=ln),
+        )
+        st0.persist(dr, State(), s, {}, full=True)
+    st0.pause("ask-30", True)
+    st0.db.close()
+
+    root_ts = "1700000000.000100"
+    p_root_ts = "1700000000.000600"
+    slack_frames: list[dict[str, Any]] = [
+        {
+            "id": "f-root",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C1",
+            "link": "https://acme.slack.com/archives/C1/p1700000000000100",
+            "text": "root ask",
+        },
+        {
+            "id": "f-reply1",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C1",
+            "thread_ts": root_ts,
+            "link": f"https://acme.slack.com/archives/C1/p1700000000000200?thread_ts={root_ts}",
+            "text": "first early reply",
+        },
+        {
+            "id": "f-reply2",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C1",
+            "thread_ts": root_ts,
+            "link": f"https://acme.slack.com/archives/C1/p1700000000000300?thread_ts={root_ts}",
+            "text": "second early reply",
+        },
+        {
+            "id": "f-foreign",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C1",
+            "thread_ts": "1700000000.009999",
+            "link": "https://acme.slack.com/archives/C1/p1700000000000400?thread_ts=1700000000.009999",
+            "text": "foreign thread reply",
+        },
+        {
+            "id": "f-unowned",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C999",
+            "thread_ts": "1700000000.008888",
+            "link": "https://acme.slack.com/archives/C999/p1700000000000500?thread_ts=1700000000.008888",
+            "text": "unowned channel reply",
+        },
+        {
+            "id": "f-paused-root",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C3",
+            "link": "https://acme.slack.com/archives/C3/p1700000000000600",
+            "text": "paused root",
+        },
+        {
+            "id": "f-paused-reply",
+            "kind": "message",
+            "user": "U1",
+            "channel": "C3",
+            "thread_ts": p_root_ts,
+            "link": f"https://acme.slack.com/archives/C3/p1700000000000700?thread_ts={p_root_ts}",
+            "text": "paused early reply",
+        },
+    ]
+    acked_by_conn: list[list[str]] = []
+    drop_conn = asyncio.Event()
+
+    async def slack_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        my_acks: list[str] = []
+        acked_by_conn.append(my_acks)
+        try:
+            if not await reader.readline():
+                return
+            writer.write(b'{"ok":true}\n')
+            await writer.drain()
+            for fr in slack_frames:
+                writer.write((json.dumps(fr) + "\n").encode())
+                await writer.drain()
+            while True:
+                read_t = asyncio.create_task(reader.readline())
+                drop_t = asyncio.create_task(drop_conn.wait())
+                done, pending = await asyncio.wait({read_t, drop_t}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                if drop_t in done:
+                    drop_conn.clear()
+                    break
+                raw_ack = read_t.result()
+                if not raw_ack:
+                    break
+                my_acks.append(json.loads(raw_ack)["ack"])
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    sock_path = tmp_path / "transport.sock"
+    slack_srv = await asyncio.start_unix_server(slack_handler, sock_path)
+
+    async def wait_for(pred: Any, limit: float = 10.0) -> None:
+        deadline = asyncio.get_running_loop().time() + limit
+        while not pred():
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+
+    async def close_drives(dr: Drives, st_db: log.DriveLog) -> None:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        tasks = [*(t for d in dr.daemons.values() for t in list(d.running)), *list(dr.tasks)]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        st_db.db.close()
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    try:
+        # Phase 1: Judge placement is delayed; root + 2 early replies arrive before placement finishes.
+        judge_calls_1: list[dict[str, Any]] = []
+        starts_1: list[dict[str, Any]] = []
+        reacts_1: list[dict[str, Any]] = []
+        fault_tells: list[dict[str, Any]] = []
+        hold_judge = asyncio.Event()
+
+        async def delayed_judge(_oid: str, effect: Effect, _state: State) -> Any:
+            judge_calls_1.append(dict(effect.data))
+            await hold_judge.wait()
+            return None
+
+        async def rec_start(_oid: str, effect: Effect, _state: State) -> None:
+            starts_1.append(dict(effect.data))
+
+        async def rec_react(_oid: str, effect: Effect, _state: State) -> None:
+            reacts_1.append(dict(effect.data))
+
+        async def rec_tell(_oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+            fault_tells.append(dict(effect.data))
+            return "operator.told", effect.data["about"], {}
+
+        st1 = log.DriveLog(drives_db)
+        execs1: dict[str, Any] = {
+            "judge": delayed_judge,
+            "run.start": rec_start,
+            "react": rec_react,
+            "operator.tell": rec_tell,
+            "hear": noop,
+            "title": noop,
+            "status": noop,
+            "publish": noop,
+        }
+        dr1 = Drives(st1, execs1, now=lambda: at + 10.0, fault_mailbox="")
+        execs1["subscribe"] = intake.subscriber(dr1, "U1", sock_path)
+        try:
+            dr1.started()
+            dr1.daemons["ask-10"].submit("transport.start", intake.TRANSPORT, {})
+            dr1.resume()
+            await wait_for(lambda: len(acked_by_conn) == 1 and len(acked_by_conn[0]) >= 6 and len(judge_calls_1) == 1)
+            assert set(acked_by_conn[0]) == {"f-root", "f-reply1", "f-reply2", "f-foreign", "f-paused-root", "f-paused-reply"}
+            assert "f-unowned" not in acked_by_conn[0]
+            st_a1 = dr1.daemons["ask-10"].state
+            by_words_1 = {a.words: a for a in st_a1.of(Ask)}
+            assert {"root ask", "first early reply", "second early reply"} <= set(by_words_1)
+            assert "foreign thread reply" not in by_words_1 and "unowned channel reply" not in by_words_1
+            root_ask = by_words_1["root ask"]
+            r1_ask, r2_ask = by_words_1["first early reply"], by_words_1["second early reply"]
+            assert root_ask.lane is None and r1_ask.lane is None and r2_ask.lane is None
+            assert (r1_ask.about, r2_ask.about) == (root_ask.id, root_ask.id)
+            assert [c["about"] for c in judge_calls_1] == [root_ask.id]
+            assert starts_1 == [] and fault_tells == []
+            assert "heard:f-foreign" in st_a1.subjects
+            assert all("p1700000000000400" not in r["ref"] for r in reacts_1)
+            assert st1.db.execute("select frame, sent from unclaimed").fetchall() == [("f-unowned", 0)]
+            assert [a.words for a in dr1.daemons["ask-20"].state.of(Ask)] == ["Beta"]
+            assert [a.words for a in dr1.daemons["ask-30"].state.of(Ask)] == ["Gamma"]
+            assert st1.db.execute("select count(*) from inbox where drive = 'ask-30'").fetchone()[0] == 2
+        finally:
+            await close_drives(dr1, st1)
+
+        # Phase 2: Restart mid-placement, redeliver all frames, then complete judge placement + redeliver again + resume paused.
+        release_a = asyncio.Event()
+        release_c = asyncio.Event()
+        judge_calls_2: list[dict[str, Any]] = []
+        starts_2: list[dict[str, Any]] = []
+
+        async def gated_judge(_oid: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+            judge_calls_2.append(dict(effect.data))
+            ch = effect.data.get("channel")
+            if ch == "C1":
+                await release_a.wait()
+                return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "channel": "C1"}
+            await release_c.wait()
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-c", "channel": "C3"}
+
+        async def rec_start_2(_oid: str, effect: Effect, _state: State) -> None:
+            starts_2.append(dict(effect.data))
+
+        st2 = log.DriveLog(drives_db)
+        execs2: dict[str, Any] = {
+            "judge": gated_judge,
+            "run.start": rec_start_2,
+            "operator.tell": rec_tell,
+            "hear": noop,
+            "title": noop,
+            "react": noop,
+            "status": noop,
+            "publish": noop,
+        }
+        phase2_t0 = time.monotonic()
+        dr2 = Drives(st2, execs2, now=lambda: at + 20.0 + (time.monotonic() - phase2_t0), fault_mailbox="")
+        execs2["subscribe"] = intake.subscriber(dr2, "U1", sock_path)
+        try:
+            dr2.started()
+            dr2.resume()
+            await wait_for(lambda: len(acked_by_conn) == 2 and len(acked_by_conn[1]) >= 6 and len(judge_calls_2) >= 1)
+            # Redelivery before placement added zero duplicate asks or runs.
+            assert [a.words for a in dr2.daemons["ask-10"].state.of(Ask)].count("root ask") == 1
+            assert [a.words for a in dr2.daemons["ask-10"].state.of(Ask)].count("first early reply") == 1
+            assert [a.words for a in dr2.daemons["ask-10"].state.of(Ask)].count("second early reply") == 1
+            assert starts_2 == []
+
+            # Complete judge placement for ask-10 -> original + 2 replies placed & delivered ONCE in exact order in ONE run.
+            release_a.set()
+            await wait_for(lambda: len(starts_2) == 1)
+            st_a2 = dr2.daemons["ask-10"].state
+            by_words_2 = {a.words: a for a in st_a2.of(Ask)}
+            r_id, e1_id, e2_id = by_words_2["root ask"].id, by_words_2["first early reply"].id, by_words_2["second early reply"].id
+            want_seqs = [reduce.seq(r_id), reduce.seq(e1_id), reduce.seq(e2_id)]
+            assert want_seqs == sorted(want_seqs)
+            assert (by_words_2["root ask"].lane, by_words_2["first early reply"].lane, by_words_2["second early reply"].lane) == (
+                "lane-a",
+                "lane-a",
+                "lane-a",
+            )
+            assert by_words_2["first early reply"].about is None and by_words_2["second early reply"].about is None
+            assert starts_2[0]["lane"] == "lane-a" and starts_2[0]["role"] == "owner" and starts_2[0]["events"] == want_seqs
+            owner_run = st_a2[starts_2[0]["run"]]
+            assert owner_run.inbox == tuple(want_seqs) and owner_run.asks == frozenset({r_id, e1_id, e2_id})
+            tok_lp = run.LOG_PATH.set(drives_db)
+            try:
+                loaded = run.load_events(st_a2, owner_run.inbox, drive="ask-10")
+            finally:
+                run.LOG_PATH.reset(tok_lp)
+            assert [ev["data"]["text"] for ev in loaded] == ["root ask", "first early reply", "second early reply"]
+
+            # Force disconnect + full redelivery AFTER placement -> still once, zero extra starts, zero cross-drive leak.
+            drop_conn.set()
+            await wait_for(lambda: len(acked_by_conn) >= 3 and len(acked_by_conn[2]) >= 6)
+            assert len(starts_2) == 1
+            assert [a.words for a in dr2.daemons["ask-10"].state.of(Ask)].count("first early reply") == 1
+            assert [a.words for a in dr2.daemons["ask-10"].state.of(Ask)].count("second early reply") == 1
+            assert "foreign thread reply" not in [a.words for a in dr2.daemons["ask-10"].state.of(Ask)]
+            assert [a.words for a in dr2.daemons["ask-20"].state.of(Ask)] == ["Beta"]
+            assert st2.db.execute("select frame, sent from unclaimed").fetchall() == [("f-unowned", 0)]
+            assert fault_tells == []
+
+            # Resume paused drive ask-30 -> queued root + early reply drain in order once into one run on lane-c.
+            assert "seq" in dr2.answer({"drive": "ask-30", "kind": "drive.resumed", "subject": "ask-30", "data": {}})
+            await wait_for(lambda: any(c.get("channel") == "C3" for c in judge_calls_2) and len(dr2.daemons["ask-30"].state.of(Ask)) == 3)
+            release_c.set()
+            await wait_for(lambda: len(starts_2) == 2)
+            st_c2 = dr2.daemons["ask-30"].state
+            by_c = {a.words: a for a in st_c2.of(Ask)}
+            want_c = [reduce.seq(by_c["paused root"].id), reduce.seq(by_c["paused early reply"].id)]
+            assert starts_2[1]["lane"] == "lane-c" and starts_2[1]["events"] == want_c
+            assert st_c2[starts_2[1]["run"]].inbox == tuple(want_c)
+        finally:
+            await close_drives(dr2, st2)
+    finally:
+        drop_conn.set()
+        slack_srv.close()
+        await slack_srv.wait_closed()
+
