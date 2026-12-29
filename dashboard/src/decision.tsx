@@ -1,21 +1,20 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
-import { Blocks, normalizeTable, RichText, TableView, type LinkMap, type PageBlock } from "./blocks";
+import { Blocks, normalizeVisualBlock, RichText, type LinkMap, type PageBlock } from "./blocks";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
 import { TrialFrame, type TrialBlock } from "./trial";
 import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, revealElement } from "./types";
 
 export interface DecisionOption { id: string; label: string }
-export interface DecisionTable { columns?: readonly unknown[] | null; rows?: readonly unknown[] | null }
-export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null; why?: string | null }
+export interface DecisionGlance { tone?: string | null; status?: string | null; changed?: string | null; next?: string | null }
 export interface DecisionItem {
   id: string; title?: string | null; revision?: string | null; since?: number | null;
   blocking?: number | null; blockers?: readonly BlockerInput[] | null;
-  story?: string | null; status?: string | null; next?: string | null; glance?: DecisionGlance | null;
+  story?: string | null; glance?: DecisionGlance | null;
   recommended?: string | null; reason?: string | null; options?: readonly DecisionOption[] | null;
-  consequences?: Readonly<Record<string, string>> | null; explanation?: string | null;
-  tables?: readonly DecisionTable[] | null; page_url?: string | null; links?: LinkMap | null;
-  card_blocks?: readonly PageBlock[] | null; page_blocks?: readonly PageBlock[] | null; blocks?: readonly PageBlock[] | null;
+  consequences?: Readonly<Record<string, string>> | null;
+  page_url?: string | null; links?: LinkMap | null;
+  card_blocks?: readonly PageBlock[] | null; page_blocks?: readonly PageBlock[] | null;
 }
 export interface RetainedAnswer {
   id: string; title?: string | null; label: string; answer_seq: number | null;
@@ -23,10 +22,12 @@ export interface RetainedAnswer {
 }
 export type DecisionNoticeKind = "pending" | "saved" | "undone" | "conflict" | "updated" | "missing" | "error";
 export interface DecisionNotice { kind: DecisionNoticeKind; text: string }
-export interface PendingRetry { decisionId: string; optionId?: string | null }
+export interface AnswerPayload { drive: string; id: string; option_id: string; revision: string; request_id: string }
+export interface PendingRetry { payload: AnswerPayload; label: string }
 export type InFlightAction =
-  | { kind: "answer"; decisionId: string; optionId: string }
-  | { kind: "undo"; decisionId: string; answerSeq: number };
+  | { kind: "answer"; payload: AnswerPayload }
+  | { kind: "undo"; drive: string; id: string; answer_seq: number }
+  | { kind: "approve"; url: string; head: string; request_id: string };
 
 export interface DecisionPanelProps {
   decision: DecisionItem | null;
@@ -58,7 +59,6 @@ export interface WaitingListProps {
   onSelect: (decisionId: string) => void;
 }
 
-const BARE_STATUS_RE = /^(?:open|waiting|pending|done|closed|answered|active|running)$/i;
 const SAFE_PAGE_URL_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*$/;
 const FOLD_TITLES: Record<string, string> = { compare: "Compare options", table: "Supporting table", links: "Supporting links", code: "Supporting code" };
 const CLS = {
@@ -138,33 +138,38 @@ function pageCoversCardTable(pageBlocks: readonly PageBlock[], cardTable: PageBl
   });
 }
 
+function visualSig(b: PageBlock | null | undefined): string | null {
+  if (!b || typeof b !== "object") return null;
+  const n = b.kind === "visual" ? normalizeVisualBlock(b) : b;
+  const src = typeof n.source === "string" ? n.source.replace(/\s+/g, " ").trim() : "";
+  if (n.kind === "diagram") return isRecord(n.arch) ? `arch:${JSON.stringify(n.arch)}` : `diagram:${n.format === "dot" ? "dot" : "mermaid"}:${src}`;
+  if (n.kind === "chart") return `chart:${JSON.stringify(n.data ?? n.spec ?? "")}`;
+  if (n.kind === "compare") return `compare:${JSON.stringify(n.options ?? [])}`;
+  if (n.kind === "image") return `image:${nonEmptyText(n.src)}`;
+  return n.kind === "before_after" ? `ba:${JSON.stringify([n.before, n.after])}` : null;
+}
+
 function deriveDecisionView(decision: DecisionItem) {
   const card = Array.isArray(decision.card_blocks) ? decision.card_blocks : [];
   const page = Array.isArray(decision.page_blocks) ? decision.page_blocks : [];
-  const generic = Array.isArray(decision.blocks) ? decision.blocks : [];
+  const hasPage = page.length > 0;
 
-  const storyBlock = [...card, ...page, ...generic].find((b) => storyTexts(b).length > 0) ?? null;
+  const storyBlock = [...card, ...page].find((b) => storyTexts(b).length > 0) ?? null;
   const summaryText = nonEmptyText(decision.story);
   const leadBlocks: PageBlock[] = [];
   const seenTexts = new Set<string>();
   const addLead = (b: PageBlock, texts: string[]) => { leadBlocks.push(b); texts.forEach((t) => seenTexts.add(t)); };
-  if (storyBlock) {
-    addLead(storyBlock, storyTexts(storyBlock));
-    if (summaryText && !isRedundant(summaryText, seenTexts)) addLead({ kind: "text", text: summaryText }, [normText(summaryText)]);
-  } else if (summaryText) {
-    addLead({ kind: "text", text: summaryText }, [normText(summaryText)]);
-  } else {
+  if (storyBlock) addLead(storyBlock, storyTexts(storyBlock));
+  if (summaryText && !isRedundant(summaryText, seenTexts)) addLead({ kind: "text", text: summaryText }, [normText(summaryText)]);
+  else if (!leadBlocks.length) {
     const firstText = card.find((b) => b?.kind === "text" && nonEmptyText(b.text));
     if (firstText) addLead(firstText, [normText(firstText.text)]);
   }
   const leadKeys = new Set(leadBlocks.map(blockKey));
 
-  const rawG = decision.glance && typeof decision.glance === "object" ? decision.glance : null;
-  const topStatus = nonEmptyText(decision.status);
-  let gStatus = nonEmptyText(rawG?.status) || (!rawG && !BARE_STATUS_RE.test(topStatus) ? topStatus : "");
-  let gNext = nonEmptyText(rawG?.next) || (!rawG ? nonEmptyText(decision.next) : "");
-  let gChanged = nonEmptyText(rawG?.changed), gWhy = nonEmptyText(rawG?.why), gTone = nonEmptyText(rawG?.tone);
-  let hoisted: PageBlock | null = null;
+  const rawG = isRecord(decision.glance) ? decision.glance : null;
+  let gStatus = nonEmptyText(rawG?.status), gNext = nonEmptyText(rawG?.next), gChanged = nonEmptyText(rawG?.changed);
+  let gWhy = "", gTone = nonEmptyText(rawG?.tone), hoisted: PageBlock | null = null;
   if (!gStatus && !gNext && !gChanged) {
     hoisted = [...page, ...card].find((b) => b?.kind === "status" && !Array.isArray(b.items) && (nonEmptyText(b.status) || nonEmptyText(b.next) || nonEmptyText(b.text))) ?? null;
     if (hoisted) {
@@ -193,7 +198,7 @@ function deriveDecisionView(decision: DecisionItem) {
   const usedCardBlocks = new Set<PageBlock>(), usedCardTexts = new Set<string>();
   const hasCardTable = tableIdx !== -1;
   let comparisonTitle = "", comparisonBlocks: PageBlock[] = [];
-  if (hasCardTable && (page.length === 0 || !pageCoversCardTable(page, card[tableIdx]))) {
+  if (hasCardTable && (!hasPage || !pageCoversCardTable(page, card[tableIdx]))) {
     const cardTable = card[tableIdx];
     usedCardBlocks.add(cardTable);
     const before: PageBlock[] = [], after: PageBlock[] = [];
@@ -213,22 +218,24 @@ function deriveDecisionView(decision: DecisionItem) {
     comparisonBlocks = [...before, { ...cardTable, title: "", text: showIntro ? cardTable.text : "", fold: false }, ...after];
   }
 
-  let detailsSource = "", trialBlocks: PageBlock[] = [], detailBlocks: PageBlock[] = [];
-  for (const [source, raw] of [["page_blocks", page], ["card_blocks", card], ["blocks", generic]] as const) {
-    if (!raw.length) continue;
-    const filtered = raw.filter(
-      (b) => b && typeof b.kind === "string" && b.kind !== "options" && !isDupLead(b) && !usedCardBlocks.has(b) && !(b.kind === "text" && isRedundant(b.text, usedCardTexts)),
-    );
-    trialBlocks = filtered.filter((b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true);
-    const tuck = source === "page_blocks" && trialBlocks.length > 0;
-    detailBlocks = filtered.filter((b) => !trialBlocks.includes(b)).map((b) => {
+  const detailsSource = hasPage ? "page_blocks" : card.length ? "card_blocks" : "";
+  const pageVisualSigs = hasPage ? new Set(page.map(visualSig).filter((s): s is string => s !== null)) : null;
+  const cardVisuals = pageVisualSigs
+    ? card.filter((b) => { const sig = visualSig(b); return sig !== null && !usedCardBlocks.has(b) && !pageVisualSigs.has(sig); })
+    : [];
+  const filtered = (hasPage ? page : card).filter(
+    (b) => b && typeof b.kind === "string" && b.kind !== "options" && !isDupLead(b) && !usedCardBlocks.has(b) && !(b.kind === "text" && isRedundant(b.text, usedCardTexts)),
+  );
+  const trialBlocks = filtered.filter((b) => b.kind === "custom" && !nonEmptyText(b.group) && b.fold !== true);
+  const tuck = hasPage && trialBlocks.length > 0;
+  const detailBlocks = [
+    ...cardVisuals,
+    ...filtered.filter((b) => !trialBlocks.includes(b)).map((b) => {
       const k = b.kind === "visual" ? String(b.visual ?? "") : b.kind;
       const foldable = k === "compare" || k === "table" || k === "links" || k === "code" || k.startsWith("code:");
       return tuck && b.fold !== false && b.fold !== true && !nonEmptyText(b.group) && foldable ? { ...b, fold: true, title: defaultFoldTitle(b) } : b;
-    });
-    detailsSource = source;
-    break;
-  }
+    }),
+  ];
 
   const optionsBlock = [...card, ...page].find((b) => b?.kind === "options") ?? null;
   const recommended =
@@ -261,11 +268,7 @@ export function DecisionPanel({
   const lastFocusToken = React.useRef(0);
   const lastReceipt = React.useRef<{ key: string | null; token: number }>({ key: null, token: 0 });
 
-  const fallbackRetained = React.useMemo(
-    () => (retainedAnswer && !retainedAnswer.decision ? { id: retainedAnswer.id, title: retainedAnswer.title ?? retainedAnswer.id } : null),
-    [retainedAnswer?.id, retainedAnswer?.title, retainedAnswer?.decision],
-  );
-  const activeDecision: DecisionItem | null = retainedAnswer ? retainedAnswer.decision ?? fallbackRetained : decision;
+  const activeDecision: DecisionItem | null = decision ?? retainedAnswer?.decision ?? null;
   const busy = Boolean(inFlight);
   const hasTitle = !drivesError && !loading && hasDrives && !driveError && Boolean(activeDecision);
 
@@ -295,7 +298,7 @@ export function DecisionPanel({
       blocks.length ? <Blocks blocks={blocks} links={view.links} renderCustom={renderCustomTrial} /> : null;
     const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
     const trial = run(view.trialBlocks), comparison = run(view.comparisonBlocks), details = run(view.detailBlocks);
-    return { lead, glance, trial, comparison, details, native: Boolean(lead || glance || trial || comparison || details) };
+    return { lead, glance, trial, comparison, details };
   }, [view]);
 
   const stateCard = (kind: "error-state" | "empty-state", title: string, text: string, retry?: () => void) => (
@@ -322,13 +325,9 @@ export function DecisionPanel({
     const blockingCount = getBlockingCount(activeDecision);
     const since = formatTimestampSec(activeDecision.since);
     const options = normalizeOptions(activeDecision.options);
-    const lockedForRetry = Boolean(pendingRetry && pendingRetry.decisionId === activeDecision.id);
+    const lockedForRetry = Boolean(pendingRetry && pendingRetry.payload.id === activeDecision.id);
     const canUndo = canUndoRetained(retainedAnswer);
-    const undoingThis = Boolean(retainedAnswer && inFlight?.kind === "undo" && inFlight.decisionId === retainedAnswer.id);
-    const explanation = slots.native ? "" : nonEmptyText(activeDecision.explanation);
-    const legacyTables = slots.native || !Array.isArray(activeDecision.tables)
-      ? []
-      : activeDecision.tables.filter((t) => isRecord(t) && normalizeTable(t.columns, t.rows) !== null);
+    const undoingThis = Boolean(retainedAnswer && inFlight?.kind === "undo" && inFlight.id === retainedAnswer.id);
 
     cardBody = (
       <React.Fragment key={activeDecision.id}>
@@ -404,7 +403,7 @@ export function DecisionPanel({
                   <div className="options-group flex flex-col gap-[0.45rem] sm:gap-2.5" role="group" aria-labelledby="options-prompt">
                     {options.map((option, idx) => {
                       const isRec = view.recommended !== null && option.label === view.recommended;
-                      const isPending = inFlight?.kind === "answer" && inFlight.decisionId === activeDecision.id && inFlight.optionId === option.id && (!notice || notice.kind === "pending");
+                      const isPending = inFlight?.kind === "answer" && inFlight.payload.id === activeDecision.id && inFlight.payload.option_id === option.id && (!notice || notice.kind === "pending");
                       const consequence = getOptionNote(activeDecision, option, view.optionsBlock, view.hasCardTable);
                       const cId = consequence ? `option-consequence-${idx}` : undefined;
                       return (
@@ -448,18 +447,10 @@ export function DecisionPanel({
             {slots.comparison}
           </section>
         )}
-        {explanation && <p className="decision-explanation m-0 text-[0.9375rem] leading-relaxed whitespace-pre-line break-words text-foreground"><RichText text={explanation} links={view.links} /></p>}
         {slots.details && (
           <div className="decision-blocks flex min-w-0 flex-col gap-3" data-source={view.detailsSource}>
             {slots.comparison && view.detailsSource === "page_blocks" && <span className={`${CLS.eyebrow} decision-details-eyebrow`}>Page details</span>}
             {slots.details}
-          </div>
-        )}
-        {legacyTables.length > 0 && (
-          <div className="evidence-tables flex min-w-0 flex-col gap-3">
-            {legacyTables.map((tbl, i) => (
-              <TableView key={i} columns={tbl.columns} rows={tbl.rows} label="Decision evidence table" links={view.links} />
-            ))}
           </div>
         )}
         {isValidPageUrl(activeDecision.page_url) && (

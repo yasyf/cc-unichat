@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Blocks, RichText, mergeLinkMaps, resolveLinkTarget, type PageBlock } from "./blocks";
+import { DecisionPanel, type DecisionItem } from "./decision";
 
 test("RichText and split link maps enforce 4497c093 semantics and explicit {} deny-all", () => {
   expect(mergeLinkMaps(null, {})).toBeNull();
@@ -81,4 +82,55 @@ test("Blocks renders native evidence, pictures, folds, shared ./ui controls, and
   expect(withoutCustom).not.toContain('data-block-kind="custom"');
   expect(withoutCustom).not.toContain("<a ");
   expect(withoutCustom).toContain(">plain</p>");
+});
+
+test("DecisionPanel preserves distinct card Mermaid visual alongside page_blocks, deduplicates matching visuals, and retains consequences", () => {
+  const cardFlow = "flowchart LR\n  ing[Ingest] --> buf[Ring buffer] --> sink[Archive sink]";
+  const base: DecisionItem = {
+    id: "dec-mermaid",
+    title: "Keep synthetic ring buffer?",
+    options: [{ id: "opt-keep", label: "Keep buffer" }, { id: "opt-drop", label: "Drop buffer" }],
+    consequences: { "Keep buffer": "Absorbs nightly bursts." },
+    card_blocks: [
+      { kind: "story", happened: "Bursts spiked.", matters: "Drops packets without buffer." },
+      { kind: "visual", visual: "mermaid", source: cardFlow, caption: "Card pipeline flow" },
+    ],
+    page_blocks: [
+      { kind: "text", title: "Page notes", text: "Page narrative without diagram." },
+    ],
+  };
+
+  const withDistinct = renderToStaticMarkup(
+    <DecisionPanel
+      decision={base}
+      inFlight={{ kind: "answer", payload: { drive: "d1", id: "dec-mermaid", option_id: "opt-keep", revision: "r1", request_id: "q1" } }}
+      onAnswer={() => {}}
+      onUndo={() => {}}
+      onRetry={() => {}}
+    />,
+  );
+  expect(withDistinct).toContain('data-source="page_blocks"');
+  expect(withDistinct).toContain("Card pipeline flow");
+  expect(withDistinct).toContain('data-node-id="buf"');
+  expect(withDistinct).toContain("Page narrative without diagram.");
+  expect(withDistinct).toContain("Absorbs nightly bursts.");
+  expect(withDistinct).toContain("Saving…");
+
+  const withDuplicate = renderToStaticMarkup(
+    <DecisionPanel
+      decision={{
+        ...base,
+        page_blocks: [
+          ...base.page_blocks!,
+          { kind: "diagram", format: "mermaid", source: "flowchart LR\n ing[Ingest] --> buf[Ring buffer] --> sink[Archive sink]", caption: "Page pipeline flow" },
+        ],
+      }}
+      onAnswer={() => {}}
+      onUndo={() => {}}
+      onRetry={() => {}}
+    />,
+  );
+  expect(withDuplicate.match(/pb-svg-diagram/g)?.length).toBe(1);
+  expect(withDuplicate).toContain("Page pipeline flow");
+  expect(withDuplicate).not.toContain("Card pipeline flow");
 });

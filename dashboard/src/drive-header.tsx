@@ -5,7 +5,6 @@ import {
   isPositiveInt,
   nonEmptyText,
   partitionDrives,
-  resolveHeaderState,
   type DriveHeaderProps,
   type DriveSummaryItem,
 } from "./types";
@@ -175,7 +174,8 @@ export function DriveHeader({
     nonEmptyText(driveData?.name) ||
     nonEmptyText(activeSummary?.name) ||
     (drivesLoading ? "Loading drive…" : "Private preview");
-  const headerState = resolveHeaderState(driveData, activeSummary);
+  const stateSource = driveData ?? activeSummary;
+  const headerStateText = nonEmptyText(stateSource?.state);
   const waitingNum = Array.isArray(driveData?.decisions)
     ? driveData.decisions.length
     : typeof activeSummary?.waiting === "number" && Number.isFinite(activeSummary.waiting)
@@ -210,10 +210,10 @@ export function DriveHeader({
             <Badge
               id="drive-state"
               variant="secondary"
-              data-active={headerState ? (headerState.active ? "true" : "false") : undefined}
-              hidden={hideStatusBadges || !headerState}
+              data-active={headerStateText ? (isDriveActive(stateSource) ? "true" : "false") : undefined}
+              hidden={hideStatusBadges || !headerStateText}
             >
-              {headerState?.text ?? ""}
+              {headerStateText}
             </Badge>
             <Badge
               id="drive-waiting"

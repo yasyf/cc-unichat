@@ -63,10 +63,6 @@ const FOLD_SUMMARY_CLS = "pb-fold-summary flex min-h-11 cursor-pointer list-none
 const trunc = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
 
-export function hasLinkMap(links: unknown): links is LinkMap {
-  return isRecord(links);
-}
-
 export function resolveSafeHref(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const t = raw.trim();
@@ -82,15 +78,15 @@ export function resolveSafeHref(raw: unknown): string | null {
 }
 
 export function resolveLinkTarget(target: string, links: LinkMap | null = null): string | null {
-  if (!hasLinkMap(links)) return resolveSafeHref(target);
+  if (!isRecord(links)) return resolveSafeHref(target);
   return Object.prototype.hasOwnProperty.call(links, target) && typeof links[target] === "string"
     ? resolveSafeHref(links[target]) : null;
 }
 
 export function mergeLinkMaps(cardLinks: unknown, pageLinks: unknown): LinkMap | null {
-  const hasCard = hasLinkMap(cardLinks), hasPage = hasLinkMap(pageLinks);
+  const hasCard = isRecord(cardLinks), hasPage = isRecord(pageLinks);
   const pageNonEmpty = hasPage && Object.keys(pageLinks).length > 0;
-  return hasCard || pageNonEmpty ? { ...(hasCard ? cardLinks : {}), ...(hasPage ? pageLinks : {}) } : null;
+  return hasCard || pageNonEmpty ? { ...(hasCard ? (cardLinks as LinkMap) : {}), ...(hasPage ? (pageLinks as LinkMap) : {}) } : null;
 }
 
 function resolveSafeImageSrc(raw: unknown): string | null {
@@ -142,7 +138,7 @@ const SafeLink = ({ href, label }: { href: string; label: string }) => (
 
 export function RichText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
-  const mapped = hasLinkMap(links);
+  const mapped = isRecord(links);
   return <>{tokenize(text, mapped ? REF_LINK_RE : PAGE_LINK_RE, (m) => {
     const label = m[2].trim();
     if (!label) return null;
@@ -161,7 +157,7 @@ const emphasisNodes = (text: string, at: number): React.ReactNode => (
 
 function InlineText({ text, links = null }: RichTextProps) {
   if (typeof text !== "string" || !text) return null;
-  const mapped = hasLinkMap(links);
+  const mapped = isRecord(links);
   return <>{tokenize(text, INLINE_TOKEN_RE, (m) => {
     if (m[1] !== undefined) return <code key={m.index} className="pb-inline-code rounded bg-secondary px-1 py-0.5 font-mono text-[0.85em]">{m[1]}</code>;
     if (m[2] !== undefined && m[3] !== undefined) {
@@ -206,7 +202,7 @@ function CodeView({ source, language = "" }: { source: unknown; language?: strin
   );
 }
 
-export function normalizeTable(columns: unknown, rows: unknown) {
+function normalizeTable(columns: unknown, rows: unknown) {
   const cols = Array.isArray(columns) ? columns.map((c) => (typeof c === "string" ? c : String(c ?? ""))) : [];
   const normRows: Array<{ cells: Array<{ text: string; tone: Tone | null }>; tone: Tone | null }> = [];
   for (const row of Array.isArray(rows) ? rows : []) {
@@ -226,7 +222,7 @@ export function normalizeTable(columns: unknown, rows: unknown) {
   return normRows.length > 0 && colCount > 0 ? { cols, normRows, hasCols, colCount } : null;
 }
 
-export function TableView({ columns, rows, label = "Decision detail table", links = null }: {
+function TableView({ columns, rows, label = "Decision detail table", links = null }: {
   columns: unknown; rows: unknown; label?: string; links?: LinkMap | null;
 }) {
   const data = normalizeTable(columns, rows);
@@ -585,7 +581,7 @@ function StoryStepper({ beats, links }: { beats: Array<{ label: string; text: st
   );
 }
 
-function normalizeVisualBlock(block: PageBlock): PageBlock {
+export function normalizeVisualBlock(block: PageBlock): PageBlock {
   const visual = nonEmptyText(block.visual), source = typeof block.source === "string" ? block.source : "", caption = block.caption;
   if (visual === "chart" || visual === "compare" || visual === "arch") {
     try {
@@ -792,7 +788,7 @@ function GroupTabs({ name, members }: { name: string; members: Array<{ label: st
 
 export function Blocks({ blocks, links = null, renderCustom }: BlocksProps) {
   if (!Array.isArray(blocks) || !blocks.length) return null;
-  const linkMap = hasLinkMap(links) ? links : null, seenGroups = new Set<string>(), out: React.ReactNode[] = [];
+  const linkMap = isRecord(links) ? (links as LinkMap) : null, seenGroups = new Set<string>(), out: React.ReactNode[] = [];
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i];
     if (!block || typeof block !== "object" || typeof block.kind !== "string") continue;

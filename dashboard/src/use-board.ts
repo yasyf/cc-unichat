@@ -2,14 +2,13 @@ import * as React from "react";
 import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, normalizePastDecisions, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem, type PastDecision } from "./types";
 import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
-import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption } from "./decision";
+import { canUndoRetained, normalizeOptions, type AnswerPayload, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption, type InFlightAction, type PendingRetry } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
 
 type BoardNotice = DecisionNotice & { receipt?: number; option_id?: string; label?: string };
 
 interface Decision extends DecisionItem {
   page_content_url?: string | null;
-  bundle?: unknown;
 }
 
 interface BoardDriveData extends DriveContextData {
@@ -22,14 +21,6 @@ interface RetainedAnswer {
   drive: string; id: string; decision: Decision; title: string; label: string;
   option_id: string | null; answer_seq: number; undo_until: number | null | undefined;
 }
-interface AnswerPayload {
-  drive: string; id: string; option_id: string; revision: string; request_id: string;
-}
-interface PendingRetry { payload: AnswerPayload; label: string; }
-type InFlightAction =
-  | { kind: "answer"; payload: AnswerPayload }
-  | { kind: "undo"; drive: string; id: string; answer_seq: number }
-  | { kind: "approve"; url: string; head: string; request_id: string };
 type BoardRoute =
   | { kind: "drive"; driveId: string | null }
   | { kind: "approval"; drive: string; lane: string; id: string };
@@ -666,6 +657,7 @@ export function useBoard(options: UseBoardOptions = {}) {
     ...snap,
     ...ctrl.actions,
     retainedAnswer: scopedRetained,
+    pendingRetry: snap.pendingRetry?.payload.drive === snap.selectedDriveId ? snap.pendingRetry : null,
     waitingDecisions: snap.driveData?.decisions ?? [],
     activeDecision,
     headerProps,
