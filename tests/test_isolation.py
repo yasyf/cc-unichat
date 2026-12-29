@@ -6744,7 +6744,7 @@ async def test_early_thread_replies_before_judge_placement_survive_delay_restart
 
             # Resume paused drive ask-30 -> queued root + early reply drain in order once into one run on lane-c.
             assert "seq" in dr2.answer({"drive": "ask-30", "kind": "drive.resumed", "subject": "ask-30", "data": {}})
-            await wait_for(lambda: any(c.get("channel") == "C3" for c in judge_calls_2) and len(dr2.daemons["ask-30"].state.of(Ask)) == 3)
+            await wait_for(lambda: any(c.get("channel") == "C3" for c in judge_calls_2) and len(list(dr2.daemons["ask-30"].state.of(Ask))) == 3)
             release_c.set()
             await wait_for(lambda: len(starts_2) == 2)
             st_c2 = dr2.daemons["ask-30"].state
