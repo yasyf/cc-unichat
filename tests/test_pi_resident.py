@@ -2666,7 +2666,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
 
     async def fake_change_grade(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         return "change.graded", effect.data["change"], {
-            "head": effect.data["head"], "read": effect.data["read"], "verdict": "green",
+            "head": effect.data["head"], "read": effect.data["head"], "verdict": "green",
         }
 
     async def fake_judge(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
