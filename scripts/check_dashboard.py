@@ -2667,7 +2667,7 @@ def _run_split_page_flow(browser, origin: str, store: SyntheticStore) -> None:
     with store.lock:
         native = _native_drive()
         # Give n-logs both a card link and a page link to prove client-side link merge across drive + page JSON
-        native["decisions"][0]["card_blocks"][3]["reason"] = (
+        native["decisions"][0]["card_blocks"][-1]["reason"] = (
             "Every synthetic log outlives its host ({card-note|card log note})."
         )
         native["decisions"][0]["card_links"] = {"card-note": "https://docs.example/card-logs"}
