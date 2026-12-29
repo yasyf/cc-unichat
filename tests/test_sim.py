@@ -500,7 +500,7 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
                     "request_id": "sim-preview-req-1",
                 },
             )
-            assert ans.status_code == 200 and ans.json()["recorded"] is True
+            assert ans.status_code == 200 and ans.json()["saved"] is True and ans.json()["label"] == "Ship"
         assert (link_home / "log.db").read_bytes() == orig_log_bytes
         assert list(prod_home.iterdir()) == []
     finally:
