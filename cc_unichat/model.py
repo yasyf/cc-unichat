@@ -519,12 +519,13 @@ class Items(ItemsView[Any, Any]):
 def edges_of(s: Subject | None, *, refs: bool = True) -> set[tuple[str, str]]:
     if s is None:
         return set()
-    out = s.edges(refs=refs) if isinstance(s, Post) else s.edges()
+    fn = getattr(s, "edges", None)
+    out = s.edges(refs=refs) if isinstance(s, Post) else fn() if fn is not None else set()
     if refs and isinstance(s, Decision) and s.open:
         out.update(("dec_cite", t) for t in doc.doc_cited(s.doc))
     if a := getattr(s, "ask", None):
         out.add(("of_ask", a))
-    if s.open and not isinstance(s, Task | Run) and (ln := getattr(s, "lane", None)):
+    if getattr(s, "open", False) and not isinstance(s, Task | Run) and (ln := getattr(s, "lane", None)):
         out.add(("lane_open", ln))
     return out
 
