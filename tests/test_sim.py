@@ -400,7 +400,8 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
             drives_res = await client.get("/api/drives")
             assert drives_res.status_code == 200
             by_id = {d["id"]: d for d in drives_res.json()["drives"]}
-            assert {"ask-1", "ask-21", "ask-32"} == set(by_id)
+            assert {"ask-1", "ask-21", "ask-32"} <= set(by_id)
+            assert any(k.endswith(".defect-41.0") for k in by_id)
 
             inc = (await client.get("/api/drives/ask-21")).json()
             assert len(inc["decisions"]) == 1
