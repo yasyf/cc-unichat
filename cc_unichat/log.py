@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import dataclasses
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
+import textwrap
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
@@ -1822,13 +1827,139 @@ def _fail(bad: object, msg: str) -> None:
         raise StateError(msg)
 
 
-def _fence_drive_db(store: DriveLog | Path | str, src: Path, tbls: Collection[str]) -> None:
+def _source_stamp(db: sqlite3.Connection, tbls: Collection[str]) -> str:
+    h = hashlib.sha256()
+    for tbl, q in (
+        ("events", "select seq, drive, at, kind, subject, data from events order by seq, drive"),
+        ("subjects", "select drive, id, kind, data from subjects order by drive, id"),
+        ("state", "select drive, key, value from state order by drive, key"),
+        ("outbox", "select drive, id, kind, data from outbox order by drive, id"),
+        ("inbox", "select id, drive, kind, subject, data, frame from inbox order by id"),
+        ("carried", "select drive, row, why, data from carried order by drive, row"),
+        ("heard", "select frame from heard order by frame"),
+        ("deliveries", "select id, repo, guid, data from deliveries order by id"),
+        ("unclaimed", "select frame, kind, subject, data, at, sent from unclaimed order by frame"),
+    ):
+        if tbl not in tbls:
+            continue
+        h.update(tbl.encode() + b"\0")
+        for r in db.execute(q):
+            h.update(json.dumps(r, separators=(",", ":")).encode() + b"\n")
+    return h.hexdigest()
+
+
+def _write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _prove_old_startup(staged_tmp: Path) -> None:
+    repo = Path(__file__).resolve().parent.parent
+    chk = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "-q", f"{OLD_RETURN_SHA}^{{commit}}"],
+        capture_output=True, text=True,
+    )
+    if chk.returncode != 0 or chk.stdout.strip() != OLD_RETURN_SHA:
+        raise StateError(
+            f"OLD {OLD_RETURN_SHA} startup proof failed before activation: commit missing from git object store"
+        )
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-proof-") as td_str:
+        td = Path(td_str)
+        arc = subprocess.run(["git", "-C", str(repo), "archive", OLD_RETURN_SHA, "cc_unichat"], capture_output=True)
+        if arc.returncode != 0:
+            raise StateError(f"OLD {OLD_RETURN_SHA} startup proof failed before activation: {arc.stderr.decode(errors='replace').strip()}")
+        tar = subprocess.run(["tar", "-x", "-C", str(td)], input=arc.stdout, capture_output=True)
+        if tar.returncode != 0:
+            raise StateError(f"OLD {OLD_RETURN_SHA} startup proof failed before activation: {tar.stderr.decode(errors='replace').strip()}")
+        home_root, state_root, cfg_root = td / "home", td / "xdg-state", td / "xdg-cfg"
+        old_home = state_root / "cc-unichat"
+        for d in (home_root, old_home, cfg_root / "unichat"):
+            d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(staged_tmp, old_home / "log.db")
+        (old_home / "config.toml").write_text('owner = "U0"\n')
+        env = {k: v for k, v in os.environ.items() if k not in ("CCU_URL", "CCU_RUN", "CCU_RUN_FILE", "CCU_DRIVE")} | {
+            "HOME": str(home_root),
+            "XDG_STATE_HOME": str(state_root),
+            "XDG_CONFIG_HOME": str(cfg_root),
+            "CCU_LOG_LOCK": str(old_home / "log.lock"),
+        }
+        probe = textwrap.dedent(f"""
+            import asyncio, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(td)!r})
+            import cc_unichat
+            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve())
+            from cc_unichat.daemon import Daemon
+            from cc_unichat.effects import EXECUTORS
+            from cc_unichat.log import Log
+
+            async def main() -> None:
+                async def inert(*_):
+                    await asyncio.Event().wait()
+                lg = Log(Path({str(old_home / "log.db")!r}))
+                st = lg.replay()
+                evs = lg.events()
+                lg.pending(), lg.queued()
+                at = max(1000.0, max((e.at for e in evs), default=1000.0) + 1.0)
+                execs = dict.fromkeys(list(EXECUTORS) + ["cci.follow", "cci.reads", "hear", "publish", "run.check", "run.follow", "run.start", "run.steer", "run.stop", "subscribe"], inert)
+                dm = Daemon(lg, execs, now=lambda: at)
+                dm.started()
+                dm.resume()
+                await asyncio.sleep(0)
+                assert dict(dm.state.defects) == dict(st.defects), (dm.state.defects, st.defects)
+                if dm.timer:
+                    dm.timer.cancel()
+                for t in list(dm.running):
+                    t.cancel()
+                if dm.running:
+                    await asyncio.gather(*dm.running, return_exceptions=True)
+                lg.db.close()
+
+            asyncio.run(main())
+        """)
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, timeout=30)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip().splitlines()[-1:] or [f"exit {res.returncode}"]
+            raise StateError(f"OLD {OLD_RETURN_SHA} startup proof failed before activation: {detail[0]}")
+
+
+def _unfence_drive_db(store: DriveLog | Path | str, src: Path, tbls: Collection[str]) -> None:
+    use_open = isinstance(store, DriveLog) and not store.readonly
+    if isinstance(store, DriveLog) and store.readonly and not src.is_file():
+        return
+    with suppress(sqlite3.Error):
+        with nullcontext(store.db) if use_open else closing(sqlite3.connect(src, isolation_level=None, timeout=30.0)) as wdb:
+            wdb.execute("begin immediate")
+            with wdb:
+                for tbl in (t for t in FENCE_TABLES if t in tbls):
+                    for op in ("insert", "update", "delete"):
+                        wdb.execute(f"drop trigger if exists fence_{tbl}_{op[0]}")
+            wdb.execute("pragma wal_checkpoint(truncate)")
+
+
+def _fence_drive_db(
+    store: DriveLog | Path | str, src: Path, tbls: Collection[str], *, expected_stamp: str | None = None
+) -> None:
     use_open = isinstance(store, DriveLog) and not store.readonly
     _fail(isinstance(store, DriveLog) and store.readonly and not src.is_file(), f"cannot fence read-only source {src}")
     try:
         with nullcontext(store.db) if use_open else closing(sqlite3.connect(src, isolation_level=None, timeout=30.0)) as wdb:
             wdb.execute("begin immediate")
             with wdb:
+                if expected_stamp is not None and _source_stamp(wdb, tbls) != expected_stamp:
+                    raise StateError(f"source {src} changed after copy; aborting return before activation")
                 for tbl in (t for t in FENCE_TABLES if t in tbls):
                     for op in ("insert", "update", "delete"):
                         wdb.execute(f"create trigger if not exists fence_{tbl}_{op[0]} before {op} on {tbl} begin select raise(abort, 'DriveLog is fenced after carry_back'); end")
@@ -1837,10 +1968,10 @@ def _fence_drive_db(store: DriveLog | Path | str, src: Path, tbls: Collection[st
         raise StateError(f"cannot fence source {src} against writes: {e}") from e
 
 
-def _same[S: Subject](label: str, items: Collection[S], skip: Collection[str], blockers: list[str]) -> S:
+def _same[S: Subject](label: str, items: Collection[S], skip: Collection[str], notes: list[str]) -> S:
     first = next(iter(items))
     if diff := [f.name for f in dataclasses.fields(first) if f.name not in skip and any(getattr(x, f.name) != getattr(first, f.name) for x in items)]:
-        blockers.append(f"{label} has conflicting {', '.join(diff)} across drives")
+        notes.append(f"{label} has conflicting {', '.join(diff)} across drives")
     return first
 
 
@@ -1848,13 +1979,19 @@ def _same[S: Subject](label: str, items: Collection[S], skip: Collection[str], b
 class ReturnPreflight:
     source: str
     target_sha: str
+    source_stamp: str
     drives: tuple[str, ...]
     inert: tuple[str, ...]
     blockers: tuple[str, ...]
+    manual: tuple[str, ...]
+    unrepresentable: tuple[str, ...]
+    holds: tuple[Mapping[str, Any], ...]
     dead_local_runs: tuple[Mapping[str, Any], ...]
     shared_mailbox: Mapping[str, Any]
     independent_mailboxes: Mapping[str, Mapping[str, Any]]
     spend_ceilings: Mapping[str, Any]
+    archive: Mapping[str, Any]
+    queues: Mapping[str, Any]
 
     @property
     def ok(self) -> bool:
@@ -1865,14 +2002,25 @@ class ReturnPreflight:
 
     def format(self) -> str:
         sm, sp = self.shared_mailbox, self.spend_ceilings
-        ho = "ok" if sm.get("handoff_verified") else "required" if sm.get("handoff_required") else "not-needed"
+        ho = "ok" if sm.get("handoff_verified") else "manual" if sm.get("handoff_required") else "not-needed"
+        status = (
+            f"BLOCKED ({len(self.blockers)} blocker(s))"
+            if self.blockers
+            else f"READY ({len(self.manual)} manual handoff item(s))"
+            if self.manual
+            else "READY"
+        )
         lines = [
-            f"Return preflight ({self.source} -> {self.target_sha}): {'READY' if self.ok else f'BLOCKED ({len(self.blockers)} blocker(s))'}",
+            f"Return preflight ({self.source} -> {self.target_sha}): {status}",
+            f"Source stamp: {self.source_stamp}",
             f"Drives: active={list(self.drives)} inert={list(self.inert)}",
             "Blockers:" + ("" if self.blockers else " (none)"), *(f"  - {b}" for b in self.blockers),
+            *(["Manual handoff items (clear or carry by hand):", *(f"  - {m}" for m in self.manual)] if self.manual else []),
+            *([f"Unrepresentable on OLD {self.target_sha[:12]}:", *(f"  - {u}" for u in self.unrepresentable)] if self.unrepresentable else []),
+            *(["Open holds (carried; clear by hand):", *(f"  - {h['id']} (drives={h['drives']}, deadline={h['deadline']}, why={h['why']})" for h in self.holds)] if self.holds else []),
             *([f"Dead local runs passing unchanged (OLD {self.target_sha[:12]} ends & retries once):", *(f"  - {r['drive']}:{r['run']} (role={r['role']}, about={r['about']}, pid={r['pid']})" for r in self.dead_local_runs)] if self.dead_local_runs else []),
             f"Shared mailbox cci:ccu: cursors={dict(sm.get('cursors') or {})} max={sm.get('max_cursor', 0)} skewed={sm.get('skewed', False)} handoff={ho}",
-            *(["Independent mailboxes (own sequence space):", *(f"  - {mb} (drive={m['drive']}, cursor={m['cursor']}, high_water={m.get('high_water')}, status={m['status']})" for mb, m in sorted(self.independent_mailboxes.items()))] if self.independent_mailboxes else []),
+            *(["Independent mailboxes (own sequence space; unrepresentable on OLD):", *(f"  - {mb} (drive={m['drive']}, cursor={m['cursor']}, high_water={m.get('high_water')}, status={m['status']})" for mb, m in sorted(self.independent_mailboxes.items()))] if self.independent_mailboxes else []),
             "Spend ceilings to review before OLD startup (no automatic config.toml edits):",
             *([f"  zone={sp['zone']} drive={sp['drive']} meta={sp['meta']} meta_base={sp['meta_base']} ranks={sp['ranks']}", *(f"  CHANGED {d['key']}: saved={d['saved']} vs config={d['config']}" for d in sp.get("config_diffs") or ()), *([sp["review_toml"]] if sp.get("review_toml") else [])] if sp.get("available") else ["  (unavailable)"]),
         ]
@@ -1991,6 +2139,15 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
     return True, f"{tag} (dead local)", r.pid if isinstance(r.pid, int) else next(iter(pids))
 
 
+def _check_held_run(d: str, r: Run) -> tuple[bool, str]:
+    tag = f"{d}:{r.id}"
+    if r.pid is not None:
+        gates = [Path(r.stream).with_suffix(".pid"), Path(r.stream)] if r.stream else []
+        if (st_p := _probe_pid(r.pid, gates, check_group=True))[0] != "dead":
+            return False, f"{tag} (held run with {st_p[0]} pid: {st_p[1]})"
+    return True, f"{tag} (held)"
+
+
 def _check_resident_pi_dir(pi_dir: Path, blockers: list[str]) -> None:
     for p in sorted(pi_dir.glob("*.json")) if pi_dir.is_dir() else ():
         try:
@@ -2092,11 +2249,6 @@ def _read_mail_snapshot(
                 blockers.append(f"authoritative source conflicts with saved event for {mb} seq={rseq}")
                 bad = True
         by_seq[rseq] = rec
-    stop = min(hw, upper_bound) if upper_bound is not None else hw
-    for s in range(since + 1, stop + 1):
-        if s not in seen_any:
-            blockers.append(f"gap in authoritative source for {mb}: missing seq={s} (since={since}, high_water={hw})")
-            bad = True
     return {"high_water": hw, "records": by_seq, "complete": not bad}
 
 
@@ -2108,7 +2260,7 @@ def _check_handoff(
     mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> tuple[bool, dict[str, str]]:
     need_shared, need_indep = min_cur < max_cur, bool(indep_mbs)
-    indep_status = {mb: "conflict" if m["bad"] else "unverified" for mb, m in indep_mbs.items()}
+    indep_status = {mb: "conflict" if m["bad"] else "unresolved" for mb, m in indep_mbs.items()}
     if not (need_shared or need_indep or handoff is not None):
         return False, indep_status
 
@@ -2197,9 +2349,10 @@ def _check_handoff(
     if doc is None:
         for rseq, drv, tgt in sorted(required_shared):
             blockers.append(f"missing unread shared mail cci:ccu seq={rseq} drive={drv} target={tgt}")
-        for mb, req_m in sorted(required_indep.items()):
-            d = indep_mbs[mb]["drive"]
-            for rseq, tgt in sorted(req_m):
+        for mb, info in sorted(indep_mbs.items()):
+            d, cur, hw = info["drive"], info["cursor"], info.get("high_water")
+            blockers.append(f"independent follower {mb} (drive={d}, cursor={cur}, high_water={hw}): snapshot is not live drain proof; verify unresolved tail > {cur} by hand")
+            for rseq, tgt in sorted(required_indep.get(mb, {})):
                 blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
         return False, indep_status
 
@@ -2218,7 +2371,7 @@ def _check_handoff(
             shared_errs.append("handoff list has invalid or duplicate covered_seqs")
         else:
             cov_set = set(cov)
-            need_cov = (set(range(min_cur + 1, max_cur + 1)) if need_shared else set()) | set(known_seqs)
+            need_cov = set(known_seqs) | (set(shared_snap["records"]) if shared_snap is not None else set())
             if miss := sorted(need_cov - cov_set):
                 shared_errs.append(f"handoff list has incomplete source coverage: missing seqs {miss}")
         entries = doc.get("entries")
@@ -2277,9 +2430,10 @@ def _check_handoff(
         return shared_ok, indep_status
     if not isinstance(raw_indep, dict):
         blockers.append(f"handoff list missing independent mailbox evidence for: {', '.join(sorted(indep_mbs))}")
-        for mb, req_m in sorted(required_indep.items()):
-            d = indep_mbs[mb]["drive"]
-            for rseq, tgt in sorted(req_m):
+        for mb, info in sorted(indep_mbs.items()):
+            d, cur, hw = info["drive"], info["cursor"], info.get("high_water")
+            blockers.append(f"independent follower {mb} (drive={d}, cursor={cur}, high_water={hw}): snapshot is not live drain proof; verify unresolved tail > {cur} by hand")
+            for rseq, tgt in sorted(required_indep.get(mb, {})):
                 blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
         return shared_ok, indep_status
     if "cci:ccu" in raw_indep:
@@ -2294,11 +2448,15 @@ def _check_handoff(
         box = f"@{mb.removeprefix('cci:')}"
         if mb not in raw_indep:
             blockers.append(f"handoff list missing independent mailbox evidence for {mb}")
+            blockers.append(f"independent follower {mb} (drive={d}, cursor={cur}, high_water={info.get('high_water')}): snapshot is not live drain proof; verify unresolved tail > {cur} by hand")
             for rseq, tgt in sorted(req_m):
                 blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
             continue
         if not isinstance(m := raw_indep[mb], dict):
             blockers.append(f"independent handoff for {mb} must be a JSON object")
+            blockers.append(f"independent follower {mb} (drive={d}, cursor={cur}, high_water={info.get('high_water')}): snapshot is not live drain proof; verify unresolved tail > {cur} by hand")
+            for rseq, tgt in sorted(req_m):
+                blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
             continue
         mb_errs: list[str] = []
         if m.get("mailbox") != mb or m.get("drive") != d:
@@ -2320,8 +2478,11 @@ def _check_handoff(
             if miss := sorted(set(k_seqs) - cov_set_i):
                 mb_errs.append(f"independent handoff for {mb} has incomplete source coverage: missing seqs {miss}")
         entries_i = m.get("entries")
+        seen_i: set[tuple[int, str]] = set()
         if not isinstance(entries_i, list):
             mb_errs.append(f"independent handoff for {mb} entries must be a list")
+            for rseq, tgt in sorted(req_m):
+                mb_errs.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
         elif drained is True:
             if through != cur or bool(entries_i) or any(s > cur for s in cov_set_i):
                 mb_errs.append(f"ambiguous independent handoff for {mb}: drained=true conflicts with through={through}, entries={len(entries_i)}")
@@ -2330,7 +2491,7 @@ def _check_handoff(
                 for rseq, tgt in sorted(req_m):
                     mb_errs.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
             if not mb_errs and snap is not None and snap["complete"]:
-                indep_status[mb] = "drained"
+                indep_status[mb] = "snapshot_only"
         elif drained is False:
             if type(through) is not int or through <= cur or through not in cov_set_i:
                 mb_errs.append(f"incomplete independent handoff for {mb}: through={through} must exceed cursor={cur} and be in covered_seqs")
@@ -2342,7 +2503,7 @@ def _check_handoff(
                     mb_errs.append(f"independent mailbox {mb} handoff is stale: new arrival(s) through seq {hw} exceed through={through}")
                 elif type(through) is int and through > hw:
                     mb_errs.append(f"independent mailbox {mb} handoff through={through} exceeds authoritative high_water={hw}")
-                if hw > cur and (miss_hw := sorted(set(range(cur + 1, hw + 1)) - cov_set_i)):
+                if miss_hw := sorted(set(snap["records"]) - cov_set_i):
                     mb_errs.append(f"independent handoff for {mb} has incomplete source coverage: missing seqs {miss_hw}")
 
             def indep_targets(raw_to: Any) -> set[str]:
@@ -2350,7 +2511,6 @@ def _check_handoff(
                     return set()
                 return {t.removesuffix(box) for t in raw_to if ("@" not in t or t.endswith(box)) and t.removesuffix(box) in valid_t}
 
-            seen_i: set[tuple[int, str]] = set()
             for entry in entries_i:
                 if not isinstance(entry, dict) or entry.get("mailbox") != mb:
                     mb_errs.append(f"independent handoff entry for {mb} has wrong mailbox {entry.get('mailbox') if isinstance(entry, dict) else entry!r}")
@@ -2389,49 +2549,77 @@ def _check_handoff(
                     mb_errs.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt} (missing unread targeted record ({rseq}, {tgt}))")
             if not mb_errs and snap is not None and snap["complete"]:
                 indep_status[mb] = "unread_listed"
+        else:
+            for rseq, tgt in sorted(req_m):
+                mb_errs.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
         blockers.extend(mb_errs)
     return shared_ok, indep_status
 
 
-def _spend_review(merged_budget: Any, config_path: Path | str | None, blockers: list[str]) -> dict[str, Any]:
+def _spend_review(
+    merged_budget: Any, config_path: Path | str | None, notes: list[str],
+    active_states: Mapping[str, State] = (),
+) -> dict[str, Any]:
     from . import spend
 
     if merged_budget is None:
-        return {"available": False, "config_diffs": [], "review_toml": ""}
+        return {"available": False, "config_diffs": [], "pooled_rank_changes": [], "review_toml": ""}
     ranks = {k: float(v) for k, v in sorted(merged_budget.ceilings.items()) if k in RANKS}
     drives = {k: float(v) for k, v in sorted(merged_budget.ceilings.items()) if k not in RANKS}
     for rk in REQUIRED_RANK_CEILINGS:
         if rk not in ranks:
-            blockers.append(f"saved budget missing rank ceiling ceilings.{rk}")
+            notes.append(f"saved budget missing rank ceiling ceilings.{rk}")
+    pooled_changes: list[dict[str, Any]] = []
+    if len(active_states) > 1 or any(
+        isinstance(s, spend.Raise) and s.key in ("0", "1") for st in active_states.values() for s in st.subjects.values()
+    ):
+        for rk in ("0", "1"):
+            rank_int = int(rk)
+            drvs_with_spend, rank_raises = {}, []
+            for d, st in sorted(active_states.items()):
+                r_lanes = {ln.id for ln in st.of(Lane) if ln.rank == rank_int}
+                usd = sum(r.dollars for r in st.of(Run) if r.lane in r_lanes and r.dollars > 0)
+                if usd > 0 or r_lanes:
+                    drvs_with_spend[d] = round(usd, 4)
+                for rz in sorted(st.of(spend.Raise), key=lambda x: x.id):
+                    if rz.key == rk:
+                        rank_raises.append({"drive": d, "id": rz.id, "day": rz.day, "amount": rz.amount, "open": rz.open, "answer": rz.answer})
+            if len(drvs_with_spend) > 1 or rank_raises:
+                chg = {"rank": rk, "ceiling": ranks.get(rk), "drives": drvs_with_spend, "raises": rank_raises}
+                pooled_changes.append(chg)
+                r_txt = f"; raises={[r['id'] for r in rank_raises]}" if rank_raises else ""
+                notes.append(
+                    f"OLD pools rank {rk} spend and same-day rank Raises globally across drives "
+                    f"({', '.join(f'{d}=${u:.2f}' for d, u in drvs_with_spend.items()) or 'none'}{r_txt})"
+                )
     full_ceil = dict(ranks) | dict(drives)
     full_toml = "\n".join(["[budget.ceilings]", *(f"{k} = {v}" for k, v in full_ceil.items())]) if full_ceil else ""
     out: dict[str, Any] = {
         "available": True, "zone": merged_budget.zone, "drive": merged_budget.drive,
         "meta": merged_budget.meta, "meta_base": merged_budget.meta_base, "ranks": ranks, "drives": drives,
-        "config_diffs": [], "review_toml": full_toml,
+        "config_diffs": [], "pooled_rank_changes": pooled_changes, "review_toml": full_toml,
     }
     if config_path is None:
-        blockers.append("missing OLD config.toml path (config_path) to verify spend ceilings")
+        notes.append("missing OLD config.toml path (config_path) to verify spend ceilings")
         return out
     cp = Path(config_path)
     try:
         raw = tomllib.loads(cp.read_text())
     except (OSError, ValueError) as e:
-        blockers.append(f"cannot read config {cp} for spend review: {e}")
+        notes.append(f"cannot read config {cp} for spend review: {e}")
         return out
     raw_budget = raw.get("budget") if isinstance(raw.get("budget"), Mapping) else {}
     cfg = spend.DEFAULT | raw_budget
     raw_ceil = raw_budget.get("ceilings")
     explicit_ceil: dict[str, float] = {}
     if not isinstance(raw_ceil, Mapping):
-        blockers.append(f"OLD config {cp} missing explicit [budget.ceilings] table")
+        notes.append(f"OLD config {cp} missing explicit [budget.ceilings] table")
     else:
         for k, v in raw_ceil.items():
             if type(v) is bool or not isinstance(v, int | float):
-                blockers.append(f"OLD config {cp} has invalid ceiling ceilings.{k}={v!r}")
+                notes.append(f"OLD config {cp} has invalid ceiling ceilings.{k}={v!r}")
             else:
                 explicit_ceil[str(k)] = float(v)
-    cfg_drive = float(cfg["drive"]) if cfg.get("drive") is not None and type(cfg["drive"]) is not bool and isinstance(cfg["drive"], int | float) else explicit_ceil.get("2")
     diffs: list[dict[str, Any]] = []
     for field in ("zone", "drive", "meta", "meta_base"):
         sv, cv = getattr(merged_budget, field), cfg.get(field)
@@ -2439,27 +2627,26 @@ def _spend_review(merged_budget: Any, config_path: Path | str | None, blockers: 
             cv = float(cv)
         if sv != cv:
             diffs.append({"key": field, "saved": sv, "config": cv})
-            blockers.append(f"OLD config bad budget.{field}: config={cv!r} != saved={sv!r}")
+            notes.append(f"OLD config bad budget.{field}: config={cv!r} != saved={sv!r}")
     for rk in sorted(set(REQUIRED_RANK_CEILINGS) | set(ranks)):
         sv = ranks.get(rk)
         if rk not in explicit_ceil:
             diffs.append({"key": f"ceilings.{rk}", "saved": sv, "config": None})
-            blockers.append(f"OLD config missing explicit rank ceiling ceilings.{rk} (saved={sv})")
+            notes.append(f"OLD config missing explicit rank ceiling ceilings.{rk} (saved={sv})")
         elif explicit_ceil[rk] != sv:
             diffs.append({"key": f"ceilings.{rk}", "saved": sv, "config": explicit_ceil[rk]})
-            blockers.append(f"OLD config bad rank ceiling ceilings.{rk}: config={explicit_ceil[rk]} != saved={sv}")
+            notes.append(f"OLD config bad rank ceiling ceilings.{rk}: config={explicit_ceil[rk]} != saved={sv}")
     for dk, sv in sorted(drives.items()):
         if dk not in explicit_ceil:
-            diffs.append({"key": f"ceilings.{dk}", "saved": sv, "config": cfg_drive})
-            blockers.append(f"OLD config missing explicit drive ceiling ceilings.{dk} (saved={sv}, effective={cfg_drive})")
+            diffs.append({"key": f"ceilings.{dk}", "saved": sv, "config": None})
+            notes.append(f"OLD config missing explicit drive ceiling ceilings.{dk} (saved={sv})")
         elif explicit_ceil[dk] != sv:
             diffs.append({"key": f"ceilings.{dk}", "saved": sv, "config": explicit_ceil[dk]})
-            blockers.append(f"OLD config bad drive ceiling ceilings.{dk}: config={explicit_ceil[dk]} != saved={sv}")
-    saved_default = merged_budget.drive if merged_budget.drive is not None else ranks.get("2")
+            notes.append(f"OLD config bad drive ceiling ceilings.{dk}: config={explicit_ceil[dk]} != saved={sv}")
     for ek, cv in sorted(explicit_ceil.items()):
-        if ek not in RANKS and ek not in drives and cv != saved_default:
-            diffs.append({"key": f"ceilings.{ek}", "saved": saved_default, "config": cv})
-            blockers.append(f"OLD config bad drive ceiling ceilings.{ek}: config={cv} != saved={saved_default}")
+        if ek not in RANKS and ek not in drives:
+            diffs.append({"key": f"ceilings.{ek}", "saved": None, "config": cv})
+            notes.append(f"OLD config extra drive ceiling ceilings.{ek}: config={cv} (absent in saved budget)")
     out["config_diffs"] = diffs
     out["review_toml"] = full_toml if diffs else ""
     return out
@@ -2468,42 +2655,68 @@ def _spend_review(merged_budget: Any, config_path: Path | str | None, blockers: 
 def _inspect_carry_back(
     db: sqlite3.Connection, src: Path, tbls: Collection[str], *,
     handoff: Path | str | None = None, config_path: Path | str | None = None, home: Path | str | None = None,
-    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
+    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None, source_stamp: str = "",
 ) -> tuple[ReturnPreflight, dict[str, Any]]:
     from . import context, hosts, spend
     from .intake import Follower, Heard, Transport
     from .meta import Defect
 
     blockers: list[str] = []
-    def note(bad: object, msg: str) -> bool:
+    manual: list[str] = []
+    unrep: list[str] = []
+
+    def note(bad: object, msg: str, into: list[str] | None = None) -> bool:
         if bad:
-            blockers.append(msg)
+            (blockers if into is None else into).append(msg)
         return bool(bad)
+
     note(db.execute(FENCE_CHECK).fetchone(), f"source {src} is already fenced after a previous return")
+    q_deliv, q_uncl, q_out, q_in = [], [], [], []
     for did, repo, guid in (db.execute("select id, repo, guid from deliveries order by id").fetchall() if "deliveries" in tbls else ()):
-        blockers.append(f"pending webhook deliveries: {did} ({repo}:{guid}) must be drained before return to {OLD_RETURN_SHA}")
+        msg = f"pending webhook deliveries: {did} ({repo}:{guid}) must be cleared or carried by hand"
+        manual.append(msg)
+        q_deliv.append({"id": did, "repo": repo, "guid": guid})
+    if q_deliv:
+        unrep.append(f"deliveries table ({len(q_deliv)} pending row(s)) has no legacy table on OLD {OLD_RETURN_SHA[:12]}")
     for fid, kind, sub in (db.execute("select frame, kind, subject from unclaimed where sent = 0 order by at, frame").fetchall() if "unclaimed" in tbls else ()):
         tag = " [undrainable without faults.mailbox]" if kind == "transport.unread" else ""
-        blockers.append(f"unsent unclaimed frames: {fid} ({kind} on {sub}){tag} must be delivered before return")
-    note(extra := sorted(k for (k,) in db.execute("select distinct key from state") if k not in LEGACY_STATE_KEYS and not k.startswith(("sent:", "steer:", "question:", "stop:"))), f"unsupported state keys: {', '.join(extra)}")
+        manual.append(f"unsent unclaimed frames: {fid} ({kind} on {sub}){tag} must be cleared or carried by hand")
+        q_uncl.append({"frame": fid, "kind": kind, "subject": sub})
+    if q_uncl:
+        unrep.append(f"unclaimed table ({len(q_uncl)} unsent frame(s)) has no legacy table on OLD {OLD_RETURN_SHA[:12]}")
+    if extra := sorted(k for (k,) in db.execute("select distinct key from state") if k not in LEGACY_STATE_KEYS and not k.startswith(("sent:", "steer:", "question:", "stop:"))):
+        manual.append(f"unsupported state keys: {', '.join(extra)}")
+        unrep.append(f"unsupported state keys omitted from OLD {OLD_RETURN_SHA[:12]}: {', '.join(extra)}")
     inerts: set[str] = set()
     for d, raw_v in db.execute("select drive, value from state where key = 'inert'"):
         inerts.add(d) if raw_v.strip() == "true" else blockers.append(f"invalid inert flag on drive {d}")
+    if inerts:
+        manual.append(f"inert/archive drive(s) present: {', '.join(sorted(inerts))}")
+        unrep.append(f"inert drive flags ({', '.join(sorted(inerts))}) have no inert table/flag on OLD {OLD_RETURN_SHA[:12]}")
     drives = [d for (d,) in db.execute("select drive from state where key = 'seq' order by drive")]
     seen = {d for t in ("subjects", "state", "events", "outbox", "inbox") for (d,) in db.execute(f"select distinct drive from {t}")}
     _fail(no_seq := sorted(seen - set(drives)), f"drives missing state seq: {', '.join(no_seq)}")
     states, non_inert = {d: st for d in drives if (st := load_state(db, d)[0]) is not None}, [d for d in drives if d not in inerts]
     note(behind := [f"{d} ({t})" for d, t in db.execute("select drive, max(seq) from events group by drive") if d not in states or t > states[d].seq], f"unfolded events behind saved state: {', '.join(behind)}")
-    crows = db.execute("select row, why from carried order by rowid").fetchall()
-    note(len({r for r, _ in crows}) < len(crows), "carried row exists in multiple drives")
-    note(bad_w := [r for r, w in crows if w.startswith("split")], f"unsupported carried provenance: {', '.join(bad_w)}")
-    open_runs, dead_local, ref_runs, repairs, inflight, paused = [], [], [], [], [], []
+    crows = db.execute("select drive, row, why from carried order by rowid").fetchall()
+    dup_carried = len({r for _, r, _ in crows}) < len(crows)
+    if dup_carried:
+        manual.append("carried row exists in multiple drives")
+    if bad_w := [r for _, r, w in crows if w.startswith("split")]:
+        manual.append(f"unsupported carried provenance: {', '.join(bad_w)}")
+    if crows:
+        unrep.append(f"carried provenance table ({len(crows)} row(s)) has no legacy table on OLD {OLD_RETURN_SHA[:12]}")
+    open_runs, dead_local, held_runs, ref_runs, box_releases, repairs, inflight, paused = [], [], [], [], [], [], [], []
     cursors, lanes_by_drive, lane_to_drive, ops_by_drive, by_id = dict[str, int](), dict[str, set[str]](), dict[str, str](), dict[str, set[str]](), dict[str, dict[str, Subject]]()
     indep_mbs: dict[str, dict[str, Any]] = {}
     sig_defects: dict[str, list[str]] = {}
     for d, st in states.items():
         rids = {r.id for r in st.of(Run) if r.open}
         for r in sorted((r for r in st.of(Run) if r.open), key=lambda x: x.id):
+            if r.held is not None and d not in inerts:
+                ok_held, detail = _check_held_run(d, r)
+                (held_runs if ok_held else open_runs).append(detail)
+                continue
             ok_dead, detail, pid = _check_run_liveness(d, r, st, inerts)
             if ok_dead:
                 dead_local.append({"drive": d, "run": r.id, "role": r.role, "about": r.about, "lane": r.lane, "pid": pid, "stream": r.stream})
@@ -2513,13 +2726,15 @@ def _inspect_carry_back(
             open_runs.append(f"{d}:{r.id} (unreleased remote box {r.workspace or r.host or 'remote'})")
         ref_runs.extend(f"{d}:{ln.id}->{ln.run}" for ln in st.of(Lane) if ln.run is not None and ln.run not in rids)
         ref_runs.extend(f"{d}:{a.id}->{a.front}" for a in st.of(Ask) if a.front is not None and a.front not in rids)
-        repairs.extend(f"{d}:{s.id}" for s in (*st.of(Release), *st.of(context.Pending)))
+        for rel in sorted(st.of(Release), key=lambda x: x.id):
+            (box_releases if rel.open else repairs).append(f"{d}:{rel.id}")
+        repairs.extend(f"{d}:{s.id}" for s in st.of(context.Pending))
         repairs.extend(f"{d}:{a.id}" for a in st.of(Ask) if a.open and a.source.startswith("defect-"))
         for df in sorted(st.of(Defect), key=lambda x: x.id):
             if df.open or (isinstance(da := st.subjects.get(df.ask or ""), Ask) and da.open):
                 repairs.append(f"{d}:{df.id}")
             if isinstance(df.ask, str) and df.ask.startswith("mail-"):
-                blockers.append(f"unresolved mail-linked defect {d}:{df.id} (ask={df.ask}, signatures={', '.join(df.signatures)})")
+                manual.append(f"unresolved mail-linked defect {d}:{df.id} (ask={df.ask}, signatures={', '.join(df.signatures)})")
             for sig in df.signatures:
                 sig_defects.setdefault(sig, []).append(f"{d}:{df.id}")
         inflight.extend(f"{d}:{s.id}" for s in (*st.of(Post), *st.of(Undo)) if s.open)
@@ -2528,7 +2743,7 @@ def _inspect_carry_back(
         if d not in inerts:
             fl = st.subjects.get("cci:ccu")
             cur = fl.cursor if isinstance(fl, Follower) else 0
-            cur = 0 if note((fl is not None and not isinstance(fl, Follower)) or type(cur) is not int or cur < 0, f"drive {d} has invalid cci:ccu cursor {cur!r}") else cur
+            cur = 0 if note((fl is not None and not isinstance(fl, Follower)) or type(cur) is not int or cur < 0, f"drive {d} has invalid cci:ccu cursor {cur!r}", manual) else cur
             cursors[d], lanes_by_drive[d] = cur, (d_lanes := {s.id for s in st.of(Lane)})
             ops_by_drive[d] = {(a.operator or "operator") for a in st.of(Ask) if a.open}
             for lid in sorted(d_lanes):
@@ -2540,37 +2755,49 @@ def _inspect_carry_back(
             for a in st.of(Ask):
                 if a.open and a.mail and a.mail != "ccu":
                     mb = f"cci:{a.mail}"
-                    ask_indep.setdefault(mb, []).append(a) if mb.startswith("cci:ccu-") else blockers.append(f"unsupported drive mailbox {mb} on {d} for {OLD_RETURN_SHA}")
+                    if mb.startswith("cci:ccu-"):
+                        ask_indep.setdefault(mb, []).append(a)
+                    else:
+                        manual.append(f"unsupported drive mailbox {mb} on {d} for {OLD_RETURN_SHA}")
+                        unrep.append(f"unsupported drive mailbox {mb} on {d} cannot run on OLD {OLD_RETURN_SHA[:12]}")
             for mb in sorted(fl_indep.keys() | ask_indep.keys()):
-                if note(mb in indep_mbs, f"independent mailbox {mb} exists in multiple drives"):
+                if note(mb in indep_mbs, f"independent mailbox {mb} exists in multiple drives", manual):
                     continue
                 fl_i, asks_i, cur_vals, bad_cur = fl_indep.get(mb), ask_indep.get(mb, []), set[int](), False
                 if fl_i is not None:
-                    bad_cur = note(type(fl_i.cursor) is not int or fl_i.cursor < 0, f"drive {d} has invalid {mb} cursor {fl_i.cursor!r}")
+                    bad_cur = note(type(fl_i.cursor) is not int or fl_i.cursor < 0, f"drive {d} has invalid {mb} cursor {fl_i.cursor!r}", manual)
                     if not bad_cur:
                         cur_vals.add(fl_i.cursor)
                 for a in asks_i:
-                    if note(type(a.mail_cursor) is not int or a.mail_cursor < 0, f"drive {d} ask {a.id} has invalid {mb} cursor {a.mail_cursor!r}"):
+                    if note(type(a.mail_cursor) is not int or a.mail_cursor < 0, f"drive {d} ask {a.id} has invalid {mb} cursor {a.mail_cursor!r}", manual):
                         bad_cur = True
                     else:
                         cur_vals.add(a.mail_cursor)
-                if not bad_cur and note(len(cur_vals) > 1, f"independent mailbox {mb} on {d} has conflicting cursors {sorted(cur_vals)}"):
+                if not bad_cur and note(len(cur_vals) > 1, f"independent mailbox {mb} on {d} has conflicting cursors {sorted(cur_vals)}", manual):
                     bad_cur = True
                 tgts = set(d_lanes) | {a.operator for a in asks_i if isinstance(a.operator, str) and a.operator} | {"operator"}
                 indep_mbs[mb] = {"drive": d, "cursor": next(iter(cur_vals)) if cur_vals and not bad_cur else 0, "targets": tgts, "known_seqs": set(), "known_full": {}, "bad": bad_cur, "high_water": None}
     for sig, refs in sorted(sig_defects.items()):
         if len(refs) > 1:
-            blockers.append(f"duplicate defect signature {sig!r} across {', '.join(refs)}")
+            manual.append(f"duplicate defect signature {sig!r} across {', '.join(refs)}")
+    if indep_mbs:
+        unrep.append(f"independent mailbox followers dropped on OLD {OLD_RETURN_SHA[:12]}: {', '.join(sorted(indep_mbs))}")
     if (pi_base := Path(home) if home is not None else (src.parent if src.is_file() else None)) is not None:
         _check_resident_pi_dir(pi_base / "pi", blockers)
     dead_local_streams = {(r["drive"], r["run"]): r["stream"] for r in dead_local}
     for label, items in (
         ("active run(s) must be stopped or ended", open_runs),
         ("active lane/ask run reference(s)", ref_runs),
-        ("repair(s) in flight must finish or be cleared", list(dict.fromkeys(repairs))),
-        ("pending post/undo delivery in flight", inflight),
+        ("box release(s) in flight must finish before return", box_releases),
     ):
         note(items, f"{label}: {', '.join(items)}")
+    for label, items in (
+        ("held run(s) to clear or carry by hand", held_runs),
+        ("repair(s) in flight to review by hand", list(dict.fromkeys(repairs))),
+        ("pending post/undo delivery in flight", inflight),
+    ):
+        note(items, f"{label}: {', '.join(items)}", manual)
+    arch_queues: list[str] = []
     for dr, oid, kind, raw_d in db.execute("select drive, id, kind, data from outbox order by rowid"):
         if dr not in inerts and kind in LISTENER_OUTBOX:
             continue
@@ -2582,11 +2809,22 @@ def _inspect_carry_back(
             if isinstance(pdata, dict) and dead_local_streams.get((dr, pdata.get("run"))) == pdata.get("stream"):
                 continue
         tag = " [inert/undrainable]" if dr in inerts else ""
-        blockers.append(f"pending outbox action(s) must be drained before return: {dr}:{oid}({kind}){tag}")
+        msg = f"pending outbox action(s): {dr}:{oid}({kind}){tag}"
+        manual.append(msg)
+        q_out.append({"drive": dr, "id": oid, "kind": kind, "inert": dr in inerts})
+        if dr in inerts:
+            arch_queues.append(msg)
     for iid, dr, kind, sub in db.execute("select id, drive, kind, subject from inbox order by id"):
         tag = " [inert/undrainable]" if dr in inerts else ""
-        blockers.append(f"queued inbox row(s) must be drained before return: {dr}:{iid}({kind} {sub}){tag}")
-    note(paused, f"paused drive(s) {', '.join(sorted(paused))} cannot return to {OLD_RETURN_SHA}: old daemon strips Lane.paused in log.decode and lacks pause guards in reduce/intake/daemon/clock")
+        msg = f"queued inbox row(s): {dr}:{iid}({kind} {sub}){tag}"
+        manual.append(msg)
+        q_in.append({"id": iid, "drive": dr, "kind": kind, "subject": sub, "inert": dr in inerts})
+        if dr in inerts:
+            arch_queues.append(msg)
+    if paused:
+        pmsg = f"paused drive(s) {', '.join(sorted(paused))} cannot return to {OLD_RETURN_SHA}: old daemon strips Lane.paused in log.decode and lacks pause guards in reduce/intake/daemon/clock"
+        blockers.append(pmsg)
+        unrep.append(pmsg)
     min_cur, max_cur = min(cursors.values(), default=0), max(cursors.values(), default=0)
     known_seqs, known_full, active_set = set[int](), dict[int, dict[str, Any]](), set(non_inert)
     if min_cur < max_cur:
@@ -2594,16 +2832,16 @@ def _inspect_carry_back(
             if dr in active_set and type(rseq := (ev_d := json.loads(raw_d)).get("seq")) is int and min_cur < rseq <= max_cur:
                 known_seqs.add(rseq)
                 if "to" in ev_d:
-                    note((prev := known_full.get(rseq)) is not None and any(k in prev and k in ev_d and prev[k] != ev_d[k] for k in ("to", "text", "id", "lane", "kind")), f"ambiguous cci:ccu event payload for seq {rseq}")
+                    note((prev := known_full.get(rseq)) is not None and any(k in prev and k in ev_d and prev[k] != ev_d[k] for k in ("to", "text", "id", "lane", "kind")), f"ambiguous cci:ccu event payload for seq {rseq}", manual)
                     known_full[rseq] = ev_d
     if indep_mbs:
         for dr, sub, raw_d in db.execute("select drive, subject, data from events where kind = 'cci.record' and subject like 'cci:ccu-%' order by seq"):
             if (info := indep_mbs.get(sub)) is not None and dr == info["drive"] and not info["bad"] and type(rseq := (ev_d := json.loads(raw_d)).get("seq")) is int and rseq > info["cursor"]:
                 info["known_seqs"].add(rseq)
                 if "to" in ev_d:
-                    note((prev := info["known_full"].get(rseq)) is not None and any(k in prev and k in ev_d and prev[k] != ev_d[k] for k in ("to", "text", "id", "lane", "kind")), f"ambiguous {sub} event payload for seq {rseq}")
+                    note((prev := info["known_full"].get(rseq)) is not None and any(k in prev and k in ev_d and prev[k] != ev_d[k] for k in ("to", "text", "id", "lane", "kind")), f"ambiguous {sub} event payload for seq {rseq}", manual)
                     info["known_full"][rseq] = ev_d
-    shared_ok, indep_status = _check_handoff(handoff, cursors, lanes_by_drive, lane_to_drive, ops_by_drive, min_cur, max_cur, known_seqs, known_full, indep_mbs, blockers, mail_source=mail_source)
+    shared_ok, indep_status = _check_handoff(handoff, cursors, lanes_by_drive, lane_to_drive, ops_by_drive, min_cur, max_cur, known_seqs, known_full, indep_mbs, manual, mail_source=mail_source)
     note(any(type(n) is not int or n < 0 for st in states.values() for n in st.defects.values()), "invalid defect count")
     defects = {k: sum(st.defects.get(k, 0) for st in states.values()) for st in states.values() for k in st.defects}
     srows = db.execute("select key, value from state where key like 'sent:%' order by rowid").fetchall()
@@ -2641,6 +2879,7 @@ def _inspect_carry_back(
         if not note(k in steers, f"{prefix} receipt {k} exists in multiple drives") and not note(not ok, f"invalid {prefix} receipt {k}"):
             steers[k] = raw_v
     subs, owners, budgets, transports, followers = dict[str, Subject](), dict[str, str](), dict[str, Any](), dict[str, Any](), dict[str, dict[str, Any]]()
+    open_holds: list[dict[str, Any]] = []
     legacy_fls = {f"cci:{d}" for d in LEGACY_CCI_DRIVES}
     for sid, copies in by_id.items():
         if note(len(ks := {type(s) for s in copies.values()}) > 1, f"subject {sid} has conflicting kinds across drives"):
@@ -2651,30 +2890,46 @@ def _inspect_carry_back(
         elif kind is Transport and sid == "transport":
             transports = copies
         elif kind is Follower:
-            if not sid.startswith("cci:ccu-") and not note(sid not in legacy_fls, f"unsupported follower {sid} for {OLD_RETURN_SHA}"):
+            if sid.startswith("cci:ccu-"):
+                continue
+            if sid not in legacy_fls:
+                manual.append(f"unsupported follower {sid} for {OLD_RETURN_SHA}")
+                unrep.append(f"unsupported follower {sid} dropped on OLD {OLD_RETURN_SHA[:12]}")
+            else:
                 followers[sid] = copies
         elif kind is Ruling:
-            active_r = [v for d, v in copies.items() if d not in inerts]
-            subs[sid] = _same(f"ruling {sid}", active_r or copies.values(), (), blockers)
+            active_r = [v for d, v in sorted(copies.items()) if d not in inerts]
+            if active_r and any(v != active_r[0] for d, v in copies.items() if d in inerts):
+                manual.append(f"archive ruling {sid} differs from active drive copy")
+            subs[sid] = _same(f"ruling {sid}", active_r or [v for _, v in sorted(copies.items())], (), manual)
         elif kind is Heard:
-            subs[sid] = dataclasses.replace(_same(f"heard {sid}", copies.values(), ("at",), blockers), at=max(h.at for h in copies.values()))
+            subs[sid] = dataclasses.replace(_same(f"heard {sid}", [v for _, v in sorted(copies.items())], ("at",), manual), at=max(h.at for h in copies.values()))
         elif kind is Hold:
-            opens = [h for h in copies.values() if h.open]
-            subs[sid] = max(opens, key=lambda h: (h.wait.deadline is not None, h.wait.deadline or 0.0)) if opens else next(iter(copies.values()))
+            opens = [(d, h) for d, h in sorted(copies.items()) if h.open]
+            chosen = max((h for _, h in opens), key=lambda h: (h.wait.deadline is not None, h.wait.deadline or 0.0)) if opens else next(iter(copies.values()))
+            subs[sid] = chosen
+            if opens:
+                h_row = {"id": sid, "drives": [d for d, _ in opens], "deadline": chosen.wait.deadline if chosen.wait else None, "why": chosen.why}
+                open_holds.append(h_row)
+                manual.append(f"open hold {sid} on {', '.join(h_row['drives'])} (deadline={h_row['deadline']}, why={h_row['why']})")
         elif not note(len(copies) > 1, f"subject {sid} is owned by multiple drives"):
             owners[sid], subs[sid] = next(iter(copies.items()))
     if active_b := {d: b for d, b in budgets.items() if d not in inerts}:
         has_meta = (meta_owner := owners.get(spend.META)) in active_b
-        b0 = _same("budget", active_b.values(), ("wait", "ceilings", "scoped", *(("meta", "meta_base") if has_meta else ())), blockers)
+        b_list = [active_b[meta_owner], *(b for d, b in sorted(active_b.items()) if d != meta_owner)] if has_meta else [b for _, b in sorted(active_b.items())]
+        b0 = _same("budget", b_list, ("wait", "ceilings", "scoped", *(("meta", "meta_base") if has_meta else ())), manual)
         ranks = {k: v for k, v in b0.ceilings.items() if k in RANKS}
-        note(any({k: v for k, v in b.ceilings.items() if k in RANKS} != ranks for b in active_b.values()), "budget has conflicting rank ceilings across drives")
-        if has_meta:
-            note(bad_m := [d for d, b in active_b.items() if d != meta_owner and (b.meta != 0.0 or b.meta_base is not None)], f"budget has non-zero meta authority outside {spend.META}: {', '.join(sorted(bad_m))}")
+        if any({k: v for k, v in b.ceilings.items() if k in RANKS} != ranks for b in active_b.values()):
+            manual.append("budget has conflicting rank ceilings across drives")
+        if has_meta and (bad_m := [d for d, b in active_b.items() if d != meta_owner and (b.meta != 0.0 or b.meta_base is not None)]):
+            manual.append(f"budget has non-zero meta authority outside {spend.META}: {', '.join(sorted(bad_m))}")
         ceilings = dict(ranks)
-        for d, b in active_b.items():
-            for k, v in ((k, v) for k, v in b.ceilings.items() if k not in RANKS):
+        for d, b in sorted(active_b.items()):
+            for k, v in sorted((k, v) for k, v in b.ceilings.items() if k not in RANKS):
                 bad_c = ceilings.get(k, v) != v or ((o := owners.get(k)) in active_b and o != d and active_b[o].ceilings.get(k) != v)
-                if not note(bad_c, f"budget has conflicting ceiling for {k} across drives"):
+                if bad_c:
+                    manual.append(f"budget has conflicting ceiling for {k} across drives")
+                elif k not in ceilings:
                     ceilings[k] = v
         dls = [b.wait.deadline for b in active_b.values() if b.wait and b.wait.deadline is not None]
         mb = active_b[meta_owner] if has_meta else b0
@@ -2688,16 +2943,20 @@ def _inspect_carry_back(
         if not (active_fl := {d: fl for d, fl in copies.items() if d not in inerts}):
             continue
         att, fl_curs = max(max(1, fl.attempt) for fl in active_fl.values()), {fl.cursor for fl in active_fl.values()}
-        note(fid != "cci:ccu" and len(fl_curs) > 1, f"follower {fid} has skewed cursors across drives")
+        note(fid != "cci:ccu" and len(fl_curs) > 1, f"follower {fid} has skewed cursors across drives", manual)
         subs[fid] = Follower(id=fid, wait=None, attempt=att, tries=0, up=None, cursor=max_cur if fid == "cci:ccu" else max(fl_curs))
         return_outbox.append((f"return:{fid}", "cci.follow", json.dumps({"drive": fid.removeprefix("cci:"), "attempt": att})))
-    spend_info = _spend_review(subs.get("budget"), config_path, blockers)
+    spend_info = _spend_review(subs.get("budget"), config_path, manual, {d: states[d] for d in non_inert if d in states})
     preflight = ReturnPreflight(
-        source=str(src), target_sha=OLD_RETURN_SHA, drives=tuple(non_inert), inert=tuple(sorted(inerts)),
-        blockers=tuple(blockers), dead_local_runs=tuple(dead_local),
+        source=str(src), target_sha=OLD_RETURN_SHA, source_stamp=source_stamp,
+        drives=tuple(non_inert), inert=tuple(sorted(inerts)),
+        blockers=tuple(blockers), manual=tuple(manual), unrepresentable=tuple(unrep),
+        holds=tuple(open_holds), dead_local_runs=tuple(dead_local),
         shared_mailbox={"cursors": dict(sorted(cursors.items())), "min_cursor": min_cur, "max_cursor": max_cur, "skewed": min_cur < max_cur, "handoff_required": min_cur < max_cur, "handoff_verified": shared_ok},
         independent_mailboxes={mb: {"drive": info["drive"], "cursor": info["cursor"], "high_water": info["high_water"], "targets": sorted(info["targets"]), "status": indep_status[mb]} for mb, info in sorted(indep_mbs.items())},
         spend_ceilings=spend_info,
+        archive={"inert_drives": sorted(inerts), "carried_rows": len(crows), "duplicate_carried": dup_carried, "split_carried": bad_w, "queue_rows": arch_queues},
+        queues={"deliveries": q_deliv, "unclaimed": q_uncl, "outbox": q_out, "inbox": q_in},
     )
     return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox}
 
@@ -2705,7 +2964,7 @@ def _inspect_carry_back(
 def carry_back_preflight(
     store: DriveLog | Path | str, *,
     handoff: Path | str | None = None, config_path: Path | str | None = None, home: Path | str | None = None,
-    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
+    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None, report_path: Path | str | None = None,
 ) -> ReturnPreflight:
     """Read-only preflight before stopping the daemon or calling carry_back(); never acquires WriterLock or mutates."""
     is_log = isinstance(store, DriveLog)
@@ -2714,15 +2973,25 @@ def carry_back_preflight(
     with nullcontext(store.db) if is_log else closing(open_live_read(src)) as db:
         tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
         _fail(DRIVE_TABLES - tbls or "drive" not in {r[1] for r in db.execute("pragma table_info(subjects)")}, f"{src} is not a DriveLog")
-        return _inspect_carry_back(db, src, tbls, handoff=handoff, config_path=config_path, home=home, mail_source=mail_source)[0]
+        db.execute("begin deferred")
+        try:
+            stamp = _source_stamp(db, tbls)
+            rep = _inspect_carry_back(db, src, tbls, handoff=handoff, config_path=config_path, home=home, mail_source=mail_source, source_stamp=stamp)[0]
+        finally:
+            with suppress(sqlite3.Error):
+                db.execute("rollback")
+    if report_path is not None:
+        _write_private_json(Path(report_path), rep.to_dict() | {"formatted": rep.format()})
+    return rep
 
 
 def carry_back(
     store: DriveLog | Path | str, dest: Path | str, *,
     lock_path: Path | None = None, handoff: Path | str | None = None, config_path: Path | str | None = None,
     home: Path | str | None = None, mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
+    expected_stamp: str | None = None, report_path: Path | str | None = None,
 ) -> int:
-    """Return a quiet one-lane-one-drive DriveLog into a fresh legacy Log for OLD_RETURN_SHA and fence the source."""
+    """Return a DriveLog into a fresh legacy Log for OLD_RETURN_SHA, prove OLD startup, write durable private handoff, and fence the source."""
     with WriterLock("carry_back", path=lock_path):
         is_log, out = isinstance(store, DriveLog), Path(dest)
         src = store.path if is_log else Path(store)
@@ -2732,10 +3001,22 @@ def carry_back(
         with nullcontext(store.db) if is_log else closing(open_live_read(src)) as db:
             tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
             _fail(DRIVE_TABLES - tbls or "drive" not in {r[1] for r in db.execute("pragma table_info(subjects)")}, f"{src} is not a DriveLog")
-            preflight, plan = _inspect_carry_back(db, src, tbls, handoff=handoff, config_path=config_path, home=home, mail_source=mail_source)
-            _fail(preflight.blockers, f"cannot return {src} to {OLD_RETURN_SHA}; clear {len(preflight.blockers)} blocker(s) and rerun:\n" + "\n".join(f"- {b}" for b in preflight.blockers))
-            heard_rows = db.execute("select distinct frame from heard order by frame").fetchall() if "heard" in tbls else []
-            ev_rows = db.execute("select seq, at, kind, subject, data from events order by seq").fetchall()
+            db.execute("begin deferred")
+            try:
+                read_stamp = _source_stamp(db, tbls)
+                _fail(
+                    expected_stamp is not None and read_stamp != expected_stamp,
+                    f"source {src} changed after copy/preflight (expected {expected_stamp[:12] if expected_stamp else ''}, got {read_stamp[:12]})",
+                )
+                preflight, plan = _inspect_carry_back(
+                    db, src, tbls, handoff=handoff, config_path=config_path, home=home, mail_source=mail_source, source_stamp=read_stamp
+                )
+                _fail(preflight.blockers, f"cannot return {src} to {OLD_RETURN_SHA}; clear {len(preflight.blockers)} blocker(s) and rerun:\n" + "\n".join(f"- {b}" for b in preflight.blockers))
+                heard_rows = db.execute("select distinct frame from heard order by frame").fetchall() if "heard" in tbls else []
+                ev_rows = db.execute("select seq, at, kind, subject, data from events order by seq").fetchall()
+            finally:
+                with suppress(sqlite3.Error):
+                    db.execute("rollback")
         merged = sync_lanes(State(), State(MappingProxyType(plan["subs"]), max((s.seq for s in plan["states"].values()), default=0), MappingProxyType(plan["defects"])))
         with closing((staged := Log("")).db):
             staged.db.executemany("insert into events values(?,?,?,?,?)", ev_rows)
@@ -2751,14 +3032,21 @@ def carry_back(
                 raise StateError(f"reverse transfer produced unreadable legacy log: {e}") from e
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+            handoff_out = Path(report_path) if report_path is not None else out.with_name(f"{out.name}.handoff.json")
             try:
                 os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
                 with closing(sqlite3.connect(tmp, isolation_level=None)) as dst:
                     staged.db.backup(dst)
                 with open(tmp, "r+b") as tf:
                     os.fsync(tf.fileno())
-                _fence_drive_db(store, src, tbls)
-                os.replace(tmp, out)
+                _prove_old_startup(tmp)
+                _write_private_json(handoff_out, preflight.to_dict() | {"formatted": preflight.format()})
+                _fence_drive_db(store, src, tbls, expected_stamp=read_stamp)
+                try:
+                    os.replace(tmp, out)
+                except BaseException:
+                    _unfence_drive_db(store, src, tbls)
+                    raise
             except BaseException:
                 for p in (tmp, Path(f"{tmp}-wal"), Path(f"{tmp}-shm")):
                     p.unlink(missing_ok=True)
