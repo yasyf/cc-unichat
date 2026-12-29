@@ -8306,13 +8306,14 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
         '    print(json.dumps({"workspace": "w-2", "machine": "bx_2", "allocation": "warm"}))\n'
         "    sys.exit(0)\n",
     )
-    sent: list[bytes] = []
+    sent: list[dict[str, Any]] = []
+    ack = stub_remote_rpc(monkeypatch)
 
-    async def fake_detach(*_a: Any, **_kw: Any) -> None:
-        return None
+    async def fake_detach(*_a: Any, **_kw: Any) -> str:
+        return "42"
 
-    async def fake_fifo(_host: str, _fifo: str, payload: bytes) -> None:
-        sent.append(payload)
+    async def fake_fifo(host: str, _fifo: str, payload: bytes) -> None:
+        sent.extend(ack(payload, host))
 
     (fakes / "bx_2" / "box" / "r" / ".git").mkdir(parents=True)
     before = story.state
@@ -8332,7 +8333,7 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
         prog = story.state[r2].progress or ""
         assert "w-1 (bx_1)" in prog and "snapshot-expired-tail" in prog and "suspend" not in prog
         assert "early-prefix-marker" not in prog and all(s not in prog for s in leaks)
-        note = json.loads(json.loads(sent[-1].splitlines()[1])["message"])["resume_note"]
+        note = json.loads(sent[-1]["message"])["resume_note"]
         assert "w-1 (bx_1)" in note and "~/box/r" in note and "was left stopped" in note and "unpushed" in note.lower()
         assert all(s not in note for s in leaks)
 
@@ -8352,7 +8353,7 @@ async def test_failed_resume_leaves_box_stopped_logs_error_and_informs_worker(
         assert "resume w-1 (bx_1) failed:" in prog2 and "snapshot-expired-tail" in prog2
         assert "suspend w-1 (bx_1) failed:" in prog2 and "suspend failed" in prog2
         assert "early-prefix-marker" not in prog2 and all(s not in prog2 for s in leaks)
-        note2 = json.loads(json.loads(sent[-1].splitlines()[1])["message"])["resume_note"]
+        note2 = json.loads(sent[-1]["message"])["resume_note"]
         assert "w-1 (bx_1)" in note2 and "~/box/r" in note2 and "could not be suspended" in note2
         assert "was left stopped" not in note2 and all(s not in note2 for s in leaks)
     finally:
