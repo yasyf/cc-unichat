@@ -4519,9 +4519,9 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
         entries.append(entry)
         return entry
 
-    async def fake_output(*argv: str, stdin: str | bytes | None = None) -> bytes:
+    async def fake_spawned(*argv: str, stdin: str | bytes | None = None, **_: Any) -> tuple[int, str]:
         if "python3" in argv and pi.REMOTE_PREP in argv:
-            return json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"}).encode()
+            return 0, json.dumps({"agent_dir": "/tmp/a", "sess_dir": "/tmp/s"})
         if argv[1:3] == ("step", "--stdin") and "sh" in argv:
             raw = stdin if isinstance(stdin, bytes) else (stdin or "").encode()
             entry = entries[-1]
@@ -4531,14 +4531,14 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
                     resp = {"id": req["id"], "type": "response", "command": req["type"], "success": True, "data": {}}
                     out.write((json.dumps(resp) + "\n").encode())
             entry.changed.set()
-            return b""
+            return 0, ""
         if "git" in argv and "rev-parse" in argv:
             sha = argv[-1].removesuffix("^{commit}")
-            return f"{sha}\n{sha}\n".encode()
+            return 0, f"{sha}\n{sha}\n"
         if argv[1:3] == ("step", "--detach"):
             launched.append(list(argv))
-            return json.dumps({"pid": "42"}).encode()
-        return b""
+            return 0, json.dumps({"pid": "42"})
+        return 0, ""
 
     async def fake_secrets(*args: Any, **kw: Any) -> dict[str, str]:
         return {}
@@ -4546,7 +4546,7 @@ async def test_review_implement_role_validates_repo_and_never_reuses_prior_box_a
     monkeypatch.setattr(run, "kept", no_kept)
     monkeypatch.setattr(run, "claim_box", fake_claim)
     monkeypatch.setattr(run, "keyed", fake_keyed)
-    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "spawned", fake_spawned)
     monkeypatch.setattr(run, "identities", lambda: ("true", {}))
     monkeypatch.setattr(run, "pi_secrets", fake_secrets)
     monkeypatch.setattr(run.WATCHER, "add", fake_watch_add)

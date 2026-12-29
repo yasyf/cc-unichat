@@ -1349,21 +1349,21 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         SENT[data["about"]] = (data["run"], current)
                     step_pid = await detach_step(stream, head, [*env, *argv], None if is_pi else lead + body)
                     if is_pi:
-                        check_stop, box = partial(stopped_reason, state, cur), (head["host"], fifo)
+                        host, check_stop = head["host"], partial(stopped_reason, state, cur)
                         try:
-                            entry = await WATCHER.add(head["host"], head["step"], step_pid, stream, 0)
-                            rpc = partial(pi_rpc, stream, stopped=check_stop, box=box, wake=entry.wake)
+                            entry = await WATCHER.add(host, head["step"], step_pid, stream, 0)
+                            rpc = partial(pi_rpc, stream, stopped=check_stop, box=(host, fifo), wake=entry.wake)
                             if not (resp := await rpc("get_state", timeout=120.0)).get("success"):
                                 raise RuntimeError(str(resp.get("error") or "remote pi exited before get_state"))
-                            await pi.verify_packages(Path(got["agent_dir"]), profile, partial(box_run, head["host"]))
+                            box_step = partial(spawned, *remote("step", host), "--")
+                            await pi.verify_packages(Path(got["agent_dir"]), profile, box_step)
                             guard_stopped(state, cur)
-                            msg = body.decode("utf-8")
-                            if not (resp := await rpc("prompt", message=msg, timeout=30.0)).get("success"):
+                            if not (resp := await rpc("prompt", message=body.decode(), timeout=30.0)).get("success"):
                                 raise RuntimeError(str(resp.get("error") or "remote pi prompt failed"))
                         except BaseException:
                             with suppress(RuntimeError, TimeoutError, OSError):
                                 await BOX_HOST.stop(cur, stream, head, state)
-                            WATCHER.remove(head["host"], head["step"])
+                            WATCHER.remove(host, head["step"])
                             step_gate.unlink(missing_ok=True)
                             raise
             pid: int | None = read_pid(gate)
@@ -1614,13 +1614,6 @@ def exit_code(ev: Mapping[str, Any]) -> int | None:
 async def remote_fifo_write(host: str, fifo: str, data: bytes) -> None:
     cmd = (*remote("step", "--stdin", host), "--", "timeout", "20", "sh", "-c", 'exec cat > "$1"', "_", fifo)
     await output(*cmd, stdin=data)
-
-
-async def box_run(host: str, *cmd: str) -> tuple[int, str]:
-    try:
-        return 0, (await output(*remote("step", host), "--", *cmd)).decode()
-    except RuntimeError:
-        return 1, ""
 
 
 def append_exit(stream: Path, payload: Mapping[str, Any]) -> None:
