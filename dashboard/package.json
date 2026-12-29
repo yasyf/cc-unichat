@@ -11,7 +11,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "cc-ui": "github:yasyf/cc-ui#ba84474f6cfa97054c6ff52559caa72d130fbb05",
+    "cc-ui": "github:yasyf/cc-ui#9585bc6e965184272d247111451d8a6995674ea1",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.2.2",
     "react": "^19.2.3",

@@ -330,7 +330,7 @@ function convertBlock(
         return [{ ...base, kind: "diagram", arch: b.arch as unknown as ArchDoc, ...(cap ? { caption: cap } : {}) }];
       }
       const source = typeof b.source === "string" ? b.source : "";
-      return source.trim() ? [{ ...base, kind: "diagram", format: b.format === "dot" ? "dot" : "mermaid", source, ...(cap ? { caption: cap } : {}) }] : [];
+      return source.trim() || cap ? [{ ...base, kind: "diagram", format: b.format === "dot" ? "dot" : "mermaid", source, ...(cap ? { caption: cap } : {}) }] : [];
     }
     case "chart": {
       const data = Array.isArray(b.data) ? asRecs(b.data).map((d) => ({ x: typeof d.x === "number" ? d.x : String(d.x ?? ""), y: Number(d.y) || 0, ...(d.series != null ? { series: String(d.series) } : {}) })) : undefined;

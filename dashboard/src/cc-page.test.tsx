@@ -277,3 +277,19 @@ test("withdrawn card page renders one-line withdrawn_reason and never exposes wi
   expect(linkedHtml).toContain("Closed 2:15 PM: Superseded by plan B");
   expect(linkedHtml).not.toContain("SECRET WITHDRAWN");
 });
+
+test("toCcPageDoc forwards captioned blank diagrams while dropping uncaptioned blank diagrams", () => {
+  const doc = toCcPageDoc({
+    id: "page-blank-diag",
+    title: "Diagram blanks",
+    page_blocks: [
+      { kind: "visual", visual: "mermaid", source: "   ", caption: "Pending flowchart" },
+      { kind: "diagram", format: "dot", source: "", caption: "Pending graph" },
+      { kind: "diagram", format: "mermaid", source: "   " },
+    ],
+  });
+  expect(doc.blocks).toEqual([
+    { kind: "diagram", format: "mermaid", source: "   ", caption: "Pending flowchart" },
+    { kind: "diagram", format: "dot", source: "", caption: "Pending graph" },
+  ]);
+});
