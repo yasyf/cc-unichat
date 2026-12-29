@@ -323,6 +323,7 @@ class SyntheticStore:
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
             self.approval_token: str | None = None
+            self.embed_answer_token = True
             self.stream_seq: dict[str, int] = {}
             self.stream_history: dict[str, list[dict]] = {}
             self.stream_requests: list[dict] = []
@@ -463,6 +464,8 @@ class SyntheticStore:
             self.answered_snapshots[(body["drive"], dec["id"])] = copy.deepcopy(dec)
             drv["decisions"] = [d for d in drv["decisions"] if d["id"] != body["id"]]
             drv["waiting"] = len(drv["decisions"])
+            if drv["waiting"] == 0 and drv.get("state") == "waiting on you":
+                drv["state"] = "working"
             drv["position"] += 1
             stored_label = self.stored_option_labels.get((body["drive"], dec["id"], opt["id"]), opt["label"])
             drv["past_decisions"] = [
@@ -521,6 +524,8 @@ class SyntheticStore:
             if snap is not None:
                 drv["decisions"].append(copy.deepcopy(snap))
             drv["waiting"] = len(drv["decisions"])
+            if drv["waiting"] > 0 and drv.get("state") == "working":
+                drv["state"] = "waiting on you"
             drv["position"] += 1
             self._emit_stream_locked(body["drive"], {"decisions": {dec_id: {"id": dec_id}}})
             return 200, {"seq": self.seq}
@@ -695,7 +700,8 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             extra = None
             if target.name == "index.html":
                 assert b"{{token}}" in raw, "dashboard/index.html must include {{token}} meta placeholder"
-                raw = raw.replace(b"{{token}}", store.answer_token.encode("utf-8"), 1)
+                tok = store.answer_token if store.embed_answer_token else "{{token}}"
+                raw = raw.replace(b"{{token}}", tok.encode("utf-8"), 1)
                 extra = {"Cache-Control": "no-store"}
             self._send(200, raw, f"{ctype}; charset=utf-8" if ctype.startswith("text/") else ctype, extra)
 
@@ -3070,6 +3076,20 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         assert page.locator(".decision-blocks details.pb-fold[data-block-kind='table']").evaluate("el => !el.open")
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
+        # Answering the final decision clears stale "waiting on you" beside "0 waiting" and transitions receipt on delivery
+        page.locator(".option-btn[data-option-id='opt-warm-archive']").click()
+        page.locator("#decision-content .decision-receipt[data-decision-id='q-card-intro'][data-delivered='false']").wait_for(state="visible", timeout=5000)
+        page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=5000)
+        assert page.locator("#drive-state").inner_text() != "waiting on you", page.locator("#drive-state").inner_text()
+        assert "delivered" not in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        with store.lock:
+            store.items["pricing-sim"]["past_decisions"][-1]["delivered_at"] = time.time()
+            store._emit_stream_locked("pricing-sim", {"decisions": {"q-card-intro": {"delivered_at": time.time()}}})
+        page.locator("#decision-content .decision-receipt[data-decision-id='q-card-intro'][data-delivered='true']").wait_for(state="visible", timeout=5000)
+        assert "delivered" in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-06e-delivered-receipt.png"), full_page=False)
+
         assert not bad_requests, f"Forbidden requests on qualifiers {label}: {bad_requests}"
         assert not page_errors, f"Page errors on qualifiers {label}: {page_errors}"
         ctx.close()
@@ -3134,11 +3154,15 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator("#drive-name", has_text="Synthetic widgets").wait_for(timeout=5000)
         assert page.locator(".drive-controls").is_visible() and page.locator("#rail").is_visible()
 
+        with store.lock:
+            store.embed_answer_token = False
         page.goto("about:blank")
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-approve").count() == 0
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
+        with store.lock:
+            store.embed_answer_token = True
         token = f"synthetic-{secrets.token_hex(16)}"
         store.set_approval_token(token)
         unauth_status = page.evaluate(
@@ -3187,6 +3211,12 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         approve.click()
         status.filter(has_text="Approved head fedcba987654.").wait_for(timeout=5000)
         assert approve.count() == 0
+        assert status.get_attribute("data-delivered") == "false" and "delivered" not in status.inner_text().lower()
+        _wait_until(lambda: any(r["drive"] == APPROVAL["drive_id"] for r in store.stream_requests), label="approval stream")
+        with store.lock:
+            store._emit_stream_locked(APPROVAL["drive_id"], {"decisions": {APPROVAL["approval"]: {"delivered_at": time.time()}}})
+        page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=5000)
+        assert "Delivered to run." in status.inner_text()
         first, retry, fresh = store.approvals
         assert first == retry and first["head"] == APPROVAL["head"], store.approvals
         assert fresh["head"] == NEW_HEAD and fresh["request_id"] != first["request_id"], store.approvals

@@ -18,7 +18,7 @@ export interface DecisionItem {
 }
 export interface RetainedAnswer {
   id: string; title?: string | null; label: string; answer_seq: number | null;
-  undo_until?: number | null; decision?: DecisionItem | null;
+  undo_until?: number | null; delivered_at?: number | null; decision?: DecisionItem | null;
 }
 export type DecisionNoticeKind = "pending" | "saved" | "undone" | "conflict" | "updated" | "missing" | "error";
 export interface DecisionNotice { kind: DecisionNoticeKind; text: string }
@@ -428,31 +428,36 @@ export function DecisionPanel({
           </section>
         )}
         <div className="decision-pick flex min-w-0 flex-col gap-1.5 sm:gap-2">
-          {retainedAnswer ? (
-            <div
-              ref={receiptRef} role="status" data-decision-id={retainedAnswer.id}
-              data-answer-seq={isPositiveInt(retainedAnswer.answer_seq) ? String(retainedAnswer.answer_seq) : undefined}
-              className={`decision-receipt flex scroll-my-4 flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 sm:gap-2 sm:px-3 sm:py-2 ${CLS.savedBox}`}
-            >
-              <div className="decision-receipt-copy flex min-w-0 flex-1 flex-wrap items-center gap-1.5 break-words">
-                <Badge variant="outline" className={CLS.savedBadge}>Answered</Badge>
-                <p className="decision-receipt-text m-0 text-[0.84375rem] leading-[1.35] break-words sm:text-[0.9rem] sm:leading-[1.42]">
-                  <strong className="decision-receipt-label font-semibold">{retainedAnswer.label}</strong>
-                  {isPositiveInt(retainedAnswer.answer_seq) && <span className="decision-receipt-seq opacity-85 tabular-nums"> (receipt #{retainedAnswer.answer_seq})</span>}
-                </p>
+          {retainedAnswer ? (() => {
+            const delivered = isPositiveSec(retainedAnswer.delivered_at);
+            return (
+              <div
+                ref={receiptRef} role="status" data-decision-id={retainedAnswer.id}
+                data-answer-seq={isPositiveInt(retainedAnswer.answer_seq) ? String(retainedAnswer.answer_seq) : undefined}
+                data-delivered={delivered ? "true" : "false"}
+                className={`decision-receipt flex scroll-my-4 flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 sm:gap-2 sm:px-3 sm:py-2 ${CLS.savedBox}`}
+              >
+                <div className="decision-receipt-copy flex min-w-0 flex-1 flex-wrap items-center gap-1.5 break-words">
+                  <Badge variant="outline" className={CLS.savedBadge}>{delivered ? "Delivered" : "Saved"}</Badge>
+                  <p className="decision-receipt-text m-0 text-[0.84375rem] leading-[1.35] break-words sm:text-[0.9rem] sm:leading-[1.42]">
+                    <strong className="decision-receipt-label font-semibold">{retainedAnswer.label}</strong>
+                    {isPositiveInt(retainedAnswer.answer_seq) && <span className="decision-receipt-seq opacity-85 tabular-nums"> (receipt #{retainedAnswer.answer_seq})</span>}
+                    <span className="decision-receipt-state opacity-85">{delivered ? " · Delivered to run" : " · Waiting for run"}</span>
+                  </p>
+                </div>
+                {canUndo && isPositiveInt(retainedAnswer.answer_seq) && (
+                  <Button
+                    type="button" variant="outline" size="sm" className="decision-undo-btn shrink-0"
+                    data-undo={retainedAnswer.id} data-answer-seq={String(retainedAnswer.answer_seq)}
+                    data-pending={undoingThis ? "true" : undefined} disabled={busy}
+                    onClick={() => onUndo(retainedAnswer.id, retainedAnswer.answer_seq!)}
+                  >
+                    {undoingThis ? "Undoing…" : "Undo"}
+                  </Button>
+                )}
               </div>
-              {canUndo && isPositiveInt(retainedAnswer.answer_seq) && (
-                <Button
-                  type="button" variant="outline" size="sm" className="decision-undo-btn shrink-0"
-                  data-undo={retainedAnswer.id} data-answer-seq={String(retainedAnswer.answer_seq)}
-                  data-pending={undoingThis ? "true" : undefined} disabled={busy}
-                  onClick={() => onUndo(retainedAnswer.id, retainedAnswer.answer_seq!)}
-                >
-                  {undoingThis ? "Undoing…" : "Undo"}
-                </Button>
-              )}
-            </div>
-          ) : (
+            );
+          })() : (
             <>
               {view.reason && (
                 <div className={`decision-recommendation flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 sm:gap-1 sm:px-3 sm:py-2 ${CLS.recBox}`}>

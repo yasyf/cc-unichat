@@ -28,6 +28,10 @@
       "default": true,
       "type": "float | None"
     },
+    "delivered_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -458,6 +462,10 @@
       "default": false,
       "type": "str"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
     "reviewed": {
       "default": true,
       "type": "tuple[Mapping[str, str], ...]"
@@ -555,6 +563,10 @@
       "type": "str | None"
     },
     "closed_at": {
+      "default": true,
+      "type": "float | None"
+    },
+    "delivered_at": {
       "default": true,
       "type": "float | None"
     },
@@ -926,6 +938,10 @@
       "default": true,
       "type": "float | None"
     },
+    "delivered_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -1143,6 +1159,10 @@
     "day": {
       "default": false,
       "type": "str"
+    },
+    "delivered_at": {
+      "default": true,
+      "type": "float | None"
     },
     "doc": {
       "default": false,

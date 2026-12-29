@@ -37,7 +37,7 @@ def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 FAKE_PI = r"""
-import json, os, pathlib, queue, signal, subprocess, sys, threading, time, uuid
+import json, os, pathlib, queue, signal, socket, subprocess, sys, threading, time, uuid
 
 args = sys.argv[1:]
 mode_arg = sess_dir = sess_id = resume_arg = model_arg = think_arg = sys_prompt_arg = None
@@ -307,6 +307,52 @@ while not stop_ev.is_set():
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "work.txt"], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"], check=True)
     consumed_steers = []
+    ask_echo = None
+    if "ASK_ARRIVAL:" in msg:
+        spec_path = msg.split("ASK_ARRIVAL:", 1)[1].split()[0].strip('",}]')
+        spec = json.loads(pathlib.Path(spec_path).read_text())
+        drive = os.environ.get("CCU_DRIVE", "")
+        def wire_call(req):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(spec["sock"])
+                s.sendall(json.dumps(req).encode() + b"\n")
+                s.shutdown(socket.SHUT_WR)
+                raw = b""
+                while chunk := s.recv(65536):
+                    raw += chunk
+            return json.loads(raw.decode())
+        if spec["kind"] == "decision":
+            res_ask = wire_call({"drive": drive, "kind": "decide", "subject": spec["subject"], "data": {"run": run_id, "request_id": spec["request_id"], "doc": spec["doc"]}})
+            dec_id = f"dec-{res_ask['seq']}"
+            wire_call({"drive": drive, "kind": "page", "subject": dec_id, "data": spec["page"]})
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "decision": dec_id, "request_id": spec["request_id"], "seq": res_ask["seq"]}))
+        else:
+            res_ask = wire_call({"drive": drive, "kind": "change.reported", "subject": spec["subject"], "data": {"run": run_id, "head": spec["head"], "request_id": spec["request_id"], "ready": True}})
+            write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "change": spec["subject"], "head": spec["head"], "request_id": spec["request_id"], "seq": res_ask["seq"]}))
+        while not (gate_dir / "ack.go").exists() and not aborted and not stop_ev.is_set():
+            time.sleep(0.005)
+        while not aborted and not stop_ev.is_set():
+            with state_lock:
+                batch = list(steering_q) + list(followup_q)
+                steering_q.clear()
+                followup_q.clear()
+            if batch:
+                for m in batch:
+                    consumed_steers.append(m)
+                    emit({"type": "message_end", "message": {"role": "user", "content": m}})
+                    evs = json.loads(m).get("events") or []
+                    if evs and evs[0].get("kind") == "decision.answered":
+                        ev0 = evs[0]
+                        d0 = ev0.get("data") or {}
+                        ask_echo = {
+                            "run": run_id, "drive": drive, "decision": ev0.get("subject"),
+                            "answer": d0.get("answer"), "answer_seq": ev0.get("seq"),
+                            "question_request_id": d0.get("request_id"),
+                            **({k: d0[k] for k in ("option_id", "head", "change") if k in d0}),
+                        }
+                        write_gate("echo.json", json.dumps(ask_echo, sort_keys=True))
+                break
+            time.sleep(0.005)
     if "HOLD:" in msg:
         tag = msg.split("HOLD:", 1)[1].split()[0].strip('",}]')
         write_gate(f"{tag}.ready", str(os.getpid()))
@@ -351,6 +397,8 @@ while not stop_ev.is_set():
         if "ECHO_HEAD" in msg:
             out = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
             extra += f" head={out.stdout.strip()}"
+        if ask_echo is not None:
+            extra += f" ECHO={json.dumps(ask_echo, sort_keys=True)}"
         reply = f"done turn {turn_no} resumed={resumed} hist={len(history)}{extra}"
         emit({
             "type": "message_end",
@@ -2465,3 +2513,350 @@ async def test_local_pi_task_survives_daemon_restart_and_consumes_reply(
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(run.read_pid(p))
         st1.db.close()
+
+
+_BROWSER_ARRIVAL_SCRIPT = r"""
+import importlib.util, json, pathlib, shutil, sys, time
+from urllib.parse import quote
+from playwright.sync_api import sync_playwright
+
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
+gate = pathlib.Path(cfg["gate_dir"])
+spec = importlib.util.spec_from_file_location("eval_dashboard", cfg["eval_path"])
+assert spec is not None and spec.loader is not None
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+
+def write_gate(name, obj):
+    tmp = gate / f".{name}.tmp"
+    tmp.write_text(json.dumps(obj, sort_keys=True))
+    tmp.replace(gate / name)
+
+def wait_gate(name, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    p = gate / name
+    while not p.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out waiting for {name}")
+        time.sleep(0.02)
+
+exe = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+launch_kwargs = {"headless": True}
+if exe:
+    launch_kwargs["executable_path"] = exe
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(**launch_kwargs)
+    try:
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        if cfg["kind"] == "decision":
+            page.goto(f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}", wait_until="load")
+            page.locator(".decision-title", has_text=cfg["title"]).wait_for(timeout=10000)
+            page.locator("#drive-state", has_text="waiting on you").wait_for(timeout=10000)
+            page.locator("#drive-waiting", has_text="1 waiting").wait_for(timeout=10000)
+            page.wait_for_function(
+                "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
+                timeout=10000,
+            )
+            frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
+            frame.locator("#sim-btn").click()
+            assert "previewed" in frame.locator("#sim-out").inner_text()
+            res = ev.pick_native_decision(page, option_id=cfg["option_id"], timeout_ms=10000)
+            page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=10000)
+            page.locator("#waiting-count", has_text="0").wait_for(timeout=10000)
+            state_after = page.locator("#drive-state").inner_text().strip()
+            waiting_after = page.locator("#drive-waiting").inner_text().strip()
+            summary_after = page.locator(".summary-status-text").inner_text().strip()
+            assert state_after != "waiting on you", state_after
+            assert "waiting on you" not in summary_after.lower(), summary_after
+            receipt = page.locator("#decision-content .decision-receipt")
+            assert receipt.get_attribute("data-delivered") == "false"
+            assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            write_gate("browser_picked.json", {
+                "result": res, "state_after": state_after, "waiting_after": waiting_after, "summary_after": summary_after,
+            })
+            wait_gate("wait_checked.go")
+            still_waiting = receipt.inner_text().strip()
+            assert receipt.get_attribute("data-delivered") == "false", still_waiting
+            assert "delivered" not in still_waiting.lower(), still_waiting
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting})
+            page.locator("#decision-content .decision-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
+            delivered_text = receipt.inner_text().strip()
+            assert "delivered" in delivered_text.lower() and res["label"] in delivered_text and f"receipt #{res['receipt']}" in delivered_text, delivered_text
+            assert not page_errors, page_errors
+            write_gate("browser_done.json", {"visible_receipt_delivered": delivered_text})
+        else:
+            url = f"{cfg['origin']}/#/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
+            page.goto(url, wait_until="load")
+            res = ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+            status_el = page.locator(".approval-title ~ [role=status]")
+            assert status_el.get_attribute("data-delivered") == "false"
+            assert "delivered" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            write_gate("browser_picked.json", {"result": res})
+            wait_gate("wait_checked.go")
+            still_waiting = status_el.inner_text().strip()
+            assert status_el.get_attribute("data-delivered") == "false", still_waiting
+            assert "delivered" not in still_waiting.lower(), still_waiting
+            write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting})
+            page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=15000)
+            delivered_text = status_el.inner_text().strip()
+            assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered" in delivered_text.lower(), delivered_text
+            assert not page_errors, page_errors
+            write_gate("browser_done.json", {"visible_receipt_delivered": delivered_text})
+        ctx.close()
+    finally:
+        browser.close()
+"""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["decision", "approval"])
+async def test_joined_browser_answer_arrival_decision_and_approval(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib.util
+    import shutil
+    from urllib.request import urlopen
+
+    from cc_unichat import web
+    from cc_unichat.daemon import Drives, PhysicalSlots
+    from cc_unichat.log import DriveLog
+
+    home, _, log_file, gate_dir = setup_fake_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(effects, "HOME", home)
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", {**hosts.PROFILES["role"]["find"], "model": "pi:neon"})
+
+    # Synthetic local git repo (no live repo or remote writes).
+    synth_repo = tmp_path / "synth-repo"
+    synth_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=synth_repo, check=True)
+    (synth_repo / "flag.txt").write_text("synthetic\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "flag.txt"], cwd=synth_repo, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd=synth_repo, check=True)
+    head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=synth_repo, check=True, capture_output=True, text=True).stdout.strip()
+    assert len(head_sha) == 40
+
+    external_writes: list[str] = []
+
+    async def fake_publish(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        pid = effect.data["post"]
+        return "post.published", pid, {"ref": f"web/{pid}", "drawn": "d"}
+
+    async def fake_change_read(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "change.read", effect.data["change"], {
+            "head": head_sha, "title": "Synthetic flag cleanup", "status": "open",
+            "verdict": "green", "fresh": True, "checks": {"ci": "success"}, "base": "main", "branch": "feat/synth",
+        }
+
+    async def fake_judge(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-pi"}
+
+    async def fake_title(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "titled", effect.data["about"], {"title": "Synthetic arrival drive"}
+
+    async def fake_noop(_id: str, effect: Effect, _state: State) -> None:
+        if effect.kind in ("enqueue", "withdraw"):
+            external_writes.append(effect.kind)
+        return None
+
+    inert = ("react", "cci.follow", "cci.reads", "operator.tell", "change.grade", "enqueue", "withdraw")
+    execs = dict(EXECUTORS) | {
+        "publish": fake_publish, "change.read": fake_change_read, "judge": fake_judge, "title": fake_title,
+        **{k: fake_noop for k in inert},
+    }
+
+    store = DriveLog(home / "log.db")
+    drives = Drives(store, execs, slots=PhysicalSlots(local=4, jobs=2))
+    channel = web.Web(drives)
+    sock = home / "ccu.sock"
+    unix_srv = await drives.listen(sock)
+    urls = await channel.listen(port=0)
+    origin = urls[0].rstrip("/")
+    drive_id, lane_id = "drive-arrival", "lane-pi"
+    orig_req_id = f"qcorr-{kind}-001"
+    browser_proc: asyncio.subprocess.Process | None = None
+    try:
+        da = drives.open(drive_id)
+        da.submit("lane.configured", lane_id, {"model": "pi:neon", "driver": pi.DRIVER})
+        da.submit("lane.asked", lane_id, {"text": "Synthetic answer arrival drive"})
+        await wait_until(lambda: next((x for x in da.state.of(Run) if x.role == "owner" and not x.open), None))
+        ask_id = next(a.id for a in da.state.of(Ask))
+
+        spec_path = tmp_path / "ask-spec.json"
+        if kind == "decision":
+            dec_title = "Pick synthetic rollout strategy?"
+            spec_obj: dict[str, Any] = {
+                "kind": "decision", "sock": str(sock), "subject": ask_id, "request_id": orig_req_id,
+                "doc": {
+                    "title": dec_title,
+                    "blocks": [
+                        {"kind": "text", "text": "Compare shadow staging vs direct rollout before choosing."},
+                        {
+                            "kind": "options", "recommended": "Stage shadow copy", "reason": "Reversible dry run first.",
+                            "options": [
+                                {"id": "opt-shadow-7a1", "label": "Stage shadow copy", "detail": "Safe shadow path"},
+                                {"id": "opt-direct-9b2", "label": "Update in place", "detail": "Immediate rollout"},
+                            ],
+                        },
+                    ],
+                },
+                "page": {
+                    "title": dec_title, "summary": "Interactive synthetic applet comparison.",
+                    "glance": {"status": "1 waiting on you", "next": "Choose rollout strategy"},
+                    "blocks": [{
+                        "kind": "custom", "title": "Preview rollout mode", "height": 110,
+                        "html": '<button id="sim-btn" type="button">Try mode</button><span id="sim-out">idle</span>',
+                        "code": 'document.getElementById("sim-btn").onclick=()=>{document.getElementById("sim-out").textContent="previewed";};',
+                    }],
+                },
+            }
+        else:
+            spec_obj = {
+                "kind": "approval", "sock": str(sock), "subject": "acme/synth#42", "head": head_sha, "request_id": orig_req_id,
+            }
+        spec_path.write_text(json.dumps(spec_obj))
+
+        da.submit("task", ask_id, {"brief": f"ASK_ARRIVAL:{spec_path} wait for browser answer", "role": "find"})
+        asked = await wait_until(lambda: (p := gate_dir / "asked.json").is_file() and json.loads(p.read_text()))
+        asking_run = await wait_until(
+            lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
+        )
+        assert asked["run"] == asking_run.id and asked["request_id"] == orig_req_id
+
+        if kind == "decision":
+            target_id = asked["decision"]
+            await wait_until(lambda: (p := da.state.subjects.get(f"page-{target_id}")) is not None and bool(p.blocks))
+            detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+            dec_json = next(d for d in detail["decisions"] if d["id"] == target_id)
+            assert dec_json["recommended"] == "Stage shadow copy"  # display label, not opaque ID
+            picked_opt = next(o for o in dec_json["options"] if o["label"] == "Update in place")
+            opaque_id = picked_opt["id"]
+            assert opaque_id == "opt-direct-9b2" and opaque_id != picked_opt["label"]
+            assert dec_json["page_content_url"]
+            browser_cfg = {
+                "kind": "decision", "origin": origin, "drive": drive_id, "title": dec_title,
+                "option_id": opaque_id, "gate_dir": str(gate_dir),
+                "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
+            }
+        else:
+            target_id = f"acme/synth#42@{head_sha[:7]}"
+            await wait_until(lambda: (a := da.state.subjects.get(target_id)) is not None and a.open and a.run == asking_run.id and a.request_id == orig_req_id)
+            detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
+            assert detail["waiting"] == 0 and detail["state"] != "waiting on you", detail
+            assert any(a["approval"] == target_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
+            browser_cfg = {
+                "kind": "approval", "origin": origin, "drive": drive_id, "lane": lane_id,
+                "approval_id": target_id, "head": head_sha, "gate_dir": str(gate_dir),
+                "eval_path": str(Path(__file__).resolve().parents[1] / "scripts" / "eval_dashboard.py"),
+            }
+
+        cfg_path = tmp_path / "browser-cfg.json"
+        cfg_path.write_text(json.dumps(browser_cfg))
+        script_path = tmp_path / "browser-driver.py"
+        script_path.write_text(_BROWSER_ARRIVAL_SCRIPT)
+        if importlib.util.find_spec("playwright") is not None:
+            cmd = [sys.executable, str(script_path), str(cfg_path)]
+        else:
+            uv = shutil.which("uv")
+            assert uv is not None, "playwright or uv is required for browser arrival proof"
+            cmd = [uv, "run", "--no-project", "--with", "playwright", "python", str(script_path), str(cfg_path)]
+        browser_proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+
+        # Wait for real browser click + saved receipt (while asking run is STILL waiting before ack).
+        picked_data = await wait_until(
+            lambda: (
+                json.loads((gate_dir / "browser_picked.json").read_text())
+                if (gate_dir / "browser_picked.json").is_file()
+                else (_ for _ in ()).throw(AssertionError(f"browser exited early: {browser_proc.returncode}"))
+                if browser_proc.returncode is not None
+                else None
+            ),
+            timeout=45.0,
+        )
+        ans_seq = da.state[target_id].answer_seq
+        assert isinstance(ans_seq, int)
+
+        # Prove outbox deliver_answer + pi_rpc dispatch callback ran, yet receipt is STILL NOT delivered while waiting!
+        await wait_until(
+            lambda: log_file.is_file()
+            and any(
+                (row := json.loads(ln)).get("op") == "steer" and row.get("pid") == asking_run.pid and row.get("seq") == ans_seq
+                for ln in log_file.read_text().splitlines()
+                if ln.strip()
+            ),
+            timeout=15.0,
+        )
+        assert da.state[target_id].delivered_at is None
+        channel.flush()
+        (gate_dir / "wait_checked.go").write_text("go")
+        wait_conf = await wait_until(lambda: (p := gate_dir / "wait_confirmed.json").is_file() and json.loads(p.read_text()))
+        assert da.state[target_id].delivered_at is None
+
+        # Release asking run so it wakes through normal delivery, consumes message, and echoes from inside the run!
+        (gate_dir / "ack.go").write_text("go")
+        done_browser = await wait_until(
+            lambda: (
+                json.loads((gate_dir / "browser_done.json").read_text())
+                if (gate_dir / "browser_done.json").is_file()
+                else (_ for _ in ()).throw(AssertionError(f"browser exited early: {browser_proc.returncode}"))
+                if browser_proc.returncode is not None
+                else None
+            ),
+            timeout=30.0,
+        )
+        out_b, err_b = await asyncio.wait_for(browser_proc.communicate(), timeout=15.0)
+        assert browser_proc.returncode == 0, (out_b.decode(), err_b.decode())
+
+        await wait_until(lambda: not da.state[asking_run.id].open, timeout=15.0)
+        done_run = da.state[asking_run.id]
+        assert done_run.outcome == "ok" and da.state[target_id].delivered_at is not None
+        echo = json.loads((gate_dir / "echo.json").read_text())
+        assert f"ECHO={json.dumps(echo, sort_keys=True)}" in (done_run.result or ""), done_run.result
+        assert echo["run"] == asking_run.id and echo["decision"] == target_id and echo["answer_seq"] == ans_seq
+        assert echo["question_request_id"] == orig_req_id
+        browser_res = picked_data["result"]
+        if kind == "decision":
+            assert echo["option_id"] == opaque_id and echo["answer"] == browser_res["label"] == "Update in place"
+            assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
+            assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] != "waiting on you"
+        else:
+            assert echo["head"] == head_sha and echo["answer"] == "Approve" and browser_res["head"] == head_sha
+            assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
+        proof = {
+            "kind": kind,
+            "request_id": browser_res["request_id"],
+            "visible_receipt_waiting": wait_conf["visible_receipt_waiting"],
+            "visible_receipt_delivered": done_browser["visible_receipt_delivered"],
+            "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "approve"},
+            "echo": echo,
+            "original_correlation": orig_req_id,
+        }
+        with capsys.disabled():
+            print(f"ANSWER_ARRIVAL_PROOF {json.dumps(proof, sort_keys=True)}")
+    finally:
+        if browser_proc is not None and browser_proc.returncode is None:
+            browser_proc.kill()
+            await browser_proc.communicate()
+        await channel.close()
+        unix_srv.close()
+        pending = [t for dm in drives.daemons.values() for t in dm.running]
+        for t in pending:
+            t.cancel()
+        for dm in drives.daemons.values():
+            if dm.timer:
+                dm.timer.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await pi.terminate_residents(home)
+        for p in (home / "runs").glob("*.pid"):
+            await pi.terminate_group(run.read_pid(p))
+        store.db.close()
+

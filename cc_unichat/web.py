@@ -236,7 +236,7 @@ def decision_row(
 ) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
-    row = {f: getattr(d, f) for f in ("id", "answered_at", "answer_seq", "closed_at", "picked", "ask", "lane")}
+    row = {f: getattr(d, f) for f in ("id", "answered_at", "answer_seq", "delivered_at", "closed_at", "picked", "ask", "lane")}
     row |= {"answer": pages.answer_label(d) if d.answer else None, "open": live, "doc": d.doc}
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
@@ -961,7 +961,7 @@ def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[An
     elif paused:
         st, active = "paused", False
     else:
-        st = "waiting on you" if decs or has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
+        st = "waiting on you" if decs else "approval waiting" if has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
         active = bool(decs or has_ctrl or has_work or root_open)
     return _drive_name(state, drive_id, root), posts, decs, apps, running, open_tasks, st, active
 
@@ -1167,7 +1167,7 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
     zone = spend.budget(state).zone
     today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
     past = [
-        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
+        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id), "delivered_at": d.delivered_at}
         for d in sorted(
             (d for d in state.of(Decision) if not d.open and d.answer is not None and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
             key=lambda d: (d.answered_at or 0.0, d.answer_seq or 0, d.id),

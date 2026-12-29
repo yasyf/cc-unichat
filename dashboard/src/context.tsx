@@ -38,7 +38,7 @@ export interface ApproveRequest { action: "approve"; head: string; request_id: s
 export interface ApproveResult { status: number; data?: { approved?: boolean; action?: string; request_id?: string; head?: string } | null; }
 export interface ApprovalViewProps {
   driveId: string; approval: ApprovalDetail | null | undefined;
-  loading?: boolean; errorStatus?: number | null; notice?: OptStr; authorized?: boolean;
+  loading?: boolean; errorStatus?: number | null; notice?: OptStr; authorized?: boolean; delivered?: boolean;
   onApprove?: (payload: ApproveRequest) => Promise<ApproveResult>;
   onStale?: (notice: string) => void;
   onReturn?: (driveId: string, href: string) => void;
@@ -138,7 +138,7 @@ export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveReque
   if (res.status === 409) return { phase: "idle", message: STALE_NOTICE, stale: true };
   const r = res.data;
   if (res.status === 200 && r?.approved === true && r.action === "approve" && r.request_id === payload.request_id && r.head === payload.head)
-    return { phase: "done", message: `Approved head ${payload.head.slice(0, 12)}.` };
+    return { phase: "done", message: `Approved head ${payload.head.slice(0, 12)}. Saved — waiting for run.` };
   if (res.status === 404) return { phase: "done", message: "No longer open in this lane; nothing was approved." };
   if (res.status === 401 || res.status === 403) return { phase: "done", message: "Approval not authorized; nothing was approved." };
   return { phase: "retry", message: "Approval not confirmed. Retry sends the same request, so it cannot approve twice." };
@@ -287,7 +287,7 @@ export function DecisionBlockers({ decision }: { decision: { blocking?: unknown;
   );
 }
 
-export function ApprovalView({ driveId, approval, loading = false, errorStatus = null, notice = null, authorized, onApprove, onStale, onReturn }: ApprovalViewProps) {
+export function ApprovalView({ driveId, approval, loading = false, errorStatus = null, notice = null, authorized, delivered = false, onApprove, onStale, onReturn }: ApprovalViewProps) {
   const approvalId = approval?.id ?? "", head = approval?.head ?? "";
   const [phase, setPhase] = React.useState<"idle" | "submitting" | "retry" | "done">("idle");
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
@@ -348,7 +348,7 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
           </tbody></table>
         </div>
         {isAuthorized && phase !== "done" && <Button type="button" className="option-btn approval-approve min-h-12 w-full justify-center text-[0.9375rem] font-semibold" disabled={phase === "submitting"} onClick={() => void handleApprove()}>{phase === "retry" ? "Retry approval" : "Approve"}</Button>}
-        <p className="muted-state m-0 text-sm text-muted-foreground" role={isAuthorized ? "status" : undefined}>{statusMsg ?? fallbackMsg}</p>
+        <p className="muted-state m-0 text-sm text-muted-foreground" role={isAuthorized ? "status" : undefined} data-delivered={phase === "done" ? (delivered ? "true" : "false") : undefined}>{phase === "done" && delivered ? `Approved head ${head.slice(0, 12)}. Delivered to run.` : (statusMsg ?? fallbackMsg)}</p>
       </div>
     </Card>
   );

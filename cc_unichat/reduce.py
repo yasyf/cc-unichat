@@ -651,6 +651,33 @@ def advance_read(run: Run, consumed: Collection[int]) -> int:
     return read
 
 
+def mark_delivered(state: State, run_id: str, consumed: Collection[int], at: float) -> State:
+    got = set(consumed)
+    hits = [
+        replace(d, delivered_at=at)
+        for d in state.of(Decision)
+        if d.run == run_id and d.delivered_at is None and not d.open and d.answer is not None and d.answer_seq in got
+    ]
+    return state.put(*hits) if hits else state
+
+
+def deliver_answer_effect(
+    state: State, decision: Decision, answer: str, answer_seq: int, extra: Mapping[str, Any] | None = None
+) -> list[Effect]:
+    if not (decision.run and decision.request_id and decision.ask):
+        return []
+    origin, drv, actual = state.subjects.get(decision.run), drive_of(state.subjects, decision.id), hosts.DRIVE.get()
+    if not isinstance(origin, Run):
+        return []
+    if not actual and (od := drive_of(state.subjects, origin.id)) is not None and drv is not None and od.id != drv.id:
+        return []
+    data = {
+        "drive": actual or (drv.id if drv else decision.ask), "run": decision.run, "request_id": decision.request_id,
+        "decision": decision.id, "answer": answer, "answer_seq": answer_seq, **(dict(extra) if extra else {}),
+    }
+    return [Effect("deliver_answer", data)]
+
+
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
@@ -914,6 +941,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     if consumed := data.get("consumed"):
         run = replace(run, read=advance_read(run, consumed))
+        state = mark_delivered(state, run.id, consumed, event.at)
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session") or run.session, result=text)
     run = replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head"))
@@ -1143,6 +1171,7 @@ def alive(state: State, event: Event) -> Result:
     run = replace(run, lapses=0, context=data.get("context", run.context))
     if consumed := data.get("consumed"):
         run = replace(run, read=advance_read(run, consumed))
+        state = mark_delivered(state, run.id, consumed, event.at)
     effects = [follow(run, data["offset"])] if "offset" in data else []
     hours = getattr(state.subjects.get("budget"), "long_run_hours", None)
     over = hours and hours > 0 and not run.warned and run.started is not None
@@ -1236,7 +1265,7 @@ def decided(state: State, event: Event) -> Result:
     if (decision.open or decision.answer is None or decision.closed is not None) if undo else not decision.open:
         return state, []
     wait, answer, at, seq = (OWNER, None, None, None) if undo else (None, event.data["answer"], event.at, event.seq)
-    updated = replace(decision, wait=wait, answer=answer, answered_at=at, answer_seq=seq, picked=())
+    updated = replace(decision, wait=wait, answer=answer, answered_at=at, answer_seq=seq, delivered_at=None, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
     if undo:
         state, woken = fence_dependents(state, event, (decision.id,), reopen=True)
@@ -1251,18 +1280,10 @@ def decided(state: State, event: Event) -> Result:
     if quiet and isinstance(ask := state.subjects.get(decision.ask or ""), Ask) and not waiting(state, ask):
         state = state.put(replace(ask, wait=None)) if ask.open else state
     state, effects = settle(state, decision.lane, event)
-    if not undo and decision.run and decision.request_id and decision.ask:
-        origin, drv, actual = state.subjects.get(decision.run), drive_of(state.subjects, decision.id), hosts.DRIVE.get()
-        same_drv = isinstance(origin, Run) and (
-            bool(actual) or (od := drive_of(state.subjects, origin.id)) is None or drv is None or od.id == drv.id
-        )
-        if same_drv:
-            opt = event.data.get("option_id")
-            effects.append(Effect("deliver_answer", {
-                "drive": actual or (drv.id if drv else decision.ask), "run": decision.run, "request_id": decision.request_id,
-                "decision": decision.id, "answer": answer, "answer_seq": seq,
-                **({"option_id": opt} if isinstance(opt, str) and opt else {}),
-            }))
+    if not undo and answer is not None and seq is not None:
+        opt = event.data.get("option_id")
+        extra = {"option_id": opt} if isinstance(opt, str) and opt else {}
+        effects.extend(deliver_answer_effect(state, decision, answer, seq, extra))
     return state, [*drawn, *woken, *effects, *asks]
 
 
