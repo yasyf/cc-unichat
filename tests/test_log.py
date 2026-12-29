@@ -3146,12 +3146,15 @@ def test_carry_reconciles_charge_report_subtotals_without_altering_charges_or_li
 
 
 async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_handoff_and_old_reader(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
+    from cc_unichat import changes
     from cc_unichat.daemon import Drives
+
+    monkeypatch.setitem(changes.REPOS, "org/repo", changes.Repo("org/repo", {}))
 
     async def stall(*_: Any) -> None:
         await asyncio.Event().wait()
@@ -3179,7 +3182,7 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
         "drive": 230.0,
     }
     lanes = [
-        Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"})),
+        Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-10"}), context="org/docs:context/a"),
         Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-20"})),
         Lane(id=META, wait=None, channel="Cm", asks=frozenset({"ask-40"})),
         Lane(id="lane-closed", wait=None, channel="Cx", stopped="done"),
@@ -3212,7 +3215,13 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
         active=at,
         heard=frozenset({"guid-0"}),
     )
-    dec_a = Decision(id="dec-10", wait=OWNER, ask="ask-10", lane="lane-a", doc={"title": "Pick", "blocks": []})
+    dec_a = Decision(
+        id="dec-10",
+        wait=OWNER,
+        ask="ask-10",
+        lane="lane-a",
+        doc={"title": "Pick", "blocks": [{"kind": "text", "text": "choose"}]},
+    )
     base = State().put(
         *lanes,
         *asks,
@@ -3296,7 +3305,7 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
     for ev_d in (
         {"seq": 6, "id": "rec-6", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "ping a"},
         {"seq": 7},
-        {"seq": 8, "id": "rec-8", "lane": "operator", "kind": "note", "to": ["lane-a@ccu", "lane-b@ccu"], "text": "both"},
+        {"seq": 8, "id": "rec-8", "lane": "operator", "kind": "note", "to": ["lane-a@ccu", "lane-b@ccu", "lane-b"], "text": "both"},
         {"seq": 9},
         {"seq": 10, "id": "rec-10", "lane": "operator", "kind": "note", "to": ["lane-a@ccu"], "text": "done a"},
     ):
@@ -3400,11 +3409,11 @@ async def test_carry_back_joined_round_trip_new_drive_budgets_steer_receipts_han
         assert reopened["budget"].ceilings["ask-20"] == 275.0 and reopened["budget"].drive == 230.0
         # Exact charges across legacy + archive + post-transfer + new drive (80 + 35 + 20 + 50 + 25 = 210), no double-count.
         assert sum(r.dollars for r in reopened.of(Run)) == 210.0
-        summary = spend.summary(reopened, at + 45)
-        assert summary["spent"]["drive drive a (ask-10)"] == 115.0
-        assert summary["limits"]["drive drive a (ask-10)"] == 420.0
-        assert summary["limits"]["meta"] == 65.0
-        assert summary["spent"]["meta"] == 20.0
+        summary = spend.summary(reopened, at + 45)["ceilings"]
+        assert summary["drive drive a (ask-10)"] == [115.0, 420.0]
+        assert summary["drive drive b (ask-20)"] == [0.0, 275.0]
+        assert summary["meta"] == [20.0, 65.0]
+        assert summary["incident"] == [0.0, 410.0] and summary["priority"] == [0.0, 290.0]
         # All waiting non-listener outbox actions preserved + clean single legacy listeners.
         pend = {oid: eff for oid, eff in ro_log.pending()}
         assert {"1.10", "1.11", "99.0", "120.0"} <= pend.keys()
