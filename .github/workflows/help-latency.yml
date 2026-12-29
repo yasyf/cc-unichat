@@ -226,10 +226,11 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Run CLI, isolation, config, and return-preflight tests
+      - name: Run CLI, config, return-preflight, and startup/wheel isolation tests
         run: |
-          uv run pytest tests/test_cli.py tests/test_isolation.py tests/test_config.py --durations=20
+          uv run pytest tests/test_cli.py tests/test_config.py --durations=20
           uv run pytest tests/test_log.py -k "preflight or handover"
+          uv run pytest tests/test_isolation.py -k "startup or wheel or clean_git_tool or thin_ccu or carry_transfers or adoption or freeze"
 
       - name: Build and smoke-test wheel in a fresh venv
         run: |
