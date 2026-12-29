@@ -23,7 +23,7 @@ import pytest
 import ccu
 from ccu import ro
 from cc_unichat import cci, cli, config, context, intake, log, meta, pages, pi, reduce, run, spend, web, webhook
-from cc_unichat.changes import APPROVE, REPOS, Approval, Change, PastQueue, Repo
+from cc_unichat.changes import APPROVE, HOLD, REPOS, Approval, Change, PastQueue, Repo
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Post, Record, Release, Ruling, Run, State, Task, Wait, until
@@ -1035,7 +1035,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
             "head": head_a,
             "checks": "green",
             "approval": app_a,
-            "actions": ["approve"],
+            "actions": ["approve", "hold"],
             "change_detail": {
                 "title": "Ship alpha PR",
                 "body": "",
@@ -1169,6 +1169,9 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             assert code == 403 and hdrs_r["cache-control"] == "no-store", f"{path} -> {code} {hdrs_r}"
             for secret in (ch.token.encode(), b"<html", b"Secret Choice", b"secret-applet", b"Secret PR", b"step-secret"):
                 assert secret not in body
+        app_post_path = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}"
+        assert (await http_post_full(tport, app_post_path, {"action": "hold", "head": head, "request_id": "peer-hold"}, ch.token))[0] == 403
+        assert da.state[app_id].open and da.state["acme/repo#3"].approved is None and da.state["acme/repo#3"].tap is None
 
         # Fail closed on missing/malformed whois or unset server owner.
         for bad in (None, "not-json", "{}", json.dumps({"UserProfile": {"LoginName": None}})):
@@ -2767,7 +2770,7 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
 
     h1 = "1111111122222222333333334444444455555555"
     h2 = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
-    app_ok, app_unread = f"acme/app#7@{h1[:7]}", f"acme/app#8@{h2[:7]}"
+    app_ok, app_unread, app_hold = f"acme/app#7@{h1[:7]}", f"acme/app#8@{h2[:7]}", f"acme/app#10@{h1[:7]}"
     st, dr, ch, port = await boot()
     try:
         da, db, dp = dr.open("drive-a"), dr.open("drive-b"), dr.open("drive-p")
@@ -2779,37 +2782,50 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
         _persist_subjects(
             st,
             "drive-a",
+            Run(id="run-hold-1", wait=OWNER, role="find", about="task-hold", lane="lane-a"),
             Change(id="acme/app#7", wait=OWNER, repo="acme/app", number=7, ask=ask_a, lane="lane-a", head=h1, active=100.0, read=h1, title="Eligible PR", verdict="green", fresh=True, approval=app_ok),
-            Approval(id=app_ok, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#7", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Approval(id=app_ok, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#7", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
             Change(id="acme/app#8", wait=OWNER, repo="acme/app", number=8, ask=ask_a, lane="lane-a", head=h2, active=100.0, read="", title="Unread PR", verdict="pending", approval=app_unread),
-            Approval(id=app_unread, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#8", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Approval(id=app_unread, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#8", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
+            Change(id="acme/app#10", wait=OWNER, repo="acme/app", number=10, ask=ask_a, lane="lane-a", head=h1, active=100.0, read=h1, title="Holdable PR", verdict="green", fresh=True, ready=True, approval=app_hold, run="run-hold-1"),
+            Approval(id=app_hold, wait=OWNER, ask=ask_a, lane="lane-a", change="acme/app#10", run="run-hold-1", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
         )
         _persist_subjects(
             st,
             "drive-p",
             Change(id="acme/app#9", wait=OWNER, repo="acme/app", number=9, ask=ask_p, lane="lane-p", head=h1, active=100.0, read=h1, title="Paused PR", verdict="green", approval=f"acme/app#9@{h1[:7]}"),
-            Approval(id=f"acme/app#9@{h1[:7]}", wait=OWNER, ask=ask_p, lane="lane-p", change="acme/app#9", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]}),
+            Approval(id=f"acme/app#9@{h1[:7]}", wait=OWNER, ask=ask_p, lane="lane-p", change="acme/app#9", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}]}]}),
         )
         st.pause("drive-p")
         da.state, dp.state = st.load("drive-a"), st.load("drive-p")
 
-        # GET eligibility: eligible -> ["approve"]; unread head -> []; paused drive -> [].
+        # GET eligibility: eligible -> ["approve", "hold"]; unread head -> []; paused drive -> [].
         url_ok = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_ok, safe='')}"
         url_un = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_unread, safe='')}"
         url_p = f"/api/drives/drive-p/lanes/lane-p/approval?id={quote(f'acme/app#9@{h1[:7]}', safe='')}"
-        assert json.loads((await http_get(port, url_ok))[1])["actions"] == ["approve"]
+        url_hold = f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_hold, safe='')}"
+        assert json.loads((await http_get(port, url_ok))[1])["actions"] == ["approve", "hold"]
+        assert json.loads((await http_get(port, url_hold))[1])["actions"] == ["approve", "hold"]
         assert json.loads((await http_get(port, url_un))[1])["actions"] == []
         assert json.loads((await http_get(port, url_p))[1])["actions"] == []
 
-        # POST auth, validation, scoping, stale/unread head, paused drive.
+        # POST auth, validation, scoping, stale/unread head, paused drive (both approve and hold refused before mutation).
         assert (await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, None))[0] == 403
         assert (await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token, origin="http://other.invalid"))[0] == 403
-        assert (await http_post_full(port, url_ok, {"action": "hold", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 400
+        assert (await http_post_full(port, url_ok, {"action": "bogus", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 400
         assert (await http_post_full(port, f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_ok, safe='')}", {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 404
         assert (await http_post_full(port, f"/api/drives/drive-a/lanes/wrong/approval?id={quote(app_ok, safe='')}", {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token))[0] == 404
         assert (await http_post_full(port, url_ok, {"action": "approve", "head": h2, "request_id": "ap-stale"}, ch.token))[0] == 409
         assert (await http_post_full(port, url_un, {"action": "approve", "head": h2, "request_id": "ap-un"}, ch.token))[0] == 409
         assert (await http_post_full(port, url_p, {"action": "approve", "head": h1, "request_id": "ap-p"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_hold, {"action": "hold", "head": h1, "request_id": "h-unauth"}, None))[0] == 403
+        assert (await http_post_full(port, url_hold, {"action": "hold", "head": h1, "request_id": "h-origin"}, ch.token, origin="http://other.invalid"))[0] == 403
+        assert (await http_post_full(port, f"/api/drives/drive-b/lanes/lane-a/approval?id={quote(app_hold, safe='')}", {"action": "hold", "head": h1, "request_id": "h-xdrv"}, ch.token))[0] == 404
+        assert (await http_post_full(port, f"/api/drives/drive-a/lanes/wrong/approval?id={quote(app_hold, safe='')}", {"action": "hold", "head": h1, "request_id": "h-xln"}, ch.token))[0] == 404
+        assert (await http_post_full(port, url_hold, {"action": "hold", "head": h2, "request_id": "h-stale"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_un, {"action": "hold", "head": h2, "request_id": "h-un"}, ch.token))[0] == 409
+        assert (await http_post_full(port, url_p, {"action": "hold", "head": h1, "request_id": "h-p"}, ch.token))[0] == 409
+        assert da.state[app_hold].open and da.state[app_hold].answer is None and da.state["acme/app#10"].approved is None and da.state["acme/app#10"].tap is None
 
         # Valid POST commits normal head-bound approval and returns real receipt.
         c_ap, _, b_ap = await http_post_full(port, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch.token)
@@ -2818,16 +2834,52 @@ async def test_scoped_approval_get_eligibility_and_post_receipt_head_bound_and_i
         assert rcpt == {"approved": True, "action": "approve", "head": h1, "request_id": "ap-1", "receipt": da.state[app_ok].answer_seq}
         assert not da.state[app_ok].open and da.state[app_ok].answer == APPROVE and da.state["acme/app#7"].approved == h1
         assert (await http_get(port, url_ok))[0] == 404
+
+        # Valid Hold POST commits via existing authoritative decision.answered handler, never approves/enqueues, wakes lane & mails origin run.
+        outbound.clear()
+        c_hd, _, b_hd = await http_post_full(port, url_hold, {"action": "hold", "head": h1, "request_id": "hold-1"}, ch.token)
+        assert c_hd == 200
+        h_rcpt = json.loads(b_hd)
+        hold_seq = da.state[app_hold].answer_seq
+        assert h_rcpt == {"held": True, "action": "hold", "head": h1, "request_id": "hold-1", "receipt": hold_seq, "waiting_for_run": True}
+        assert "approved" not in h_rcpt and "delivered" not in h_rcpt
+        assert not da.state[app_hold].open and da.state[app_hold].answer == HOLD
+        assert da.state["acme/app#10"].approved is None and da.state["acme/app#10"].held and da.state["acme/app#10"].tap["answer"] == HOLD
+        assert "enqueue" not in outbound
+        assert hold_seq in da.state["run-hold-1"].inbox and hold_seq in da.state["lane-a"].pending
+        assert web.delivered_at(da.state, da.state[app_hold]) is None
+        assert (await http_get(port, url_hold))[0] == 404
+        det_after_hold = json.loads((await http_get(port, "/api/drives/drive-a"))[1])
+        assert app_hold not in [a["approval"] for a in det_after_hold["approvals"]]
+        assert det_after_hold["approval_delivery"][app_hold]["delivered_at"] is None
     finally:
         await shutdown(st, dr, ch)
 
-    # Restart: identical retry returns same 200 receipt; conflicting request_id or second request_id gets 409.
+    # Restart: identical retry returns same 200 receipt; conflicting action/head/request_id gets 409; delivered only after consumption.
     st2, dr2, ch2, port2 = await boot()
     try:
         c_retry, _, b_retry = await http_post_full(port2, url_ok, {"action": "approve", "head": h1, "request_id": "ap-1"}, ch2.token)
         assert c_retry == 200 and json.loads(b_retry) == rcpt
         assert (await http_post_full(port2, url_ok, {"action": "approve", "head": h2, "request_id": "ap-1"}, ch2.token))[0] == 409
         assert (await http_post_full(port2, url_ok, {"action": "approve", "head": h1, "request_id": "ap-2"}, ch2.token))[0] == 409
+
+        c_hretry, _, b_hretry = await http_post_full(port2, url_hold, {"action": "hold", "head": h1, "request_id": "hold-1"}, ch2.token)
+        assert c_hretry == 200 and json.loads(b_hretry) == h_rcpt
+        assert (await http_post_full(port2, url_hold, {"action": "approve", "head": h1, "request_id": "hold-1"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_hold, {"action": "hold", "head": h2, "request_id": "hold-1"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_hold, {"action": "approve", "head": h1, "request_id": "hold-2"}, ch2.token))[0] == 409
+        assert (await http_post_full(port2, url_hold, {"action": "hold", "head": h1, "request_id": "hold-2"}, ch2.token))[0] == 409
+        da2 = dr2.open("drive-a")
+        hold_evs = [e for e in st2.of("drive-a").events(after=0) if e.kind == "decision.answered" and e.subject == app_hold]
+        assert len(hold_evs) == 1 and da2.state["acme/app#10"].approved is None and da2.state["acme/app#10"].held
+
+        # Only after origin run consumes the receipt does delivered flip True.
+        run_h = da2.state["run-hold-1"]
+        _persist_subjects(st2, "drive-a", replace(run_h, read=len(run_h.inbox), read_at={str(hold_seq): 150.0}))
+        da2.state = st2.load("drive-a")
+        assert web.delivered_at(da2.state, da2.state[app_hold]) == 150.0
+        c_hdel, _, b_hdel = await http_post_full(port2, url_hold, {"action": "hold", "head": h1, "request_id": "hold-1"}, ch2.token)
+        assert c_hdel == 200 and json.loads(b_hdel) == {"held": True, "action": "hold", "head": h1, "request_id": "hold-1", "receipt": hold_seq, "delivered": True}
     finally:
         await shutdown(st2, dr2, ch2)
 
@@ -5901,7 +5953,7 @@ async def test_scoped_change_detail_cards_approvals_isolation_redaction_stale_an
         for secret_b in forbidden_bytes:
             assert secret_b not in raw_f
         ap_f = json.loads(raw_f)
-        assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve"] and ap_f["change_detail"] == expected_full
+        assert ap_f["checks"] == "red" and ap_f["actions"] == ["approve", "hold"] and ap_f["change_detail"] == expected_full
         assert ap_f["links"] == {
             "page-dec-valid": "/api/pages/page-dec-valid",
             "https://docs.example/spec": "https://docs.example/spec",

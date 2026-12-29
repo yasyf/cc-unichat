@@ -49,8 +49,9 @@ export interface ApprovalDetail {
   id: string; title: string; head: string; checks: string; actions?: readonly string[] | null;
   change_detail?: ChangeDetail | null; links?: LinkMap | null;
 }
-export interface ApproveRequest { action: "approve"; head: string; request_id: string; }
-export interface ApproveResult { status: number; data?: { approved?: boolean; action?: string; request_id?: string; head?: string; receipt?: number | null; waiting_for_run?: boolean; delivered?: boolean } | null; }
+export type ApprovalAction = "approve" | "hold";
+export interface ApproveRequest { action: ApprovalAction; head: string; request_id: string; }
+export interface ApproveResult { status: number; data?: { approved?: boolean; held?: boolean; action?: string; request_id?: string; head?: string; receipt?: number | null; waiting_for_run?: boolean; delivered?: boolean } | null; }
 export interface ApprovalViewProps {
   driveId: string; approval: ApprovalDetail | null | undefined;
   loading?: boolean; errorStatus?: number | null; notice?: OptStr; authorized?: boolean; delivered?: boolean;
@@ -59,6 +60,7 @@ export interface ApprovalViewProps {
 }
 
 const STALE_NOTICE = "This pull request changed before your approval. Review the new head, then approve again.";
+const STALE_HOLD_NOTICE = "This pull request changed before your hold. Review the new head, then decide again.";
 const WORKER_ROW_CLS = "flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]";
 const ROW_ASK_CLS = cn(badgeVariants({ variant: "outline" }), "question-trigger min-h-6 min-w-6 bg-card text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring");
 const BACK_CLS = "approval-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]";
@@ -146,18 +148,22 @@ function normalizeRunning(drive: DriveContextData | null | undefined) {
   return items;
 }
 
-export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { phase: "idle" | "retry" | "done"; message: string; stale?: boolean; approved?: boolean; receipt?: number | null; delivery?: "none" | "waiting" | "delivered" } {
-  if (res.status === 409) return { phase: "idle", message: STALE_NOTICE, stale: true };
+export function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { phase: "idle" | "retry" | "done"; message: string; stale?: boolean; approved?: boolean; held?: boolean; receipt?: number | null; delivery?: "none" | "waiting" | "delivered" } {
+  const isHold = payload.action === "hold";
+  if (res.status === 409) return { phase: "idle", message: isHold ? STALE_HOLD_NOTICE : STALE_NOTICE, stale: true };
   const r = res.data;
-  if (res.status === 200 && r?.approved === true && r.action === "approve" && r.request_id === payload.request_id && r.head === payload.head) {
+  const ok = isHold ? r?.held === true && r.approved !== true : r?.approved === true && r.held !== true;
+  if (res.status === 200 && ok && r?.action === payload.action && r.request_id === payload.request_id && r.head === payload.head) {
     const h = payload.head.slice(0, 12), receipt = isPositiveInt(r.receipt) ? r.receipt : null, seq = receipt ? ` (receipt #${receipt})` : "";
-    if (r.delivered) return { phase: "done", approved: true, receipt, delivery: "delivered", message: `Approved head ${h}. Delivered to run.${seq}` };
-    if (r.waiting_for_run) return { phase: "done", approved: true, receipt, delivery: "waiting", message: `Approved head ${h}. Saved${seq} — waiting for run.` };
-    return { phase: "done", approved: true, receipt, delivery: "none", message: `Approved head ${h}.${seq}` };
+    const verb = isHold ? "Held" : "Approved";
+    const base = { phase: "done" as const, ...(isHold ? { held: true } : { approved: true }), receipt };
+    if (r.delivered) return { ...base, delivery: "delivered", message: `${verb} head ${h}. Delivered to run.${seq}` };
+    if (r.waiting_for_run) return { ...base, delivery: "waiting", message: `${verb} head ${h}. Saved${seq} — waiting for run.` };
+    return { ...base, delivery: "none", message: `${verb} head ${h}.${seq}` };
   }
-  if (res.status === 404) return { phase: "done", message: "No longer open in this lane; nothing was approved." };
-  if (res.status === 401 || res.status === 403) return { phase: "done", message: "Approval not authorized; nothing was approved." };
-  return { phase: "retry", message: "Approval not confirmed. Retry sends the same request, so it cannot approve twice." };
+  if (res.status === 404) return { phase: "done", message: isHold ? "No longer open in this lane; nothing was held." : "No longer open in this lane; nothing was approved." };
+  if (res.status === 401 || res.status === 403) return { phase: "done", message: isHold ? "Hold not authorized; nothing was held." : "Approval not authorized; nothing was approved." };
+  return { phase: "retry", message: isHold ? "Hold not confirmed. Retry sends the same request, so it cannot hold twice." : "Approval not confirmed. Retry sends the same request, so it cannot approve twice." };
 }
 
 function ContextGroup({ className = "", label, right, children }: { className?: string; label: string; right?: React.ReactNode; children: React.ReactNode }) {
@@ -380,18 +386,20 @@ export function DecisionBlockers({ decision }: { decision: { blocking?: unknown;
 export function ApprovalView({ driveId, approval, loading = false, errorStatus = null, notice = null, authorized, delivered = false, onApprove, onStale }: ApprovalViewProps) {
   const approvalId = approval?.id ?? "", head = approval?.head ?? "";
   const [phase, setPhase] = React.useState<"idle" | "submitting" | "retry" | "done">("idle");
-  const [approvedReceipt, setApprovedReceipt] = React.useState<{ ok: boolean; seq: number | null; delivery: "none" | "waiting" | "delivered" }>({ ok: false, seq: null, delivery: "none" });
+  const [pendingAction, setPendingAction] = React.useState<ApprovalAction | null>(null);
+  const [receipt, setReceipt] = React.useState<{ action: ApprovalAction | null; seq: number | null; delivery: "none" | "waiting" | "delivered" }>({ action: null, seq: null, delivery: "none" });
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
-  const reqRef = React.useRef({ head: "", id: "" }), headRef = React.useRef(head), prevIdRef = React.useRef(approvalId);
+  const reqRef = React.useRef<{ head: string; action: ApprovalAction | null; id: string }>({ head: "", action: null, id: "" }), headRef = React.useRef(head), prevIdRef = React.useRef(approvalId);
   headRef.current = head;
 
   React.useEffect(() => {
     const samePr = prevIdRef.current === approvalId;
     prevIdRef.current = approvalId;
-    reqRef.current = { head, id: "" };
+    reqRef.current = { head, action: null, id: "" };
     setPhase("idle");
-    setApprovedReceipt({ ok: false, seq: null, delivery: "none" });
-    setStatusMsg((prev) => (samePr && prev === STALE_NOTICE ? prev : null));
+    setPendingAction(null);
+    setReceipt({ action: null, seq: null, delivery: "none" });
+    setStatusMsg((prev) => (samePr && (prev === STALE_NOTICE || prev === STALE_HOLD_NOTICE) ? prev : null));
   }, [approvalId, head]);
 
   const backDrive = nonEmptyText(approval?.drive_id) || driveId;
@@ -409,27 +417,37 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
     </Card>
   );
 
-  const canApprove = Array.isArray(approval.actions) && approval.actions.includes("approve") && Boolean(head);
-  const isAuthorized = canApprove && Boolean(onApprove) && (authorized ?? true);
-  const handleApprove = async () => {
+  const actions = Array.isArray(approval.actions) ? approval.actions : [];
+  const canApprove = actions.includes("approve") && Boolean(head);
+  const canHold = actions.includes("hold") && Boolean(head);
+  const hasActions = canApprove || canHold;
+  const isAuthorized = hasActions && Boolean(onApprove) && (authorized ?? true);
+  const handleAction = async (action: ApprovalAction) => {
     if (!onApprove || !head || phase === "submitting" || phase === "done") return;
-    if (reqRef.current.head !== head || !reqRef.current.id) reqRef.current = { head, id: createRequestId() };
-    const payload: ApproveRequest = { action: "approve", head, request_id: reqRef.current.id };
-    setPhase("submitting"); setStatusMsg(`Approving head ${head.slice(0, 12)}…`);
+    if ((action === "approve" && !canApprove) || (action === "hold" && !canHold)) return;
+    if (reqRef.current.head !== head || reqRef.current.action !== action || !reqRef.current.id) reqRef.current = { head, action, id: createRequestId() };
+    const payload: ApproveRequest = { action, head, request_id: reqRef.current.id };
+    setPendingAction(action);
+    setPhase("submitting"); setStatusMsg(`${action === "hold" ? "Holding" : "Approving"} head ${head.slice(0, 12)}…`);
     let res: ApproveResult;
     try { res = await onApprove(payload); } catch { res = { status: 0, data: null }; }
     const out = resolveApprovalOutcome(res, payload);
-    if (out.stale) { reqRef.current = { head: headRef.current, id: "" }; setPhase("idle"); setStatusMsg(out.message); onStale?.(out.message); return; }
+    if (out.stale) { reqRef.current = { head: headRef.current, action: null, id: "" }; setPhase("idle"); setPendingAction(null); setStatusMsg(out.message); onStale?.(out.message); return; }
     if (headRef.current !== head) return;
     setPhase(out.phase);
-    setApprovedReceipt({ ok: Boolean(out.approved), seq: out.receipt ?? null, delivery: out.delivery ?? "none" });
+    if (out.phase !== "retry") setPendingAction(null);
+    setReceipt({ action: out.approved || out.held ? action : null, seq: out.receipt ?? null, delivery: out.delivery ?? "none" });
     setStatusMsg(out.message);
   };
 
-  const fallbackMsg = isAuthorized ? (notice ?? "") : canApprove ? (notice || "Read only: approval authorization is required.") : (notice || "Read only: approving from here is not wired yet.");
-  const showReceipt = phase === "done" && approvedReceipt.ok;
-  const isDelivered = showReceipt && (delivered || approvedReceipt.delivery === "delivered");
-  const attrDelivered = !showReceipt ? undefined : isDelivered ? "true" : approvedReceipt.delivery === "waiting" ? "false" : undefined;
+  const fallbackMsg = isAuthorized ? (notice ?? "") : hasActions ? (notice || "Read only: approval authorization is required.") : (notice || "Read only: approving from here is not wired yet.");
+  const showReceipt = phase === "done" && receipt.action !== null;
+  const isHoldReceipt = receipt.action === "hold";
+  const isDelivered = showReceipt && (delivered || receipt.delivery === "delivered");
+  const attrDelivered = !showReceipt ? undefined : isDelivered ? "true" : receipt.delivery === "waiting" ? "false" : undefined;
+  const receiptCls = isHoldReceipt
+    ? "muted-state approval-receipt m-0 w-full rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-sm font-medium text-[var(--warn-fg)]"
+    : "muted-state approval-receipt m-0 w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100";
   return (
     <Card className="decision-card gap-4 p-5 shadow-xs">
       <div className="flex min-w-0 flex-col items-start gap-3">
@@ -451,8 +469,13 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
             links={isRecord(approval.links) ? (approval.links as LinkMap) : {}}
           />
         )}
-        {isAuthorized && phase !== "done" && <Button type="button" className="option-btn approval-approve min-h-12 w-full justify-center text-[0.9375rem] font-semibold" disabled={phase === "submitting"} onClick={() => void handleApprove()}>{phase === "retry" ? "Retry approval" : "Approve"}</Button>}
-        <p className={showReceipt ? "muted-state approval-receipt m-0 w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100" : "muted-state m-0 text-sm text-muted-foreground"} role={isAuthorized ? "status" : undefined} data-delivered={attrDelivered}>{isDelivered ? `Approved head ${head.slice(0, 12)}. Delivered to run.${approvedReceipt.seq ? ` (receipt #${approvedReceipt.seq})` : ""}` : (statusMsg ?? fallbackMsg)}</p>
+        {isAuthorized && phase !== "done" && (
+          <div className="approval-actions flex w-full flex-col gap-2 sm:flex-row">
+            {canApprove && <Button type="button" className="option-btn approval-approve min-h-12 flex-1 justify-center text-[0.9375rem] font-semibold" disabled={phase === "submitting"} onClick={() => void handleAction("approve")}>{phase === "retry" && pendingAction === "approve" ? "Retry approval" : "Approve"}</Button>}
+            {canHold && <Button type="button" variant="outline" className="option-btn approval-hold min-h-12 flex-1 justify-center text-[0.9375rem] font-semibold" disabled={phase === "submitting"} onClick={() => void handleAction("hold")}>{phase === "retry" && pendingAction === "hold" ? "Retry hold" : "Hold"}</Button>}
+          </div>
+        )}
+        <p className={showReceipt ? receiptCls : "muted-state m-0 text-sm text-muted-foreground"} role={isAuthorized ? "status" : undefined} data-action={showReceipt ? receipt.action ?? undefined : undefined} data-delivered={attrDelivered}>{isDelivered ? `${isHoldReceipt ? "Held" : "Approved"} head ${head.slice(0, 12)}. Delivered to run.${receipt.seq ? ` (receipt #${receipt.seq})` : ""}` : (statusMsg ?? fallbackMsg)}</p>
       </div>
     </Card>
   );

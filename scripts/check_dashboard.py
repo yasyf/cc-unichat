@@ -339,7 +339,7 @@ class SyntheticStore:
             self.page_delays_s: dict[str, float] = {}
             self.post_delay_s = 0.0
             self.drive_delays_s: dict[str, float] = {}
-            self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve"]}
+            self.approvable = APPROVAL | {"lane_id": "approve-lane", "actions": ["approve", "hold"]}
             self.extra_approvals: list[dict] = []
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
@@ -661,7 +661,8 @@ class SyntheticStore:
             )
             if a is None:
                 return 404, {"error": "not_found"}
-            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True, "waiting_for_run": True}
+            flag = "approved" if body["action"] == "approve" else "held"
+            receipt = {"request_id": body["request_id"], "head": body["head"], "action": body["action"], flag: True, "waiting_for_run": True}
             match self.approve_replies.pop(0) if self.approve_replies else "ok":
                 case "gone":
                     return 404, {"error": "not_found"}
@@ -909,7 +910,7 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                 self._send_json(403, {"error": "forbidden"})
                 return
             if approving:
-                ok = isinstance(body, dict) and body.keys() == APPROVE_KEYS and body["action"] == "approve"
+                ok = isinstance(body, dict) and body.keys() == APPROVE_KEYS and body["action"] in ("approve", "hold")
                 if not ok or not all(isinstance(v, str) and v for v in body.values()):
                     self._send_json(400, {"error": "invalid_body"})
                     return
@@ -3492,6 +3493,7 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-approve").count() == 0
+        assert page.locator(".approval-hold").count() == 0
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
         with store.lock:
             store.embed_answer_token = True
@@ -3503,7 +3505,15 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
             })).status""",
             [f"{approve_api}?id={quote(APPROVAL['approval'], safe='')}", APPROVAL["head"]],
         )
-        assert unauth_status == 403 and not store.approvals, (unauth_status, store.approvals)
+        unauth_hold_status = page.evaluate(
+            """async ([url, head]) => (await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "hold", head, request_id: "req-unauth-hold" }),
+            })).status""",
+            [f"{approve_api}?id={quote(APPROVAL['approval'], safe='')}", APPROVAL["head"]],
+        )
+        assert unauth_status == 403 and unauth_hold_status == 403 and not store.approvals, (unauth_status, unauth_hold_status, store.approvals)
         assert not store.calls, f"The approval view must never answer: {store.calls}"
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         ctx.close()
@@ -3567,6 +3577,53 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         assert len(store.calls) == 1
         assert token_requests == [("POST", approve_api)] * 4 + [("POST", "/api/answers")], token_requests
+
+        # Hold flow on both phone and desktop: side-by-side/stacked controls, retry same request_id, stale 409 reload, saved -> delivered SSE, 404.
+        with store.lock:
+            store.approvable["head"] = APPROVAL["head"]
+            store.approvals.clear()
+            store.approve_replies = ["other_receipt", "moved", "ok"]
+        page.goto("about:blank")
+        page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+        hold = page.locator(".approval-hold")
+        approve.wait_for(state="visible", timeout=5000)
+        hold.wait_for(state="visible", timeout=5000)
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09b-approval-actions.png"), full_page=True)
+        store.post_delay_s = 0.3
+        hold.click()
+        assert hold.is_disabled() and approve.is_disabled() and status.inner_text() == "Holding head 0123456789ab…"
+        page.get_by_role("button", name="Retry hold").wait_for(timeout=5000)
+        assert status.inner_text().startswith("Hold not confirmed.")
+        store.post_delay_s = 0.0
+        hold.click()
+        status.filter(has_text="changed before your hold").wait_for(timeout=5000)
+        assert page.locator(".approval-facts td").nth(3).inner_text() == "fedcba987654"
+        assert hold.inner_text() == "Hold"
+        hold.click()
+        status.filter(has_text="Held head fedcba987654.").wait_for(timeout=5000)
+        assert hold.count() == 0 and approve.count() == 0
+        hold_saved = status.inner_text()
+        assert status.get_attribute("data-delivered") == "false" and status.get_attribute("data-action") == "hold" and "Saved" in hold_saved
+        assert "delivered" not in hold_saved.lower() and "approved" not in hold_saved.lower() and "merged" not in hold_saved.lower()
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09c-hold-saved.png"), full_page=True)
+        _wait_until(lambda: any(r["drive"] == APPROVAL["drive_id"] for r in store.stream_requests), label="hold approval stream")
+        with store.lock:
+            store._emit_stream_locked(APPROVAL["drive_id"], {"approval_delivery": {APPROVAL["approval"]: {"delivered_at": time.time()}}})
+        page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=5000)
+        assert "Held head fedcba987654. Delivered to run." in status.inner_text() and "approved" not in status.inner_text().lower()
+        h_first, h_retry, h_fresh = store.approvals
+        assert h_first == h_retry and h_first["action"] == "hold" and h_first["head"] == APPROVAL["head"], store.approvals
+        assert h_fresh["action"] == "hold" and h_fresh["head"] == NEW_HEAD and h_fresh["request_id"] != h_first["request_id"], store.approvals
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09d-hold-delivered.png"), full_page=True)
+        store.approve_replies = ["gone"]
+        page.reload(wait_until="networkidle")
+        hold.click()
+        status.filter(has_text="No longer open in this lane; nothing was held.").wait_for(timeout=5000)
+        assert hold.count() == 0 and approve.count() == 0
         assert not bad_requests and not page_errors, (bad_requests, page_errors)
         auth_ctx.close()
 
@@ -4795,7 +4852,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             assert len(store.approvals) == 1, "Changed PR head must require refocus before approving"
             ap_page.keyboard.press("a")
             ap_page.locator(".approval-title ~ [role=status]", has_text="Approved head fedcba987654.").wait_for(timeout=5000)
-            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD and len(ap_posts) == 2
+            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD and store.approvals[1]["action"] == "approve" and len(ap_posts) == 2
             assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
         finally:
             auth_ctx.close()
@@ -4926,7 +4983,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                     "head": pr_head,
                     "checks": "green",
                     "approval": pr_approval_id,
-                    "actions": ["approve"],
+                    "actions": ["approve", "hold"],
                     "change_detail": copy.deepcopy(change_detail),
                     "links": {
                         "page-report-1": "/api/pages/page-report-1",
@@ -4942,7 +4999,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
                     "head": "11223344556677889900aabbccddeeff11223344",
                     "checks": "pending",
                     "approval": null_approval_id,
-                    "actions": ["approve"],
+                    "actions": ["approve", "hold"],
                     "change_detail": None,
                     "links": {},
                 },
@@ -5118,7 +5175,7 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         assert "staging.example" not in ap_text
         assert "checks (2/3 passed, 1 failed)" in ap_text.lower() and "src/flags.py" in ap_text
         assert "Backwards-compatible alias keeps existing scripts working." in ap_text
-        assert page.locator(".approval-approve").count() == 0
+        assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-11-approval-change-detail.png"), full_page=True)
@@ -5135,16 +5192,16 @@ def _run_card_parity_flow(browser, origin: str, store: SyntheticStore, shot_dir:
         page = auth_ctx.new_page()
         ap_bad, ap_errs = _attach_guards(page, origin)
         page.goto(approval_url, wait_until="networkidle")
-        assert page.locator(".approval-approve").count() == 1
+        assert page.locator(".approval-approve").count() == 1 and page.locator(".approval-hold").count() == 1
         page.locator(".approval-approve").click()
         page.locator(".approval-title ~ [role=status]", has_text=f"Approved head {pr_head[:12]}.").wait_for(timeout=5000)
-        assert page.locator(".approval-approve").count() == 0
-        assert len(store.approvals) == 1 and store.approvals[0]["head"] == pr_head
+        assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
+        assert len(store.approvals) == 1 and store.approvals[0]["head"] == pr_head and store.approvals[0]["action"] == "approve"
 
         null_url = f"{origin}/#/drives/drive%3Aparity/lanes/null-lane/approval?id={quote(null_approval_id, safe='')}"
         page.goto(null_url, wait_until="networkidle")
         page.locator(".change-detail[data-change-detail='unavailable']").wait_for(state="visible", timeout=5000)
-        assert page.locator(".approval-approve").count() == 1
+        assert page.locator(".approval-approve").count() == 1 and page.locator(".approval-hold").count() == 1
         assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
         auth_ctx.close()
 

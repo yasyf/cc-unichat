@@ -3096,25 +3096,30 @@ with sync_playwright() as p:
                 assert len(posts) == before, f"Unexpected approval POST after {probe}: {posts[before:]}"
 
             status_el = page.locator(".approval-title ~ [role=status]")
-            if cfg["approval_via"] == "key":
+            is_hold = cfg["approval_via"] == "hold"
+            if cfg["approval_via"] in ("key", "hold"):
                 app_posts = track_approval_posts(page)
 
-                # 1. Stale head opened before PR moves -> pressing 'a' is refused (409), reloads to 404, and never approves stale head.
+                # 1. Stale head opened before PR moves -> action is refused (409), reloads to 404, and never mutates stale head.
                 page.goto(app_url(cfg["stale_approval_id"]), wait_until="load")
-                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                page.locator(".approval-hold" if is_hold else ".approval-approve").wait_for(state="visible", timeout=10000)
                 assert cfg["stale_head"][:12] in page.locator(".approval-facts").inner_text()
                 write_gate("stale_open.json", {"approval_id": cfg["stale_approval_id"], "head": cfg["stale_head"]})
                 wait_gate("stale_moved.go")
                 with page.expect_response(is_app_post, timeout=10000) as stale_info:
-                    page.keyboard.press("a")
+                    if is_hold:
+                        page.locator(".approval-hold").click()
+                    else:
+                        page.keyboard.press("a")
                 stale_resp = stale_info.value
                 stale_req = json.loads(stale_resp.request.post_data or "{}")
                 assert stale_resp.status == 409 and stale_req.get("head") == cfg["stale_head"], (stale_resp.status, stale_req)
+                assert stale_req.get("action") == ("hold" if is_hold else "approve"), stale_req
                 page.locator(".state-title", has_text="Not open in this lane").wait_for(timeout=10000)
-                assert page.locator(".approval-approve").count() == 0
+                assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
                 assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="stale-gone")
 
-                # 2. Missing owner token -> no approve control, 'a' sends zero POSTs, and direct POST without X-CCU-Token is refused (403).
+                # 2. Missing owner token -> no controls, 'a' sends zero POSTs, and direct POST without X-CCU-Token is refused (403).
                 no_tok_page = ctx.new_page()
                 no_tok_page.on("pageerror", lambda err: page_errors.append(str(err)))
                 no_tok_posts = track_approval_posts(no_tok_page)
@@ -3127,47 +3132,52 @@ with sync_playwright() as p:
                 no_tok_page.route(f"{cfg['origin']}/", strip_token)
                 no_tok_page.goto(app_url(cfg["approval_id"]), wait_until="load")
                 no_tok_page.locator(".approval-title").wait_for(state="visible", timeout=10000)
-                assert no_tok_page.locator(".approval-approve").count() == 0
+                assert no_tok_page.locator(".approval-approve").count() == 0 and no_tok_page.locator(".approval-hold").count() == 0
                 assert "approval authorization is required" in no_tok_page.locator("#decision-panel").inner_text().lower()
                 assert_no_approval_post(no_tok_page, no_tok_posts, lambda: no_tok_page.keyboard.press("a"), probe="missing-token")
                 target_api = f"/api/drives/{quote(cfg['drive'], safe='')}/lanes/{quote(cfg['lane'], safe='')}/approval?id={quote(cfg['approval_id'], safe='')}"
                 with no_tok_page.expect_response(is_app_post, timeout=10000) as unauth_info:
                     unauth_status = no_tok_page.evaluate(
-                        'async ([url, head]) => (await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action: "approve", head, request_id: "req-missing-token"})})).status',
-                        [target_api, cfg["head"]],
+                        'async ([url, head, action]) => (await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({action, head, request_id: "req-missing-token"})})).status',
+                        [target_api, cfg["head"], "hold" if is_hold else "approve"],
                     )
                 assert unauth_status == 403 and unauth_info.value.status == 403 and len(no_tok_posts) == 1, (unauth_status, no_tok_posts)
                 no_tok_page.close()
 
-                # 3. Real served approval view with shipped owner token (no injection): modal blocks 'a', then 'a' approves focused current head once.
+                # 3. Real served approval view with shipped owner token (no injection): modal blocks 'a', then action commits current head once.
                 page.goto("about:blank")
                 page.goto(app_url(cfg["approval_id"]), wait_until="load")
                 page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
                 assert cfg["head"][:12] in page.locator(".approval-facts").inner_text()
-                page.keyboard.press("?")
-                page.locator("#keys-dialog").wait_for(state="visible", timeout=5000)
-                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="keys-dialog")
-                page.keyboard.press("Escape")
-                page.locator("#keys-dialog").wait_for(state="hidden", timeout=5000)
+                if not is_hold:
+                    page.keyboard.press("?")
+                    page.locator("#keys-dialog").wait_for(state="visible", timeout=5000)
+                    assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="keys-dialog")
+                    page.keyboard.press("Escape")
+                    page.locator("#keys-dialog").wait_for(state="hidden", timeout=5000)
                 with page.expect_response(is_app_post, timeout=10000) as resp_info:
-                    page.keyboard.press("a")
+                    if is_hold:
+                        page.locator(".approval-hold").click()
+                    else:
+                        page.keyboard.press("a")
                 resp = resp_info.value
                 req_body = json.loads(resp.request.post_data or "{}")
                 assert resp.status == 200, f"Approval POST returned HTTP {resp.status}"
                 resp_body = resp.json()
-                assert req_body.get("action") == "approve" and req_body.get("head") == cfg["head"] and req_body.get("request_id"), req_body
-                assert (
-                    resp_body.get("approved") is True
-                    and resp_body.get("action") == "approve"
-                    and resp_body.get("request_id") == req_body["request_id"]
-                    and resp_body.get("head") == cfg["head"]
-                ), resp_body
-                status_el.filter(has_text=f"Approved head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
-                assert page.locator(".approval-approve").count() == 0
-                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="already-approved")
+                want_act = "hold" if is_hold else "approve"
+                assert req_body.get("action") == want_act and req_body.get("head") == cfg["head"] and req_body.get("request_id"), req_body
+                if is_hold:
+                    assert resp_body.get("held") is True and "approved" not in resp_body and resp_body.get("action") == "hold" and resp_body.get("request_id") == req_body["request_id"] and resp_body.get("head") == cfg["head"], resp_body
+                    status_el.filter(has_text=f"Held head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                else:
+                    assert resp_body.get("approved") is True and resp_body.get("action") == "approve" and resp_body.get("request_id") == req_body["request_id"] and resp_body.get("head") == cfg["head"], resp_body
+                    status_el.filter(has_text=f"Approved head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                assert page.locator(".approval-approve").count() == 0 and page.locator(".approval-hold").count() == 0
+                assert_no_approval_post(page, app_posts, lambda: page.keyboard.press("a"), probe="already-acted")
                 res = {
-                    "action": "approve", "head": req_body["head"], "request_id": req_body["request_id"],
-                    "approved": True, "visible_receipt": status_el.inner_text().strip(),
+                    "action": want_act, "head": req_body["head"], "request_id": req_body["request_id"],
+                    ("held" if is_hold else "approved"): True, "visible_receipt": status_el.inner_text().strip(),
                 }
                 picked_extra = {"stale_status": stale_resp.status, "unauth_status": unauth_status}
             else:
@@ -3179,6 +3189,8 @@ with sync_playwright() as p:
                 picked_extra = {}
             assert status_el.get_attribute("data-delivered") == "false"
             assert "delivered" not in res["visible_receipt"].lower() and "merged" not in res["visible_receipt"].lower(), res["visible_receipt"]
+            if is_hold:
+                assert "approved" not in res["visible_receipt"].lower(), res["visible_receipt"]
             write_gate("browser_picked.json", {"result": res, **picked_extra})
             wait_gate("wait_checked.go")
             still_waiting = status_el.inner_text().strip()
@@ -3188,12 +3200,20 @@ with sync_playwright() as p:
             write_gate("wait_confirmed.json", {"visible_receipt_waiting": still_waiting, "shots": saved_shots})
             page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=15000)
             delivered_text = status_el.inner_text().strip()
-            assert f"Approved head {cfg['head'][:12]}." in delivered_text and "delivered to run." in delivered_text.lower() and "merged" not in delivered_text.lower(), delivered_text
+            verb_word = "Held" if is_hold else "Approved"
+            assert f"{verb_word} head {cfg['head'][:12]}." in delivered_text and "delivered to run." in delivered_text.lower() and "merged" not in delivered_text.lower(), delivered_text
             deliv_shots = capture_both(page, cfg["shot_prefix"], "delivered", full_page=True)
             uncorr_text = None
             if cfg.get("uncorr_approval_id"):
                 page.goto(app_url(cfg["uncorr_approval_id"]), wait_until="load")
-                ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
+                if is_hold:
+                    page.locator(".approval-hold").wait_for(state="visible", timeout=10000)
+                    with page.expect_response(is_app_post, timeout=10000) as uc_info:
+                        page.locator(".approval-hold").click()
+                    assert uc_info.value.status == 200 and uc_info.value.json().get("held") is True
+                    status_el.filter(has_text=f"Held head {cfg['head'][:12]}.").wait_for(state="visible", timeout=10000)
+                else:
+                    ev.approve_pr_on_page(page, expected_head=cfg["head"], timeout_ms=10000)
                 uncorr_text = status_el.inner_text().strip()
                 assert "waiting for run" not in uncorr_text.lower() and "delivered" not in uncorr_text.lower() and "merged" not in uncorr_text.lower(), uncorr_text
                 assert status_el.get_attribute("data-delivered") is None, status_el.get_attribute("data-delivered")
@@ -3221,6 +3241,7 @@ with sync_playwright() as p:
         pytest.param("decision", None, id="decision"),
         pytest.param("approval", "click", id="approval-click"),
         pytest.param("approval", "key", id="approval-key"),
+        pytest.param("approval", "hold", id="approval-hold"),
     ],
 )
 async def test_joined_browser_answer_arrival_decision_and_approval(
@@ -3322,7 +3343,9 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
 
         spec_path = tmp_path / "ask-spec.json"
         page_doc: dict[str, Any] = {}
-        use_stale = approval_via == "key"
+        is_hold = approval_via == "hold"
+        use_stale = approval_via in ("key", "hold")
+        use_uncorr = approval_via in ("click", "hold")
         shot_prefix = kind if approval_via is None else f"{kind}-{approval_via}"
         if kind == "decision":
             dec_title = "Pick synthetic rollout strategy?"
@@ -3395,16 +3418,16 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             init_id = stale_id if use_stale else target_id
             await wait_until(lambda: (a := da.state.subjects.get(init_id)) is not None and a.open and a.run == asking_run.id and a.request_id is None)
             uncorr_id = f"acme/synth#43@{head_sha[:7]}"
-            if not use_stale:
+            if use_uncorr:
                 st_u = da.state.put(
                     changes.Change(id="acme/synth#43", wait=OWNER, repo="acme/synth", number=43, ask=ask_id, lane=lane_id, head=head_sha, active=100.0, read=head_sha, title="Ordinary uncorrelated PR", verdict="green", fresh=True, ready=True, approval=uncorr_id),
-                    changes.Approval(id=uncorr_id, wait=OWNER, ask=ask_id, lane=lane_id, change="acme/synth#43", doc={"blocks": [{"kind": "options", "options": [{"label": changes.APPROVE}]}]}),
+                    changes.Approval(id=uncorr_id, wait=OWNER, ask=ask_id, lane=lane_id, change="acme/synth#43", doc={"blocks": [{"kind": "options", "options": [{"label": changes.APPROVE}, {"label": changes.HOLD}]}]}),
                 )
                 store.of(drive_id).persist(da.state, st_u, {})
                 da.state = st_u
             detail = await asyncio.to_thread(lambda: json.loads(urlopen(f"{origin}/api/drives/{drive_id}", timeout=5).read()))
             assert detail["waiting"] == 0 and detail["state"] == "approval waiting", detail
-            assert any(a["approval"] == init_id and a["actions"] == ["approve"] for a in detail["approvals"]), detail["approvals"]
+            assert any(a["approval"] == init_id and a["actions"] == ["approve", "hold"] for a in detail["approvals"]), detail["approvals"]
             browser_cfg = {
                 "kind": "approval", "approval_via": approval_via, "shot_prefix": shot_prefix,
                 "origin": origin, "drive": drive_id, "lane": lane_id,
@@ -3414,7 +3437,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             }
             if use_stale:
                 browser_cfg |= {"stale_approval_id": stale_id, "stale_head": stale_head}
-            else:
+            if use_uncorr:
                 browser_cfg["uncorr_approval_id"] = uncorr_id
 
         cfg_path = tmp_path / "browser-cfg.json"
@@ -3460,13 +3483,18 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             (gate_dir / "stale_moved.go").write_text("go")
 
         picked_data = await wait_browser_gate("browser_picked.json", timeout=45.0)
+        want_answer = changes.HOLD if is_hold else changes.APPROVE
         if kind == "approval":
             if use_stale:
                 assert picked_data["stale_status"] == 409 and picked_data["unauth_status"] == 403, picked_data
                 assert da.state[stale_id].answer is None
-            assert da.state["acme/synth#42"].approved == head_sha
+            if is_hold:
+                assert da.state["acme/synth#42"].approved is None and da.state["acme/synth#42"].held
+                assert external_writes == [], external_writes
+            else:
+                assert da.state["acme/synth#42"].approved == head_sha
             app_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered" and e.subject.startswith("acme/synth#42@")]
-            assert len(app_answers) == 1 and app_answers[0].subject == target_id and app_answers[0].data["head"] == head_sha and app_answers[0].data["answer"] == changes.APPROVE, app_answers
+            assert len(app_answers) == 1 and app_answers[0].subject == target_id and app_answers[0].data["head"] == head_sha and app_answers[0].data["answer"] == want_answer, app_answers
         ans_seq = da.state[target_id].answer_seq
         assert isinstance(ans_seq, int)
         assert da.state[asking_run.id].inbox.count(ans_seq) == 1 and ans_seq in da.state[asking_run.id].wakes
@@ -3482,7 +3510,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             and ans_seq in pi.acked_seqs(Path(asking_run.stream)),
             timeout=15.0,
         )
-        if kind == "decision":
+        if kind == "decision" or is_hold:
             # Negative check: coordinator turn (other reader) finishes processing ans_seq, yet asking_run has not consumed it.
             await wait_until(lambda: any(r.role == "owner" and not r.open and hosts.seq(r.id) >= ans_seq for r in da.state.of(Run)))
         assert ans_seq not in da.state[asking_run.id].inbox[: da.state[asking_run.id].read]
@@ -3529,24 +3557,29 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             assert browser_res["option_id"] == opaque_id and browser_res["receipt"] == ans_seq
             assert picked_data["waiting_after"] == "0 waiting" and picked_data["state_after"] not in ("waiting on you", "approval waiting")
         else:
-            assert echo["head"] == head_sha and echo["change"] == "acme/synth#42" and echo["answer"] == changes.APPROVE and browser_res["head"] == head_sha
-            expected_answers = [(target_id, head_sha, changes.APPROVE)]
+            assert echo["head"] == head_sha and echo["change"] == "acme/synth#42" and echo["answer"] == want_answer and browser_res["head"] == head_sha
+            expected_answers = [(target_id, head_sha, want_answer)]
             if use_stale:
                 assert da.state[stale_id].answer is None
-            else:
-                expected_answers.append((uncorr_id, head_sha, changes.APPROVE))
+            if use_uncorr:
+                expected_answers.append((uncorr_id, head_sha, want_answer))
                 assert "waiting for run" not in done_browser["uncorr_receipt"].lower()
+                if is_hold:
+                    assert da.state["acme/synth#43"].approved is None and da.state["acme/synth#43"].held
             all_answers = [e for e in store.of(drive_id).events(after=0) if e.kind == "decision.answered"]
             assert [(e.subject, e.data.get("head"), e.data.get("answer")) for e in all_answers] == expected_answers, all_answers
             assert "waiting for run" in wait_conf["visible_receipt_waiting"].lower()
-            assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
+            if is_hold:
+                assert external_writes == [], external_writes
+            else:
+                assert external_writes == ["enqueue"] or external_writes == []  # inert adapter only, zero live writes
         proof = {
             "kind": kind,
             **({"approval_via": approval_via} if approval_via is not None else {}),
             "request_id": browser_res["request_id"],
             "visible_receipt_waiting": wait_conf["visible_receipt_waiting"],
             "visible_receipt_delivered": done_browser["visible_receipt_delivered"],
-            "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "approve"},
+            "selected": {"option_id": opaque_id, "label": browser_res["label"]} if kind == "decision" else {"head": head_sha, "action": "hold" if is_hold else "approve"},
             "echo": echo,
             "cli_run_identity": asking_run.id,
             "final_waiting": final_detail["waiting"],

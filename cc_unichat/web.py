@@ -25,7 +25,7 @@ from ccu.ro import read_db
 
 from . import config, effects, hosts, pages, prcard, speak, spend, webhook
 from . import run as runner
-from .changes import APPROVE, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
+from .changes import APPROVE, HOLD, PR_ID, Approval, Change, PastQueue, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon, Drives, _first, drive_ask
 from .doc import REF, DocError
 from .effects import EXECUTORS, Outcome, Refused, executor
@@ -95,6 +95,7 @@ CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 ANSWER_FIELDS = ("drive", "id", "option_id", "revision", "request_id")
 APPROVE_FIELDS = ("action", "head", "request_id")
+APPROVAL_ACTIONS = {"approve": APPROVE, "hold": HOLD}
 
 
 _SECRET_CS = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "xapp-")
@@ -993,7 +994,7 @@ def drive_detail(
             "checks": c.verdict or "pending",
             "approval": a.id,
             "lane": c.lane,
-            "actions": ["approve"] if _approval_eligible(state, c, a, writable=writable) else [],
+            "actions": ["approve", "hold"] if _approval_eligible(state, c, a, writable=writable) else [],
         }
         for c, a in apps
     ]
@@ -1268,7 +1269,7 @@ def _load_lane_approval(
             "head": ch.head,
             "checks": ch.verdict or "pending",
             "approval": approval_id,
-            "actions": ["approve"] if _approval_eligible(st, ch, app, writable=writable) else [],
+            "actions": ["approve", "hold"] if _approval_eligible(st, ch, app, writable=writable) else [],
             "change_detail": detail,
             "links": _scoped_links(st, posts, detail, archived=archived, drive_id=drive_id),
         }
@@ -2114,8 +2115,8 @@ class Web:
             return None, None, (400, _json(400, {"error": f"unexpected fields: {', '.join(extra)}" if isinstance(body, dict) else "invalid body"}))
         if bad := next((k for k in fields if not (isinstance(v := body.get(k), str) and v.strip())), None):
             return None, None, (400, _json(400, {"error": f"{bad} is required"}))
-        if drive_id is not None and body["action"] != "approve":
-            return None, None, (400, _json(400, {"error": "action must be approve"}))
+        if drive_id is not None and body["action"] not in APPROVAL_ACTIONS:
+            return None, None, (400, _json(400, {"error": "action must be approve or hold"}))
         dr = body["drive"] if drive_id is None else drive_id
         dm, err = self._dm(dr)
         if err or dm is None:
@@ -2153,22 +2154,23 @@ class Web:
         body, dm, fail = self._parse_write_api(raw, allowed, APPROVE_FIELDS, drive_id)
         if fail is not None or body is None or dm is None:
             return fail or (400, _json(400, {"error": "invalid body"}))
-        head, req_id = body["head"], body["request_id"]
+        action, head, req_id = body["action"], body["head"], body["request_id"]
+        want, flag = APPROVAL_ACTIONS[action], "approved" if action == "approve" else "held"
         if prior := dm.log.answer_request(req_id):
             seq_p, sub_p, dp = prior
             cur = dm.state.subjects.get(approval_id)
-            ok = (sub_p, dp.get("answer"), dp.get("head"), dp.get("lane")) == (approval_id, APPROVE, head, lane_id) and isinstance(cur, Approval) and cur.answer_seq == seq_p and cur.answer == APPROVE
-            return (200, _json(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur))) if ok else (409, _json(409, {"error": "request_id already used for a different approval"}))
+            ok = (sub_p, dp.get("answer"), dp.get("head"), dp.get("lane")) == (approval_id, want, head, lane_id) and isinstance(cur, Approval) and cur.answer_seq == seq_p and cur.answer == want
+            return (200, _json(200, {flag: True, "action": action, "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur))) if ok else (409, _json(409, {"error": "request_id already used for a different approval"}))
         app, ln = dm.state.subjects.get(approval_id), dm.state.subjects.get(lane_id)
         ch = dm.state.subjects.get(app.change) if isinstance(app, Approval) else None
         if not isinstance(app, Approval) or not isinstance(ln, Lane) or not isinstance(ch, Change) or ch.lane != lane_id or not _in_drive_asks(dm.state, ch.ask) or not ch.open or ch.status != "open" or pages.rejected(dm.state, app):
             return 404, _json(404, {"error": "not_found"})
         if not app.open or ch.head != head or not _approval_eligible(dm.state, ch, app, writable=True):
             return 409, _json(409, {"error": STALE})
-        committed = dm.submit("decision.answered", approval_id, {"answer": APPROVE, "source": "web", "head": head, "request_id": req_id, "lane": lane_id})[approval_id]
-        if committed.answer != APPROVE or committed.answer_seq is None:
+        committed = dm.submit("decision.answered", approval_id, {"answer": want, "source": "web", "head": head, "request_id": req_id, "lane": lane_id})[approval_id]
+        if committed.answer != want or committed.answer_seq is None:
             return 409, _json(409, {"error": STALE})
-        return 200, _json(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
+        return 200, _json(200, {flag: True, "action": action, "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
 
     async def act(self, body: Mapping[str, Any], allowed: bool, daemon: Daemon) -> tuple[int, bytes]:
         dm = daemon
