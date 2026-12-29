@@ -6723,10 +6723,10 @@ async def test_early_thread_replies_before_judge_placement_survive_delay_restart
             assert by_words_2["first early reply"].about is None and by_words_2["second early reply"].about is None
             assert starts_2[0]["lane"] == "lane-a" and starts_2[0]["role"] == "owner" and starts_2[0]["events"] == want_seqs
             owner_run = st_a2[starts_2[0]["run"]]
-            assert owner_run.inbox == tuple(want_seqs) and owner_run.asks == frozenset({r_id, e1_id, e2_id})
+            assert owner_run.asks == frozenset({r_id, e1_id, e2_id})
             tok_lp = run.LOG_PATH.set(drives_db)
             try:
-                loaded = run.load_events(st_a2, owner_run.inbox, drive="ask-10")
+                loaded = run.load_events(st_a2, starts_2[0]["events"], drive="ask-10")
             finally:
                 run.LOG_PATH.reset(tok_lp)
             assert [ev["data"]["text"] for ev in loaded] == ["root ask", "first early reply", "second early reply"]
@@ -6751,7 +6751,7 @@ async def test_early_thread_replies_before_judge_placement_survive_delay_restart
             by_c = {a.words: a for a in st_c2.of(Ask)}
             want_c = [reduce.seq(by_c["paused root"].id), reduce.seq(by_c["paused early reply"].id)]
             assert starts_2[1]["lane"] == "lane-c" and starts_2[1]["events"] == want_c
-            assert st_c2[starts_2[1]["run"]].inbox == tuple(want_c)
+            assert st_c2[starts_2[1]["run"]].asks == frozenset({by_c["paused root"].id, by_c["paused early reply"].id})
         finally:
             await close_drives(dr2, st2)
     finally:
