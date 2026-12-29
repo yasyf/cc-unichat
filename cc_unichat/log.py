@@ -128,7 +128,7 @@ FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", 
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
 LEGACY_STATE_KEYS = frozenset("seq schema defects inert source_log search.below".split())
-OLD_RETURN_SHA = "14c08725b2b272297ee0b177d40253a895d5009f"
+OLD_RETURN_SHA = "b50a26b86420cd9f3a55a9b9c0e576a590d9bda3"
 RANKS = frozenset({"0", "1", "2", "meta"})
 CREATED = re.compile(r"[a-z]+-(\d+)")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
