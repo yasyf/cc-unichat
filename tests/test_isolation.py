@@ -4245,8 +4245,10 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         DEFAULT | {"ceilings": {"0": 80.0, "1": 40.0, "2": 20.0}, "drive": 25.0, "caps": 2, "zone": "UTC"},
     )
     st, _ = legacy.append(st, now_ts - 50, "lane.configured", "lane-a", {"channel": "C1"})
-    st, _ = legacy.append(st, now_ts - 49, "lane.asked", "lane-a", {"text": "Carried alpha"})
+    st, out = legacy.append(st, now_ts - 49, "lane.asked", "lane-a", {"text": "Carried alpha"})
     ask_a = f"ask-{st.seq}"
+    own_id, own_run = next((i, e.data["run"]) for i, e in out if e.kind == "run.start")
+    st, _ = legacy.append(st, now_ts - 48.5, "run.ended", own_run, {"outcome": "ok"}, done=own_id)
     st, out = legacy.append(st, now_ts - 48, "task", ask_a, {"brief": "alpha local", "role": "find"})
     run_a = f"run-{st.seq}"
     st, _ = legacy.append(
