@@ -13,7 +13,9 @@ from cc_unichat import hosts as host_mod
 from cc_unichat import judge, run
 from cc_unichat.changes import Change
 from cc_unichat.hosts import JOB, LOCAL, META, local, queued
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Run, State, Subjects, Task, Wait, until
+from cc_unichat.model import (
+    OWNER, Ask, Decision, Effect, Event, Hold, Lane, Run, State, Subject, Subjects, Task, Wait, until,
+)
 from cc_unichat.spend import (
     BUDGET,
     DEFAULT,
@@ -381,7 +383,8 @@ def test_attention_lists_what_waits_and_counts_quiet_work_from_the_kept_open_ind
         ]
     )
     later = state.put(replace(cards[0], wait=None), cards[1]).drop("task-4")
-    assert dict(later.opened) == {k: s for k, s in later.subjects.items() if s.open} and "dec-0" not in later.opened
+    open_s = {s.id: s for s in later.live(Subject)}
+    assert open_s == {k: s for k, s in later.subjects.items() if s.open} and "dec-0" not in open_s
 
 
 def test_live_summary_reports_empty_state_and_formats_ages() -> None:

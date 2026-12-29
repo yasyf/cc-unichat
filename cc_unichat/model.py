@@ -29,12 +29,6 @@ def project_prefix(ctx: str) -> str:
     return f"{ctx.partition(':')[2].strip('/').rsplit('/', 1)[-1]}/"
 
 
-def child_of(s: Subject) -> str | None:
-    if isinstance(s, Post):
-        return s.about if s.draft or s.done else None
-    return s.parent if isinstance(s, Ask) else getattr(s, "ask", None)
-
-
 def live_post(s: Subject | None) -> bool:
     return isinstance(s, Post) and bool(s.ref) and not (s.gone or s.draft or s.folded)
 
@@ -626,6 +620,13 @@ def ruling_global(subjects: Mapping[str, Subject], r: Ruling) -> set[tuple[str, 
     return {("ruling_global", "")} if r.scope not in subjects else set()
 
 
+DERIVED: dict[type[Subject], tuple[Callable[[Any], Any], Callable[..., set[tuple[str, str]]]]] = {
+    Post: (lambda p: (bool(p.returned), p.about), post_chain),
+    Ask: (lambda a: (a.lane, a.parent), ask_cross),
+    Ruling: (lambda r: r.scope, ruling_global),
+}
+
+
 def packed(ids: set[str]) -> Bucket:
     return Ordered((x, True) for x in ids) if len(ids) > LEAF else frozenset(ids)
 
@@ -709,14 +710,8 @@ class Subjects(Ordered[str, Subject]):
         for id, s in pairs:
             for e in edges_of(s):
                 ties[e].add(id)
-            if isinstance(s, Post):
-                for e in post_chain(self, s):
-                    ties[e].add(id)
-            elif isinstance(s, Ask):
-                for e in ask_cross(self, s):
-                    ties[e].add(id)
-            elif isinstance(s, Ruling):
-                for e in ruling_global(self, s):
+            if extra := DERIVED.get(type(s)):
+                for e in extra[1](self, s):
                     ties[e].add(id)
             elif ok_owner(s):
                 if (prev := owners.get(s.about)) is None or (s.finished or 0.0) > (prev.finished or 0.0):
@@ -735,31 +730,14 @@ class Subjects(Ordered[str, Subject]):
             return self
         new = super().set(id, s)
         links, digests = tied(self.links, self.digests, id, old, s)
-        if isinstance(old, Post) or isinstance(s, Post):
-            same_heard = (
-                isinstance(old, Post)
-                and isinstance(s, Post)
-                and bool(old.returned) == bool(s.returned)
-                and old.about == s.about
-            )
-            if not same_heard:
-                was_h = post_chain(self, old) if isinstance(old, Post) else set()
-                now_h = post_chain(new, s) if isinstance(s, Post) else set()
-                links, digests = patch(links, digests, id, was_h, now_h)
-        if isinstance(old, Ask) or isinstance(s, Ask):
-            if not (isinstance(old, Ask) and isinstance(s, Ask) and old.lane == s.lane and old.parent == s.parent):
-                was_x = ask_cross(self, old) if isinstance(old, Ask) else set()
-                now_x = ask_cross(new, s) if isinstance(s, Ask) else set()
-                links, digests = patch(links, digests, id, was_x, now_x)
+        od, nd = DERIVED.get(type(old)), DERIVED.get(type(s))
+        if (od or nd) and not (od is nd and od[0](old) == od[0](s)):
+            was_d, now_d = od[1](self, old) if od else set(), nd[1](new, s) if nd else set()
+            links, digests = patch(links, digests, id, was_d, now_d)
         if (old.lane or None if isinstance(old, Ask) else None) != (s.lane or None if isinstance(s, Ask) else None):
             for cid in self.links.get(("ask_parent", id), ()):
                 if cid != id and isinstance(child := new.get(cid), Ask):
                     links, digests = patch(links, digests, cid, ask_cross(self, child), ask_cross(new, child))
-        if isinstance(old, Ruling) or isinstance(s, Ruling):
-            if not (isinstance(old, Ruling) and isinstance(s, Ruling) and old.scope == s.scope):
-                was_r = ruling_global(self, old) if isinstance(old, Ruling) else set()
-                now_r = ruling_global(new, s) if isinstance(s, Ruling) else set()
-                links, digests = patch(links, digests, id, was_r, now_r)
         if (old is None) != (s is None):
             for rid in self.links.get(("ruling_scope", id), ()):
                 if rid != id and isinstance(r := new.get(rid), Ruling):
@@ -816,10 +794,6 @@ class State:
     def active(self) -> Mapping[str, Subject]:
         """The working subjects, kept current by each put and drop so a scheduling pass never reads history."""
         return self.subjects.active
-
-    @property
-    def opened(self) -> Mapping[str, Subject]:
-        return {k: s for k, s in self.active.items() if s.open}
 
     def put(self, *subjects: Subject) -> State:
         return replace(self, subjects=reduce(lambda sub, s: sub.set(s.id, s), subjects, self.subjects))
