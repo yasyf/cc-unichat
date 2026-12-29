@@ -1717,7 +1717,7 @@ def carry(
             sub: Subject = (
                 Transport(id=s.id, wait=None, attempt=att, tries=0, up=None)
                 if is_tr
-                else Follower(id=s.id, wait=None, attempt=att, tries=0, up=None, cursor=cur)
+                else Follower(id=s.id, wait=None, attempt=att, tries=0, up=None, cursor=cur, anchored=s.anchored or cur > 0)
             )
             eff = ("subscribe", {"attempt": att}) if is_tr else (
                 "cci.follow",

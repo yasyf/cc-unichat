@@ -26,6 +26,7 @@ class Follower(Subject):
     tries: int = 0
     up: float | None = None
     cursor: int = 0
+    anchored: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -215,8 +216,9 @@ def start(state: State, event: Event) -> Result:
     id, cls = (TRANSPORT, Transport) if event.kind == "transport.start" else (event.subject, Follower)
     if id in state.subjects:
         return state, []
-    cur = active_drives(state)[id].mail_cursor if event.kind == "cci.start" and id in active_drives(state) else 0
-    return connecting(state, event, cls(id=id, wait=None, **({"cursor": cur} if cur else {})))
+    active = active_drives(state) if event.kind == "cci.start" else {}
+    extra = {"cursor": active[id].mail_cursor, "anchored": True} if id in active else {}
+    return connecting(state, event, cls(id=id, wait=None, **extra))
 
 
 @on("cci.up")
@@ -228,7 +230,9 @@ def moved(state: State, event: Event) -> Result:
         return state, []
     transport = isinstance(was, Transport)
     if event.kind.endswith(".up"):
-        extra = {"error": None, "lost": None} if transport else {}
+        extra: dict[str, Any] = {"error": None, "lost": None} if transport else {}
+        if not transport and isinstance(cur := event.data.get("cursor"), int) and not isinstance(cur, bool) and cur >= 0:
+            extra |= {"cursor": max(was.cursor, cur), "anchored": True}
         return state.put(replace(was, wait=None, up=event.at, **extra)), []
     tries = 0 if was.up is not None and event.at - was.up >= HEALTHY else was.tries
     wait = Wait(deadline=event.at + min(60.0, 2.0 ** min(tries, 6)))
@@ -282,7 +286,7 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
         return after, effects
     for stream in missing:
         cur = active[stream].mail_cursor if stream in active else 0
-        after, more = connecting(after, event, Follower(id=stream, wait=None, cursor=cur))
+        after, more = connecting(after, event, Follower(id=stream, wait=None, cursor=cur, anchored=stream in active))
         effects = [*effects, *more]
     return after, [*effects, Effect("cci.reads", {"lanes": now})]
 
@@ -308,7 +312,7 @@ def cci_record(state: State, event: Event) -> Result:
             stream = fl if isinstance(fl, Follower) else Follower(id=CCU, wait=None)
             if rec_seq <= stream.cursor:
                 return state, []
-            state = state.put(replace(stream, cursor=rec_seq))
+            state = state.put(replace(stream, cursor=rec_seq, anchored=True))
         for target in targets:
             if isinstance(ln := state.subjects.get(target), Lane) and ln.stopped is None and ln.paused is None:
                 state, more = settle(deliver(state, target, event, live=True), target, event)
@@ -319,8 +323,8 @@ def cci_record(state: State, event: Event) -> Result:
     if rec_seq is not None:
         if rec_seq <= max(fl.cursor if isinstance(fl, Follower) else 0, drive.mail_cursor):
             return state, []
-        stream = replace(fl, cursor=rec_seq) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None)
-        state = state.put(replace(stream, cursor=rec_seq), replace(drive, mail_cursor=rec_seq))
+        stream = replace(fl, cursor=rec_seq, anchored=True) if isinstance(fl, Follower) else Follower(id=event.subject, wait=None, anchored=True)
+        state = state.put(replace(stream, cursor=rec_seq, anchored=True), replace(drive, mail_cursor=rec_seq))
     for target in targets:
         if target == drive.lane:
             state, more = settle(deliver(state, drive.lane, event, live=True), drive.lane, event)

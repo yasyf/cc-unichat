@@ -110,18 +110,29 @@ def follower(daemon: Daemon | Drives) -> Executor:
         if target is None:
             return None
         params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES.get(drive, ()))]
-        if isinstance(stream := state.subjects.get(subject), Follower) and stream.cursor:
+        stream = target.state.subjects.get(subject) or state.subjects.get(subject)
+        anchored = isinstance(stream, Follower) and (stream.cursor > 0 or stream.anchored or drive.startswith("ccu-"))
+        if anchored:
             params.append(f"since={stream.cursor}")
         writer: asyncio.StreamWriter | None = None
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(*ADDRESS, limit=25 * 1024 * 1024), CONNECT)
             writer.write(f"GET /v1/stream?{'&'.join(params)} HTTP/1.0\r\nAccept: text/event-stream\r\n\r\n".encode())
-            status = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)).split(b" ", 2)[1]
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)
+            lines_h = raw_head.split(b"\r\n")
+            status = lines_h[0].split(b" ", 2)[1]
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
             if isinstance(daemon, Drives) and daemon.store.paused(target.drive):
                 return None
-            target.submit("cci.up", subject, attempt)
+            up_data = dict(attempt)
+            if not anchored:
+                for hdr in lines_h[1:]:
+                    name, sep, val = hdr.partition(b":")
+                    if sep and name.strip().lower() == b"x-cci-head" and (raw_v := val.strip()).isdigit():
+                        up_data["cursor"] = int(raw_v)
+                        break
+            target.submit("cci.up", subject, up_data)
             if drive == "github":
                 target.submit("github.missed", drive, {})
             async for line in reader:

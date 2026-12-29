@@ -630,6 +630,10 @@
     }
   },
   "Follower": {
+    "anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "attempt": {
       "default": true,
       "type": "int"
@@ -1562,6 +1566,10 @@
     }
   },
   "Transport": {
+    "anchored": {
+      "default": true,
+      "type": "bool"
+    },
     "attempt": {
       "default": true,
       "type": "int"
