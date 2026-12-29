@@ -6341,8 +6341,8 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                                 assert drv_link.count() == 1, live_url
                                 press(drv_link)
                             cp.wait_for_function("() => location.hash === '#/drives/drive-1'", timeout=10000)
-                            cp.locator(".decision-title", has_text="Synthetic choice").wait_for(state="visible", timeout=10000)
-                            cp.locator("#waiting-list .waiting-item").first.wait_for(state="visible", timeout=10000)
+                            cp.locator("#decision-content .decision-title").wait_for(state="visible", timeout=10000)
+                            cp.locator("#waiting-list .waiting-item", has_text="Synthetic choice").first.wait_for(state="visible", timeout=10000)
                             assert int(cp.locator("#waiting-count").inner_text().strip()) > 0
                             assert "Second drive choice?" not in cp.locator("#workspace").inner_text()
                             assert not cp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
