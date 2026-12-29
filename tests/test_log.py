@@ -3244,7 +3244,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     store.persist("ask-10", store.load("ask-10"), st_a, {})
     st_b = store.load("ask-20")
     store.persist("ask-20", st_b, st_b.put(replace(st_b[BUDGET], ceilings=dict(st_b[BUDGET].ceilings) | {"ask-20": 275.0})), {})
-    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, drive="ask-10")
+    dm_a = Daemon(store.of("ask-10"), execs, now=lambda: at + 20, replay=lambda s: s.replay(), drive="ask-10")
     steer_res = dm_a.answer({"kind": "steer", "subject": "lane-a", "data": {"text": "focus on rollback", "request_id": "steer-req-1"}})
     assert steer_res["status"] == "queued"
     steer_seq = steer_res["seq"]
@@ -3523,21 +3523,21 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
     st_all.db.close()
     all_msg = refuse(p_all, "clear .* blocker")
     for expected in (
-        "pending webhook deliveries",
-        "unsent unclaimed frames",
-        "active run(s).*ask-1:run-live",
-        "active lane/ask run reference.*run-dangling",
-        "repair(s) in flight.*release-run-0",
-        "ctx-op-1",
-        "defect-1.0",
-        "ask-rep",
-        "pending post/undo.*post-1",
-        "undo-1",
-        "pending outbox action.*deliver_answer",
-        "queued inbox row.*owner.said",
-        "paused drive.*ask-2",
-        "durable manual handoff list",
-        "budget has conflicting drive across drives",
+        r"pending webhook deliveries",
+        r"unsent unclaimed frames",
+        r"active run\(s\).*ask-1:run-live",
+        r"active lane/ask run reference\(s\).*run-dangling",
+        r"repair\(s\) in flight.*release-run-0",
+        r"ctx-op-1",
+        r"defect-1\.0",
+        r"ask-rep",
+        r"pending post/undo.*post-1",
+        r"undo-1",
+        r"pending outbox action\(s\).*deliver_answer",
+        r"queued inbox row\(s\).*owner\.said",
+        r"paused drive\(s\).*ask-2",
+        r"durable manual handoff list",
+        r"budget has conflicting drive across drives",
     ):
         assert re.search(expected, all_msg), f"missing blocker {expected!r} in:\n{all_msg}"
 

@@ -1842,7 +1842,7 @@ def carry_back(
             open_runs, ref_runs, repairs, inflight, paused = [], [], [], [], []
             cursors, lanes_by_drive, lane_to_drive, by_id = dict[str, int](), dict[str, set[str]](), dict[str, str](), dict[str, dict[str, Subject]]()
             for d, st in states.items():
-                rids = {r.id for r in st.of(Run) if r.open or r.held is not None}
+                rids = {r.id for r in st.of(Run) if r.open}
                 open_runs.extend(f"{d}:{rid}" for rid in sorted(rids))
                 ref_runs.extend(f"{d}:{ln.id}->{ln.run}" for ln in st.of(Lane) if ln.run is not None and ln.run not in rids)
                 ref_runs.extend(f"{d}:{a.id}->{a.front}" for a in st.of(Ask) if a.front is not None and a.front not in rids)
