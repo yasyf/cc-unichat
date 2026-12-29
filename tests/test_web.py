@@ -2135,7 +2135,8 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
         cleanup_drives(store, drives)
 
 
-def test_scoped_drive_loaders_match_full_state_and_use_field_indexes(tmp_path: Path) -> None:
+@pytest.mark.anyio
+async def test_scoped_drive_loaders_match_full_state_and_use_field_indexes(tmp_path: Path) -> None:
     store = DriveLog(tmp_path / "parity.db")
     try:
         clock_at = [1_700_000_000.0]

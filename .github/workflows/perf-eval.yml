@@ -49,7 +49,8 @@ jobs:
           import json, sqlite3, sys, time, zlib
           from pathlib import Path
           from cc_unichat import log, pages, spend, web
-          from cc_unichat.model import Ask, Change, Decision, Lane, Run, Task
+          from cc_unichat.changes import Change
+          from cc_unichat.model import Ask, Decision, Lane, Run, Task
           from cc_unichat.run import SECRET
 
           db_path = Path(sys.argv[1])
