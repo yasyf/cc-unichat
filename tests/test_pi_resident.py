@@ -2375,6 +2375,39 @@ def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest
     assert pi.resolve_args({"pi_args": []}) == ()
 
 
+@pytest.mark.skipif(shutil.which("pi") is None, reason="needs the pi CLI, which CI installs")
+@pytest.mark.anyio
+async def test_default_pi_worker_loads_no_skills_while_explicit_overrides_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def skill(root: Path, name: str) -> Path:
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}\n---\n")
+        return root / name
+
+    async def loaded(role: str) -> list[str]:
+        env = await run.environment(f"run-{role}", role, task_model="pi:neon")
+        skill(Path(env["PI_CODING_AGENT_DIR"]) / "skills", f"{role}-user")
+        argv, _ = run.command(role, None, True, task_model="pi:neon")
+        ask = b'{"id": "c", "type": "get_commands"}\n'
+        out = subprocess.run(argv, input=ask, capture_output=True, cwd=tmp_path, env=env, timeout=60, check=False)
+        reply = next(ev for ev in pi.iter_ndjson(out.stdout) if ev.get("id") == "c")
+        return sorted(c["name"] for c in reply["data"]["commands"] if c["source"] == "skill")
+
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "REPOS", {})
+    skill(tmp_path / "pkg" / "skills", "pkg")
+    pkgs = {"packages": [{"source": str(tmp_path / "pkg"), "skills": ["skills/pkg"]}]}
+    no_local = dict.fromkeys(("local_packages", "local_plugin_packages", "local_web_packages"), [])
+    monkeypatch.setitem(hosts.PROFILES, "pi", hosts.PROFILES["pi"] | pkgs | no_local)
+    find = {"pi_args": [a for a in hosts.PROFILES["pi"]["args"] if a != "--no-skills"]}
+    find["args"] = ["--skill", str(skill(tmp_path, "explicit"))]
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", hosts.PROFILES["role"]["find"] | find)
+
+    assert await loaded("builder") == []
+    assert await loaded("find") == ["skill:explicit", "skill:find-user", "skill:pkg"]
+
+
 @pytest.mark.skipif(
     os.environ.get("LIVE_PI_TEST") != "1",
     reason="opt-in live pi + capt-hook test; set LIVE_PI_TEST=1",
