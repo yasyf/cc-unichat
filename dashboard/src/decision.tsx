@@ -41,6 +41,7 @@ export interface DecisionPanelProps {
   driveError?: string | null;
   focusToken?: number;
   receiptScrollToken?: number;
+  footer?: React.ReactNode;
   onAnswer: (decisionId: string, optionId: string, option: DecisionOption) => void;
   onUndo: (decisionId: string, answerSeq: number) => void;
   onRetry: () => void;
@@ -260,7 +261,7 @@ const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame blo
 export function DecisionPanel({
   decision, retainedAnswer = null, notice = null, pendingRetry = null, inFlight = null, loading = false,
   hasDrives = true, hasOtherWaitingDrives = false, drivesError = null, driveError = null,
-  focusToken = 0, receiptScrollToken = 0,
+  focusToken = 0, receiptScrollToken = 0, footer = null,
   onAnswer, onUndo, onRetry, onRefreshDrive, onRetryLoad,
 }: DecisionPanelProps) {
   const titleRef = React.useRef<HTMLHeadingElement>(null);
@@ -474,6 +475,7 @@ export function DecisionPanel({
             <a className={CLS.pageLink} href={activeDecision.page_url} target="_blank" rel="noopener noreferrer">Open read-only decision page</a>
           </div>
         )}
+        {footer}
       </React.Fragment>
     );
   }

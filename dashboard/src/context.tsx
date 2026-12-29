@@ -1,6 +1,6 @@
 import * as React from "react";
 import { cn } from "cn";
-import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type StopPayload } from "./actions";
+import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionInput, type StopPayload } from "./actions";
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
 import { FinishedWorkers, RunSteps, useScopedPages, type PageResult } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
@@ -20,6 +20,7 @@ export interface ApprovalSummaryInput { id?: OptStr; title?: OptStr; head?: OptS
 export interface BlockerInput { id?: OptStr; title?: OptStr; }
 export interface RunningInput extends WorkerMeta { started?: number | null; }
 export interface WorkInput extends WorkerMeta { status?: OptStr; live?: boolean | null; running?: boolean | null; }
+export interface QueuedStoppableInput { task?: OptStr; title?: OptStr; }
 export interface DriveContextData extends DriveData {
   counts?: Record<string, number> | null;
   running?: readonly RunningInput[] | null;
@@ -33,6 +34,8 @@ export interface DriveContextData extends DriveData {
   progress?: DriveProgressInput | null;
   coordinator?: OptStr;
   stoppable?: Record<string, string> | null;
+  queued_stoppable?: readonly QueuedStoppableInput[] | null;
+  questions?: readonly QuestionInput[] | null;
 }
 export interface DriveContextProps {
   drive: DriveContextData | null | undefined;
@@ -100,6 +103,17 @@ function formatWho(primary: Rec | null, fallback: Rec | null): string {
   const srcs = [primary, fallback].filter(isRecord);
   const pick = (keys: string[]) => { for (const s of srcs) for (const k of keys) { const t = nonEmptyText(s[k]); if (t) return t; } return ""; };
   return joinDistinct([pick(["who", "label", "worker", "role", "owner"]), pick(["model"]), pick(["lane"])]);
+}
+
+function normalizeQueuedStoppable(raw: unknown): { task: string; title: string }[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  return raw.filter(isRecord).flatMap((e) => {
+    const task = nonEmptyText(e.task);
+    if (!task || seen.has(task)) return [];
+    seen.add(task);
+    return [{ task, title: nonEmptyText(e.title) || task }];
+  });
 }
 
 function normalizeRunning(drive: DriveContextData | null | undefined) {
@@ -195,12 +209,12 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
   const stop = useDriveStop(driveId, onStop, onRefreshDrive);
 
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
-  const running = normalizeRunning(drive), past = normalizePastDecisions(drive?.past_decisions);
+  const running = normalizeRunning(drive), queued = onStop ? normalizeQueuedStoppable(drive?.queued_stoppable) : [], past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
   const hasFinished = drive?.has_finished_runs === true;
   const activity = hasActivity(drive?.history, drive?.history_more);
   const stoppable = isRecord(drive?.stoppable) ? drive.stoppable : null;
-  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || stop.status || past.length || spend || approvals.length || hasFinished || activity || ask.visible));
+  const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || queued.length || stop.status || past.length || spend || approvals.length || hasFinished || activity || ask.visible));
   const now = Date.now() / 1000;
   const status = show && drive && (typeof drive.active === "boolean" || nonEmptyText(drive.state)) ? formatSummaryStatus(drive) : null;
 
@@ -232,28 +246,39 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
               </div>
             ) : <p className="progress-unknown m-0 text-[0.8125rem] text-muted-foreground">Unknown: not reported yet</p>}
           </ContextGroup>
-          {(running.length > 0 || stop.status) && (
+          {running.length > 0 && (
             <ContextGroup className="running-group" label="Running now">
-              {running.length > 0 && (
-                <ul className={`running-list ${LIST_CLS} gap-1.5`}>
-                  {running.map((item, i) => {
-                    const stopTask = onStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
-                    return (
-                      <li key={item.id || `${item.title}-${i}`} className="running-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-run-id={item.id || undefined} data-about={item.about || undefined}>
-                        <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
-                        {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
-                        <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
-                        {item.runId && <RunSteps key={`${drive.id}:${item.runId}`} driveId={drive.id} runId={item.runId} live />}
-                        {stopTask && <StopWorkerControl driveId={drive.id} taskId={stopTask} runId={item.runId} title={item.title} onSubmitStop={stop.submit} />}
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-              <ActionStatusLine cls="stop-status" status={stop.status} />
+              <ul className={`running-list ${LIST_CLS} gap-1.5`}>
+                {running.map((item, i) => {
+                  const stopTask = onStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
+                  return (
+                    <li key={item.id || `${item.title}-${i}`} className="running-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-run-id={item.id || undefined} data-about={item.about || undefined}>
+                      <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
+                      {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
+                      <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
+                      {item.runId && <RunSteps key={`${drive.id}:${item.runId}`} driveId={drive.id} runId={item.runId} live />}
+                      {stopTask && <StopWorkerControl driveId={drive.id} taskId={stopTask} runId={item.runId} title={item.title} onSubmitStop={stop.submit} />}
+                    </li>
+                  );
+                })}
+              </ul>
             </ContextGroup>
           )}
-          {hasFinished && <FinishedWorkers key={drive.id} driveId={drive.id} />}
+          {queued.length > 0 && (
+            <ContextGroup className="queued-group" label="Queued">
+              <ul className={`queued-list ${LIST_CLS} gap-1.5`}>
+                {queued.map((item) => (
+                  <li key={item.task} className="queued-item flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]" data-task-id={item.task}>
+                    <span className="queued-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
+                    <Badge variant="waiting" className="queued-badge">Queued</Badge>
+                    <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />
+                  </li>
+                ))}
+              </ul>
+            </ContextGroup>
+          )}
+          <ActionStatusLine cls="stop-status" status={stop.status} />
+          {hasFinished && <FinishedWorkers key={`fin:${drive.id}`} driveId={drive.id} />}
           {ask.visible && (
             <ContextGroup className="ask-group" label="Ask coordinator">
               <CoordinatorAsk driveId={drive.id} coordinator={coordinator} ask={ask} />
@@ -306,7 +331,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
               </ul>
             </ContextGroup>
           )}
-          {activity && <Activity key={drive.id} driveId={drive.id} history={drive.history} historyMore={drive.history_more} />}
+          {activity && <Activity key={`act:${drive.id}`} driveId={drive.id} history={drive.history} historyMore={drive.history_more} />}
         </>)}
       </CardContent>
     </Card>

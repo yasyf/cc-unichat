@@ -1,13 +1,16 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { ItemQuestionsSection, normalizeQuestions, OPEN_QUESTION_COMPOSER_EVENT, QuestionsCard, useScopedQuestions, type QuestionTarget } from "./actions";
 import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
 import { DecisionPanel, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { TrialFrame, type TrialBlock } from "./trial";
-import { isPositiveInt } from "./types";
+import { isPositiveInt, isRecord, nonEmptyText } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
+
+export { dispatchOpenQuestionComposer, OPEN_QUESTION_COMPOSER_EVENT, useScopedQuestions, type QuestionTarget } from "./actions";
 
 const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
 
@@ -41,6 +44,49 @@ export function DashboardApp(options: UseBoardOptions = {}) {
       : null;
   const hasOtherWaiting = board.drives.some((d) => d.id !== board.selectedDriveId && isPositiveInt(d.waiting));
   const hideWaiting = Boolean(board.drivesError || board.driveError || (!board.drivesLoading && board.drives.length === 0));
+  const driveId = board.selectedDriveId ?? "";
+  const driveName = nonEmptyText(board.driveData?.name) || nonEmptyText(board.drives.find((d) => d.id === driveId)?.name) || driveId;
+  const questions = React.useMemo(() => normalizeQuestions(board.driveData?.questions), [board.driveData?.questions]);
+  const questionsCtrl = useScopedQuestions(driveId, board.askQuestion, board.refreshContext);
+  const itemTitles = React.useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (id: unknown, title: unknown) => { const k = nonEmptyText(id), v = nonEmptyText(title); if (k && v && !map.has(k)) map.set(k, v); };
+    for (const d of board.waitingDecisions) add(d.id, d.title);
+    if (board.activeDecision) add(board.activeDecision.id, board.activeDecision.title);
+    for (const p of board.driveData?.past_decisions ?? []) add(p.id, p.title);
+    for (const r of board.driveData?.running ?? []) { add(r.id, r.title); add(r.about, r.title); }
+    for (const q of board.driveData?.queued_stoppable ?? []) add(q.task, q.title);
+    for (const a of board.driveData?.approvals ?? []) { add(a.id, a.title); add(a.approval, a.title); }
+    return map;
+  }, [board.activeDecision, board.driveData, board.waitingDecisions]);
+  const resolveTitle = React.useCallback((id: string) => itemTitles.get(id) ?? id, [itemTitles]);
+  const canAskQuestions = Boolean(board.route.kind === "drive" && driveId && board.driveData && !board.drivesError && !board.driveError && !board.driveLoading);
+  const activeItemId = canAskQuestions && board.activeDecision ? board.activeDecision.id : null;
+  const activeItemTitle = activeItemId ? (nonEmptyText(board.activeDecision?.title) || activeItemId) : "";
+
+  const openRef = React.useRef<(target?: string | QuestionTarget | null) => boolean>(() => false);
+  openRef.current = (target) => {
+    if (!canAskQuestions) return false;
+    if (target === undefined) {
+      questionsCtrl.openComposer(activeItemId ? { about: activeItemId, title: activeItemTitle } : null, false);
+    } else if (target === null) {
+      questionsCtrl.openComposer(null, false);
+    } else {
+      const id = typeof target === "string" ? nonEmptyText(target) : isRecord(target) ? nonEmptyText(target.about) : "";
+      const title = isRecord(target) ? nonEmptyText(target.title) || resolveTitle(id) : resolveTitle(id);
+      questionsCtrl.openComposer(id ? { about: id, title } : null, Boolean(id && id !== activeItemId));
+    }
+    return true;
+  };
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOpen = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ target?: string | QuestionTarget | null }>).detail;
+      if (openRef.current(detail?.target)) ev.preventDefault();
+    };
+    window.addEventListener(OPEN_QUESTION_COMPOSER_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_QUESTION_COMPOSER_EVENT, onOpen);
+  }, []);
 
   return (
     <>
@@ -90,6 +136,12 @@ export function DashboardApp(options: UseBoardOptions = {}) {
               driveError={board.driveError}
               focusToken={board.focusTitleSeq}
               receiptScrollToken={board.scrollReceiptSeq}
+              footer={activeItemId ? (
+                <ItemQuestionsSection
+                  driveId={driveId} itemId={activeItemId} itemTitle={activeItemTitle}
+                  questions={questions} controller={questionsCtrl}
+                />
+              ) : null}
               onAnswer={(_id, _optId, opt) => { if (board.activeDecision) void board.submitAnswer(board.activeDecision, opt); }}
               onUndo={() => { void board.undoAnswer(); }}
               onRetry={() => { void board.retryAnswer(); }}
@@ -110,6 +162,11 @@ export function DashboardApp(options: UseBoardOptions = {}) {
                 onSelect={board.selectDecision}
               />
               <DriveContext drive={board.driveData} loading={board.driveLoading} error={board.driveError} onAsk={board.askCoordinator} onStop={board.stopWorker} onRefreshDrive={board.refreshContext} />
+              <QuestionsCard
+                driveId={driveId} driveName={driveName} activeItemId={activeItemId}
+                questions={questions} controller={questionsCtrl} resolveTitle={resolveTitle}
+                hidden={!canAskQuestions}
+              />
             </aside>
           </>
         )}

@@ -27,6 +27,8 @@ ANSWER_KEYS = frozenset(("drive", "id", "option_id", "revision", "request_id"))
 ACT_KEYS = frozenset(("drive", "action", "answer_seq"))
 ASK_KEYS = frozenset(("drive", "action", "value", "request_id", "lane"))
 STOP_KEYS = frozenset(("drive", "action", "value", "expected_run", "request_id"))
+QUESTION_KEYS = frozenset(("drive", "action", "value", "request_id"))
+QUESTION_OPT_KEYS = frozenset(("about",))
 APPROVAL = {
     "drive_id": "ask-1001",
     "lane_id": "widget-lane",
@@ -315,6 +317,9 @@ class SyntheticStore:
             self.answered_snapshots: dict[tuple[str, str], dict] = {}
             self.seq = 0
             self.fail_next_post_status: int | None = None
+            self.fail_next_act_status: int | None = None
+            self.refuse_question_about: set[str] = set()
+            self.question_receipts: dict[str, tuple[dict, dict]] = {}
             self.stale_next_decision_id: str | None = None
             self.stored_option_labels: dict[tuple[str, str, str], str] = {}
             self.page_contents: dict[str, bytes] = {}
@@ -494,6 +499,18 @@ class SyntheticStore:
             self._emit_stream_locked(body["drive"], {"decisions": {body["id"]: None}})
             return 200, res
 
+    def add_question_reply(self, drive_id: str, request_id: str, reply: str) -> None:
+        with self.lock:
+            drv = self.items.get(drive_id)
+            if drv is None:
+                return
+            for q in drv.get("questions") or []:
+                if q.get("request_id") == request_id:
+                    q["reply"] = reply
+                    break
+            drv["position"] = drv.get("position", 0) + 1
+            self._emit_stream_locked(drive_id, {"questions": copy.deepcopy(drv.get("questions") or [])})
+
     def act(self, body: dict) -> tuple[int, dict]:
         with self.lock:
             delay = self.post_delay_s
@@ -501,6 +518,10 @@ class SyntheticStore:
             time.sleep(delay)
         with self.lock:
             self.acts.append(dict(body))
+            if self.fail_next_act_status is not None:
+                code = self.fail_next_act_status
+                self.fail_next_act_status = None
+                return code, {"error": "unavailable"}
             action = body.get("action", "")
             drv = self.items.get(body.get("drive", ""))
             if drv is None:
@@ -511,9 +532,36 @@ class SyntheticStore:
                     return 409, {"error": "wrong coordinator for selected drive"}
                 self.seq += 1
                 return 200, {"status": "queued", "seq": self.seq, "lane": coord, "request_id": body["request_id"]}
+            if action == "question":
+                req_id = body["request_id"]
+                prev = self.question_receipts.get(req_id)
+                if prev is not None:
+                    return (200, prev[1]) if prev[0] == body else (409, {"error": "conflict"})
+                about = body.get("about")
+                if about and about in self.refuse_question_about:
+                    return 409, {"error": f"{about} is no longer open"}
+                self.seq += 1
+                entry = {"request_id": req_id, "text": body["value"]}
+                if about:
+                    entry["about"] = about
+                drv.setdefault("questions", []).append(entry)
+                drv["position"] = drv.get("position", 0) + 1
+                res = {"seq": self.seq, "request_id": req_id}
+                self.question_receipts[req_id] = (dict(body), res)
+                self._emit_stream_locked(body["drive"], {"questions": copy.deepcopy(drv["questions"])})
+                return 200, res
             if isinstance(action, str) and action.startswith("stop:"):
                 task_id = action[5:]
                 expected_run = body.get("expected_run")
+                if expected_run is None:
+                    queued = drv.get("queued_stoppable") or []
+                    if not any(q.get("task") == task_id for q in queued):
+                        return 409, {"error": f"{task_id} is no longer queued"}
+                    self.seq += 1
+                    drv["queued_stoppable"] = [q for q in queued if q.get("task") != task_id]
+                    drv["position"] = drv.get("position", 0) + 1
+                    self._emit_stream_locked(body["drive"], {"queued_stoppable": copy.deepcopy(drv["queued_stoppable"])})
+                    return 200, {"seq": self.seq, "request_id": body["request_id"]}
                 stoppable = drv.get("stoppable") or {}
                 if stoppable.get(expected_run) != task_id:
                     return 409, {"error": f"{task_id} is not on {expected_run}"}
@@ -825,10 +873,18 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
                     and body.keys() == STOP_KEYS
                     and isinstance(body.get("action"), str)
                     and body["action"].startswith("stop:")
-                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in ("drive", "action", "expected_run", "request_id"))
+                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in ("drive", "action", "request_id"))
+                    and (body["expected_run"] is None or (isinstance(body["expected_run"], str) and bool(body["expected_run"].strip())))
                     and isinstance(body.get("value"), str)
                 )
-                if not (is_undo or is_ask or is_stop):
+                is_question = (
+                    isinstance(body, dict)
+                    and QUESTION_KEYS <= body.keys() <= (QUESTION_KEYS | QUESTION_OPT_KEYS)
+                    and body.get("action") == "question"
+                    and all(isinstance(body.get(k), str) and bool(body[k].strip()) for k in QUESTION_KEYS)
+                    and ("about" not in body or (isinstance(body["about"], str) and bool(body["about"].strip())))
+                )
+                if not (is_undo or is_ask or is_stop or is_question):
                     self._send_json(400, {"error": "invalid_body"})
                     return
                 self._send_json(*store.act(body))
@@ -3850,6 +3906,192 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             ctx.close()
 
 
+def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    """Scoped general + item-linked questions with SSE replies, sibling hook, draft/refusal isolation, and queued Stop."""
+    def seed() -> None:
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["coordinator"] = "lane-orbiter"
+            store.items["orbiter"]["running"] = [
+                {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+            ]
+            store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
+            store.items["orbiter"]["queued_stoppable"] = [
+                {"task": "task-q1", "title": "Re-index archive shards"},
+                {"task": "task-q2", "title": "Verify warm cache"},
+            ]
+            store.items["orbiter"]["questions"] = []
+            store.items["harbor"]["questions"] = [
+                {"request_id": "q-harbor-1", "text": "Is the nightly backup encrypted?", "reply": "Yes, KMS key rotation is enabled."},
+            ]
+
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        seed()
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="load")
+            page.locator("#questions-card").wait_for(state="visible", timeout=5000)
+            page.locator("#ask-form").wait_for(state="visible", timeout=5000)
+            _assert_layout_and_banner(page)
+            # Decisions come first; coordinator Ask stays distinct from Questions.
+            dec_box = page.locator("#decision-panel").bounding_box()
+            q_box = page.locator("#questions-card").bounding_box()
+            assert dec_box and q_box
+            assert (dec_box["y"] < q_box["y"]) if is_phone else (dec_box["x"] < q_box["x"])
+            assert page.locator("#questions-card #ask-form").count() == 0
+
+            # 1. General question via Cmd/Ctrl+Enter + live SSE web reply (plain text XSS safe).
+            page.locator("#questions-card [data-question-trigger='general']").click()
+            gen_form = page.locator("#questions-card .question-form[data-target-kind='general']")
+            gen_form.wait_for(state="visible", timeout=5000)
+            assert "General — Orbiter" in gen_form.locator(".question-target").inner_text()
+            gen_input = gen_form.locator(".question-input")
+            gen_input.fill("Will <script>alert(1)</script> stay plain?")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                gen_input.press("Control+Enter")
+            gen_act = store.acts[-1]
+            assert gen_act["drive"] == "orbiter" and gen_act["action"] == "question"
+            assert "about" not in gen_act and gen_act["value"] == "Will <script>alert(1)</script> stay plain?"
+            gen_item = page.locator(f"#questions-card .question-item[data-request-id='{gen_act['request_id']}']")
+            gen_item.wait_for(state="visible", timeout=5000)
+            assert "Waiting for reply" in gen_item.inner_text()
+            store.add_question_reply("orbiter", gen_act["request_id"], "Yes, <b>literal</b> text only.")
+            gen_item.locator(".question-reply").wait_for(state="visible", timeout=5000)
+            assert gen_item.locator(".question-reply").inner_text() == "Yes, <b>literal</b> text only."
+            assert gen_item.locator("b").count() == 0 and page.locator("script").count() == 1
+
+            # 2. Item-linked question opened via exported sibling / hook, 503 retry keeps request_id, SSE reply appears on item.
+            handled = page.evaluate("() => !window.dispatchEvent(new CustomEvent('ccu:open-question-composer', { cancelable: true }))")
+            assert handled is True
+            item_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form[data-about='d-oldest']")
+            item_form.wait_for(state="visible", timeout=5000)
+            assert "About: Pick staging region for synthetic rollout" in item_form.locator(".question-target").inner_text()
+            assert page.evaluate("() => document.activeElement === document.querySelector(\".decision-questions[data-about='d-oldest'] .question-input\")")
+            item_form.locator(".question-input").fill("Is US-West warm standby funded?")
+            store.fail_next_act_status = 503
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 503):
+                item_form.locator(".question-submit").click()
+            item_form.locator(".question-status[data-kind='error']").wait_for(state="visible", timeout=5000)
+            assert item_form.locator(".question-input").input_value() == "Is US-West warm standby funded?"
+            assert item_form.locator(".question-submit").inner_text() == "Retry"
+            retry_req_id = store.acts[-1]["request_id"]
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                item_form.locator(".question-submit").click()
+            item_act = store.acts[-1]
+            assert item_act["request_id"] == retry_req_id and item_act["about"] == "d-oldest"
+            item_q = page.locator(f".decision-questions .question-item[data-request-id='{retry_req_id}']")
+            item_q.wait_for(state="visible", timeout=5000)
+            store.add_question_reply("orbiter", retry_req_id, "Yes, standby compute is in the current budget.")
+            item_q.locator(".question-reply").wait_for(state="visible", timeout=5000)
+            assert "Yes, standby compute is in the current budget." in item_q.locator(".question-reply").inner_text()
+            assert page.locator(f"#questions-card .question-item[data-request-id='{retry_req_id}']").count() == 0
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-replies-{label}.png"), full_page=True)
+
+            # 3. Switching decisions moves item-linked reply to Questions card; 409 refusal preserves draft without silent retarget.
+            page.locator(".waiting-item[data-decision-id='d-unknown']").click()
+            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            moved = page.locator(f"#questions-card .question-item[data-request-id='{retry_req_id}']")
+            moved.wait_for(state="visible", timeout=5000)
+            assert "About: Pick staging region for synthetic rollout" in moved.locator(".question-scope").inner_text()
+            page.locator(".decision-questions[data-about='d-unknown'] [data-question-trigger='d-unknown']").click()
+            unk_form = page.locator(".decision-questions[data-about='d-unknown'] .question-form")
+            unk_form.wait_for(state="visible", timeout=5000)
+            assert unk_form.locator(".question-input").input_value() == ""
+            unk_form.locator(".question-input").fill("Does Strip tags alter markdown?")
+            with store.lock:
+                store.refuse_question_about.add("d-unknown")
+                store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] != "d-unknown"]
+                store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+                    unk_form.locator(".question-submit").click()
+            page.locator(".decision-title", has_text="Pick staging region for synthetic rollout").wait_for(timeout=5000)
+            assert page.locator(".decision-questions[data-about='d-oldest'] .question-form").count() == 0
+            assert page.locator("#questions-card .question-form[data-target-kind='general']").count() == 0
+            preserved = page.locator("#questions-card .question-preserved-refusal[data-about='d-unknown']")
+            preserved.wait_for(state="visible", timeout=5000)
+            pres_text = preserved.inner_text()
+            assert "d-unknown is no longer open" in pres_text and "Does Strip tags alter markdown?" in pres_text, pres_text
+
+            # 4. Queued non-parent Stop: stale queue 409 sends explicit expected_run: null, preserves reason, never stops replacement.
+            q1_ctrl = page.locator(".queued-item[data-task-id='task-q1'] .stop-worker-control[data-task-id='task-q1'][data-queued='true']")
+            q1_ctrl.wait_for(state="visible", timeout=5000)
+            assert q1_ctrl.get_attribute("data-run-id") is None
+            with store.lock:
+                store.items["orbiter"]["queued_stoppable"] = [q for q in store.items["orbiter"]["queued_stoppable"] if q["task"] != "task-q1"]
+                store.items["orbiter"]["running"].append({"id": "run-q1-started", "title": "Re-index archive shards", "about": "task-q1", "role": "implement"})
+                store.items["orbiter"]["stoppable"]["run-q1-started"] = "task-q1"
+            acts_before_qstop = len(store.acts)
+            q1_ctrl.locator(".stop-worker-trigger").click()
+            q1_ctrl.locator(".stop-reason-input").fill("superseded by new build")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+                    q1_ctrl.locator(".stop-confirm-btn").click()
+            assert len(store.acts) == acts_before_qstop + 1
+            stale_q_act = store.acts[-1]
+            assert stale_q_act["action"] == "stop:task-q1" and "expected_run" in stale_q_act and stale_q_act["expected_run"] is None
+            assert stale_q_act["value"] == "superseded by new build"
+            page.locator(".running-item[data-run-id='run-q1-started'] .stop-worker-control[data-run-id='run-q1-started']").wait_for(state="visible", timeout=5000)
+            q_conflict = page.locator(".stop-status[data-kind='conflict']")
+            q_conflict.wait_for(state="visible", timeout=5000)
+            assert "task-q1 is no longer queued" in q_conflict.inner_text() and "superseded by new build" in q_conflict.inner_text()
+            assert page.locator(".stop-confirm-form").count() == 0
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-stale-queue-{label}.png"), full_page=True)
+
+            # 5. Queued non-parent Stop success: explicit expected_run: null, row unmounts, persistent result stays visible.
+            q2_ctrl = page.locator(".queued-item[data-task-id='task-q2'] .stop-worker-control[data-task-id='task-q2'][data-queued='true']")
+            q2_ctrl.locator(".stop-worker-trigger").click()
+            q2_ctrl.locator(".stop-reason-input").fill("duplicate check")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                q2_ctrl.locator(".stop-confirm-btn").click()
+            ok_q_act = store.acts[-1]
+            assert ok_q_act["action"] == "stop:task-q2" and "expected_run" in ok_q_act and ok_q_act["expected_run"] is None
+            assert ok_q_act["value"] == "duplicate check"
+            page.locator(".queued-group").wait_for(state="hidden", timeout=5000)
+            q_ok = page.locator(".stop-status[data-kind='ok']")
+            q_ok.wait_for(state="visible", timeout=5000)
+            assert "Stopped Verify warm cache" in q_ok.inner_text()
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-success-{label}.png"), full_page=True)
+
+            # 6. Drive switch isolation: Harbor shows only Harbor's questions and clears Orbiter drafts/refusals/status.
+            _switch_drive(page, "harbor")
+            page.locator("#drive-name", has_text="Harbor").wait_for(timeout=5000)
+            h_item = page.locator("#questions-card .question-item[data-request-id='q-harbor-1']")
+            h_item.wait_for(state="visible", timeout=5000)
+            assert "Yes, KMS key rotation is enabled." in h_item.inner_text()
+            assert page.locator("#questions-card .question-preserved-refusal").count() == 0
+            assert page.locator("#questions-card .question-item").count() == 1
+            assert page.locator(".stop-status").count() == 0
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-switch-{label}.png"), full_page=True)
+
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -3902,6 +4144,7 @@ def main() -> int:
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
+                _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

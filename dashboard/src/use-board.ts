@@ -1,6 +1,6 @@
 import * as React from "react";
 import { createRequestId, fetchJson, isPositiveInt, isPositiveSec, isRecord, nonEmptyText, normalizePastDecisions, pickDefaultDriveId, readCcuToken, type DriveHeaderProps, type DriveSummaryItem, type PastDecision } from "./types";
-import type { ActionResult, AskPayload, StopPayload } from "./actions";
+import type { ActionResult, AskPayload, QuestionPayload, StopPayload } from "./actions";
 import type { ApprovalDetail, ApproveRequest, ApproveResult, DriveContextData } from "./context";
 import { canUndoRetained, normalizeOptions, type DecisionGlance, type DecisionItem, type DecisionNotice, type DecisionOption } from "./decision";
 import { mergeLinkMaps, type PageBlock } from "./blocks";
@@ -583,7 +583,7 @@ export function useBoard(options: UseBoardOptions = {}) {
       }
     };
 
-    const postScopedAct = async (payload: AskPayload | StopPayload): Promise<ActionResult> => {
+    const postScopedAct = async (payload: AskPayload | StopPayload | QuestionPayload): Promise<ActionResult> => {
       if (!s.selectedDriveId || payload.drive !== s.selectedDriveId) return { status: 409, ok: false, data: { error: "Selected drive changed." } };
       const res = await postJson("/act", payload);
       return res ?? { status: 0, ok: false, data: null };
@@ -594,6 +594,7 @@ export function useBoard(options: UseBoardOptions = {}) {
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval,
         askCoordinator: (payload: AskPayload) => postScopedAct(payload),
+        askQuestion: (payload: QuestionPayload) => postScopedAct(payload),
         stopWorker: (payload: StopPayload) => postScopedAct(payload),
         refreshContext: () => { if (s.selectedDriveId && !s.inFlight) void refreshCurrentDrive(s.selectedDriveId, { preserveNotice: true }); },
         reloadDrives: () => loadDrivesList({ selectIfEmpty: true }),
