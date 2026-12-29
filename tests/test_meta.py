@@ -810,6 +810,8 @@ async def test_operator_alert_kinds_post_supported_report_with_category_retry_an
 async def test_safe_alerts_refusal_isolation_restart_and_unclaimed_without_retry_or_recursion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
+
     from cc_unichat import effects, log, web
     from cc_unichat.daemon import Drives
 

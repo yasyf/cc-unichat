@@ -1,4 +1,70 @@
 {
+  "Alert": {
+    "about": {
+      "default": false,
+      "type": "str"
+    },
+    "ask": {
+      "default": true,
+      "type": "str"
+    },
+    "at": {
+      "default": true,
+      "type": "float"
+    },
+    "category": {
+      "default": false,
+      "type": "str"
+    },
+    "code": {
+      "default": true,
+      "type": "int"
+    },
+    "defect": {
+      "default": true,
+      "type": "str"
+    },
+    "drive": {
+      "default": true,
+      "type": "str"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "origin": {
+      "default": true,
+      "type": "str"
+    },
+    "post_id": {
+      "default": false,
+      "type": "str"
+    },
+    "run": {
+      "default": true,
+      "type": "str"
+    },
+    "seen": {
+      "default": true,
+      "type": "int | None"
+    },
+    "seq": {
+      "default": true,
+      "type": "int | None"
+    },
+    "summary": {
+      "default": false,
+      "type": "str"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Approval": {
     "answer": {
       "default": true,
