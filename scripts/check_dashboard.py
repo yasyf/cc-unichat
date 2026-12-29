@@ -5359,10 +5359,424 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             ctx.close()
 
 
+class _ScopedLiveHarness:
+    """Real scoped web.Web(Drives(...)) server serving shipped cc_unichat/dashboard/ assets."""
+
+    def __init__(self, root: Path, *, num_decisions: int = 20, with_receipts: bool = False) -> None:
+        import asyncio
+        from dataclasses import replace as dc_replace
+        from cc_unichat import log as ccu_log, pages as ccu_pages, web as ccu_web
+        from cc_unichat.changes import APPROVE, Approval, Change
+        from cc_unichat.daemon import Drives
+        from cc_unichat.model import OWNER, Effect, Run, State, Wait
+
+        self._asyncio, self._web, self._replace = asyncio, ccu_web, dc_replace
+        self.root, self.now_t = root, [1_700_010_000.0]
+        self.loop, self.ready = asyncio.new_event_loop(), threading.Event()
+        self.origin = ""
+        self.stats: dict = {"detail": [], "history": 0, "pages": [], "stream_connects": 0}
+        self.dec_ids: list[str] = []
+        self.app_ids: list[str] = []
+        self._writers: set = set()
+        h1, h2 = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3"
+        choice_doc = {
+            "title": "Synthetic rollout choice?",
+            "blocks": [{
+                "kind": "options",
+                "options": [
+                    {"label": "Stage shadow", "detail": "Keeps rollback intact.", "cost": "+10% disk"},
+                    {"label": "Cut over now", "detail": "Immediate switch.", "cost": "0 extra disk"},
+                ],
+                "recommended": "Stage shadow",
+                "reason": "Proves parity before switching traffic.",
+            }],
+        }
+
+        async def _setup() -> None:
+            async def noop(id: str, effect: Effect, state: State):
+                return "effect.done", id, {}
+
+            self.store = ccu_log.DriveLog(root / "drives.db")
+            self.drives = Drives(self.store, {"publish": noop, "react": noop}, now=lambda: self.now_t[0])
+            da, db = self.drives.open("drive-1"), self.drives.open("drive-2")
+            self.da, self.db = da, db
+            da.ready = db.ready = True
+            da.submit("owner.said", "web/d1", {"text": "Alpha drive"})
+            a1 = f"ask-{da.state.seq}"
+            da.submit("judge.answered", a1, {"question": "route", "lane": "lane-1", "channel": None})
+            da.submit("task", a1, {"brief": "Run synthetic worker"})
+            da.submit("run.started", f"run-{da.state.seq}", {"host": "local", "stream": ""})
+            da.submit("task", a1, {"brief": "Finished synthetic check"})
+            da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "ok", "dollars": 0.25})
+            for i in range(num_decisions):
+                self.now_t[0] += 10.0
+                title = f"Deferred rollout decision {i}?" if i in (15, 16) else f"Synthetic choice {i}?"
+                da.submit("decide", a1, {"doc": choice_doc | {"title": title}})
+                did = f"dec-{da.state.seq}"
+                self.dec_ids.append(did)
+                da.submit("post.published", f"post-{did.removeprefix('dec-')}", {"ref": f"C1/{i}.0", "drawn": f"d{i}"})
+                if i == 15:
+                    pg = ccu_pages.Page(
+                        id=f"page-{did}", wait=None, about=did, lane="lane-1", title="Deferred rollout brief", at=self.now_t[0],
+                        blocks=(
+                            {"kind": "text", "text": "First paragraph of deferred decision with {page-linked|Linked brief} and {https://docs.example/spec-15|Spec 15}."},
+                            {"kind": "table", "title": "Measured timings", "columns": ["Option", "p95"], "rows": [["Stage shadow", "14 ms"], ["Cut over now", "42 ms"]]},
+                        ),
+                        head={"summary": "Deferred decision summary explaining why shadow rollout protects live reads.", "glance": {"tone": "warn", "status": "Shadow check ready", "changed": "Added checksum parity", "next": "Choose rollout path"}},
+                    )
+                else:
+                    pg = ccu_pages.Page(
+                        id=f"page-{did}", wait=None, about=did, lane="lane-1", title=f"Page {i}", at=self.now_t[0],
+                        blocks=({"kind": "text", "text": f"Detailed note {i} with {{https://docs.example/page-{i}|Note {i}}}."},),
+                        head={"summary": f"Summary {i}", "glance": {"status": "Ready", "next": f"Pick {i}"}},
+                    )
+                st_next = da.state.put(pg)
+                self.store.of("drive-1").persist(da.state, st_next, {})
+                da.state = st_next
+            if with_receipts:
+                wall_now = time.time()
+                linked_pg = ccu_pages.Page(id="page-linked", wait=None, about=a1, lane="lane-1", title="Linked brief", at=self.now_t[0], blocks=({"kind": "text", "text": "Same-drive linked brief."},))
+                r_step = Run(id="run-step-ci", wait=Wait(deadline=self.now_t[0] + 600.0), role="implement", about=a1, lane="lane-1", model="sonnet", title="Verify CI pipeline", started=wall_now - 7200.0, progress="Waiting for CI", stepped=wall_now - 180.0)
+                r_d15 = Run(id="run-dec-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(999,), read=0)
+                r_d16 = Run(id="run-dec-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a1 = Run(id="run-app-live", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                r_a2 = Run(id="run-app-reconn", wait=Wait(deadline=self.now_t[0] + 600.0), role="find", about=a1, lane="lane-1", inbox=(), read=0)
+                app1, app2 = f"acme/synth#7@{h1[:7]}", f"acme/synth#8@{h2[:7]}"
+                self.app_ids = [app1, app2]
+                ch1 = Change(id="acme/synth#7", wait=OWNER, repo="acme/synth", number=7, ask=a1, lane="lane-1", head=h1, active=self.now_t[0], read=h1, title="Enable shadow mirror flag", body="Adds mirror flag.", base="main", branch="feat/shadow", checks={"ci": "pass"}, files=("src/mirror.py",), verdict="green", approval=app1)
+                ap1 = Approval(id=app1, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#7", run="run-app-live", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
+                ch2 = Change(id="acme/synth#8", wait=OWNER, repo="acme/synth", number=8, ask=a1, lane="lane-1", head=h2, active=self.now_t[0], read=h2, title="Verify reconnect approval delivery", body="Verifies SSE reconnect.", base="main", branch="feat/reconn", checks={"ci": "pass"}, files=("src/reconn.py",), verdict="green", approval=app2)
+                ap2 = Approval(id=app2, wait=OWNER, ask=a1, lane="lane-1", change="acme/synth#8", run="run-app-reconn", doc={"blocks": [{"kind": "options", "options": [{"label": APPROVE}]}]})
+                st_r = da.state.put(linked_pg, r_step, r_d15, r_d16, r_a1, r_a2, dc_replace(da.state[self.dec_ids[15]], run="run-dec-reconn"), dc_replace(da.state[self.dec_ids[16]], run="run-dec-live"), ch1, ap1, ch2, ap2)
+                self.store.of("drive-1").persist(da.state, st_r, {})
+                da.state = st_r
+            db.submit("owner.said", "web/d2", {"text": "Beta drive"})
+            a2 = f"ask-{db.state.seq}"
+            db.submit("judge.answered", a2, {"question": "route", "lane": "lane-2", "channel": None})
+            db.submit("decide", a2, {"doc": choice_doc | {"title": "Second drive choice?"}})
+            d2 = f"dec-{db.state.seq}"
+            st2 = db.state.put(ccu_pages.Page(id=f"page-{d2}", wait=None, about=d2, lane="lane-2", title="Drive 2 Page", at=self.now_t[0], blocks=({"kind": "text", "text": "Second drive page body."},)))
+            self.store.of("drive-2").persist(db.state, st2, {})
+            db.state = st2
+
+            self._orig = (ccu_web._load_drive_detail_at, ccu_web._load_page, ccu_web._page_content_bytes, ccu_web.COALESCE)
+            def _det(*a, **kw):
+                t0 = time.perf_counter()
+                out = self._orig[0](*a, **kw)
+                self.stats["detail"].append({"drive": a[2], "ms": round((time.perf_counter() - t0) * 1000.0, 2)})
+                return out
+            def _hist(*a, **kw):
+                self.stats["history"] += 1
+                return self._orig[1](*a, **kw)
+            def _pg(*a, **kw):
+                self.stats["pages"].append(a[1].id)
+                return self._orig[2](*a, **kw)
+            ccu_web._load_drive_detail_at, ccu_web._load_page, ccu_web._page_content_bytes, ccu_web.COALESCE = _det, _hist, _pg, 0.08
+            self.channel = ccu_web.Web(self.drives)
+            orig_stream = self.channel.stream
+            async def _tracked_stream(reader, writer, *a, **kw):
+                self.stats["stream_connects"] += 1
+                self._writers.add(writer)
+                try:
+                    await orig_stream(reader, writer, *a, **kw)
+                finally:
+                    self._writers.discard(writer)
+            self.channel.stream = _tracked_stream
+            [url] = await self.channel.listen(0)
+            self.origin = url.rstrip("/")
+
+        def _run() -> None:
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(_setup())
+            self.ready.set()
+            self.loop.run_forever()
+
+        self.thread = threading.Thread(target=_run, daemon=True)
+        self.thread.start()
+        assert self.ready.wait(15.0), "scoped harness failed to start"
+
+    def reset_stats(self) -> None:
+        self.stats["detail"].clear()
+        self.stats["history"] = 0
+        self.stats["pages"].clear()
+
+    def submit_da(self, kind: str, subject: str, data: dict) -> int:
+        async def _do() -> int:
+            self.now_t[0] += 1.0
+            self.da.submit(kind, subject, data)
+            return self.da.state.seq
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def answer_seq_of(self, sid: str) -> int | None:
+        async def _do():
+            return getattr(self.da.state.subjects.get(sid), "answer_seq", None)
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def delivered_at_of(self, sid: str):
+        async def _do():
+            s = self.da.state.subjects.get(sid)
+            return self._web.delivered_at(self.da.state, s) if s is not None else None
+        return self._asyncio.run_coroutine_threadsafe(_do(), self.loop).result(timeout=10.0)
+
+    def drop_streams(self) -> int:
+        done, dropped = threading.Event(), [0]
+        def _abort() -> None:
+            for w in list(self._writers):
+                w.close()
+                if w.transport is not None:
+                    w.transport.abort()
+                dropped[0] += 1
+            done.set()
+        self.channel._loop.call_soon_threadsafe(_abort)
+        assert done.wait(5.0), "timed out aborting SSE streams"
+        return dropped[0]
+
+    def close(self) -> None:
+        async def _teardown() -> None:
+            await self.channel.close()
+            for d in self.drives.daemons.values():
+                if d.timer is not None:
+                    d.timer.cancel()
+                for t in list(d.running):
+                    t.cancel()
+            self.store.db.close()
+        self._asyncio.run_coroutine_threadsafe(_teardown(), self.loop).result(timeout=10.0)
+        self._web._load_drive_detail_at, self._web._load_page, self._web._page_content_bytes, self._web.COALESCE = self._orig
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=5.0)
+
+
+def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
+    """Real shipped dashboard + real scoped web.Web proof on mobile touch (390) & desktop (1280)."""
+    import tempfile
+
+    for label, vp, is_mobile in (("phone", {"width": 390, "height": 844}, True), ("desktop", {"width": 1280, "height": 800}, False)):
+        with tempfile.TemporaryDirectory(prefix=f"scoped-proof-{label}-") as tmp:
+            h = _ScopedLiveHarness(Path(tmp), num_decisions=20, with_receipts=True)
+            try:
+                ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                page = ctx.new_page()
+                errors, bad = [], []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.on("response", lambda r: bad.append((r.status, r.url)) if r.status >= 400 and urlsplit(r.url).path != "/favicon.ico" else None)
+
+                def press(loc) -> None:
+                    loc.tap() if is_mobile else loc.click()
+
+                def snap(name: str) -> None:
+                    page.evaluate("() => { window.scrollTo(0, 0); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }")
+                    assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth"), f"overflow at {label} {name}"
+                    if screenshots_dir is not None:
+                        dest = screenshots_dir / f"scoped-{name}-{label}.png"
+                        page.screenshot(path=str(dest), full_page=True)
+                        assert dest.is_file() and dest.stat().st_size > 1000
+
+                # 1. Initial open: open cards, running work, counts, single detail build, deferred history & pages.
+                h.reset_stats()
+                page.goto(f"{h.origin}/", wait_until="load")
+                page.locator(".decision-blocks", has_text="Detailed note 0").wait_for(state="visible", timeout=15000)
+                _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} initial notify stream")
+                assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and f"page-{h.dec_ids[15]}" not in h.stats["pages"]
+                rail_txt = page.locator("#rail").inner_text()
+                assert "Run synthetic worker" in rail_txt and "working" in rail_txt and "done" in rail_txt, rail_txt
+
+                # 1b. Running step clock: elapsed from stepped (3m), not run age (2h), preserves Started fallback & titles, same-step silent, step change updates live.
+                ci_row = page.locator(".running-item[data-run-id='run-step-ci']")
+                assert "Verify CI pipeline" in ci_row.locator(".running-title").inner_text()
+                ci_step = ci_row.locator(".running-step")
+                assert "Waiting for CI · 3m" in ci_step.inner_text() and "2h" not in ci_step.inner_text(), ci_step.inner_text()
+                assert ci_row.locator(".running-started").count() == 0
+                plain_row = page.locator(".running-item", has_text="Run synthetic worker")
+                assert plain_row.locator(".running-started").inner_text().startswith("Started ")
+                stepped0 = ci_step.get_attribute("data-stepped")
+                snap("step-clock")
+                h.reset_stats()
+                h.submit_da("run.alive", "run-step-ci", {"progress": "Waiting for CI"})
+                h.channel.flush()
+                assert len(h.stats["detail"]) == 0 and ci_step.get_attribute("data-stepped") == stepped0
+                h.now_t[0] = time.time()
+                h.submit_da("run.alive", "run-step-ci", {"progress": "Model retry 1 of 3"})
+                ci_row.locator(".running-step", has_text="Model retry 1 of 3 · just now").wait_for(state="visible", timeout=10000)
+                snap("step-clock-retry")
+
+                # 2. Deferred decision #15 on demand: glance, summary, first paragraph, controls, links.
+                d15, d16 = h.dec_ids[15], h.dec_ids[16]
+                press(page.locator(f".waiting-item[data-decision-id='{d15}']"))
+                page.locator(".decision-blocks", has_text="First paragraph of deferred decision").wait_for(state="visible", timeout=10000)
+                g_txt, l_txt = page.locator(".decision-glance").inner_text(), page.locator(".decision-lead").inner_text()
+                assert "Shadow check ready" in g_txt and "Added checksum parity" in g_txt and "Choose rollout path" in g_txt
+                assert "Deferred decision summary explaining why shadow rollout protects live reads." in l_txt
+                assert page.locator(".option-btn:not([disabled])").count() == 2
+                assert page.locator("a.decision-page-link").get_attribute("href") == f"/api/pages/page-{d15}"
+                assert page.locator(".decision-blocks a[href='/api/pages/page-linked']").inner_text() == "Linked brief"
+                assert page.locator(".decision-blocks a[href='https://docs.example/spec-15']").inner_text() == "Spec 15"
+                snap("deferred-decision")
+
+                # 3. SAME decision d15: Saved before disconnect -> silent plain heartbeat -> provably disconnected -> consumed while disconnected -> Delivered after reconnect.
+                press(page.locator(".option-btn", has_text="Stage shadow"))
+                rec15 = page.locator(f".decision-receipt[data-decision-id='{d15}']")
+                rec15.wait_for(state="visible", timeout=10000)
+                assert rec15.get_attribute("data-delivered") == "false"
+                ans15 = h.answer_seq_of(d15)
+                assert ans15 is not None and h.delivered_at_of(d15) is None
+                h.submit_da("run.alive", "run-dec-reconn", {"progress": "thinking"})
+                h.submit_da("run.alive", "run-dec-reconn", {"consumed": [ans15]})
+                h.channel.flush()
+                assert h.delivered_at_of(d15) is None and rec15.get_attribute("data-delivered") == "false"
+                assert "Saved" in rec15.inner_text() and "Waiting for run" in rec15.inner_text()
+                snap("decision-saved")
+
+                connects_before = h.stats["stream_connects"]
+                assert h.drop_streams() >= 1
+                _wait_until(lambda: not h.channel.streams, label=f"{label} d15 sse disconnect")
+                assert len(h.channel.streams) == 0
+                h.submit_da("run.alive", "run-dec-reconn", {"consumed": [999, ans15]})
+                assert len(h.channel.streams) == 0 and h.delivered_at_of(d15) is not None
+                page.locator(f".decision-receipt[data-decision-id='{d15}'][data-delivered='true']").wait_for(state="visible", timeout=15000)
+                assert h.stats["stream_connects"] > connects_before
+                assert "Delivered" in rec15.inner_text() and "Delivered to run" in rec15.inner_text()
+                snap("decision-reconnect-delivered")
+
+                # 4. Connected live run.alive delivery on d16 (no disconnect).
+                press(page.locator(f".waiting-item[data-decision-id='{d16}']"))
+                press(page.locator(".option-btn", has_text="Stage shadow"))
+                rec16 = page.locator(f".decision-receipt[data-decision-id='{d16}']")
+                rec16.wait_for(state="visible", timeout=10000)
+                ans16 = h.answer_seq_of(d16)
+                assert ans16 is not None and rec16.get_attribute("data-delivered") == "false"
+                h.submit_da("run.alive", "run-dec-live", {"consumed": [ans16]})
+                page.locator(f".decision-receipt[data-decision-id='{d16}'][data-delivered='true']").wait_for(state="visible", timeout=10000)
+                snap("decision-delivered")
+
+                # 5. Approval receipt: Saved -> plain heartbeat stays Saved -> live run.alive Delivered; plus reconnect approval proof.
+                app1, app2 = h.app_ids
+                page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}", wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                press(page.locator(".approval-approve"))
+                ar1 = page.locator(".approval-receipt")
+                ar1.wait_for(state="visible", timeout=10000)
+                app1_seq = h.answer_seq_of(app1)
+                assert app1_seq is not None and ar1.get_attribute("data-delivered") == "false"
+                h.submit_da("run.alive", "run-app-live", {"progress": "waiting"})
+                h.channel.flush()
+                assert h.delivered_at_of(app1) is None and ar1.get_attribute("data-delivered") == "false"
+                snap("approval-saved")
+                h.submit_da("run.alive", "run-app-live", {"consumed": [app1_seq]})
+                page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=10000)
+                assert "Delivered to run." in ar1.inner_text()
+                snap("approval-delivered")
+
+                page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app2, safe='')}", wait_until="load")
+                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                press(page.locator(".approval-approve"))
+                page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
+                app2_seq = h.answer_seq_of(app2)
+                assert app2_seq is not None
+                _wait_until(lambda: bool(h.channel.streams), label=f"{label} approval2 stream open")
+                connects_a = h.stats["stream_connects"]
+                assert h.drop_streams() >= 1
+                _wait_until(lambda: not h.channel.streams, label=f"{label} approval2 disconnect")
+                assert len(h.channel.streams) == 0
+                h.submit_da("run.alive", "run-app-reconn", {"consumed": [app2_seq]})
+                assert len(h.channel.streams) == 0 and h.delivered_at_of(app2) is not None
+                page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
+                assert h.stats["stream_connects"] > connects_a
+                snap("approval-reconnect-delivered")
+
+                # 6. Deferred Activity on demand, drive switch, direct hash boot + 120ms boot timeout fallback.
+                press(page.locator("a.approval-back-link"))
+                page.locator(".activity-toggle").wait_for(state="visible", timeout=10000)
+                press(page.locator(".activity-toggle"))
+                page.locator(".activity-item").first.wait_for(state="visible", timeout=10000)
+                assert h.stats["history"] >= 1
+                h.reset_stats()
+                press(page.locator("#drive-switcher"))
+                press(page.locator("#drive-switcher-menu .switcher-option[data-drive-id='drive-2']"))
+                page.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                assert [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
+
+                h.reset_stats()
+                slow_ctx = browser.new_context(viewport=vp, is_mobile=is_mobile, has_touch=is_mobile)
+                try:
+                    sp = slow_ctx.new_page()
+                    s_errs: list[str] = []
+                    sp.on("pageerror", lambda e: s_errs.append(str(e)))
+                    sp.route("**/api/drives", lambda route: (time.sleep(0.18), route.continue_()))
+                    sp.goto(f"{h.origin}/#/drives/drive-2", wait_until="load")
+                    sp.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                    sp.locator(".decision-blocks", has_text="Second drive page body").wait_for(state="visible", timeout=10000)
+                    assert not s_errs and [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
+                finally:
+                    slow_ctx.close()
+                assert not errors and not bad, (errors, bad)
+                ctx.close()
+            finally:
+                h.close()
+
+
+def _run_scoped_handler_timing(browser, screenshots_dir: Path | None) -> None:
+    """Separate cold/warm measurement coverage against real scoped web.Web (25 open decisions)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="scoped-measure-") as tmp:
+        h = _ScopedLiveHarness(Path(tmp), num_decisions=25, with_receipts=False)
+        try:
+            samples = []
+            for label in ("cold", "warm"):
+                ctx = browser.new_context(viewport={"width": 1280, "height": 800}) if label == "warm" else None
+                try:
+                    for idx in range(3):
+                        cur = ctx or browser.new_context(viewport={"width": 1280, "height": 800})
+                        h.reset_stats()
+                        page = cur.new_page()
+                        errs: list[str] = []
+                        page.on("pageerror", lambda e: errs.append(str(e)))
+                        t0 = time.perf_counter()
+                        page.goto(f"{h.origin}/", wait_until="commit")
+                        drive_ms = round(page.wait_for_function("() => { const n = document.getElementById('drive-name')?.textContent; return n && n !== 'Loading drive…' && performance.now(); }", polling="raf", timeout=15000).json_value(), 1)
+                        decision_ms = round(page.wait_for_function("() => { const b = document.querySelector('.option-btn:not([disabled])'); return b && b.getClientRects().length && performance.now(); }", polling="raf", timeout=15000).json_value(), 1)
+                        page_ms = round(page.wait_for_function("() => document.querySelector('.decision-blocks')?.textContent?.includes('Detailed note 0') && performance.now()", polling="raf", timeout=15000).json_value(), 1)
+                        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        phases = page.evaluate("""() => {
+                            const pick = (re) => {
+                                const e = performance.getEntriesByType('resource').find((r) => re.test(new URL(r.name).pathname));
+                                return e ? { start: Math.round(e.startTime * 10) / 10, dur: Math.round(e.duration * 10) / 10, end: Math.round(e.responseEnd * 10) / 10 } : null;
+                            };
+                            const nav = performance.getEntriesByType('navigation')[0], pf = window.__ccuPerf || {};
+                            return {
+                                doc_end_ms: nav ? Math.round(nav.responseEnd * 10) / 10 : null,
+                                styles_css: pick(/^\\/styles\\.css$/), app_js: pick(/^\\/app\\.js$/),
+                                app_start_ms: typeof pf.appStartMs === 'number' ? Math.round(pf.appStartMs * 10) / 10 : null,
+                                boot_ms: typeof pf.bootMs === 'number' ? Math.round(pf.bootMs * 10) / 10 : null,
+                                mount_end_ms: typeof pf.mountEndMs === 'number' ? Math.round(pf.mountEndMs * 10) / 10 : null,
+                                drives_api: pick(/^\\/api\\/drives$/), drive_detail: pick(/^\\/api\\/drives\\/[^/]+$/),
+                                page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
+                            };
+                        }""")
+                        _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} #{idx + 1} notify stream")
+                        assert not errs, errs
+                        assert len(h.stats["detail"]) == 1 and h.stats["history"] == 0 and set(h.stats["pages"]) == {f"page-{h.dec_ids[0]}"}
+                        assert h.stats["detail"][0]["ms"] <= 100.0, (label, idx, h.stats["detail"])
+                        assert decision_ms < 500.0, (label, idx, decision_ms)
+                        samples.append({"load": label, "sample": idx + 1, "server_detail_ms": h.stats["detail"][0]["ms"], "detail_builds": 1, "history_loads": 0, "page_builds": len(h.stats["pages"]), "drive_ms": drive_ms, "decision_ms": decision_ms, "page_ms": page_ms, "wall_ms": wall_ms, "phases": phases})
+                        page.close()
+                        if ctx is None:
+                            cur.close()
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+            if screenshots_dir is not None:
+                (screenshots_dir / "first-open-timings.json").write_text(json.dumps(samples, indent=2) + "\n")
+            print("SCOPED_FIRST_OPEN_TIMINGS " + json.dumps(samples))
+        finally:
+            h.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
     parser.add_argument("--timing", action="store_true", help="Print time to a usable drive, decision and applet.")
+    parser.add_argument("--scoped-proof", action="store_true", help="Run real scoped handler mobile/desktop proof and cold/warm timings.")
     parser.add_argument("--origin", default=None, help="Time a running daemon at this origin instead of the fixture.")
     args = parser.parse_args()
 
@@ -5415,6 +5829,9 @@ def main() -> int:
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
                 _run_diagram_parity_flow(browser, origin, store, args.screenshots_dir)
+                if args.scoped_proof:
+                    _run_scoped_handler_proof(browser, args.screenshots_dir)
+                    _run_scoped_handler_timing(browser, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

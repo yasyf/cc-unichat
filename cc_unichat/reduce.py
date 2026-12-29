@@ -266,8 +266,11 @@ def drive_of(subjects: model.Subjects, id: str | None) -> Ask | None:
         case Task(ask=up) | Run(about=up):
             return drive_of(subjects, up)
         case Lane(id=lane):
-            drives = (a for i in subjects.links.get(("ask_mail_any", ""), ()) if (a := subjects[i]).lane == lane)
-            return max(drives, key=lambda a: (a.open, seq(a.id), -subjects.ordinal(a.id)), default=None)
+            if isinstance(subjects, model.Subjects):
+                drives = ((a, subjects.ordinal(i)) for i in subjects.links.get(("ask_mail_any", ""), ()) if (a := subjects[i]).lane == lane)
+            else:
+                drives = ((a, n) for n, a in enumerate(subjects.values()) if isinstance(a, Ask) and a.mail and a.lane == lane)
+            return max(drives, key=lambda p: (p[0].open, seq(p[0].id), -p[1]), default=(None, 0))[0]
     return None
 
 

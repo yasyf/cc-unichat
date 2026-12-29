@@ -5,12 +5,13 @@ import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
 import { ChangeDetailView, normalizeChangeDetail, type ChangeDetail, type LinkMap } from "./blocks";
 import { FinishedWorkers, RunSteps, useScopedPages } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
-import { createRequestId, fetchJson, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
+import { createRequestId, fetchJson, formatStepElapsed, formatTimestampSec, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
 
 type OptStr = string | null | undefined;
 type Rec = Record<string, unknown>;
 interface WorkerMeta {
   id?: OptStr; title?: OptStr; about?: OptStr; role?: OptStr; model?: OptStr; label?: OptStr; lane?: OptStr;
+  started?: number | null; progress?: OptStr; stepped?: number | null;
 }
 export interface SpendValue { usd?: number | null; window?: OptStr; all_time_usd?: number | null; }
 export type NormalizedSpend = { usd: number; window: string; allTimeUsd: number | null };
@@ -126,11 +127,20 @@ function normalizeRunning(drive: DriveContextData | null | undefined) {
     for (const k of runKeys(w)) if (!workByKey.has(k)) workByKey.set(k, w);
     if (isActiveWork(w)) activeWork.push(w);
   }
-  const items: { id: string; runId: string; about: string; title: string; who: string; started: number | null }[] = [];
+  const items: { id: string; runId: string; about: string; title: string; who: string; started: number | null; progress: string; stepped: number | null }[] = [];
   const matched = new Set<Rec>(), seen = new Set<string>();
   const push = (src: Rec, fb: Rec | null, keys: string[], title: string, isRun: boolean) => {
     keys.forEach((k) => seen.add(k));
-    items.push({ id: nonEmptyText(src.id) || keys[0] || "", runId: isRun ? nonEmptyText(src.id) : "", about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPositiveSec(src.started) ? src.started : null });
+    items.push({
+      id: nonEmptyText(src.id) || keys[0] || "",
+      runId: isRun ? nonEmptyText(src.id) : "",
+      about: nonEmptyText(src.about),
+      title,
+      who: formatWho(src, fb),
+      started: isPositiveSec(src.started) ? src.started : null,
+      progress: isRun ? nonEmptyText(src.progress) : "",
+      stepped: isRun && isPositiveSec(src.stepped) ? src.stepped : null,
+    });
   };
   for (const r of rawRun) {
     const title = runTitle(r), keys = runKeys(r);
@@ -264,12 +274,20 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
               <ul className={`running-list ${LIST_CLS} gap-1.5`}>
                 {running.map((item, i) => {
                   const stopTask = canStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
+                  const stepAge = item.progress && item.stepped !== null ? formatStepElapsed(item.stepped, now) : "";
+                  const stepIso = stepAge ? formatTimestampSec(item.stepped)?.iso : undefined;
                   return (
                     <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}`} data-run-id={item.id || undefined} data-about={item.about || undefined}>
                       <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                       {item.who && <span className="running-who max-w-full text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{item.who}</span>}
                       <RowAskLink about={item.about} title={item.title} onAskItem={onAskItem} />
-                      <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
+                      {item.progress ? (
+                        <span className="running-step w-full text-xs text-muted-foreground [overflow-wrap:anywhere] tabular-nums" data-stepped={item.stepped !== null ? String(item.stepped) : undefined}>
+                          {stepAge ? <>{item.progress} · <time dateTime={stepIso}>{stepAge}</time></> : item.progress}
+                        </span>
+                      ) : (
+                        <TimeNote sec={item.started} prefix="Started" className="running-started w-full text-xs text-muted-foreground tabular-nums" />
+                      )}
                       {item.runId && <RunSteps key={`${drive.id}:${item.runId}`} driveId={drive.id} runId={item.runId} live />}
                       {stopTask && <StopWorkerControl driveId={drive.id} taskId={stopTask} runId={item.runId} title={item.title} onSubmitStop={stop.submit} />}
                     </li>
