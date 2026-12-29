@@ -231,13 +231,33 @@ def decision_revision(d: Decision) -> str:
     return f"rev-{digest([d.id, d.doc])[:16]}"
 
 
+def _origin(state: State, d: Decision) -> Run | None:
+    if d.open or d.answer is None or d.answer_seq is None or not isinstance(o := state.subjects.get(d.run or ""), Run):
+        return None
+    if not hosts.DRIVE.get() and (od := drive_of(state.subjects, o.id)) is not None and (drv := drive_of(state.subjects, d.id)) is not None and od.id != drv.id:
+        return None
+    return o
+
+
+def delivered_at(state: State, d: Decision) -> float | None:
+    if (o := _origin(state, d)) is None or d.answer_seq not in o.inbox[: o.read]:
+        return None
+    return d.answered_at if d.answered_at and d.answered_at > 0 else 1.0
+
+
+def _approval_delivery(state: State, app: Approval) -> dict[str, Any]:
+    if (o := _origin(state, app)) is None:
+        return {}
+    return {"delivered": True} if app.answer_seq in o.inbox[: o.read] else {"waiting_for_run": True} if o.open and app.answer_seq in o.inbox[o.read :] else {}
+
+
 def decision_row(
     state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]], *, isolated: bool = False
 ) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
     row = {f: getattr(d, f) for f in ("id", "answered_at", "answer_seq", "closed_at", "picked", "ask", "lane")}
-    row |= {"answer": pages.answer_label(d) if d.answer else None, "open": live, "doc": d.doc}
+    row |= {"answer": pages.answer_label(d) if d.answer else None, "delivered_at": delivered_at(state, d), "open": live, "doc": d.doc}
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
@@ -961,7 +981,7 @@ def _drive_core(drive_id: str, state: State, *, inert: bool = False) -> tuple[An
     elif paused:
         st, active = "paused", False
     else:
-        st = "waiting on you" if decs or has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
+        st = "waiting on you" if decs else "approval waiting" if has_ctrl else "done" if not root_open and not has_work else "idle" if not has_work else "held" if open_runs and all(r.held is not None for r in open_runs) else "working"
         active = bool(decs or has_ctrl or has_work or root_open)
     return _drive_name(state, drive_id, root), posts, decs, apps, running, open_tasks, st, active
 
@@ -1167,7 +1187,7 @@ def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any]
     zone = spend.budget(state).zone
     today_runs, win = spend.spent(state, at, zone), "today Pacific" if zone == "America/Los_Angeles" else f"today {zone}"
     past = [
-        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id)}
+        {"id": d.id, "title": title(d.doc) or d.title or "", "answer": pages.answer_label(d), "answer_seq": d.answer_seq, "undo_until": undo_until(state, d.id), "delivered_at": delivered_at(state, d)}
         for d in sorted(
             (d for d in state.of(Decision) if not d.open and d.answer is not None and not isinstance(d, Approval | PastQueue) and not pages.rejected(state, d, posts)),
             key=lambda d: (d.answered_at or 0.0, d.answer_seq or 0, d.id),
@@ -1219,6 +1239,8 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
         zone = plan.zone if isinstance(plan, spend.Budget) else spend.DEFAULT["zone"]
         subs.update(ro.open_subjects(("Run", "Undo")))
         subs.update(ro.runs_finished(spend.bounds(at, zone)[0]))
+        if orig_runs := [d.run for d in subs.values() if isinstance(d, Decision) and not d.open and d.run and d.run not in subs]:
+            subs.update(ro.by_ids(orig_runs))
         dec_ids = [s.id for s in subs.values() if isinstance(s, Decision)]
         if dec_ids:
             subs.update(ro.by_field("about", dec_ids, ("Post",)))
@@ -1412,6 +1434,8 @@ def _load_project(
     subs.update(ro.by_field("about", ids, ("Run",)))
     for lid in lane_ids:
         subs.update(ro.latest_owner_run(lid, asked))
+    if orig_runs := [d.run for d in decs if d.run and d.run not in subs]:
+        subs.update(ro.by_ids(orig_runs))
     subs.update(ro.by_field("about", asked | {d.id for d in decs}, ("Post",)))
     _load_post_replies(ro, subs)
     if selected:
@@ -2242,7 +2266,7 @@ class Web:
             seq_p, sub_p, dp = prior
             cur = dm.state.subjects.get(approval_id)
             ok = (sub_p, dp.get("answer"), dp.get("head"), dp.get("lane")) == (approval_id, APPROVE, head, lane_id) and isinstance(cur, Approval) and cur.answer_seq == seq_p and cur.answer == APPROVE
-            return out(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": seq_p}) if ok else out(409, {"error": "request_id already used for a different approval"})
+            return out(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": seq_p} | _approval_delivery(dm.state, cur)) if ok else out(409, {"error": "request_id already used for a different approval"})
         app, ln = dm.state.subjects.get(approval_id), dm.state.subjects.get(lane_id)
         ch = dm.state.subjects.get(app.change) if isinstance(app, Approval) else None
         if (
@@ -2270,7 +2294,7 @@ class Web:
         committed = dm.submit("decision.answered", approval_id, {"answer": APPROVE, "source": "web", "head": head, "request_id": req_id, "lane": lane_id})[approval_id]
         if committed.answer != APPROVE or committed.answer_seq is None:
             return out(409, {"error": STALE})
-        return out(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": committed.answer_seq})
+        return out(200, {"approved": True, "action": "approve", "head": head, "request_id": req_id, "receipt": committed.answer_seq} | _approval_delivery(dm.state, committed))
 
     async def act(self, body: Mapping[str, Any], allowed: bool, daemon: Daemon | None = None) -> tuple[int, bytes]:
         dm = daemon or self.daemon

@@ -323,6 +323,7 @@ class SyntheticStore:
             self.approvals: list[dict[str, str]] = []
             self.approve_replies: list[str] = []
             self.approval_token: str | None = None
+            self.embed_answer_token = True
             self.stream_seq: dict[str, int] = {}
             self.stream_history: dict[str, list[dict]] = {}
             self.stream_requests: list[dict] = []
@@ -463,6 +464,8 @@ class SyntheticStore:
             self.answered_snapshots[(body["drive"], dec["id"])] = copy.deepcopy(dec)
             drv["decisions"] = [d for d in drv["decisions"] if d["id"] != body["id"]]
             drv["waiting"] = len(drv["decisions"])
+            if drv["waiting"] == 0 and drv.get("state") == "waiting on you":
+                drv["state"] = "working"
             drv["position"] += 1
             stored_label = self.stored_option_labels.get((body["drive"], dec["id"], opt["id"]), opt["label"])
             drv["past_decisions"] = [
@@ -521,6 +524,8 @@ class SyntheticStore:
             if snap is not None:
                 drv["decisions"].append(copy.deepcopy(snap))
             drv["waiting"] = len(drv["decisions"])
+            if drv["waiting"] > 0 and drv.get("state") == "working":
+                drv["state"] = "waiting on you"
             drv["position"] += 1
             self._emit_stream_locked(body["drive"], {"decisions": {dec_id: {"id": dec_id}}})
             return 200, {"seq": self.seq}
@@ -550,7 +555,7 @@ class SyntheticStore:
             a = self.approvable
             if key != (a["drive_id"], a["lane_id"], [a["approval"]]):
                 return 404, {"error": "not_found"}
-            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True}
+            receipt = {"request_id": body["request_id"], "head": body["head"], "action": "approve", "approved": True, "waiting_for_run": True}
             match self.approve_replies.pop(0) if self.approve_replies else "ok":
                 case "gone":
                     return 404, {"error": "not_found"}
@@ -695,7 +700,8 @@ def _make_server(store: SyntheticStore) -> ThreadingHTTPServer:
             extra = None
             if target.name == "index.html":
                 assert b"{{token}}" in raw, "dashboard/index.html must include {{token}} meta placeholder"
-                raw = raw.replace(b"{{token}}", store.answer_token.encode("utf-8"), 1)
+                tok = store.answer_token if store.embed_answer_token else "{{token}}"
+                raw = raw.replace(b"{{token}}", tok.encode("utf-8"), 1)
                 extra = {"Cache-Control": "no-store"}
             self._send(200, raw, f"{ctype}; charset=utf-8" if ctype.startswith("text/") else ctype, extra)
 
@@ -2297,7 +2303,9 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
         assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["option_id"] == "opt-bucket"
-        page.locator(".waiting-item[data-decision-id='n-card']").click()
+        n_card = page.locator(".waiting-item[data-decision-id='n-card']")
+        n_card.scroll_into_view_if_needed()
+        n_card.click()
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
         assert page.locator(".decision-blocks").count() == 0
         assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
@@ -3025,14 +3033,17 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         )
         assert "Reserved pool" in page.locator("#status-banner").inner_text()
         _assert_retained_receipt_in_view(page, vh, "Choose synthetic batch billing tier", "Reserved pool", 1)
+        assert page.locator(".decision-glance").count() == 0
         retained_frame = page.locator(".decision-trial iframe.pb-custom-frame").bounding_box()
         assert retained_frame is not None and 0 <= retained_frame["y"] and retained_frame["y"] + retained_frame["height"] <= vh, (
             f"Retained trial frame pushed outside {label} viewport ({vh}) with saved receipt: {retained_frame}"
         )
         if shot_dir:
-            page.screenshot(path=str(shot_dir / f"{label}-06d-retained-receipt.png"), full_page=False)
+            page.screenshot(path=str(shot_dir / f"{label}-06c2-first-retained-receipt.png"), full_page=False)
 
-        page.locator(".waiting-item[data-decision-id='q-card-intro']").click()
+        q_next = page.locator(".waiting-item[data-decision-id='q-card-intro']")
+        q_next.scroll_into_view_if_needed()
+        q_next.click()
         page.locator(".decision-title", has_text="Pick synthetic archive storage class").wait_for(timeout=5000)
         page.wait_for_function(
             "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",
@@ -3069,6 +3080,35 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         assert "Quoted storage rates" not in page.locator(".decision-blocks").inner_text()
         assert page.locator(".decision-blocks details.pb-fold[data-block-kind='table']").evaluate("el => !el.open")
         assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+
+        # Answering the final decision clears stale "waiting on you" and pre-pick prompts and transitions receipt on delivery
+        page.locator(".option-btn[data-option-id='opt-warm-archive']").click()
+        page.locator("#decision-content .decision-receipt[data-decision-id='q-card-intro'][data-delivered='false']").wait_for(state="visible", timeout=5000)
+        page.locator("#drive-waiting", has_text="0 waiting").wait_for(timeout=5000)
+        page.locator("#waiting-count", has_text="0").wait_for(timeout=5000)
+        assert page.locator("#drive-state").inner_text() != "waiting on you", page.locator("#drive-state").inner_text()
+        assert page.locator(".decision-glance").count() == 0
+        card_saved = page.locator("#decision-content").inner_text()
+        for stale in ("waiting on your", "compare retrieval fees", "try the options", "does not submit", "merged"):
+            assert stale not in card_saved.lower(), (stale, card_saved)
+        assert "option preview" in card_saved.lower() and "Archive retention doubled" in card_saved
+        assert page.locator("#decision-content .decision-undo-btn").is_visible()
+        assert "delivered" not in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        assert "delivered" not in page.locator("#status-banner").inner_text().lower()
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-06d-retained-receipt.png"), full_page=False)
+        with store.lock:
+            store.items["pricing-sim"]["past_decisions"][-1]["delivered_at"] = time.time()
+            store._emit_stream_locked("pricing-sim", {"decisions": {"q-card-intro": {"delivered_at": time.time()}}})
+        page.locator("#decision-content .decision-receipt[data-decision-id='q-card-intro'][data-delivered='true']").wait_for(state="visible", timeout=5000)
+        assert "delivered to run" in page.locator("#decision-content .decision-receipt").inner_text().lower()
+        assert "delivered to run" in page.locator("#status-banner").inner_text().lower()
+        assert page.locator(".decision-glance").count() == 0
+        assert page.locator("#decision-content .decision-undo-btn").is_visible()
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-06e-delivered-receipt.png"), full_page=False)
 
         assert not bad_requests, f"Forbidden requests on qualifiers {label}: {bad_requests}"
         assert not page_errors, f"Page errors on qualifiers {label}: {page_errors}"
@@ -3134,11 +3174,15 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         page.locator("#drive-name", has_text="Synthetic widgets").wait_for(timeout=5000)
         assert page.locator(".drive-controls").is_visible() and page.locator("#rail").is_visible()
 
+        with store.lock:
+            store.embed_answer_token = False
         page.goto("about:blank")
         page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
         page.locator(".approval-title").wait_for(state="visible", timeout=5000)
         assert page.locator(".approval-approve").count() == 0
         assert page.locator("main button, .drive-controls button").filter(visible=True).count() == 0
+        with store.lock:
+            store.embed_answer_token = True
         token = f"synthetic-{secrets.token_hex(16)}"
         store.set_approval_token(token)
         unauth_status = page.evaluate(
@@ -3187,6 +3231,16 @@ def _run_approval_flow(browser, origin: str, store: SyntheticStore, shot_dir: Pa
         approve.click()
         status.filter(has_text="Approved head fedcba987654.").wait_for(timeout=5000)
         assert approve.count() == 0
+        saved_status = status.inner_text()
+        assert status.get_attribute("data-delivered") == "false" and "Saved" in saved_status
+        assert "delivered" not in saved_status.lower() and "merged" not in saved_status.lower()
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"{label}-09a-approval-saved.png"), full_page=True)
+        _wait_until(lambda: any(r["drive"] == APPROVAL["drive_id"] for r in store.stream_requests), label="approval stream")
+        with store.lock:
+            store._emit_stream_locked(APPROVAL["drive_id"], {"decisions": {APPROVAL["approval"]: {"delivered_at": time.time()}}})
+        page.locator(".approval-title ~ [role=status][data-delivered='true']").wait_for(state="visible", timeout=5000)
+        assert "Delivered to run." in status.inner_text() and "merged" not in status.inner_text().lower()
         first, retry, fresh = store.approvals
         assert first == retry and first["head"] == APPROVAL["head"], store.approvals
         assert fresh["head"] == NEW_HEAD and fresh["request_id"] != first["request_id"], store.approvals

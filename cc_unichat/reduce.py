@@ -707,6 +707,20 @@ def advance_read(run: Run, consumed: Collection[int]) -> int:
     return read
 
 
+def mail_origin(state: State, d: Decision, event: Event, *, wake_owner: bool = True) -> tuple[State, Run | None]:
+    if not d.run or lane_stopped(state, d.lane):
+        return state, None
+    if not isinstance(o := state.subjects.get(d.run), Run) or not o.open or o.held is not None:
+        return state, None
+    if not hosts.DRIVE.get() and (od := drive_of(state.subjects, o.id)) is not None and (drv := drive_of(state.subjects, d.id)) is not None and od.id != drv.id:
+        return state, None
+    if lane_stopped(state, o.lane) if o.role == "owner" else task_stopped(state, o):
+        return state, None
+    inbox = o.inbox if event.seq in o.inbox else (*o.inbox, event.seq)
+    wakes = o.wakes | ({event.seq} if wake_owner or o.role != "owner" else set())
+    return (state if inbox == o.inbox and wakes == o.wakes else state.put(replace(o, inbox=inbox, wakes=wakes))), o
+
+
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
@@ -1229,17 +1243,20 @@ def label(state: State, doc: Mapping[str, Any]) -> str:
 def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if why := stopped_msg(subjects, subject):
         return why
+    if (run_id := data.get("run")) is not None:
+        if not (isinstance(run_id, str) and run_id):
+            return "run must be a non-empty string"
+        if not isinstance(origin := subjects.get(run_id), Run):
+            return f"{run_id} is not a run in this drive"
+        if not hosts.DRIVE.get():
+            od, td = drive_of(subjects, origin.id), drive_of(subjects, subject)
+            if od is not None and td is not None and od.id != td.id:
+                return f"{origin.id} does not belong to {td.id}"
     if (req := data.get("request_id")) is not None:
         if not (isinstance(req, str) and req and isinstance(data.get("run"), str) and data["run"]):
             return "request_id and run must be non-empty strings"
         if not isinstance(subjects.get(subject), Ask):
             return f"{subject} is not an ask"
-        if not isinstance(origin := subjects.get(data["run"]), Run):
-            return f"{data['run']} is not a run in this drive"
-        if not hosts.DRIVE.get():
-            od, td = drive_of(subjects, origin.id), drive_of(subjects, subject)
-            if od is not None and td is not None and od.id != td.id:
-                return f"{origin.id} does not belong to {td.id}"
     if (old_id := data.get("replaces")) is None:
         return None
     if type(old := subjects.get(old_id)) is not Decision:
@@ -1275,7 +1292,7 @@ def decide(state: State, event: Event) -> Result:
     if (old_id := event.data.get("replaces")) is not None:
         return replace_card(state, event, state[old_id], doc)
     req = event.data.get("request_id")
-    run = event.data.get("run") if req else None
+    run = event.data.get("run") or None
     decision = Decision(id=f"dec-{event.seq}", wait=OWNER, ask=ask_id, lane=lane, doc=doc, run=run, request_id=req)
     state = state.put(decision)
     card = addressed(state, event, f"post-{event.seq}", decision.id, doc, apart=bool(event.data.get("apart")))
@@ -1307,18 +1324,8 @@ def decided(state: State, event: Event) -> Result:
     if quiet and isinstance(ask := state.subjects.get(decision.ask or ""), Ask) and not waiting(state, ask):
         state = state.put(replace(ask, wait=None)) if ask.open else state
     state, effects = settle(state, decision.lane, event)
-    if not undo and decision.run and decision.request_id and decision.ask:
-        origin, drv, actual = state.subjects.get(decision.run), drive_of(state.subjects, decision.id), hosts.DRIVE.get()
-        same_drv = isinstance(origin, Run) and (
-            bool(actual) or (od := drive_of(state.subjects, origin.id)) is None or drv is None or od.id == drv.id
-        )
-        if same_drv:
-            opt = event.data.get("option_id")
-            effects.append(Effect("deliver_answer", {
-                "drive": actual or (drv.id if drv else decision.ask), "run": decision.run, "request_id": decision.request_id,
-                "decision": decision.id, "answer": answer, "answer_seq": seq,
-                **({"option_id": opt} if isinstance(opt, str) and opt else {}),
-            }))
+    if not undo and answer is not None:
+        state, _ = mail_origin(state, decision, event, wake_owner=not quiet)
     return state, [*drawn, *woken, *effects, *asks]
 
 

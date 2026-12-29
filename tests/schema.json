@@ -458,6 +458,10 @@
       "default": false,
       "type": "str"
     },
+    "request_id": {
+      "default": true,
+      "type": "str | None"
+    },
     "reviewed": {
       "default": true,
       "type": "tuple[Mapping[str, str], ...]"

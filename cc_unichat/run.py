@@ -523,6 +523,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
         art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
+    if event.kind == "decision.answered" and isinstance(d := state.subjects.get(event.subject), Decision):
+        return ({"question_request_id": d.request_id} if d.request_id else {}) | ({"change": d.change} if isinstance(d, Approval) else {})
     return {}
 
 
@@ -1217,6 +1219,7 @@ async def start_local_pi(
             pi_pid = spawned_pid = pi.ccu_pid(out_file) or pgid
             if is_res and lane_id is not None:
                 pi.write_meta(HOME, lane_id, meta | {"session": sid, "pi_pid": pi_pid}, drive_id)
+        await pi.verify_packages(HOME / "pi" / "agents" / role, profile, spawned)
         guard_stopped(state, cur)
         if is_res:
             pi.write_atomic(out_file.with_suffix(".run"), run_id + "\n", mode=0o600)

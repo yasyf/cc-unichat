@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -30,7 +30,8 @@ QUIET = frozenset(
 STEER_ID = re.compile(r"^ccu-s(\d+)-")
 NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 GIT_PIN = re.compile(
-    r"^(?:(?:git:)?(?i:https?|ssh|git)://[^/\s]+/|git:(?:git@[^:\s]+:|[^/:\s]+/))[^/@\s#]+(?:/[^/@\s#]+)+[@#]\S+$"
+    r"^(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/|git:(?:git@([^:\s]+):|([^/:\s]+)/))"
+    r"([^/@\s#]+(?:/[^/@\s#]+)+)[@#](\S+)$"
 )
 PKG_KEYS = frozenset({"source", "autoload", "extensions", "skills", "prompts", "themes"})
 REMOTE_PREP = (
@@ -229,6 +230,15 @@ def prepare_home(
     for name, want in home_files(profile, verbs, python=python).items():
         (agent_dir / name).unlink(missing_ok=True) if want is None else write_atomic(agent_dir / name, want)
     return agent_dir, sess_dir
+
+
+async def verify_packages(agent_dir: Path, profile: Mapping[str, Any], run: Callable[..., Any]) -> None:
+    for entry in resolve_packages(profile):
+        if m := GIT_PIN.fullmatch(src := entry if isinstance(entry, str) else entry["source"]):
+            repo = agent_dir / "git" / (m[1].lower() if m[1] else m[2] or m[3] or "") / m[4].removesuffix(".git")
+            code, out = await run("git", "--git-dir", str(repo / ".git"), "rev-parse", "HEAD", f"{m[5]}^{{commit}}")
+            if code or len(revs := out.splitlines()) != 2 or not revs[0] or revs[0] != revs[1]:
+                raise RuntimeError(f"missing or stale pi package checkout: {src}")
 
 
 def session_arg(sess_dir: Path, session_id: str) -> str:
