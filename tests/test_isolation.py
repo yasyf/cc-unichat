@@ -21,7 +21,7 @@ import pytest
 
 import ccu
 from ccu import ro
-from cc_unichat import cci, cli, config, context, intake, log, meta, pages, pi, reduce, spend, web, webhook
+from cc_unichat import cci, cli, config, context, intake, log, meta, pages, pi, reduce, run, spend, web, webhook
 from cc_unichat.changes import APPROVE, REPOS, Approval, Change, PastQueue, Repo
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
@@ -4224,4 +4224,145 @@ async def test_joined_new_drive_intake_atomic_allocation_and_shared_cci_mailbox(
         slack_srv.close()
         await cci_srv.wait_closed()
         await slack_srv.wait_closed()
+
+
+@pytest.mark.anyio
+async def test_carry_cross_drive_ruling_citations_link_to_inert_archive_across_reopen(tmp_path: Path) -> None:
+    lane_a = Lane(id="lane-a", wait=OWNER, channel="C1", asks=frozenset({"ask-10"}))
+    lane_b = Lane(id="lane-b", wait=OWNER, channel="C2", asks=frozenset({"ask-20"}))
+    lane_c = Lane(id="lane-c", wait=OWNER, channel="C3", asks=frozenset({"ask-30"}))
+    ask10 = Ask(id="ask-10", wait=OWNER, words="Alpha", source="C1/10.0", lane="lane-a")
+    ask20 = Ask(id="ask-20", wait=OWNER, words="Beta", source="C2/20.0", lane="lane-b")
+    ask30 = Ask(id="ask-30", wait=OWNER, words="Gamma", source="C3/30.0", lane="lane-c")
+    cite_doc = {
+        "title": "Follow frozen rule?",
+        "blocks": [
+            {"kind": "text", "text": "Per {ruling-1|frozen rule}, confirm."},
+            {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]},
+        ],
+    }
+    dec10 = Decision(id="dec-10", wait=OWNER, ask="ask-10", lane="lane-a", doc=cite_doc)
+    page10 = pages.Page(
+        id="page-dec-10",
+        wait=None,
+        about="dec-10",
+        lane="lane-a",
+        title="Follow frozen rule?",
+        at=10.0,
+        blocks=({"kind": "text", "text": "See {ruling-2|explicit rule} and {ruling-99|missing}."},),
+        head={"summary": "Grounded on {ruling-1|frozen rule}."},
+    )
+    task10 = Task(
+        id="task-10", wait=OWNER, ask="ask-10", lane="lane-a", brief="Verify ruling-2 alignment", needs={"node": "work"}
+    )
+    legacy = Log(tmp_path / "legacy.db")
+    base = State().put(lane_a, lane_b, lane_c, ask10, ask20, ask30, dec10, page10, task10)
+    legacy.persist(State(), base, {}, full=True)
+    state, _ = legacy.append(base, 1.0, "ruling", "lane-b", {"words": "Keep alpha frozen", "source": "ask-20"})
+    state, _ = legacy.append(state, 2.0, "ruling", "shared-policy", {"words": "Explicitly placed in B", "source": "s2"})
+    legacy.append(state, 3.0, "ruling", "lane-b", {"words": "Uncited beta rule", "source": "ask-20"})
+
+    drives_db = tmp_path / "drives.db"
+    store = log.DriveLog(drives_db)
+    report = log.carry(
+        legacy,
+        store,
+        {"lane-a": "ask-10", "lane-b": "ask-20", "lane-c": "ask-30"},
+        rulings={"ruling-2": "lane-b"},
+    )
+    legacy.db.close()
+    store.db.close()
+    assert report.unplaceable_rulings == ()
+
+    reopened = log.DriveLog(drives_db)
+    drives = Drives(reopened, {}, now=lambda: 100.0)
+    channel = web.Web(drives)
+    [url] = await channel.listen(0)
+    port = int(url.rsplit(":", 1)[1].rstrip("/"))
+    try:
+        # Original event ownership and explicit placements are preserved; uncited ruling is not archived.
+        assert [e.seq for e in reopened.events("ask-20") if e.kind == "ruling"] == [1, 2, 3]
+        assert [e.seq for e in reopened.events("archive") if e.kind == "ruling"] == []
+        assert {"ruling-1", "ruling-2", "ruling-3"} <= set(reopened.load("ask-20").subjects)
+        assert {"ruling-1", "ruling-2"} <= set(reopened.load("archive").subjects)
+        assert "ruling-3" not in reopened.load("archive").subjects
+        assert reopened.inert("archive")
+        refs_q = "select drive, subject, kind, target from refs where kind = 'archive'"
+        assert sorted(reopened.db.execute(refs_q).fetchall()) == [
+            ("ask-10", "dec-10", "archive", "ruling-1"),
+            ("ask-10", "page-dec-10", "archive", "ruling-1"),
+            ("ask-10", "page-dec-10", "archive", "ruling-2"),
+            ("ask-10", "task-10", "archive", "ruling-2"),
+        ]
+
+        # Cited rulings never become live rulings in the citing drive or broadcast to unrelated drives.
+        s_a = reopened.load("ask-10")
+        assert not ({"ruling-1", "ruling-2", "ruling-3"} & set(s_a.subjects))
+        assert run.projection(s_a, "lane-a")["rulings"] == []
+        assert run.projection(s_a, "task-10")["rulings"] == []
+        assert reopened.archived_citations("ask-30") == {}
+
+        # Live changes in the owning drive never leak into the frozen archived citation.
+        drives.daemons["ask-20"].submit("ruling", "lane-b", {"words": "Updated live beta", "supersedes": "ruling-1"})
+        arch_write = drives.answer({"drive": "archive", "kind": "ruling", "subject": "x", "data": {"words": "no"}})
+        assert "inert" in arch_write["refused"]
+
+        # Store, CLI/RO, Daemon and shared dashboard all resolve frozen archived evidence without live cross-drive reads.
+        cli_r1 = ro.read_request(drives_db, "show", "ruling-1", {}, drive="ask-10")
+        cli_r2 = ro.read_request(drives_db, "show", "ruling-2", {}, drive="ask-10")
+        assert (cli_r1["words"], cli_r1["archived"], cli_r1["archive"], cli_r1["inert"]) == (
+            "Keep alpha frozen",
+            True,
+            "archive",
+            True,
+        )
+        assert (cli_r2["words"], cli_r2["archived"], cli_r2["inert"]) == ("Explicitly placed in B", True, True)
+        assert drives.answer({"drive": "ask-10", "kind": "show", "subject": "ruling-1"}) == cli_r1
+        assert ro.read_request(drives_db, "show", "ruling-1", {}, drive="ask-30") == {"unknown": "ruling-1"}
+        assert ro.read_request(drives_db, "show", "ruling-3", {}, drive="ask-10") == {"unknown": "ruling-3"}
+
+        # Shared dashboard: GET /api/drives/{drive} card links + immutable page links + inert citation endpoint.
+        code_drv, body_drv = await http_get(port, "/api/drives/ask-10")
+        assert code_drv == 200
+        detail = json.loads(body_drv)
+        card = next(d for d in detail["decisions"] if d["id"] == "dec-10")
+        assert card["links"] == {"ruling-1": "/api/drives/ask-10/citations/ruling-1"}
+        page_url = card["page_content_url"]
+        assert isinstance(page_url, str) and page_url.startswith("/api/drives/ask-10/pages/page-dec-10/")
+        code_pg, body_pg = await http_get(port, page_url)
+        assert code_pg == 200
+        pg_data = json.loads(body_pg)
+        assert pg_data["links"] == {
+            "ruling-1": "/api/drives/ask-10/citations/ruling-1",
+            "ruling-2": "/api/drives/ask-10/citations/ruling-2",
+            "ruling-99": None,
+        }
+        code_c1, html_c1 = await http_get(port, card["links"]["ruling-1"])
+        code_c2, html_c2 = await http_get(port, pg_data["links"]["ruling-2"])
+        assert code_c1 == 200 and b"Keep alpha frozen" in html_c1 and b"Updated live beta" not in html_c1
+        assert b"archived (archive, inert)" in html_c1
+        assert code_c2 == 200 and b"Explicitly placed in B" in html_c2 and b"archived (archive, inert)" in html_c2
+        assert (await http_get(port, "/api/drives/ask-30/citations/ruling-1"))[0] == 404
+        assert (await http_get(port, "/api/drives/ask-10/citations/ruling-3"))[0] == 404
+
+        # Legacy /stream and /api/item remain compatible.
+        _, sse_a = await sse_first(port, "/stream?drive=ask-10")
+        cite_1 = sse_a["view"]["citations"]["ruling-1"]
+        assert (cite_1["words"], cite_1["archived"], cite_1["archive"], cite_1["inert"]) == (
+            "Keep alpha frozen",
+            True,
+            "archive",
+            True,
+        )
+        assert sse_a["view"]["links"]["ruling-1"] == "#/item/ruling-1"
+        code_ok, body_ok = await http_get(port, "/api/item/ruling-2?drive=ask-10", {"X-CCU-Token": channel.token})
+        got_item = json.loads(body_ok)
+        assert code_ok == 200 and got_item["words"] == "Explicitly placed in B" and got_item["inert"] is True
+        assert (await http_get(port, "/api/item/ruling-1?drive=ask-30", {"X-CCU-Token": channel.token}))[0] == 404
+    finally:
+        await channel.close()
+        for d in drives.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        reopened.db.close()
 

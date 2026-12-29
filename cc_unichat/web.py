@@ -291,6 +291,8 @@ def item_row(
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
         return {"kind": "run"} | run_row(state, s, lane_names(state), pages.produced(state))
+    if isinstance(s, Ruling):
+        return citation(state, s)
     row = decision_row(state, s, at, pages.posts_by(state), isolated=isolated) if isinstance(s, Decision) else None
     return {"kind": "decision", "seq": state.seq} | row | alias if row is not None else None
 
@@ -776,7 +778,9 @@ def _resolve_replaced(ro: Log, sid: str) -> str:
     if isinstance(ro.by_ids((did,)).get(did), Decision) or not (n := did[4:]).isdigit():
         return sid
     events = ro.events([int(n)])
-    if not events or events[0].kind != "decide" or not isinstance(target := events[0].data.get("replaces"), str):
+    if not events or events[0].kind != "decide":
+        return sid
+    if not isinstance(target := events[0].data.get("correct") or events[0].data.get("replaces"), str):
         return sid
     resolved = f"{prefix}{target}"
     got = ro.by_ids((target, resolved))
@@ -794,6 +798,8 @@ def _load_item(ro: Log, seq_n: int, req_id: str, at: float, *, isolated: bool = 
         return item_row(ro.state(subs, seq_n), req_id, at, ro, **kw)
     subs.update(ro.by_ids((sid,)))
     if (s := subs.get(sid)) is None:
+        if (cited := ro.archived_citations((sid,)).get(sid)) is not None and isinstance(cited[1], Ruling | Record):
+            return citation(State(), cited[1]) | {"archived": True, "archive": cited[0], "inert": True}
         return None
     if isinstance(s, pages.Page):
         subs.update(ro.by_kind("Lane"))
@@ -994,17 +1000,42 @@ def _collect_targets(payload: Any) -> list[str]:
     return list(found)
 
 
-def _board_href(target: str, state: State, posts: Mapping[str, Sequence[Post]]) -> str | None:
+def _board_href(
+    target: str,
+    state: State,
+    posts: Mapping[str, Sequence[Post]],
+    *,
+    archived: Mapping[str, tuple[str, Subject]] | None = None,
+    drive_id: str | None = None,
+) -> str | None:
     if target.startswith("https://"):
         return target
     pid = target if target.startswith("page-") else f"page-{target}"
     if PAGE_REF_RE.fullmatch(pid) and isinstance(p := state.subjects.get(pid), pages.Page) and not pages.withdrawn(state, p, posts):
         return f"/api/pages/{pid}"
+    if archived and drive_id and (found := archived.get(target)) is not None and isinstance(found[1], Ruling | Record):
+        return f"/api/drives/{quote(drive_id, safe='')}/citations/{quote(target, safe='')}"
     return None
 
 
-def _scoped_links(state: State, posts: Mapping[str, Sequence[Post]], payload: Any) -> dict[str, str | None]:
-    return {t: _board_href(t, state, posts) for t in _collect_targets(payload)}
+def _scoped_links(
+    state: State,
+    posts: Mapping[str, Sequence[Post]],
+    payload: Any,
+    *,
+    archived: Mapping[str, tuple[str, Subject]] | None = None,
+    drive_id: str | None = None,
+) -> dict[str, str | None]:
+    return {t: _board_href(t, state, posts, archived=archived, drive_id=drive_id) for t in _collect_targets(payload)}
+
+
+def _load_archived_refs(ro: Log, subs: Mapping[str, Subject], payload: Any) -> dict[str, tuple[str, Subject]]:
+    missing = [
+        t
+        for t in _collect_targets(payload)
+        if not t.startswith("https://") and t not in subs and (t if t.startswith("page-") else f"page-{t}") not in subs
+    ]
+    return ro.archived_citations(missing) if missing else {}
 
 
 def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
@@ -1026,7 +1057,14 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
         _load_post_replies(ro, subs)
 
 
-def _page_content_bytes(state: State, pg: pages.Page, posts: Mapping[str, Sequence[Post]]) -> tuple[bytes, str] | None:
+def _page_content_bytes(
+    state: State,
+    pg: pages.Page,
+    posts: Mapping[str, Sequence[Post]],
+    *,
+    archived: Mapping[str, tuple[str, Subject]] | None = None,
+    drive_id: str | None = None,
+) -> tuple[bytes, str] | None:
     head = pg.head or {}
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
@@ -1034,12 +1072,21 @@ def _page_content_bytes(state: State, pg: pages.Page, posts: Mapping[str, Sequen
     page_blks = list(pg.blocks)
     if not (page_blks or story or glance):
         return None
-    payload = {"page_blocks": page_blks, "story": story, "glance": glance, "links": _scoped_links(state, posts, [page_blks, story, glance])}
+    links = _scoped_links(state, posts, [page_blks, story, glance], archived=archived, drive_id=drive_id)
+    payload = {"page_blocks": page_blks, "story": story, "glance": glance, "links": links}
     raw = SECRET.sub(r"\1…", json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[str, Sequence[Post]], held: Mapping[str, set[str]]) -> dict[str, Any]:
+def _decision_detail(
+    drive_id: str,
+    state: State,
+    d: Decision,
+    posts: Mapping[str, Sequence[Post]],
+    held: Mapping[str, set[str]],
+    *,
+    archived: Mapping[str, tuple[str, Subject]] | None = None,
+) -> dict[str, Any]:
     cell = lambda v: v.strip() if isinstance(v, str) else str(v) if isinstance(v, int | float) and not isinstance(v, bool) else ""
     norm = lambda s: " ".join(s.strip().strip("`*_").split()).casefold()
     texts, tables, opt_items, card_blks, rec, reason, seen_opts = [], [], [], [], None, None, False
@@ -1074,7 +1121,7 @@ def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[st
     labels, by_id = {o["label"] for o in options}, {o["id"]: o["label"] for o in options}
     rec_label = rec if isinstance(rec, str) and rec in labels else by_id.get(rec) if isinstance(rec, str) else None
     pg = p if isinstance(p := state.subjects.get(f"page-{d.id}"), pages.Page) and not pages.withdrawn(state, p, posts) else None
-    split = _page_content_bytes(state, pg, posts) if pg else None
+    split = _page_content_bytes(state, pg, posts, archived=archived, drive_id=drive_id) if pg else None
     page_content_url = f"/api/drives/{quote(drive_id, safe='')}/pages/{quote(pg.id, safe='')}/{split[1]}" if pg and split else None
     since = int(min(p.at for p in ps)) if (ps := posts.get(d.id)) else None
     bkinds = (
@@ -1100,7 +1147,7 @@ def _decision_detail(drive_id: str, state: State, d: Decision, posts: Mapping[st
         "page_url": f"/api/pages/{pg.id}" if pg and split else None,
         "page_content_url": page_content_url,
         "card_blocks": card_blks,
-        "links": _scoped_links(state, posts, card_blks),
+        "links": _scoped_links(state, posts, card_blks, archived=archived, drive_id=drive_id),
     }
 
 
@@ -1135,10 +1182,18 @@ def _approval_eligible(state: State, ch: Change, app: Approval, *, writable: boo
     )
 
 
-def drive_detail(drive_id: str, state: State, at: float, hist: Mapping[str, Any], *, inert: bool = False) -> dict[str, Any]:
+def drive_detail(
+    drive_id: str,
+    state: State,
+    at: float,
+    hist: Mapping[str, Any],
+    *,
+    inert: bool = False,
+    archived: Mapping[str, tuple[str, Subject]] | None = None,
+) -> dict[str, Any]:
     name, posts, decs, apps, running_runs, open_tasks, st, active = _drive_core(drive_id, state, inert=inert)
     held, writable = holders(state), not inert and not any(ln.paused is not None for ln in state.of(Lane))
-    decisions = [_decision_detail(drive_id, state, d, posts, held) for d in decs]
+    decisions = [_decision_detail(drive_id, state, d, posts, held, archived=archived) for d in decs]
     approvals = [
         {
             "id": c.id,
@@ -1237,11 +1292,12 @@ def _load_drive_detail(ro: Log, drive_id: str, at: float, *, inert: bool = False
                 _load_post_replies(ro, subs)
         ref_payload = [*(d.doc for d in open_decs), *((p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page))]
         _load_ref_pages(ro, subs, ref_payload)
+        archived = _load_archived_refs(ro, subs, ref_payload)
         hist = _load_page(ro, seq_n, drive=drive_id, multi=True)
-        return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert)
+        return drive_detail(drive_id, ro.state(subs, seq_n), at, hist, inert=inert, archived=archived)
 
 
-def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
+def _load_page_content(ro: Log, drive_id: str, page_id: str) -> tuple[bytes, str] | None:
     with ro.snapshot() as seq_n:
         subs = ro.by_ids((page_id,))
         pg = subs.get(page_id)
@@ -1253,9 +1309,10 @@ def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
         subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
         _load_post_replies(ro, subs)
         _load_ref_pages(ro, subs, [pg.blocks, pg.head])
+        archived = _load_archived_refs(ro, subs, [pg.blocks, pg.head])
         st = ro.state(subs, seq_n)
         posts = pages.posts_by(st)
-        return None if pages.withdrawn(st, pg, posts) else _page_content_bytes(st, pg, posts)
+        return None if pages.withdrawn(st, pg, posts) else _page_content_bytes(st, pg, posts, archived=archived, drive_id=drive_id)
 
 
 def _load_lane_approval(
@@ -1287,6 +1344,17 @@ def _load_lane_approval(
             "approval": approval_id,
             "actions": ["approve"] if _approval_eligible(st, ch, app, writable=writable) else [],
         }
+
+
+def _render_citation_html(target: str, arch: str, sub: Ruling | Record) -> bytes:
+    esc = lambda v: html.escape(str(v), quote=True)
+    row = citation(State(), sub)
+    head = row.get("title") or row.get("scope") or target
+    body = row.get("words") or row.get("text") or ""
+    meta_bits = [f"archived ({arch}, inert)", *(f"{k}: {row[k]}" for k in ("scope", "source") if row.get(k))]
+    parts = [f"<h1>{esc(head)}</h1>", f"<p>{esc(' · '.join(meta_bits))}</p>", *(f"<p>{esc(body)}</p>" for _ in (0,) if body)]
+    doc = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{esc(target)}</title></head><body><main>{"".join(parts)}</main></body></html>'
+    return SECRET.sub(r"\1…", doc).encode("utf-8")
 
 
 def _render_page_html(pg: pages.Page) -> bytes:
@@ -1436,9 +1504,13 @@ def _load_project(
         subs.update(ro.by_field("run", run_ids, ("Record", "Change")))
     docs = [d.doc for d in decs] + [p.doc for p in subs.values() if isinstance(p, Post) and p.about in asked]
     p_refs = [(p.blocks, p.head) for p in subs.values() if isinstance(p, pages.Page)]
-    targets = {t for doc in (*docs, *p_refs) for t, _ in REF.findall(json.dumps(doc))}
+    doc_targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
+    targets = doc_targets | {t for doc in p_refs for t, _ in REF.findall(json.dumps(doc))}
+    archived_cites: dict[str, tuple[str, Subject]] = {}
     if targets:
         subs.update(ro.by_ids(targets))
+        if missing := [t for t in targets if t not in subs]:
+            archived_cites = ro.archived_citations(missing)
         extra_refs = [t.removeprefix("ruling-") for t in targets if isinstance(subs.get(t), Ruling)]
         extra_refs += [f"ruling-{t}" for t in targets if isinstance(subs.get(t), Record)]
         if extra_refs:
@@ -1446,6 +1518,11 @@ def _load_project(
     _load_lane_names(ro, subs, (s.id for s in subs.values() if isinstance(s, Lane)))
     _walk_refs(ro, subs)
     view = project(ro.state(subs, seq_n), at, drive, about, **({"isolated": True} if isolated else {}))
+    for tid, (arch, sub) in archived_cites.items():
+        if tid not in view["citations"] and isinstance(sub, Ruling | Record):
+            view["citations"][tid] = citation(State(), sub) | {"archived": True, "archive": arch, "inert": True}
+            if tid in doc_targets:
+                view["links"][tid] = f"#/item/{tid}"
     view["repos"] = ro.change_repos()
     return view
 
@@ -1882,6 +1959,20 @@ class Web:
                 return no_store(404, {"error": "not_found"})
             body = SECRET.sub(r"\1…", json.dumps(found, default=sorted)).encode()
             return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
+        if len(parts) == 3 and parts[1] == "citations":
+            drive_id, target = unquote(parts[0]), unquote(parts[2])
+            if any(not v or "/" in v or "\x00" in v for v in (drive_id, target)):
+                return no_store(404, {"error": "not_found"})
+            dm, err = self._dm(drive_id, read_only=True)
+            if err:
+                return err
+            if dm is not None and not dm.ready:
+                return no_store(503, {"error": STARTING})
+            with self._reader(drive_id) as ro:
+                found = ro.archived_citations((target,)).get(target)
+            if found is None or not isinstance(found[1], Ruling | Record):
+                return no_store(404, {"error": "not_found"})
+            return response(200, _render_citation_html(target, found[0], found[1]), "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
         if len(parts) == 4 and parts[1] == "pages":
             drive_id, page_id, sha = unquote(parts[0]), unquote(parts[2]), parts[3]
             if any(not v or "/" in v or "\x00" in v for v in (drive_id, page_id)) or not SHA256_RE.fullmatch(sha):
@@ -1892,7 +1983,7 @@ class Web:
             if dm is not None and not dm.ready:
                 return no_store(503, {"error": STARTING})
             with self._reader(drive_id) as ro:
-                loaded = _load_page_content(ro, page_id)
+                loaded = _load_page_content(ro, drive_id, page_id)
             if loaded is None or loaded[1] != sha:
                 return no_store(404, {"error": "not_found"})
             return response(200, loaded[0], "application/json", accept, cache="private, max-age=31536000, immutable", headers=NOSNIFF)
