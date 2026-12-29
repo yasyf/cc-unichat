@@ -52,9 +52,9 @@ def config_data(raw: Mapping[str, Any] | None = None, *, scoped: bool = False) -
     rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
     cfg = config.merged(DEFAULT, mb) if isinstance(mb := config.machine().get("budget"), Mapping) else dict(DEFAULT)
     if isinstance(rb := (raw or {}).get("budget"), Mapping):
-        cfg = config.merged(cfg, rb)
+        cfg = cfg | rb
     if rc:
-        cfg["repo_caps"] = config.merged(cur, rc) if isinstance(cur := cfg.get("repo_caps"), Mapping) else rc
+        cfg["repo_caps"] = rc
     return cfg | {"scoped": True} if scoped else cfg
 
 

@@ -4362,7 +4362,7 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         new_ask = json.loads(r_start.output)["ask"]
         await wait_for(lambda: sum(1 for d, _ in follows if d == "lane-new") == 5)
         assert len([rid for d, rid in starts if d == "lane-new"]) == 5
-        assert len([r for r in dr1.daemons["lane-new"].state.live(Run) if r.held is not None]) == 2
+        assert len(hosts.queued(dr1.daemons["lane-new"].state)) == 2
 
         sp_new = await _unix_rpc(sock, {"drive": "lane-new", "kind": "spend", "subject": ""})
         sc_new = await _unix_rpc(sock, {"drive": "lane-new", "kind": "spend", "subject": new_ask})
@@ -4395,12 +4395,12 @@ async def test_scoped_serve_new_drive_configured_limits_budget_shared_slots_and_
         assert [e for e in dr2.store.events(ask_a) if e.kind == "budget.configured"] == []
         assert dr2.daemons[ask_a].state[BUDGET].caps == 2 and dr2.daemons[ask_a].state[BUDGET].drive == 22.0
         assert len([rid for d, rid in starts if d == "lane-new"]) == 5
-        assert len([r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None]) == 2
+        assert len(hosts.queued(dr2.daemons["lane-new"].state)) == 2
 
         active_new = sorted(r.id for r in dr2.daemons["lane-new"].state.live(Run) if r.held is None)
         dr2.daemons["lane-new"].submit("run.ended", active_new[0], {"outcome": "ok", "dollars": 5.0})
         await wait_for(lambda: sum(1 for d, _ in starts if d == "lane-new") == 6)
-        assert len([r for r in dr2.daemons["lane-new"].state.live(Run) if r.held is not None]) == 1
+        assert len(hosts.queued(dr2.daemons["lane-new"].state)) == 1
 
         dr2.daemons["lane-new"].submit("run.ended", active_new[1], {"outcome": "ok", "dollars": 13.0})
         await asyncio.sleep(0.05)
