@@ -4,11 +4,7 @@ on:
   push:
     paths:
       - "dashboard/**"
-      - "cc_unichat/dashboard/**"
-      - "cc_unichat/web.py"
-      - "cc_unichat/log.py"
-      - "cc_unichat/reduce.py"
-      - "cc_unichat/picture.py"
+      - "cc_unichat/**"
       - "scripts/check_dashboard.py"
       - ".github/workflows/dashboard.yml"
 

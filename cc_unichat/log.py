@@ -529,16 +529,14 @@ class Log:
     def spend_finished(self, start: float, end: float) -> Decimal:
         on, d = self._on
         q = (
-            f"select data from subjects where {on}kind = 'Run' and json_valid(data) "
+            f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) "
             "and json_extract(data, '$.finished') is not null "
             "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.finished') < ? "
-            "and json_extract(data, '$.wait') is null and json_extract(data, '$.held') is null"
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.held') is null "
+            "and json_extract(data, '$.dollars') > 0"
         )
         rows = _indexed(self.db, "subjects_run_finished", q, (*d, start, end))
-        return sum(
-            (_dec(float(v)) for (raw,) in rows if isinstance(v := json.loads(raw).get("dollars"), int | float) and not isinstance(v, bool) and v > 0),
-            Decimal("0"),
-        )
+        return sum((_dec(float(v)) for (v,) in rows if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0"))
 
     def drive_progress(self) -> dict[str, int] | None:
         on, d = self._on

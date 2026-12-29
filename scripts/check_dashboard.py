@@ -5524,8 +5524,6 @@ class _ScopedLiveHarness:
                 if w.transport is not None:
                     w.transport.abort()
                 dropped[0] += 1
-            for woke in list(self.channel.streams):
-                woke.set()
             done.set()
         self.channel._loop.call_soon_threadsafe(_abort)
         assert done.wait(5.0), "timed out aborting SSE streams"

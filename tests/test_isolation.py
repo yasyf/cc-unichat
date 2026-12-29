@@ -5054,7 +5054,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
         det_a = json.loads(body_a)
         assert det_a["spend"] == {"usd": 2.0, "window": "today America/New_York", "zone": "America/New_York"}
         assert det_a["spend"]["usd"] == spend.summary(da.state, day3_noon)["dollars"]
-        assert not any("$.dollars" in q for q in sql_log), sql_log
+        assert not any("$.dollars" in q and "$.finished" not in q for q in sql_log), sql_log
         assert not any("kind in ('run')" in q.lower() or "kind = 'run' order by" in q.lower() for q in sql_log), sql_log
 
         sql_log.clear()
@@ -5066,6 +5066,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
             "zone": "America/New_York",
             "all_time_usd": 12.25,
         }
+        assert any("$.dollars" in q and "$.finished" not in q for q in sql_log), sql_log
         assert not any("from events" in q.lower() for q in sql_log), sql_log
 
         code_b, _, body_b = await http_get_full(port, "/api/drives/drive-b")
@@ -5084,7 +5085,7 @@ async def test_drive_detail_and_on_demand_spend_without_persistence_or_history_s
         code_next, _, body_next = await http_get_full(port, "/api/drives/drive-a")
         assert code_next == 200
         assert json.loads(body_next)["spend"] == {"usd": 0.0, "window": "today America/New_York", "zone": "America/New_York"}
-        assert not any("$.dollars" in q for q in sql_log), sql_log
+        assert not any("$.dollars" in q and "$.finished" not in q for q in sql_log), sql_log
         code_next_s, _, body_next_s = await http_get_full(port, "/api/drives/drive-a/spend")
         assert code_next_s == 200
         assert json.loads(body_next_s) == {
