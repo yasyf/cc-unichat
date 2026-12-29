@@ -6301,7 +6301,17 @@ def _run_scoped_undo_and_shortcuts_proof(browser, screenshots_dir: Path | None) 
                         "acme/synth",
                         {"guid": f"g-ext-merge-{label}", "event": "pull_request", "action": "closed", "state": "merged", "numbers": [7], "head": h1, "base": "main", "branch": "feat/shadow"},
                     )
-                    page.locator(".approval-undo-btn").wait_for(state="hidden", timeout=10000)
+                    assert h.subject_of("acme/synth#7").status == "merged" and not h.subject_of("acme/synth#7").open
+                    try:
+                        page.locator(".approval-undo-btn").wait_for(state="hidden", timeout=10000)
+                    except Exception as exc:
+                        det_dbg = json.loads(ctx.request.get(f"{h.origin}/api/drives/drive-1", headers={"X-CCU-Defer": "history"}).text())
+                        raise AssertionError(
+                            f"approval-undo-btn stayed visible on {label}: "
+                            f"streams={len(h.channel.streams)} notify={len(h.channel.notify_streams)} "
+                            f"seq={h.da.state.seq} delivery={det_dbg.get('approval_delivery')} "
+                            f"errors={errors}"
+                        ) from exc
                     ext_res = ctx.request.post(
                         f"{h.origin}/act",
                         headers={"X-CCU-Token": tok, "Origin": h.origin, "Content-Type": "application/json"},
