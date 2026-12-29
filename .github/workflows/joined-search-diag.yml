@@ -14,21 +14,7 @@ env:
   JOINED_SHA: 0ed4f8d6499cb3ff999e0e399927504d825a6113
 
 jobs:
-  regression-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install uv
-        uses: astral-sh/setup-uv@v8.2.0
-        with:
-          python-version: "3.14"
-      - name: Sync (dev)
-        run: uv sync --extra dev
-      - name: Run targeted regression tests for delivery accept, gc.freeze, and WAL checkpointer
-        run: uv run pytest -vv tests/test_perf.py tests/test_cli.py -k "delivery_accept or freezes_startup_heap or wal_checkpointer"
-
-  verify-traced-controlled:
+  verify-traced-180s:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -628,8 +614,6 @@ jobs:
               sys.exit("REQUIRED CANDIDATE ARM FAILED: " + " | ".join(failed_required))
           PY
           python3 "$RUNNER_TEMP/diag_verify.py" "$RUNNER_TEMP" "$BASE_FIXTURE_SHA" \
-            "joined-60s-traced|$JOINED_SHA|env-joined|60|30|0|1" \
-            "cand-60s-traced|$(git rev-parse HEAD)|env-cand|60|30|1|1" \
             "cand-180s-traced|$(git rev-parse HEAD)|env-cand|180|30|1|1"
 
   verify-uninstrumented-180s:

@@ -54,8 +54,13 @@ WAL_CHECKPOINT_INTERVAL = 0.5
 
 class _WalCheckpointer:
     def __init__(self, path: Path, interval: float = WAL_CHECKPOINT_INTERVAL) -> None:
-        self._path, self._interval, self._stop = path, interval, threading.Event()
+        self._path, self._interval = path, interval
+        self._stop, self._ready = threading.Event(), threading.Event()
+        self._error: BaseException | None = None
         self._thread = threading.Thread(target=self._run, name="ccu-wal-checkpoint", daemon=True)
+
+    def _open(self) -> sqlite3.Connection:
+        return sqlite3.connect(self._path, isolation_level=None, timeout=0.0)
 
     def _step(self, db: sqlite3.Connection, wal: Path) -> tuple[int, int, int] | None:
         if not (wal.exists() and wal.stat().st_size > 0):
@@ -65,13 +70,37 @@ class _WalCheckpointer:
 
     def _run(self) -> None:
         wal = Path(f"{self._path}-wal")
-        with suppress(sqlite3.Error), closing(sqlite3.connect(self._path, isolation_level=None, timeout=0.0)) as db:
+        db: sqlite3.Connection | None = None
+        try:
+            db = self._open()
+        except BaseException as err:
+            self._error = err
+            self._ready.set()
+            return
+        self._ready.set()
+        try:
             while not self._stop.wait(self._interval):
-                with suppress(OSError, sqlite3.Error):
+                try:
+                    if db is None:
+                        db = self._open()
                     self._step(db, wal)
+                except (OSError, sqlite3.Error) as err:
+                    click.echo(f"wal checkpoint failed: {err}", err=True)
+                    if db is not None:
+                        with suppress(sqlite3.Error):
+                            db.close()
+                        db = None
+        finally:
+            if db is not None:
+                with suppress(sqlite3.Error):
+                    db.close()
 
     def start(self) -> None:
         self._thread.start()
+        self._ready.wait()
+        if self._error is not None:
+            self._thread.join()
+            raise self._error
 
     async def close(self) -> None:
         self._stop.set()
@@ -339,10 +368,10 @@ async def serve() -> None:
                 )
             click.echo(f"dashboard: {' '.join(await dashboard.listen(home=HOME))}")
             running.started()
-            store.db.execute("pragma wal_autocheckpoint = 0")
-            gc.freeze()
             checkpointer = _WalCheckpointer(store.path)
             checkpointer.start()
+            store.db.execute("pragma wal_autocheckpoint = 0")
+            gc.freeze()
             async with await running.listen(HOME / "ccu.sock") as server:
                 async with await webhook.listen(running, key):
                     if reconciler is not None:
@@ -352,19 +381,23 @@ async def serve() -> None:
                     task.add_done_callback(running.tasks.discard)
                     await server.serve_forever()
         finally:
-            tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for d in running.daemons.values():
-                if d.timer is not None:
-                    d.timer.cancel()
-            await dashboard.close()
-            await WATCHER.close()
-            if checkpointer is not None:
-                await checkpointer.close()
-            store.db.close()
-            gc.unfreeze()
+            try:
+                tasks = [*(t for d in running.daemons.values() for t in d.running), *running.tasks]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for d in running.daemons.values():
+                    if d.timer is not None:
+                        d.timer.cancel()
+                await dashboard.close()
+                await WATCHER.close()
+            finally:
+                try:
+                    if checkpointer is not None:
+                        await checkpointer.close()
+                finally:
+                    store.db.close()
+                    gc.unfreeze()
 
 
 @main.command()
