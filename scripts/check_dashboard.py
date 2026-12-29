@@ -2303,7 +2303,9 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         page.locator("#status-banner[data-kind='saved']").wait_for(state="visible", timeout=5000)
         page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
         assert store.calls[-1]["id"] == "n-logs" and store.calls[-1]["option_id"] == "opt-bucket"
-        page.locator(".waiting-item[data-decision-id='n-card']").click()
+        n_card = page.locator(".waiting-item[data-decision-id='n-card']")
+        n_card.scroll_into_view_if_needed()
+        n_card.click()
         page.locator(".decision-title", has_text="Rename the synthetic nightly job?").wait_for(timeout=5000)
         assert page.locator(".decision-blocks").count() == 0
         assert page.locator(".decision-lead a[href='https://docs.example/jobs']").inner_text() == "job list"
@@ -3039,7 +3041,9 @@ def _run_qualifiers_flow(browser, origin: str, store: SyntheticStore, shot_dir: 
         if shot_dir:
             page.screenshot(path=str(shot_dir / f"{label}-06c2-first-retained-receipt.png"), full_page=False)
 
-        page.locator(".waiting-item[data-decision-id='q-card-intro']").click()
+        q_next = page.locator(".waiting-item[data-decision-id='q-card-intro']")
+        q_next.scroll_into_view_if_needed()
+        q_next.click()
         page.locator(".decision-title", has_text="Pick synthetic archive storage class").wait_for(timeout=5000)
         page.wait_for_function(
             "() => document.querySelector('.decision-trial iframe.pb-custom-frame')?.dataset.kitState === 'ready'",

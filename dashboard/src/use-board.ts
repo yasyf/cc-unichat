@@ -487,8 +487,8 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
             notice: { kind: "saved", text: `Saved privately for “${question}” — “${serverLabel}” (receipt #${d.receipt})`, receipt: d.receipt, option_id: payload.option_id, label: serverLabel },
           });
           await refreshCurrentDrive(payload.drive, { preserveNotice: true, keepDecisionId: payload.id });
+          if (rt.mounted && s.selectedDriveId === payload.drive && getRetained()?.id === payload.id) s.scrollReceiptSeq += 1;
           finishSubmit(flight);
-          if (rt.mounted && s.selectedDriveId === payload.drive && getRetained()?.id === payload.id) patch({ scrollReceiptSeq: s.scrollReceiptSeq + 1 });
           return;
         }
         patch({ pendingRetry: { payload, label }, notice: { kind: "error", text: `Private save acknowledgement was missing or mismatched for “${label}”. Retry uses the same request ID.` } });
