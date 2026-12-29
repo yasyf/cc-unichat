@@ -8321,6 +8321,85 @@ async def test_failed_resume_destroys_box_and_failed_post_resume_start_parks_it(
     assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
 
 
+async def test_transient_resume_failure_preserves_box_records_diagnostic_and_bounds_retries(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wrap_cc_remote(
+        fakes,
+        'if args[:1] == ["resume"] and (err := os.environ.get("FAKE_RESUME_ERR")):\n'
+        '    sys.stderr.write(err + "\\n")\n'
+        "    sys.exit(1)\n",
+    )
+    story = routed()
+    (d1 := tmp_path / "s1").mkdir()
+    h1 = {"type": "ccu.start", "host": "bx_1", "workspace": "w-1", "step": "ccu-3-0", "driver": pi.DRIVER}
+    s1 = spool(d1, h1, b"")
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="bx_1", workspace="w-1", stream=str(s1), driver=pi.DRIVER)
+    story.at += 10.0
+    story("run.ended", r1, outcome="ok", session="pi-sess-1", head="a" * 40)
+    story("host.released", f"release-{r1}", host="bx_1", workspace="w-1", kept=True)
+    story.at += reduce.WARM_BOX + 10.0
+    story("task", "ask-1", brief="follow up", role="implement", repo="o/r", after=[t1])
+    t2, r2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    start2 = Effect("run.start", {"run": r2, "role": "implement", "about": t2, "lane": "lane-a"})
+
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RESUME_ERR", f"503 upstream timeout Bearer secret-tok token=abc {Path.home()}/x")
+    tok = run.EMIT.set(lambda kind, subject, data: story(kind, subject, **data))
+    try:
+        k1, _, out1 = await run.start("15.0", start2, story.state)
+        assert (k1, out1["outcome"]) == ("run.ended", "unstarted")
+        assert "503 upstream timeout" in out1["result"] and "[redacted]" in out1["result"]
+        assert "secret-tok" not in out1["result"] and "token=abc" not in out1["result"]
+        assert str(Path.home()) not in out1["result"] and "~/x" in out1["result"]
+        assert story.state[r1].released is False
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "resume w-1 --config c.yaml",
+            "status --config c.yaml",
+            "suspend w-1 --config c.yaml",
+        ]
+
+        eff1 = story(k1, r2, **out1)
+        [retry_start] = [e for e in eff1 if e.kind == "run.start" and e.data["about"] == t2]
+        assert not any(e.kind == "host.release" for e in eff1)
+
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.delenv("FAKE_RESUME_ERR")
+        want = {"host": "bx_1", "workspace": "w-1", "step": None, "session": "pi-sess-1", "resumed": True}
+        assert await run.kept(story.state, t2, resume_pi=True) == want
+
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.setenv("FAKE_RESUME_ERR", "503 upstream timeout")
+        monkeypatch.setenv("FAKE_SUSPEND_FAIL", "1")
+        k2, _, out2 = await run.start("16.0", retry_start, story.state)
+        assert (k2, out2["outcome"], out2.get("workspace")) == ("run.ended", "unstarted", "w-1")
+        calls2 = (fakes / "cc-remote").read_text().splitlines()
+        assert not any(c.startswith(("destroy ", "pool claim ")) for c in calls2)
+        eff2 = story(k2, retry_start.data["run"], **out2)
+        assert not any(e.kind == "run.start" and e.data["about"] == t2 for e in eff2)
+        assert not story.state[t2].open and story.state[t2].outcome == "unstarted"
+        [rel] = [e for e in eff2 if e.kind == "host.release"]
+        assert rel.data["release"] == f"release-{r1}"
+        monkeypatch.delenv("FAKE_SUSPEND_FAIL")
+        rk, rs, rd = await run.release("16.1", rel, story.state)
+        assert (rk, rs, rd) == ("host.released", f"release-{r1}", {"host": "bx_1", "workspace": "w-1", "kept": True})
+        story(rk, rs, **rd)
+        assert story.state[r1].released is False
+
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.setenv("FAKE_RECORDED", "[]")
+        assert await run.kept(story.state, t2, resume_pi=True) is None
+        assert story.state[r1].released is True
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "resume w-1 --config c.yaml",
+            "status --config c.yaml",
+        ]
+    finally:
+        run.EMIT.reset(tok)
+
+
 async def test_shared_step_watcher_multiplexes_concurrent_remote_runs_retires_when_idle_and_recovers_after_crash(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

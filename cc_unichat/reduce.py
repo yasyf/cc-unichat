@@ -913,7 +913,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             if (keep_ws := kept and not ls) or (run.stream is None and holds(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
             drain = not (retry or yielded or holding)
-            state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, drain)
+            park = replace(run, workspace=ws) if drain and not run.workspace and (ws := data.get("workspace")) else run
+            state, released = (state, []) if keep_ws else release_runs(state, event, park, fence, drain)
             return state, [*effects, *more, *released]
 
 

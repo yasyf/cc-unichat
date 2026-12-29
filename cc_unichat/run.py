@@ -793,6 +793,18 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
+MISSING_BOX = ("not found", "no workspace", "no such", "does not exist", "expired", "destroyed")
+REDACT = re.compile(
+    r"(?i)(?:\b(?:bearer|basic)\s+|\b(?:api[_-]?key|token|secret|password)\s*[=:]\s*|\b(?:sk|gh[psou])[-_])\S+"
+)
+
+
+class ResumeError(RuntimeError):
+    def __init__(self, msg: str, workspace: str | None = None) -> None:
+        super().__init__(msg)
+        self.workspace = workspace
+
+
 def quota_hold(text: str) -> dict[str, Any]:
     m = re.search(r"\bfreesAt\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", text)
     if "start_window_exhausted" not in text or not m:
@@ -1371,6 +1383,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("kept") or head.get("workspace") in ws else "unstarted"
         held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
+        if isinstance(error, ResumeError) and error.workspace:
+            held["workspace"] = error.workspace
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= ({"driver": pi.DRIVER} if is_pi else {}) | ({"session": resume} if is_pi and resume else {})
@@ -1843,12 +1857,27 @@ async def kept(state: State, about: str, *, resume_pi: bool = False) -> dict[str
         return None
     try:
         await output(*remote("resume", prior.workspace))
-    except RuntimeError:
-        try:
-            await output(*remote("destroy", prior.workspace))
-        except RuntimeError:
-            if any(w.get("name") == prior.workspace for w in await box_workspaces()):
-                return None
+    except RuntimeError as err:
+        msg = REDACT.sub("[redacted]", " ".join(str(err).split()).replace(str(Path.home()), "~"))[:240]
+        if any(s in msg.lower() for s in MISSING_BOX):
+            try:
+                await output(*remote("destroy", prior.workspace))
+            except RuntimeError:
+                if any(w.get("name") == prior.workspace for w in await box_workspaces()):
+                    return None
+        else:
+            try:
+                gone = not any(w.get("name") == prior.workspace for w in await box_workspaces())
+            except RuntimeError:
+                gone = False
+            if not gone:
+                park_ws = None
+                if not quota_hold(msg):
+                    try:
+                        await output(*remote("suspend", prior.workspace))
+                    except RuntimeError:
+                        park_ws = prior.workspace
+                raise ResumeError(f"resume failed: {msg}", park_ws) from None
         if emit := EMIT.get():
             emit("host.released", f"release-{prior.id}", {"host": prior.host, "workspace": prior.workspace})
         return None
