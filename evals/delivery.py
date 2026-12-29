@@ -76,7 +76,15 @@ STUB_SLACK = (
     'printf \'%s cc-slack %s\\n\' "$EPOCHREALTIME" "$*" >> "$DELIVERY_RECEIVER_LOG"\n'
     'echo \'{"permalink": "https://slack.example/archives/C0/p1000000", "blocks": [], "channel": "C0"}\'\n'
 )
-INERT_STUBS = ("claude", "codex", "pi", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux", "cci")
+STUB_CCI = (
+    "#!/bin/bash\n"
+    'if [ "$1" = "post" ]; then\n'
+    '  printf \'%s cci %s\\n\' "$EPOCHREALTIME" "$*" >> "$DELIVERY_RECEIVER_LOG"\n'
+    "  exit 0\n"
+    "fi\n"
+    "exit 1\n"
+)
+INERT_STUBS = ("claude", "codex", "pi", "bun", "tailscale", "cc-remote", "cursor-agent", "tmux")
 CARRY_SCRIPT = (
     "import json, sys\n"
     "from pathlib import Path\n"
@@ -195,8 +203,8 @@ def prepare_db(ccu: Path, fix: Path, db_path: Path, root: Path, env: Mapping[str
     legacy_path = root / "legacy.db"
     shutil.copy(fix, legacy_path)
     res = subprocess.run(
-        [ccu_python(ccu), "-c", CARRY_SCRIPT, str(legacy_path), str(db_path), DRIVE],
-        env=env, capture_output=True, text=True, timeout=300,
+        [ccu_python(ccu), "-P", "-c", CARRY_SCRIPT, str(legacy_path), str(db_path), DRIVE],
+        cwd=root, env=env, capture_output=True, text=True, timeout=300,
     )
     if res.returncode == 3:
         legacy_path.replace(db_path)
@@ -451,7 +459,10 @@ def measure(
     with tempfile.TemporaryDirectory(prefix="ccu-delivery-eval-") as tmp:
         root = Path(tmp)
         (stubs := root / "stubs").mkdir()
-        stubs_spec = [("gh", STUB_GH), ("cc-slack", STUB_SLACK), *((n, "#!/bin/sh\nexit 1\n") for n in INERT_STUBS)]
+        stubs_spec = [
+            ("gh", STUB_GH), ("cc-slack", STUB_SLACK), ("cci", STUB_CCI),
+            *((n, "#!/bin/sh\nexit 1\n") for n in INERT_STUBS),
+        ]
         for name, body in stubs_spec:
             (stub := stubs / name).write_text(body)
             stub.chmod(0o755)
