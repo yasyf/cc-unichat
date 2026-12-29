@@ -8,7 +8,9 @@ import { DecisionPanel, LinkedPageView, renderCustomTrial, WaitingList } from ".
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
-import { useBoard } from "./use-board";
+import { startBoardBoot, useBoard } from "./use-board";
+
+const APP_START_MS = typeof performance !== "undefined" ? performance.now() : 0;
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -162,5 +164,21 @@ export function DashboardApp() {
 
 if (typeof document !== "undefined") {
   const mountNode = document.getElementById("root");
-  if (mountNode) createRoot(mountNode).render(<DashboardApp />);
+  if (mountNode) {
+    const boot = startBoardBoot();
+    if (typeof window !== "undefined") window.__ccuPerf = { bootMs: boot?.t0 ?? null, appStartMs: APP_START_MS, mountEndMs: 0 };
+    const mount = () => {
+      const root = createRoot(mountNode);
+      flushSync(() => { root.render(<DashboardApp />); });
+      if (typeof window !== "undefined" && window.__ccuPerf) window.__ccuPerf.mountEndMs = performance.now();
+    };
+    if (boot) {
+      let done = false;
+      const go = () => { if (!done) { done = true; mount(); } };
+      const timer = setTimeout(go, 120);
+      void boot.readyP.finally(() => { clearTimeout(timer); go(); });
+    } else {
+      mount();
+    }
+  }
 }

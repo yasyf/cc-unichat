@@ -222,7 +222,7 @@ def response(
     if accept is not None and body and (kind.startswith(("text/", "application/json")) or kind == "application/wasm"):
         extra = f"Vary: Accept-Encoding\r\n{extra}"
         if (m := GZIP.search(accept)) and (m[1] is None or float(m[1]) > 0):
-            body, extra = zlib.compress(body, 4, wbits=31), f"Content-Encoding: gzip\r\n{extra}"
+            body, extra = zlib.compress(body, 1, wbits=31), f"Content-Encoding: gzip\r\n{extra}"
     head = f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n"
     return f"{head}{extra}Cache-Control: {cache}\r\nConnection: close\r\n\r\n".encode() + body
 
