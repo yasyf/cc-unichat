@@ -29,19 +29,8 @@ MAILBOX: ContextVar[str | None] = ContextVar("ccu_fault_mailbox", default=None)
 @dataclass(frozen=True, kw_only=True)
 class Alert(Subject):
     category: str
-    summary: str
-    post_id: str
-    about: str
-    lane: str
-    at: float = 0.0
-    code: int = 1
-    drive: str = ""
-    run: str = ""
-    ask: str = ""
-    origin: str = ""
-    defect: str = ""
-    seq: int | None = None
-    seen: int | None = None
+    at: float
+    fields: Mapping[str, Any]
 
 
 def _safe_val(value: Any) -> str | int | None:
@@ -145,7 +134,7 @@ def fault_mail(
     corr = {k: v for k, v in (("drive", dr), ("ask", found.id if found else ""), ("run", run_id)) if v}
     if isinstance(r := state.subjects.get(run_id), Run) and r.about and r.about != corr.get("ask"):
         corr["origin"] = r.about
-    if event.subject and event.subject not in ("problem", about) and _safe_val(event.subject) is not None:
+    if event.subject and event.subject not in ("problem", about):
         corr["subject"] = event.subject
     refs = ", ".join(f"{k}={v}" for k, v in (*corr.items(), ("lane", lane), ("seq", event.seq)))
     payload = {"about": about, "lane": lane, "kind": kind, "text": f"{text} ({refs})", "mail": box, "operator": op}
@@ -240,28 +229,28 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
         box = box or (found.mail or f"ccu-{found.id}" if isinstance(found, Ask) else "ccu")
         op = op or f"{(found.operator if isinstance(found, Ask) else None) or 'operator'}@{box}"
     raw_kind = data.get("kind")
-    kind, text, post_id = raw_kind or "report", data["text"], f"ccu-{id}"
     if raw_kind in ALERT_KINDS:
         kind, text = "report", alert_text(raw_kind, data)
-        if scope := ("" if raw_kind == "unclaimed" else (data.get("drive") or DRIVE.get() or box.removeprefix("ccu-"))):
-            post_id = f"ccu-{scope}-{id}"
+        scope = "" if raw_kind == "unclaimed" else (data.get("drive") or DRIVE.get() or box.removeprefix("ccu-"))
+        post_id = f"ccu-{scope}-{id}" if scope else f"ccu-{id}"
+    else:
+        kind, text, post_id = raw_kind or "report", data["text"], f"ccu-{id}"
     argv = ["--drive", box, "--lane", data["lane"], "--kind", kind, "--id", post_id]
     if raw_kind in ALERT_KINDS:
         argv += ["--ttl", ALERT_TTL]
     argv += ["--to", data.get("to") or op, "--path", "-"]
-    while (posted := await spawned("cci", "post", *argv, stdin=text, warned=True))[0] == BUS_DOWN:
+    while True:
+        try:
+            code, said = await spawned("cci", "post", *argv, stdin=text, warned=True)
+        except OSError:
+            if raw_kind not in ALERT_KINDS:
+                raise
+            code, said = BUS_DOWN, ""
+        if code != BUS_DOWN:
+            break
         await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
-    code, said = posted
     if code and raw_kind in ALERT_KINDS and "to" not in data:
-        return "alert.refused", post_id, {
-            "category": raw_kind,
-            "summary": ALERT_SUMMARY[raw_kind],
-            "post_id": post_id,
-            "about": _safe_val(data.get("about")) or "",
-            "lane": _safe_val(data.get("lane")) or "",
-            "code": code,
-            **alert_fields(raw_kind, data),
-        }
+        return "alert.refused", post_id, {"category": raw_kind, "fields": alert_fields(raw_kind, data)}
     if code and "to" not in data:
         raise RuntimeError(f"cci post: {said.strip() or f'exited {code}'}")
     how = "did not deliver to {}:" if code else "stored the tell to {} and said:"
@@ -271,26 +260,7 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
 
 @on("alert.refused")
 def refused_alert(state: State, event: Event) -> Result:
-    data = event.data
-    alert = Alert(
-        id=event.subject,
-        wait=None,
-        category=str(data.get("category") or ""),
-        summary=str(data.get("summary") or "Undelivered alert"),
-        post_id=str(data.get("post_id") or event.subject),
-        about=str(data.get("about") or ""),
-        lane=str(data.get("lane") or ""),
-        at=event.at,
-        code=data["code"] if isinstance(data.get("code"), int) else 1,
-        drive=str(data.get("drive") or DRIVE.get() or ""),
-        run=str(data.get("run") or ""),
-        ask=str(data.get("ask") or ""),
-        origin=str(data.get("origin") or ""),
-        defect=str(data.get("defect") or ""),
-        seq=data["seq"] if isinstance(data.get("seq"), int) else None,
-        seen=data["seen"] if isinstance(data.get("seen"), int) else None,
-    )
-    return state.put(alert), []
+    return state.put(Alert(id=event.subject, wait=None, at=event.at, **event.data)), []
 
 
 HANDLERS["operator.told"] = lambda state, event: HANDLERS["tell"](state, event) if "text" in event.data else (state, [])

@@ -312,7 +312,7 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
     return {"seq": event.seq, "at": event.at, "kind": kind, "subject": subject} | extra | said
 
 
-LIST_MAPS = frozenset(("decisions", "approvals", "running", "work", "past_decisions", "alerts"))
+LIST_MAPS = frozenset(("decisions", "approvals", "running", "work", "past_decisions"))
 DICT_MAPS = frozenset(("approval_delivery",))
 
 
@@ -909,13 +909,11 @@ def drive_detail(
         {
             "id": a.id,
             "category": a.category,
-            "summary": a.summary,
-            "at": a.at if isinstance(a.at, int | float) and a.at > 0 else None,
-            "drive": a.drive or drive_id,
-            "lane": a.lane,
-            **{k: v for k in ("run", "ask", "origin", "defect", "about", "seq", "seen") if (v := getattr(a, k)) not in ("", None)},
+            "summary": meta.ALERT_SUMMARY[a.category],
+            "at": a.at,
+            **{k: v for k in ("drive", "lane", "run", "defect", "seen") if (v := a.fields.get(k)) not in ("", None)},
         }
-        for a in sorted(state.of(meta.Alert), key=lambda a: (a.at, a.seq or 0, a.id), reverse=True)
+        for a in sorted(state.of(meta.Alert), key=lambda a: (a.at, a.fields.get("seq", 0), a.id), reverse=True)
     ]
     has_fin = bool(has_finished_runs) if has_finished_runs is not None else any(not r.open and r.finished is not None and r.role != "judge" for r in state.of(Run))
     return {

@@ -15,7 +15,7 @@ from typing import Any
 
 from ccu.ro import read_db, read_request, role_host, short_change
 
-from . import changes, clock, config, context, curate, doc, drive, hosts, meta, picture, reduce, spend
+from . import changes, clock, config, context, curate, doc, drive, hosts, picture, reduce, spend
 from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
@@ -1171,7 +1171,6 @@ class Drives:
                 try:
                     box = mailbox.partition("@")[2] or "ccu"
                     ch = ev_data.get("channel") or ""
-                    fields = {"frame": frame, "event_kind": ev_kind, "channel": ch, "lane": "daemon"}
                     eff = Effect(
                         "operator.tell",
                         {
@@ -1183,11 +1182,10 @@ class Drives:
                             "frame": frame,
                             "channel": ch,
                             "event_kind": ev_kind,
-                            "text": meta.alert_text("unclaimed", fields),
                         },
                     )
-                    res = await self.executors["operator.tell"](f"unclaimed-{frame}", eff, State())
-                    self.store.mark_unclaimed_sent(frame, 2 if isinstance(res, tuple) and res[0] == "alert.refused" else 1)
+                    await self.executors["operator.tell"](f"unclaimed-{frame}", eff, State())
+                    self.store.mark_unclaimed_sent(frame)
                 finally:
                     self._unclaimed_busy.discard(frame)
 

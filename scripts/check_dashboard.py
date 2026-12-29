@@ -5395,7 +5395,8 @@ def _run_undelivered_alerts_flow(browser, origin: str, store: SyntheticStore, sh
             group.wait_for(state="visible", timeout=5000)
             text = group.inner_text()
             assert "Undelivered alerts (2)" in text and "Problem reported" in text and "Repeated fault" in text, text
-            assert "drive orbiter · run run-7 · lane lane-a" in text and "defect defect-5.0 · 2x" in text, text
+            assert "run run-7 · lane lane-a" in text and "lane lane-a · defect defect-5.0 · 2x" in text, text
+            assert "drive orbiter" not in text and group.locator(".alert-category").count() == 0, text
             assert group.locator(".alert-item").count() == 2 and group.locator("button").count() == 0
             assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
             if shot_dir:

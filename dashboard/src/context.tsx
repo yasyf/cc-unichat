@@ -22,8 +22,7 @@ export interface WorkInput extends WorkerMeta { status?: OptStr; }
 export interface QueuedStoppableInput { task?: OptStr; title?: OptStr; }
 export interface UndeliveredAlertInput {
   id?: OptStr; category?: OptStr; summary?: OptStr; at?: number | null;
-  drive?: OptStr; lane?: OptStr; run?: OptStr; ask?: OptStr; origin?: OptStr; defect?: OptStr; about?: OptStr;
-  seq?: number | null; seen?: number | null;
+  drive?: OptStr; lane?: OptStr; run?: OptStr; defect?: OptStr; seen?: number | null;
 }
 export interface DriveContextData extends DriveData {
   counts?: Record<string, number> | null;
@@ -97,15 +96,14 @@ const normalizeApprovals = (raw: unknown) =>
 const normalizeAlerts = (raw: unknown) =>
   Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
     const id = nonEmptyText(e.id), summary = nonEmptyText(e.summary);
-    if (!id && !summary) return [];
+    if (!id || !summary) return [];
     const refs = [
-      nonEmptyText(e.drive) ? `drive ${nonEmptyText(e.drive)}` : "",
       nonEmptyText(e.run) ? `run ${nonEmptyText(e.run)}` : "",
       nonEmptyText(e.lane) ? `lane ${nonEmptyText(e.lane)}` : "",
       nonEmptyText(e.defect) ? `defect ${nonEmptyText(e.defect)}` : "",
       isPositiveInt(e.seen) ? `${e.seen}x` : "",
     ].filter(Boolean);
-    return [{ id: id || summary, category: nonEmptyText(e.category), summary: summary || "Undelivered alert", refs, at: isPositiveSec(e.at) ? e.at : null }];
+    return [{ id, category: nonEmptyText(e.category), summary, refs, at: isPositiveSec(e.at) ? e.at : null }];
   }) : [];
 const normalizeBlockers = (raw: unknown): { id: string; title: string }[] =>
   Array.isArray(raw) ? raw.filter(isRecord).flatMap((e) => {
@@ -273,7 +271,6 @@ export function DriveContext({ drive, loading = false, error = null, onAsk, onSt
                   <li key={al.id} className="alert-item flex flex-col gap-1 rounded-md border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-2 text-[0.8125rem] leading-snug text-[var(--warn-fg)]" data-alert-id={al.id} data-alert-category={al.category || undefined}>
                     <div className={`alert-head ${ROW_CLS}`}>
                       <span className="alert-summary min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{al.summary}</span>
-                      {al.category && <Badge variant="waiting" className="alert-category">{al.category}</Badge>}
                       <Badge variant="outline" className="alert-undelivered border-[var(--warn-border)] text-[var(--warn-fg)]">Undelivered</Badge>
                     </div>
                     {al.refs.length > 0 && <span className="alert-refs text-xs opacity-90 [overflow-wrap:anywhere]">{al.refs.join(" · ")}</span>}
