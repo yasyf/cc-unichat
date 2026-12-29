@@ -2036,6 +2036,7 @@ def test_read_runs_uses_primary_key_for_200_ids_under_10x_finished_history(tmp_p
                     vm_steps += 1
                     return 0
 
+                ro.db.execute("select 1 from sqlite_schema limit 1").fetchall()
                 ro.db.set_trace_callback(seen_sql.append)
                 ro.db.set_progress_handler(bump, 1)
                 try:
