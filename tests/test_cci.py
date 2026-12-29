@@ -655,8 +655,8 @@ async def test_mail_and_provider_streams_share_durable_cursor_across_restarts(
         State(seq=10).put(
             Lane(id="lane-old", wait=OWNER, channel="C1", context="o/r:ctx"),
             Ask(id="ask-old", wait=OWNER, words="Existing drive", source="C1/1", lane="lane-old", mail="ccu-ask-old"),
-            Change(id=PR, wait=None, repo="o/r", number=7, ask="ask-old", lane="lane-old", head=H1, active=1.0, read=H1),
-            Change(id=pr8, wait=None, repo="o/r", number=8, ask="ask-old", lane="lane-old", head=H1, active=1.0, read=H1, queued=H1),
+            Change(id=PR, wait=OWNER, repo="o/r", number=7, ask="ask-old", lane="lane-old", head=H2, active=1.0, read=H2),
+            Change(id=pr8, wait=OWNER, repo="o/r", number=8, ask="ask-old", lane="lane-old", head=H1, active=1.0, read=H1, queued=H1),
             intake.Follower(id="cci:ccu", wait=None, attempt=1, cursor=100),
             intake.Follower(id="cci:github", wait=None, attempt=1, cursor=0),
             intake.Follower(id="cci:trunk", wait=None, attempt=1, cursor=0),
