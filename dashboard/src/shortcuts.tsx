@@ -53,9 +53,13 @@ const focusEl = (el: HTMLElement | null, scrollTop = false): boolean => isVisibl
 
 function ShortcutsHelp({ open, rows, onClose }: { open: boolean; rows: readonly ShortcutRow[]; onClose: () => void }) {
   const ref = React.useRef<HTMLDialogElement>(null);
+  const handleClose = React.useEffectEvent(onClose);
   React.useEffect(() => {
     const d = ref.current;
-    if (open && d && !d.open) d.showModal();
+    if (!open || !d) return;
+    d.addEventListener("close", handleClose);
+    if (!d.open) d.showModal();
+    return () => d.removeEventListener("close", handleClose);
   }, [open]);
   if (!open) return null;
   return (
@@ -66,7 +70,6 @@ function ShortcutsHelp({ open, rows, onClose }: { open: boolean; rows: readonly 
       aria-modal="true"
       aria-labelledby="keys-title"
       className="m-auto w-[calc(100%-1.5rem)] max-w-md max-h-[85vh] overflow-visible bg-transparent p-0 text-foreground backdrop:bg-black/50"
-      onClose={onClose}
       onClick={(ev) => { if (ev.target === ev.currentTarget) ev.currentTarget.close(); }}
     >
       <Card className="max-h-[85vh] gap-3 overflow-y-auto py-4 shadow-lg">
