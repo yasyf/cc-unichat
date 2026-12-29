@@ -2358,3 +2358,168 @@ async def test_cold_drives_list_reports_waiting_counts_for_every_drive_row(tmp_p
     finally:
         server.close()
         cleanup_drives(store, drives)
+
+
+@pytest.mark.anyio
+async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(tmp_path: Path) -> None:
+    store = DriveLog(tmp_path / "parity.db")
+    try:
+        clock_at = [1_700_000_000.0]
+        drives = Drives(store, {}, now=lambda: clock_at[0])
+        da = drives.open("ask-1")
+        da.submit("owner.said", "C1/1.0", {"text": "Root drive", "channel": "C1"})
+        da.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+        owner_run = da.state["lane-1"].run
+        assert owner_run is not None
+
+        # Non-alphabetical task bucket order: working -> stopped -> done -> failed (tests order by min(t.rowid)).
+        da.submit("task", "ask-1", {"brief": "open working task"})
+        da.submit("task", "ask-1", {"brief": "stopped task"})
+        da.submit("task.stopped", f"task-{da.state.seq}", {"why": "stop", "source": "web"})
+        da.submit("task", "ask-1", {"brief": "work done " + ("detail " * 200), "needs": {"node": "work", "criteria": [{"review": True}]}})
+        t_work, r_work = f"task-{da.state.seq}", f"run-{da.state.seq}"
+        da.submit("run.ended", r_work, {"outcome": "ok", "dollars": 2.5, "result": "completed successfully " + ("word " * 250)})
+        da.submit("titled", r_work, {"title": "Shipped fast loader"})
+        da.submit("task", "ask-1", {"brief": "review ok", "needs": {"node": "review", "work": t_work}})
+        da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "ok", "dollars": 1.25})
+        da.submit("task", "ask-1", {"brief": "failing task"})
+        da.submit("run.ended", f"run-{da.state.seq}", {"outcome": "failed", "dollars": 0.5, "result": "line 1\n" + ("x" * 1500) + "\nfinal boom"})
+
+        # Lane without context having an earlier closed ask and a later open ask + decide referencing data.run.
+        da.submit("lane.configured", "lane-2", {"channel": "C2"})
+        da.submit("lane.asked", "lane-2", {"text": "Earlier closed lane two", "parent": "ask-1"})
+        ask_l2_closed = f"ask-{da.state.seq}"
+        da.submit("say", ask_l2_closed, {"doc": {"blocks": [{"kind": "text", "text": "done"}]}, "done": True})
+        da.submit("post.published", f"post-{da.state.seq}", {"ref": "https://slack.example/C2/p0"})
+        da.submit("lane.asked", "lane-2", {"text": "Later open lane two", "parent": "ask-1"})
+        ask_l2_open = f"ask-{da.state.seq}"
+        l2_run = da.state["lane-2"].run
+        da.submit("decide", "lane-2", {"doc": QUESTION | {"title": "Answered?"}, "run": l2_run})
+        d_ans = f"dec-{da.state.seq}"
+        da.submit("decision.answered", d_ans, {"answer": "Yes", "source": "web"})
+        da.submit("decide", ask_l2_open, {"doc": QUESTION | {"title": "Open?"}, "run": l2_run})
+        d_open = f"dec-{da.state.seq}"
+        da.submit("post.published", f"post-{d_open.removeprefix('dec-')}", {"ref": "https://slack.example/C2/p1"})
+        da.submit("run.ended", l2_run, {"outcome": "ok"})
+
+        # Open child ask under closed non-root parent ask owns an open Change + Approval.
+        da.submit("lane.asked", "lane-1", {"text": "Closed mid parent", "parent": "ask-1"})
+        ask_mid = f"ask-{da.state.seq}"
+        da.submit("lane.asked", "lane-1", {"text": "Open child ask", "parent": ask_mid})
+        ask_child = f"ask-{da.state.seq}"
+        da.submit("say", ask_mid, {"doc": {"blocks": [{"kind": "text", "text": "mid done"}]}, "done": True})
+        da.submit("post.published", f"post-{da.state.seq}", {"ref": "https://slack.example/C1/p0"})
+        assert not da.state[ask_mid].open and da.state[ask_child].open
+        da.submit("task", ask_child, {"brief": "child PR task"})
+        r_child = f"run-{da.state.seq}"
+        da.submit("change.reported", PR, {"run": r_child, "head": H1})
+        da.submit("change.read", PR, {"asked": H1, "head": H1, **READ})
+        da.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+
+        # Second drive with ONLY an open child under closed non-root parent holding a Change + Approval (summary/detail state parity).
+        pr_b, app_b = "o/r#8", f"o/r#8@{H1[:7]}"
+        db = drives.open("ask-b")
+        db.submit("lane.configured", "lane-b", {"channel": "C3"})
+        db.submit("lane.asked", "lane-b", {"text": "Drive B root"})
+        b_root = f"ask-{db.state.seq}"
+        db.submit("run.ended", db.state["lane-b"].run, {"outcome": "ok"})
+        db.submit("lane.asked", "lane-b", {"text": "Drive B closed mid", "parent": b_root})
+        b_mid = f"ask-{db.state.seq}"
+        db.submit("lane.asked", "lane-b", {"text": "Drive B open child", "parent": b_mid})
+        b_child = f"ask-{db.state.seq}"
+        db.submit("say", b_mid, {"doc": {"blocks": [{"kind": "text", "text": "mid done"}]}, "done": True})
+        db.submit("post.published", f"post-{db.state.seq}", {"ref": "https://slack.example/C3/p0"})
+        while db.state["lane-b"].run:
+            db.submit("run.ended", db.state["lane-b"].run, {"outcome": "ok"})
+        db.submit("task", b_child, {"brief": "child PR task"})
+        rb_child = f"run-{db.state.seq}"
+        db.submit("change.reported", pr_b, {"run": rb_child, "head": H1})
+        db.submit("change.read", pr_b, {"asked": H1, "head": H1, **READ})
+        db.submit("change.graded", pr_b, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+        db.submit("run.ended", rb_child, {"outcome": "ok"})
+        while db.state["lane-b"].run:
+            db.submit("run.ended", db.state["lane-b"].run, {"outcome": "ok"})
+
+        ro_store = DriveLog(tmp_path / "parity.db", readonly=True)
+        try:
+            sl = ro_store.of("ask-1")
+            full_state = ro_store.load("ask-1")
+            with sl.snapshot() as seq_n:
+                # Independent full-state baseline oracle for history (never comparing _load_page against itself).
+                cursor, full_flag, base_rows, base_names = seq_n + 1, False, {}, web.lane_names(full_state)
+                for _ in range(web.SCAN):
+                    if len(base_rows) >= web.PAGE or not (chunk := sl.page(web.MOMENTS, 0, cursor, web.PAGE)):
+                        break
+                    cursor, full_flag = chunk[0].seq, len(chunk) == web.PAGE
+                    for e in reversed(chunk):
+                        if m := web.moment(e, full_state, base_names):
+                            base_rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
+                    if not full_flag:
+                        break
+                bh = sorted(base_rows.values(), key=lambda m: m["seq"])
+                extra = len(bh) > web.PAGE
+                bh = bh[-web.PAGE :]
+                has_older = extra or (full_flag and bool(sl.page(web.MOMENTS, 0, cursor, 1)))
+                more = (bh[0]["seq"] if extra else cursor) if has_older else None
+                lo, hi = (bh[0]["at"], bh[-1]["at"]) if bh else (None, None)
+                baseline_hist = {"history": bh, "more": more, "since": 0, "range": {"from": lo, "to": hi, "complete": more is None}}
+                loaded_hist = web._load_page(sl, seq_n)
+            assert loaded_hist == baseline_hist
+            assert base_names["lane-2"] == "Earlier closed lane two"
+            assert any(m["kind"] == "decide" and m.get("for_title") == "Earlier closed lane two" for m in loaded_hist["history"])
+            got_summary = web._load_drive_summary(sl, "ask-1")
+            base_summary = web.drive_summary("ask-1", full_state)
+            assert got_summary == base_summary
+            got_detail = web._load_drive_detail(sl, "ask-1", clock_at[0])
+            base_detail = web.drive_detail("ask-1", full_state, clock_at[0], baseline_hist)
+            assert got_detail == base_detail
+            assert list(got_detail["counts"]) == list(base_detail["counts"]) == ["working", "stopped", "done", "failed"]
+            assert [a["id"] for a in got_detail["approvals"]] == [PR]
+            assert web._load_drive_spend(sl, clock_at[0]) == web._spend_today(full_state, clock_at[0]) | {"all_time_usd": sl.spend_total()}
+
+            # Drive B: open child under closed non-root parent shows change & approval in detail, consistent with summary.
+            sl_b = ro_store.of("ask-b")
+            full_b = ro_store.load("ask-b")
+            sum_b = web._load_drive_summary(sl_b, "ask-b")
+            det_b = web._load_drive_detail(sl_b, "ask-b", clock_at[0])
+            assert sum_b == web.drive_summary("ask-b", full_b)
+            assert sum_b["state"] == det_b["state"] == "approval waiting"
+            assert [a["id"] for a in det_b["approvals"]] == [pr_b] and det_b["approvals"][0]["approval"] == app_b
+
+            # Explicit rejection of unsupported lite link kinds.
+            with pytest.raises(ValueError, match="unsupported lite link kind"):
+                web._LiteState({}, 0).linked("unsupported_kind", "x")
+
+            # Verify indexed query plans.
+            traced: list[str] = []
+            ro_store.db.set_trace_callback(traced.append)
+            try:
+                sl.by_field("about", (d_open,), ("Post",))
+                sl.by_field("to", ("https://slack.example/C2/p1",), ("Post",))
+                sl.by_field("source", ("C1/1.0",), ("Ask",))
+                sl.has_open_ask()
+                sl.drive_progress()
+                sl.spend_finished(*spend.bounds(clock_at[0], spend.DEFAULT["zone"]))
+            finally:
+                ro_store.db.set_trace_callback(None)
+            plans = " | ".join(
+                r[3]
+                for q in traced
+                if "from subjects" in q
+                for r in ro_store.db.execute(f"explain query plan {q}")
+            )
+            for idx in ("subjects_about", "subjects_post_to", "subjects_ask_source", "subjects_open", "subjects_work", "subjects_run_finished"):
+                assert idx in plans, (idx, plans)
+
+            for sample in (
+                "clean payload task-123456789012345",
+                "https://x.test/?token=abc123&sig=xyz",
+                "Authorization: Bearer topsecretvalue",
+                "ghp_1234567890abcdef sk-1234567890abcdef xoxb-1234567890abcdef",
+            ):
+                assert web._redact(sample) == run.SECRET.sub(r"\1…", sample)
+        finally:
+            ro_store.db.close()
+        cleanup_drives(store, drives)
+    finally:
+        store.db.close()

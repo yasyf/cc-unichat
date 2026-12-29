@@ -62,7 +62,6 @@ create index if not exists subjects_ask_source on subjects (json_extract(data, '
 create index if not exists subjects_ask_parent on subjects (json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
 create index if not exists subjects_ask_prio on subjects (id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
 create index if not exists subjects_change_num on subjects (json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
-create index if not exists subjects_produced on subjects (json_extract(data, '$.run')) where kind in ('Record', 'Change') and json_valid(data) and json_extract(data, '$.run') is not null;
 create index if not exists subjects_post_to on subjects (json_extract(data, '$.to')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.to') is not null;
 create table if not exists state (key text primary key, value text not null);
 create table if not exists inbox (id integer primary key, kind text not null,
@@ -96,7 +95,6 @@ create index if not exists subjects_ask_source on subjects (drive, json_extract(
 create index if not exists subjects_ask_parent on subjects (drive, json_extract(data, '$.parent')) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.parent') is not null;
 create index if not exists subjects_ask_prio on subjects (drive, id) where kind = 'Ask' and json_valid(data) and json_extract(data, '$.priorities."~t"[0]') is not null;
 create index if not exists subjects_change_num on subjects (drive, json_extract(data, '$.repo'), json_extract(data, '$.number')) where kind = 'Change' and json_valid(data);
-create index if not exists subjects_produced on subjects (drive, json_extract(data, '$.run')) where kind in ('Record', 'Change') and json_valid(data) and json_extract(data, '$.run') is not null;
 create index if not exists subjects_post_to on subjects (drive, json_extract(data, '$.to')) where kind = 'Post' and json_valid(data) and json_extract(data, '$.to') is not null;
 create trigger if not exists one_drive before insert on subjects
     when new.kind not in ('Budget', 'Ruling', 'Heard', 'Hold', 'Follower', 'Transport')
@@ -150,6 +148,12 @@ MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 
 
 class StateError(RuntimeError): ...
+
+
+_FIELD_IDX: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {
+    ("to", ("Post",)): ("subjects_post_to", " and kind = 'Post'"),
+    ("source", ("Ask",)): ("subjects_ask_source", " and kind = 'Ask'"),
+}
 
 
 def _ro_uri(path: Path) -> str:
@@ -385,7 +389,9 @@ class Log:
         q = f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null and json_extract(data, '$.dollars') > 0"
         return float(sum((_dec(float(v)) for (v,) in _indexed(self.db, "subjects_kind", q, d) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0")))
 
-    def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
+    def order_subs(self, subs: Mapping[str, Subject]) -> dict[str, Subject]:
+        if len(subs) <= 1:
+            return dict(subs)
         on, d = self._on
         ids, ordered = list(subs), list[tuple[int, str]]()
         for off in range(0, len(ids), 400):
@@ -393,7 +399,10 @@ class Log:
             q = f"select rowid, id from subjects where {on}id in ({','.join('?' * len(chunk))})"
             ordered.extend(self.db.execute(q, (*d, *chunk)))
         ordered.sort()
-        return State(MappingProxyType({sid: subs[sid] for _, sid in ordered}), seq_n)
+        return {sid: subs[sid] for _, sid in ordered}
+
+    def state(self, subs: Mapping[str, Subject], seq_n: int) -> State:
+        return State(MappingProxyType(self.order_subs(subs)), seq_n)
 
     def decode_rows(self, rows: Iterable[tuple[str, str, str]]) -> dict[str, Subject]:
         table = kinds()
@@ -452,20 +461,241 @@ class Log:
         vals, rows = list(dict.fromkeys(v for v in values if v)), list[tuple[str, str, str]]()
         if not vals:
             return {}
-        kf = f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else ""
+        spec = _FIELD_IDX.get((field, tuple(kinds_filter)))
+        idx = spec[0] if spec else "subjects_about" if field == "about" else None
+        kf = spec[1] if spec else (f" and kind in ({','.join('?' * len(kinds_filter))})" if kinds_filter else "")
+        kp = () if spec else tuple(kinds_filter)
         nn = f" and json_extract(data, '$.{field}') is not null" if field != "source" else ""
         for off in range(0, len(vals), 400):
             chunk = vals[off : off + 400]
             q = f"select id, kind, data from subjects where {on}json_valid(data){nn} and json_extract(data, '$.{field}') in ({','.join('?' * len(chunk))}){kf} order by rowid"
-            rows.extend(self.db.execute(q, (*d, *chunk, *kinds_filter)))
+            rows.extend(_indexed(self.db, idx, q, (*d, *chunk, *kp)) if idx else self.db.execute(q, (*d, *chunk, *kp)))
         return self.decode_rows(rows)
 
-    def runs_finished(self, start: float, end: float | None = None) -> dict[str, Subject]:
+    def has_open_ask(self) -> bool:
         on, d = self._on
-        hi = " and json_extract(data, '$.finished') < ?" if end is not None else ""
-        params = (*d, start, end) if end is not None else (*d, start)
-        q = f"select id, kind, data from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.finished') is not null and json_extract(data, '$.finished') >= ?{hi} order by rowid"
-        return self.decode_rows(_indexed(self.db, "subjects_run_finished", q, params))
+        q = f"select 1 from subjects where {on}kind = 'Ask' and json_valid(data) and json_extract(data, '$.wait') is not null and coalesce(json_extract(data, '$.deleted'), 0) = 0 limit 1"
+        return _indexed(self.db, "subjects_open", q, d).fetchone() is not None
+
+    def task_counts(self) -> dict[str, int]:
+        _, d = self._on
+        same, t_on = ("a.drive = t.drive and ", "t.drive = ? and ") if d else ("", "")
+        q = (
+            "select case "
+            "when json_extract(t.data, '$.wait') is not null then 'working' "
+            "when json_extract(t.data, '$.outcome') = 'stopped' then 'stopped' "
+            "when json_extract(t.data, '$.outcome') in ('ok', 'handoff', 'due', 'forwarded', 'answered') then 'done' "
+            f"when coalesce(json_extract(t.data, '$.outcome'), '') != 'held' and exists ("
+            f"select 1 from subjects a where {same}a.id = json_extract(t.data, '$.ask') "
+            "and a.kind = 'Ask' and json_valid(a.data) and json_extract(a.data, '$.wait') is null"
+            ") then 'stopped' else 'failed' end, count(*) "
+            f"from subjects t where {t_on}t.kind = 'Task' and json_valid(t.data) "
+            "and (json_extract(t.data, '$.wait') is not null or coalesce(json_extract(t.data, '$.outcome'), '') != 'due') "
+            "group by 1 order by min(t.rowid)"
+        )
+        return {k: int(n) for k, n in self.db.execute(q, d)}
+
+    def spend_finished(self, start: float, end: float) -> Decimal:
+        on, d = self._on
+        q = (
+            f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) "
+            "and json_extract(data, '$.finished') is not null "
+            "and json_extract(data, '$.finished') >= ? and json_extract(data, '$.finished') < ? "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.held') is null "
+            "and json_extract(data, '$.dollars') > 0"
+        )
+        rows = _indexed(self.db, "subjects_run_finished", q, (*d, start, end))
+        return sum((_dec(float(v)) for (v,) in rows if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0"))
+
+    def drive_progress(self) -> dict[str, int] | None:
+        on, d = self._on
+        wq = (
+            f"select id, json_extract(data, '$.ask'), json_extract(data, '$.needs.criteria') "
+            f"from subjects where {on}kind = 'Task' and json_valid(data) "
+            "and json_extract(data, '$.needs.node') = 'work' "
+            "and not coalesce(json_extract(data, '$.needs.dropped'), 0) "
+            "and json_extract(data, '$.needs.criteria') is not null"
+        )
+        works = _indexed(self.db, "subjects_work", wq, d).fetchall()
+        if not works:
+            return None
+        pq = (
+            f"select json_extract(data, '$.ask'), json_extract(data, '$.needs.work'), "
+            f"json_extract(data, '$.needs.node'), json_extract(data, '$.needs.check_id') "
+            f"from subjects where {on}kind = 'Task' and json_valid(data) "
+            "and json_extract(data, '$.outcome') = 'ok' "
+            "and json_extract(data, '$.needs.node') in ('check', 'review')"
+        )
+        passed = set(self.db.execute(pq, d))
+        proven = remaining = 0
+        for tid, ask_id, raw_c in works:
+            if not isinstance(raw_c, str):
+                continue
+            for c in dec(json.loads(raw_c)) or ():
+                proof = (ask_id, tid, "check", c["check"]) if "check" in c else (ask_id, tid, "review", None)
+                if proof in passed:
+                    proven += 1
+                else:
+                    remaining += 1
+        return {"proven": proven, "remaining": remaining} if proven or remaining else None
+
+    def moment_page(self, where: str, after: int, before: int, limit: int) -> list[Event]:
+        on, d = self._on
+        slim = (
+            "case "
+            "when kind = 'run.ended' and json_extract(data, '$.outcome') in ('ok', 'handoff', 'due', 'forwarded', 'answered') "
+            "then json_object('outcome', json_extract(data, '$.outcome'), 'dollars', coalesce(json_extract(data, '$.dollars'), 0.0), 'hold', json_extract(data, '$.hold')) "
+            "when kind = 'decide' and typeof(json_extract(data, '$.doc.title')) = 'text' and json_extract(data, '$.doc.title') != '' "
+            "then json_object('doc', json_object('title', json_extract(data, '$.doc.title')), 'run', json_extract(data, '$.run')) "
+            "else data end"
+        )
+        q = f"select seq, at, kind, subject, {slim} from events where {on}seq > ? and seq < ? and ({where}) order by seq desc limit ?"
+        return _events(reversed(self.db.execute(q, (*d, after, before, limit)).fetchall()))
+
+    def history_by_ids(self, ids: Iterable[str]) -> dict[str, Subject]:
+        on, d = self._on
+        need = list(dict.fromkeys(i for i in ids if i))
+        if not need:
+            return {}
+        out: dict[str, Subject] = {}
+        full_rows: list[tuple[str, str, str]] = []
+        need_run, need_task = list[str](), list[str]()
+        cap_word = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+        for off in range(0, len(need), 400):
+            chunk = need[off : off + 400]
+            q = (
+                "select id, kind, "
+                "case when kind in ('Run', 'Task', 'Change') then null else data end, "
+                "case when kind = 'Run' then json_object("
+                "'open', json_extract(data, '$.wait') is not null, "
+                "'role', json_extract(data, '$.role'), "
+                "'about', json_extract(data, '$.about'), "
+                "'lane', json_extract(data, '$.lane'), "
+                "'asks', json_extract(data, '$.asks'), "
+                "'title', json_extract(data, '$.title'), "
+                "'outcome', json_extract(data, '$.outcome'), "
+                "'dollars', coalesce(json_extract(data, '$.dollars'), 0.0), "
+                "'started', json_extract(data, '$.started'), "
+                "'rlen', length(json_extract(data, '$.result')), "
+                "'rsnip', case when json_extract(data, '$.role') = 'owner' or (json_extract(data, '$.outcome') = 'ok' and json_extract(data, '$.title') is null) then null "
+                "else substr(ltrim(json_extract(data, '$.result'), ' ' || char(9) || char(10) || char(13)), 1, 512) end) "
+                "when kind = 'Task' then json_object("
+                "'open', json_extract(data, '$.wait') is not null, "
+                "'ask', json_extract(data, '$.ask'), "
+                "'lane', json_extract(data, '$.lane'), "
+                "'title', json_extract(data, '$.title'), "
+                "'blen', length(json_extract(data, '$.brief')), "
+                "'bsnip', substr(ltrim(json_extract(data, '$.brief'), ' ' || char(9) || char(10) || char(13)), 1, 1024)) "
+                "when kind = 'Change' then json_object("
+                "'open', json_extract(data, '$.wait') is not null, "
+                "'repo', json_extract(data, '$.repo'), "
+                "'home', json_extract(data, '$.home'), "
+                "'number', json_extract(data, '$.number'), "
+                "'ask', json_extract(data, '$.ask'), "
+                "'lane', json_extract(data, '$.lane'), "
+                "'head', json_extract(data, '$.head'), "
+                "'head_seq', coalesce(json_extract(data, '$.head_seq'), 0), "
+                "'active', coalesce(json_extract(data, '$.active'), 0.0), "
+                "'title', json_extract(data, '$.title'), "
+                "'run', json_extract(data, '$.run'), "
+                "'status', coalesce(json_extract(data, '$.status'), 'open')) "
+                "else null end "
+                f"from subjects where {on}id in ({','.join('?' * len(chunk))})"
+            )
+            for sid, kind, raw_data, slim_s in self.db.execute(q, (*d, *chunk)):
+                if raw_data is not None:
+                    full_rows.append((sid, kind, raw_data))
+                    continue
+                if slim_s is None:
+                    continue
+                s = json.loads(slim_s)
+                w = Wait(owner=True) if s.get("open") else None
+                if kind == "Run":
+                    asks_raw = s.get("asks")
+                    asks = frozenset(dec(asks_raw)) if asks_raw else frozenset()
+                    snip, rlen = s.get("rsnip"), s.get("rlen")
+                    role, outcome, ttl = s.get("role", ""), s.get("outcome"), s.get("title")
+                    if role != "owner" and isinstance(rlen, int) and isinstance(snip, str) and rlen > len(snip):
+                        if outcome != "ok":
+                            need_run.append(sid)
+                        elif ttl and (
+                            len(snip.split()) < 6
+                            or sum(1 for x in cap_word.findall(doc.clean_title(ttl))[1:] if x[0].isupper() and not x.isupper()) >= 2
+                        ):
+                            need_run.append(sid)
+                    out[sid] = Run(
+                        id=sid, wait=w, role=role, about=s.get("about", ""), lane=s.get("lane"),
+                        asks=asks, title=ttl, outcome=outcome, dollars=float(s.get("dollars") or 0.0),
+                        started=s.get("started"), result=snip,
+                    )
+                elif kind == "Task":
+                    bsnip, blen, ttl = s.get("bsnip") or "", s.get("blen") or 0, s.get("title")
+                    if isinstance(blen, int) and blen > len(bsnip) and (
+                        "{" in bsnip
+                        or (ttl and sum(1 for x in cap_word.findall(doc.clean_title(ttl))[1:] if x[0].isupper() and not x.isupper()) >= 2)
+                    ):
+                        need_task.append(sid)
+                    out[sid] = Task(
+                        id=sid, wait=w, ask=s.get("ask", ""), lane=s.get("lane", ""),
+                        title=ttl, brief=bsnip,
+                    )
+                elif kind == "Change":
+                    from .changes import Change
+
+                    out[sid] = Change(
+                        id=sid, wait=w, repo=s.get("repo", ""), home=s.get("home"),
+                        number=int(s.get("number") or 0), ask=s.get("ask"), lane=s.get("lane", ""),
+                        head=s.get("head", ""), head_seq=int(s.get("head_seq") or 0),
+                        active=float(s.get("active") or 0.0), title=s.get("title", ""),
+                        run=s.get("run"), status=s.get("status", "open"),
+                    )
+        if full_rows:
+            out.update(self.decode_rows(full_rows))
+        for field, target in (("result", need_run), ("brief", need_task)):
+            for off in range(0, len(target), 400):
+                chunk = target[off : off + 400]
+                q = f"select id, json_extract(data, '$.{field}') from subjects where {on}id in ({','.join('?' * len(chunk))})"
+                for sid, val in self.db.execute(q, (*d, *chunk)):
+                    if (cur := out.get(sid)) is not None:
+                        out[sid] = dataclasses.replace(cur, **{field: val or "" if field == "brief" else val})
+        return out
+
+    def past_decisions(self, limit: int) -> list[Decision]:
+        on, d = self._on
+        q = (
+            f"select id, data from subjects where {on}kind in ('Decision', 'Raise') and json_valid(data) "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null "
+            "order by coalesce(json_extract(data, '$.answered_at'), 0.0) desc, "
+            "coalesce(json_extract(data, '$.answer_seq'), 0) desc, id desc limit ?"
+        )
+        out: list[Decision] = []
+        for sid, raw_s in self.db.execute(q, (*d, limit)):
+            raw = json.loads(raw_s)
+            picked = raw.get("picked")
+            out.append(
+                Decision(
+                    id=sid,
+                    wait=None,
+                    title=raw.get("title"),
+                    ask=raw.get("ask"),
+                    lane=raw.get("lane", ""),
+                    doc=raw.get("doc") or {},
+                    answer=raw.get("answer"),
+                    answer_seq=raw.get("answer_seq"),
+                    answered_at=raw.get("answered_at"),
+                    picked=tuple(dec(picked)) if picked else (),
+                    run=raw.get("run"),
+                )
+            )
+        return out
+
+    def answered_approvals(self) -> dict[str, Subject]:
+        on, d = self._on
+        q = (
+            f"select id, kind, data from subjects where {on}kind = 'Approval' and json_valid(data) "
+            "and json_extract(data, '$.wait') is null and json_extract(data, '$.answer') is not null order by rowid"
+        )
+        return self.decode_rows(_indexed(self.db, "subjects_kind", q, d))
 
     def has_finished_runs(self) -> bool:
         on, d = self._on
@@ -495,16 +725,6 @@ class Log:
         q = f"select id, kind, data from subjects where {on}kind = 'Task' and json_valid(data) and json_extract(data, '$.needs.node') = 'work' group by json_extract(data, '$.ask')"
         return self.decode_rows(_indexed(self.db, "subjects_work", q, d))
 
-    def merged_changes(self, start: float, end: float) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Change' and json_valid(data) and json_extract(data, '$.status') = 'merged' and json_extract(data, '$.active') >= ? and json_extract(data, '$.active') < ? order by rowid"
-        return self.decode_rows(_indexed(self.db, "subjects_merged", q, (*d, start, end)))
-
-    def done_posts(self, start: float, end: float) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Post' and json_valid(data) and json_extract(data, '$.done') = 1 and json_extract(data, '$.at') >= ? and json_extract(data, '$.at') < ? order by rowid"
-        return self.decode_rows(_indexed(self.db, "subjects_done_post", q, (*d, start, end)))
-
     def changes_by_num(self, pairs: Iterable[tuple[str, int]]) -> dict[str, Subject]:
         on, d = self._on
         rows: list[tuple[str, str, str]] = []
@@ -512,11 +732,6 @@ class Log:
         for repo, num in dict.fromkeys(pairs):
             rows.extend(self.db.execute(q, (*d, repo, num)))
         return self.decode_rows(rows)
-
-    def change_repos(self) -> list[str]:
-        on, d = self._on
-        q = f"select distinct json_extract(data, '$.repo') from subjects where {on}kind = 'Change' and json_valid(data) order by 1"
-        return [r[0] for r in self.db.execute(q, d) if r[0]]
 
     def prioritized_asks(self) -> dict[str, Subject]:
         on, d = self._on
@@ -530,22 +745,6 @@ class Log:
             if hit := self.db.execute(q, (*d, ask_id)).fetchone():
                 return self.decode_rows((hit,))
         return {}
-
-    def latest_owner_run(self, lane_id: str, asked: Collection[str]) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}json_valid(data) and json_extract(data, '$.about') is not null and json_extract(data, '$.about') = ? and kind = 'Run' order by rowid desc"
-        for sid, k, raw_d in self.db.execute(q, (*d, lane_id)):
-            raw = json.loads(raw_d)
-            asks = raw.get("asks")
-            items = asks.get("~s", ()) if isinstance(asks, dict) else asks or ()
-            if not asked or set(items) & set(asked):
-                return self.decode_rows(((sid, k, raw_d),))
-        return {}
-
-    def records_with_prefix(self, prefix: str) -> dict[str, Subject]:
-        on, d = self._on
-        q = f"select id, kind, data from subjects where {on}kind = 'Record' and id >= ? and id < ? order by id"
-        return self.decode_rows(self.db.execute(q, (*d, prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1))))
 
     def lane_name_asks(self, lane_ids: Iterable[str]) -> dict[str, Subject]:
         on, d = self._on
