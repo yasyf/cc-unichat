@@ -36,6 +36,8 @@ from .pages import AskSummary, ask_activity, ask_status, ask_summaries, delivera
 from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
+DETACH_CLAIM = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
+DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
@@ -969,7 +971,7 @@ def head_hooks(tree: str, ref: str, *, base: bool = True, pushes: bool = False) 
 
 
 def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str = "", fifo: str = "") -> str:
-    claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
+    run_cmd, kill_p = '"$@"; rc=$?', ""
     if fifo:
         run_cmd = (
             's=0; trap \'trap "" USR1; s=1; kill -TERM "$p" 2>/dev/null\' USR1; '
@@ -977,11 +979,9 @@ def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str =
             'wait "$p"; rc=$?; [ "$s" = 1 ] && { wait "$p" 2>/dev/null; rc=0; }'
         )
         kill_p = 'kill -TERM "$p" 2>/dev/null; '
-    else:
-        run_cmd, kill_p = '"$@"; rc=$?', ""
     return (
-        f"{claim}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
-        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\"; exit \"$rc\""
+        f"{DETACH_CLAIM}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
+        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; {DETACH_END}"
     )
 
 
@@ -2539,11 +2539,19 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
 
 
 async def ours(pid: int | None, stream: Path) -> bool:
-    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid] if living(pid) else []
-    if not gates:
+    if not living(pid):
         return False
-    code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))
-    return not code and any(str(g) in shown for g in gates)
+    gate = stream.with_suffix(".pid")
+    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid]
+    claimed = pid if gates else read_pid(gate)
+    if claimed not in (None, pid):
+        return False
+    code, shown = await spawned("ps", "-ww", "-o", "pgid=,command=", "-p", str(pid))
+    if code or claimed == pid:
+        return not code and any(str(g) in shown for g in gates or [gate])
+    parts = shown.strip().split(None, 1)
+    cmd = parts[1] if len(parts) == 2 and parts[0] == str(pid) else ""
+    return cmd.startswith(f"sh -c {DETACH_CLAIM}; ") and f"{DETACH_END} {gate} " in f"{cmd} "
 
 
 def closed(
