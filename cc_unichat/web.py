@@ -637,8 +637,11 @@ def _card_blocks(state: State, d: Decision, posts: Mapping[str, Sequence[Post]])
                 blk["options"] = [{k: o[k] for k in ("label", "detail", "cost") if k in o} for o in blk["options"] if isinstance(o, Mapping)]
             elif kind == "change":
                 ch = state.subjects.get(cid) if isinstance(cid := b.get("change"), str) else None
-                app = _exact_approval(state, ch, posts) or (d if isinstance(d, Approval) and ch is not None and d.change == ch.id else None)
-                blk["change_detail"] = _change_detail(ch, app) if isinstance(ch, Change) and _in_drive_asks(state, ch.ask) else None
+                if isinstance(ch, Change) and _in_drive_asks(state, ch.ask):
+                    app = _exact_approval(state, ch, posts) or (d if isinstance(d, Approval) and d.change == ch.id else None)
+                    blk["change_detail"] = _change_detail(ch, app)
+                else:
+                    blk["change_detail"] = None
             out.append(blk)
     return out
 

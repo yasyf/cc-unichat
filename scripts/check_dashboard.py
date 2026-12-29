@@ -5698,7 +5698,6 @@ class _ScopedLiveHarness:
                 closed_card_blocks = [
                     {"kind": "text", "text": "Original card prose referencing {page-linked|Linked brief} and {page-d2-only|Wrong drive}."},
                     {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  Old --> PlanB", "caption": "Rollout flow"},
-                    {"kind": "change", "change": "acme/synth#7"},
                     {"kind": "options", "recommended": "Keep cache", "reason": "Cuts p99 latency by 40%.", "options": [{"label": "Keep cache", "detail": "Steady memory", "cost": "+16 MB"}, {"label": "Drop cache", "detail": "Simpler path", "cost": "$0"}]},
                 ]
                 dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc={"title": "Withdrawn rollout", "blocks": closed_card_blocks}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
@@ -5707,7 +5706,11 @@ class _ScopedLiveHarness:
                 dec_closed_ans = Decision(id="dec-closed-ans", wait=None, ask=a1, lane="lane-1", doc={"title": "Answered rollout", "blocks": closed_card_blocks}, answer="Keep cache", answered_at=self.now_t[0] - 300.0, answer_seq=17)
                 post_closed_ans = Post(id="post-closed-ans", wait=None, about="dec-closed-ans", channel="C1", ref="C1/1000", doc={"title": "Answered rollout"}, at=self.now_t[0] - 1200.0)
                 page_closed_ans = ccu_pages.Page(id="page-dec-closed-ans", wait=None, about="dec-closed-ans", lane="lane-1", title="Answered rollout", at=self.now_t[0] - 1200.0, head={"summary": "Answered rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "info", "status": "Benchmarked", "changed": "Measured p99", "next": "Ship chosen option"}}, blocks=({"kind": "text", "text": "Answered linked page details with {page-linked|Linked brief}."},))
-                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, *dec_runs, ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd, dec_closed_ans, post_closed_ans, page_closed_ans)
+                ch_closed = Change(id="acme/synth#99", wait=None, repo="acme/synth", number=99, ask=a1, lane="lane-1", head="c" * 40, active=self.now_t[0] - 1500.0, read="c" * 40, title="Closed PR rollout", body="Closed PR body.", base="main", branch="feat/closed-pr", staging="Verified on staging copy\n0 errors", stored=("private/closed_secret.db",), checks={"ci": "pass"}, files=("src/closed.py",), verdict="green", status="closed")
+                ap_closed = Approval(id=f"acme/synth#99@{'c' * 7}", wait=None, ask=a1, lane="lane-1", change="acme/synth#99", doc=offer(ch_closed), closed="the PR closed", closed_at=self.now_t[0] - 500.0)
+                post_closed_pr = Post(id="post-closed-pr", wait=None, about=ap_closed.id, channel="C1", ref="C1/1001", doc={"title": "Closed PR rollout"}, at=self.now_t[0] - 1200.0)
+                page_closed_pr = ccu_pages.Page(id="page-closed-pr", wait=None, about=ap_closed.id, lane="lane-1", title="Closed PR rollout", at=self.now_t[0] - 1200.0, blocks=({"kind": "text", "text": "Closed PR linked notes with {page-linked|Linked brief}."},))
+                st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, *dec_runs, ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, dec_closed_wd, post_closed_wd, page_closed_wd, dec_closed_ans, post_closed_ans, page_closed_ans, ch_closed, ap_closed, post_closed_pr, page_closed_pr)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
             db.submit("owner.said", "web/d2", {"text": "Beta drive"})
@@ -6308,6 +6311,14 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                             pp.keyboard.press(k)
                         assert not closed_writes, (pid, closed_writes)
                         assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                    # Closed PR card page keeps full PR card + staging + linked notes without private stored paths or action controls.
+                    pr_resp = pp.goto(f"{h.origin}/api/pages/page-closed-pr?drive=drive-1", wait_until="load")
+                    assert pr_resp is not None and pr_resp.status == 200
+                    pp.locator("#standalone-page .withdrawn-reason", has_text="the PR closed").wait_for(state="visible", timeout=10000)
+                    _wait_deep_text(pp, "#standalone-page", "Closed PR linked notes", timeout=10000)
+                    pr_txt = _deep_text(pp.locator("#standalone-page"))
+                    assert "Verified on staging copy 0 errors" in pr_txt and "closed_secret.db" not in pr_txt and "src/closed.py" in pr_txt
+                    assert pp.locator(".option-btn, .approval-approve, .approval-hold, a.standalone-live-decision-link").count() == 0
                     assert not p_errs, p_errs
                 finally:
                     par_ctx.close()

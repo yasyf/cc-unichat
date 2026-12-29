@@ -3353,7 +3353,6 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
         "blocks": [
             {"kind": "text", "text": "Original card prose with {page-linked-a|Linked spec} and {page-foreign-b|Foreign spec}."},
             {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  A --> B", "caption": "Rollout flow"},
-            {"kind": "change", "change": "acme/synth#91"},
             {"kind": "options", "recommended": "Keep cache", "reason": "Cuts p99 by 40%.", "options": [{"label": "Keep cache", "detail": "Steady memory", "cost": "+16 MB"}, {"label": "Drop cache", "detail": "Simpler", "cost": "$0"}]},
         ],
     }
@@ -3363,11 +3362,14 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
     dec_ans = Decision(id="dec-ans-a", wait=None, ask=ask_a, lane="lane-alpha", doc=rich_card_doc | {"title": "Answered choice"}, answer="Keep cache", answered_at=now_t - 300.0, answer_seq=41)
     post_ans = Post(id="post-ans-a", wait=None, about="dec-ans-a", channel="C1", ref="C1/100", doc={"title": "Answered choice"}, at=now_t - 1200.0)
     page_ans = pages.Page(id="page-dec-ans-a", wait=None, about="dec-ans-a", lane="lane-alpha", title="Answered choice", at=now_t - 1200.0, head={"summary": "Answered summary with {page-linked-a|Linked spec}.", "glance": {"status": "Benchmarked"}}, blocks=({"kind": "text", "text": "Answered linked page body with {page-linked-a|Linked spec}."},))
+    ap_closed = web.Approval(id=f"acme/synth#91@{'a' * 7}", wait=None, ask=ask_a, lane="lane-alpha", change="acme/synth#91", doc={"blocks": [{"kind": "change", "change": "acme/synth#91"}, {"kind": "options", "options": [{"label": "Merge"}, {"label": "Hold"}]}]}, closed="the PR closed", closed_at=now_t - 500.0)
+    post_ap_closed = Post(id="post-ap-closed", wait=None, about=ap_closed.id, channel="C1", ref="C1/101", doc={"title": "Closed PR"}, at=now_t - 1200.0)
+    page_ap_closed = pages.Page(id="page-closed-pr-a", wait=None, about=ap_closed.id, lane="lane-alpha", title="Closed PR", at=now_t - 1200.0, blocks=({"kind": "text", "text": "Closed PR page body."},))
     dec_rej = Decision(id="dec-rej-a", wait=None, ask=ask_a, lane="lane-alpha", doc={"title": "Rejected choice", "blocks": []})
     post_rej = Post(id="post-rej-a", wait=None, about="dec-rej-a", channel="C1", doc={"title": "Rejected choice"}, at=now_t - 1200.0, returned=("withdrawn",))
     page_rej = pages.Page(id="page-dec-rej-a", wait=None, about="dec-rej-a", lane="lane-alpha", title="Rejected choice", at=now_t - 1200.0, blocks=({"kind": "text", "text": "SECRET_REJECTED"},))
     shared_r = web.Ruling(id="ruling-dup", wait=None, scope="ops", words="shared", source="C1/1", at=now_t)
-    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, linked_pg_a, ch_closed, dec_wd, post_wd, page_wd, dec_ans, post_ans, page_ans, dec_rej, post_rej, page_rej, shared_r)
+    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, linked_pg_a, ch_closed, dec_wd, post_wd, page_wd, dec_ans, post_ans, page_ans, ap_closed, post_ap_closed, page_ap_closed, dec_rej, post_rej, page_rej, shared_r)
     store.of("drive-a").persist(da.state, st_a, {})
     da.state = st_a
 
@@ -3441,6 +3443,9 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
         ans_html = body.decode()
         assert "Keep cache" in ans_html and "Answered linked page body" in ans_html and "+16 MB" in ans_html
         assert "closed_secret_path.db" not in ans_html and "ccu-token" not in ans_html and "live_decision_href" not in ans_html
+        code, _, body = await get_raw("/api/pages/page-closed-pr-a?drive=drive-a&format=json")
+        assert code == 200 and "Staging ok" in body.decode() and "closed_secret_path.db" not in body.decode()
+        assert "live_decision_href" not in json.loads(body) and "the PR closed" in json.loads(body)["withdrawn_reason"]
         # Wrong-drive request and rejected (unpublished) card page still fail closed with 404.
         assert (await get_raw("/api/pages/page-dec-wd-a?drive=drive-b&format=json"))[0] == 404
         assert (await get_raw("/api/pages/page-dec-ans-a?drive=drive-b&format=json"))[0] == 404
