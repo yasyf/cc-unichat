@@ -323,11 +323,20 @@ while not stop_ev.is_set():
             return json.loads(raw.decode())
         if spec["kind"] == "decision":
             res_ask = wire_call({"drive": drive, "kind": "decide", "subject": spec["subject"], "data": {"run": run_id, "request_id": spec["request_id"], "doc": spec["doc"]}})
+            if "seq" not in res_ask:
+                write_gate("ask_err.json", json.dumps(res_ask))
+                raise RuntimeError(f"decide refused: {res_ask}")
             dec_id = f"dec-{res_ask['seq']}"
-            wire_call({"drive": drive, "kind": "page", "subject": dec_id, "data": spec["page"]})
+            res_pg = wire_call({"drive": drive, "kind": "page", "subject": dec_id, "data": spec["page"]})
+            if "seq" not in res_pg:
+                write_gate("ask_err.json", json.dumps(res_pg))
+                raise RuntimeError(f"page refused: {res_pg}")
             write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "decision": dec_id, "request_id": spec["request_id"], "seq": res_ask["seq"]}))
         else:
             res_ask = wire_call({"drive": drive, "kind": "change.reported", "subject": spec["subject"], "data": {"run": run_id, "head": spec["head"], "request_id": spec["request_id"], "ready": True}})
+            if "seq" not in res_ask:
+                write_gate("ask_err.json", json.dumps(res_ask))
+                raise RuntimeError(f"change.reported refused: {res_ask}")
             write_gate("asked.json", json.dumps({"run": run_id, "drive": drive, "change": spec["subject"], "head": spec["head"], "request_id": spec["request_id"], "seq": res_ask["seq"]}))
         while not (gate_dir / "ack.go").exists() and not aborted and not stop_ev.is_set():
             time.sleep(0.005)
@@ -2650,8 +2659,14 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
 
     async def fake_change_read(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
         return "change.read", effect.data["change"], {
-            "head": head_sha, "title": "Synthetic flag cleanup", "status": "open",
-            "verdict": "green", "fresh": True, "checks": {"ci": "success"}, "base": "main", "branch": "feat/synth",
+            "asked": effect.data["head"], "head": head_sha, "title": "Synthetic flag cleanup",
+            "body": "Synthetic PR body", "state": "open", "base": "main", "branch": "feat/synth",
+            "files": ["flag.txt"], "comments": [], "checks": {"ci": "success"},
+        }
+
+    async def fake_change_grade(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
+        return "change.graded", effect.data["change"], {
+            "head": effect.data["head"], "read": effect.data["read"], "verdict": "green",
         }
 
     async def fake_judge(_id: str, effect: Effect, _state: State) -> tuple[str, str, dict[str, Any]]:
@@ -2665,10 +2680,10 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             external_writes.append(effect.kind)
         return None
 
-    inert = ("react", "cci.follow", "cci.reads", "operator.tell", "change.grade", "enqueue", "withdraw")
+    inert = ("react", "cci.follow", "cci.reads", "operator.tell", "enqueue", "withdraw")
     execs = dict(EXECUTORS) | {
-        "publish": fake_publish, "change.read": fake_change_read, "judge": fake_judge, "title": fake_title,
-        **{k: fake_noop for k in inert},
+        "publish": fake_publish, "change.read": fake_change_read, "change.grade": fake_change_grade,
+        "judge": fake_judge, "title": fake_title, **{k: fake_noop for k in inert},
     }
 
     store = DriveLog(home / "log.db")
@@ -2700,15 +2715,15 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
                         {
                             "kind": "options", "recommended": "Stage shadow copy", "reason": "Reversible dry run first.",
                             "options": [
-                                {"id": "opt-shadow-7a1", "label": "Stage shadow copy", "detail": "Safe shadow path"},
-                                {"id": "opt-direct-9b2", "label": "Update in place", "detail": "Immediate rollout"},
+                                {"label": "Stage shadow copy", "detail": "Safe shadow path"},
+                                {"label": "Update in place", "detail": "Immediate rollout"},
                             ],
                         },
                     ],
                 },
                 "page": {
                     "title": dec_title, "summary": "Interactive synthetic applet comparison.",
-                    "glance": {"status": "1 waiting on you", "next": "Choose rollout strategy"},
+                    "glance": {"tone": "warn", "status": "1 waiting on you", "next": "Choose rollout strategy"},
                     "blocks": [{
                         "kind": "custom", "title": "Preview rollout mode", "height": 110,
                         "html": '<button id="sim-btn" type="button">Try mode</button><span id="sim-out">idle</span>',
@@ -2723,7 +2738,15 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         spec_path.write_text(json.dumps(spec_obj))
 
         da.submit("task", ask_id, {"brief": f"ASK_ARRIVAL:{spec_path} wait for browser answer", "role": "find"})
-        asked = await wait_until(lambda: (p := gate_dir / "asked.json").is_file() and json.loads(p.read_text()))
+        asked = await wait_until(
+            lambda: (
+                (_ for _ in ()).throw(AssertionError(f"asking run error: {(gate_dir / 'ask_err.json').read_text()}"))
+                if (gate_dir / "ask_err.json").is_file()
+                else json.loads((gate_dir / "asked.json").read_text())
+                if (gate_dir / "asked.json").is_file()
+                else None
+            )
+        )
         asking_run = await wait_until(
             lambda: (r := next((x for x in da.state.live(Run) if x.role == "find"), None)) and r.stream and r
         )
@@ -2737,7 +2760,7 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
             assert dec_json["recommended"] == "Stage shadow copy"  # display label, not opaque ID
             picked_opt = next(o for o in dec_json["options"] if o["label"] == "Update in place")
             opaque_id = picked_opt["id"]
-            assert opaque_id == "opt-direct-9b2" and opaque_id != picked_opt["label"]
+            assert opaque_id.startswith("opt-") and opaque_id != picked_opt["label"]
             assert dec_json["page_content_url"]
             browser_cfg = {
                 "kind": "decision", "origin": origin, "drive": drive_id, "title": dec_title,
