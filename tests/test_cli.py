@@ -2602,14 +2602,13 @@ def test_cli_help_and_errors_defer_cc_unichat_imports_and_preserve_click_output(
         "    sys.exit(99)\n"
         "sys.exit(code)\n"
     )
-    runner = CliRunner()
-    env = os.environ | {"COLUMNS": "80"}
     for argv in (["--help"], ["--version"], ["task", "--help"], ["drive", "check", "--help"], ["no-such-cmd"]):
-        ran = subprocess.run([sys.executable, "-c", guard, *argv], env=env, capture_output=True, text=True, timeout=15.0)
-        want = runner.invoke(main, argv, prog_name="-c", terminal_width=80)
-        assert ran.returncode == want.exit_code, (argv, ran.stderr)
-        if want.exit_code == 0:
-            assert ran.stdout == want.output, argv
-        else:
-            assert "No such command 'no-such-cmd'" in ran.stderr
+        ran = subprocess.run([sys.executable, "-c", guard, *argv], capture_output=True, text=True, timeout=15.0)
+        want = subprocess.run(
+            [sys.executable, "-c", "from cc_unichat.cli import main; main()", *argv],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert (ran.returncode, ran.stdout, ran.stderr) == (want.returncode, want.stdout, want.stderr), argv
 
