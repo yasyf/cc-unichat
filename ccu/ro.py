@@ -1002,8 +1002,10 @@ def read_request(
 ) -> dict[str, Any]:
     if not (db_path := Path(path)).is_file():
         return {"refused": f"no saved log at {db_path}"}
+    escaped = os.path.realpath(db_path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
     try:
-        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=30.0)) as db:
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)) as db:
             return read_db(db, kind, subject, data, now=now, local=local, drive=drive, prof=prof)
     except sqlite3.Error as error:
         return {"refused": f"cannot read {db_path}: {error}"}
