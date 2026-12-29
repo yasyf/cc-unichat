@@ -15,7 +15,7 @@ from typing import Any
 
 from ccu.ro import read_db, read_request, role_host, short_change
 
-from . import changes, clock, config, context, curate, doc, drive, hosts, picture, reduce, spend
+from . import changes, clock, config, context, curate, doc, drive, hosts, pages, picture, reduce, spend
 from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
@@ -112,6 +112,8 @@ def prepare(
                 doc.check_options(raw, reasons=True)
             except doc.DocError as error:
                 return str(error)
+    if kind == "page" and (why := pages.live_list_error(data)):
+        return why
     if kind == "change.reported":
         return data if (why := changes.report_refusal(state, *normalize_change(subject, data))) is None else why
     if kind in ("drive.started", "drive.revised"):

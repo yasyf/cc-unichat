@@ -486,7 +486,7 @@ RULES["page"] = lambda s, _, d: (
     f"{id} {NO_PAGE}"
     if (id := d.get("page"))
     and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
-    else live_list_error(d) or "; ".join(_decision_lint().number_audit(d)[1]) or None
+    else "; ".join(_decision_lint().number_audit(d)[1]) or None
 )
 
 

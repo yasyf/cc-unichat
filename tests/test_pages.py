@@ -163,7 +163,10 @@ def test_ccu_page_checks_the_page_before_it_reaches_the_daemon(tmp_path: Path, m
     assert CliRunner().invoke(main, ["page", "ask-1", json.dumps({"title": "t", "blocks": []})]).exit_code == 2
     broken = {"title": "Broken", "blocks": [{"kind": "table", "columns": ["Name"]}]}
     assert CliRunner().invoke(main, ["page", "ask-1", json.dumps(broken)]).exit_code == 2
-    assert CliRunner().invoke(main, ["page", "ask-1", json.dumps(BOARD)]).exit_code == 1
+    live_res = CliRunner().invoke(main, ["page", "ask-1", json.dumps(BOARD)])
+    assert live_res.exit_code == 2 and "write static items or a link to the drive list instead" in live_res.output
+    static = {"title": "Static", "blocks": [{"kind": "text", "text": "ok"}]}
+    assert CliRunner().invoke(main, ["page", "ask-1", json.dumps(static)]).exit_code == 1
     assert "page" in TOOLS
 
 
