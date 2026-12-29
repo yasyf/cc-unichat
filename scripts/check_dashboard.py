@@ -3791,6 +3791,249 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             ctx.close()
 
 
+def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    """Keyboard shortcuts: ?, g+q/n/a/h, j/k, o, /, 1-9 (<=9), a, u, Esc, Cmd/Ctrl+Enter, and no-retarget refocus guards."""
+    def seed() -> None:
+        store.reset()
+        with store.lock:
+            store.items["orbiter"]["coordinator"] = "lane-orbiter"
+            store.items["orbiter"]["running"] = [
+                {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
+            ]
+            store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
+            store.items["orbiter"]["has_finished_runs"] = True
+            store.items["orbiter"]["history"] = [
+                {"seq": 12, "at": 1700000200, "kind": "merged", "subject": "acme/demo#21", "label": "PR merged", "text": "Merge synthetic index"},
+            ]
+            store.items["orbiter"]["decisions"].append(
+                {
+                    "id": "d-ten",
+                    "title": "Pick synthetic shard bucket (10 options)",
+                    "explanation": "Synthetic ten-option guard.",
+                    "reason": "",
+                    "tables": [],
+                    "consequences": {},
+                    "page_url": None,
+                    "since": 1700009000,
+                    "options": [_opt(f"opt-b{i}", f"Bucket {i}") for i in range(1, 11)],
+                    "recommended": None,
+                    "blocking": None,
+                    "bundle": None,
+                    "revision": "rev-ten-1",
+                }
+            )
+            store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
+            store.items[APPROVAL["drive_id"]] = {
+                "id": APPROVAL["drive_id"],
+                "name": "Synthetic widgets",
+                "waiting": 0,
+                "active": True,
+                "state": "reviewing widget flag",
+                "position": 99,
+                "decisions": [],
+                "counts": {"review": 1},
+                "running": [],
+                "spend": None,
+            }
+
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        seed()
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="load")
+            page.locator(".decision-title", has_text="Choose primary staging mirror").wait_for(timeout=5000)
+            _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="shortcuts orbiter stream")
+            _assert_layout_and_banner(page)
+
+            # 1. ? opens shared shadcn help dialog; dialog blocks board shortcuts; Esc closes it.
+            page.keyboard.press("?")
+            dlg = page.locator("#keys-dialog[role='dialog'][aria-modal='true']")
+            dlg.wait_for(state="visible", timeout=5000)
+            assert dlg.locator("[data-slot='card']").count() == 1
+            assert dlg.locator("[data-slot='button']").count() >= 1
+            assert dlg.locator("[data-slot='badge']").count() >= 10
+            page.keyboard.press("1")
+            page.keyboard.press("j")
+            assert len(store.calls) == 0
+            assert "Choose primary staging mirror" in page.locator(".decision-title").inner_text()
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-help-{label}.png"), full_page=False)
+            page.keyboard.press("Escape")
+            dlg.wait_for(state="hidden", timeout=5000)
+
+            # 2. Modifiers and key repeats are ignored.
+            page.keyboard.press("Control+1")
+            page.keyboard.press("Alt+1")
+            page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat: true, bubbles: true, cancelable: true }))")
+            assert len(store.calls) == 0
+
+            # 3. / calls sibling composer integration hook (ccu:open-question), then falls back to #ask-input; editable ignores shortcuts; Ctrl+Enter submits.
+            hook_target = page.evaluate(
+                """() => new Promise((resolve) => {
+                  const onOpen = (ev) => { ev.preventDefault(); window.removeEventListener('ccu:open-question', onOpen); resolve(ev.detail); };
+                  window.addEventListener('ccu:open-question', onOpen);
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+                })"""
+            )
+            assert hook_target == {"driveId": "orbiter", "itemId": "d-region", "kind": "decision", "revision": "rev-o1"}, hook_target
+            assert page.evaluate("document.activeElement?.id !== 'ask-input'")
+            page.keyboard.press("/")
+            assert page.evaluate("document.activeElement?.id === 'ask-input'")
+            page.keyboard.type("123jko?gu")
+            assert page.locator("#ask-input").input_value() == "123jko?gu"
+            assert len(store.calls) == 0 and dlg.count() == 0
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["action"] == "ask" and store.acts[-1]["value"] == "123jko?gu"
+            page.keyboard.press("Escape")
+            assert page.evaluate("document.activeElement?.id !== 'ask-input'")
+
+            # 4. g then n / a / h / q within 1.5s jump inside selected drive only; stale context focus blocks 1-9 until refocused.
+            page.keyboard.press("g")
+            page.keyboard.press("n")
+            assert page.evaluate("Boolean(document.activeElement?.closest('.running-group'))")
+            page.keyboard.press("g")
+            page.keyboard.press("a")
+            assert page.evaluate("Boolean(document.activeElement?.closest('.finished-workers-group'))")
+            page.keyboard.press("g")
+            page.keyboard.press("h")
+            assert page.evaluate("Boolean(document.activeElement?.closest('.activity-group'))")
+            page.keyboard.press("1")
+            assert len(store.calls) == 0, "Stale context focus must require refocus before answering"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            assert page.evaluate("document.activeElement === document.querySelector('#decision-content .decision-title')")
+            page.keyboard.press("g")
+            time.sleep(1.55)
+            page.keyboard.press("n")
+            assert not page.evaluate("Boolean(document.activeElement?.closest('.running-group'))"), "g chord must expire after 1.5s"
+            page.keyboard.press("g")
+            page.keyboard.press("q")
+            assert page.evaluate("Boolean(document.activeElement?.closest('#waiting-card, #decision-content'))")
+
+            # 5. j / k move across waiting items; 1-9 disabled for >9 options; o opens full view page.
+            page.keyboard.press("j")
+            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            page.keyboard.press("j")
+            page.locator(".decision-title", has_text="Pick synthetic shard bucket (10 options)").wait_for(timeout=5000)
+            page.keyboard.press("1")
+            page.keyboard.press("9")
+            assert len(store.calls) == 0, "1-9 must not fire when decision has >9 options"
+            page.keyboard.press("k")
+            page.keyboard.press("k")
+            page.locator(".decision-title", has_text="Choose primary staging mirror").wait_for(timeout=5000)
+            with page.expect_popup() as popup_info:
+                page.keyboard.press("o")
+            popup = popup_info.value
+            assert urlsplit(popup.url).path == "/api/pages/page-dec-42"
+            popup.close()
+
+            # 6. Stream change mutating question/options requires refocus (+1 step), never retargets, then 1 answers with current revision and u undoes.
+            with store.lock:
+                dec = next(d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-region")
+                dec["revision"] = "rev-o2"
+                dec["options"].append(_opt("opt-hybrid", "Hybrid"))
+            store.emit_stream("orbiter", {"decisions": {"d-region": {"revision": "rev-o2"}}})
+            page.locator(".option-btn[data-option-id='opt-hybrid']").wait_for(state="visible", timeout=5000)
+            page.locator("#status-banner[data-kind='updated']").wait_for(state="visible", timeout=5000)
+            page.keyboard.press("1")
+            assert len(store.calls) == 0, "Changed options/revision must require refocus first"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            assert page.evaluate("document.activeElement === document.querySelector('#decision-content .decision-title')")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"shortcuts-refocus-{label}.png"), full_page=False)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/answers" and r.status == 200):
+                page.keyboard.press("1")
+            assert len(store.calls) == 1
+            assert store.calls[-1]["id"] == "d-region" and store.calls[-1]["option_id"] == "opt-us-west" and store.calls[-1]["revision"] == "rev-o2"
+            page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("u")
+            assert store.acts[-1]["action"] == "undo:d-region" and store.acts[-1]["drive"] == "orbiter"
+            page.locator(".option-btn[data-option-id='opt-us-west']:not(:disabled)").wait_for(timeout=5000)
+
+            # 7. Stream replacement removes focused decision -> 1 must not retarget to replacement without refocus.
+            with store.lock:
+                store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] != "d-region"]
+                store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
+            store.emit_stream("orbiter", {"decisions": {"d-region": None}})
+            page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
+            calls_before = len(store.calls)
+            page.keyboard.press("1")
+            assert len(store.calls) == calls_before, "Replacement decision must not be answered without refocus"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+
+            # 8. Stop form Escape closes and Ctrl+Enter submits.
+            page.locator(".stop-worker-trigger").click()
+            page.locator(".stop-reason-input").focus()
+            page.keyboard.press("Escape")
+            page.locator(".stop-confirm-form").wait_for(state="hidden", timeout=5000)
+            page.locator(".stop-worker-trigger").click()
+            page.locator(".stop-reason-input").fill("keyboard stop")
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                page.keyboard.press("Control+Enter")
+            assert store.acts[-1]["action"] == "stop:task-w1" and store.acts[-1]["expected_run"] == "run-w1" and store.acts[-1]["value"] == "keyboard stop"
+
+            # 9. Drive switch blocks immediate 1 retargeting until refocused; 'a' on drive view never approves.
+            _switch_drive(page, "harbor")
+            page.locator(".decision-title", has_text="Approve synthetic retry cap").wait_for(timeout=5000)
+            page.keyboard.press("a")
+            assert not store.approvals
+            page.keyboard.press("1")
+            assert len(store.calls) == calls_before, "Drive switch must require refocus before 1-9 answers"
+            page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/answers" and r.status == 200):
+                page.keyboard.press("1")
+            assert store.calls[-1]["drive"] == "harbor" and store.calls[-1]["id"] == "h-stale"
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+        # 10. Approval 'a' shortcut: read-only does nothing; authorized approves current head and requires refocus after stale head reload.
+        token = f"synthetic-{secrets.token_hex(16)}"
+        store.set_approval_token(token)
+        store.approve_replies = ["moved", "ok"]
+        auth_ctx = browser.new_context(**ctx_kwargs)
+        auth_ctx.add_init_script(
+            f"if (window === window.top && location.origin === {json.dumps(origin)}) "
+            f"window.__ccuTestApprovalToken = {json.dumps(token)};"
+        )
+        ap_page = auth_ctx.new_page()
+        ap_bad, ap_errs = _attach_guards(ap_page, origin)
+        try:
+            ap_page.goto(origin + APPROVAL_PATH.format(lane="widget-lane"), wait_until="networkidle")
+            ap_page.locator(".approval-title").wait_for(state="visible", timeout=5000)
+            ap_page.keyboard.press("a")
+            assert not store.approvals
+
+            ap_page.goto("about:blank")
+            ap_page.goto(origin + APPROVAL_PATH.format(lane="approve-lane"), wait_until="networkidle")
+            ap_page.locator(".approval-approve").wait_for(state="visible", timeout=5000)
+            ap_page.keyboard.press("a")
+            ap_page.locator(".approval-facts td", has_text="fedcba987654").wait_for(timeout=5000)
+            assert len(store.approvals) == 1 and store.approvals[0]["head"] == APPROVAL["head"]
+            # Stale head changed -> first 'a' refocuses instead of approving new head
+            ap_page.keyboard.press("a")
+            assert len(store.approvals) == 1, "Changed PR head must require refocus before approving"
+            ap_page.locator("#shortcut-status").wait_for(state="visible", timeout=5000)
+            ap_page.keyboard.press("a")
+            ap_page.locator(".approval-title ~ [role=status]", has_text="Approved head fedcba987654.").wait_for(timeout=5000)
+            assert len(store.approvals) == 2 and store.approvals[1]["head"] == NEW_HEAD
+            assert not ap_bad and not ap_errs, (ap_bad, ap_errs)
+        finally:
+            auth_ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -3843,6 +4086,7 @@ def main() -> int:
                 _run_trial_contrast_flow(browser, origin, store)
                 _run_trial_dark_controls_flow(browser, origin, store)
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
+                _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:

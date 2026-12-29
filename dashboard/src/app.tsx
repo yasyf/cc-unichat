@@ -10,6 +10,7 @@ import {
   type RenderBlocksOptions,
 } from "./decision";
 import { DriveHeader } from "./drive-header";
+import { KeyboardShortcuts, type OpenQuestionHook } from "./shortcuts";
 import { TrialFrame, type TrialBlock } from "./trial";
 import { isPositiveInt } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
@@ -23,6 +24,7 @@ export { DecisionPanel, WaitingList } from "./decision";
 export { DriveHeader, DriveSwitcherMenu, type DriveSwitcherMenuProps } from "./drive-header";
 export { CUSTOM_CSP, TrialFrame, trialDocument, type TrialAssets, type TrialBlock, type TrialFrameProps } from "./trial";
 export * from "./types";
+export * from "./shortcuts";
 export * from "./ui";
 export * from "./use-board";
 
@@ -46,7 +48,7 @@ export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: Link
   return frag;
 }
 
-export function DashboardApp(options: UseBoardOptions = {}) {
+export function DashboardApp(options: UseBoardOptions & { onOpenQuestion?: OpenQuestionHook } = {}) {
   const board = useBoard(options);
   const retainedForPanel = React.useMemo(
     () => (board.retainedAnswer ? { ...board.retainedAnswer, decision: board.activeDecision } : null),
@@ -139,11 +141,12 @@ export function DashboardApp(options: UseBoardOptions = {}) {
           </>
         )}
       </main>
+      <KeyboardShortcuts board={board} onOpenQuestion={options.onOpenQuestion} />
     </>
   );
 }
 
-export function mountDashboard(container: HTMLElement, options: UseBoardOptions = {}): () => void {
+export function mountDashboard(container: HTMLElement, options: UseBoardOptions & { onOpenQuestion?: OpenQuestionHook } = {}): () => void {
   const root = createRoot(container);
   root.render(<DashboardApp {...options} />);
   return () => root.unmount();
