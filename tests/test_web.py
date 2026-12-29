@@ -2377,7 +2377,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
         assert owner_run is not None
 
         # Non-alphabetical task bucket order: working -> stopped -> done -> failed (tests order by min(t.rowid)).
-        da.submit("task", "ask-1", {"brief": "open working task"})
+        da.submit("task", "ask-1", {"brief": "open working task", "role": "job"})
         da.submit("task", "ask-1", {"brief": "stopped task"})
         da.submit("task.stopped", f"task-{da.state.seq}", {"why": "stop", "source": "web"})
         da.submit("task", "ask-1", {"brief": "work done " + ("detail " * 200), "needs": {"node": "work", "criteria": [{"review": True}]}})
@@ -2403,7 +2403,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
         da.submit("decision.answered", d_ans, {"answer": "Yes", "source": "web"})
         clock_at[0] += 5.0
         if da.state[l2_run].inbox:
-            da.submit("run.read", l2_run, {"count": len(da.state[l2_run].inbox)})
+            da.submit("inbox.read", l2_run, {"read": len(da.state[l2_run].inbox)})
         da.submit("decide", ask_l2_open, {"doc": QUESTION | {"title": "Open?"}, "run": l2_run})
         d_open = f"dec-{da.state.seq}"
         da.submit("post.published", f"post-{d_open.removeprefix('dec-')}", {"ref": "https://slack.example/C2/p1"})
@@ -2481,6 +2481,7 @@ async def test_scoped_drive_loaders_parity_ordering_closed_ancestors_and_plans(t
             base_detail = web.drive_detail("ask-1", full_state, clock_at[0], baseline_hist)
             assert got_detail == base_detail
             assert list(got_detail["counts"]) == list(base_detail["counts"]) == ["working", "stopped", "done", "failed"]
+            assert any(p["id"] == d_ans and p["delivered_at"] is not None for p in got_detail["past_decisions"])
             assert [a["id"] for a in got_detail["approvals"]] == [PR]
             assert web._load_drive_spend(sl, clock_at[0]) == web._spend_today(full_state, clock_at[0]) | {"all_time_usd": sl.spend_total()}
 

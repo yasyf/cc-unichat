@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gc
 import itertools
 import json
 import math
@@ -256,6 +257,8 @@ async def serve() -> None:
             store.db.close()
             raise
         dashboard = web.Web(running)
+        gc.collect()
+        gc.freeze()
         try:
             table["subscribe"] = intake.subscriber(running, raw["owner"])
             table["cci.follow"] = cci.follower(running)
@@ -322,6 +325,7 @@ async def serve() -> None:
             await dashboard.close()
             await WATCHER.close()
             store.db.close()
+            gc.unfreeze()
 
 
 @main.command()
