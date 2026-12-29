@@ -127,7 +127,7 @@ jobs:
 
           def top_imports(py: Path, argv: list[str], top_n: int = 15) -> list[tuple[float, float, str]]:
               code = "import sys, ccu\ntry:\n    ccu.main()\nexcept SystemExit:\n    pass\n"
-              r = subprocess.run([str(py), "-X", "importtime", "-c", code, *argv], env=env, capture_output=True, text=True)
+              r = subprocess.run([str(py), "-X", "importtime", "-c", code, *argv], cwd=tmp, env=env, capture_output=True, text=True)
               rows: list[tuple[float, float, str]] = []
               for line in r.stderr.splitlines():
                   if not line.startswith("import time:"):
@@ -152,7 +152,7 @@ jobs:
                   "flags = ' '.join(f'{k}={k in ms}' for k in ('click', 'ccu.ro', 'asyncio', 'httpx', 'jsonschema', 'spawnllm', 'loguru', 'sqlite3', 'subprocess'))\n"
                   "sys.stderr.write(f'TOTAL={len(ms)} CC_UNICHAT={ccu_mods} {flags}\\n')\n"
               )
-              r = subprocess.run([str(py), "-c", code, *argv], env=env, capture_output=True, text=True)
+              r = subprocess.run([str(py), "-c", code, *argv], cwd=tmp, env=env, capture_output=True, text=True)
               return r.stderr.strip().splitlines()[-1]
 
           TIMED_CASES = [

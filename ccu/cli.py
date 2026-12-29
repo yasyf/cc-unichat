@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import click
@@ -19,56 +20,31 @@ import ccu
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     import subprocess
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from typing import IO, Any
 
     from cc_unichat.daemon import Drives
     from cc_unichat.sim import Scenario
 
-HOME = ccu.HOME
-JOB = "job"
-_SPEAKING_ROLES = ("owner", "side")
+HOME, JOB, _SPEAKING_ROLES = ccu.HOME, "job", ("owner", "side")
+_LAZY_ATTRS: dict[str, tuple[str, ...]] = {
+    "daemon": ("Daemon", "Drives"),
+    "doc": ("Doc", "check_options"),
+    "effects": ("EXECUTORS",),
+    "hosts": ("PROFILES",),
+    "judge": ("judge",),
+    "log": ("DriveLog", "Log", "StateError", "WriterLock", "give_back", "hand_over"),
+    "model": ("Effect",),
+    "run": ("WATCHER", "remember_secrets", "replay_remembering_sent"),
+    "sim": ("Scenario", "play", "scripted"),
+    "sim.grade": ("grade", "latency"),
+    "sim.live": ("prefix_tokens", "run", "unready"),
+    "speak": ("ROLES",),
+}
 _LAZY: dict[str, tuple[str, str | None]] = {
-    "asyncio": ("asyncio", None),
-    "httpx": ("httpx", None),
-    "subprocess": ("subprocess", None),
-    "cci": ("cc_unichat.cci", None),
-    "changes": ("cc_unichat.changes", None),
-    "config": ("cc_unichat.config", None),
-    "context": ("cc_unichat.context", None),
-    "drive": ("cc_unichat.drive", None),
-    "hosts": ("cc_unichat.hosts", None),
-    "intake": ("cc_unichat.intake", None),
-    "pages": ("cc_unichat.pages", None),
-    "spend": ("cc_unichat.spend", None),
-    "web": ("cc_unichat.web", None),
-    "webhook": ("cc_unichat.webhook", None),
-    "Daemon": ("cc_unichat.daemon", "Daemon"),
-    "Drives": ("cc_unichat.daemon", "Drives"),
-    "Doc": ("cc_unichat.doc", "Doc"),
-    "check_options": ("cc_unichat.doc", "check_options"),
-    "EXECUTORS": ("cc_unichat.effects", "EXECUTORS"),
-    "PROFILES": ("cc_unichat.hosts", "PROFILES"),
-    "judge": ("cc_unichat.judge", "judge"),
-    "DriveLog": ("cc_unichat.log", "DriveLog"),
-    "Log": ("cc_unichat.log", "Log"),
-    "StateError": ("cc_unichat.log", "StateError"),
-    "WriterLock": ("cc_unichat.log", "WriterLock"),
-    "give_back": ("cc_unichat.log", "give_back"),
-    "hand_over": ("cc_unichat.log", "hand_over"),
-    "Effect": ("cc_unichat.model", "Effect"),
-    "WATCHER": ("cc_unichat.run", "WATCHER"),
-    "remember_secrets": ("cc_unichat.run", "remember_secrets"),
-    "replay_remembering_sent": ("cc_unichat.run", "replay_remembering_sent"),
-    "Scenario": ("cc_unichat.sim", "Scenario"),
-    "play": ("cc_unichat.sim", "play"),
-    "scripted": ("cc_unichat.sim", "scripted"),
-    "grade": ("cc_unichat.sim.grade", "grade"),
-    "latency": ("cc_unichat.sim.grade", "latency"),
-    "prefix_tokens": ("cc_unichat.sim.live", "prefix_tokens"),
-    "run": ("cc_unichat.sim.live", "run"),
-    "unready": ("cc_unichat.sim.live", "unready"),
-    "ROLES": ("cc_unichat.speak", "ROLES"),
+    **{m: (m, None) for m in ("asyncio", "httpx", "subprocess")},
+    **{m: (f"cc_unichat.{m}", None) for m in "cci changes config context drive hosts intake pages spend web webhook".split()},
+    **{a: (f"cc_unichat.{m}", a) for m, attrs in _LAZY_ATTRS.items() for a in attrs},
 }
 
 
