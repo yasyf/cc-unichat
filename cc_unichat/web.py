@@ -994,8 +994,10 @@ class _LiteState:
             }
         if kind == "run_of":
             return {r.id for r in self.of(Run) if r.about == key}
+        if kind == "run_about":
+            return {r.id for r in self.live(Run) if r.role != "judge" and r.about == key}
         if kind == "live_run":
-            return {r.id for r in self.live(Run)}
+            return {r.id for r in self.live(Run) if r.held is None}
         raise ValueError(f"unsupported lite link kind: {kind!r}")
 
 
