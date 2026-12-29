@@ -2614,22 +2614,40 @@ def verify_fixture_invariants(
     return ratios, failures
 
 
+def _extract_fullscans(ca: Mapping[str, Any], cb: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract per-SQL fullscan diagnostics (non-gating, counts + SQL)."""
+    sta: Mapping[str, Any] = ca.get("stmt_stats") or {}
+    stb: Mapping[str, Any] = cb.get("stmt_stats") or {}
+    fullscans: list[dict[str, Any]] = []
+    for sql in sorted(set(sta) | set(stb)):
+        a = sta.get(sql) or {"fullscan": 0, "nvisit": 0}
+        b = stb.get(sql) or {"fullscan": 0, "nvisit": 0}
+        if a["fullscan"] or b["fullscan"]:
+            fullscans.append(
+                {
+                    "sql": sql,
+                    "fullscan_1x": a["fullscan"],
+                    "fullscan_10x": b["fullscan"],
+                    "nvisit_1x": a["nvisit"],
+                    "nvisit_10x": b["nvisit"],
+                }
+            )
+    return sorted(fullscans, key=lambda x: -max(x["fullscan_1x"], x["fullscan_10x"]))[:10]
+
+
 def _build_mismatch_detail(
     ca: Mapping[str, Any], cb: Mapping[str, Any], sa: Mapping[str, Any], sb: Mapping[str, Any], flags: Sequence[str]
 ) -> dict[str, Any]:
-    """Extract concise per-SQL loop, fullscan, trigger, uncounted, write-table, and output diffs for a failing op."""
+    """Extract concise per-SQL loop, trigger, uncounted, write-table, and output diffs for a failing op."""
     sta: Mapping[str, Any] = ca.get("stmt_stats") or {}
     stb: Mapping[str, Any] = cb.get("stmt_stats") or {}
     all_sqls = sorted(set(sta) | set(stb))
     loop_diffs: list[dict[str, Any]] = []
-    fullscans: list[dict[str, Any]] = []
     trig_diffs: list[dict[str, Any]] = []
     stmt_write_diffs: list[dict[str, Any]] = []
     for sql in all_sqls:
         a = sta.get(sql) or {"calls": 0, "nvisit": 0, "fullscan": 0, "trigger_reads": 0, "writes": 0, "loops": {}, "writes_by_table": {}}
         b = stb.get(sql) or {"calls": 0, "nvisit": 0, "fullscan": 0, "trigger_reads": 0, "writes": 0, "loops": {}, "writes_by_table": {}}
-        if a["fullscan"] or b["fullscan"]:
-            fullscans.append({"sql": sql, "fullscan_1x": a["fullscan"], "fullscan_10x": b["fullscan"], "nvisit_1x": a["nvisit"], "nvisit_10x": b["nvisit"]})
         la, lb = a.get("loops") or {}, b.get("loops") or {}
         for expl in sorted(set(la) | set(lb)):
             va, vb = la.get(expl, 0), lb.get(expl, 0)
@@ -2660,7 +2678,7 @@ def _build_mismatch_detail(
     }
     return {
         "loop_diffs": sorted(loop_diffs, key=lambda x: -abs(x["nvisit_10x"] - x["nvisit_1x"]))[:10],
-        "fullscans": sorted(fullscans, key=lambda x: -max(x["fullscan_1x"], x["fullscan_10x"]))[:10],
+        "fullscans": _extract_fullscans(ca, cb),
         "trig_diffs": sorted(trig_diffs, key=lambda x: -abs(x["trig_10x"] - x["trig_1x"]))[:10],
         "stmt_write_diffs": stmt_write_diffs[:10],
         "write_breakdown": w_breakdown,
@@ -2676,7 +2694,10 @@ def compare_strict(
     ops: Sequence[str],
     allow_all_time_spend_diff: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Strict absolute equality gate (== on rows_read, rows_written, trigger_reads, breakdown, output)."""
+    """Strict absolute equality gate (== on rows_read, rows_written, trigger_reads, FTS, breakdown, output, uncounted).
+
+    Fullscan steps are recorded separately as non-gating diagnostics per 1794086 (rows read/written only).
+    """
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
     for op in ops:
@@ -2721,10 +2742,9 @@ def compare_strict(
         )
         if bd_b != bd_a:
             flags.append("WRITE_BREAKDOWN_DIFF")
-        if ca["fullscan_steps"] or cb["fullscan_steps"]:
-            flags.append("FULLSCAN")
         if flags:
             failures.append(f"{op}: {', '.join(flags)}")
+        fscan_diag = _extract_fullscans(ca, cb) if (ca["fullscan_steps"] or cb["fullscan_steps"]) else []
         rows.append(
             {
                 "op": op,
@@ -2737,7 +2757,9 @@ def compare_strict(
                 "write_1x": ca["rows_written"],
                 "write_10x": cb["rows_written"],
                 "write_sub_10x": f"t={cb['table_writes']}/i={cb['index_writes']}/fts={cb['fts_rows_written']}",
+                "fscan_1x": ca["fullscan_steps"],
                 "fscan_10x": cb["fullscan_steps"],
+                "fullscan_diagnostics": fscan_diag,
                 "vm_1x": ca["vm_steps"],
                 "vm_10x": cb["vm_steps"],
                 "pages_1x": ca["pages_hit"] + ca["pages_miss"],
@@ -2753,7 +2775,7 @@ def compare_strict(
 def summarize_growing_drive_list(
     res_1x: Mapping[str, Any], meta_1x: Mapping[str, Any], res_full: Mapping[str, Any], meta_full: Mapping[str, Any]
 ) -> tuple[dict[str, Any], list[str]]:
-    """Report actual unnormalized totals for GET /api/drives when drive count grows (24 -> 240)."""
+    """Report actual unnormalized totals and hot-drive summary for GET /api/drives when drive count grows (24 -> 240)."""
     ra, rb = res_1x["page:drives_list"], res_full["page:drives_list"]
     ca, cb = ra["counts"], rb["counts"]
     sa, sb = ra["output_sig"], rb["output_sig"]
@@ -2771,8 +2793,7 @@ def summarize_growing_drive_list(
         flags.append("UNCOUNTED")
     if ca["rows_written"] != 0 or cb["rows_written"] != 0:
         flags.append("UNEXPECTED_WRITES")
-    if ca["fullscan_steps"] or cb["fullscan_steps"]:
-        flags.append("FULLSCAN")
+    fscan_diag = _extract_fullscans(ca, cb) if (ca["fullscan_steps"] or cb["fullscan_steps"]) else []
     out = {
         "op": "page:drives_list (growing drive count, unnormalized actual totals)",
         "drives_1x": len(sa["drives"]),
@@ -2781,13 +2802,61 @@ def summarize_growing_drive_list(
         "rows_read_10x_full": cb["rows_read"],
         "rows_written_1x": ca["rows_written"],
         "rows_written_10x_full": cb["rows_written"],
+        "fullscan_1x": ca["fullscan_steps"],
         "fullscan_10x_full": cb["fullscan_steps"],
+        "fullscan_diagnostics": fscan_diag,
         "pages_1x": ca["pages_hit"] + ca["pages_miss"],
         "pages_10x_full": cb["pages_hit"] + cb["pages_miss"],
+        "hot_drive": hot,
+        "hot_drive_summary_1x": hot_a,
+        "hot_drive_summary_10x_full": hot_b,
         "hot_drive_summary_equal": hot_a == hot_b,
         "flags": flags,
     }
     return out, [f"growing_drive_list: {', '.join(flags)}"] if flags else []
+
+
+def _collect_fullscan_diagnostics(
+    comp_h: Sequence[Mapping[str, Any]], comp_f: Sequence[Mapping[str, Any]], gdl: Mapping[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect explicit non-gating fullscan diagnostics (counts + SQL) separately from row failures."""
+    def _from_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "op": r["op"],
+                "row_status": "PASS" if not r["flags"] else "FAIL: " + ",".join(r["flags"]),
+                "read_1x": r["read_1x"],
+                "read_10x": r["read_10x"],
+                "write_1x": r["write_1x"],
+                "write_10x": r["write_10x"],
+                "fullscan_1x": r["fscan_1x"],
+                "fullscan_10x": r["fscan_10x"],
+                "statements": r.get("fullscan_diagnostics") or [],
+            }
+            for r in rows
+            if r["fscan_1x"] or r["fscan_10x"] or r.get("fullscan_diagnostics")
+        ]
+
+    gdl_items: list[dict[str, Any]] = []
+    if gdl["fullscan_1x"] or gdl["fullscan_10x_full"] or gdl.get("fullscan_diagnostics"):
+        gdl_items.append(
+            {
+                "op": "page:drives_list",
+                "row_status": "PASS" if not gdl["flags"] else "FAIL: " + ",".join(gdl["flags"]),
+                "read_1x": gdl["rows_read_1x"],
+                "read_10x": gdl["rows_read_10x_full"],
+                "write_1x": gdl["rows_written_1x"],
+                "write_10x": gdl["rows_written_10x_full"],
+                "fullscan_1x": gdl["fullscan_1x"],
+                "fullscan_10x": gdl["fullscan_10x_full"],
+                "statements": gdl.get("fullscan_diagnostics") or [],
+            }
+        )
+    return {
+        "10x_history": _from_rows(comp_h),
+        "10x_full": _from_rows(comp_f),
+        "growing_drive_list": gdl_items,
+    }
 
 
 def _format_table(title: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -2805,7 +2874,7 @@ def _format_table(title: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
         lines.append(
             f"| `{r['op']}` | {r['read_1x']} | {r['read_10x']} ({r['read_sub_10x']}) | {r['trig_1x']}->{r['trig_10x']} | "
             f"{r['write_1x']} | {r['write_10x']} ({r['write_sub_10x']}) | "
-            f"{r['fscan_10x']} | {r['pages_1x']}->{r['pages_10x']} | {st} |"
+            f"{r['fscan_1x']}->{r['fscan_10x']} | {r['pages_1x']}->{r['pages_10x']} | {st} |"
         )
     lines.append("")
     return lines
@@ -2834,10 +2903,6 @@ def _format_mismatches(title: str, rows: Sequence[Mapping[str, Any]]) -> list[st
         lines.append(f"- **`{r['op']}`** (`{', '.join(r['flags'])}`)")
         for ld in md.get("loop_diffs") or []:
             lines.append(f"  - loop `{ld['nvisit_1x']}->{ld['nvisit_10x']}` ({ld['explain']}): `{ld['sql']}`")
-        for fs in md.get("fullscans") or []:
-            lines.append(
-                f"  - fullscan `{fs['fullscan_1x']}->{fs['fullscan_10x']}` (nvisit `{fs['nvisit_1x']}->{fs['nvisit_10x']}`): `{fs['sql']}`"
-            )
         for td in md.get("trig_diffs") or []:
             lines.append(f"  - trigger rows `{td['trig_1x']}->{td['trig_10x']}`: `{td['sql']}`")
         if any(f in r["flags"] for f in ("WRITE_DIFF", "WRITE_BREAKDOWN_DIFF")):
@@ -2856,6 +2921,36 @@ def _format_mismatches(title: str, rows: Sequence[Mapping[str, Any]]) -> list[st
     return lines
 
 
+def _format_fullscan_diagnostics(diag: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[str]:
+    lines = ["## 4. Fullscan Diagnostics (Non-Gating — Not Row Failures)"]
+    any_row = False
+    for section, label in (
+        ("10x_history", "1x vs 10x_history"),
+        ("10x_full", "1x vs 10x_full"),
+        ("growing_drive_list", "growing_drive_list (1x vs 10x_full)"),
+    ):
+        items = diag.get(section) or ()
+        if not items:
+            continue
+        any_row = True
+        lines.append(f"### {label}")
+        for it in items:
+            lines.append(
+                f"- **`{it['op']}`** (row_gate=`{it['row_status']}`, "
+                f"reads `{it['read_1x']}->{it['read_10x']}`, writes `{it['write_1x']}->{it['write_10x']}`, "
+                f"fullscan_steps `{it['fullscan_1x']}->{it['fullscan_10x']}`)"
+            )
+            for fs in it.get("statements") or []:
+                lines.append(
+                    f"  - fullscan `{fs['fullscan_1x']}->{fs['fullscan_10x']}` "
+                    f"(nvisit `{fs['nvisit_1x']}->{fs['nvisit_10x']}`): `{fs['sql']}`"
+                )
+    if not any_row:
+        lines.append("- None (`fullscan_steps == 0` across all comparisons).")
+    lines.append("")
+    return lines
+
+
 def format_markdown(report: Mapping[str, Any]) -> str:
     f1, fh, ff = report["fixtures"]["1x"], report["fixtures"]["10x_history"], report["fixtures"]["10x_full"]
     gdl = report["growing_drive_list"]
@@ -2866,8 +2961,9 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     mode_tag = " [SMOKE ONLY — NOT FINAL 1x/10x GATE]" if report["mode"] == "smoke" else ""
     lines = [
         f"# SQLite-Only Row-Count Gate Evidence (`{report['candidate_sha']}`){mode_tag}",
-        "**Scope**: SQLite-only (`rows_read`, `rows_written`, `trigger_reads`, `fullscan_steps`, "
-        "`pages_hit`/`pages_miss`). Does **not** measure in-memory Python loops, reducer/JSON CPU, latency, or RSS. "
+        "**Scope**: SQLite-only rows read/written gate (`rows_read`, `rows_written`, `trigger_reads`, FTS, write breakdown, "
+        "output/effect parity, uncounted checks; `fullscan_steps` and `pages_hit`/`pages_miss` are non-gating diagnostics). "
+        "Does **not** measure in-memory Python loops, reducer/JSON CPU, latency, or RSS. "
         "B-tree cursor movements are excluded per 1794086.",
         (
             f"- Instrumented SQLite: `{rt['instrumented_sqlite_version']}` "
@@ -2905,11 +3001,18 @@ def format_markdown(report: Mapping[str, Any]) -> str:
         *_format_mismatches("Mismatch Breakdown: `1x` vs `10x_full`", report["comparison_full"]),
         "## 3. Growing Drive List & Fixture Spend Totals (Unnormalized Actual Totals)",
         (
-            f"- `GET /api/drives`: drives `{gdl['drives_1x']} -> {gdl['drives_10x_full']}`, "
+            f"- `GET /api/drives` (raw totals, unnormalized): drives `{gdl['drives_1x']} -> {gdl['drives_10x_full']}`, "
             f"actual `rows_read` `{gdl['rows_read_1x']} -> {gdl['rows_read_10x_full']}`, "
             f"`rows_written` `{gdl['rows_written_1x']} -> {gdl['rows_written_10x_full']}`, "
-            f"`fullscan` `{gdl['fullscan_10x_full']}`, `hot_drive_summary_equal={gdl['hot_drive_summary_equal']}`, "
+            f"`pages` `{gdl['pages_1x']} -> {gdl['pages_10x_full']}`, "
+            f"`fullscan_diag` `{gdl['fullscan_1x']} -> {gdl['fullscan_10x_full']}`, "
             f"status=`{'PASS' if not gdl['flags'] else 'FAIL: ' + ','.join(gdl['flags'])}`"
+        ),
+        (
+            f"- `GET /api/drives` hot drive (`{gdl['hot_drive']}`) summary: "
+            f"`equal={gdl['hot_drive_summary_equal']}`, "
+            f"`1x={json.dumps(gdl['hot_drive_summary_1x'], sort_keys=True)}`, "
+            f"`10x_full={json.dumps(gdl['hot_drive_summary_10x_full'], sort_keys=True)}`"
         ),
         (
             f"- `page:spend` actuals: `1x` today=${sp_1['today_usd']} all_time=${sp_1['all_time_usd']}; "
@@ -2917,6 +3020,7 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             f"`10x_full` today=${sp_f['today_usd']} all_time=${sp_f['all_time_usd']}"
         ),
         "",
+        *_format_fullscan_diagnostics(report.get("fullscan_diagnostics") or {}),
         f"**Verdict (SQLite-only{', smoke' if report['mode'] == 'smoke' else ''})**: "
         f"`{'PASS' if not report['failures'] else 'FAIL'}` ({len(report['failures'])} issue(s)).",
     ]
@@ -3080,6 +3184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     gdl, fail_g = summarize_growing_drive_list(
         results["1x"], fixtures["1x"], results["10x_full"], fixtures["10x_full"]
     )
+    fullscan_diag = _collect_fullscan_diagnostics(comp_h, comp_f, gdl)
     failures = fail_fix + [f"[10x_history] {x}" for x in fail_h] + [f"[10x_full] {x}" for x in fail_f] + fail_g
 
     report = {
@@ -3097,6 +3202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "comparison_history": comp_h,
         "comparison_full": comp_f,
         "growing_drive_list": gdl,
+        "fullscan_diagnostics": fullscan_diag,
         "failures": failures,
         "limitations": limitations,
         "exclusions": list(EXCLUSIONS),
