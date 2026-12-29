@@ -3884,7 +3884,7 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
                   document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
                 })"""
             )
-            assert hook_target == {"driveId": "orbiter", "itemId": "d-region", "kind": "decision", "revision": "rev-o1"}, hook_target
+            assert hook_target == {"driveId": "orbiter", "itemId": "d-oldest", "kind": "decision", "revision": "rev-o1"}, hook_target
             assert page.evaluate("document.activeElement?.id !== 'ask-input'")
             page.keyboard.press("/")
             assert page.evaluate("document.activeElement?.id === 'ask-input'")
@@ -3939,10 +3939,10 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
 
             # 6. Stream change mutating question/options requires refocus (+1 step), never retargets, then 1 answers with current revision and u undoes.
             with store.lock:
-                dec = next(d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-region")
+                dec = next(d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-oldest")
                 dec["revision"] = "rev-o2"
                 dec["options"].append(_opt("opt-hybrid", "Hybrid"))
-            store.emit_stream("orbiter", {"decisions": {"d-region": {"revision": "rev-o2"}}})
+            store.emit_stream("orbiter", {"decisions": {"d-oldest": {"revision": "rev-o2"}}})
             page.locator(".option-btn[data-option-id='opt-hybrid']").wait_for(state="visible", timeout=5000)
             page.locator("#status-banner[data-kind='updated']").wait_for(state="visible", timeout=5000)
             page.keyboard.press("1")
@@ -3956,18 +3956,18 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             with page.expect_response(lambda r: urlsplit(r.url).path == "/api/answers" and r.status == 200):
                 page.keyboard.press("1")
             assert len(store.calls) == 1
-            assert store.calls[-1]["id"] == "d-region" and store.calls[-1]["option_id"] == "opt-us-west" and store.calls[-1]["revision"] == "rev-o2"
+            assert store.calls[-1]["id"] == "d-oldest" and store.calls[-1]["option_id"] == "opt-us-west" and store.calls[-1]["revision"] == "rev-o2"
             page.locator(".decision-undo-btn:not(:disabled)").wait_for(timeout=5000)
             with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
                 page.keyboard.press("u")
-            assert store.acts[-1]["action"] == "undo:d-region" and store.acts[-1]["drive"] == "orbiter"
+            assert store.acts[-1]["action"] == "undo:d-oldest" and store.acts[-1]["drive"] == "orbiter"
             page.locator(".option-btn[data-option-id='opt-us-west']:not(:disabled)").wait_for(timeout=5000)
 
             # 7. Stream replacement removes focused decision -> 1 must not retarget to replacement without refocus.
             with store.lock:
                 store.items["orbiter"]["decisions"] = [d for d in store.items["orbiter"]["decisions"] if d["id"] == "d-unknown"]
                 store.items["orbiter"]["waiting"] = len(store.items["orbiter"]["decisions"])
-            store.emit_stream("orbiter", {"decisions": {"d-region": None, "d-ten": None}})
+            store.emit_stream("orbiter", {"decisions": {"d-oldest": None, "d-ten": None}})
             page.locator(".decision-title", has_text="Keep <script>alert(1)</script> literal?").wait_for(timeout=5000)
             calls_before = len(store.calls)
             page.keyboard.press("1")
