@@ -3435,7 +3435,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
                 dm = Daemon(rw, execs, now=lambda: {at + 60!r})
                 def mailbox_count(s, lid):
                     ln = s[lid]
-                    return len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
+                    return len(ln.held) + len(ln.pending) + (len(s[ln.run].inbox) if ln.run else 0)
                 before_n = mailbox_count(dm.state, "lane-a")
                 dm.submit("cci.record", "cci:ccu", {{"seq": 10, "to": ["lane-a@ccu"], "text": "old"}})
                 assert mailbox_count(dm.state, "lane-a") == before_n
@@ -3837,7 +3837,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
     with closing((ro := Log(dest, readonly=True)).db):
         before_st = ro.replay()
         expected_runs = len(list(before_st.of(Run)))
-        expected_sent = {k: [v[0], v[1]] for k, v in ro.sent().items()}
+        expected_sent = json.loads(json.dumps(log.enc(ro.sent())))
         assert sum(r.dollars for r in before_st.of(Run)) == 210.0 and ro.queued() == []
         assert [(oid, eff.kind) for oid, eff in ro.pending()] == [("return:transport", "subscribe"), ("return:cci:ccu", "cci.follow"), ("return:cci:context", "cci.follow")]
 
@@ -3875,7 +3875,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
             import cc_unichat
             assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve()), cc_unichat.__file__
             from cc_unichat import cci, cli, config, daemon, hosts, intake, pi, run, spend, web, webhook
-            from cc_unichat.log import Log
+            from cc_unichat.log import Log, enc
             from cc_unichat.model import Ask, Run, Task
             assert cli.HOME == Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat" and config.problems() == []
             pi_cfg = hosts.PROFILES["pi"]
@@ -3966,7 +3966,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
                             "before_seq": before_state.seq, "after_seq": after_state.seq,
                             "startup_events": new_events, "spawned": [(eid, k) for eid, k, _ in spawned],
                             "pending": pending, "queued": queued, "defects": dict(after_state.defects),
-                            "sent": dict(run.SENT), "run_count": runs_before,
+                            "sent": enc(dict(run.SENT)), "run_count": runs_before,
                             "total_dollars": sum(r.dollars for r in after_state.of(Run)),
                             "steer_preserved": dm.log.db.execute("select 1 from state where key = 'steer:steer-req-1'").fetchone() is not None,
                             "heard_rows": [r[0] for r in dm.log.db.execute("select frame from heard order by frame").fetchall()],
