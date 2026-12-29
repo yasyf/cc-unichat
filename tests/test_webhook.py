@@ -1232,7 +1232,7 @@ async def test_drives_close_stops_pending_inbox_callbacks_late_wakes_and_preserv
         s0 = State(seq=1).put(
             Lane(id="lane-a", wait=None, channel="C-drive-a"),
             Ask(id="drive-a", wait=OWNER, words="drive-a", source="C-drive-a/1", lane="lane-a"),
-            Change(id="acme/app#10", wait=None, repo="acme/app", number=10, branch="feat", head=H1, read=H1, ready=True),
+            Change(id="acme/app#10", wait=OWNER, ask="drive-a", lane="lane-a", repo="acme/app", number=10, branch="feat", head=H1, read=H1, active=1.0),
         )
         store.persist("drive-a", State(), s0, {}, full=True)
         store.db.execute("insert into events values(1, 'drive-a', 1.0, 'seed', 'drive-a', '{}')")
