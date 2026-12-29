@@ -1021,19 +1021,6 @@ def logged(subject: str, kind: str, text: str, drive: str, after: int, before: i
     echo_read("log", subject, dict(of=kind, text=text, drive=drive, after=after, before=before, limit=limit))
 
 
-@main.command(name="index", hidden=True)
-@click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-def index_history(path: Path) -> None:
-    """Index the text of events logged at PATH before it had a search index, newest first; rerun to resume."""
-    from contextlib import closing
-
-    try:
-        with closing((store := _lazy("DriveLog")(path)).db):
-            click.echo(f"indexed {store.fill()} events")
-    except _lazy("StateError") as error:
-        raise click.ClickException(str(error)) from None
-
-
 @main.command(name="spend")
 @click.argument("drive", required=False, default="")
 @click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")

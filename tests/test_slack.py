@@ -2554,17 +2554,25 @@ async def test_seven_cross_drive_answers_refresh_nine_posts_once_across_restart(
         legacy_state = legacy_state.put(replace(legacy_state[pid], wait=None, ref=pub["ref"], drawn=pub["drawn"]))
     assert all(flag(c, "--text").startswith("🙋 ") for c in fake.sent("send")[7:16])
 
-    legacy_path, drives_path = tmp_path / "legacy.db", tmp_path / "drives.db"
-    legacy = Log(legacy_path)
-    legacy.db.execute("begin immediate")
-    with legacy.db:
-        legacy.persist(State(), legacy_state, {}, full=True)
+    drives_path = tmp_path / "drives.db"
     store = log.DriveLog(drives_path)
-    try:
-        mapping = {lid: aid for aid, (lid, _) in dec_lanes.items()}
-        assert log.carry(legacy, store, mapping).drives == ("ask-a", "ask-b", "ask-c", "ask-d")
-    finally:
-        legacy.db.close()
+    ch_drive = {ch: aid for aid, (_, ch) in dec_lanes.items()}
+    by_drive: dict[str, list[Any]] = {aid: [] for aid in dec_lanes}
+    for s in legacy_state.subjects.values():
+        owner = (
+            s.id
+            if isinstance(s, Ask)
+            else next(aid for aid, (lid, _) in dec_lanes.items() if lid == s.id)
+            if isinstance(s, Lane)
+            else s.ask
+            if hasattr(s, "ask") and s.ask
+            else ch_drive[s.channel]
+        )
+        by_drive[owner].append(s)
+    store.db.execute("begin immediate")
+    with store.db:
+        for aid, subs in by_drive.items():
+            store.persist(aid, State(), replace(State().put(*subs), seq=20), {}, full=True)
 
     async def do_publish(_id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         return await channel.publish(state[effect.data["post"]], state, effect.data.get("force", False))
