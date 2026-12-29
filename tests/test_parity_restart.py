@@ -643,8 +643,8 @@ async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_acro
             dm.ready = True
         dr1.started()
         dr1.resume()
-        ev_other_1 = len(store1.of("ask-other").events(after=0))
         srv1 = await webhook.listen(dr1, key, port=0)
+        ev_other_1 = len(store1.of("ask-other").events(after=0))
         assert await send_merged_pr(srv1.sockets[0].getsockname()[1], "gh-cfg-bad-1", 101, broken_full) == 200
         await wait_intake(dr1, 1)
         assert killed == []
@@ -678,8 +678,8 @@ async def test_github_context_bad_merged_config_keeps_old_one_operator_mail_acro
         dr2.started()
         dr2.resume()
         await _settle(dr2)
-        ev_other_2 = len(store2.of("ask-other").events(after=0))
         srv2 = await webhook.listen(dr2, key, port=0)
+        ev_other_2 = len(store2.of("ask-other").events(after=0))
         port2 = srv2.sockets[0].getsockname()[1]
 
         # Non-config merge across restart: still 1 operator mail total, 0 SIGTERM, ask-other untouched.
