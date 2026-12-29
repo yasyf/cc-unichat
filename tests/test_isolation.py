@@ -6561,6 +6561,7 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
     srv = await asyncio.start_unix_server(slack_sock, sock_path)
     reacts: list[tuple[str, str]] = []
     replies: list[tuple[str, str, str]] = []
+    starts: list[Effect] = []
 
     async def fake_react(_oid: str, eff: Effect, _st: State) -> tuple[str, str, dict[str, Any]]:
         reacts.append((eff.data["ref"], eff.data["emoji"]))
@@ -6569,6 +6570,9 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
     async def fake_reply(_oid: str, eff: Effect, _st: State) -> tuple[str, str, dict[str, Any]]:
         replies.append((eff.data["ref"], eff.data["text"], eff.data["key"]))
         return "slack.replied", eff.data["ref"], {"key": eff.data["key"]}
+
+    async def fake_start(_oid: str, eff: Effect, _st: State) -> None:
+        starts.append(eff)
 
     async def noop(*_: Any) -> None:
         return None
@@ -6595,9 +6599,14 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
     hear_link = "https://acme.slack.com/archives/C_HEAR/p1800000000000300"
     f_person = {"id": "f-person", "kind": "message", "user": "U2", "channel": "D0OWNER01", "ts": "1800000000.000010", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000010", "text": "hi from someone else"}
     f_foreign = {"id": "f-foreign", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000020", "thread_ts": "1700050997.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000020?thread_ts=1700050997.000100&cid=D0OWNER01", "text": "reply to foreign card"}
+    f_dm_plain = {"id": "f-dm-plain", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000025", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000025", "text": "check billing latency"}
+    f_dm_other_ans = {"id": "f-dm-other-ans", "kind": "message", "user": "U_SESS", "channel": "D0OWNER01", "ts": "1800000000.000026", "thread_ts": "1800000000.000025", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000026?thread_ts=1800000000.000025&cid=D0OWNER01", "text": "another session answering in shared DM"}
+    f_dm_other_reply = {"id": "f-dm-other-reply", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000027", "thread_ts": "1800000000.000025", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000027?thread_ts=1800000000.000025&cid=D0OWNER01", "text": "1"}
+    f_dm_claude = {"id": "f-dm-claude", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000028", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000028", "text": "@claude check ccu-rehearsal PR"}
+    f_dm_other_mention = {"id": "f-dm-other-mention", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000029", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000029", "text": "<@U0OTHER01> check this"}
     f_chatter = {"id": "f-chatter", "kind": "message", "user": "U1", "channel": "C_RANDOM", "ts": "1800000000.000030", "link": "https://acme.slack.com/archives/C_RANDOM/p1800000000000030", "text": "just chatting"}
-    f_dm = {"id": "f-dm-1", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000100", "link": dm_link, "text": "check billing latency"}
-    f_mention = {"id": "f-mention-1", "kind": "message", "user": "U1", "channel": "C_OTHER", "ts": "1800000000.000200", "link": mention_link, "text": "<@U0BOT01> start a new project for billing"}
+    f_dm = {"id": "f-dm-1", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000100", "link": dm_link, "text": "@ccu check billing latency"}
+    f_mention = {"id": "f-mention-1", "kind": "message", "user": "U1", "channel": "C_OTHER", "ts": "1800000000.000200", "link": mention_link, "text": "ccu: start a new project for billing"}
     f_hear = {"id": "f-hear-1", "kind": "message", "user": "U1", "channel": "C_HEAR", "ts": "1800000000.000300", "link": hear_link, "text": "deploy status?"}
     f_pick_closed = {"id": "f-pick-closed", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000110", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000110?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "lane-paused"}
     f_pick_ambig = {"id": "f-pick-ambig", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000120", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000120?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "alpha or beta"}
@@ -6607,13 +6616,17 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
     f_dm_follow = {"id": "f-dm-follow", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000150", "thread_ts": "1800000000.000100", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000150?thread_ts=1800000000.000100&cid=D0OWNER01", "text": "also check EU latency"}
 
     def make_execs() -> dict[str, Any]:
-        return dict.fromkeys(("hear", "cci.reads", "publish", "judge", "title", "status", "run.start", "operator.tell"), noop) | {
+        return dict.fromkeys(("hear", "cci.reads", "publish", "judge", "title", "status", "operator.tell"), noop) | {
             "react": fake_react,
             "slack.reply": fake_reply,
+            "run.start": fake_start,
         }
 
+    shared_dm_silent = (f_person, f_foreign, f_dm_plain, f_dm_other_ans, f_dm_other_reply, f_dm_claude, f_dm_other_mention)
+
     try:
-        # Phase 1: Silent cases stay silent; DM, @mention, and repo-hear channel prompt once; closed/ambiguous/bad picks refuse safely.
+        # Phase 1: Shared owner DM (root, @claude, foreign thread, other-session answer + reply) stays completely silent;
+        # ccu-addressed DM, ccu-addressed channel, and repo-hear channel prompt once; closed/ambiguous/bad picks refuse safely.
         st1 = log.DriveLog(db_path)
         ex1 = make_execs()
         dr1 = Drives(st1, ex1, now=lambda: at + 1.0, fault_mailbox="")
@@ -6623,10 +6636,10 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
             dr1.resume()
             dr1.daemons["ask-alpha"].submit("transport.start", intake.TRANSPORT, {})
             await wait_for(lambda: len(conns) == 1)
-            for fr in (f_person, f_foreign, f_chatter, f_dm, f_mention, f_hear, f_pick_closed, f_pick_ambig, f_pick_bad):
+            for fr in (*shared_dm_silent, f_chatter, f_dm, f_mention, f_hear, f_pick_closed, f_pick_ambig, f_pick_bad):
                 conns[-1].put_nowait(fr)
             await wait_for(lambda: len(replies) == 6 and len(reacts) == 3 and "f-pick-bad" in acked)
-            assert "f-person" in acked and "f-foreign" in acked and "f-chatter" not in acked
+            assert {fr["id"] for fr in shared_dm_silent} <= set(acked) and "f-chatter" not in acked
             assert {r[0] for r in reacts} == {dm_link, mention_link, hear_link}
             assert all(emoji == "eyes" for _, emoji in reacts)
             init_replies = {ref: txt for ref, txt, key in replies if not key.startswith("pick-err-")}
@@ -6641,10 +6654,13 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
             assert any("Couldn't match" in t for t in err_txts)
             assert set(dr1.daemons) == {"ask-alpha", "ask-beta", "ask-paused", "ask-closed"}
             assert all(len(list(d.state.of(Ask))) == 1 for d in dr1.daemons.values())
+            assert starts == []
+            assert st1.db.execute("select count(*) from unclaimed where frame != 'f-chatter'").fetchone()[0] == 0
+            assert all(st1.find_slack_pick_by_frame(fr["id"]) is None for fr in shared_dm_silent)
         finally:
             await close_dr(dr1, st1)
 
-        # Phase 2: Restart + redeliver all Phase-1 picker frames (ZERO duplicate reacts/replies!), then pick open drives!
+        # Phase 2: Restart + redeliver shared-DM silent frames AND Phase-1 picker frames (ZERO duplicate reacts/replies/starts!), then pick open drives!
         reacts_before, replies_before = len(reacts), len(replies)
         st2 = log.DriveLog(db_path)
         ex2 = make_execs()
@@ -6657,24 +6673,25 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
                 dr2.daemons["ask-alpha"].submit("transport.start", intake.TRANSPORT, {})
             await wait_for(lambda: len(conns) == 2)
             acked.clear()
-            for fr in (f_dm, f_mention, f_pick_closed, f_pick_ambig, f_pick_bad):
+            for fr in (*shared_dm_silent, f_dm, f_mention, f_pick_closed, f_pick_ambig, f_pick_bad):
                 conns[-1].put_nowait(fr)
-            await wait_for(lambda: set(acked) >= {"f-dm-1", "f-mention-1", "f-pick-closed", "f-pick-ambig", "f-pick-bad"})
+            await wait_for(lambda: set(acked) >= {*(fr["id"] for fr in shared_dm_silent), "f-dm-1", "f-mention-1", "f-pick-closed", "f-pick-ambig", "f-pick-bad"})
             await asyncio.sleep(0.05)
-            assert len(reacts) == reacts_before and len(replies) == replies_before
+            assert len(reacts) == reacts_before and len(replies) == replies_before and starts == []
+            assert all(st2.find_slack_pick_by_frame(fr["id"]) is None for fr in shared_dm_silent)
             conns[-1].put_nowait(f_pick_ok)
             conns[-1].put_nowait(f_pick_mention)
             await wait_for(
-                lambda: any(a.words == "check billing latency" for a in dr2.daemons["ask-alpha"].state.of(Ask))
-                and any(a.words == "<@U0BOT01> start a new project for billing" for a in dr2.daemons["ask-beta"].state.of(Ask))
+                lambda: any(a.words == "@ccu check billing latency" for a in dr2.daemons["ask-alpha"].state.of(Ask))
+                and any(a.words == "ccu: start a new project for billing" for a in dr2.daemons["ask-beta"].state.of(Ask))
             )
             alpha_asks = list(dr2.daemons["ask-alpha"].state.of(Ask))
             beta_asks = list(dr2.daemons["ask-beta"].state.of(Ask))
             assert [(a.words, a.source, a.lane) for a in alpha_asks if a.id != "ask-alpha"] == [
-                ("check billing latency", dm_link, "lane-alpha")
+                ("@ccu check billing latency", dm_link, "lane-alpha")
             ]
             assert [(a.words, a.source, a.lane) for a in beta_asks if a.id != "ask-beta"] == [
-                ("<@U0BOT01> start a new project for billing", mention_link, "lane-beta")
+                ("ccu: start a new project for billing", mention_link, "lane-beta")
             ]
             assert dr2.daemons["ask-alpha"].state["lane-alpha"].channel == "web/lane-alpha"
             assert set(dr2.daemons) == {"ask-alpha", "ask-beta", "ask-paused", "ask-closed"}
@@ -6700,14 +6717,14 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
             await wait_for(lambda: any(a.words == "also check EU latency" for a in dr3.daemons["ask-alpha"].state.of(Ask)))
             assert len(replies) == replies_p2
             alpha_words = [a.words for a in dr3.daemons["ask-alpha"].state.of(Ask)]
-            assert alpha_words.count("check billing latency") == 1
+            assert alpha_words.count("@ccu check billing latency") == 1
             assert alpha_words.count("also check EU latency") == 1
             assert "1" not in alpha_words
             assert all(a.words != "also check EU latency" for a in dr3.daemons["ask-beta"].state.of(Ask))
         finally:
             await close_dr(dr3, st3)
 
-        # Phase 4: No open drives -> DM gets react + single-line "No open drives" reply, ZERO automatic new project!
+        # Phase 4: No open drives -> ccu-addressed DM gets react + single-line "No open drives" reply, ZERO automatic new project!
         empty_db = tmp_path / "no-open.db"
         st_e0 = log.DriveLog(empty_db)
         st_e0.persist(
@@ -6730,7 +6747,7 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
             dr_e.started()
             dr_e.resume()
             before_r = len(replies)
-            f_no_open = {"id": "f-no-open", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000900", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000900", "text": "start a new project"}
+            f_no_open = {"id": "f-no-open", "kind": "message", "user": "U1", "channel": "D0OWNER01", "ts": "1800000000.000900", "link": "https://acme.slack.com/archives/D0OWNER01/p1800000000000900", "text": "@ccu start a new project"}
             assert dr_e.route_event("owner.said", f_no_open["link"], {"frame": f_no_open["id"], "user": "U1", "channel": "D0OWNER01", "text": f_no_open["text"]})
             await wait_for(lambda: len(replies) == before_r + 1)
             assert "No open drives" in replies[-1][1] and "\n" not in replies[-1][1]
@@ -6741,4 +6758,181 @@ async def test_slack_any_channel_picker_silent_cases_restart_and_duplicates(
         drop_conn.set()
         srv.close()
         await srv.wait_closed()
+
+
+@pytest.mark.anyio
+async def test_slack_pick_indexed_lookup_plan_10x_growth_and_crash_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Indexed frame lookup + pending-only plans stay O(1) across 10x completed thread growth (100 -> 1000),
+    fence tables cover both slack_picks and slack_pick_frames, and a crash right after atomic route_slack_pick
+    never loses the original message on restart or duplicate pick."""
+    from cc_unichat.model import OWNER, Ask, Lane, State
+
+    assert "slack_picks" in log.FENCE_TABLES and "slack_pick_frames" in log.FENCE_TABLES
+
+    # 1. Actual SQLite query plans and 10x completed thread growth (100 -> 1000).
+    st = log.DriveLog(tmp_path / "pick-scale.db")
+    try:
+        def seed_completed(start: int, end: int) -> None:
+            with st._tx():
+                st.db.executemany(
+                    "insert into slack_picks (thread, frame, subject, channel, data, options, reacted, replied, routed_drive, at) values (?,?,?,?,?,?,1,1,'ask-alpha',?)",
+                    [
+                        (
+                            f"D0/{i:06d}",
+                            f"f-root-{i}",
+                            f"https://acme.slack.com/archives/D0/p{i:06d}",
+                            "D0",
+                            '{"text":"@ccu done"}',
+                            "[]",
+                            float(i),
+                        )
+                        for i in range(start, end)
+                    ],
+                )
+                st.db.executemany(
+                    "insert into slack_pick_frames (frame, thread, replied) values (?, ?, 1)",
+                    [(f"f-root-{i}", f"D0/{i:06d}") for i in range(start, end)]
+                    + [(f"f-rep-{i}", f"D0/{i:06d}") for i in range(start, end)],
+                )
+
+        seed_completed(0, 100)
+        st.save_slack_pick("D0/pending-1", "f-pend-root", "https://acme.slack.com/archives/D0/p999999", "D0", {"text": "@ccu pending"}, [], 9999.0)
+
+        plan_find = [
+            r[3]
+            for r in st.db.execute(
+                "explain query plan select p.thread, p.frame, p.subject, p.channel, p.data, p.options, p.reacted, p.replied, p.routed_drive, p.at "
+                "from slack_pick_frames f join slack_picks p on p.thread = f.thread where f.frame = ?",
+                ("missing-frame",),
+            )
+        ]
+        assert not any(line.startswith("SCAN ") for line in plan_find), plan_find
+        assert any("PRIMARY KEY" in line for line in plan_find), plan_find
+
+        plan_pending = [
+            r[3]
+            for r in st.db.execute(
+                "explain query plan select p.thread, p.frame, p.subject, p.channel, p.data, p.options, p.reacted, p.replied, p.routed_drive, p.at "
+                "from (select thread from slack_picks where reacted = 0 "
+                "union select thread from slack_picks where replied = 0 "
+                "union select thread from slack_pick_frames where replied = 0) q "
+                "join slack_picks p on p.thread = q.thread order by p.at, p.thread"
+            )
+        ]
+        plan_pending_txt = "\n".join(plan_pending)
+        for idx in ("slack_picks_unreacted", "slack_picks_unreplied", "slack_pick_frames_pending"):
+            assert idx in plan_pending_txt, plan_pending
+        assert not any(("slack_picks" in ln or "slack_pick_frames" in ln) and "USING " not in ln for ln in plan_pending), plan_pending
+
+        def count_steps(fn: Any) -> tuple[Any, int]:
+            steps = 0
+
+            def tick() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            st.db.set_progress_handler(tick, 1)
+            try:
+                return fn(), steps
+            finally:
+                st.db.set_progress_handler(None, 0)
+
+        (miss_100, s_miss_100) = count_steps(lambda: st.find_slack_pick_by_frame("missing-frame"))
+        (hit_100, s_hit_100) = count_steps(lambda: st.find_slack_pick_by_frame("f-rep-50"))
+        (pend_100, s_pend_100) = count_steps(st.pending_slack_picks)
+        assert miss_100 is None and hit_100 is not None and hit_100["thread"] == "D0/000050"
+        assert [p["thread"] for p in pend_100] == ["D0/pending-1"]
+
+        seed_completed(100, 1000)
+
+        (miss_1000, s_miss_1000) = count_steps(lambda: st.find_slack_pick_by_frame("missing-frame"))
+        (hit_1000, s_hit_1000) = count_steps(lambda: st.find_slack_pick_by_frame("f-rep-50"))
+        (pend_1000, s_pend_1000) = count_steps(st.pending_slack_picks)
+        assert miss_1000 is None and hit_1000 is not None and [p["thread"] for p in pend_1000] == ["D0/pending-1"]
+        assert s_miss_1000 <= s_miss_100 + 50 and s_miss_1000 < 200, (s_miss_100, s_miss_1000)
+        assert s_hit_1000 <= s_hit_100 + 50 and s_hit_1000 < 200, (s_hit_100, s_hit_1000)
+        assert s_pend_1000 <= s_pend_100 + 50 and s_pend_1000 < 300, (s_pend_100, s_pend_1000)
+    finally:
+        st.db.close()
+
+    # 2. Crash between atomic route_slack_pick commit and dm.flush: never loses original on restart OR duplicate pick!
+    crash_db = tmp_path / "pick-crash.db"
+    st0 = log.DriveLog(crash_db)
+    st0.persist(
+        "ask-alpha",
+        State(),
+        State(seq=1).put(
+            Lane(id="lane-alpha", wait=OWNER, channel="web/lane-alpha", title="Alpha"),
+            Ask(id="ask-alpha", wait=OWNER, words="Alpha root", source="web/ask-alpha", lane="lane-alpha", title="Alpha"),
+        ),
+        {},
+        full=True,
+    )
+    st0.db.close()
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(("hear", "cci.reads", "publish", "judge", "title", "status", "run.start", "operator.tell", "react", "slack.reply"), noop)
+    root1 = "https://acme.slack.com/archives/D0OWNER01/p1800000001000100"
+    pick1 = "https://acme.slack.com/archives/D0OWNER01/p1800000001000110?thread_ts=1800000001.000100&cid=D0OWNER01"
+    root2 = "https://acme.slack.com/archives/D0OWNER01/p1800000002000100"
+    pick2 = "https://acme.slack.com/archives/D0OWNER01/p1800000002000110?thread_ts=1800000002.000100&cid=D0OWNER01"
+
+    async def close_dr(dr: Drives, st_db: log.DriveLog) -> None:
+        for d in dr.daemons.values():
+            if d.timer is not None:
+                d.timer.cancel()
+        tasks = [*(t for d in dr.daemons.values() for t in list(d.running)), *list(dr.tasks)]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        st_db.db.close()
+
+    # Case A: Crash right after atomic route_slack_pick -> restart recovers original once; duplicate frames stay idempotent.
+    st1 = log.DriveLog(crash_db)
+    dr1 = Drives(st1, execs, now=lambda: 1_800_000_001.0, fault_mailbox="")
+    try:
+        dr1.started()
+        assert dr1.route_event("owner.said", root1, {"frame": "f-crash-r1", "user": "U1", "channel": "D0OWNER01", "text": "@ccu recover on restart"})
+        monkeypatch.setattr(dr1.daemons["ask-alpha"], "flush", lambda **_kw: (_ for _ in ()).throw(RuntimeError("crash after route_slack_pick")))
+        with pytest.raises(RuntimeError, match="crash after route_slack_pick"):
+            dr1.route_event("owner.said", pick1, {"frame": "f-crash-p1", "user": "U1", "channel": "D0OWNER01", "thread": "1800000001.000100", "text": "1"})
+        assert (p1 := st1.find_slack_pick_by_frame("f-crash-p1")) is not None and p1["routed_drive"] == "ask-alpha"
+        assert st1.db.execute("select count(*) from inbox where drive = 'ask-alpha' and frame = 'f-crash-r1'").fetchone()[0] == 1
+        assert not any(a.words == "@ccu recover on restart" for a in dr1.daemons["ask-alpha"].state.of(Ask))
+    finally:
+        await close_dr(dr1, st1)
+
+    st2 = log.DriveLog(crash_db)
+    dr2 = Drives(st2, execs, now=lambda: 1_800_000_010.0, fault_mailbox="")
+    try:
+        dr2.started()
+        dr2.resume()
+        words = [a.words for a in dr2.daemons["ask-alpha"].state.of(Ask)]
+        assert words.count("@ccu recover on restart") == 1 and "1" not in words
+        assert st2.db.execute("select count(*) from inbox where drive = 'ask-alpha'").fetchone()[0] == 0
+        assert dr2.route_event("owner.said", pick1, {"frame": "f-crash-p1", "user": "U1", "channel": "D0OWNER01", "thread": "1800000001.000100", "text": "1"})
+        assert dr2.route_event("owner.said", root1, {"frame": "f-crash-r1", "user": "U1", "channel": "D0OWNER01", "text": "@ccu recover on restart"})
+        assert [a.words for a in dr2.daemons["ask-alpha"].state.of(Ask)].count("@ccu recover on restart") == 1
+
+        # Case B: Interruption before flush followed by duplicate pick WITHOUT restart delivers original once.
+        assert dr2.route_event("owner.said", root2, {"frame": "f-crash-r2", "user": "U1", "channel": "D0OWNER01", "text": "@ccu recover on dup pick"})
+        real_flush = dr2.daemons["ask-alpha"].flush
+        monkeypatch.setattr(dr2.daemons["ask-alpha"], "flush", lambda **_kw: (_ for _ in ()).throw(RuntimeError("crash before flush")))
+        with pytest.raises(RuntimeError, match="crash before flush"):
+            dr2.route_event("owner.said", pick2, {"frame": "f-crash-p2", "user": "U1", "channel": "D0OWNER01", "thread": "1800000002.000100", "text": "1"})
+        monkeypatch.setattr(dr2.daemons["ask-alpha"], "flush", real_flush)
+        assert not any(a.words == "@ccu recover on dup pick" for a in dr2.daemons["ask-alpha"].state.of(Ask))
+        assert dr2.route_event("owner.said", pick2, {"frame": "f-crash-p2", "user": "U1", "channel": "D0OWNER01", "thread": "1800000002.000100", "text": "1"})
+        assert [a.words for a in dr2.daemons["ask-alpha"].state.of(Ask)].count("@ccu recover on dup pick") == 1
+        assert dr2.route_event("owner.said", pick2, {"frame": "f-crash-p2", "user": "U1", "channel": "D0OWNER01", "thread": "1800000002.000100", "text": "1"})
+        assert [a.words for a in dr2.daemons["ask-alpha"].state.of(Ask)].count("@ccu recover on dup pick") == 1
+    finally:
+        await close_dr(dr2, st2)
+
 

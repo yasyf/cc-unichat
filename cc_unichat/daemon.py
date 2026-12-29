@@ -34,7 +34,7 @@ MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling",
 RETIRED = ("canvas", "rewrite")
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 ARCHIVE_CH = re.compile(r"/archives/([A-Za-z0-9_-]+)/")
-ADDRESSED = re.compile(r"<@[UW][A-Z0-9]+>|(?i:(?:^|[\s,:(])@?ccu\b|^\s*@?claude\b)")
+ADDRESSED = re.compile(r"(?i:(?:^|[\s,:(])@?ccu(?=$|[\s,:;!?.)]))")
 NUM_PICK = re.compile(r"^#?(\d+)\s*[.)]?$")
 
 
@@ -1204,8 +1204,8 @@ class Drives:
         return opened, closed
 
     @staticmethod
-    def _addressed_to_ccu(channel: str, text: str, data: Mapping[str, Any]) -> bool:
-        if channel.startswith("D") or data.get("mentioned") or ADDRESSED.search(text or ""):
+    def _addressed_to_ccu(channel: str, text: str) -> bool:
+        if ADDRESSED.search(text or ""):
             return True
         return any(channel in r.config.get("hear", ()) for r in changes.REPOS.values())
 
@@ -1277,15 +1277,12 @@ class Drives:
                             )
                             self.store.update_slack_pick(thread_key, replied=True)
                             did = True
-                        cur = self.store.get_slack_pick(thread_key)
-                        if cur is None or "slack.reply" not in self.executors:
+                        if "slack.reply" not in self.executors:
                             break
-                        for rfid, entry in list(cur["seen"].items()):
-                            if entry.get("replied", True):
-                                continue
+                        for rfid, ref, text in self.store.pending_slack_pick_replies(thread_key):
                             await self.executors["slack.reply"](
                                 f"pick-err-{rfid}",
-                                Effect("slack.reply", {"ref": entry["ref"], "text": entry["text"], "key": f"pick-err-{rfid}"}),
+                                Effect("slack.reply", {"ref": ref, "text": text, "key": f"pick-err-{rfid}"}),
                                 State(),
                             )
                             self.store.mark_slack_pick_seen_replied(thread_key, rfid)
@@ -1319,22 +1316,22 @@ class Drives:
         tkey = pick["thread"]
         if (routed := pick["routed_drive"]) is not None:
             if routed in self.daemons and not self.store.inert(routed) and not self.store.paused(routed):
+                if self.daemons[routed].ready:
+                    self.daemons[routed].flush(skip="github.delivery")
                 self._submit_to_drive(routed, "owner.said", subject, data)
                 return True
-            seen = dict(pick["seen"])
-            seen[fid] = {"ref": subject, "text": f"{routed} is closed or paused.", "replied": False}
-            self.store.update_slack_pick(tkey, seen=seen)
+            self.store.record_slack_pick_reply(tkey, fid, subject, f"{routed} is closed or paused.")
             self._deliver_slack_picks()
             return True
         open_opts, closed_opts = self._drive_options()
         status, chosen = self._match_pick(str(data.get("text") or ""), pick["options"], open_opts, closed_opts)
-        seen = dict(pick["seen"])
         if status == "ok" and chosen is not None and chosen["drive"] in self.daemons:
             dr = chosen["drive"]
-            seen[fid] = {"replied": True, "drive": dr}
-            self.store.update_slack_pick(tkey, routed_drive=dr, seen=seen)
             orig_data = dict(pick["data"]) | {"lane": chosen["lane"], "picked": True}
-            self._submit_to_drive(dr, "owner.said", pick["subject"], orig_data)
+            if self.store.route_slack_pick(tkey, fid, dr, orig_data):
+                dm = self.daemons[dr]
+                if dm.ready and not self.store.paused(dr):
+                    dm.flush(skip="github.delivery")
             return True
         if status == "closed" and chosen is not None:
             msg = (
@@ -1342,10 +1339,10 @@ class Drives:
                 if open_opts
                 else f"{chosen['label']} is closed or paused, and no open drives remain."
             )
-            self.store.update_slack_pick(tkey, options=open_opts, seen=seen | {fid: {"ref": subject, "text": msg, "replied": False}})
+            self.store.record_slack_pick_reply(tkey, fid, subject, msg, options=open_opts)
         else:
             prefix = "Ambiguous — reply with one open drive: " if status == "ambiguous" else "Couldn't match one open drive — reply with a number or name: "
-            self.store.update_slack_pick(tkey, options=open_opts, seen=seen | {fid: {"ref": subject, "text": _pick_prompt(open_opts, prefix), "replied": False}})
+            self.store.record_slack_pick_reply(tkey, fid, subject, _pick_prompt(open_opts, prefix), options=open_opts)
         self._deliver_slack_picks()
         return True
 
@@ -1396,8 +1393,10 @@ class Drives:
             if isinstance(data.get("frame"), str) and data["frame"]
             else f"{kind}:{subject}:{hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]}"
         )
-        if self.store.find_slack_pick_by_frame(fid) is not None:
+        if (pick := self.store.find_slack_pick_by_frame(fid)) is not None:
             self._deliver_slack_picks()
+            if (routed := pick["routed_drive"]) is not None and (dm := self.daemons.get(routed)) is not None and dm.ready and not self.store.paused(routed):
+                dm.flush(skip="github.delivery")
             return True
         owners = self._frame_owners(kind, subject, data)
         if len(owners) == 1:
@@ -1413,8 +1412,10 @@ class Drives:
                 if (pick := self.store.get_slack_pick(tkey)) is not None:
                     return self._handle_pick_reply(pick, fid, subject, data)
                 return True
-            if ch and self._addressed_to_ccu(ch, str(data.get("text") or ""), data):
+            if ch and self._addressed_to_ccu(ch, str(data.get("text") or "")):
                 return self._handle_pick_root(fid, subject, ch, data)
+            if ch.startswith("D"):
+                return True
         self.store.save_unclaimed(fid, kind, subject, data, self.now())
         if not self._fault_mailbox():
             return False
