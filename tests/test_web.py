@@ -2413,9 +2413,15 @@ def measure_open(ctx, label: str, idx: int) -> dict:
             return e ? { start: Math.round(e.startTime * 10) / 10, dur: Math.round(e.duration * 10) / 10, end: Math.round(e.responseEnd * 10) / 10 } : null;
         };
         const nav = performance.getEntriesByType('navigation')[0];
+        const perf = window.__ccuPerf || {};
+        const r1 = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
         return {
-            doc_end_ms: nav ? Math.round(nav.responseEnd * 10) / 10 : null,
+            doc_end_ms: nav ? r1(nav.responseEnd) : null,
+            boot_ms: r1(perf.bootMs),
+            styles_css: pick(/^\\\\/styles\\\\.css$/),
             app_js: pick(/^\\\\/app\\\\.js$/),
+            app_start_ms: r1(perf.appStartMs),
+            mount_end_ms: r1(perf.mountEndMs),
             drives_api: pick(/^\\\\/api\\\\/drives$/),
             drive_detail: pick(/^\\\\/api\\\\/drives\\\\/[^/]+$/),
             page_fetch: pick(/^\\\\/api\\\\/drives\\\\/[^/]+\\\\/pages\\\\//),

@@ -58,6 +58,18 @@ interface InternalRefs {
   streamLastEventId: string; streamPendingDriveId: string | null;
   approvalSeq: number;
   approvalRoute: { drive: string; lane: string; id: string } | null;
+  boot: BootState | null;
+  booted: { driveId: string; pos: number | null } | null;
+}
+
+type BootFetch = { ok: boolean; status: number; data: Record<string, unknown> | null } | null;
+interface BootState {
+  hash: string; t0: number; driveId: string | null;
+  drives: BootFetch; detail: BootFetch; pageUrl: string | null; page: BootFetch;
+  drivesP: Promise<BootFetch> | null; detailP: Promise<BootFetch> | null; pageP: Promise<BootFetch> | null;
+}
+declare global {
+  interface Window { __ccuBoot?: BootState; __ccuPerf?: { bootMs: number | null; appStartMs: number; mountEndMs: number }; }
 }
 
 const PAGE_CONTENT_URL_RE = /^\/api\/drives\/[^/?#]+\/pages\/[^/?#]+\/[0-9a-f]{64}$/;
@@ -68,6 +80,14 @@ const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 
 // Content-addressed immutable page cache keyed only by page_content_url; never caches drives/decisions/tokens/answers.
 const pageContentCache = new Map<string, PageContentPayload>();
+const cachePageData = (url: string, data: Record<string, unknown>) => {
+  pageContentCache.set(url, {
+    page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as PageBlock[]) : [],
+    story: typeof data.story === "string" ? data.story : null,
+    glance: isRecord(data.glance) ? (data.glance as DecisionGlance) : null,
+    links: isRecord(data.links) ? (data.links as Record<string, string | null>) : null,
+  });
+};
 
 const isAbort = (err: unknown): boolean => err instanceof Error && err.name === "AbortError";
 const safeDecode = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
@@ -172,27 +192,67 @@ async function postJson(url: string, body: unknown): Promise<{ status: number; o
 
 export function useBoard() {
   const stateRef = React.useRef<BoardState | null>(null);
-  if (!stateRef.current) {
-    stateRef.current = {
-      route: typeof location !== "undefined" ? parseRoute(location.hash) : { kind: "drive", driveId: null },
-      drives: [], drivesLoading: true, drivesError: null,
+  const rtRef = React.useRef<InternalRefs | null>(null);
+  if (!stateRef.current || !rtRef.current) {
+    const hash = typeof location !== "undefined" ? location.hash || "" : "";
+    const route = parseRoute(hash);
+    const rawBoot = typeof window !== "undefined" ? window.__ccuBoot ?? null : null;
+    if (rawBoot && typeof window !== "undefined") delete window.__ccuBoot;
+    const boot = rawBoot && rawBoot.hash === hash && route.kind === "drive" ? rawBoot : null;
+    if (typeof window !== "undefined" && window.__ccuPerf && rawBoot) window.__ccuPerf.bootMs = rawBoot.t0;
+    if (boot?.page?.ok && isValidPageContentUrl(boot.pageUrl) && isRecord(boot.page.data)) cachePageData(boot.pageUrl, boot.page.data);
+
+    let initState: BoardState = {
+      route, drives: [], drivesLoading: true, drivesError: null,
       selectedDriveId: null, driveData: null, driveLoading: false, driveError: null,
       selectedDecisionId: null, retainedAnswer: null, inFlight: null, pendingRetry: null, notice: null,
       approval: null, linkedPage: null, focusTitleSeq: 0, scrollReceiptSeq: 0,
     };
-  }
-  const [snap, setSnap] = React.useState<BoardState>(() => stateRef.current!);
-  const [pageCacheVersion, setPageCacheVersion] = React.useState(0);
+    let initRowOrder: string[] = [];
+    let initBoot: BootState | null = boot;
+    let initBooted: { driveId: string; pos: number | null } | null = null;
 
-  const rtRef = React.useRef<InternalRefs | null>(null);
-  if (!rtRef.current) {
+    if (boot?.drives?.ok && isRecord(boot.drives.data) && Array.isArray(boot.drives.data.drives) && boot.detail?.ok && isRecord(boot.detail.data) && boot.driveId) {
+      const list = (boot.drives.data.drives as DriveSummaryItem[]).filter((d) => Boolean(d && typeof d.id === "string" && d.id));
+      const d = boot.detail.data, driveId = boot.driveId;
+      const ordered = Array.isArray(d.decisions) ? (d.decisions as Decision[]).slice() : [];
+      const past = Array.isArray(d.past_decisions) ? normalizePastDecisions(d.past_decisions) : [];
+      const nextDrives = list.map((x) => x.id !== driveId ? x : {
+        ...x, waiting: ordered.length,
+        ...(typeof d.name === "string" && d.name ? { name: d.name } : {}),
+        ...(typeof d.state === "string" ? { state: d.state } : {}),
+        ...(typeof d.active === "boolean" ? { active: d.active } : {}),
+      });
+      const nextId = ordered.length > 0 ? pickOldestKnownDecisionId(ordered) : null;
+      const recent = nextId ? null : pickRecentUndoablePast(past);
+      const retained: RetainedAnswer | null = !nextId && recent && isPositiveInt(recent.answer_seq) ? {
+        drive: driveId, id: recent.id, decision: { id: recent.id, title: recent.title },
+        title: recent.title, label: recent.answer, option_id: null, answer_seq: recent.answer_seq,
+        undo_until: recent.undo_until, delivered_at: recent.delivered_at ?? null,
+      } : null;
+      initRowOrder = ordered.map((x) => x.id);
+      initState = {
+        ...initState, route: { kind: "drive", driveId }, drives: nextDrives, drivesLoading: false,
+        selectedDriveId: driveId,
+        driveData: { ...(d as unknown as BoardDriveData), id: nonEmptyText(d.id) || driveId, decisions: ordered, past_decisions: past },
+        selectedDecisionId: nextId ?? retained?.id ?? null, retainedAnswer: retained,
+      };
+      const pos = typeof d.position === "number" && Number.isInteger(d.position) && d.position >= 0 ? d.position : null;
+      initBooted = { driveId, pos };
+      initBoot = boot.pageP && boot.pageUrl && !pageContentCache.has(boot.pageUrl) ? { ...boot, drivesP: null, detailP: null } : null;
+    }
+
+    stateRef.current = initState;
     rtRef.current = {
-      mounted: true, rowOrder: [], drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
+      mounted: true, rowOrder: initRowOrder, drivesListSeq: 0, driveFetchSeq: 0, driveAbort: null,
       pageFetchSeq: 0, pageAbort: null, resolvedPages: new Map(), linkedPageSeq: 0, linkedPageAbort: null,
       stream: null, streamDriveId: null, streamSawSnapshot: false,
       streamLastEventId: "", streamPendingDriveId: null, approvalSeq: 0, approvalRoute: null,
+      boot: initBoot, booted: initBooted,
     };
   }
+  const [snap, setSnap] = React.useState<BoardState>(() => stateRef.current!);
+  const [pageCacheVersion, setPageCacheVersion] = React.useState(0);
 
   const ctrl = React.useMemo(() => {
     const s = stateRef.current!, rt = rtRef.current!;
@@ -214,21 +274,23 @@ export function useBoard() {
       if (isValidPageContentUrl(decision.page_content_url)) {
         if (pageContentCache.has(decision.page_content_url)) return;
         const url = decision.page_content_url, seq = rt.pageFetchSeq;
-        const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-        rt.pageAbort = ac;
-        let res: Response;
-        try { res = await fetch(url, { cache: "force-cache", credentials: "same-origin", signal: ac?.signal, headers: { Accept: "application/json" } }); }
-        catch { return; }
-        if (!rt.mounted || seq !== rt.pageFetchSeq || !res.ok) return;
         let data: unknown = null;
-        try { data = await res.json(); } catch { return; }
+        if (rt.boot?.pageP && rt.boot.pageUrl === url) {
+          const p = rt.boot.pageP; rt.boot.pageP = null;
+          const br = await p;
+          if (!rt.mounted || seq !== rt.pageFetchSeq || !br?.ok) return;
+          data = br.data;
+        } else {
+          const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+          rt.pageAbort = ac;
+          let res: Response;
+          try { res = await fetch(url, { cache: "force-cache", credentials: "same-origin", signal: ac?.signal, headers: { Accept: "application/json" } }); }
+          catch { return; }
+          if (!rt.mounted || seq !== rt.pageFetchSeq || !res.ok) return;
+          try { data = await res.json(); } catch { return; }
+        }
         if (!rt.mounted || seq !== rt.pageFetchSeq || !isRecord(data)) return;
-        pageContentCache.set(url, {
-          page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as PageBlock[]) : [],
-          story: typeof data.story === "string" ? data.story : null,
-          glance: isRecord(data.glance) ? (data.glance as DecisionGlance) : null,
-          links: isRecord(data.links) ? (data.links as Record<string, string | null>) : null,
-        });
+        cachePageData(url, data);
         const current = getRetained()?.decision ?? getSelected();
         if (s.selectedDriveId === driveId && current && current.id === decision.id && current.page_content_url === url) {
           setPageCacheVersion((v) => v + 1);
@@ -259,12 +321,7 @@ export function useBoard() {
       if (!rt.mounted || seq !== rt.pageFetchSeq || !isRecord(data) || !isValidPageContentUrl(data.page_content_url)) return;
       const contentUrl = data.page_content_url;
       const nextPageUrl = typeof data.page_url === "string" ? data.page_url : null;
-      pageContentCache.set(contentUrl, {
-        page_blocks: Array.isArray(data.page_blocks) ? (data.page_blocks as PageBlock[]) : [],
-        story: typeof data.story === "string" ? data.story : null,
-        glance: isRecord(data.glance) ? (data.glance as DecisionGlance) : null,
-        links: isRecord(data.links) ? (data.links as Record<string, string | null>) : null,
-      });
+      cachePageData(contentUrl, data);
       const prev = rt.resolvedPages.get(key);
       rt.resolvedPages.set(key, { page_url: nextPageUrl, page_content_url: contentUrl, fetchSeq: snapSeq });
       const current = getRetained()?.decision ?? getSelected();
@@ -346,8 +403,16 @@ export function useBoard() {
       const prevDecision = getSelected(), hadError = Boolean(s.driveError), wasLoading = s.driveLoading;
 
       let result: { status: number; ok: boolean; data: Record<string, unknown> | null };
-      try { result = await fetchJson<Record<string, unknown>>(`/api/drives/${encodeURIComponent(driveId)}`, { signal: ac?.signal, headers: { "X-CCU-Defer": "history" } }); }
-      catch (err) {
+      try {
+        if (!fromStream && !preserveOrder && rt.boot?.detailP && rt.boot.driveId === driveId) {
+          const p = rt.boot.detailP; rt.boot.detailP = null;
+          const got = await p;
+          if (!got) throw new Error("boot detail failed");
+          result = got;
+        } else {
+          result = await fetchJson<Record<string, unknown>>(`/api/drives/${encodeURIComponent(driveId)}`, { signal: ac?.signal, headers: { "X-CCU-Defer": "history" } });
+        }
+      } catch (err) {
         if (isAbort(err) || !rt.mounted || seq !== rt.driveFetchSeq || driveId !== s.selectedDriveId || (fromStream && s.driveData)) return;
         patch({ driveLoading: false, driveError: "Could not load this drive. Check the preview server and try again.", ...(preserveNotice ? {} : { pendingRetry: null, notice: null }) });
         return;
@@ -468,7 +533,16 @@ export function useBoard() {
       const seq = ++rt.drivesListSeq;
       if (selectIfEmpty && s.drives.length === 0) patch({ drivesLoading: true, drivesError: null });
       let result: { status: number; ok: boolean; data: { drives?: unknown } | null };
-      try { result = await fetchJson<{ drives?: unknown }>("/api/drives"); } catch {
+      try {
+        if (selectIfEmpty && rt.boot?.drivesP) {
+          const p = rt.boot.drivesP; rt.boot.drivesP = null;
+          const got = await p;
+          if (!got) throw new Error("boot drives failed");
+          result = got as { status: number; ok: boolean; data: { drives?: unknown } | null };
+        } else {
+          result = await fetchJson<{ drives?: unknown }>("/api/drives");
+        }
+      } catch {
         if (rt.mounted && seq === rt.drivesListSeq) patch({ drivesLoading: false, ...(s.drives.length === 0 ? { drivesError: "Could not reach /api/drives." } : {}) });
         return;
       }
@@ -734,6 +808,13 @@ export function useBoard() {
 
     return {
       applyRoute, closeStream, cancelPageFetch, cancelLinkedPage,
+      finishBoot: (driveId: string, pos: number | null) => {
+        if (typeof location !== "undefined" && typeof history !== "undefined" && DRIVE_HASH_RE.test(location.hash) && safeDecode(DRIVE_HASH_RE.exec(location.hash)![1]) !== driveId) {
+          history.replaceState(null, "", `#/drives/${encodeURIComponent(driveId)}`);
+        }
+        connectStream(driveId, pos);
+        void ensurePageContent(getRetained()?.decision ?? getSelected());
+      },
       actions: {
         selectDrive, undoAnswer, postApproval, reloadApproval, openLinkedPage,
         retryLinkedPage: () => { if (s.route.kind === "page") void loadLinkedPage(s.route.drive, s.route.pageId); },
@@ -765,7 +846,13 @@ export function useBoard() {
   React.useEffect(() => {
     const rt = rtRef.current!;
     rt.mounted = true;
-    ctrl.applyRoute();
+    if (rt.booted) {
+      const { driveId, pos } = rt.booted;
+      rt.booted = null;
+      ctrl.finishBoot(driveId, pos);
+    } else {
+      ctrl.applyRoute();
+    }
     if (typeof window === "undefined") return;
     window.addEventListener("hashchange", ctrl.applyRoute);
     window.addEventListener("pagehide", ctrl.closeStream);
