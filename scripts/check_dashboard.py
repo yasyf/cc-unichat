@@ -4599,6 +4599,11 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             {"edge": {"from": "api", "to": "wal"}, "text": "Target: < 10ms fsync"},
         ],
     }
+    lr_flow_src = "\n".join([
+        "flowchart LR",
+        '  ingest["Ingest (TLS)<br/>edge"]:::live -- validate --> router{{"Route<br/>shard"}} -- write --> store[("NVMe Store")]',
+        "  classDef live fill:#eef",
+    ])
     flow_src = "\n".join([
         "flowchart TD",
         "  %% Public synthetic flowchart forms",
@@ -4632,6 +4637,7 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
         "revision": "rev-diag-1",
         "page_blocks": [
             {"kind": "visual", "visual": "arch", "source": json.dumps(arch_doc), "caption": "Synthetic pipeline map"},
+            {"kind": "visual", "visual": "mermaid", "source": lr_flow_src, "caption": "Three-stage write path"},
             {"kind": "visual", "visual": "mermaid", "source": flow_src, "caption": "Synthetic request flowchart"},
         ],
     }
@@ -4674,11 +4680,53 @@ def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screen
             arch_text = arch_svg.text_content() or ""
             for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
                 assert expected in arch_text, f"{label}: missing {expected!r} in arch map: {arch_text}"
-            arch_host.locator(".smap-chip", has_text="Shadow read").click()
+            arch_host.locator(".smap-bar .smap-chip[data-s='shadow']").click()
             assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
 
-            # 2. Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
-            flow_fig = page.locator("figure[data-visual='mermaid']")
+            # 2. 3-node LR Mermaid flowchart: visible horizontal scroll cue ONLY when overflowing (phone), hidden when fits (desktop), final node reachable by scrolling.
+            lr_fig = page.locator("figure[data-visual='mermaid']").nth(0)
+            lr_fig.wait_for(state="visible", timeout=5000)
+            assert lr_fig.locator(".pb-code").count() == 0, f"{label}: 3-node LR Mermaid fell back to raw source"
+            lr_svg = lr_fig.locator("svg.pb-svg-diagram")
+            lr_svg.wait_for(state="visible", timeout=5000)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            lr_cue = lr_fig.locator(".pb-diagram-scroll-cue")
+            if is_phone:
+                lr_cue.wait_for(state="visible", timeout=5000)
+                assert "Scroll" in lr_cue.inner_text()
+            else:
+                assert lr_cue.count() == 0, f"{label}: scroll cue must not appear when diagram fits"
+            lr_metrics = lr_fig.locator(".pb-diagram-stage").evaluate(
+                """stage => {
+                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const vb = svg.viewBox.baseVal;
+                  const scale = svg.getBoundingClientRect().width / vb.width;
+                  const t = svg.querySelector('.pb-graph-node text');
+                  const fontPx = parseFloat(t.getAttribute('font-size') || '0') * scale;
+                  const overflows = stage.scrollWidth - stage.clientWidth > 2;
+                  const stageRect = stage.getBoundingClientRect();
+                  let scrolled = 0;
+                  if (overflows) {
+                    stage.scrollLeft = stage.scrollWidth;
+                    scrolled = stage.scrollLeft;
+                  }
+                  const lastRect = svg.querySelector(".pb-graph-node[data-node-id='store']").getBoundingClientRect();
+                  const lastVisible = lastRect.left >= stageRect.left - 1 && lastRect.right <= stageRect.right + 1;
+                  stage.scrollLeft = 0;
+                  return { scale, fontPx, overflows, scrolled, lastVisible, stageRight: stageRect.right, vw: window.innerWidth };
+                }"""
+            )
+            assert lr_metrics["scale"] >= 0.99 and lr_metrics["fontPx"] >= 12, (label, lr_metrics)
+            assert lr_metrics["lastVisible"], f"{label}: final LR node not reachable: {lr_metrics}"
+            assert lr_metrics["stageRight"] <= lr_metrics["vw"] + 1, (label, lr_metrics)
+            if is_phone:
+                assert lr_metrics["overflows"] and lr_metrics["scrolled"] > 0, (label, lr_metrics)
+                lr_cue.wait_for(state="visible", timeout=5000)
+            else:
+                assert not lr_metrics["overflows"], (label, lr_metrics)
+
+            # 3. Complex TD Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
+            flow_fig = page.locator("figure[data-visual='mermaid']").nth(1)
             flow_fig.wait_for(state="visible", timeout=5000)
             assert flow_fig.locator(".pb-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
             flow_svg = flow_fig.locator("svg.pb-svg-diagram")

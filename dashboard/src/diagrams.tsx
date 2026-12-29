@@ -376,6 +376,8 @@ export function DirectedGraphSvg({
   activeEdges?: ReadonlySet<string>;
 }) {
   const uid = React.useId().replace(/:/g, "");
+  const stageRef = React.useRef<HTMLDivElement | null>(null);
+  const [hasMoreScroll, setHasMoreScroll] = React.useState(false);
   const markerEndId = `pb-arrow-${uid}`;
   const markerStartId = `pb-arrow-s-${uid}`;
   const vertical = direction === "TD" || direction === "BT";
@@ -528,9 +530,30 @@ export function DirectedGraphSvg({
   const height = Math.max(90, Math.ceil(maxBoundY + shiftY));
   const orderedGroups = Array.from(groupBoxes.values()).sort((a, b) => a.depth - b.depth);
 
+  React.useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => {
+      const more = el.scrollWidth - el.clientWidth > 2 && el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+      setHasMoreScroll(more);
+    };
+    update();
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(update) : 0;
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    el.addEventListener("scroll", update, { passive: true });
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      ro?.disconnect();
+      el.removeEventListener("scroll", update);
+    };
+  }, [width, height]);
+
   return (
-    <div className={STAGE_CLS} tabIndex={0}>
-      <svg className="pb-svg-diagram mx-auto block max-w-none" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
+    <div className="pb-diagram-wrap flex min-w-0 max-w-full flex-col gap-1">
+      <div className="relative min-w-0 max-w-full">
+        <div ref={stageRef} className={STAGE_CLS} tabIndex={0}>
+          <svg className="pb-svg-diagram mx-auto block max-w-none" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
         <defs>
           <marker id={markerEndId} viewBox="0 0 10 10" refX={8} refY={5} markerWidth={6} markerHeight={6} orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
@@ -652,6 +675,18 @@ export function DirectedGraphSvg({
           })}
         </g>
       </svg>
+        </div>
+        {hasMoreScroll && (
+          <div className="pb-diagram-scroll-fade pointer-events-none absolute inset-y-px right-px w-8 rounded-r-lg bg-gradient-to-l from-card to-transparent" aria-hidden="true" />
+        )}
+      </div>
+      {hasMoreScroll && (
+        <div className="flex justify-end">
+          <span className="pb-diagram-scroll-cue inline-flex items-center rounded-full border border-border bg-secondary px-2 py-0.5 text-[0.6875rem] font-medium text-muted-foreground" aria-hidden="true">
+            Scroll →
+          </span>
+        </div>
+      )}
     </div>
   );
 }
