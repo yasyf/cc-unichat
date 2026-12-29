@@ -27,7 +27,7 @@ export interface PageBlock {
   [key: string]: unknown;
 }
 export interface LinkedPageData {
-  id: string; title: string; story: string | null; glance: DecisionGlance | null;
+  id: string; title: string; card_title?: string | null; story: string | null; glance: DecisionGlance | null;
   page_blocks: readonly PageBlock[]; card_blocks?: readonly PageBlock[] | null; links: LinkMap | null;
   withdrawn_reason?: string | null; answered_line?: string | null; live_decision_href?: string | null;
 }
@@ -56,6 +56,7 @@ const CHANGE_SECTION_KEYS: ReadonlyArray<keyof ChangeDetailSections & keyof PrSe
   "summary", "refresher", "stored_data", "surprise", "hate_most", "show_me", "plan", "port", "staging",
 ];
 const LIVE_DECISION_HREF_RE = /^\/#\/drives\/([A-Za-z0-9._~:%+-]+)\/decisions\/([A-Za-z0-9._~:%+-]+)$/;
+const DRIVE_LIST_HREF_RE = /^\/#\/drives\/([A-Za-z0-9._~:%+-]+)$/;
 const PAGE_ID_RE = /^page-dec-([0-9]+)$/;
 const LINKED_PAGE_ID_RE = /^page-[A-Za-z0-9._-]+$/;
 const RELATIVE_PATH_RE = /^\/[A-Za-z0-9][A-Za-z0-9._~/-]*(?:\?drive=[A-Za-z0-9._~:%+-]+)?$/;
@@ -85,6 +86,7 @@ export function resolveSafeHref(raw: unknown): string | null {
   const pm = t.match(PAGE_ID_RE);
   if (pm) return `/api/pages/page-dec-${pm[1]}`;
   if (RELATIVE_PATH_RE.test(t) && !t.split("/").includes("..")) return t;
+  if (DRIVE_LIST_HREF_RE.test(t) && !t.includes("..")) return t;
   if (SCHEME_PREFIX_RE.test(t)) {
     try { const u = new URL(t); return u.protocol === "https:" && !u.username && !u.password ? u.href : null; }
     catch { return null; }
@@ -610,6 +612,7 @@ export function CcPageView({
       if (!href) return;
       const pageId = parseLinkedPageId(href);
       if (mode === "dashboard" && pageId && openRef.current) openRef.current(pageId);
+      else if (mode === "dashboard" && DRIVE_LIST_HREF_RE.test(href)) window.location.hash = href.slice(1);
       else if (mode === "standalone" && href.startsWith("/")) window.location.assign(resolveStandaloneHref(href));
       else window.open(href, "_blank", "noopener,noreferrer");
     };
@@ -678,9 +681,12 @@ export function parseStandalonePagePayload(raw: unknown): LinkedPageData | null 
   const cardBlocks = Array.isArray(raw.card_blocks) ? (raw.card_blocks as PageBlock[]) : [];
   if (!title && !withdrawnReason && !answeredLine && !rawBlocks.length && !cardBlocks.length) return null;
   const liveDecisionHref = withdrawnReason || answeredLine ? null : resolveLiveDecisionHref(raw.live_decision_href);
+  const rawCardTitle = nonEmptyText(raw.card_title) || null;
+  const cardTitle = rawCardTitle && !normEq(rawCardTitle, title) ? rawCardTitle : null;
   return {
     id: id || "page",
     title: title || "Page",
+    ...(cardTitle ? { card_title: cardTitle } : {}),
     story: typeof raw.story === "string" && raw.story.trim() ? raw.story : typeof raw.summary === "string" && raw.summary.trim() ? raw.summary : null,
     glance: isRecord(raw.glance) ? (raw.glance as DecisionGlance) : null,
     page_blocks: rawBlocks as PageBlock[],
@@ -715,6 +721,9 @@ export function readStandalonePage(
 export function StandalonePageApp({ page, error = null, search }: { page: LinkedPageData | null; error?: string | null; search?: string }) {
   const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
   const answeredLine = nonEmptyText(page?.answered_line);
+  const title = nonEmptyText(page?.title) || nonEmptyText(page?.id);
+  const rawCardTitle = nonEmptyText(page?.card_title);
+  const cardTitle = rawCardTitle && !normEq(rawCardTitle, title) ? rawCardTitle : "";
   const doc = React.useMemo(() => (page ? toCcPageDoc(page, { standalone: true }) : null), [page]);
   const liveDecisionHref = resolveLiveDecisionHref(page?.live_decision_href);
   const driveId = readDriveFromSearch(search);
@@ -738,6 +747,11 @@ export function StandalonePageApp({ page, error = null, search }: { page: Linked
         <section className="answered-card-page rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-emerald-950 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-100" role="status">
           <p className="answered-reason m-0 text-sm font-medium [overflow-wrap:anywhere]">{answeredLine}</p>
         </section>
+      )}
+      {cardTitle && (
+        <p className="closed-card-question m-0 text-[1.0625rem] font-semibold leading-snug text-foreground [overflow-wrap:anywhere]">
+          {cardTitle}
+        </p>
       )}
       {doc ? (
         <CcPageView doc={doc} mode="standalone" />

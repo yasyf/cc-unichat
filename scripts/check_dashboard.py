@@ -5702,17 +5702,18 @@ class _ScopedLiveHarness:
                         {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  Old --> PlanB", "caption": "Rollout flow"},
                         {"kind": "options", "recommended": "Keep cache", "reason": "Cuts p99 latency by 40%.", "options": [{"label": "Keep cache", "detail": "Steady memory", "cost": "+16 MB"}, {"label": "Drop cache", "detail": "Simpler path", "cost": "$0"}]},
                     ]
-                    dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc={"title": "Withdrawn rollout", "blocks": closed_card_blocks}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
-                    post_closed_wd = Post(id="post-closed-wd", wait=None, about="dec-closed-wd", channel="C1", ref="C1/999", doc={"title": "Withdrawn rollout"}, at=self.now_t[0] - 1200.0)
-                    page_closed_wd = ccu_pages.Page(id="page-dec-closed-wd", wait=None, about="dec-closed-wd", lane="lane-1", title="Withdrawn rollout", at=self.now_t[0] - 1200.0, head={"summary": "Withdrawn rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "warn", "status": "Ready for review", "changed": "Added benchmarks", "next": "Pick rollout option"}}, blocks=({"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  Old --> PlanB", "caption": "Rollout flow"}, {"kind": "text", "text": "Withdrawn linked page details with {page-linked|Linked brief} and {page-d2-only|Wrong drive}."}))
-                    dec_closed_ans = Decision(id="dec-closed-ans", wait=None, ask=a1, lane="lane-1", doc={"title": "Answered rollout", "blocks": closed_card_blocks}, answer="Keep cache", answered_at=self.now_t[0] - 300.0, answer_seq=17)
-                    post_closed_ans = Post(id="post-closed-ans", wait=None, about="dec-closed-ans", channel="C1", ref="C1/1000", doc={"title": "Answered rollout"}, at=self.now_t[0] - 1200.0)
-                    page_closed_ans = ccu_pages.Page(id="page-dec-closed-ans", wait=None, about="dec-closed-ans", lane="lane-1", title="Answered rollout", at=self.now_t[0] - 1200.0, head={"summary": "Answered rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "info", "status": "Benchmarked", "changed": "Measured p99", "next": "Ship chosen option"}}, blocks=({"kind": "text", "text": "Answered linked page details with {page-linked|Linked brief}."},))
+                    dec_closed_wd = Decision(id="dec-closed-wd", wait=None, ask=a1, lane="lane-1", doc={"title": "Should we ship the withdrawn cache plan?", "blocks": closed_card_blocks}, closed="Superseded by plan B", closed_at=self.now_t[0] - 600.0)
+                    post_closed_wd = Post(id="post-closed-wd", wait=None, about="dec-closed-wd", channel="C1", ref="C1/999", doc={"title": "Should we ship the withdrawn cache plan?"}, at=self.now_t[0] - 1200.0)
+                    page_closed_wd = ccu_pages.Page(id="page-dec-closed-wd", wait=None, about="dec-closed-wd", lane="lane-1", title="Withdrawn rollout brief", at=self.now_t[0] - 1200.0, head={"summary": "Withdrawn rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "warn", "status": "Ready for review", "changed": "Added benchmarks", "next": "Pick rollout option"}}, blocks=({"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  Old --> PlanB", "caption": "Rollout flow"}, {"kind": "text", "text": "Withdrawn linked page details with {page-linked|Linked brief} and {page-d2-only|Wrong drive}."}))
+                    dec_closed_ans = Decision(id="dec-closed-ans", wait=None, ask=a1, lane="lane-1", doc={"title": "Should we keep the read-through cache?", "blocks": closed_card_blocks}, answer="Keep cache", answered_at=self.now_t[0] - 300.0, answer_seq=17)
+                    post_closed_ans = Post(id="post-closed-ans", wait=None, about="dec-closed-ans", channel="C1", ref="C1/1000", doc={"title": "Should we keep the read-through cache?"}, at=self.now_t[0] - 1200.0)
+                    page_closed_ans = ccu_pages.Page(id="page-dec-closed-ans", wait=None, about="dec-closed-ans", lane="lane-1", title="Answered rollout brief", at=self.now_t[0] - 1200.0, head={"summary": "Answered rollout summary with {page-linked|Linked brief}.", "glance": {"tone": "info", "status": "Benchmarked", "changed": "Measured p99", "next": "Ship chosen option"}}, blocks=({"kind": "text", "text": "Answered linked page details with {page-linked|Linked brief}."},))
                     ch_closed = Change(id="acme/synth#99", wait=None, repo="acme/synth", number=99, ask=a1, lane="lane-1", head="c" * 40, active=self.now_t[0] - 1500.0, read="c" * 40, title="Closed PR rollout", body="Closed PR body.", base="main", branch="feat/closed-pr", staging="Verified on staging copy\n0 errors", stored=("private/closed_secret.db",), checks={"ci": "pass"}, files=("src/closed.py",), verdict="green", status="closed")
                     ap_closed = Approval(id=f"acme/synth#99@{'c' * 7}", wait=None, ask=a1, lane="lane-1", change="acme/synth#99", doc=offer(ch_closed), closed="the PR closed", closed_at=self.now_t[0] - 500.0)
                     post_closed_pr = Post(id="post-closed-pr", wait=None, about=ap_closed.id, channel="C1", ref="C1/1001", doc={"title": "Closed PR rollout"}, at=self.now_t[0] - 1200.0)
                     page_closed_pr = ccu_pages.Page(id="page-closed-pr", wait=None, about=ap_closed.id, lane="lane-1", title="Closed PR rollout", at=self.now_t[0] - 1200.0, blocks=({"kind": "text", "text": "Closed PR linked notes with {page-linked|Linked brief}."},))
-                    extra_closed = (dec_closed_wd, post_closed_wd, page_closed_wd, dec_closed_ans, post_closed_ans, page_closed_ans, ch_closed, ap_closed, post_closed_pr, page_closed_pr)
+                    page_live_stored = ccu_pages.Page(id="page-live-stored", wait=None, about=a1, lane="lane-1", title="Stored live board", at=self.now_t[0] - 1100.0, blocks=({"kind": "cards", "scope": "all", "title": "Open decisions"}, {"kind": "tasks", "title": "Static steps", "tasks": [{"title": "Static kept task", "state": "todo"}]}))
+                    extra_closed = (dec_closed_wd, post_closed_wd, page_closed_wd, dec_closed_ans, post_closed_ans, page_closed_ans, ch_closed, ap_closed, post_closed_pr, page_closed_pr, page_live_stored)
                 st_r = da.state.put(linked_pg, lane_pg, wd_dec, wd_post, wd_pg, r_step, r_d15, r_d16, r_a1, r_a2, *dec_runs, ch1, ap1, ch2, ap2, r_job, t_job_busy, t_job_slot, t_fail_dep, t_dep_wait, t_due_wait, *extra_closed)
                 self.store.of("drive-1").persist(da.state, st_r, {})
                 da.state = st_r
@@ -6273,17 +6274,18 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     # 9d. Closed (withdrawn & answered) card pages: reason/answer first + full original card & linked page read-only, mentions/visuals/options/costs/recommendation preserved, zero controls/keyboard writes/stale live links/private stored paths, strict CSP.
                     closed_writes: list[str] = []
                     pp.on("request", lambda r: closed_writes.append(f"{r.method} {urlsplit(r.url).path}") if r.method == "POST" else None)
-                    for pid, status_sel, status_txt, page_detail in (
-                        ("page-dec-closed-wd", ".withdrawn-reason", "Superseded by plan B", "Withdrawn linked page details"),
-                        ("page-dec-closed-ans", ".answered-reason", "Keep cache", "Answered linked page details"),
+                    for pid, status_sel, status_txt, page_title, card_q, page_detail in (
+                        ("page-dec-closed-wd", ".withdrawn-reason", "Superseded by plan B", "Withdrawn rollout brief", "Should we ship the withdrawn cache plan?", "Withdrawn linked page details"),
+                        ("page-dec-closed-ans", ".answered-reason", "Keep cache", "Answered rollout brief", "Should we keep the read-through cache?", "Answered linked page details"),
                     ):
                         # Linked SPA route
                         pp.goto(f"{h.origin}/#/drives/drive-1/pages/{pid}", wait_until="load")
                         pp.locator(f"#linked-page-content {status_sel}", has_text=status_txt).wait_for(state="visible", timeout=10000)
                         _wait_deep_text(pp, "#linked-page-content", page_detail, timeout=10000)
                         linked_txt = _deep_text(pp.locator("#linked-page-content"))
-                        assert linked_txt.index(status_txt) < linked_txt.index("Original card prose"), (pid, linked_txt)
-                        for want in ("Original card prose", "Rollout flow", "Keep cache", "+16 MB", "Drop cache", "Cuts p99 latency by 40%.", page_detail):
+                        assert pp.locator("#linked-page-content .closed-card-question").count() == 1 and linked_txt.count(card_q) == 1, (pid, linked_txt)
+                        assert linked_txt.index(status_txt) < linked_txt.index(card_q) < linked_txt.index("Original card prose"), (pid, linked_txt)
+                        for want in (page_title, card_q, "Original card prose", "Rollout flow", "Keep cache", "+16 MB", "Drop cache", "Cuts p99 latency by 40%.", page_detail):
                             assert want in linked_txt, (pid, want, linked_txt)
                         assert "unrelated_migration.db" not in linked_txt
                         assert _link_loc(pp.locator("#linked-page-content"), "/api/pages/page-linked?drive=drive-1").count() >= 1
@@ -6301,8 +6303,9 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                         pp.locator(f"#standalone-page {status_sel}", has_text=status_txt).wait_for(state="visible", timeout=10000)
                         _wait_deep_text(pp, "#standalone-page", page_detail, timeout=10000)
                         ro_txt = _deep_text(pp.locator("#standalone-page"))
-                        assert ro_txt.index(status_txt) < ro_txt.index("Original card prose"), (pid, ro_txt)
-                        for want in ("Original card prose", "Rollout flow", "Keep cache", "+16 MB", "Drop cache", "Cuts p99 latency by 40%.", page_detail):
+                        assert pp.locator("#standalone-page .closed-card-question").count() == 1 and ro_txt.count(card_q) == 1, (pid, ro_txt)
+                        assert ro_txt.index(status_txt) < ro_txt.index(card_q) < ro_txt.index("Original card prose"), (pid, ro_txt)
+                        for want in (page_title, card_q, "Original card prose", "Rollout flow", "Keep cache", "+16 MB", "Drop cache", "Cuts p99 latency by 40%.", page_detail):
                             assert want in ro_txt, (pid, want, ro_txt)
                         assert "unrelated_migration.db" not in ro_txt
                         assert _link_loc(pp.locator("#standalone-page"), "/api/pages/page-linked?drive=drive-1").count() >= 1
@@ -6313,6 +6316,20 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                         for k in ("1", "a", "u"):
                             pp.keyboard.press(k)
                         assert not closed_writes, (pid, closed_writes)
+                        assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                    # Stored self-filling live list block renders a working link to owning drive's own list (linked & standalone) while preserving static tasks.
+                    for live_url, root_sel in (
+                        (f"{h.origin}/#/drives/drive-1/pages/page-live-stored", "#linked-page-content"),
+                        (f"{h.origin}/api/pages/page-live-stored?drive=drive-1", "#standalone-page"),
+                    ):
+                        pp.goto(live_url, wait_until="load")
+                        _wait_deep_text(pp, root_sel, "Static kept task", timeout=10000)
+                        live_txt = _deep_text(pp.locator(root_sel))
+                        assert "this drive's list" in live_txt and "drive-2" not in live_txt, (live_url, live_txt)
+                        drv_link = _link_loc(pp.locator(f"{root_sel} cc-page"), "/#/drives/drive-1")
+                        assert drv_link.count() == 1, live_url
+                        press(drv_link)
+                        pp.wait_for_function("() => location.hash === '#/drives/drive-1'", timeout=10000)
                         assert not pp.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
                     # Closed PR card page keeps full PR card + staging + linked notes without private stored paths or action controls.
                     pr_resp = pp.goto(f"{h.origin}/api/pages/page-closed-pr?drive=drive-1", wait_until="load")
@@ -6364,6 +6381,7 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                     _wait_deep_text(dp, "#standalone-page", "Replaced standalone body.", timeout=10000)
                     ans_d14_txt = _deep_text(dp.locator("#standalone-page"))
                     assert "Keep waiting" in ans_d14_txt and ans_d14_txt.index("Ship replaced") < ans_d14_txt.index("Replaced standalone body.")
+                    assert dp.locator("#standalone-page .closed-card-question").count() == 0
                     assert dp.locator("a.standalone-live-decision-link").count() == 0
                     assert dp.locator(".option-btn, .approval-approve, .approval-hold, .cc-choices button, button[data-cc-answer]").count() == 0
                     # Lane standalone page renders read-only with NO live-decision link and NO "Waiting on you" section.

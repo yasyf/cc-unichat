@@ -3351,20 +3351,33 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             {"kind": "options", "recommended": "Keep cache", "reason": "Cuts p99 by 40%.", "options": [{"label": "Keep cache", "detail": "Steady memory", "cost": "+16 MB"}, {"label": "Drop cache", "detail": "Simpler", "cost": "$0"}]},
         ],
     }
-    dec_wd = Decision(id="dec-wd-a", wait=None, ask=ask_a, lane="lane-alpha", doc=rich_card_doc, closed="Superseded by plan B", closed_at=now_t - 600.0)
-    post_wd = Post(id="post-wd-a", wait=None, about="dec-wd-a", channel="C1", ref="C1/99", doc={"title": "Withdrawn choice"}, at=now_t - 1200.0)
-    page_wd = pages.Page(id="page-dec-wd-a", wait=None, about="dec-wd-a", lane="lane-alpha", title="Withdrawn choice", at=now_t - 1200.0, head={"summary": "Original summary with {page-linked-a|Linked spec}.", "glance": {"status": "Ready for review"}}, blocks=({"kind": "text", "text": "Original linked page body with {page-linked-a|Linked spec} and {page-foreign-b|Foreign spec}."},))
+    dec_wd = Decision(id="dec-wd-a", wait=None, ask=ask_a, lane="lane-alpha", doc=rich_card_doc | {"title": "Should we keep the cache?"}, closed="Superseded by plan B", closed_at=now_t - 600.0)
+    post_wd = Post(id="post-wd-a", wait=None, about="dec-wd-a", channel="C1", ref="C1/99", doc={"title": "Should we keep the cache?"}, at=now_t - 1200.0)
+    page_wd = pages.Page(id="page-dec-wd-a", wait=None, about="dec-wd-a", lane="lane-alpha", title="Withdrawn choice brief", at=now_t - 1200.0, head={"summary": "Original summary with {page-linked-a|Linked spec}.", "glance": {"status": "Ready for review"}}, blocks=({"kind": "text", "text": "Original linked page body with {page-linked-a|Linked spec} and {page-foreign-b|Foreign spec}."},))
     dec_ans = Decision(id="dec-ans-a", wait=None, ask=ask_a, lane="lane-alpha", doc=rich_card_doc | {"title": "Answered choice"}, answer="Keep cache", answered_at=now_t - 300.0, answer_seq=41)
     post_ans = Post(id="post-ans-a", wait=None, about="dec-ans-a", channel="C1", ref="C1/100", doc={"title": "Answered choice"}, at=now_t - 1200.0)
     page_ans = pages.Page(id="page-dec-ans-a", wait=None, about="dec-ans-a", lane="lane-alpha", title="Answered choice", at=now_t - 1200.0, head={"summary": "Answered summary with {page-linked-a|Linked spec}.", "glance": {"status": "Benchmarked"}}, blocks=({"kind": "text", "text": "Answered linked page body with {page-linked-a|Linked spec}."},))
     ap_closed = web.Approval(id=f"acme/synth#91@{'a' * 7}", wait=None, ask=ask_a, lane="lane-alpha", change="acme/synth#91", doc={"blocks": [{"kind": "change", "change": "acme/synth#91"}, {"kind": "options", "options": [{"label": "Merge"}, {"label": "Hold"}]}]}, closed="the PR closed", closed_at=now_t - 500.0)
     post_ap_closed = Post(id="post-ap-closed", wait=None, about=ap_closed.id, channel="C1", ref="C1/101", doc={"title": "Closed PR"}, at=now_t - 1200.0)
     page_ap_closed = pages.Page(id="page-closed-pr-a", wait=None, about=ap_closed.id, lane="lane-alpha", title="Closed PR", at=now_t - 1200.0, blocks=({"kind": "text", "text": "Closed PR page body."},))
+    page_live_stored = pages.Page(
+        id="page-live-stored",
+        wait=None,
+        about=ask_a,
+        lane="lane-alpha",
+        title="Stored live board",
+        at=now_t - 1100.0,
+        blocks=(
+            {"kind": "cards", "scope": "all", "title": "Open decisions"},
+            {"kind": "tasks", "scope": "lane:lane-beta", "title": "Scoped work"},
+            {"kind": "tasks", "title": "Static steps", "tasks": [{"title": "Keep static row", "state": "todo"}]},
+        ),
+    )
     dec_rej = Decision(id="dec-rej-a", wait=None, ask=ask_a, lane="lane-alpha", doc={"title": "Rejected choice", "blocks": []})
     post_rej = Post(id="post-rej-a", wait=None, about="dec-rej-a", channel="C1", doc={"title": "Rejected choice"}, at=now_t - 1200.0, returned=("withdrawn",))
     page_rej = pages.Page(id="page-dec-rej-a", wait=None, about="dec-rej-a", lane="lane-alpha", title="Rejected choice", at=now_t - 1200.0, blocks=({"kind": "text", "text": "SECRET_REJECTED"},))
     shared_r = web.Ruling(id="ruling-dup", wait=None, scope="ops", words="shared", source="C1/1", at=now_t)
-    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, linked_pg_a, ch_closed, dec_wd, post_wd, page_wd, dec_ans, post_ans, page_ans, ap_closed, post_ap_closed, page_ap_closed, dec_rej, post_rej, page_rej, shared_r)
+    st_a = da.state.put(run_busy, t_busy, t_slot, t_fail, t_dep, t_due, dec_open, linked_pg_a, ch_closed, dec_wd, post_wd, page_wd, dec_ans, post_ans, page_ans, ap_closed, post_ap_closed, page_ap_closed, page_live_stored, dec_rej, post_rej, page_rej, shared_r)
     store.of("drive-a").persist(da.state, st_a, {})
     da.state = st_a
 
@@ -3408,7 +3421,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             assert code == 200, p
             payload = json.loads(body)
             assert payload["withdrawn_reason"].startswith("Closed ") and "Superseded by plan B" in payload["withdrawn_reason"]
-            assert "answered_line" not in payload
+            assert "answered_line" not in payload and payload["card_title"] == "Should we keep the cache?"
             assert payload["story"] == "Original summary with {page-linked-a|Linked spec}."
             assert payload["glance"] == {"status": "Ready for review"}
             assert payload["page_blocks"] == list(page_wd.blocks)
@@ -3427,7 +3440,7 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
             assert code == 200, p
             payload = json.loads(body)
             assert payload["answered_line"].startswith("Answered ") and "Keep cache" in payload["answered_line"]
-            assert "withdrawn_reason" not in payload
+            assert "withdrawn_reason" not in payload and "card_title" not in payload
             assert payload["story"] == "Answered summary with {page-linked-a|Linked spec}."
             assert payload["page_blocks"] == list(page_ans.blocks)
             assert any(b["kind"] == "options" and b["recommended"] == "Keep cache" and b["reason"] == "Cuts p99 by 40%." for b in payload["card_blocks"])
@@ -3441,6 +3454,21 @@ async def test_legacy_resolve_wait_reason_and_withdrawn_card_page(
         code, _, body = await get_raw("/api/pages/page-closed-pr-a?drive=drive-a&format=json")
         assert code == 200 and "Staging ok" in body.decode() and "closed_secret_path.db" not in body.decode()
         assert "live_decision_href" not in json.loads(body) and "the PR closed" in json.loads(body)["withdrawn_reason"]
+        # Stored self-filling live list blocks stay readable with a working link to owning drive's own list (never cross-drive); static tasks stay intact.
+        for p in ("/api/pages/page-live-stored?drive=drive-a&format=json", "/api/pages/page-live-stored?format=json"):
+            code, _, body = await get_raw(p)
+            assert code == 200, p
+            lp = json.loads(body)
+            assert lp["links"] == {"drive-list:drive-a": "/#/drives/drive-a"}
+            assert lp["page_blocks"][0]["kind"] == "callout" and "{drive-list:drive-a|this drive's list}" in lp["page_blocks"][0]["text"]
+            assert lp["page_blocks"][1]["kind"] == "callout" and "{drive-list:drive-a|this drive's list}" in lp["page_blocks"][1]["text"]
+            assert lp["page_blocks"][2] == {"kind": "tasks", "title": "Static steps", "tasks": [{"title": "Keep static row", "state": "todo"}]}
+            assert "drive-b" not in body.decode()
+        assert (await get_raw("/api/pages/page-live-stored?drive=drive-b&format=json"))[0] == 404
+        # New self-filling list blocks are refused on ccu page / RULES["page"], while static tasks pass.
+        ref_live = pages.RULES["page"](da.state.subjects, ask_a, {"title": "Live", "blocks": [{"kind": "cards", "scope": "all"}]})
+        assert ref_live and "write static items or a link to the drive list instead" in ref_live
+        assert pages.RULES["page"](da.state.subjects, ask_a, {"title": "Static", "blocks": [{"kind": "tasks", "tasks": [{"title": "One", "state": "todo"}]}]}) is None
         # Rejected (unpublished) card page still fails closed with 404.
         assert (await get_raw("/api/pages/page-dec-rej-a?drive=drive-a&format=json"))[0] == 404
 

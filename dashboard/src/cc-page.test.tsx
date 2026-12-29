@@ -7,6 +7,7 @@ import { bootApp } from "./app";
 import {
   readStandalonePage,
   resolveLiveDecisionHref,
+  resolveSafeHref,
   resolveStandaloneHref,
   StandalonePageApp,
   toCcPageDoc,
@@ -108,6 +109,9 @@ test("bootApp detects inert #ccu-page JSON before startBoardBoot with zero fetch
   expect(resolveLiveDecisionHref("/#/drives/drive%3Aa/decisions/dec-77")).toBe("/#/drives/drive%3Aa/decisions/dec-77");
   expect(resolveLiveDecisionHref("javascript:alert(1)")).toBeNull();
   expect(resolveLiveDecisionHref("/#/drives/drive-1/pages/page-1")).toBeNull();
+  expect(resolveSafeHref("/#/drives/drive%3Aa")).toBe("/#/drives/drive%3Aa");
+  expect(resolveSafeHref("/#/drives/../other")).toBeNull();
+  expect(resolveSafeHref("/#/drives/drive-1/decisions/dec-1")).toBeNull();
   expect(parseRoute("#/drives/drive%3Aa/decisions/dec-77")).toEqual({ kind: "drive", driveId: "drive:a", decisionId: "dec-77" });
   expect(resolveStandaloneHref("/api/pages/page-dec-78", "?drive=drive%3Aa")).toBe("/api/pages/page-dec-78?drive=drive%3Aa");
   expect(resolveStandaloneHref("/api/drives/drive%3Aa/citations/r1", "?drive=drive%3Aa")).toBe("/api/drives/drive%3Aa/citations/r1");
@@ -271,7 +275,8 @@ test("withdrawn and answered card pages keep reason/answer first plus full origi
   ];
   const base = {
     id: "page-dec-77",
-    title: "Cache rollout",
+    title: "Cache rollout brief",
+    card_title: "Should we keep the cache?",
     story: "Rollout walkthrough with {page-1|Linked brief}.",
     glance: { tone: "warn", status: "Ready", changed: "Benchmarks added", next: "Pick option" },
     card_blocks: cardBlocks,
@@ -286,6 +291,7 @@ test("withdrawn and answered card pages keep reason/answer first plus full origi
     const parsed = readStandalonePage(fakeDoc(JSON.stringify({ ...base, ...extra })));
     expect(parsed.found).toBe(true);
     if (!parsed.found || !parsed.page) throw new Error(`expected parsed ${kind} page`);
+    expect(parsed.page.card_title).toBe("Should we keep the cache?");
     expect(parsed.page.card_blocks?.length).toBe(3);
     expect(parsed.page.page_blocks.length).toBe(2);
 
@@ -311,7 +317,9 @@ test("withdrawn and answered card pages keep reason/answer first plus full origi
     const standaloneHtml = renderToStaticMarkup(<StandalonePageApp page={parsed.page} search="?drive=drive%3Aa" />);
     expect(standaloneHtml).toContain(wantLine);
     expect(standaloneHtml).toContain(cls);
-    expect(standaloneHtml.indexOf(wantLine)).toBeLessThan(standaloneHtml.indexOf("<cc-page"));
+    expect(standaloneHtml.match(/Should we keep the cache\?/g)?.length).toBe(1);
+    expect(standaloneHtml.indexOf(wantLine)).toBeLessThan(standaloneHtml.indexOf("Should we keep the cache?"));
+    expect(standaloneHtml.indexOf("Should we keep the cache?")).toBeLessThan(standaloneHtml.indexOf("<cc-page"));
     expect(standaloneHtml).not.toContain("standalone-live-decision-link");
     expect(standaloneHtml).not.toContain("<button");
     expect(standaloneHtml).not.toContain("<form");
@@ -320,10 +328,21 @@ test("withdrawn and answered card pages keep reason/answer first plus full origi
       <LinkedPageView driveId="drive:a" driveName="Alpha" pageId="page-dec-77" page={parsed.page} />,
     );
     expect(linkedHtml).toContain(wantLine);
-    expect(linkedHtml.indexOf(wantLine)).toBeLessThan(linkedHtml.indexOf("linked-page-blocks"));
+    expect(linkedHtml).toContain("Cache rollout brief");
+    expect(linkedHtml.match(/Should we keep the cache\?/g)?.length).toBe(1);
+    expect(linkedHtml.indexOf(wantLine)).toBeLessThan(linkedHtml.indexOf("Should we keep the cache?"));
+    expect(linkedHtml.indexOf("Should we keep the cache?")).toBeLessThan(linkedHtml.indexOf("linked-page-blocks"));
     expect(linkedHtml).toContain("<cc-page");
     expect(linkedHtml).not.toContain("<button");
     expect(linkedHtml).not.toContain("<form");
+
+    // Identical page and decision titles omit duplicate card_title.
+    const sameParsed = readStandalonePage(fakeDoc(JSON.stringify({ ...base, ...extra, card_title: "  Cache rollout brief  " })));
+    expect(sameParsed.found && sameParsed.page?.card_title).toBeUndefined();
+    const sameStandalone = renderToStaticMarkup(<StandalonePageApp page={sameParsed.found ? sameParsed.page : null} search="?drive=drive%3Aa" />);
+    expect(sameStandalone).not.toContain("closed-card-question");
+    const sameLinked = renderToStaticMarkup(<LinkedPageView driveId="drive:a" driveName="Alpha" pageId="page-dec-77" page={sameParsed.found ? sameParsed.page : null} />);
+    expect(sameLinked).not.toContain("closed-card-question");
   }
 });
 

@@ -600,6 +600,8 @@ export function LinkedPageView({
   ) : null;
 
   const title = page ? nonEmptyText(page.title) || nonEmptyText(page.id) || "Page" : "";
+  const rawCardTitle = nonEmptyText(page?.card_title);
+  const cardTitle = rawCardTitle && normText(rawCardTitle) !== normText(title) ? rawCardTitle : "";
   const withdrawnReason = nonEmptyText(page?.withdrawn_reason);
   const answeredLine = nonEmptyText(page?.answered_line);
   const mergedBlocks = React.useMemo(
@@ -638,6 +640,11 @@ export function LinkedPageView({
             </p>
           )}
           <h2 className={`${CLS.title} linked-page-title`}>{title}</h2>
+          {cardTitle && (
+            <p className="closed-card-question m-0 text-[0.9375rem] font-semibold leading-snug text-foreground [overflow-wrap:anywhere]">
+              {cardTitle}
+            </p>
+          )}
           {hasContent ? (
             <div className="decision-blocks linked-page-blocks flex min-w-0 flex-col gap-3">
               <Blocks story={page.story} glance={page.glance} blocks={mergedBlocks} links={page.links} deferMount={false} renderCustom={renderCustomTrial} />

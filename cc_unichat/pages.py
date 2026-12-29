@@ -32,6 +32,8 @@ from .spend import BUDGET, Raise, answered_card, clock, lane_of
 
 DASHBOARD, OK = "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
+LIVE_LISTS = frozenset("cards live waits approve stack staging cost metrics".split())
+STATIC_LISTS = {"tasks": "tasks", "progress": "steps", "path": "steps", "timeline": "events", "diff": "files"}
 KINDS = json.loads((SITE / "kinds.schema.json").read_text())
 ROLES = {"owner": "Coordinator", "builder": "Builder", "implement": "Implementer", "side": "Side chat"}
 ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
@@ -51,6 +53,36 @@ def bound(block: Mapping[str, Any]) -> bool:
     if kind in ("progress", "path") and isinstance(steps := block.get("steps"), list | tuple):
         return rows or any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in steps)
     return kind != "change" or bool(block.get("change") or block.get("scope"))
+
+
+def live_list_block(block: Mapping[str, Any]) -> bool:
+    if not isinstance(kind := block.get("kind"), str):
+        return False
+    if kind in LIVE_LISTS:
+        return True
+    if kind in STATIC_LISTS:
+        if block.get("scope") or block.get("items"):
+            return True
+        vals = block.get(STATIC_LISTS[kind])
+        if not (isinstance(vals, list | tuple) and vals):
+            return True
+        return kind in ("progress", "path") and any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in vals)
+    if kind == "run":
+        has_inline = any(block.get(k) is not None for k in ("result", "status")) or any(
+            isinstance(block.get(k), list | tuple) and block[k] for k in ("steps", "produced")
+        )
+        return bool(block.get("scope")) or not has_inline
+    return False
+
+
+def live_list_error(raw: Mapping[str, Any]) -> str | None:
+    for i, b in enumerate(raw.get("blocks") or ()):
+        if isinstance(b, Mapping) and live_list_block(b):
+            return (
+                f"page['blocks'][{i}]: self-filling {b['kind']!r} block is not supported; "
+                "write static items or a link to the drive list instead"
+            )
+    return None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -415,6 +447,8 @@ def check(raw: Mapping[str, Any]) -> None:
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
         raise doc.DocError(f"duplicate block id {dup!r}")
+    if why := live_list_error(raw):
+        raise doc.DocError(why)
     decision_numbers(raw)
 
 
@@ -452,7 +486,7 @@ RULES["page"] = lambda s, _, d: (
     f"{id} {NO_PAGE}"
     if (id := d.get("page"))
     and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
-    else "; ".join(_decision_lint().number_audit(d)[1]) or None
+    else live_list_error(d) or "; ".join(_decision_lint().number_audit(d)[1]) or None
 )
 
 

@@ -560,7 +560,6 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                 "recommended": "Wait for Friday",
                 "reason": "Avoids skipping the RC",
             },
-            {"id": "b-cards", "kind": "cards", "scope": "all"},
             {
                 "id": "b-change",
                 "kind": "change",
@@ -691,12 +690,6 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                     {"at": "2026-12-14", "kind": "merged", "tone": "good", "text": "Core split landed"},
                 ],
             },
-            {"id": "b-staging", "kind": "staging", "scope": "lane:lane-a"},
-            {"id": "b-stack", "kind": "stack", "prs": ["acme/queue#42"]},
-            {"id": "b-approve", "kind": "approve", "scope": "all"},
-            {"id": "b-waits", "kind": "waits", "scope": "all"},
-            {"id": "b-cost", "kind": "cost"},
-            {"id": "b-metrics", "kind": "metrics", "scope": "all"},
             {
                 "id": "b-custom",
                 "kind": "custom",
@@ -1471,7 +1464,11 @@ def test_shared_base_fields_in_kinds_schema_preserve_external_validation_and_exa
         standalone = Draft202012Validator(pages.KINDS | {"$ref": f"#/$defs/{kind}"})
         valid = {"kind": kind, **base_fields, **required}
         assert standalone.is_valid(valid)
-        pages.check({"title": f"Valid {kind}", "blocks": [valid]})
+        if kind == "visual":
+            pages.check({"title": f"Valid {kind}", "blocks": [valid]})
+        else:
+            with pytest.raises(DocError, match="write static items or a link to the drive list instead"):
+                pages.check({"title": f"Valid {kind}", "blocks": [valid]})
 
         assert not standalone.is_valid({**valid, "extra": 1})
         with pytest.raises(DocError) as exc:
@@ -1490,7 +1487,8 @@ def test_shared_base_fields_in_kinds_schema_preserve_external_validation_and_exa
 
         if bare_error is None:
             assert standalone.is_valid({"kind": kind})
-            pages.check({"title": f"Bare {kind}", "blocks": [{"kind": kind}]})
+            with pytest.raises(DocError, match="write static items or a link to the drive list instead"):
+                pages.check({"title": f"Bare {kind}", "blocks": [{"kind": kind}]})
         else:
             assert not standalone.is_valid({"kind": kind})
             with pytest.raises(DocError) as exc:

@@ -825,10 +825,10 @@ def ruling(scope: str, words: str, **kw: Any) -> None:
 @click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 def page(about: str, doc: Any, page: str | None) -> None:
     """Draw DOC {"title", "summary", "glance": {"tone": plain|info|good|warn|bad, "status", "next"}, "blocks"};
-    tasks/cards take "items" or "scope" ask:<ask id>|lane:<lane>|priority:<name>|all.
+    write static blocks or a link to the drive list (self-filling live list blocks are refused).
 
-    Blocks are compare, before_after, diagram, chart, risk, custom (sandboxed html, css and code), {"kind": "cost"} and
-    live ones (tasks, cards, progress, steps); "fold": true folds one. `ccu check page DOC` validates, unpublished.
+    Blocks are compare, before_after, diagram, chart, risk, table, custom (sandboxed html, css and code), and
+    static tasks/progress/path with inline items; "fold": true folds one. `ccu check page DOC` validates, unpublished.
     """
     send("page", about, **doc, **({"page": page} if page else {}))
 

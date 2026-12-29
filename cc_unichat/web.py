@@ -646,6 +646,20 @@ def _card_blocks(state: State, d: Decision, posts: Mapping[str, Sequence[Post]])
     return out
 
 
+def _stored_live_block(b: Mapping[str, Any], drive_id: str | None) -> tuple[dict[str, Any], tuple[str, str] | None]:
+    if not pages.live_list_block(b):
+        return dict(b), None
+    title_val = b["title"].strip() if isinstance(b.get("title"), str) and b["title"].strip() else b["kind"].capitalize()
+    intro = f"{b['text'].strip()}\n\n" if isinstance(b.get("text"), str) and b["text"].strip() else ""
+    if not drive_id:
+        body, link_pair = f"{intro}Live {b['kind']} list is unavailable on this page.", None
+    else:
+        key = f"drive-list:{drive_id}"
+        body, link_pair = f"{intro}View live {b['kind']} on {{{key}|this drive's list}}.", (key, f"/#/drives/{quote(drive_id, safe='')}")
+    out = {k: b[k] for k in ("id", "fold", "group", "tab") if k in b}
+    return out | {"kind": "callout", "tone": "info", "title": title_val, "text": body}, link_pair
+
+
 def _page_content_bytes(
     state: State,
     pg: pages.Page,
@@ -667,25 +681,35 @@ def _page_content_bytes(
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
     glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
-    page_blks = list(pg.blocks)
+    page_blks: list[dict[str, Any]] = []
+    live_links: dict[str, str] = {}
+    for raw_b in pg.blocks:
+        blk, lp = _stored_live_block(raw_b, drive_id) if isinstance(raw_b, Mapping) else (raw_b, None)
+        page_blks.append(blk)
+        if lp is not None:
+            live_links[lp[0]] = lp[1]
     if not standalone and not (page_blks or story or glance or card_blks or withdrawn_reason or answered_line):
         return None
     link_src: list[Any] = [page_blks, story, glance]
     if card_blks:
         link_src.append([{k: v for k, v in b.items() if k != "change_detail"} for b in card_blks])
         link_src.extend(b["change_detail"] for b in card_blks if b.get("change_detail"))
-    links = _scoped_links(state, posts, link_src, archived=archived, drive_id=drive_id)
+    links = _scoped_links(state, posts, link_src, archived=archived, drive_id=drive_id) | live_links
+    dec_title = (title(dec_sub.doc) or dec_sub.title or "").strip() if isinstance(dec_sub, Decision) else ""
+    pg_title = pg.title or dec_title or pg.id
+    norm_t = lambda s: " ".join(REF.sub(r"\2", s).split()).casefold()
+    card_title = dec_title if closed_card and dec_title and norm_t(dec_title) != norm_t(pg_title) else None
     body: dict[str, Any] = {
         "page_blocks": page_blks,
         "story": story,
         "glance": glance,
         "links": links,
+        **({"card_title": card_title} if card_title else {}),
         **({"card_blocks": card_blks} if card_blks else {}),
         **({"withdrawn_reason": withdrawn_reason} if withdrawn_reason else {}),
         **({"answered_line": answered_line} if answered_line else {}),
     }
     live_href = _live_decision_href(state, pg, posts, drive_id) if standalone and not inert else None
-    pg_title = pg.title or (title(dec_sub.doc) or dec_sub.title if isinstance(dec_sub, Decision) else "") or pg.id
     meta_top = {"id": pg.id, "title": pg_title} | ({"live_decision_href": live_href} if live_href else {})
     payload = (meta_top | body) if standalone else body
     raw = _redact(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")

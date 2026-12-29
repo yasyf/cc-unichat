@@ -85,17 +85,19 @@ def test_owner_usage_page_line_states_the_glance_and_scope_shapes_the_validator_
     assert not page_line.endswith("...")
     for token in (
         '"glance": {"tone": plain|info|good|warn|bad, "status", "next"}',
-        '"items" or "scope" ask:<ask id>|lane:',
+        "self-filling live list blocks are refused",
     ):
         assert token in page_line
     glance = {"tone": "plain", "status": "Checking", "next": "Rank"}
-    page = {"title": "Map", "glance": glance, "blocks": [{"kind": "tasks", "scope": "ask:ask-8800"}]}
+    page = {"title": "Map", "glance": glance, "blocks": [{"kind": "tasks", "tasks": [{"title": "Rank", "state": "todo"}]}]}
     pages.check(page)
     pages.check(page | {"glance": glance | {"tone": "info"}})
-    bare_scope = page | {"blocks": [{"kind": "tasks", "scope": "ask-8800"}]}
-    for bad in (page | {"glance": glance | {"tone": "urgent"}}, bare_scope):
+    live_scope = page | {"blocks": [{"kind": "tasks", "scope": "ask:ask-8800"}]}
+    for bad in (page | {"glance": glance | {"tone": "urgent"}}, live_scope):
         with pytest.raises(ValueError):
             pages.check(bad)
+    with pytest.raises(ValueError, match="write static items or a link to the drive list instead"):
+        pages.check(live_scope)
 
 
 def test_cli_decide_correct_sends_field_correction_and_drops_replace(monkeypatch: pytest.MonkeyPatch) -> None:
