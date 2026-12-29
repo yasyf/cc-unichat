@@ -1117,7 +1117,7 @@ def test_pi_packages_defaults_sources_and_overrides(tmp_path: Path, monkeypatch:
 
     cmd, _ = run.command("owner", None, True, "pi:anthropic/claude-haiku-5-5", "", root=True)
     assert "--no-approve" in cmd
-    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion"
+    assert cmd[cmd.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"
     assert "--no-extensions" not in cmd and "--offline" not in cmd and "-e" not in cmd
 
 
@@ -2371,6 +2371,7 @@ def test_pi_args_override_isolates_roles_and_omits_no_skills(monkeypatch: pytest
         assert "--no-skills" not in over and "--no-approve" in over
         assert over[-2:] == ["--skill", "/skills/demo"]
         assert "--no-skills" in sibling
+        assert sibling[sibling.index("--exclude-tools") + 1] == "enter_plan_mode,exit_plan_mode,AskUserQuestion,ask"
     assert pi.resolve_args({"pi_args": []}) == ()
 
 
