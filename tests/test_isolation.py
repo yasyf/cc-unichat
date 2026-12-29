@@ -353,7 +353,7 @@ async def test_scoped_reads_search_pause_authority_midnight_parity_and_indexed_p
     home.mkdir(parents=True)
     drives_db = home / "log.db"
     store = log.DriveLog(drives_db)
-    day_wait = Wait(deadline=spend.bounds(at_transfer, la)[1])
+    day_wait = Wait(deadline=spend.bounds(at_transfer, "America/Los_Angeles")[1])
     plan = spend.Budget(
         id=BUDGET, wait=day_wait, ceilings={"0": 100.0, "1": 200.0, "2": 100.0},
         drive=80.0, meta=0.0, meta_base=None, zone="America/Los_Angeles", scoped=True,
@@ -1779,16 +1779,26 @@ async def test_scoped_serve_27fa940_pending_start_one_start_and_one_follow_acros
 
     spent = [{"model": "claude-sonnet-4-6", "tokens": {"input": 10, "output": 5}, "dollars": 0.01}]
     db_path, drive_id, run_id = tmp_path / "log.db", "ask-9.defect-6.0", "run-9-task-9.defect-6.0"
+    st, seq_n, effs = State(), 0, list[Effect]()
+    for at, kind, sub, data in (
+        (1.0, "lane.asked", "lane-meta", {"text": "prior upkeep"}),
+        (2.0, "run.started", "run-1", {"stream": "/s/1.jsonl", "pid": 1}),
+        (3.0, "run.ended", "run-1", {"outcome": "ok"}),
+        (4.0, "problem", "daemon", {"words": "one-off noise"}),
+        (5.0, "judge.answered", "defect-4.0", {"question": "defect", "cluster": "new", "spent": spent}),
+        (6.0, "problem", "daemon", {"words": "first fault"}),
+        (7.0, "judge.answered", "defect-6.0", {"question": "defect", "cluster": "new", "spent": spent}),
+        (8.0, "problem", "daemon", {"words": "repeat fault"}),
+        (9.0, "judge.answered", "defect-8.0", {"question": "defect", "cluster": "defect-6.0", "spent": spent}),
+    ):
+        seq_n += 1
+        st, effs = reduce.reduce(st, reduce.Event(seq_n, at, kind, sub, data))
+    start_eff = next(e for e in effs if e.kind == "run.start" and e.data["run"] == run_id)
     store = log.DriveLog(db_path)
-    st, out = store.append(drive_id, State(), 1.0, "lane.asked", "lane-meta", {"text": "prior upkeep"})
-    st, _ = store.append(drive_id, st, 2.0, "run.started", "run-1", {"stream": "/s/1.jsonl", "pid": 1}, done=next(i for i, e in out if e.kind == "run.start"))
-    st, _ = store.append(drive_id, st, 3.0, "run.ended", "run-1", {"outcome": "ok"})
-    st, out = store.append(drive_id, st, 4.0, "problem", "daemon", {"words": "one-off noise"})
-    st, _ = store.append(drive_id, st, 5.0, "judge.answered", "defect-4.0", {"question": "defect", "cluster": "new", "spent": spent}, done=next(i for i, e in out if e.kind == "judge"))
-    st, out = store.append(drive_id, st, 6.0, "problem", "daemon", {"words": "first fault"})
-    st, _ = store.append(drive_id, st, 7.0, "judge.answered", "defect-6.0", {"question": "defect", "cluster": "new", "spent": spent}, done=next(i for i, e in out if e.kind == "judge"))
-    st, out = store.append(drive_id, st, 8.0, "problem", "daemon", {"words": "repeat fault"})
-    st, _ = store.append(drive_id, st, 9.0, "judge.answered", "defect-8.0", {"question": "defect", "cluster": "defect-6.0", "spent": spent}, done=next(i for i, e in out if e.kind == "judge"))
+    store.db.execute("begin immediate")
+    with store.db:
+        store.persist(drive_id, State(), st, {}, full=True)
+        store.db.execute("insert into outbox values(?,?,?,?)", (drive_id, "9.0", start_eff.kind, json.dumps(start_eff.data)))
     store.db.close()
 
     (tmp_path / "config.toml").write_text('owner = "U1"\n')
