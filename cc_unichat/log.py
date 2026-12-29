@@ -134,6 +134,7 @@ CITED_RULING = re.compile(r"(?<![A-Za-z0-9_/-])ruling-[0-9]+(?![A-Za-z0-9_/-])")
 LEGACY_STATE_KEYS = frozenset("seq schema defects inert source_log search.below".split())
 OLD_RETURN_SHA = "cf85f5d6440577e7816742e95c5f0cf4c7142f8f"
 RANKS = frozenset({"0", "1", "2", "meta"})
+REQUIRED_RANK_CEILINGS = ("0", "1", "2")
 CREATED = re.compile(r"[a-z]+-(\d+)")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
@@ -1871,7 +1872,7 @@ class ReturnPreflight:
             "Blockers:" + ("" if self.blockers else " (none)"), *(f"  - {b}" for b in self.blockers),
             *([f"Dead local runs passing unchanged (OLD {self.target_sha[:12]} ends & retries once):", *(f"  - {r['drive']}:{r['run']} (role={r['role']}, about={r['about']}, pid={r['pid']})" for r in self.dead_local_runs)] if self.dead_local_runs else []),
             f"Shared mailbox cci:ccu: cursors={dict(sm.get('cursors') or {})} max={sm.get('max_cursor', 0)} skewed={sm.get('skewed', False)} handoff={ho}",
-            *(["Independent mailboxes (own sequence space):", *(f"  - {mb} (drive={m['drive']}, cursor={m['cursor']}, status={m['status']})" for mb, m in sorted(self.independent_mailboxes.items()))] if self.independent_mailboxes else []),
+            *(["Independent mailboxes (own sequence space):", *(f"  - {mb} (drive={m['drive']}, cursor={m['cursor']}, high_water={m.get('high_water')}, status={m['status']})" for mb, m in sorted(self.independent_mailboxes.items()))] if self.independent_mailboxes else []),
             "Spend ceilings to review before OLD startup (no automatic config.toml edits):",
             *([f"  zone={sp['zone']} drive={sp['drive']} meta={sp['meta']} meta_base={sp['meta_base']} ranks={sp['ranks']}", *(f"  CHANGED {d['key']}: saved={d['saved']} vs config={d['config']}" for d in sp.get("config_diffs") or ()), *([sp["review_toml"]] if sp.get("review_toml") else [])] if sp.get("available") else ["  (unavailable)"]),
         ]
@@ -1935,8 +1936,8 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
         return False, f"{tag} ({'inert drive' if d in inerts else 'held'})", None
     if hosts.boxed(r) or r.workspace or r.host not in (None, "local"):
         return False, f"{tag} (working remote box {r.workspace or r.host or 'remote'})", None
-    if r.role in ("side", "judge", "parent") or task_stopped(st, r):
-        return False, f"{tag} ({f'unsupported role {r.role}' if r.role in ('side', 'judge', 'parent') else 'stopped/fenced'})", None
+    if r.role in ("side", "judge", "parent", hosts.JOB) or task_stopped(st, r):
+        return False, f"{tag} ({f'unsupported role {r.role}' if r.role in ('side', 'judge', 'parent', hosts.JOB) else 'stopped/fenced'})", None
     if not isinstance(ln := st.subjects.get(r.lane or ""), Lane) or ln.stopped is not None or ln.paused is not None:
         return False, f"{tag} (lane unavailable/stopped/paused)", None
     if r.role == "owner":
@@ -1944,8 +1945,11 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
             return False, f"{tag} (detached coordinator)", None
         if r.driver == pi.DRIVER or ln.driver == pi.DRIVER or pi.is_resident("owner", hosts.PROFILES["role"]["owner"], r.model or ln.model):
             return False, f"{tag} (resident Pi)", None
-    elif not (isinstance(task := st.subjects.get(r.about), Task) and task.open and task.lane == ln.id):
-        return False, f"{tag} (non-active worker task)", None
+    else:
+        if not (isinstance(task := st.subjects.get(r.about), Task) and task.open and task.lane == ln.id):
+            return False, f"{tag} (non-active worker task)", None
+        if r.driver == pi.DRIVER or pi.is_pi(r.role, hosts.PROFILES["role"].get(r.role, {}), ln.model, task_model=r.model or task.model):
+            return False, f"{tag} (Pi run not proven recoverable by 878586)", None
     if not r.stream or not (stream := Path(r.stream)).is_file():
         return False, f"{tag} (unknown liveness: {'missing stream ' + str(r.stream) if r.stream else 'no stream'})", None
     try:
@@ -1960,7 +1964,9 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
         return False, f"{tag} (working remote box)", None
     if head.get("resident") or (r.role == "owner" and head.get("driver") == pi.DRIVER):
         return False, f"{tag} (resident Pi)", None
-    gates = sorted(stream.parent.glob(f"{stream.stem}*.pid"))
+    if head.get("driver") == pi.DRIVER:
+        return False, f"{tag} (Pi run not proven recoverable by 878586)", None
+    gates = sorted(p for p in stream.parent.glob(f"{stream.stem}*.pid") if p.name == f"{stream.stem}.pid" or p.name.startswith(f"{stream.stem}."))
     if (main_gate := stream.with_suffix(".pid")) not in gates and main_gate.exists():
         gates.append(main_gate)
     pids: dict[int, bool] = {}
@@ -1972,16 +1978,13 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
         if gpid <= 0:
             return False, f"{tag} (unknown liveness: invalid pid {gpid})", None
         pids[gpid] = True
-    is_pi = r.driver == pi.DRIVER or head.get("driver") == pi.DRIVER
-    for key, is_grp in ((r.pid, not is_pi), (head.get("pgid"), True), (head.get("pi_pid"), False)):
+    for key, is_grp in ((r.pid, True), (head.get("pgid"), True), (head.get("pi_pid"), False)):
         if key is not None:
             if type(key) is not int or key <= 0:
                 return False, f"{tag} (unknown liveness: invalid pid {key!r})", None
             pids[key] = pids.get(key, False) or is_grp
-    if is_pi and (cp := pi.ccu_pid(stream)) is not None:
-        pids.setdefault(cp, False)
-    if (is_pi and not any(pids.values())) or not pids:
-        return False, f"{tag} (unknown liveness: {'missing pi pgid' if is_pi else 'no pid'})", None
+    if not pids:
+        return False, f"{tag} (unknown liveness: no pid)", None
     for p, grp in pids.items():
         if (st_p := _probe_pid(p, [*gates, stream], check_group=grp))[0] != "dead":
             return False, f"{tag} ({st_p[0]}: {st_p[1]})", None
@@ -2008,68 +2011,264 @@ def _check_resident_pi_dir(pi_dir: Path, blockers: list[str]) -> None:
                 break
 
 
+def json_mail_source(path: Path | str) -> Callable[[str, int], Mapping[str, Any]]:
+    raw = json.loads(Path(path).read_text())
+    if not isinstance(raw, dict):
+        raise StateError(f"invalid mail source {path}: expected JSON object")
+
+    def read(drive: str, _since: int) -> Mapping[str, Any]:
+        if drive in raw:
+            return raw[drive]
+        if (alt := f"cci:{drive}") in raw:
+            return raw[alt]
+        raise StateError(f"mail source {path} missing drive {drive!r}")
+
+    return read
+
+
+def _read_mail_snapshot(
+    mail_source: Callable[[str, int], Mapping[str, Any]] | None,
+    drive: str, since: int, min_hw: int, upper_bound: int | None,
+    known_seqs: Collection[int], known_full: Mapping[int, Mapping[str, Any]], blockers: list[str],
+) -> dict[str, Any] | None:
+    mb = f"cci:{drive}"
+    if mail_source is None:
+        blockers.append(f"missing authoritative independent mail source for {mb} (since={since}, through>={min_hw})")
+        return None
+    try:
+        snap = mail_source(drive, since)
+    except Exception as e:
+        blockers.append(f"authoritative mail source failed for {mb}: {e}")
+        return None
+    if not isinstance(snap, Mapping):
+        blockers.append(f"invalid authoritative mail source snapshot for {mb}: expected object")
+        return None
+    s_since, hw, raw_recs = snap.get("since"), snap.get("high_water"), snap.get("records")
+    if snap.get("drive") != drive or type(s_since) is not int or not (0 <= s_since <= since) or type(hw) is not int or hw < 0 or not isinstance(raw_recs, list):
+        blockers.append(f"invalid authoritative mail source snapshot metadata for {mb}")
+        return None
+    bad = False
+    if hw < min_hw:
+        blockers.append(f"authoritative mail source for {mb} has stale high_water={hw} < required {min_hw}")
+        bad = True
+    if known_seqs and max(known_seqs) > hw:
+        blockers.append(f"authoritative mail source for {mb} has high_water={hw} behind saved event seq {max(known_seqs)}")
+        bad = True
+    by_seq: dict[int, Mapping[str, Any]] = {}
+    seen_any: set[int] = set()
+    for rec in raw_recs:
+        if not isinstance(rec, Mapping):
+            blockers.append(f"invalid authoritative source record for {mb}: expected object")
+            bad = True
+            continue
+        if "drive" in rec and rec["drive"] != drive:
+            blockers.append(f"authoritative source record for {mb} has wrong drive {rec['drive']!r}")
+            bad = True
+            continue
+        rseq = rec.get("seq")
+        if type(rseq) is not int or rseq <= 0:
+            blockers.append(f"invalid seq {rseq!r} in authoritative source for {mb}")
+            bad = True
+            continue
+        if rseq > hw:
+            blockers.append(f"authoritative source record seq={rseq} exceeds high_water={hw} for {mb}")
+            bad = True
+            continue
+        if rseq <= since or (upper_bound is not None and rseq > upper_bound):
+            continue
+        if rseq in seen_any:
+            blockers.append(f"duplicate seq={rseq} in authoritative source for {mb}")
+            bad = True
+            continue
+        seen_any.add(rseq)
+        raw_to = rec.get("to")
+        if not isinstance(raw_to, list | tuple) or any(not isinstance(t, str) for t in raw_to):
+            blockers.append(f"incomplete authoritative source record for {mb} seq={rseq}: missing recipients (to)")
+            bad = True
+            continue
+        if (kf := known_full.get(rseq)) is not None:
+            kf_to, kf_txt, kf_id = kf.get("to"), kf.get("text"), kf.get("id")
+            if (isinstance(kf_to, list | tuple) and set(kf_to) != set(raw_to)) or (isinstance(kf_txt, str) and isinstance(rec.get("text"), str) and kf_txt != rec["text"]) or (isinstance(kf_id, str) and isinstance(rec.get("id"), str) and kf_id != rec["id"]):
+                blockers.append(f"authoritative source conflicts with saved event for {mb} seq={rseq}")
+                bad = True
+        by_seq[rseq] = rec
+    stop = min(hw, upper_bound) if upper_bound is not None else hw
+    for s in range(since + 1, stop + 1):
+        if s not in seen_any:
+            blockers.append(f"gap in authoritative source for {mb}: missing seq={s} (since={since}, high_water={hw})")
+            bad = True
+    return {"high_water": hw, "records": by_seq, "complete": not bad}
+
+
 def _check_handoff(
     handoff: Path | str | None, cursors: Mapping[str, int], lanes_by_drive: Mapping[str, set[str]],
-    lane_to_drive: Mapping[str, str], min_cur: int, max_cur: int,
+    lane_to_drive: Mapping[str, str], ops_by_drive: Mapping[str, set[str]], min_cur: int, max_cur: int,
     known_seqs: Collection[int], known_full: Mapping[int, Mapping[str, Any]],
-    indep_mbs: Mapping[str, Mapping[str, Any]], blockers: list[str],
+    indep_mbs: Mapping[str, dict[str, Any]], blockers: list[str],
+    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> tuple[bool, dict[str, str]]:
     need_shared, need_indep = min_cur < max_cur, bool(indep_mbs)
     indep_status = {mb: "conflict" if m["bad"] else "unverified" for mb, m in indep_mbs.items()}
     if not (need_shared or need_indep or handoff is not None):
         return False, indep_status
+
+    def shared_targets(raw_to: Any, seq_n: int) -> set[tuple[str, str]]:
+        if not isinstance(raw_to, list | tuple) or any(not isinstance(t, str) for t in raw_to):
+            return set()
+        out: set[tuple[str, str]] = set()
+        for t in raw_to:
+            if "@" in t and not t.endswith("@ccu"):
+                continue
+            name = t.removesuffix("@ccu")
+            if (drv := lane_to_drive.get(name)) is not None:
+                if cursors[drv] < seq_n <= max_cur:
+                    out.add((drv, name))
+            else:
+                matched = [drv for drv, ops in sorted(ops_by_drive.items()) if name in ops and cursors[drv] < seq_n <= max_cur]
+                if matched:
+                    out.update((drv, name) for drv in matched)
+                elif name == "operator" and min_cur < seq_n <= max_cur:
+                    out.add(("operator", "operator"))
+        return out
+
+    def check_payload(src_rec: Mapping[str, Any] | None, kf_rec: Mapping[str, Any] | None, entry: Mapping[str, Any], text_val: str, label: str, errs: list[str]) -> None:
+        if src_rec is not None:
+            try:
+                src_txt = _record_evidence(src_rec, f"source {label}")
+            except StateError as e:
+                errs.append(str(e))
+                return
+            if src_txt != text_val or (isinstance(src_rec.get("id"), str) and "id" in entry and src_rec["id"] != entry["id"]) or ("to" in entry and isinstance(src_rec.get("to"), list | tuple) and set(entry["to"]) != set(src_rec["to"])):
+                errs.append(f"ambiguous {label}: payload mismatch")
+        elif kf_rec is not None:
+            if (isinstance(kf_rec.get("text"), str) and kf_rec["text"] != text_val) or (isinstance(kf_rec.get("id"), str) and "id" in entry and kf_rec["id"] != entry["id"]):
+                errs.append(f"ambiguous {label}: payload mismatch")
+
+    shared_snap = _read_mail_snapshot(mail_source, "ccu", min_cur, max_cur, max_cur, known_seqs, known_full, blockers) if need_shared else None
+    required_shared: dict[tuple[int, str, str], Mapping[str, Any]] = {}
+    if shared_snap is not None:
+        for rseq, rec in sorted(shared_snap["records"].items()):
+            for drv, tgt in sorted(shared_targets(rec["to"], rseq)):
+                required_shared[(rseq, drv, tgt)] = rec
+    else:
+        for rseq, rec in sorted(known_full.items()):
+            for drv, tgt in sorted(shared_targets(rec.get("to"), rseq)):
+                required_shared[(rseq, drv, tgt)] = rec
+
+    indep_snaps: dict[str, dict[str, Any] | None] = {}
+    required_indep: dict[str, dict[tuple[int, str], Mapping[str, Any]]] = {}
+    for mb, info in sorted(indep_mbs.items()):
+        if info["bad"]:
+            continue
+        cur, valid_t, box = info["cursor"], info["targets"], f"@{mb.removeprefix('cci:')}"
+        snap = _read_mail_snapshot(mail_source, mb.removeprefix("cci:"), cur, cur, None, info["known_seqs"], info["known_full"], blockers)
+        indep_snaps[mb] = snap
+        info["high_water"] = snap["high_water"] if snap is not None else None
+        req_m: dict[tuple[int, str], Mapping[str, Any]] = {}
+        recs = snap["records"] if snap is not None else {s: r for s, r in info["known_full"].items() if s > cur}
+        for rseq, rec in sorted(recs.items()):
+            raw_to = rec.get("to")
+            if isinstance(raw_to, list | tuple):
+                for t in raw_to:
+                    if isinstance(t, str) and ("@" not in t or t.endswith(box)) and (tgt := t.removesuffix(box)) in valid_t:
+                        req_m[(rseq, tgt)] = rec
+        required_indep[mb] = req_m
+
+    doc: dict[str, Any] | None = None
+    hpath: Path | None = None
     if handoff is None:
         if need_shared:
             blockers.append(f"skewed cci:ccu cursors ({dict(sorted(cursors.items()))}) require a durable manual handoff list before return")
         if need_indep:
             blockers.append(f"independent mailbox(es) require durable drain or unread handoff evidence: {', '.join(sorted(indep_mbs))}")
-        return False, indep_status
-    if not (hpath := Path(handoff)).is_file():
+    elif not (hpath := Path(handoff)).is_file():
         blockers.append(f"missing cci:ccu handoff list: {hpath}")
-        return False, indep_status
-    try:
-        doc = json.loads(hpath.read_text())
-    except (OSError, ValueError) as e:
-        blockers.append(f"invalid cci:ccu handoff list {hpath}: {e}")
-        return False, indep_status
-    if not isinstance(doc, dict):
-        blockers.append(f"handoff list {hpath} must be a cci:ccu JSON object")
-        return False, indep_status
+    else:
+        try:
+            parsed = json.loads(hpath.read_text())
+        except (OSError, ValueError) as e:
+            blockers.append(f"invalid cci:ccu handoff list {hpath}: {e}")
+        else:
+            if not isinstance(parsed, dict):
+                blockers.append(f"handoff list {hpath} must be a cci:ccu JSON object")
+            else:
+                doc = parsed
 
-    def targets(raw_to: Any, seq_n: int) -> set[tuple[str, str]]:
-        _fail(not isinstance(raw_to, list | tuple) or any(not isinstance(t, str) for t in raw_to), f"missing or invalid target list for cci:ccu seq {seq_n}")
-        return {(drv, lid) for t in raw_to if ("@" not in t or t.endswith("@ccu")) and (drv := lane_to_drive.get(lid := t.removesuffix("@ccu"))) is not None}
-
-    def match_known(ev_full: Mapping[str, Any] | None, entry: Mapping[str, Any], text_val: str, label: str) -> None:
-        if ev_full is not None:
-            _fail((isinstance(ev_full.get("text"), str) and ev_full["text"] != text_val) or (isinstance(ev_full.get("id"), str) and "id" in entry and ev_full["id"] != entry["id"]), f"ambiguous {label}: payload mismatch")
+    if doc is None:
+        for rseq, drv, tgt in sorted(required_shared):
+            blockers.append(f"missing unread shared mail cci:ccu seq={rseq} drive={drv} target={tgt}")
+        for mb, req_m in sorted(required_indep.items()):
+            d = indep_mbs[mb]["drive"]
+            for rseq, tgt in sorted(req_m):
+                blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
+        return False, indep_status
 
     shared_ok = False
     if need_shared or not need_indep or any(k != "independent" for k in doc):
-        try:
-            _fail(doc.get("mailbox") != "cci:ccu", f"handoff list {hpath} must be a cci:ccu JSON object")
-            _fail(type(doc.get("cursor")) is not int or doc["cursor"] != max_cur or doc.get("cursors") != dict(sorted(cursors.items())), f"handoff cursors do not match non-inert drives (max {max_cur})")
-            _fail(type(doc.get("since")) is not int or doc["since"] > min_cur or type(doc.get("through")) is not int or doc["through"] < max_cur, "handoff list has incomplete source coverage (since/through)")
-            cov = doc.get("covered_seqs")
-            _fail(not isinstance(cov, list) or any(type(s) is not int for s in cov) or len(set(cov)) != len(cov), "handoff list has invalid or duplicate covered_seqs")
-            _fail(miss := sorted(set(known_seqs) - (cov_set := set(cov))), f"handoff list has incomplete source coverage: missing seqs {miss}")
-            _fail(not isinstance(entries := doc.get("entries"), list), "handoff list entries must be a list")
-            seen_pairs: set[tuple[int, str]] = set()
+        shared_errs: list[str] = []
+        if doc.get("mailbox") != "cci:ccu":
+            shared_errs.append(f"handoff list {hpath} must be a cci:ccu JSON object")
+        if type(doc.get("cursor")) is not int or doc["cursor"] != max_cur or doc.get("cursors") != dict(sorted(cursors.items())):
+            shared_errs.append(f"handoff cursors do not match non-inert drives (max {max_cur})")
+        if type(doc.get("since")) is not int or doc["since"] > min_cur or type(doc.get("through")) is not int or doc["through"] < max_cur:
+            shared_errs.append("handoff list has incomplete source coverage (since/through)")
+        cov = doc.get("covered_seqs")
+        cov_set: set[int] = set()
+        if not isinstance(cov, list) or any(type(s) is not int for s in cov) or len(set(cov)) != len(cov):
+            shared_errs.append("handoff list has invalid or duplicate covered_seqs")
+        else:
+            cov_set = set(cov)
+            need_cov = (set(range(min_cur + 1, max_cur + 1)) if need_shared else set()) | set(known_seqs)
+            if miss := sorted(need_cov - cov_set):
+                shared_errs.append(f"handoff list has incomplete source coverage: missing seqs {miss}")
+        entries = doc.get("entries")
+        seen_triples: set[tuple[int, str, str]] = set()
+        if not isinstance(entries, list):
+            shared_errs.append("handoff list entries must be a list")
+        else:
             for entry in entries:
-                _fail(not isinstance(entry, dict) or ("mailbox" in entry and entry["mailbox"] != "cci:ccu"), f"handoff entry uses independent mailbox {entry.get('mailbox') if isinstance(entry, dict) else entry!r}")
-                rseq, drv, lid = entry.get("seq"), entry.get("drive"), entry.get("lane")
-                _fail(type(rseq) is not int or rseq <= 0 or not isinstance(drv, str) or drv not in cursors or not isinstance(lid, str) or lid not in lanes_by_drive[drv], f"invalid handoff entry ({rseq!r}, {drv!r}, {lid!r})")
-                _fail(not (cursors[drv] < rseq <= max_cur) or rseq not in cov_set, f"handoff entry ({rseq}, {drv}) outside unread window")
-                _fail((pair := (rseq, drv)) in seen_pairs, f"duplicate handoff entry ({rseq}, {drv})")
-                _fail("to" in entry and (drv, lid) not in targets(entry["to"], rseq), f"handoff entry ({rseq}, {drv}) does not target {lid} on cci:ccu")
-                match_known(known_full.get(rseq), entry, _record_evidence(entry, f"cci:ccu seq {rseq}"), f"handoff entry ({rseq}, {drv})")
-                seen_pairs.add(pair)
-            for rseq, ev_full in known_full.items():
-                for drv, _ in targets(ev_full.get("to"), rseq):
-                    _fail(cursors[drv] < rseq <= max_cur and (rseq, drv) not in seen_pairs, f"handoff list missing unread targeted record ({rseq}, {drv})")
-            shared_ok = True
-        except StateError as e:
-            blockers.append(str(e))
+                if not isinstance(entry, dict) or ("mailbox" in entry and entry["mailbox"] != "cci:ccu"):
+                    shared_errs.append(f"handoff entry uses independent mailbox {entry.get('mailbox') if isinstance(entry, dict) else entry!r}")
+                    continue
+                rseq, drv = entry.get("seq"), entry.get("drive")
+                if "target" in entry and "lane" in entry and entry["target"] != entry["lane"]:
+                    shared_errs.append(f"ambiguous target/lane in cci:ccu entry seq {rseq!r}")
+                    continue
+                tgt = entry.get("target") if "target" in entry else entry.get("lane")
+                valid_target = isinstance(tgt, str) and (
+                    (drv == "operator" and tgt == "operator")
+                    or (isinstance(drv, str) and drv in cursors and tgt in (lanes_by_drive[drv] | ops_by_drive[drv]))
+                )
+                if type(rseq) is not int or rseq <= 0 or not valid_target:
+                    shared_errs.append(f"invalid handoff entry ({rseq!r}, {drv!r}, {tgt!r})")
+                    continue
+                in_win = (min_cur < rseq <= max_cur) if drv == "operator" else (cursors[drv] < rseq <= max_cur)
+                if not in_win or rseq not in cov_set:
+                    shared_errs.append(f"handoff entry ({rseq}, {drv}) outside unread window")
+                    continue
+                triple = (rseq, drv, tgt)
+                if triple in seen_triples:
+                    shared_errs.append(f"duplicate handoff entry ({rseq}, {drv}, {tgt})")
+                    continue
+                if "to" in entry and (drv, tgt) not in shared_targets(entry["to"], rseq):
+                    shared_errs.append(f"handoff entry ({rseq}, {drv}) does not target {tgt} on cci:ccu")
+                    continue
+                try:
+                    ev_txt = _record_evidence(entry, f"cci:ccu seq {rseq}")
+                except StateError as e:
+                    shared_errs.append(str(e))
+                    continue
+                src_rec = shared_snap["records"].get(rseq) if shared_snap is not None else None
+                if src_rec is not None and triple not in required_shared:
+                    shared_errs.append(f"handoff entry ({rseq}, {drv}, {tgt}) not targeted by authoritative cci:ccu record")
+                    continue
+                check_payload(src_rec, known_full.get(rseq), entry, ev_txt, f"handoff entry ({rseq}, {drv}, {tgt})", shared_errs)
+                seen_triples.add(triple)
+        for rseq, drv, tgt in sorted(required_shared):
+            if (rseq, drv, tgt) not in seen_triples:
+                shared_errs.append(f"missing unread shared mail cci:ccu seq={rseq} drive={drv} target={tgt} (missing unread targeted record ({rseq}, {drv}))")
+        blockers.extend(shared_errs)
+        shared_ok = (not shared_errs) and (not need_shared or (shared_snap is not None and shared_snap["complete"]))
 
     raw_indep = doc.get("independent")
     if not need_indep:
@@ -2078,6 +2277,10 @@ def _check_handoff(
         return shared_ok, indep_status
     if not isinstance(raw_indep, dict):
         blockers.append(f"handoff list missing independent mailbox evidence for: {', '.join(sorted(indep_mbs))}")
+        for mb, req_m in sorted(required_indep.items()):
+            d = indep_mbs[mb]["drive"]
+            for rseq, tgt in sorted(req_m):
+                blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
         return shared_ok, indep_status
     if "cci:ccu" in raw_indep:
         blockers.append("independent mailbox handoff must not contain shared cci:ccu")
@@ -2086,49 +2289,107 @@ def _check_handoff(
     for mb, info in sorted(indep_mbs.items()):
         if info["bad"]:
             continue
-        try:
-            _fail(mb not in raw_indep, f"handoff list missing independent mailbox evidence for {mb}")
-            _fail(not isinstance(m := raw_indep[mb], dict), f"independent handoff for {mb} must be a JSON object")
-            d, cur, valid_t, k_seqs, k_full = info["drive"], info["cursor"], info["targets"], info["known_seqs"], info["known_full"]
-            box = f"@{mb.removeprefix('cci:')}"
-            _fail(m.get("mailbox") != mb or m.get("drive") != d, f"independent handoff for {mb} has wrong mailbox/drive ({m.get('mailbox')!r}, {m.get('drive')!r})")
-            _fail(type(m.get("cursor")) is not int or m["cursor"] != cur, f"independent handoff for {mb} cursor {m.get('cursor')!r} does not match saved cursor {cur}")
-            _fail(type(m.get("since")) is not int or not (0 <= m["since"] <= cur) or type(m.get("through")) is not int or m["through"] < max(cur, max(k_seqs, default=cur)), f"independent handoff for {mb} has incomplete since/through")
-            _fail(type(m.get("drained")) is not bool, f"independent handoff for {mb} missing boolean drained flag")
-            cov = m.get("covered_seqs")
-            _fail(not isinstance(cov, list) or any(type(s) is not int or not (0 < s <= m["through"]) for s in cov) or len(set(cov)) != len(cov), f"independent handoff for {mb} has invalid or duplicate covered_seqs")
-            _fail(miss := sorted(set(k_seqs) - (cov_set := set(cov))), f"independent handoff for {mb} has incomplete source coverage: missing seqs {miss}")
-            _fail(not isinstance(entries := m.get("entries"), list), f"independent handoff for {mb} entries must be a list")
-            if m["drained"]:
-                _fail(m["through"] != cur or bool(entries) or any(s > cur for s in cov_set), f"ambiguous independent handoff for {mb}: drained=true conflicts with through={m['through']}, entries={len(entries)}")
-                _record_evidence(m, f"{mb} drain")
+        d, cur, valid_t, k_seqs, k_full = info["drive"], info["cursor"], info["targets"], info["known_seqs"], info["known_full"]
+        snap, req_m = indep_snaps.get(mb), required_indep.get(mb, {})
+        box = f"@{mb.removeprefix('cci:')}"
+        if mb not in raw_indep:
+            blockers.append(f"handoff list missing independent mailbox evidence for {mb}")
+            for rseq, tgt in sorted(req_m):
+                blockers.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
+            continue
+        if not isinstance(m := raw_indep[mb], dict):
+            blockers.append(f"independent handoff for {mb} must be a JSON object")
+            continue
+        mb_errs: list[str] = []
+        if m.get("mailbox") != mb or m.get("drive") != d:
+            mb_errs.append(f"independent handoff for {mb} has wrong mailbox/drive ({m.get('mailbox')!r}, {m.get('drive')!r})")
+        if type(m.get("cursor")) is not int or m["cursor"] != cur:
+            mb_errs.append(f"independent handoff for {mb} cursor {m.get('cursor')!r} does not match saved cursor {cur}")
+        through = m.get("through")
+        if type(m.get("since")) is not int or not (0 <= m["since"] <= cur) or type(through) is not int or through < max(cur, max(k_seqs, default=cur)):
+            mb_errs.append(f"independent handoff for {mb} has incomplete since/through")
+        drained = m.get("drained")
+        if type(drained) is not bool:
+            mb_errs.append(f"independent handoff for {mb} missing boolean drained flag")
+        cov = m.get("covered_seqs")
+        cov_set_i: set[int] = set()
+        if not isinstance(cov, list) or (type(through) is int and any(type(s) is not int or not (0 < s <= through) for s in cov)) or len(set(cov)) != len(cov):
+            mb_errs.append(f"independent handoff for {mb} has invalid or duplicate covered_seqs")
+        else:
+            cov_set_i = set(cov)
+            if miss := sorted(set(k_seqs) - cov_set_i):
+                mb_errs.append(f"independent handoff for {mb} has incomplete source coverage: missing seqs {miss}")
+        entries_i = m.get("entries")
+        if not isinstance(entries_i, list):
+            mb_errs.append(f"independent handoff for {mb} entries must be a list")
+        elif drained is True:
+            if through != cur or bool(entries_i) or any(s > cur for s in cov_set_i):
+                mb_errs.append(f"ambiguous independent handoff for {mb}: drained=true conflicts with through={through}, entries={len(entries_i)}")
+            if snap is not None and snap["high_water"] > cur:
+                mb_errs.append(f"independent mailbox {mb} is not drained: new arrival(s) through seq {snap['high_water']} exceed cursor {cur}")
+                for rseq, tgt in sorted(req_m):
+                    mb_errs.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt}")
+            if not mb_errs and snap is not None and snap["complete"]:
                 indep_status[mb] = "drained"
-            else:
-                _fail(m["through"] <= cur or m["through"] not in cov_set, f"incomplete independent handoff for {mb}: through={m['through']} must exceed cursor={cur} and be in covered_seqs")
-                if not entries:
-                    _record_evidence(m, f"{mb} unread scan")
-                def indep_targets(raw_to: Any, seq_n: int) -> set[str]:
-                    _fail(not isinstance(raw_to, list | tuple) or any(not isinstance(t, str) for t in raw_to), f"missing or invalid target list for {mb} seq {seq_n}")
-                    return {t.removesuffix(box) for t in raw_to if ("@" not in t or t.endswith(box)) and t.removesuffix(box) in valid_t}
-                seen_i: set[tuple[int, str]] = set()
-                for entry in entries:
-                    _fail(not isinstance(entry, dict) or entry.get("mailbox") != mb, f"independent handoff entry for {mb} has wrong mailbox {entry.get('mailbox') if isinstance(entry, dict) else entry!r}")
-                    rseq, edrv = entry.get("seq"), entry.get("drive")
-                    _fail("target" in entry and "lane" in entry and entry["target"] != entry["lane"], f"ambiguous target/lane in {mb} entry seq {rseq!r}")
-                    tgt = entry.get("target") if "target" in entry else entry.get("lane")
-                    _fail(type(rseq) is not int or not (cur < rseq <= m["through"]) or rseq not in cov_set, f"independent handoff entry ({rseq!r}, {mb}) outside unread window")
-                    _fail(edrv != d or not isinstance(tgt, str) or tgt not in valid_t, f"invalid independent handoff entry ({rseq}, {edrv!r}, {tgt!r}) for {mb}")
-                    _fail((pair := (rseq, tgt)) in seen_i, f"duplicate independent handoff entry ({rseq}, {tgt}) for {mb}")
-                    _fail("to" in entry and tgt not in indep_targets(entry["to"], rseq), f"independent handoff entry ({rseq}, {mb}) does not target {tgt} on {mb}")
-                    match_known(k_full.get(rseq), entry, _record_evidence(entry, f"{mb} seq {rseq}"), f"independent handoff entry ({rseq}, {mb})")
-                    seen_i.add(pair)
-                for rseq, ev_full in k_full.items():
-                    if cur < rseq <= m["through"]:
-                        for tgt in indep_targets(ev_full.get("to"), rseq):
-                            _fail((rseq, tgt) not in seen_i, f"independent handoff for {mb} missing unread targeted record ({rseq}, {tgt})")
+        elif drained is False:
+            if type(through) is not int or through <= cur or through not in cov_set_i:
+                mb_errs.append(f"incomplete independent handoff for {mb}: through={through} must exceed cursor={cur} and be in covered_seqs")
+            if snap is not None:
+                hw = snap["high_water"]
+                if hw <= cur:
+                    mb_errs.append(f"ambiguous independent handoff for {mb}: drained=false conflicts with authoritative high_water={hw} <= cursor={cur}")
+                elif type(through) is int and through < hw:
+                    mb_errs.append(f"independent mailbox {mb} handoff is stale: new arrival(s) through seq {hw} exceed through={through}")
+                elif type(through) is int and through > hw:
+                    mb_errs.append(f"independent mailbox {mb} handoff through={through} exceeds authoritative high_water={hw}")
+                if hw > cur and (miss_hw := sorted(set(range(cur + 1, hw + 1)) - cov_set_i)):
+                    mb_errs.append(f"independent handoff for {mb} has incomplete source coverage: missing seqs {miss_hw}")
+
+            def indep_targets(raw_to: Any) -> set[str]:
+                if not isinstance(raw_to, list | tuple) or any(not isinstance(t, str) for t in raw_to):
+                    return set()
+                return {t.removesuffix(box) for t in raw_to if ("@" not in t or t.endswith(box)) and t.removesuffix(box) in valid_t}
+
+            seen_i: set[tuple[int, str]] = set()
+            for entry in entries_i:
+                if not isinstance(entry, dict) or entry.get("mailbox") != mb:
+                    mb_errs.append(f"independent handoff entry for {mb} has wrong mailbox {entry.get('mailbox') if isinstance(entry, dict) else entry!r}")
+                    continue
+                rseq, edrv = entry.get("seq"), entry.get("drive")
+                if "target" in entry and "lane" in entry and entry["target"] != entry["lane"]:
+                    mb_errs.append(f"ambiguous target/lane in {mb} entry seq {rseq!r}")
+                    continue
+                tgt = entry.get("target") if "target" in entry else entry.get("lane")
+                if type(rseq) is not int or type(through) is not int or not (cur < rseq <= through) or rseq not in cov_set_i:
+                    mb_errs.append(f"independent handoff entry ({rseq!r}, {mb}) outside unread window")
+                    continue
+                if edrv != d or not isinstance(tgt, str) or tgt not in valid_t:
+                    mb_errs.append(f"invalid independent handoff entry ({rseq}, {edrv!r}, {tgt!r}) for {mb}")
+                    continue
+                pair = (rseq, tgt)
+                if pair in seen_i:
+                    mb_errs.append(f"duplicate independent handoff entry ({rseq}, {tgt}) for {mb}")
+                    continue
+                if "to" in entry and tgt not in indep_targets(entry["to"]):
+                    mb_errs.append(f"independent handoff entry ({rseq}, {mb}) does not target {tgt} on {mb}")
+                    continue
+                try:
+                    ev_txt = _record_evidence(entry, f"{mb} seq {rseq}")
+                except StateError as e:
+                    mb_errs.append(str(e))
+                    continue
+                src_rec = snap["records"].get(rseq) if snap is not None else None
+                if src_rec is not None and pair not in req_m:
+                    mb_errs.append(f"independent handoff entry ({rseq}, {tgt}) not targeted by authoritative {mb} record")
+                    continue
+                check_payload(src_rec, k_full.get(rseq), entry, ev_txt, f"independent handoff entry ({rseq}, {mb})", mb_errs)
+                seen_i.add(pair)
+            for rseq, tgt in sorted(req_m):
+                if (rseq, tgt) not in seen_i:
+                    mb_errs.append(f"missing unread independent mail {mb} seq={rseq} drive={d} target={tgt} (missing unread targeted record ({rseq}, {tgt}))")
+            if not mb_errs and snap is not None and snap["complete"]:
                 indep_status[mb] = "unread_listed"
-        except StateError as e:
-            blockers.append(str(e))
+        blockers.extend(mb_errs)
     return shared_ok, indep_status
 
 
@@ -2139,38 +2400,75 @@ def _spend_review(merged_budget: Any, config_path: Path | str | None, blockers: 
         return {"available": False, "config_diffs": [], "review_toml": ""}
     ranks = {k: float(v) for k, v in sorted(merged_budget.ceilings.items()) if k in RANKS}
     drives = {k: float(v) for k, v in sorted(merged_budget.ceilings.items()) if k not in RANKS}
+    for rk in REQUIRED_RANK_CEILINGS:
+        if rk not in ranks:
+            blockers.append(f"saved budget missing rank ceiling ceilings.{rk}")
+    full_ceil = dict(ranks) | dict(drives)
+    full_toml = "\n".join(["[budget.ceilings]", *(f"{k} = {v}" for k, v in full_ceil.items())]) if full_ceil else ""
     out: dict[str, Any] = {
         "available": True, "zone": merged_budget.zone, "drive": merged_budget.drive,
         "meta": merged_budget.meta, "meta_base": merged_budget.meta_base, "ranks": ranks, "drives": drives,
-        "config_diffs": [],
-        "review_toml": "\n".join(["[budget.ceilings]", *(f"{k} = {v}" for k, v in drives.items())]) if drives else "",
+        "config_diffs": [], "review_toml": full_toml,
     }
-    if config_path is not None:
-        cp = Path(config_path)
-        try:
-            raw = tomllib.loads(cp.read_text())
-        except (OSError, ValueError) as e:
-            blockers.append(f"cannot read config {cp} for spend review: {e}")
-            return out
-        cfg = spend.DEFAULT | (raw.get("budget") or {})
-        cfg_ceil = {str(k): float(v) for k, v in (cfg.get("ceilings") or {}).items()}
-        cfg_drive = float(cfg["drive"]) if cfg.get("drive") is not None else cfg_ceil.get("2")
-        diffs: list[dict[str, Any]] = []
-        for field in ("zone", "drive", "meta", "meta_base"):
-            if (sv := getattr(merged_budget, field)) != (cv := cfg.get(field)):
-                diffs.append({"key": field, "saved": sv, "config": cv})
-        for k, sv in ranks.items():
-            if cfg_ceil.get(k) != sv:
-                diffs.append({"key": f"ceilings.{k}", "saved": sv, "config": cfg_ceil.get(k)})
-        needed = {k: sv for k, sv in drives.items() if (eff := cfg_ceil.get(k, cfg_drive)) != sv and not diffs.append({"key": f"ceilings.{k}", "saved": sv, "config": eff})}
-        out["config_diffs"] = diffs
-        out["review_toml"] = "\n".join(["[budget.ceilings]", *(f"{k} = {v}" for k, v in needed.items())]) if needed else ""
+    if config_path is None:
+        blockers.append("missing OLD config.toml path (config_path) to verify spend ceilings")
+        return out
+    cp = Path(config_path)
+    try:
+        raw = tomllib.loads(cp.read_text())
+    except (OSError, ValueError) as e:
+        blockers.append(f"cannot read config {cp} for spend review: {e}")
+        return out
+    raw_budget = raw.get("budget") if isinstance(raw.get("budget"), Mapping) else {}
+    cfg = spend.DEFAULT | raw_budget
+    raw_ceil = raw_budget.get("ceilings")
+    explicit_ceil: dict[str, float] = {}
+    if not isinstance(raw_ceil, Mapping):
+        blockers.append(f"OLD config {cp} missing explicit [budget.ceilings] table")
+    else:
+        for k, v in raw_ceil.items():
+            if type(v) is bool or not isinstance(v, int | float):
+                blockers.append(f"OLD config {cp} has invalid ceiling ceilings.{k}={v!r}")
+            else:
+                explicit_ceil[str(k)] = float(v)
+    cfg_drive = float(cfg["drive"]) if cfg.get("drive") is not None and type(cfg["drive"]) is not bool and isinstance(cfg["drive"], int | float) else explicit_ceil.get("2")
+    diffs: list[dict[str, Any]] = []
+    for field in ("zone", "drive", "meta", "meta_base"):
+        sv, cv = getattr(merged_budget, field), cfg.get(field)
+        if isinstance(sv, float) and isinstance(cv, int | float) and type(cv) is not bool:
+            cv = float(cv)
+        if sv != cv:
+            diffs.append({"key": field, "saved": sv, "config": cv})
+            blockers.append(f"OLD config bad budget.{field}: config={cv!r} != saved={sv!r}")
+    for rk in sorted(set(REQUIRED_RANK_CEILINGS) | set(ranks)):
+        sv = ranks.get(rk)
+        if rk not in explicit_ceil:
+            diffs.append({"key": f"ceilings.{rk}", "saved": sv, "config": None})
+            blockers.append(f"OLD config missing explicit rank ceiling ceilings.{rk} (saved={sv})")
+        elif explicit_ceil[rk] != sv:
+            diffs.append({"key": f"ceilings.{rk}", "saved": sv, "config": explicit_ceil[rk]})
+            blockers.append(f"OLD config bad rank ceiling ceilings.{rk}: config={explicit_ceil[rk]} != saved={sv}")
+    for dk, sv in sorted(drives.items()):
+        if dk not in explicit_ceil:
+            diffs.append({"key": f"ceilings.{dk}", "saved": sv, "config": cfg_drive})
+            blockers.append(f"OLD config missing explicit drive ceiling ceilings.{dk} (saved={sv}, effective={cfg_drive})")
+        elif explicit_ceil[dk] != sv:
+            diffs.append({"key": f"ceilings.{dk}", "saved": sv, "config": explicit_ceil[dk]})
+            blockers.append(f"OLD config bad drive ceiling ceilings.{dk}: config={explicit_ceil[dk]} != saved={sv}")
+    saved_default = merged_budget.drive if merged_budget.drive is not None else ranks.get("2")
+    for ek, cv in sorted(explicit_ceil.items()):
+        if ek not in RANKS and ek not in drives and cv != saved_default:
+            diffs.append({"key": f"ceilings.{ek}", "saved": saved_default, "config": cv})
+            blockers.append(f"OLD config bad drive ceiling ceilings.{ek}: config={cv} != saved={saved_default}")
+    out["config_diffs"] = diffs
+    out["review_toml"] = full_toml if diffs else ""
     return out
 
 
 def _inspect_carry_back(
     db: sqlite3.Connection, src: Path, tbls: Collection[str], *,
     handoff: Path | str | None = None, config_path: Path | str | None = None, home: Path | str | None = None,
+    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> tuple[ReturnPreflight, dict[str, Any]]:
     from . import context, hosts, spend
     from .intake import Follower, Heard, Transport
@@ -2182,10 +2480,11 @@ def _inspect_carry_back(
             blockers.append(msg)
         return bool(bad)
     note(db.execute(FENCE_CHECK).fetchone(), f"source {src} is already fenced after a previous return")
-    nd = db.execute("select count(*) from deliveries").fetchone()[0] if "deliveries" in tbls else 0
-    nu = db.execute("select count(*) from unclaimed where sent = 0").fetchone()[0] if "unclaimed" in tbls else 0
-    note(nd, f"pending webhook deliveries ({nd}) must be drained before return to {OLD_RETURN_SHA}")
-    note(nu, f"unsent unclaimed frames ({nu}) must be delivered before return")
+    for did, repo, guid in (db.execute("select id, repo, guid from deliveries order by id").fetchall() if "deliveries" in tbls else ()):
+        blockers.append(f"pending webhook deliveries: {did} ({repo}:{guid}) must be drained before return to {OLD_RETURN_SHA}")
+    for fid, kind, sub in (db.execute("select frame, kind, subject from unclaimed where sent = 0 order by at, frame").fetchall() if "unclaimed" in tbls else ()):
+        tag = " [undrainable without faults.mailbox]" if kind == "transport.unread" else ""
+        blockers.append(f"unsent unclaimed frames: {fid} ({kind} on {sub}){tag} must be delivered before return")
     note(extra := sorted(k for (k,) in db.execute("select distinct key from state") if k not in LEGACY_STATE_KEYS and not k.startswith(("sent:", "steer:", "question:", "stop:"))), f"unsupported state keys: {', '.join(extra)}")
     inerts: set[str] = set()
     for d, raw_v in db.execute("select drive, value from state where key = 'inert'"):
@@ -2199,8 +2498,9 @@ def _inspect_carry_back(
     note(len({r for r, _ in crows}) < len(crows), "carried row exists in multiple drives")
     note(bad_w := [r for r, w in crows if w.startswith("split")], f"unsupported carried provenance: {', '.join(bad_w)}")
     open_runs, dead_local, ref_runs, repairs, inflight, paused = [], [], [], [], [], []
-    cursors, lanes_by_drive, lane_to_drive, by_id = dict[str, int](), dict[str, set[str]](), dict[str, str](), dict[str, dict[str, Subject]]()
+    cursors, lanes_by_drive, lane_to_drive, ops_by_drive, by_id = dict[str, int](), dict[str, set[str]](), dict[str, str](), dict[str, set[str]](), dict[str, dict[str, Subject]]()
     indep_mbs: dict[str, dict[str, Any]] = {}
+    sig_defects: dict[str, list[str]] = {}
     for d, st in states.items():
         rids = {r.id for r in st.of(Run) if r.open}
         for r in sorted((r for r in st.of(Run) if r.open), key=lambda x: x.id):
@@ -2215,7 +2515,13 @@ def _inspect_carry_back(
         ref_runs.extend(f"{d}:{a.id}->{a.front}" for a in st.of(Ask) if a.front is not None and a.front not in rids)
         repairs.extend(f"{d}:{s.id}" for s in (*st.of(Release), *st.of(context.Pending)))
         repairs.extend(f"{d}:{a.id}" for a in st.of(Ask) if a.open and a.source.startswith("defect-"))
-        repairs.extend(f"{d}:{df.id}" for df in st.of(Defect) if df.open or (isinstance(da := st.subjects.get(df.ask or ""), Ask) and da.open))
+        for df in sorted(st.of(Defect), key=lambda x: x.id):
+            if df.open or (isinstance(da := st.subjects.get(df.ask or ""), Ask) and da.open):
+                repairs.append(f"{d}:{df.id}")
+            if isinstance(df.ask, str) and df.ask.startswith("mail-"):
+                blockers.append(f"unresolved mail-linked defect {d}:{df.id} (ask={df.ask}, signatures={', '.join(df.signatures)})")
+            for sig in df.signatures:
+                sig_defects.setdefault(sig, []).append(f"{d}:{df.id}")
         inflight.extend(f"{d}:{s.id}" for s in (*st.of(Post), *st.of(Undo)) if s.open)
         for sid, s in st.subjects.items():
             by_id.setdefault(sid, {})[d] = s
@@ -2224,6 +2530,7 @@ def _inspect_carry_back(
             cur = fl.cursor if isinstance(fl, Follower) else 0
             cur = 0 if note((fl is not None and not isinstance(fl, Follower)) or type(cur) is not int or cur < 0, f"drive {d} has invalid cci:ccu cursor {cur!r}") else cur
             cursors[d], lanes_by_drive[d] = cur, (d_lanes := {s.id for s in st.of(Lane)})
+            ops_by_drive[d] = {(a.operator or "operator") for a in st.of(Ask) if a.open}
             for lid in sorted(d_lanes):
                 lane_to_drive.setdefault(lid, d)
             if any(s.paused is not None for s in st.of(Lane)):
@@ -2249,19 +2556,36 @@ def _inspect_carry_back(
                         cur_vals.add(a.mail_cursor)
                 if not bad_cur and note(len(cur_vals) > 1, f"independent mailbox {mb} on {d} has conflicting cursors {sorted(cur_vals)}"):
                     bad_cur = True
-                tgts = set(d_lanes) | {a.operator for a in asks_i if isinstance(a.operator, str) and a.operator}
-                indep_mbs[mb] = {"drive": d, "cursor": next(iter(cur_vals)) if cur_vals and not bad_cur else 0, "targets": tgts, "known_seqs": set(), "known_full": {}, "bad": bad_cur}
+                tgts = set(d_lanes) | {a.operator for a in asks_i if isinstance(a.operator, str) and a.operator} | {"operator"}
+                indep_mbs[mb] = {"drive": d, "cursor": next(iter(cur_vals)) if cur_vals and not bad_cur else 0, "targets": tgts, "known_seqs": set(), "known_full": {}, "bad": bad_cur, "high_water": None}
+    for sig, refs in sorted(sig_defects.items()):
+        if len(refs) > 1:
+            blockers.append(f"duplicate defect signature {sig!r} across {', '.join(refs)}")
     if (pi_base := Path(home) if home is not None else (src.parent if src.is_file() else None)) is not None:
         _check_resident_pi_dir(pi_base / "pi", blockers)
+    dead_local_streams = {(r["drive"], r["run"]): r["stream"] for r in dead_local}
     for label, items in (
         ("active run(s) must be stopped or ended", open_runs),
         ("active lane/ask run reference(s)", ref_runs),
         ("repair(s) in flight must finish or be cleared", list(dict.fromkeys(repairs))),
         ("pending post/undo delivery in flight", inflight),
-        ("pending outbox action(s) must be drained before return", [f"{dr}:{oid}({k})" for dr, oid, k in db.execute("select drive, id, kind from outbox order by rowid") if k not in LISTENER_OUTBOX or dr in inerts]),
-        ("queued inbox row(s) must be drained before return", [f"{dr}:{iid}({k})" for iid, dr, k in db.execute("select id, drive, kind from inbox order by id")]),
     ):
         note(items, f"{label}: {', '.join(items)}")
+    for dr, oid, kind, raw_d in db.execute("select drive, id, kind, data from outbox order by rowid"):
+        if dr not in inerts and kind in LISTENER_OUTBOX:
+            continue
+        if dr not in inerts and kind == "run.follow":
+            try:
+                pdata = json.loads(raw_d)
+            except ValueError:
+                pdata = None
+            if isinstance(pdata, dict) and dead_local_streams.get((dr, pdata.get("run"))) == pdata.get("stream"):
+                continue
+        tag = " [inert/undrainable]" if dr in inerts else ""
+        blockers.append(f"pending outbox action(s) must be drained before return: {dr}:{oid}({kind}){tag}")
+    for iid, dr, kind, sub in db.execute("select id, drive, kind, subject from inbox order by id"):
+        tag = " [inert/undrainable]" if dr in inerts else ""
+        blockers.append(f"queued inbox row(s) must be drained before return: {dr}:{iid}({kind} {sub}){tag}")
     note(paused, f"paused drive(s) {', '.join(sorted(paused))} cannot return to {OLD_RETURN_SHA}: old daemon strips Lane.paused in log.decode and lacks pause guards in reduce/intake/daemon/clock")
     min_cur, max_cur = min(cursors.values(), default=0), max(cursors.values(), default=0)
     known_seqs, known_full, active_set = set[int](), dict[int, dict[str, Any]](), set(non_inert)
@@ -2279,7 +2603,7 @@ def _inspect_carry_back(
                 if "to" in ev_d:
                     note((prev := info["known_full"].get(rseq)) is not None and any(k in prev and k in ev_d and prev[k] != ev_d[k] for k in ("to", "text", "id", "lane", "kind")), f"ambiguous {sub} event payload for seq {rseq}")
                     info["known_full"][rseq] = ev_d
-    shared_ok, indep_status = _check_handoff(handoff, cursors, lanes_by_drive, lane_to_drive, min_cur, max_cur, known_seqs, known_full, indep_mbs, blockers)
+    shared_ok, indep_status = _check_handoff(handoff, cursors, lanes_by_drive, lane_to_drive, ops_by_drive, min_cur, max_cur, known_seqs, known_full, indep_mbs, blockers, mail_source=mail_source)
     note(any(type(n) is not int or n < 0 for st in states.values() for n in st.defects.values()), "invalid defect count")
     defects = {k: sum(st.defects.get(k, 0) for st in states.values()) for st in states.values() for k in st.defects}
     srows = db.execute("select key, value from state where key like 'sent:%' order by rowid").fetchall()
@@ -2372,7 +2696,7 @@ def _inspect_carry_back(
         source=str(src), target_sha=OLD_RETURN_SHA, drives=tuple(non_inert), inert=tuple(sorted(inerts)),
         blockers=tuple(blockers), dead_local_runs=tuple(dead_local),
         shared_mailbox={"cursors": dict(sorted(cursors.items())), "min_cursor": min_cur, "max_cursor": max_cur, "skewed": min_cur < max_cur, "handoff_required": min_cur < max_cur, "handoff_verified": shared_ok},
-        independent_mailboxes={mb: {"drive": info["drive"], "cursor": info["cursor"], "targets": sorted(info["targets"]), "status": indep_status[mb]} for mb, info in sorted(indep_mbs.items())},
+        independent_mailboxes={mb: {"drive": info["drive"], "cursor": info["cursor"], "high_water": info["high_water"], "targets": sorted(info["targets"]), "status": indep_status[mb]} for mb, info in sorted(indep_mbs.items())},
         spend_ceilings=spend_info,
     )
     return preflight, {"subs": subs, "states": states, "defects": defects, "sent": sent, "steers": steers, "return_outbox": return_outbox}
@@ -2381,6 +2705,7 @@ def _inspect_carry_back(
 def carry_back_preflight(
     store: DriveLog | Path | str, *,
     handoff: Path | str | None = None, config_path: Path | str | None = None, home: Path | str | None = None,
+    mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> ReturnPreflight:
     """Read-only preflight before stopping the daemon or calling carry_back(); never acquires WriterLock or mutates."""
     is_log = isinstance(store, DriveLog)
@@ -2389,12 +2714,13 @@ def carry_back_preflight(
     with nullcontext(store.db) if is_log else closing(open_live_read(src)) as db:
         tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
         _fail(DRIVE_TABLES - tbls or "drive" not in {r[1] for r in db.execute("pragma table_info(subjects)")}, f"{src} is not a DriveLog")
-        return _inspect_carry_back(db, src, tbls, handoff=handoff, config_path=config_path, home=home)[0]
+        return _inspect_carry_back(db, src, tbls, handoff=handoff, config_path=config_path, home=home, mail_source=mail_source)[0]
 
 
 def carry_back(
     store: DriveLog | Path | str, dest: Path | str, *,
-    lock_path: Path | None = None, handoff: Path | str | None = None, home: Path | str | None = None,
+    lock_path: Path | None = None, handoff: Path | str | None = None, config_path: Path | str | None = None,
+    home: Path | str | None = None, mail_source: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> int:
     """Return a quiet one-lane-one-drive DriveLog into a fresh legacy Log for OLD_RETURN_SHA and fence the source."""
     with WriterLock("carry_back", path=lock_path):
@@ -2406,7 +2732,7 @@ def carry_back(
         with nullcontext(store.db) if is_log else closing(open_live_read(src)) as db:
             tbls = {n for (n,) in db.execute("select name from sqlite_schema where type = 'table'")}
             _fail(DRIVE_TABLES - tbls or "drive" not in {r[1] for r in db.execute("pragma table_info(subjects)")}, f"{src} is not a DriveLog")
-            preflight, plan = _inspect_carry_back(db, src, tbls, handoff=handoff, home=home)
+            preflight, plan = _inspect_carry_back(db, src, tbls, handoff=handoff, config_path=config_path, home=home, mail_source=mail_source)
             _fail(preflight.blockers, f"cannot return {src} to {OLD_RETURN_SHA}; clear {len(preflight.blockers)} blocker(s) and rerun:\n" + "\n".join(f"- {b}" for b in preflight.blockers))
             heard_rows = db.execute("select distinct frame from heard order by frame").fetchall() if "heard" in tbls else []
             ev_rows = db.execute("select seq, at, kind, subject, data from events order by seq").fetchall()
