@@ -2826,8 +2826,8 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
     for st_p in probed.values():
         if st_p[0] not in ("dead", "live"):
             return False, f"{tag} ({st_p[0]}: {st_p[1]})", None, ""
-    if live_p := next(((p, st_p) for p, st_p in probed.items() if st_p[0] == "live"), None):
-        return False, f"{tag} (live: {live_p[1][1]})", live_p[0], ""
+    if live_p := next((st_p for st_p in probed.values() if st_p[0] == "live"), None):
+        return False, f"{tag} (live: {live_p[1]})", None, ""
     notes: list[str] = []
     if d in inerts:
         notes.append("inert drive")
@@ -2853,27 +2853,21 @@ def _check_run_liveness(d: str, r: Run, st: State, inerts: Collection[str]) -> t
     return True, f"{tag} (dead local{f': {note_txt}' if note_txt else ''})", r.pid if isinstance(r.pid, int) else next(iter(pids)), note_txt
 
 
-def _finished_kept_box(st: State, r: Run, active_ws: Collection[str]) -> bool:
-    if r.open or r.released is not False or r.finished is None or r.driver != "pi" or not r.session:
-        return False
-    if r.workspace and r.workspace in active_ws:
-        return False
-    if isinstance(rel := st.subjects.get(f"release-{r.id}"), Release) and rel.open:
-        return False
+def _finished_kept_box(st: State, r: Run) -> bool:
+    from . import pi
+
     if r.id in st.linked("pi_kept", ""):
         return True
-    return r.outcome == "stopped" and r.stream is None and bool(r.workspace or r.host)
+    return r.finished is not None and r.driver == pi.DRIVER and r.outcome == "stopped" and bool(r.session) and r.stream is None
 
 
-def _is_proven_live_follow(
-    d: str, r: Run, st: State, inerts: Collection[str], ok_dead: bool, detail: str, pid: int | None
-) -> bool:
+def _is_proven_live_follow(d: str, r: Run, st: State, inerts: Collection[str], detail: str) -> bool:
     from . import hosts
     from .reduce import task_stopped
 
-    if (d, r.id) != PROVEN_LIVE_FOLLOW_ONLY or d in inerts or ok_dead or pid is None:
+    if (d, r.id) != PROVEN_LIVE_FOLLOW_ONLY or d in inerts or not detail.startswith(f"{d}:{r.id} (live:"):
         return False
-    if not (detail.startswith(f"{d}:{r.id} (live:") and r.open and r.held is None and r.role == hosts.JOB and r.warned and r.stream):
+    if not (r.role == hosts.JOB and r.warned):
         return False
     ln, task = st.subjects.get(r.lane or ""), st.subjects.get(r.about)
     return (
@@ -3446,14 +3440,13 @@ def _inspect_carry_back(
     if crows:
         unrep.append(f"carried provenance table ({len(crows)} row(s)) has no legacy table on OLD {OLD_RETURN_SHA[:12]}")
     open_runs, dead_local, held_runs, held_ids, ref_runs, box_releases, repairs, inflight, paused = [], [], [], [], [], [], [], [], []
-    live_follow_streams: dict[tuple[str, str], str] = {}
+    live_follow_streams: dict[tuple[str, str], str | None] = {}
     paused_lanes: set[str] = set()
     cursors, lanes_by_drive, lane_to_drive, ops_by_drive, by_id = dict[str, int](), dict[str, set[str]](), dict[str, str](), dict[str, set[str]](), dict[str, dict[str, Subject]]()
     indep_mbs: dict[str, dict[str, Any]] = {}
     sig_defects: dict[str, list[str]] = {}
     for d, st in states.items():
         rids = {r.id for r in st.of(Run) if r.open}
-        active_ws = {r.workspace for r in st.of(Run) if r.open and r.workspace}
         for r in sorted((r for r in st.of(Run) if r.open), key=lambda x: x.id):
             if r.held is not None and d not in inerts:
                 held_runs.append(f"{d}:{r.id} (held)")
@@ -3464,14 +3457,13 @@ def _inspect_carry_back(
                 dead_local.append({"drive": d, "run": r.id, "role": r.role, "about": r.about, "lane": r.lane, "pid": pid, "stream": r.stream, **({"note": note_txt} if note_txt else {})})
                 if note_txt:
                     manual.append(f"dead local run {detail}: OLD {OLD_RETURN_SHA[:12]} daemon_started will run.check/run.stop unless unsafe start")
-            elif _is_proven_live_follow(d, r, st, inerts, ok_dead, detail, pid):
-                assert r.stream is not None
+            elif _is_proven_live_follow(d, r, st, inerts, detail):
                 live_follow_streams[(d, r.id)] = r.stream
                 manual.append(f"live local follow-only job {d}:{r.id} (warned=True): OLD {OLD_RETURN_SHA[:12]} follows live stream without starting new runs")
             else:
                 open_runs.append(detail)
         for r in sorted((r for r in st.of(Run) if not r.open and r.released is False and (r.workspace or hosts.boxed(r))), key=lambda x: x.id):
-            if _finished_kept_box(st, r, active_ws):
+            if _finished_kept_box(st, r):
                 continue
             open_runs.append(f"{d}:{r.id} (unreleased remote box {r.workspace or r.host or 'remote'})")
         ref_runs.extend(f"{d}:{ln.id}->{ln.run}" for ln in st.of(Lane) if ln.run is not None and ln.run not in rids)

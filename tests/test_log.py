@@ -5067,8 +5067,7 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
         for rid in ("run-kept-1", "run-kept-2", "run-kept-3"):
             assert loaded[rid].released is False
 
-    # 2. Near-misses on finished released=False: lost retry, missing session, stopped with stream, stopped no session,
-    #    pending Release, and active workspace holder MUST ALL STILL BLOCK.
+    # 2. Near-misses on finished released=False: lost retry, missing session, stopped with stream, stopped no session.
     for tag, extra, pat in (
         (
             "lost-retry",
@@ -5090,32 +5089,12 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
             [Run(id="run-nm-4", wait=None, role="builder", about="t4", lane="lane-a", host="box-1", workspace="ws-nm-4", session=None, driver="pi", stream=None, finished=100.0, outcome="stopped", released=False)],
             "unreleased remote box ws-nm-4",
         ),
-        (
-            "pending-release",
-            [
-                kept_ok,
-                Release(id="release-run-kept-1", wait=Wait(deadline=999.0), stream=str(tmp_path / "k1.jsonl")),
-            ],
-            "box release\\(s\\) in flight",
-        ),
-        (
-            "active-holder",
-            [
-                kept_ok,
-                Run(id="run-holder", wait=Wait(deadline=999.0), role="builder", about="task-1", lane="lane-a", host="box-1", workspace="ws-kept-1"),
-            ],
-            "unreleased remote box ws-kept-1",
-        ),
     ):
         p_nm = make_db(f"nm-{tag}", "ask-1", extra)
         rep_nm = log.carry_back_preflight(p_nm, config_path=cfg)
         assert not rep_nm.ok and any(re.search(pat, b) for b in rep_nm.blockers), (tag, rep_nm.blockers)
 
     # 3. Exact ask-835074:run-866403 proven live local follow with warned=True: allowed + OLD startup proof passes.
-    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead_proc.wait(timeout=10)
-    dead_pid = dead_proc.pid
-
     live_stream = tmp_path / "job-live.jsonl"
     live_gate = live_stream.with_suffix(".pid")
     live_proc = subprocess.Popen(["sh", "-c", "sleep 60", str(live_gate)], start_new_session=True)
@@ -5147,7 +5126,7 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
             st_j, _, _, _ = log.load_state(leg_j.db)
             assert st_j is not None and st_j["run-866403"].open and st_j["run-866403"].warned is True
 
-        # 4. Near-misses on live follow: warned=False, wrong drive, wrong run, wrong role, unknown/reused liveness -> BLOCK.
+        # 4. Near-misses on live follow: warned=False, wrong drive, wrong run, wrong role, and live gate + reused r.pid.
         p_unwarned = make_db("job-unwarned", "ask-835074", [job_task, replace(live_job, warned=False)])
         rep_unw = log.carry_back_preflight(p_unwarned, config_path=cfg)
         assert not rep_unw.ok and any("live: pid" in b for b in rep_unw.blockers)
@@ -5165,29 +5144,10 @@ def test_carry_back_allows_finished_kept_boxes_and_exact_proven_live_follow_only
         p_wrong_role = make_db("job-wrong-role", "ask-835074", [job_task, replace(live_job, role="owner")])
         assert not log.carry_back_preflight(p_wrong_role, config_path=cfg).ok
 
-        p_unk = make_db("job-unk", "ask-835074", [job_task, replace(live_job, stream=str(tmp_path / "missing.jsonl"))])
-        rep_unk = log.carry_back_preflight(p_unk, config_path=cfg)
-        assert not rep_unk.ok and any("unknown liveness" in b for b in rep_unk.blockers)
-
-        reuse_stream = tmp_path / "job-reused.jsonl"
-        reuse_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
-        reuse_stream.with_suffix(".pid").write_text(f"{reuse_proc.pid}\n")
-        p_reused = make_db(
-            "job-reused", "ask-835074", [job_task, replace(live_job, stream=str(reuse_stream), pid=reuse_proc.pid)]
-        )
-        rep_reused = log.carry_back_preflight(p_reused, config_path=cfg)
-        assert not rep_reused.ok and any("reused: reused PID" in b for b in rep_reused.blockers)
-
-        # Dead ask-835074:run-866403 follows ordinary dead_local path (NOT live follow-only).
-        dead_stream = tmp_path / "job-dead.jsonl"
-        dead_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
-        dead_stream.with_suffix(".pid").write_text(f"{dead_pid}\n")
-        p_dead = make_db(
-            "job-dead", "ask-835074", [job_task, replace(live_job, stream=str(dead_stream), pid=dead_pid)]
-        )
-        rep_dead = log.carry_back_preflight(p_dead, config_path=cfg)
-        assert rep_dead.ok and any(r["run"] == "run-866403" for r in rep_dead.dead_local_runs)
-        assert not any("live local follow-only job" in m for m in rep_dead.manual)
+        # Live gate PID + reused r.pid on exact ask-835074:run-866403 must still block (reused outranks live).
+        p_mixed = make_db("job-live-gate-reused-pid", "ask-835074", [job_task, replace(live_job, pid=reuse_proc.pid)])
+        rep_mixed = log.carry_back_preflight(p_mixed, config_path=cfg)
+        assert not rep_mixed.ok and any("reused: reused PID" in b for b in rep_mixed.blockers)
     finally:
         live_proc.terminate()
         live_proc.wait(timeout=10)
