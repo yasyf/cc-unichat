@@ -418,7 +418,7 @@ async def test_cli_shown_serves_scoped_dashboard_routes_links_and_isolated_previ
             assert len(q["approvals"]) == 1 and q["approvals"][0]["id"] == "acme/queue#412"
             app_id = q["approvals"][0]["approval"]
             app_res = await client.get(f"/api/drives/ask-1/lanes/lane-queue/approval?id={quote(app_id, safe='')}")
-            assert app_res.status_code == 200 and app_res.json()["actions"] == ["approve"]
+            assert app_res.status_code == 200 and app_res.json()["actions"] == ["approve", "hold"]
 
             for pid in (f"page-{inc_dec_id}", "page-dec-36"):
                 pg_res = await client.get(f"/api/pages/{pid}")

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ApprovalView, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend } from "./context";
+import { ApprovalView, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend, resolveApprovalOutcome } from "./context";
 import { linkedPageJsonUrl, parseRoute } from "./use-board";
 
 test("DriveContext normalizes spend, renders $0.00/today collapsed with zero eager fetches, and fetches /spend on demand", async () => {
@@ -176,4 +176,43 @@ test("ApprovalView reuses ChangeDetailView with top-level links, nonduplicated s
     pageId: "page%2Dreport%2D1",
   });
   expect(linkedPageJsonUrl("drive:a", "page-report-1")).toBe("/api/pages/page-report-1?drive=drive%3Aa&format=json");
+});
+
+test("ApprovalView renders Hold beside Approve only when authorized and resolveApprovalOutcome isolates Hold from Approve", () => {
+  const base = {
+    drive_id: "drive:a",
+    id: "acme/widgets#8",
+    title: "Holdable PR",
+    head: "0123456789abcdef0123456789abcdef01234567",
+    checks: "red",
+    actions: ["approve", "hold"] as const,
+  };
+  const bothHtml = renderToStaticMarkup(<ApprovalView driveId="drive:a" authorized onApprove={async () => ({ status: 200 })} approval={base} />);
+  expect(bothHtml.match(/approval-approve/g)?.length).toBe(1);
+  expect(bothHtml.match(/approval-hold/g)?.length).toBe(1);
+
+  const unauthHtml = renderToStaticMarkup(<ApprovalView driveId="drive:a" authorized={false} onApprove={async () => ({ status: 200 })} approval={base} />);
+  expect(unauthHtml).not.toContain("approval-approve");
+  expect(unauthHtml).not.toContain("approval-hold");
+
+  const req = { action: "hold" as const, head: base.head, request_id: "hold-req-1" };
+  expect(resolveApprovalOutcome({ status: 200, data: { held: true, action: "hold", head: base.head, request_id: req.request_id, receipt: 12, waiting_for_run: true } }, req)).toEqual({
+    phase: "done", action: "hold", held: true, receipt: 12, delivery: "waiting",
+    message: "Held head 0123456789ab. Saved (receipt #12) — waiting for run.",
+  });
+  expect(resolveApprovalOutcome({ status: 200, data: { held: true, action: "hold", head: base.head, request_id: req.request_id, receipt: 12, delivered: true } }, req)).toEqual({
+    phase: "done", action: "hold", held: true, receipt: 12, delivery: "delivered",
+    message: "Held head 0123456789ab. Delivered to run. (receipt #12)",
+  });
+  // Never confirm a Hold request when server payload claims approved or mismatches action/request_id.
+  expect(resolveApprovalOutcome({ status: 200, data: { approved: true, action: "approve", head: base.head, request_id: req.request_id, receipt: 12 } }, req).phase).toBe("retry");
+  expect(resolveApprovalOutcome({ status: 200, data: { approved: true, held: true, action: "hold", head: base.head, request_id: req.request_id, receipt: 12 } }, req).phase).toBe("retry");
+  expect(resolveApprovalOutcome({ status: 409 }, req)).toEqual({
+    phase: "idle", stale: true, message: "This pull request changed before your hold. Review the new head, then decide again.",
+  });
+  expect(resolveApprovalOutcome({ status: 404 }, req)).toEqual({ phase: "done", message: "No longer open in this lane; nothing was held." });
+  expect(resolveApprovalOutcome({ status: 403 }, req)).toEqual({ phase: "done", message: "Hold not authorized; nothing was held." });
+  expect(resolveApprovalOutcome({ status: 503 }, req)).toEqual({
+    phase: "retry", message: "Hold not confirmed. Retry sends the same request, so it cannot hold twice.",
+  });
 });
