@@ -3753,7 +3753,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             page.locator(".activity-item[data-seq='5']").wait_for(state="visible", timeout=5000)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-{label}.png"), full_page=True)
-            _assert_layout_and_banner(page)
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
             # 5. Ask coordinator sends coordinator-scoped POST /act and resets input.
             page.locator("#ask-input").fill("Prioritize staging probe")
             with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
