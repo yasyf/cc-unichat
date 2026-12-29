@@ -4,6 +4,7 @@ import dataclasses
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -16,7 +17,7 @@ import time
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
-from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -148,6 +149,10 @@ create index if not exists task_ask_min on task_ask (drive, ask_closed, min_rowi
 create table if not exists task_progress (drive text not null check (drive != ''), ask text not null,
     work text not null, node text not null, check_id text not null, demand integer not null, passed integer not null,
     primary key (drive, ask, work, node, check_id)) without rowid;
+create table if not exists spend_agg (drive text primary key check (drive != ''), seq integer not null,
+    all_time text not null) without rowid;
+create table if not exists spend_bucket (drive text not null check (drive != ''), bucket integer not null,
+    total text not null, primary key (drive, bucket)) without rowid;
 create virtual table if not exists search using fts5(drive, data, content='', tokenize='trigram case_sensitive 1');
 """
 DRIVE_SUB = (
@@ -157,7 +162,7 @@ DRIVE_META = "insert into state values(?,?,?) on conflict(drive, key) do update 
 OWNING = tuple("asks parent about ask change decision run release record target source lane scope".split())
 LISTENER_OUTBOX = frozenset({"subscribe", "cci.follow", "hear", "cci.reads"})
 DRIVE_TABLES = frozenset("events outbox subjects state inbox carried".split())
-FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress")
+FENCE_TABLES = ("events", "outbox", "subjects", "state", "inbox", "deliveries", "heard", "unclaimed", "refs", "carried", "task_agg", "task_ask", "task_progress", "spend_agg", "spend_bucket")
 FENCE_CHECK = "select 1 from sqlite_schema where type = 'trigger' and name = 'fence_events_i'"
 LEGACY_CCI_DRIVES = frozenset("ccu context github trunk".split())
 ZEROED_OLD_FOLLOWERS = frozenset({"cci:github", "cci:trunk"})
@@ -282,6 +287,58 @@ def _rebuild_task_agg(db: sqlite3.Connection, drive: str, seq_n: int) -> None:
         "seq=excluded.seq, working=excluded.working, stopped=excluded.stopped, done=excluded.done, "
         "failed=excluded.failed, proven=excluded.proven, remaining=excluded.remaining",
         (drive, seq_n, counts["working"], counts["stopped"], counts["done"], counts["failed"], proven, remaining),
+    )
+
+
+SPEND_BUCKET = 900
+
+
+def _dec_sum(vals: Iterable[Decimal]) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = 50
+        return sum(vals, Decimal("0"))
+
+
+def _pos_dec(v: Any) -> Decimal:
+    return _dec(float(v)) if isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v) and v > 0 else Decimal("0")
+
+
+def _spend_parts(is_open: bool, held: Any, dollars: Any, finished: Any) -> tuple[Decimal, tuple[int, Decimal] | None]:
+    if held is not None or not (usd := _pos_dec(dollars)):
+        return Decimal("0"), None
+    if not is_open and isinstance(finished, int | float) and not isinstance(finished, bool) and math.isfinite(finished):
+        return usd, (math.floor(float(finished)) // SPEND_BUCKET, usd)
+    return usd, None
+
+
+def _spend_parts_raw(kind: str, raw_s: str) -> tuple[Decimal, tuple[int, Decimal] | None]:
+    if kind != "Run" or not isinstance(raw := json.loads(raw_s), dict):
+        return Decimal("0"), None
+    return _spend_parts(raw.get("wait") is not None, raw.get("held"), raw.get("dollars"), raw.get("finished"))
+
+
+def _spend_parts_sub(sub: Subject | None) -> tuple[Decimal, tuple[int, Decimal] | None]:
+    return _spend_parts(sub.open, sub.held, sub.dollars, sub.finished) if isinstance(sub, Run) else (Decimal("0"), None)
+
+
+def _rebuild_spend_agg(db: sqlite3.Connection, drive: str, seq_n: int) -> None:
+    db.execute("delete from spend_bucket where drive = ?", (drive,))
+    all_vals: list[Decimal] = []
+    buckets: dict[int, list[Decimal]] = {}
+    for (raw_s,) in db.execute(
+        "select data from subjects where drive = ? and kind = 'Run' and json_valid(data)", (drive,)
+    ):
+        usd, bkt = _spend_parts_raw("Run", raw_s)
+        if usd:
+            all_vals.append(usd)
+        if bkt is not None:
+            buckets.setdefault(bkt[0], []).append(bkt[1])
+    if rows := [(drive, b, str(t)) for b, vs in buckets.items() if (t := _dec_sum(vs)) > 0]:
+        db.executemany("insert into spend_bucket values(?,?,?)", rows)
+    tot = _dec_sum(all_vals)
+    db.execute(
+        "insert into spend_agg values(?,?,?) on conflict(drive) do update set seq=excluded.seq, all_time=excluded.all_time",
+        (drive, seq_n, "0" if tot == 0 else str(tot)),
     )
 
 
@@ -512,10 +569,28 @@ class Log:
         row_s = self.db.execute(f"select value from state where {on}key = 'seq'", d).fetchone()
         return int(json.loads(row_s[0])) if row_s is not None else 0
 
-    def spend_total(self) -> float:
+    def _spend_agg(self) -> Decimal | None:
+        _, d = self._on
+        if not d:
+            return None
+        try:
+            got = self.db.execute(
+                "select a.all_time "
+                "from spend_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+                "where a.drive = ? and a.seq = cast(s.value as integer)",
+                d,
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return Decimal(got[0]) if got is not None else None
+
+    def _spend_total_scan(self) -> float:
         on, d = self._on
         q = f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) and json_extract(data, '$.held') is null and json_extract(data, '$.dollars') > 0"
-        return float(sum((_dec(float(v)) for (v,) in _indexed(self.db, "subjects_kind", q, d) if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0")))
+        return float(_dec_sum(_pos_dec(v) for (v,) in _indexed(self.db, "subjects_kind", q, d)))
+
+    def spend_total(self) -> float:
+        return float(agg) if (agg := self._spend_agg()) is not None else self._spend_total_scan()
 
     def order_subs(self, subs: Mapping[str, Subject]) -> dict[str, Subject]:
         if len(subs) <= 1:
@@ -701,7 +776,7 @@ class Log:
                 pass
         return self._task_counts_scan()
 
-    def spend_finished(self, start: float, end: float) -> Decimal:
+    def _spend_finished_scan(self, start: float, end: float) -> Decimal:
         on, d = self._on
         q = (
             f"select json_extract(data, '$.dollars') from subjects where {on}kind = 'Run' and json_valid(data) "
@@ -711,7 +786,21 @@ class Log:
             "and json_extract(data, '$.dollars') > 0"
         )
         rows = _indexed(self.db, "subjects_run_finished", q, (*d, start, end))
-        return sum((_dec(float(v)) for (v,) in rows if isinstance(v, int | float) and not isinstance(v, bool) and v > 0), Decimal("0"))
+        return _dec_sum(_pos_dec(v) for (v,) in rows)
+
+    def spend_finished(self, start: float, end: float) -> Decimal:
+        if not (math.isfinite(start) and math.isfinite(end)) or start >= end:
+            return Decimal("0")
+        _, d = self._on
+        if d:
+            b0, b1 = math.floor(start) // SPEND_BUCKET, math.floor(end) // SPEND_BUCKET
+            if start == b0 * SPEND_BUCKET and end == b1 * SPEND_BUCKET and self._spend_agg() is not None:
+                rows = self.db.execute(
+                    "select total from spend_bucket where drive = ? and bucket >= ? and bucket < ?",
+                    (d[0], b0, b1),
+                ).fetchall()
+                return _dec_sum(Decimal(v) for (v,) in rows)
+        return self._spend_finished_scan(start, end)
 
     def _drive_progress_scan(self) -> dict[str, int] | None:
         on, d = self._on
@@ -1092,6 +1181,76 @@ class Log:
         elif after.seq != int(cur[0]):
             self.db.execute("update task_agg set seq = ? where drive = ?", (after.seq, drive))
 
+    def _spend_sync_base(
+        self, drive: str, before: State, after: State, ids: Sequence[str], full: bool
+    ) -> tuple[int, Decimal, list[str], dict[str, tuple[Decimal, tuple[int, Decimal] | None]]] | None:
+        if full or not before.subjects:
+            return None
+        cur = self.db.execute(
+            "select a.seq, a.all_time "
+            "from spend_agg a join state s on s.drive = a.drive and s.key = 'seq' "
+            "where a.drive = ? and a.seq = cast(s.value as integer)",
+            (drive,),
+        ).fetchone()
+        if cur is None:
+            return None
+        bsub, asub = before.subjects, after.subjects
+        run_ids = [i for i in ids if isinstance(bsub.get(i), Run) or isinstance(asub.get(i), Run)]
+        prev: dict[str, tuple[Decimal, tuple[int, Decimal] | None]] = {}
+        for off in range(0, len(run_ids), 400):
+            chunk = run_ids[off : off + 400]
+            q = f"select id, kind, data from subjects where drive = ? and id in ({','.join('?' * len(chunk))})"
+            for sid, kind, raw_s in self.db.execute(q, (drive, *chunk)):
+                prev[sid] = _spend_parts_raw(kind, raw_s)
+        return int(cur[0]), Decimal(cur[1]), run_ids, prev
+
+    def _sync_spend_agg(
+        self,
+        drive: str,
+        after: State,
+        base: tuple[int, Decimal, list[str], dict[str, tuple[Decimal, tuple[int, Decimal] | None]]] | None,
+    ) -> None:
+        if base is None:
+            _rebuild_spend_agg(self.db, drive, after.seq)
+            return
+        agg_seq, all_time, run_ids, prev = base
+        if not run_ids:
+            if after.seq != agg_seq:
+                self.db.execute("update spend_agg set seq = ? where drive = ?", (after.seq, drive))
+            return
+        asub = after.subjects
+        all_deltas: list[Decimal] = []
+        bkt_d: dict[int, list[Decimal]] = {}
+        for i in run_ids:
+            old_usd, old_bkt = prev.get(i, (Decimal("0"), None))
+            new_usd, new_bkt = _spend_parts_sub(asub.get(i))
+            if old_usd != new_usd:
+                all_deltas.extend((new_usd, -old_usd))
+            if old_bkt != new_bkt:
+                if old_bkt is not None:
+                    bkt_d.setdefault(old_bkt[0], []).append(-old_bkt[1])
+                if new_bkt is not None:
+                    bkt_d.setdefault(new_bkt[0], []).append(new_bkt[1])
+        all_delta = _dec_sum(all_deltas) if all_deltas else Decimal("0")
+        for b, ds in bkt_d.items():
+            if not (delta := _dec_sum(ds)):
+                continue
+            row_b = self.db.execute("select total from spend_bucket where drive = ? and bucket = ?", (drive, b)).fetchone()
+            nxt = _dec_sum((Decimal(row_b[0]) if row_b is not None else Decimal("0"), delta))
+            if nxt == 0:
+                self.db.execute("delete from spend_bucket where drive = ? and bucket = ?", (drive, b))
+            else:
+                self.db.execute(
+                    "insert into spend_bucket values(?,?,?) on conflict(drive, bucket) do update set total=excluded.total",
+                    (drive, b, str(nxt)),
+                )
+        if all_delta or after.seq != agg_seq:
+            tot = _dec_sum((all_time, all_delta))
+            self.db.execute(
+                "update spend_agg set seq = ?, all_time = ? where drive = ?",
+                (after.seq, "0" if tot == 0 else str(tot), drive),
+            )
+
     def persist(
         self,
         before: State,
@@ -1103,6 +1262,7 @@ class Log:
     ) -> None:
         on, d = self._on
         upserts, gone, ids, meta_rows = self._diff(before, after, sent, full, refresh)
+        spend_base = self._spend_sync_base(d[0], before, after, ids, full) if d else None
         if full:
             self.db.execute(f"delete from subjects where {on}1", d)
             self.db.execute(f"delete from state where {on}key like 'sent:%'", d)
@@ -1116,6 +1276,7 @@ class Log:
             self._sync_refs(d[0], before.subjects, after.subjects, ids, full)
         if d:
             self._sync_task_agg(d[0], before, after, ids, full)
+            self._sync_spend_agg(d[0], after, spend_base)
         self.db.executemany(DRIVE_META if d else UPSERT_META, meta_rows)
 
     def replay(self, *, rebuild: bool = False) -> State:
@@ -1343,16 +1504,14 @@ class DriveLog:
                 self.db.close()
                 raise StateError(f"{self.path} is fenced after carry_back and cannot be opened for writing")
             self.db.executescript(DRIVE_SCHEMA)
-            self._ensure_task_agg()
+            self._ensure_aggs()
 
-    def _ensure_task_agg(self) -> None:
+    def _stale_drives(self, table: str) -> list[tuple[str, int]]:
         stale = self.db.execute(
-            "select s.drive, s.value from state s "
-            "left join task_agg a on a.drive = s.drive "
+            f"select s.drive, s.value from state s "
+            f"left join {table} a on a.drive = s.drive "
             "where s.key = 'seq' and (a.drive is null or a.seq != cast(s.value as integer))"
         ).fetchall()
-        if not stale:
-            return
         ready: list[tuple[str, int]] = []
         for dr, raw_v in stale:
             try:
@@ -1360,12 +1519,18 @@ class DriveLog:
                     ready.append((dr, seq_n))
             except ValueError:
                 continue
-        if not ready:
+        return ready
+
+    def _ensure_aggs(self) -> None:
+        t_ready, s_ready = self._stale_drives("task_agg"), self._stale_drives("spend_agg")
+        if not (t_ready or s_ready):
             return
         self.db.execute("begin immediate")
         with self.db:
-            for dr, seq_n in ready:
+            for dr, seq_n in t_ready:
                 _rebuild_task_agg(self.db, dr, seq_n)
+            for dr, seq_n in s_ready:
+                _rebuild_spend_agg(self.db, dr, seq_n)
 
     _committed, _tx = Log._committed, Log._tx
 
