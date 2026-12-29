@@ -4114,6 +4114,9 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert q1_ctrl.get_attribute("data-run-id") is None
             with store.lock:
                 store.items["orbiter"]["queued_stoppable"] = [q for q in store.items["orbiter"]["queued_stoppable"] if q["task"] != "task-q1"]
+                for w in store.items["orbiter"]["work"]:
+                    if w["id"] == "task-q1":
+                        w["status"] = "working"
                 store.items["orbiter"]["running"].append({"id": "run-q1-started", "title": "Re-index archive shards", "about": "task-q1", "role": "implement"})
                 store.items["orbiter"]["stoppable"]["run-q1-started"] = "task-q1"
             acts_before_qstop = len(store.acts)
