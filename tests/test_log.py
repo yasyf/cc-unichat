@@ -1989,16 +1989,16 @@ def test_read_runs_uses_primary_key_for_200_ids_under_10x_finished_history(tmp_p
         assert len(ids_200) == 200
 
         base_rows = [
-            ("drive-a", sid, "Run", json.dumps({"role": "owner", "about": "lane-a", "lane": "lane-a", "read": i + 1}))
+            ("drive-a", *log.row(Run(id=sid, wait=None, role="owner", about="lane-a", lane="lane-a", read=i + 1)))
             for i, sid in enumerate(target_read)
         ] + [
-            ("drive-a", sid, "Run", json.dumps({"role": "owner", "about": "lane-a", "lane": "lane-a", "read": 0}))
+            ("drive-a", *log.row(Run(id=sid, wait=None, role="owner", about="lane-a", lane="lane-a", read=0)))
             for sid in target_zero
         ] + [
-            ("drive-a", sid, "Task", json.dumps({"ask": "drive-a", "lane": "lane-a", "brief": "x", "read": 9}))
+            ("drive-a", *log.row(Task(id=sid, wait=None, ask="drive-a", lane="lane-a", brief="x")))
             for sid in target_tasks
         ] + [
-            ("drive-b", other_id, "Run", json.dumps({"role": "owner", "about": "lane-b", "lane": "lane-b", "read": 7})),
+            ("drive-b", *log.row(Run(id=other_id, wait=None, role="owner", about="lane-b", lane="lane-b", read=7))),
         ]
         with store._tx():
             store.db.executemany(log.DRIVE_SUB, base_rows)
@@ -2008,9 +2008,17 @@ def test_read_runs_uses_primary_key_for_200_ids_under_10x_finished_history(tmp_p
             rows_bg = [
                 (
                     "drive-a",
-                    f"run-bg-{i:05d}",
-                    "Run",
-                    json.dumps({"role": "builder", "about": "task-bg", "lane": "lane-a", "finished": float(i), "read": 1}),
+                    *log.row(
+                        Run(
+                            id=f"run-bg-{i:05d}",
+                            wait=None,
+                            role="builder",
+                            about="task-bg",
+                            lane="lane-a",
+                            finished=float(i),
+                            read=1,
+                        )
+                    ),
                 )
                 for i in range(start, start + count)
             ]
