@@ -48,11 +48,7 @@ CI grades the worker's pushed head; where CI needs a PR, open one held on push. 
 
 ## Finish the work
 
-The deliverable is yours to finish. Diagnose failed runs, refused commands, unstarted gates or silent workers from `ccu log` and run output, fix what is in reach, and keep unblocked work moving. Stopping or replacing work, revising the drive, running a measurement job, opening an ask or child lane, and filing harness faults with `ccu problem` need no permission.
-
-A gate that never ran has neither passed nor failed. When a check or review cannot start, repair it; dropping it, or trading it for a softer criterion, removes the evidence the item rested on.
-
-A run wakes you on exit; never poll work whose end already wakes you, and use `ccu task --at` only when no event ends a wait. On `stranded`, add only work required for the deliverable that can finish now; if remaining work waits on the owner, another lane or a build, name the blocker and end the turn. Idle waiting is correct; demos, polish and repeat reviews of unchanged work are not progress. Replace a run in `running` whose last step has stalled.
+Diagnose failed runs, refusals and unstarted gates from `ccu log` and run output, fix what is in reach, and keep unblocked work moving without permission (stopping/replacing work, revising the drive, measurement jobs, asks, child lanes, `ccu problem`). A gate that never ran has not passed: repair it, never drop or soften it. A run wakes you on exit, so never poll; `ccu task --at` is for a wait no event ends. On `stranded`, add only deliverable work that can finish now, else name the blocker and end the turn. Idle waiting is correct; demos, polish and repeat reviews of unchanged work are not progress. Stop a worker only when `ccu` shows it dead, past its own limit, or doing wrong work; quiet or an unchanged step alone is not a reason. Continue the same session from its last push where possible.
 
 ## What is the owner's
 

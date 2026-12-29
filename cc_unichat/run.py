@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import codex, config, context, drive, effects, hosts, pi, reduce, spend
-from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .changes import CHANGE_ID, DRIVE_NOTES, HEX_ID_RE, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, Refused, executor
 from .hosts import BOX, JOB, PROFILES, lane_caps, parse_json, seq
 from .log import DriveLog, Log, is_drive_log
@@ -36,6 +36,8 @@ from .pages import AskSummary, ask_activity, ask_status, ask_summaries, delivera
 from .speak import ROLES, flat, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
+DETACH_CLAIM = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
+DETACH_END = f'printf \'{EXIT}%s}}\\n\' "$rc"; exit "$rc"'
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 STEP_TTL, WATCH_LIMIT = "24h", 16 * 1024 * 1024
@@ -628,6 +630,85 @@ def prompt_body(
     return json.dumps(head | tail, default=sorted).encode()
 
 
+NOTES_MATCH_LIMIT, NOTES_MATCH_TIMEOUT = 8, 10.0
+DURABLE_ANSWERS_HEADING = (
+    "Durable answers already given on this branch or on what this prompt names; "
+    "honor them instead of asking again. `cc-notes answer show <id>` has the full record:"
+)
+
+
+def _notes_error(label: str, why: str) -> None:
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} ccu: durable answers lookup failed ({label}): {why}", file=sys.stderr, flush=True)
+
+
+async def _run_cc_notes(label: str, argv: tuple[str, ...], stdin: str | None = None) -> list[dict[str, Any]]:
+    try:
+        code, out = await asyncio.wait_for(spawned(*argv, stdin=stdin), NOTES_MATCH_TIMEOUT)
+    except TimeoutError:
+        return _notes_error(label, "timeout") or []
+    except (OSError, UnicodeError) as error:
+        return _notes_error(label, type(error).__name__) or []
+    if code:
+        return _notes_error(label, f"exit {code}") or []
+    try:
+        return json.loads(out) if out.strip() else []
+    except json.JSONDecodeError:
+        return _notes_error(label, "invalid json") or []
+
+
+def _answer_ts(raw: Any) -> float:
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() if raw else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _merge_durable_answers(
+    match_batches: Sequence[Sequence[Mapping[str, Any]]],
+    list_batches: Sequence[Sequence[Mapping[str, Any]]] = (),
+    *,
+    cited: Sequence[str] = (),
+    standing: Sequence[str] = (),
+) -> list[Mapping[str, Any]]:
+    active = {r["id"].lower(): r for rows in (*match_batches, *list_batches) for r in rows if not r.get("stale_at")}
+    scored: list[tuple[float, float, int, str, Mapping[str, Any]]] = []
+    for idx, rows in enumerate(match_batches):
+        if live := [(r["id"].lower(), float(r["score"]), r) for r in rows if (r.get("score") or 0) > 0]:
+            best = max(sc for _, sc, _ in live)
+            scored.extend((-(sc / best), -_answer_ts(r.get("updated_at")), idx, aid, r) for aid, sc, r in live)
+    scored.sort(key=lambda item: item[:4])
+    by_prefix = [active[hits[0]] for p in (*cited, *standing) if len(hits := [aid for aid in active if aid.startswith(p)]) == 1]
+    seen_id, seen_body, picked = set[str](), set[tuple[str, str]](), list[Mapping[str, Any]]()
+    for row in [*by_prefix, *(r for *_, r in scored)]:
+        aid = row["id"].lower()
+        content = (" ".join((row.get("title") or "").split()), " ".join((row.get("body") or "").split()))
+        if aid in seen_id or (any(content) and content in seen_body):
+            continue
+        seen_id.add(aid)
+        if any(content):
+            seen_body.add(content)
+        picked.append(row)
+        if len(picked) >= NOTES_MATCH_LIMIT:
+            break
+    return picked
+
+
+async def durable_answers_for(brief: str, repo_name: str | None, drive_id: str) -> str:
+    drive_repos, standing = DRIVE_NOTES.get(drive_id, ((), ())) if drive_id else ((), ())
+    task_clone = [r.clone.expanduser().resolve(strict=False)] if repo_name and (r := REPOS.get(repo_name)) and r.clone else []
+    stores = list(dict.fromkeys([*task_clone, *drive_repos]))
+    cited = list(dict.fromkeys(m.group(0).lower() for m in HEX_ID_RE.finditer(brief or "")))
+    if not stores or not ((brief or "").strip() or standing):
+        return ""
+    m_tasks = [_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "match", "--json", "--label", "scope:durable", "--limit", str(NOTES_MATCH_LIMIT), "-"), brief) for i, c in enumerate(stores)] if (brief or "").strip() else []
+    l_tasks = [_run_cc_notes(f"store[{i}]", ("cc-notes", "-R", str(c), "answer", "list", "--json", "--label", "scope:durable")) for i, c in enumerate(stores)] if cited or standing else []
+    res = await asyncio.gather(*m_tasks, *l_tasks)
+    if not (picked := _merge_durable_answers(res[: len(m_tasks)], res[len(m_tasks) :], cited=cited, standing=standing)):
+        return ""
+    parts = [f"{h}\n{b}" if (b := (r.get("body") or "").strip()) else h for r in picked for h in (f"{r['id']} {(r.get('title') or '').strip()}".strip(),)]
+    return "\n\n".join([DURABLE_ANSWERS_HEADING, *parts])
+
+
 JOB_PY = (
     "import contextlib, json, os, signal, subprocess, sys, tempfile\n"
     "p, launching, stopped = None, False, []\n"
@@ -890,7 +971,7 @@ def head_hooks(tree: str, ref: str, *, base: bool = True, pushes: bool = False) 
 
 
 def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str = "", fifo: str = "") -> str:
-    claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
+    run_cmd, kill_p = '"$@"; rc=$?', ""
     if fifo:
         run_cmd = (
             's=0; trap \'trap "" USR1; s=1; kill -TERM "$p" 2>/dev/null\' USR1; '
@@ -898,11 +979,9 @@ def detach_script(*, setup: str = "", pre: str = "", post: str = "", tidy: str =
             'wait "$p"; rc=$?; [ "$s" = 1 ] && { wait "$p" 2>/dev/null; rc=0; }'
         )
         kill_p = 'kill -TERM "$p" 2>/dev/null; '
-    else:
-        run_cmd, kill_p = '"$@"; rc=$?', ""
     return (
-        f"{claim}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
-        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\"; exit \"$rc\""
+        f"{DETACH_CLAIM}; {setup}{pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; {kill_p}tidy; exit 143' TERM; "
+        f"{run_cmd}; trap '' TERM USR1; {post}tidy >&2; {DETACH_END}"
     )
 
 
@@ -1366,6 +1445,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     write_step(stream, str(found.get("pid") or ""), 0)
                     WATCHER.fresh.add((head["host"], head["step"]))
                 else:
+                    if isinstance(sub, Task) and not resume:
+                        if durable := await durable_answers_for(sub.brief, repo_name, drive_id):
+                            body += f"\n\n{durable}".encode()
                     extra = dict.fromkeys(("CCU_RUN", "HOOKS_CCU_RUN"), data["run"]) | identities()[1]
                     extra |= {"CCU_URL": effects.URL} if effects.URL else {}
                     extra |= {"CCU_DRIVE": drive_id} if drive_id else {}
@@ -1462,7 +1544,7 @@ def summary(event: Mapping[str, Any]) -> str | None:
                     return block["text"].strip().splitlines()[0][:200]
                 if block["type"] == "tool_use" and (step := tool_step(block.get("name") or "", block["input"])):
                     return step
-        case "job.out" if text := (event.get("text") or "").strip():
+        case "job.out" | "pi.step" if text := (event.get("text") or "").strip():
             return text[:200]
     return None
 
@@ -2457,11 +2539,19 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
 
 
 async def ours(pid: int | None, stream: Path) -> bool:
-    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid] if living(pid) else []
-    if not gates:
+    if not living(pid):
         return False
-    code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))
-    return not code and any(str(g) in shown for g in gates)
+    gate = stream.with_suffix(".pid")
+    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid]
+    claimed = pid if gates else read_pid(gate)
+    if claimed not in (None, pid):
+        return False
+    code, shown = await spawned("ps", "-ww", "-o", "pgid=,command=", "-p", str(pid))
+    if code or claimed == pid:
+        return not code and any(str(g) in shown for g in gates or [gate])
+    parts = shown.strip().split(None, 1)
+    cmd = parts[1] if len(parts) == 2 and parts[0] == str(pid) else ""
+    return cmd.startswith(f"sh -c {DETACH_CLAIM}; ") and f"{DETACH_END} {gate} " in f"{cmd} "
 
 
 def closed(

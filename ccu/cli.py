@@ -18,6 +18,7 @@ import ccu
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import IO, Any
 
     from cc_unichat.daemon import Drives
@@ -115,7 +116,7 @@ WAL_CHECKPOINT_INTERVAL = 0.5
 
 
 class WalCheckpointer:
-    def __init__(self, path: Path, on_fail: Any = None) -> None:
+    def __init__(self, path: Path, on_fail: Callable[[BaseException], None]) -> None:
         import sqlite3
         import threading
 
@@ -134,14 +135,13 @@ class WalCheckpointer:
         try:
             while not self._stop.is_set():
                 self._wake.wait()
-                if self._stop.is_set() or self._stop.wait(WAL_CHECKPOINT_INTERVAL):
+                if self._stop.wait(WAL_CHECKPOINT_INTERVAL):
                     break
                 self._wake.clear()
                 self._step()
         except BaseException as err:
             click.echo(f"wal checkpoint failed: {err}", err=True)
-            if self._on_fail is not None:
-                self._on_fail(err)
+            self._on_fail(err)
 
     def start(self) -> None:
         self._thread.start()
@@ -149,8 +149,7 @@ class WalCheckpointer:
     def close(self) -> None:
         self._stop.set()
         self._wake.set()
-        if self._thread.ident is not None:
-            self._thread.join()
+        self._thread.join()
         self._db.close()
 
 

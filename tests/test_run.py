@@ -1018,6 +1018,84 @@ async def test_stopping_a_run_ends_the_process_it_launched_removes_its_checkout_
     stranger.wait()
 
 
+async def test_stopping_a_run_before_wrapper_pid_file_exists_kills_owned_wrapper_and_spares_strangers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reap(pid: int) -> None:
+        try:
+            os.killpg(pid, 15)
+        except ProcessLookupError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+    # 1. Missing and empty pid files still stop a positively identified owned wrapper process group.
+    for name, empty in (("missing", False), ("empty", True)):
+        stream = tmp_path / f"{name}.jsonl"
+        stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        gate = stream.with_suffix(".pid")
+        pid = run.detach(["sleep", "30"], stream, b"", gate)
+        try:
+            await until_true(lambda: gate.exists() and bool(gate.read_text().strip()))
+            gate.write_text("") if empty else gate.unlink()
+            row = Run(id=f"run-{name}", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream), pid=pid)
+            kind, _, data = await run.stop(f"10.{name}", Effect("run.stop", {"run": row.id}), State().put(row))
+            assert (kind, data["outcome"]) == ("run.ended", "lost") and data["result"].startswith("stopped")
+            assert os.waitpid(pid, 0)[1] != 0
+            pid = 0
+        finally:
+            if pid:
+                reap(pid)
+
+    # 2. Missing/empty pid file never proves ownership for unrelated processes, decoy sh -c, or another run's wrapper.
+    stream_m = tmp_path / "unowned.jsonl"
+    stream_m.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+    gate_m = stream_m.with_suffix(".pid")
+    other_stream = tmp_path / "other.jsonl"
+    other_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+    other_gate = other_stream.with_suffix(".pid")
+    stranger = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    decoy = subprocess.Popen(["sh", "-c", "sleep 30", str(gate_m)], start_new_session=True)
+    other_pid = run.detach(["sleep", "30"], other_stream, b"", other_gate)
+    try:
+        await until_true(lambda: other_gate.exists() and bool(other_gate.read_text().strip()))
+        for rid, target_pid, make_empty in (
+            ("run-stranger", stranger.pid, False),
+            ("run-decoy", decoy.pid, True),
+            ("run-other", other_pid, False),
+        ):
+            gate_m.write_text("") if make_empty else gate_m.unlink(missing_ok=True)
+            row = Run(id=rid, wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream_m), pid=target_pid)
+            await run.stop(f"11.{rid}", Effect("run.stop", {"run": rid}), State().put(row))
+        assert stranger.poll() is None and decoy.poll() is None and run.living(other_pid)
+        # 3. Same-PID claim arriving between glob and reread succeeds; mismatched PID rejects.
+        other_gate.write_text("")
+        real_read, seen = run.read_pid, 0
+
+        def arrive_during_check(path: Path) -> int | None:
+            nonlocal seen
+            got = real_read(path)
+            if path == other_gate and seen == 0:
+                seen = 1
+                other_gate.write_text(f"{other_pid}\n")
+            return got
+
+        with monkeypatch.context() as mp:
+            mp.setattr(run, "read_pid", arrive_during_check)
+            assert await run.ours(other_pid, other_stream)
+        assert seen == 1
+        other_gate.write_text(f"{stranger.pid}\n")
+        assert not await run.ours(other_pid, other_stream)
+    finally:
+        for proc in (stranger, decoy):
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+        reap(other_pid)
+
+
 CUT_OFF = """#!/bin/sh
 { printf '%s' "$*" | tr '\\n' ' '; echo; } >> "$FAKE_LOG/claude"
 cat > /dev/null
@@ -5659,6 +5737,15 @@ def test_the_coordinator_prompt_names_only_commands_and_flags_its_usage_lists() 
     flags = set(re.findall(r"--[a-z][a-z-]*", told)) - {"--help"}
     assert [f for f in sorted(flags) if f"[{f}" not in listed] == []
     assert "{{" not in run.system("owner")
+
+
+def test_both_coordinator_prompts_forbid_stopping_workers_on_quiet_or_stale_steps_alone() -> None:
+    for name in ("owner", "running"):
+        text = run.config.text(f"roles/{name}.md")
+        assert "dead, past its own limit, or doing wrong work" in text
+        assert "quiet or an unchanged step alone is not a reason" in text
+        assert "same session from its last push" in text
+        assert "last step" not in text and "silent workers" not in text
 
 
 def test_the_coordinator_prompt_shows_a_drive_definition_the_compiler_accepts() -> None:

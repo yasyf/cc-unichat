@@ -2589,7 +2589,7 @@ def test_direct_reader_open_card_and_ask_order_parity_with_daemon(
         daemon.log.db.close()
 
 
-def test_cli_help_and_errors_defer_cc_unichat_imports_and_preserve_click_output() -> None:
+def test_cli_help_and_errors_defer_cc_unichat_imports() -> None:
     guard = (
         "import sys, ccu\n"
         "try:\n"
@@ -2766,5 +2766,6 @@ async def test_wal_checkpointer_fails_loudly_and_stops_serving(
         for server in servers:
             server.close()
             await server.wait_closed()
-    assert "persistent checkpoint failure" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "persistent checkpoint failure" in err and err.count("wal checkpoint failed") == 1
     assert not any(t.name == "ccu-wal-checkpoint" and t.is_alive() for t in threading.enumerate())

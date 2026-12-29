@@ -21,7 +21,7 @@ from cc_unichat import changes, cli, config, effects, hosts, pi, reduce, run, sp
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, Wait
 from tests.test_run import stub_remote_rpc, ticking
 
 
@@ -3574,3 +3574,120 @@ async def test_joined_browser_answer_arrival_decision_and_approval(
         for p in (home / "runs").glob("*.pid"):
             await pi.terminate_group(run.read_pid(p))
         store.db.close()
+
+
+@pytest.mark.anyio
+async def test_pi_ci_watch_and_retry_progress_without_masking_narration_or_leaking_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.08)
+    monkeypatch.setattr(run, "STEP", 0.02)
+    tr = pi.Translator()
+
+    # Raw pi events and Claude Bash stay ignored by run.summary().
+    claude_bash = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "gh run watch 9"}}]},
+    }
+    for raw in (
+        claude_bash,
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh run watch 9"}},
+        {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3},
+    ):
+        assert run.summary(raw) is None
+
+    # Observed CI watches/polls translate to Waiting for CI; ordinary/partial bash and non-bash return {}.
+    for cmd in (
+        "gh run watch 42 --repo o/secret-repo --exit-status",
+        "gh -- run watch 42",
+        "gh pr checks 7 --watch",
+        "gh pr checks 7 -w",
+        "while true; do gh pr checks 7; sleep 15; done",
+        "while true; do gh run list; sleep 15; done",
+        "for i in 1 2; do gh -- run view 99; sleep 10; done",
+    ):
+        ev = tr.translate({"type": "tool_execution_start", "toolName": "bash", "args": {"command": cmd}})
+        assert ev == {"type": "pi.step", "text": "Waiting for CI"} and run.summary(ev) == "Waiting for CI"
+    for ev in (
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "echo SECRET_TOKEN"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh run view 99"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh pr checks 7"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {"command": "ship --watch"}},
+        {"type": "tool_execution_start", "toolName": "bash", "args": {}},
+        {"type": "tool_execution_start", "toolName": "read", "args": {"path": "a.py"}},
+    ):
+        assert tr.translate(ev) == {}
+
+    # Numeric retry counts surface safely without leaking error text.
+    for ev, want in (
+        ({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "SECRET"}, "Model retry 1 of 3"),
+        ({"type": "auto_retry_start", "attempt": 2}, "Model retry 2"),
+        ({"type": "auto_retry_start", "attempt": True, "errorMessage": "SECRET"}, "Model retry"),
+    ):
+        out = tr.translate(ev)
+        assert out == {"type": "pi.step", "text": want} and run.summary(out) == want
+
+    # Translated stream: ordinary bash preserves narration; CI poll and retry advance progress/stepped.
+    head = {"type": "ccu.start", "driver": pi.DRIVER, "host": "local", "run": "run-1"}
+    stream = tmp_path / "run-1.jsonl"
+
+    def write(obj: dict[str, Any]) -> None:
+        with stream.open("ab") as fh:
+            fh.write((json.dumps(obj) + "\n").encode())
+
+    write(head)
+    write({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Checking"}]}})
+    write({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash", "args": {"command": "pytest -q"}})
+    assert run.inspect_stream(stream)[4] == "Checking"
+
+    ev_wait = asyncio.Event()
+
+    async def wake() -> None:
+        await ev_wait.wait()
+        ev_wait.clear()
+
+    r0 = Run(
+        id="run-1",
+        wait=Wait(deadline=999.0),
+        role="implement",
+        about="task-1",
+        lane="lane-a",
+        stream=str(stream),
+        driver=pi.DRIVER,
+        started=100.0,
+        progress="Checking",
+        stepped=100.0,
+    )
+    state = State().put(
+        Lane(id="lane-a", wait=None, channel=None),
+        Ask(id="ask-1", wait=OWNER, words="fix", source="ask-1", lane="lane-a"),
+        Task(
+            id="task-1", wait=Wait(until=frozenset({"run-1"})), ask="ask-1", lane="lane-a", role="implement", brief="f"
+        ),
+        r0,
+    )
+
+    async def poll(off: int, at: float) -> tuple[int, dict[str, Any]]:
+        nonlocal state
+        with stream.open("rb") as fh:
+            out = await asyncio.wait_for(run.appended(fh, state["run-1"], off, wake, head=head), 1.0)
+        assert out is not None and out[0] == "run.alive"
+        state, _ = step(state, state.seq + 1, out[0], "run-1", out[2], at=at)
+        return out[2]["offset"], out[2]
+
+    off = stream.stat().st_size
+    write({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh -- run view 9; sleep 10"}})
+    off, d1 = await poll(off, 200.0)
+    assert d1["progress"] == "Waiting for CI" and (state["run-1"].progress, state["run-1"].stepped) == (
+        "Waiting for CI",
+        200.0,
+    )
+    write({"type": "tool_execution_update", "toolName": "bash", "args": {"command": "gh -- run view 9"}})
+    off, d2 = await poll(off, 260.0)
+    assert "progress" not in d2 and state["run-1"].stepped == 200.0
+    write({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "secret-key-99"})
+    off, d3 = await poll(off, 360.0)
+    assert d3["progress"] == "Model retry 1 of 3" and (state["run-1"].progress, state["run-1"].stepped) == (
+        "Model retry 1 of 3",
+        360.0,
+    )
