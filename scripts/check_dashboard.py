@@ -5628,39 +5628,60 @@ def _run_scoped_handler_proof(browser, screenshots_dir: Path | None) -> None:
                 snap("decision-delivered")
 
                 # 5. Approval receipt: Saved -> plain heartbeat stays Saved -> live run.alive Delivered; plus reconnect approval proof.
+                #    Authentic approval first open, live refresh, and reconnect MUST request zero history (mode=notify + X-CCU-Defer: history).
                 app1, app2 = h.app_ids
-                page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}", wait_until="load")
-                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
-                press(page.locator(".approval-approve"))
-                ar1 = page.locator(".approval-receipt")
-                ar1.wait_for(state="visible", timeout=10000)
-                app1_seq = h.answer_seq_of(app1)
-                assert app1_seq is not None and ar1.get_attribute("data-delivered") == "false"
-                h.submit_da("run.alive", "run-app-live", {"progress": "waiting"})
-                h.channel.flush()
-                assert h.delivered_at_of(app1) is None and ar1.get_attribute("data-delivered") == "false"
-                snap("approval-saved")
-                h.submit_da("run.alive", "run-app-live", {"consumed": [app1_seq]})
-                page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=10000)
-                assert "Delivered to run." in ar1.inner_text()
-                snap("approval-delivered")
+                h.reset_stats()
+                app_reqs: list[tuple[str, str, str]] = []
 
-                page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app2, safe='')}", wait_until="load")
-                page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
-                press(page.locator(".approval-approve"))
-                page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
-                app2_seq = h.answer_seq_of(app2)
-                assert app2_seq is not None
-                _wait_until(lambda: bool(h.channel.streams), label=f"{label} approval2 stream open")
-                connects_a = h.stats["stream_connects"]
-                assert h.drop_streams() >= 1
-                _wait_until(lambda: not h.channel.streams, label=f"{label} approval2 disconnect")
-                assert len(h.channel.streams) == 0
-                h.submit_da("run.alive", "run-app-reconn", {"consumed": [app2_seq]})
-                assert len(h.channel.streams) == 0 and h.delivered_at_of(app2) is not None
-                page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
-                assert h.stats["stream_connects"] > connects_a
-                snap("approval-reconnect-delivered")
+                def _rec_app_req(req: Any) -> None:
+                    app_reqs.append((req.method, req.url, req.headers.get("x-ccu-defer", "")))
+
+                page.on("request", _rec_app_req)
+                try:
+                    page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app1, safe='')}", wait_until="load")
+                    page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    press(page.locator(".approval-approve"))
+                    ar1 = page.locator(".approval-receipt")
+                    ar1.wait_for(state="visible", timeout=10000)
+                    app1_seq = h.answer_seq_of(app1)
+                    assert app1_seq is not None and ar1.get_attribute("data-delivered") == "false"
+                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} approval1 notify stream")
+                    assert h.stats["history"] == 0 and len(h.channel.notify_streams) == len(h.channel.streams)
+                    h.submit_da("run.alive", "run-app-live", {"progress": "waiting"})
+                    h.channel.flush()
+                    assert h.delivered_at_of(app1) is None and ar1.get_attribute("data-delivered") == "false"
+                    snap("approval-saved")
+                    h.submit_da("run.alive", "run-app-live", {"consumed": [app1_seq]})
+                    page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=10000)
+                    assert "Delivered to run." in ar1.inner_text()
+                    assert h.stats["history"] == 0
+                    snap("approval-delivered")
+
+                    page.goto(f"{h.origin}/#/drives/drive-1/lanes/lane-1/approval?id={quote(app2, safe='')}", wait_until="load")
+                    page.locator(".approval-approve").wait_for(state="visible", timeout=10000)
+                    press(page.locator(".approval-approve"))
+                    page.locator(".approval-receipt[data-delivered='false']").wait_for(state="visible", timeout=10000)
+                    app2_seq = h.answer_seq_of(app2)
+                    assert app2_seq is not None
+                    _wait_until(lambda: bool(h.channel.notify_streams), label=f"{label} approval2 notify stream")
+                    assert h.stats["history"] == 0 and len(h.channel.notify_streams) == len(h.channel.streams)
+                    connects_a = h.stats["stream_connects"]
+                    assert h.drop_streams() >= 1
+                    _wait_until(lambda: not h.channel.streams, label=f"{label} approval2 disconnect")
+                    assert len(h.channel.streams) == 0
+                    h.submit_da("run.alive", "run-app-reconn", {"consumed": [app2_seq]})
+                    assert len(h.channel.streams) == 0 and h.delivered_at_of(app2) is not None
+                    page.locator(".approval-receipt[data-delivered='true']").wait_for(state="visible", timeout=15000)
+                    assert h.stats["stream_connects"] > connects_a
+                    assert h.stats["history"] == 0 and len(h.channel.notify_streams) == len(h.channel.streams) >= 1
+                    assert not any(urlsplit(u).path == "/history" for _, u, _ in app_reqs), app_reqs
+                    stream_urls = [u for _, u, _ in app_reqs if urlsplit(u).path == "/stream"]
+                    assert len(stream_urls) >= 2 and all("mode=notify" in urlsplit(u).query for u in stream_urls), stream_urls
+                    detail_defers = [hdr for m, u, hdr in app_reqs if m == "GET" and urlsplit(u).path == "/api/drives/drive-1"]
+                    assert detail_defers and all(hdr.lower() == "history" for hdr in detail_defers), detail_defers
+                    snap("approval-reconnect-delivered")
+                finally:
+                    page.remove_listener("request", _rec_app_req)
 
                 # 6. Deferred Activity on demand, drive switch, direct hash boot + 120ms boot timeout fallback.
                 press(page.locator("a.approval-back-link"))
