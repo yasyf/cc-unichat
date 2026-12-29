@@ -82,3 +82,84 @@ test("Blocks renders native evidence, pictures, folds, shared ./ui controls, and
   expect(withoutCustom).not.toContain("<a ");
   expect(withoutCustom).toContain(">plain</p>");
 });
+
+test("Blocks renders architecture status, badges, and groups plus public Mermaid flowchart forms without falling back to source", () => {
+  const archDoc = {
+    arch: 1,
+    name: "pipeline-map",
+    title: "Pipeline architecture: settled vs planned",
+    groups: [
+      { id: "edge", label: "Edge zone", kind: "zone" },
+      { id: "host-a", label: "Worker host", kind: "machine" },
+      { id: "proc-a", label: "Compactor process", kind: "process", in: "host-a" },
+    ],
+    nodes: [
+      { id: "gw", kind: "service", name: "Write API", role: "Validates requests", group: "edge", status: "live", badges: [{ tone: "ok", text: "Ruled" }] },
+      { id: "wal", kind: "log", name: "Commit Log", role: "Appends entries", medium: "disk", group: "proc-a", status: "planned", badges: [{ tone: "ask", text: "Open: batch" }] },
+      { id: "old", kind: "store", name: "Old Index", role: "Legacy scan", medium: "disk", group: "host-a", status: "retired", badges: [{ tone: "warn", text: "Retiring" }] },
+    ],
+    edges: [
+      { from: "gw", to: "wal", kind: "sync", label: "append" },
+      { from: "gw", to: "old", kind: "control", label: "shadow" },
+    ],
+    stories: [{ id: "happy", label: "Write path", steps: [{ from: "gw", to: "wal", say: "Appends durably" }] }],
+    notes: [{ on: "wal", text: "Target < 10 ms fsync" }],
+  };
+
+  const flowSrc = [
+    "flowchart TD",
+    "  %% Synthetic public flowchart forms",
+    '  client(["Browser (v2)<br/>client"]):::live;',
+    '  subgraph backend["Backend cluster"]',
+    '    gw["API [edge]"]:::live',
+    '    dec{"Quota ok?"}',
+    '    db[("Store (NVMe)")]',
+    '    audit[["Audit log"]]',
+    "  end",
+    "  client -- HTTPS --> gw; gw --> dec",
+    "  dec -->|Yes| db & audit",
+    "  dec -. 1.5s retry .-> retry([Retry queue])",
+    "  db ==>|flush| sink((Archive))",
+    "  classDef live fill:#eef",
+  ].join("\n");
+
+  const html = renderToStaticMarkup(
+    <Blocks
+      blocks={[
+        { kind: "visual", visual: "arch", source: JSON.stringify(archDoc) },
+        { kind: "visual", visual: "mermaid", source: flowSrc, caption: "Request pipeline" },
+        { kind: "visual", visual: "mermaid", source: "flowchart TD\n  A --> --> [" },
+        { kind: "visual", visual: "mermaid", source: "sequenceDiagram\n  Alice->>Bob: Hello" },
+      ]}
+    />,
+  );
+
+  // Architecture status, badges, and groups rendered explicitly without inventing LIVE pill
+  expect(html).toContain('data-group-id="edge"');
+  expect(html).toContain("Edge zone");
+  expect(html).toContain('data-group-id="host-a"');
+  expect(html).toContain("Worker host");
+  expect(html).toContain('data-group-id="proc-a"');
+  expect(html).toContain("Compactor process");
+  expect(html).toContain("PLANNED");
+  expect(html).toContain("RETIRED");
+  expect(html).not.toContain(">LIVE<");
+  expect(html).toContain("Ruled");
+  expect(html).toContain("? Open: batch");
+  expect(html).toContain("Retiring");
+  expect(html).toContain("Appends durably");
+
+  // Flowchart rendered as SVG (not raw code fallback) with inline group, multiline label, diamond, inline & pipe labels
+  expect(html).toContain('data-group-id="backend"');
+  expect(html).toContain("Backend cluster");
+  expect(html).toContain("Browser (v2)");
+  expect(html).toContain("API [edge]");
+  expect(html).toContain("Quota ok?");
+  expect(html).toContain("1.5s retry");
+  expect(html).toContain("HTTPS");
+  expect(html).toContain("Archive");
+  expect(html).toContain("<polygon");
+  // Broken syntax and non-flowchart Mermaid still fall back safely to code view
+  expect(html).toContain("A --&gt; --&gt; [");
+  expect(html).toContain("sequenceDiagram");
+});

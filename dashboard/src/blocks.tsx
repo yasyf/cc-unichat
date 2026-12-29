@@ -1,5 +1,6 @@
 import * as React from "react";
 import { cn } from "cn";
+import { ArchView, DirectedGraphSvg, parseSimpleFlow } from "./diagrams";
 import { isRecord, nonEmptyText } from "./types";
 import { Badge, Button, Card, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
 
@@ -18,8 +19,6 @@ export interface BlocksProps {
   renderCustom?: (block: PageBlock) => React.ReactNode;
 }
 type Rec = Record<string, unknown>;
-type GraphNode = { id: string; label: string; sub?: string };
-type GraphEdge = { from: string; to: string; label: string; dashed: boolean };
 
 const PALETTE = ["#266b5c", "#2a78d6", "#eb6834", "#d99200", "#6250d6", "#d94645", "#1baf7a", "#c85b8e"];
 const VALID_TONES = new Set<Tone>(["plain", "info", "good", "warn", "bad"]);
@@ -58,7 +57,6 @@ const TITLE_CLS = "pb-block-title m-0 text-[0.9375rem] font-semibold leading-snu
 const TABLE_WRAP_CLS = "evidence-table-wrap relative w-full max-w-full overflow-x-visible border-0 bg-transparent sm:overflow-x-auto sm:rounded-lg sm:border sm:border-border sm:bg-card focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2";
 const TABLE_ROW_CLS = "flex flex-col gap-1.5 rounded-lg border border-border bg-secondary p-3 sm:table-row sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0 sm:last:[&>td]:border-b-0";
 const TABLE_CELL_CLS = "flex min-w-0 flex-col gap-0.5 p-0 [overflow-wrap:anywhere] [&+td]:border-t [&+td]:border-border [&+td]:pt-1.5 sm:table-cell sm:border-b sm:border-border sm:px-3 sm:py-2 sm:align-top sm:break-words sm:[&+td]:border-t-0 sm:[&+td]:pt-2";
-const STAGE_CLS = "pb-diagram-stage w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg border border-border bg-card focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 [&_.pb-graph-edge.is-active_path]:stroke-primary [&_.pb-graph-edge.is-active_path]:stroke-[2.4] [&_.pb-graph-node.is-active_rect]:stroke-primary [&_.pb-graph-node.is-active_rect]:stroke-[2.2]";
 const FOLD_SUMMARY_CLS = "pb-fold-summary flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 text-[0.9375rem] select-none hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px] [&::-webkit-details-marker]:hidden";
 const trunc = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 const asRecs = (v: unknown): Rec[] => (Array.isArray(v) ? v.filter(isRecord) : []);
@@ -377,123 +375,6 @@ function ChartSvg({ block }: { block: PageBlock }) {
   );
 }
 
-function parseSimpleFlow(format: "mermaid" | "dot", source: string) {
-  const nodes = new Map<string, GraphNode>(), edges: GraphEdge[] = [];
-  const groups: Array<{ title: string; nodes: Map<string, GraphNode>; edges: GraphEdge[] }> = [];
-  let activeGroup: (typeof groups)[number] | null = null, depth = 0, hasUngrouped = false;
-  const addNode = (t: Map<string, GraphNode>, id: string, lbl: string) => {
-    const cid = id.trim(), cl = lbl.trim().replace(/^["']|["']$/g, "");
-    if (!cid) return;
-    const prev = t.get(cid);
-    if (!prev) t.set(cid, { id: cid, label: cl || cid });
-    else if (cl && prev.label === cid) prev.label = cl;
-  };
-  const addEdge = (a: string, al: string, b: string, bl: string, label: string, dashed: boolean) => {
-    addNode(nodes, a, al); addNode(nodes, b, bl);
-    const e = { from: a, to: b, label, dashed };
-    edges.push(e);
-    if (activeGroup) { addNode(activeGroup.nodes, a, al); addNode(activeGroup.nodes, b, bl); activeGroup.edges.push(e); }
-    else hasUngrouped = true;
-  };
-  const lines = String(source ?? "").replace(/\r/g, "").split("\n");
-  if (format === "dot") {
-    for (const raw of lines) {
-      const line = raw.trim().replace(/;$/, "");
-      if (!line || line.startsWith("//") || /^(?:di)?graph\b|\{|\}/i.test(line)) continue;
-      const em = line.match(/^([A-Za-z0-9_.-]+)\s*->\s*([A-Za-z0-9_.-]+)(?:\s*\[([^\]]*)\])?/);
-      if (em) { const at = em[3] || ""; addEdge(em[1], "", em[2], "", at.match(/label\s*=\s*"([^"]*)"/)?.[1] || "", /style\s*=\s*"?dashed"?/i.test(at)); continue; }
-      const nm = line.match(/^([A-Za-z0-9_.-]+)\s*\[([^\]]*)\]/);
-      if (nm) addNode(nodes, nm[1], nm[2].match(/label\s*=\s*"([^"]*)"/)?.[1] || "");
-    }
-  } else {
-    const nt = /([A-Za-z0-9_.-]+)(?:\[\(([^)]+)\)\]|\[([^\]]+)\]|\(([^)]+)\)|\{([^}]+)\})?/;
-    const edgeRe = new RegExp(`^${nt.source}\\s*(-->|-.->|---|-\\.\\s*([^.]+?)\\s*\\.->|-->\\|([^|]+)\\|)\\s*(?:\\|([^|]+)\\|\\s*)?${nt.source}$`);
-    const apply = (m: RegExpMatchArray) =>
-      addEdge(m[1], m[2] || m[3] || m[4] || m[5] || "", m[10], m[11] || m[12] || m[13] || m[14] || "", (m[7] || m[8] || m[9] || "").trim(), m[6].startsWith("-."));
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (!line || line.startsWith("%%")) continue;
-      const sm = line.match(/^subgraph\s+(.+)$/i);
-      if (sm) {
-        if (depth++ === 0) {
-          const r = sm[1].trim(), title = (r.match(/^[A-Za-z0-9_.-]+\s*\[([^\]]+)\]$/)?.[1] ?? r).trim().replace(/^["']|["']$/g, "");
-          groups.push(activeGroup = { title, nodes: new Map(), edges: [] });
-        }
-        continue;
-      }
-      if (/^end$/i.test(line)) { if (depth > 0 && --depth === 0) activeGroup = null; continue; }
-      if (/^(?:flowchart|graph|direction|style|classDef|class)\b/i.test(line) || line.includes("~~~")) continue;
-      const parts = line.split(/\s+(?=-->|-.->|-\.\s*[^.]+?\s*\.->)/);
-      if (parts.length > 2) {
-        let prev = parts[0];
-        for (let idx = 1; idx < parts.length; idx += 1) { const m = `${prev} ${parts[idx]}`.match(edgeRe); if (!m) break; apply(m); prev = m[10]; }
-      } else { const m = line.match(edgeRe); if (m) apply(m); }
-    }
-  }
-  if (!nodes.size || !edges.length) return null;
-  const validGroups = !hasUngrouped && groups.length >= 2 && groups.every((g) => g.title && g.nodes.size > 0 && g.edges.length > 0)
-    ? groups.map((g) => ({ title: g.title, nodes: Array.from(g.nodes.values()), edges: g.edges })) : null;
-  return { nodes: Array.from(nodes.values()), edges, groups: validGroups };
-}
-
-function DirectedGraphSvg({ nodes, edges, ariaLabel, activeNodes, activeEdges }: {
-  nodes: GraphNode[]; edges: GraphEdge[]; ariaLabel: string; activeNodes?: ReadonlySet<string>; activeEdges?: ReadonlySet<string>;
-}) {
-  const markerId = `pb-arrow-${React.useId().replace(/:/g, "")}`;
-  const idSet = new Set(nodes.map((n) => n.id)), inDeg = new Map(nodes.map((n) => [n.id, 0])), adj = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
-  for (const e of edges) if (idSet.has(e.from) && idSet.has(e.to)) { adj.get(e.from)!.push(e.to); inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1); }
-  const layer = new Map<string, number>(), queue = nodes.filter((n) => !inDeg.get(n.id)).map((n) => n.id);
-  if (!queue.length && nodes.length) queue.push(nodes[0].id);
-  queue.forEach((id) => layer.set(id, 0));
-  while (queue.length) {
-    const cur = queue.shift()!, nxtL = (layer.get(cur) || 0) + 1;
-    for (const nxt of adj.get(cur) || []) if (!layer.has(nxt) || (layer.get(nxt)! < nxtL && nxtL < nodes.length)) { layer.set(nxt, nxtL); queue.push(nxt); }
-  }
-  const cols = new Map<number, GraphNode[]>();
-  for (const n of nodes) { const c = layer.get(n.id) ?? 0; cols.set(c, [...(cols.get(c) ?? []), n]); }
-  const colKeys = Array.from(cols.keys()).sort((a, b) => a - b), nodeW = 148, nodeH = 54, gapX = 84, gapY = 26, pad = 18;
-  const maxRows = Math.max(1, ...colKeys.map((k) => cols.get(k)!.length));
-  const width = pad * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * gapX;
-  const height = pad * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY;
-  const pos = new Map<string, { x: number; y: number }>();
-  colKeys.forEach((ck, ci) => {
-    const list = cols.get(ck)!, startY = (height - (list.length * nodeH + Math.max(0, list.length - 1) * gapY)) / 2;
-    list.forEach((n, ri) => pos.set(n.id, { x: pad + ci * (nodeW + gapX), y: startY + ri * (nodeH + gapY) }));
-  });
-  return (
-    <div className={STAGE_CLS} tabIndex={0}>
-      <svg className="pb-svg-diagram mx-auto block max-w-none" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
-        <defs><marker id={markerId} viewBox="0 0 10 10" refX={8} refY={5} markerWidth={6} markerHeight={6} orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" /></marker></defs>
-        {edges.map((e, idx) => {
-          const a = pos.get(e.from), b = pos.get(e.to);
-          if (!a || !b) return null;
-          const fwd = b.x >= a.x, x1 = fwd ? a.x + nodeW : a.x, y1 = a.y + nodeH / 2, x2 = fwd ? b.x : b.x + nodeW, y2 = b.y + nodeH / 2, mx = (x1 + x2) / 2;
-          const d = e.from === e.to ? `M ${a.x + nodeW / 2} ${a.y} C ${a.x + nodeW / 2 - 22} ${a.y - 26}, ${a.x + nodeW / 2 + 22} ${a.y - 26}, ${a.x + nodeW / 2 + 6} ${a.y}` : `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
-          const lx = e.from === e.to ? a.x + nodeW / 2 : mx, ly = e.from === e.to ? a.y - 18 : (y1 + y2) / 2 - 6;
-          const lbl = trunc(e.label, 26), pillW = Math.max(32, lbl.length * 6.4 + 12);
-          return (
-            <g key={idx} className={cn("pb-graph-edge", activeEdges?.has(`${e.from}->${e.to}`) && "is-active")} data-from={e.from} data-to={e.to}>
-              <path d={d} fill="none" stroke="var(--muted-foreground)" strokeWidth={1.6} strokeDasharray={e.dashed ? "5 4" : undefined} markerEnd={`url(#${markerId})`} />
-              {lbl && <><rect x={lx - pillW / 2} y={ly - 10} width={pillW} height={15} rx={4} fill="var(--card)" /><text x={lx} y={ly + 1} textAnchor="middle" fontSize={10.5} fill="var(--muted-foreground)">{lbl}</text></>}
-            </g>
-          );
-        })}
-        {nodes.map((n) => {
-          const p = pos.get(n.id);
-          if (!p) return null;
-          return (
-            <g key={n.id} className={cn("pb-graph-node", activeNodes?.has(n.id) && "is-active")} data-node-id={n.id}>
-              <rect x={p.x} y={p.y} width={nodeW} height={nodeH} rx={10} fill="var(--card)" stroke="var(--border)" strokeWidth={1.5} />
-              <text x={p.x + nodeW / 2} y={p.y + (n.sub ? 22 : 31)} textAnchor="middle" fontSize={12.5} fontWeight={600} fill="var(--foreground)">{trunc(String(n.label || n.id), 20)}</text>
-              {n.sub && <text x={p.x + nodeW / 2} y={p.y + 39} textAnchor="middle" fontSize={10} fill="var(--muted-foreground)">{trunc(n.sub, 24)}</text>}
-            </g>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
 const TabStrip = ({ labels, active, onPick, className, ariaLabel }: { labels: string[]; active: number; onPick: (i: number) => void; className?: string; ariaLabel?: string }) => (
   <div className={cn("flex flex-wrap gap-1.5", className)} role="tablist" aria-label={ariaLabel}>
     {labels.map((lbl, i) => (
@@ -501,36 +382,6 @@ const TabStrip = ({ labels, active, onPick, className, ariaLabel }: { labels: st
     ))}
   </div>
 );
-
-function ArchView({ doc, fallbackTitle, links }: { doc: Rec; fallbackTitle: string; links: LinkMap | null }) {
-  const [storyIdx, setStoryIdx] = React.useState(0), heading = nonEmptyText(doc.title) || nonEmptyText(doc.name);
-  const nodes: GraphNode[] = asRecs(doc.nodes).filter((n) => typeof n.id === "string")
-    .map((n) => ({ id: n.id as string, label: nonEmptyText(n.name) || (n.id as string), sub: nonEmptyText(n.medium) || nonEmptyText(n.role) || nonEmptyText(n.kind) || undefined }));
-  const edges: GraphEdge[] = asRecs(doc.edges).filter((e) => typeof e.from === "string" && typeof e.to === "string")
-    .map((e) => ({ from: e.from as string, to: e.to as string, label: nonEmptyText(e.label), dashed: e.kind === "copy" || e.kind === "async" }));
-  const stories = asRecs(doc.stories).filter((s) => typeof s.label === "string" && Array.isArray(s.steps));
-  const active = Math.min(storyIdx, Math.max(0, stories.length - 1)), activeStory = stories[active];
-  const steps = asRecs(activeStory?.steps), activeNodes = new Set<string>(), activeEdges = new Set<string>();
-  for (const st of steps) {
-    if (typeof st.from === "string") activeNodes.add(st.from);
-    if (typeof st.to === "string") activeNodes.add(st.to);
-    if (typeof st.from === "string" && typeof st.to === "string") activeEdges.add(`${st.from}->${st.to}`);
-  }
-  const notes = asRecs(doc.notes).filter((n) => Boolean(nonEmptyText(n.text)));
-  return (
-    <div className="pb-arch flex min-w-0 flex-col gap-2.5">
-      {heading && <p className="pb-arch-title m-0 text-[0.9375rem] font-semibold break-words">{heading}</p>}
-      {stories.length > 0 && nodes.length > 0 && <TabStrip labels={stories.map((s) => s.label as string)} active={active} onPick={setStoryIdx} className="pb-arch-stories" ariaLabel="Architecture walkthroughs" />}
-      {nodes.length > 0 && <DirectedGraphSvg nodes={nodes} edges={edges} ariaLabel={heading || fallbackTitle} activeNodes={activeStory ? activeNodes : undefined} activeEdges={activeStory ? activeEdges : undefined} />}
-      {activeStory && nodes.length > 0 && (
-        <ol className="pb-arch-steps m-0 flex list-decimal flex-col gap-1 pl-5 text-sm">
-          {steps.map((st, i) => <li key={i} className="pb-arch-step data-[tone=bad]:text-destructive" data-tone={st.mark === "risk" ? "bad" : undefined}><InlineText text={String(st.say ?? "")} links={links} /></li>)}
-        </ol>
-      )}
-      {notes.length > 0 && <ul className="pb-list pb-arch-notes m-0 flex list-disc flex-col gap-1 pl-5 text-sm">{notes.map((n, i) => <li key={i}><InlineText text={n.text as string} links={links} /></li>)}</ul>}
-    </div>
-  );
-}
 
 function FoldBlock({ title, sub, blockKind, blockId, className, children }: { title: string; sub?: string; blockKind?: string; blockId?: string; className?: string; children: React.ReactNode }) {
   const [open, setOpen] = React.useState(false);
@@ -731,7 +582,7 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
     case "chart": return <VisualFigure caption={block.caption} visual="chart" links={links}><ChartSvg block={block} /></VisualFigure>;
     case "diagram": {
       if (block.arch && typeof block.arch === "object") {
-        return <VisualFigure caption={block.caption} visual="arch" links={links}><ArchView doc={block.arch as Rec} fallbackTitle={nonEmptyText(block.title) || "Architecture diagram"} links={links} /></VisualFigure>;
+        return <VisualFigure caption={block.caption} visual="arch" links={links}><ArchView doc={block.arch as Rec} fallbackTitle={nonEmptyText(block.title) || "Architecture diagram"} renderInline={(t) => <InlineText text={t} links={links} />} /></VisualFigure>;
       }
       const fmt: "mermaid" | "dot" = block.format === "dot" ? "dot" : "mermaid", src = typeof block.source === "string" ? block.source : "", parsed = parseSimpleFlow(fmt, src);
       if (parsed?.groups) {
@@ -741,14 +592,14 @@ function renderInnerNode(rawBlock: PageBlock, links: LinkMap | null, renderCusto
               {parsed.groups.map((g, i) => (
                 <div key={i} className="pb-diagram-group flex min-w-0 flex-col gap-1.5">
                   <h4 className="pb-diagram-group-title m-0 text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{g.title}</h4>
-                  <DirectedGraphSvg nodes={g.nodes} edges={g.edges} ariaLabel={g.title} />
+                  <DirectedGraphSvg nodes={g.nodes} edges={g.edges} direction={parsed.direction} ariaLabel={g.title} />
                 </div>
               ))}
             </div>
           </VisualFigure>
         );
       }
-      if (parsed) return <VisualFigure caption={block.caption} visual={fmt} links={links}><DirectedGraphSvg nodes={parsed.nodes} edges={parsed.edges} ariaLabel={nonEmptyText(block.title) || nonEmptyText(block.caption) || `${fmt} diagram`} /></VisualFigure>;
+      if (parsed) return <VisualFigure caption={block.caption} visual={fmt} links={links}><DirectedGraphSvg nodes={parsed.nodes} edges={parsed.edges} direction={parsed.direction} groups={parsed.inlineGroups} ariaLabel={nonEmptyText(block.title) || nonEmptyText(block.caption) || `${fmt} diagram`} /></VisualFigure>;
       return <VisualFigure caption={block.caption} visual={fmt} links={links}><CodeView source={src} language={fmt} /></VisualFigure>;
     }
     case "code": return <VisualFigure caption={block.caption} visual="code" links={links}><CodeView source={block.source || ""} language={typeof block.language === "string" ? block.language : ""} /></VisualFigure>;

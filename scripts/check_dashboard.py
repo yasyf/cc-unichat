@@ -4543,6 +4543,173 @@ def _run_shortcuts_flow(browser, origin: str, store: SyntheticStore, screenshots
             auth_ctx.close()
 
 
+def _run_diagram_parity_flow(browser, origin: str, store: SyntheticStore, screenshots_dir: Path | None = None) -> None:
+    """Architecture pictures preserve status/badges/groups via pinned cc-ui/arch-map, and public Mermaid flowcharts render as SVG."""
+    arch_doc = {
+        "arch": 1,
+        "name": "storage-pipeline",
+        "title": "Storage pipeline: settled core vs planned worker",
+        "groups": [
+            {"id": "edge", "label": "Edge zone", "kind": "zone"},
+            {"id": "host-a", "label": "Worker host", "kind": "machine"},
+            {"id": "proc-a", "label": "Compactor process", "kind": "process", "in": "host-a"},
+        ],
+        "nodes": [
+            {
+                "id": "api",
+                "kind": "service",
+                "name": "Write API",
+                "role": "Validates writes",
+                "group": "edge",
+                "status": "live",
+                "badges": [{"tone": "ok", "text": "Ruled"}],
+            },
+            {
+                "id": "wal",
+                "kind": "log",
+                "name": "Commit Log",
+                "role": "Appends segments",
+                "medium": "disk",
+                "tag": "NVME",
+                "group": "proc-a",
+                "status": "planned",
+                "badges": [{"tone": "ask", "text": "Open: trigger"}],
+            },
+            {
+                "id": "legacy",
+                "kind": "store",
+                "name": "Legacy Index",
+                "role": "Old host scan",
+                "medium": "disk",
+                "group": "host-a",
+                "status": "retired",
+                "badges": [{"tone": "warn", "text": "Retiring"}],
+            },
+        ],
+        "edges": [
+            {"from": "api", "to": "wal", "kind": "sync", "label": "append batch"},
+            {"from": "api", "to": "legacy", "kind": "control", "label": "shadow read"},
+        ],
+        "stories": [
+            {"id": "write", "label": "Write path", "steps": [{"from": "api", "to": "wal", "say": "Appends durable batch"}]},
+            {"id": "shadow", "label": "Shadow read", "steps": [{"from": "api", "to": "legacy", "say": "Checks old index parity", "mark": "risk"}]},
+        ],
+        "notes": [
+            {"on": "wal", "text": "Open: size vs time trigger"},
+            {"edge": {"from": "api", "to": "wal"}, "text": "Target: < 10ms fsync"},
+        ],
+    }
+    flow_src = "\n".join([
+        "flowchart TD",
+        "  %% Public synthetic flowchart forms",
+        '  client(["Browser (v2)<br/>client"]):::live;',
+        '  subgraph backend["Backend cluster"]',
+        '    gw["API [edge]"]:::live',
+        '    dec{"Quota ok?"}',
+        '    db[("Store (NVMe)")]',
+        '    audit[["Audit log"]]',
+        "  end",
+        "  client -- HTTPS --> gw; gw --> dec",
+        "  dec -->|Yes| db & audit",
+        "  dec -. 1.5s retry .-> retry([Retry queue])",
+        "  db ==>|flush| sink((Archive))",
+        "  classDef live fill:#eef",
+    ])
+    decision = {
+        "id": "d-diagrams",
+        "title": "Confirm synthetic pipeline diagram rollout",
+        "story": "Both the architecture map and request flowchart must show full details without falling back to raw text.",
+        "explanation": "",
+        "reason": "Keeps architecture statuses, badges, groups, and flowcharts legible offline.",
+        "tables": [],
+        "consequences": {},
+        "page_url": None,
+        "since": 1700020000,
+        "options": [_opt("opt-ship", "Ship"), _opt("opt-hold", "Hold")],
+        "recommended": "Ship",
+        "blocking": 1,
+        "bundle": None,
+        "revision": "rev-diag-1",
+        "page_blocks": [
+            {"kind": "visual", "visual": "arch", "source": json.dumps(arch_doc), "caption": "Synthetic pipeline map"},
+            {"kind": "visual", "visual": "mermaid", "source": flow_src, "caption": "Synthetic request flowchart"},
+        ],
+    }
+
+    for label, viewport, is_phone in (
+        ("phone", {"width": 390, "height": 844}, True),
+        ("desktop", {"width": 1280, "height": 800}, False),
+    ):
+        store.reset()
+        with store.lock:
+            store.items = {
+                "diagram-parity": {
+                    "id": "diagram-parity",
+                    "name": "Diagram parity",
+                    "waiting": 1,
+                    "active": True,
+                    "state": "waiting",
+                    "position": 1,
+                    "decisions": [decision],
+                    "counts": {"review": 1},
+                    "running": [],
+                    "spend": {"usd": 0.0, "window": "today Pacific", "zone": "America/Los_Angeles"},
+                }
+            }
+        ctx_kwargs = {"viewport": viewport}
+        if is_phone:
+            ctx_kwargs.update({"is_mobile": True, "has_touch": True})
+        ctx = browser.new_context(**ctx_kwargs)
+        page = ctx.new_page()
+        bad_requests, page_errors = _attach_guards(page, origin)
+        try:
+            page.goto(f"{origin}/", wait_until="load")
+            page.locator(".decision-title", has_text="Confirm synthetic pipeline diagram rollout").wait_for(timeout=5000)
+
+            # 1. Architecture map mounts pinned cc-ui/arch-map with status, badges, groups, and story switching.
+            arch_host = page.locator(".pb-arch-map[data-arch-engine='cc-ui']")
+            arch_host.wait_for(state="visible", timeout=5000)
+            arch_svg = arch_host.locator(".smap svg")
+            arch_svg.wait_for(state="visible", timeout=5000)
+            arch_text = arch_svg.text_content() or ""
+            for expected in ("Edge zone", "Worker host", "Compactor process", "PLANNED", "RETIRED", "Ruled", "? Open: trigger", "Retiring"):
+                assert expected in arch_text, f"{label}: missing {expected!r} in arch map: {arch_text}"
+            chips = arch_host.locator(".smap-chip")
+            assert chips.count() >= 2, f"{label}: expected >=2 story chips"
+            chips.nth(1).click()
+            assert "Checks old index parity" in arch_host.locator(".smap-readout").inner_text()
+
+            # 2. Mermaid flowchart renders as SVG (not raw code fallback) with inline group box and legible text.
+            flow_fig = page.locator("figure[data-visual='mermaid']")
+            flow_fig.wait_for(state="visible", timeout=5000)
+            assert flow_fig.locator(".pb-code").count() == 0, f"{label}: Mermaid flowchart fell back to raw source"
+            flow_svg = flow_fig.locator("svg.pb-svg-diagram")
+            flow_svg.wait_for(state="visible", timeout=5000)
+            assert flow_svg.locator(".pb-graph-group[data-group-id='backend']").count() == 1
+            flow_text = flow_svg.text_content() or ""
+            for expected in ("Backend cluster", "Browser (v2)", "API [edge]", "Quota ok?", "1.5s retry", "HTTPS", "Archive"):
+                assert expected in flow_text, f"{label}: missing {expected!r} in flowchart SVG: {flow_text}"
+            flow_legibility = flow_fig.locator(".pb-diagram-stage").evaluate(
+                """stage => {
+                  const svg = stage.querySelector('svg.pb-svg-diagram');
+                  const vb = svg.viewBox.baseVal;
+                  const scale = svg.getBoundingClientRect().width / vb.width;
+                  const t = svg.querySelector('.pb-graph-node text');
+                  return { scale, fontPx: parseFloat(t.getAttribute('font-size') || '0') * scale, right: stage.getBoundingClientRect().right, vw: window.innerWidth };
+                }"""
+            )
+            assert flow_legibility["scale"] >= 0.99 and flow_legibility["fontPx"] >= 12, (label, flow_legibility)
+            assert flow_legibility["right"] <= flow_legibility["vw"] + 1, (label, flow_legibility)
+
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"diagram-parity-{label}.png"), full_page=True)
+            assert not bad_requests and not page_errors, (bad_requests, page_errors)
+        finally:
+            ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify dashboard/ on phone and desktop viewports.")
     parser.add_argument("--screenshots-dir", type=Path, default=None)
@@ -4597,6 +4764,7 @@ def main() -> int:
                 _run_scoped_controls_flow(browser, origin, store, args.screenshots_dir)
                 _run_scoped_questions_flow(browser, origin, store, args.screenshots_dir)
                 _run_shortcuts_flow(browser, origin, store, args.screenshots_dir)
+                _run_diagram_parity_flow(browser, origin, store, args.screenshots_dir)
                 if args.timing:
                     store.reset()
                     with store.lock:
