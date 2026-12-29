@@ -23,13 +23,12 @@ from .hosts import PROFILES, parse_json, price
 DRIVER, PRICES = "pi", PROFILES["prices"]
 TOOLS = {"read": "Read", "edit": "Edit", "write": "Write", "bash": "Bash", "grep": "Grep", "find": "Glob", "ls": "LS"}
 QUIET = frozenset(
-    "agent_start agent_end turn_start turn_end message_start message_update "
-    "tool_execution_update tool_execution_end queue_update "
-    "thinking_level_changed session_info_changed compaction_start ccu.pid".split()
+    "agent_start agent_end turn_start turn_end message_start message_update tool_execution_update "
+    "tool_execution_end queue_update thinking_level_changed session_info_changed compaction_start ccu.pid".split()
 )
 STEER_ID = re.compile(r"^ccu-s(\d+)-")
-CI_WATCH = re.compile(r"\bgh\s+(?:run\s+watch\b|pr\s+checks\b[^;&|\n]*(?:--watch\b|\s-w\b))")
-CI_POLL = re.compile(r"\bgh\s+(?:run\s+(?:list|view)|pr\s+checks|api\b[^;&|\n]*(?:check-runs|actions/runs))\b")
+CI_WATCH = re.compile(r"\bgh\s+(?:--\s+)?(?:run\s+watch\b|pr\s+checks\b[^;&|\n]*\s(?:--watch|-w)(?=\s|[;&|]|$))")
+CI_POLL = re.compile(r"\bgh\s+(?:--\s+)?(?:run\s+(?:list|view)|pr\s+checks)\b")
 NPM_PIN = re.compile(r"^npm:(?:@[^/@\s]+/)?[^/@\s]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 GIT_PIN = re.compile(
     r"^(?:(?:git:)?(?i:https?|ssh|git)://(?:[^/@\s]+@)?([^/:\s]+)(?::\d+)?/|git:(?:git@([^:\s]+):|([^/:\s]+)/))"
@@ -548,18 +547,14 @@ class Translator:
                     return {"type": "assistant", "message": m | {"usage": self._add_usage(self.model, u)}}
                 return {}
             case "tool_execution_start":
-                args = raw if isinstance(raw := event.get("args"), Mapping) else {}
-                desc = args.get("description") or args.get("explanation")
-                if tool_name(str(event.get("toolName") or "")) != "Bash" or (isinstance(desc, str) and desc.strip()):
-                    return {}
-                cmd = c if isinstance(c := args.get("command"), str) else ""
-                watch = bool(CI_WATCH.search(cmd) or (CI_POLL.search(cmd) and re.search(r"\bsleep\b", cmd)))
-                return {"type": "pi.step", "text": "Waiting for CI" if watch else "Running command"}
+                cmd = a.get("command") if isinstance(a := event.get("args"), Mapping) else None
+                if event.get("toolName") in ("bash", "Bash") and isinstance(cmd, str):
+                    if CI_WATCH.search(cmd) or (CI_POLL.search(cmd) and re.search(r"\bsleep\b", cmd)):
+                        return {"type": "pi.step", "text": "Waiting for CI"}
+                return {}
             case "auto_retry_start":
-                a, m = event.get("attempt"), event.get("maxAttempts")
-                att = a if isinstance(a, int) and not isinstance(a, bool) and a > 0 else None
-                cap = m if isinstance(m, int) and not isinstance(m, bool) and m > 0 else None
-                suffix = f" {att} of {cap}" if att and cap else f" {att}" if att else ""
+                att, cap = (v if type(v := event.get(k)) is int and v > 0 else 0 for k in ("attempt", "maxAttempts"))
+                suffix = f" {att} of {cap}" if att and cap else (f" {att}" if att else "")
                 return {"type": "pi.step", "text": f"Model retry{suffix}"}
             case "auto_retry_end":
                 if not event.get("success") and (err := event.get("finalError")):
