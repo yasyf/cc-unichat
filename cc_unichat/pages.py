@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import importlib.util
@@ -15,7 +16,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
@@ -292,26 +292,52 @@ def installed() -> bool:
     return (got := MODULES / "cc-ui/package.json").is_file() and json.loads(got.read_text())["version"] == pinned
 
 
-async def install() -> None:
-    """Install cc-ui into ccu's state dir, where a package reinstall never reaches, at site/package.json's pin."""
+async def _run_bun(cmd: list[str], *, cwd: Path, stdout: Any = subprocess.DEVNULL) -> None:
+    proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd, stdout=stdout, stderr=subprocess.PIPE)
+    try:
+        _, err = await proc.communicate()
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=err)
+
+
+def _stage_ui() -> Path:
+    MODULES.parent.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix=".install-", dir=MODULES.parent))
+    for name in ("package.json", "bun.lock"):
+        shutil.copy2(SITE / name, root / name)
+    return root
+
+
+def _swap_ui(root: Path) -> None:
     if installed():
         return
-    MODULES.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".install-", dir=MODULES.parent) as stage:
-        root = Path(stage)
-        for name in ("package.json", "bun.lock"):
-            shutil.copy2(SITE / name, root / name)
-        await anyio.run_process(["bun", "install", "--frozen-lockfile"], cwd=root, stdout=subprocess.DEVNULL)
-        if installed():
-            return
-        with contextlib.suppress(FileNotFoundError):
-            MODULES.rename(root / "old")
-        try:
-            (root / "node_modules").rename(MODULES)
-        except OSError:
-            if not installed():
-                raise
-        schema_for.cache_clear()
+    with contextlib.suppress(FileNotFoundError):
+        MODULES.rename(root / "old")
+    try:
+        (root / "node_modules").rename(MODULES)
+    except OSError:
+        if not installed():
+            raise
+    schema_for.cache_clear()
+
+
+async def install() -> None:
+    """Install cc-ui into ccu's state dir, where a package reinstall never reaches, at site/package.json's pin."""
+    if await asyncio.to_thread(installed):
+        return
+    root = await asyncio.to_thread(_stage_ui)
+    try:
+        await _run_bun(["bun", "install", "--frozen-lockfile"], cwd=root, stdout=subprocess.DEVNULL)
+        await asyncio.to_thread(_swap_ui, root)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    await asyncio.to_thread(shutil.rmtree, root, True)
 
 
 @functools.cache
