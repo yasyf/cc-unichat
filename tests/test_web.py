@@ -1043,7 +1043,7 @@ def test_run_asks_distinguishes_working_and_idle_on_shared_lane() -> None:
     base = State().put(
         Lane(id="lane-a", wait=until("run-9"), channel="C1", run="run-9"),
         Ask(id="ask-1", wait=until("run-9"), words="Idle backlog item", source="ask-1", lane="lane-a"),
-        Ask(id="ask-2", wait=until("run-9"), words="Fix webhook retry", source="web/2", lane="lane-a"),
+        Ask(id="ask-2", wait=until("run-9"), words="Fix webhook retry", source="ask-2", lane="lane-a"),
     )
     unassigned = base.put(Run(id="run-9", wait=Wait(deadline=60.0), role="owner", about="lane-a", lane="lane-a", started=5.0))
     u_sums = pages.ask_summaries(unassigned)
@@ -2218,6 +2218,7 @@ def test_render_page_html_redacts_values_once_and_preserves_following_html() -> 
         about="dec-1",
         lane=MAIN,
         title="Signed URLs",
+        at=0.0,
         head={"summary": "Download https://example.com/item?token=topsecret123"},
         blocks=(
             {"kind": "text", "title": "First", "text": "Fetch https://s3.example.com/b/k?a=1&X-Amz-Signature=deadbeef0123456789"},
