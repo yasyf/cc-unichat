@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 import fcntl
-import hashlib
 import json
 import os
 import re
@@ -150,8 +149,6 @@ UPSERT_META = "insert into state values(?,?) on conflict(key) do update set valu
 INBOX_INS = "insert into inbox (kind, subject, data) values (?, ?, ?)"
 INDEX = "insert into search(rowid, drive, data) values(?,?,?)"
 SCALARS = (str, int, float, bool, type(None))
-EMPTY_DIGEST = hashlib.sha256().hexdigest()
-HANDOVER_KEYS = frozenset(("seq", "count", "gen", "inbox", "outbox"))
 LOCK_PATH: Path | None = None
 
 Outbox = list[tuple[str, Effect]]
@@ -2210,29 +2207,6 @@ class WriterLock:
         self.close()
 
 
-def digest(db: sqlite3.Connection, sql: str) -> str:
-    h = hashlib.sha256()
-    for r in db.execute(sql):
-        h.update(json.dumps(r, separators=(",", ":")).encode() + b"\n")
-    return h.hexdigest()
-
-
-def stamp(db: sqlite3.Connection) -> dict[str, Any]:
-    tables = {name for (name,) in db.execute("select name from sqlite_schema where type = 'table'")}
-    q_ev = "select coalesce(max(seq), 0), count(*) from events"
-    seq, count = db.execute(q_ev).fetchone() if "events" in tables else (0, 0)
-    gen = db.execute("select value from state where key = 'handover.gen'").fetchone() if "state" in tables else None
-    q_in = "select id, kind, subject, data, frame from inbox order by id"
-    q_out = "select id, kind, data from outbox order by id"
-    return {
-        "seq": seq,
-        "count": count,
-        "gen": json.loads(gen[0]) if gen else 0,
-        "inbox": digest(db, q_in) if "inbox" in tables else EMPTY_DIGEST,
-        "outbox": digest(db, q_out) if "outbox" in tables else EMPTY_DIGEST,
-    }
-
-
 def open_live_read(live: Path) -> sqlite3.Connection:
     db = sqlite3.connect(f"{live.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=30.0)
     try:
@@ -2241,79 +2215,6 @@ def open_live_read(live: Path) -> sqlite3.Connection:
         db.close()
         raise
     return db
-
-
-def load_handover(db: sqlite3.Connection, copy: Path) -> dict[str, Any]:
-    found = db.execute("select value from state where key = 'handover'").fetchone()
-    try:
-        base = json.loads(found[0]) if found else None
-    except ValueError as e:
-        raise StateError(f"{copy} handover baseline invalid: {e}") from e
-    ints, strs = ("seq", "count", "gen"), ("inbox", "outbox")
-    bad = not isinstance(base, dict) or base.keys() != HANDOVER_KEYS
-    if bad or any(type(base[k]) is not int for k in ints) or any(type(base[k]) is not str for k in strs):
-        raise StateError(f"{copy} has no compatible handover baseline")
-    return base
-
-
-def check_live(dst: sqlite3.Connection, base: Mapping[str, Any], live: Path) -> None:
-    cur = stamp(dst)
-    if cur["seq"] != base["seq"]:
-        raise StateError(
-            f"{live} moved from seq {base['seq']} to {cur['seq']} after the handover; only one copy may write"
-        )
-    if cur != base:
-        changed = ", ".join(k for k in ("gen", "count", "inbox", "outbox") if cur[k] != base[k])
-        raise StateError(f"{live} changed ({changed}) after the handover; only one copy may write")
-
-
-def hand_over(live: Path, copy: Path, *, lock_path: Path | None = None) -> int:
-    with WriterLock("handover", path=lock_path):
-        if not live.exists():
-            raise StateError(f"{live} does not exist")
-        if is_drive_log(live):
-            raise StateError(f"{live} is a multi-drive DriveLog; legacy handover supports single-log stores only")
-        if copy.exists():
-            raise StateError(f"{copy} already exists; a handover writes a fresh copy")
-        with closing(open_live_read(live)) as src:
-            mark = stamp(src)
-            try:
-                with closing(sqlite3.connect(copy, isolation_level=None)) as dst:
-                    src.backup(dst)
-                    dst.executescript(SCHEMA)
-                    dst.execute(UPSERT_META, ("handover", json.dumps(mark)))
-            except BaseException:
-                for p in (copy, Path(f"{copy}-wal"), Path(f"{copy}-shm")):
-                    p.unlink(missing_ok=True)
-                raise
-        return mark["seq"]
-
-
-def give_back(copy: Path, live: Path, *, lock_path: Path | None = None) -> int:
-    with WriterLock("give_back", path=lock_path):
-        if not copy.exists() or not live.exists():
-            raise StateError(f"{copy if not copy.exists() else live} does not exist")
-        if is_drive_log(copy) or is_drive_log(live):
-            raise StateError("legacy handover --back supports single-log stores only; use carry_back() for DriveLog")
-        if copy.resolve() == live.resolve():
-            raise StateError(f"{copy} and {live} are the same file")
-        with closing((back := Log(copy)).db) as src:
-            base = load_handover(src, copy)
-            with closing(open_live_read(live)) as check:
-                check_live(check, base, live)
-            back.replay()
-            with closing(sqlite3.connect("", isolation_level=None)) as staged:
-                src.backup(staged)
-                staged.execute("delete from state where key = 'handover'")
-                staged.execute(UPSERT_META, ("handover.gen", json.dumps(base["gen"] + 1)))
-                with closing(sqlite3.connect(live, isolation_level=None, timeout=30.0)) as dst:
-                    check_live(dst, base, live)
-                    staged.backup(dst)
-                    return high_water(dst)
-
-
-def high_water(db: sqlite3.Connection) -> int:
-    return db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
 
 
 def import_mail(

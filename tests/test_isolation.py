@@ -1625,12 +1625,6 @@ async def test_scoped_serve_entry_lock_reads_local_box_budgets_fault_mail_paused
     store.persist(ask_b, sb, sb_custom, {})
     store.db.close()
 
-    # Guard: legacy handover/give_back fail cleanly on multi-drive DriveLog.
-    with pytest.raises(StateError, match="DriveLog"):
-        log.hand_over(db_path, tmp_path / "ho.db")
-    with pytest.raises(StateError, match="DriveLog"):
-        log.give_back(db_path, legacy_path)
-
     # Conflicting global [budget] in HOME / config.toml must NEVER overwrite per-drive budgets in scoped entry!
     (tmp_path / "config.toml").write_text(
         'owner = "U1"\n\n[budget]\ndrive = 999.0\nceilings = { 0 = 999.0, 1 = 999.0, 2 = 999.0 }\n'

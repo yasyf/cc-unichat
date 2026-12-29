@@ -31,7 +31,7 @@ from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
-from .log import DriveLog, Log, StateError, WriterLock, give_back, hand_over
+from .log import DriveLog, Log, StateError, WriterLock
 from .model import Effect
 from .run import WATCHER, remember_secrets, replay_remembering_sent
 from .sim import Scenario, play, scripted
@@ -210,22 +210,6 @@ def daemon(check: bool) -> None:
     click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)
     try:
         asyncio.run(serve())
-    except StateError as error:
-        raise click.ClickException(str(error)) from None
-
-
-@main.command(hidden=True)
-@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.argument("target", type=click.Path(dir_okay=False, path_type=Path))
-@click.option("--back", is_flag=True, help="Return a handed-over copy's work to the log it came from.")
-def handover(source: Path, target: Path, back: bool) -> None:
-    """Copy a log whole into a fresh file for another build, or return it with --back.
-
-    Before takeover, stop any uncooperative old writer and disable its automatic relaunch:
-    only lock-aware builds exclude each other through the shared writer lock.
-    """
-    try:
-        click.echo(f"{target} holds seq {(give_back if back else hand_over)(source, target)}")
     except StateError as error:
         raise click.ClickException(str(error)) from None
 

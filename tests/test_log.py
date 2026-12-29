@@ -119,153 +119,9 @@ def test_a_rebuild_starts_no_side_run_for_a_message_history_already_answered(tmp
     assert not rebuilt.defects
 
 
-def test_a_handed_over_copy_returns_its_work_whole_and_only_one_copy_returns(tmp_path: Path) -> None:
-    live, first, second = tmp_path / "log.db", tmp_path / "first.db", tmp_path / "second.db"
-    doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
-    old = Log(live)
-    state, _ = old.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
-    state, _ = old.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
-    state, _ = old.append(state, 3.0, "task", "ask-1", {"brief": "build"})
-    state, _ = old.append(state, 4.0, "decide", "ask-1", {"doc": doc})
-    state, _ = old.append(state, 5.0, "post.published", "post-4", {"ref": "C1/4.0", "drawn": "d"})
-    old.enqueue("owner.said", "C1/6.0", {"text": "queued", "channel": "C1", "frame": "f1"})
-    old.db.close()
-    cli_run = functools.partial(CliRunner().invoke, cli.main, catch_exceptions=False)
-    assert [cli_run(["handover", str(live), str(copy)]).output for copy in (first, second)] == [
-        f"{first} holds seq 5\n",
-        f"{second} holds seq 5\n",
-    ]
-
-    new = Log(second)
-    answered, _ = new.append(new.replay(), 6.0, "decision.answered", "dec-4", {"answer": "Yes"})
-    new.db.execute("create table later (id text primary key)")
-    new.db.execute("insert into later values ('kept')")
-    held = new.pending(), new.queued(), new.sent()
-    new.db.execute("insert into subjects values ('later-1', 'Later', '{}')")
-    unknown = cli_run(["handover", "--back", str(second), str(live)])
-    assert unknown.output == "Error: saved state cannot load Later (later-1): unknown subject class\n"
-    assert Log(live).replay() == state
-    new.db.execute("delete from subjects where id = 'later-1'")
-    new.db.close()
-    assert cli_run(["handover", "--back", str(second), str(live)]).output == f"{live} holds seq 6\n"
-    refused = cli_run(["handover", "--back", str(first), str(live)])
-    assert (refused.exit_code, refused.output) == (
-        1,
-        f"Error: {live} moved from seq 5 to 6 after the handover; only one copy may write\n",
-    )
-
-    back = Log(live)
-    assert back.replay() == answered and answered["dec-4"].answer == "Yes"
-    assert [e.seq for e in back.events() if e.kind == "decision.answered"] == [6]
-    assert (back.pending(), back.queued(), back.sent()) == held
-    assert ("3.0", "task-3") in [(id, e.data["about"]) for id, e in held[0] if e.kind == "run.start"]
-    assert back.db.execute("select id from later").fetchall() == [("kept",)]
-    assert back.append(answered, 7.0, "owner.said", "C1/7.0", {"text": "next", "channel": "C1"})[0].seq == 7
-
-
-def test_give_back_refuses_stale_inbox_outbox_concurrent_and_repeat_returns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def seed(path: Path) -> State:
-        db = Log(path)
-        state, _ = db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
-        state, _ = db.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
-        state, _ = db.append(state, 3.0, "task", "ask-1", {"brief": "build"})
-        db.enqueue("owner.said", "C1/4.0", {"text": "queued", "channel": "C1", "frame": "f1"})
-        db.db.close()
-        return state
-
-    # 1. Inbox-only change on live refuses return without losing the queued item.
-    live_in, copy_in = tmp_path / "in.db", tmp_path / "in-copy.db"
-    seed(live_in)
-    assert log.hand_over(live_in, copy_in) == 3
-    with closing((live := Log(live_in)).db):
-        live.enqueue("owner.said", "C1/5.0", {"text": "late", "channel": "C1", "frame": "f2"})
-    with pytest.raises(StateError, match="inbox"):
-        log.give_back(copy_in, live_in)
-    with closing((ro := Log(live_in, readonly=True)).db):
-        assert [row[3]["frame"] for row in ro.queued()] == ["f1", "f2"]
-
-    # 2. Outbox-only change on live refuses return without restoring the dropped effect.
-    live_out, copy_out = tmp_path / "out.db", tmp_path / "out-copy.db"
-    seed(live_out)
-    assert log.hand_over(live_out, copy_out) == 3
-    with closing((live := Log(live_out)).db):
-        live.drop("3.0")
-    with pytest.raises(StateError, match="outbox"):
-        log.give_back(copy_out, live_out)
-    with closing((ro := Log(live_out, readonly=True)).db):
-        assert "3.0" not in {id for id, _ in ro.pending()}
-
-    # 3. Concurrent write during return is refused (never merged) while give_back holds the writer lock.
-    live_race, copy_race = tmp_path / "race.db", tmp_path / "race-copy.db"
-    base_state = seed(live_race)
-    assert log.hand_over(live_race, copy_race) == 3
-    with closing((copy := Log(copy_race)).db):
-        copy.append(copy.replay(), 4.0, "owner.said", "C1/copy", {"text": "from copy", "channel": "C1"})
-    real_replay = Log.replay
-
-    def append_during_replay(self: Log, *, rebuild: bool = False) -> State:
-        out = real_replay(self, rebuild=rebuild)
-        if self.path == copy_race:
-            with pytest.raises(StateError, match="log writer lock"):
-                log.WriterLock("probe")
-            with closing((racer := Log(live_race)).db):
-                racer.append(base_state, 4.0, "owner.said", "C1/live", {"text": "from live", "channel": "C1"})
-        return out
-
-    monkeypatch.setattr(Log, "replay", append_during_replay)
-    with pytest.raises(StateError, match="moved from seq 3 to 4"):
-        log.give_back(copy_race, live_race)
-    monkeypatch.undo()
-    with closing((ro := Log(live_race, readonly=True)).db):
-        assert [e.subject for e in ro.events(after=3)] == ["C1/live"]
-    with log.WriterLock("released"):
-        pass
-
-    # 4. No-new-events return survives pre-backup failure/retry, blocks second return, allows chaining, refuses legacy.
-    names = ("gen.db", "g1.db", "g2.db", "g3.db", "g4.db", "legacy.db")
-    live_gen, first, second, third, fourth, legacy = (tmp_path / n for n in names)
-    seed(live_gen)
-    assert (log.hand_over(live_gen, first), log.hand_over(live_gen, second)) == (3, 3)
-    with closing((c1 := Log(first)).db):
-        c1.drop("3.0")
-    with closing((c2 := Log(second)).db):
-        c2.append(c2.replay(), 4.0, "owner.said", "C1/second", {"text": "stale copy", "channel": "C1"})
-
-    def fail_before_backup(self: Log, *, rebuild: bool = False) -> State:
-        with pytest.raises(StateError, match="log writer lock"):
-            log.WriterLock("probe")
-        raise RuntimeError("crash before backup")
-
-    monkeypatch.setattr(Log, "replay", fail_before_backup)
-    with pytest.raises(RuntimeError, match="crash before backup"):
-        log.give_back(first, live_gen)
-    monkeypatch.undo()
-    with closing((ro := Log(live_gen, readonly=True)).db):
-        assert "3.0" in {id for id, _ in ro.pending()}
-
-    assert log.give_back(first, live_gen) == 3
-    with pytest.raises(StateError, match="gen"):
-        log.give_back(second, live_gen)
-    with closing((ro := Log(live_gen, readonly=True)).db):
-        assert [e.seq for e in ro.events()] == [1, 2, 3]
-        assert "3.0" not in {id for id, _ in ro.pending()}
-        assert ro.replay().seq == 3
-
-    assert (log.hand_over(live_gen, third), log.hand_over(live_gen, fourth)) == (3, 3)
-    assert log.give_back(third, live_gen) == 3
-    with pytest.raises(StateError, match="gen"):
-        log.give_back(fourth, live_gen)
-
-    assert log.hand_over(live_gen, legacy) == 3
-    with closing((old_copy := Log(legacy)).db):
-        old_copy.db.execute(log.UPSERT_META, ("handover", "3"))
-    with pytest.raises(StateError, match="baseline"):
-        log.give_back(legacy, live_gen)
-
-
 def test_writer_lock_across_processes_and_release_on_stop() -> None:
+    assert "handover" not in cli.main.commands
+    assert not hasattr(log, "hand_over") and not hasattr(log, "give_back")
     with tempfile.TemporaryDirectory(prefix="ccu-lk-", dir="/tmp") as raw_root:
         root = Path(raw_root)
         fake_home, cfg = root / "home", root / "cfg"
@@ -275,11 +131,9 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             d.mkdir(parents=True)
         for h in (home_old, home_new):
             (h / "config.toml").write_text('owner = "U1"\n')
-        live, copy = root / "legacy-live.db", root / "legacy-copy.db"
-        with closing((db := Log(live)).db):
-            db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
-        with closing((store := DriveLog(home_old / "log.db")).db):
-            store.append("ask-1", State(), 1.0, "lane.configured", "lane-a", {"channel": "C1"})
+        live, copy = home_old / "log.db", home_new / "log.db"
+        with closing((store := log.DriveLog(live)).db):
+            store.append("ask-1", State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
 
         launcher = root / "entry.py"
         launcher.write_text(
@@ -303,11 +157,11 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                         return lambda *_: asyncio.sleep(0)
 
                     cli.DriveLog = tracked_dl
+                    cli.intake.subscriber = tracked_sub
                     cli.EXECUTORS = dict.fromkeys(cli.EXECUTORS, lambda *_: asyncio.sleep(0))
                     cli.changes.REPOS = {}
                     cli.cci.drives = set
                     cli.intake.SOCKET = cli.HOME / "missing.sock"
-                    cli.intake.subscriber = tracked_sub
                     cli.install_ui = lambda *_: asyncio.sleep(0)
                     web.Web.listen = lambda *_, **__: asyncio.sleep(0, result=[])
 
@@ -341,14 +195,22 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                     copy_path = Path(sys.argv[2])
                     try:
                         with log.WriterLock("rebuilt"):
-                            db = log.Log(copy_path)
+                            store = log.DriveLog(copy_path)
                             try:
-                                state = db.replay()
-                                db.append(state, 9.0, "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
+                                state = store.load("ask-1")
+                                store.append("ask-1", state, 9.0, "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
                                 print("READY", flush=True)
                                 sys.stdin.readline()
                             finally:
-                                db.db.close()
+                                store.db.close()
+                    except log.StateError as error:
+                        print(f"Error: {error}", file=sys.stderr, flush=True)
+                        raise SystemExit(1)
+                elif mode == "carry_back":
+                    src_path, dst_path = Path(sys.argv[2]), Path(sys.argv[3])
+                    try:
+                        seq = log.carry_back(src_path, dst_path)
+                        print(f"{dst_path} holds seq {seq}", flush=True)
                     except log.StateError as error:
                         print(f"Error: {error}", file=sys.stderr, flush=True)
                         raise SystemExit(1)
@@ -369,7 +231,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
 
         procs: list[subprocess.Popen[str]] = []
         try:
-            # 1. Old daemon acquires machine-level lock before opening writer/intake and blocks peers across XDG homes.
+            # 1. Running daemon acquires machine-level lock before opening writer/intake and blocks peers across XDG homes.
             m1_log, m1_in = root / "m1.log", root / "m1.in"
             old_proc = subprocess.Popen(
                 [sys.executable, str(launcher), "old", str(m1_log), str(m1_in)],
@@ -384,7 +246,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             wait_ready(old_proc)
             assert m1_log.exists()
 
-            # Competing daemon on a separate XDG_STATE_HOME / copy path is refused before opening Log or intake.
+            # Competing daemon on a separate XDG_STATE_HOME / copy path is refused before opening DriveLog or intake.
             m2_log, m2_in = root / "m2.log", root / "m2.in"
             comp = subprocess.run(
                 [sys.executable, str(launcher), "old", str(m2_log), str(m2_in)],
@@ -396,36 +258,40 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             assert comp.returncode == 1 and "log writer lock" in comp.stderr
             assert not m2_log.exists() and not m2_in.exists()
 
-            # Handover is refused while old daemon holds lock.
-            ho_blocked = subprocess.run(
-                [sys.executable, "-m", "cc_unichat", "handover", str(live), str(copy)],
+            # carry_back is refused while daemon holds writer lock without creating output.
+            cb_blocked_out = root / "ret-blocked.db"
+            cb_blocked = subprocess.run(
+                [sys.executable, str(launcher), "carry_back", str(live), str(cb_blocked_out)],
                 env=sub_env(state_old),
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
-            assert ho_blocked.returncode == 1 and "log writer lock" in (ho_blocked.stderr + ho_blocked.stdout)
-            assert not copy.exists()
+            assert cb_blocked.returncode == 1 and "log writer lock" in cb_blocked.stderr
+            assert not cb_blocked_out.exists()
 
-            # 2. Clean stop releases lock; handover reads old daemon's final committed position under lock.
+            # 2. Clean stop releases lock; carry_back reads final committed position under lock.
             old_proc.stdin.write("stop\n")
             old_proc.stdin.flush()
             old_proc.stdin.close()
             assert old_proc.wait(timeout=15) == 0
-            with closing((ro := Log(live, readonly=True)).db):
-                final_seq = log.high_water(ro.db)
-            assert final_seq >= 1
-            ho_ok = subprocess.run(
-                [sys.executable, "-m", "cc_unichat", "handover", str(live), str(copy)],
+            with closing(log.open_live_read(live)) as ro:
+                final_seq = ro.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
+            assert final_seq >= 2
+            cb_after_stop = root / "ret-after-stop.db"
+            cb_ok = subprocess.run(
+                [sys.executable, str(launcher), "carry_back", str(live), str(cb_after_stop)],
                 env=sub_env(state_old),
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
-            assert ho_ok.returncode == 0, ho_ok.stderr
-            assert ho_ok.stdout == f"{copy} holds seq {final_seq}\n"
+            assert cb_ok.returncode == 0, cb_ok.stderr
+            assert cb_ok.stdout == f"{cb_after_stop} holds seq {final_seq}\n"
 
-            # 3. Rebuilt daemon on separate copy holds the same machine-level lock, even after live DB replacement.
+            # 3. Replacement writer on separate copy holds the same machine-level lock, even after live DB replacement.
+            with closing(log.open_live_read(live)) as src, closing(sqlite3.connect(copy, isolation_level=None)) as dst:
+                src.backup(dst)
             reb_proc = subprocess.Popen(
                 [sys.executable, str(launcher), "rebuilt", str(copy)],
                 env=sub_env(state_new),
@@ -454,28 +320,30 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
             assert old_blocked.returncode == 1 and "log writer lock" in old_blocked.stderr
             assert not m3_log.exists() and not m3_in.exists()
 
-            gb_blocked = subprocess.run(
-                [sys.executable, "-m", "cc_unichat", "handover", "--back", str(copy), str(live)],
+            cb_final_out = root / "ret-final.db"
+            cb_held = subprocess.run(
+                [sys.executable, str(launcher), "carry_back", str(copy), str(cb_final_out)],
                 env=sub_env(state_old),
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
-            assert gb_blocked.returncode == 1 and "log writer lock" in (gb_blocked.stderr + gb_blocked.stdout)
+            assert cb_held.returncode == 1 and "log writer lock" in cb_held.stderr
+            assert not cb_final_out.exists()
 
-            # 4. Hard stop (SIGKILL) releases lock immediately; return completes and transfers rebuilt work.
+            # 4. Hard stop (SIGKILL) releases lock immediately; carry_back completes and transfers rebuilt work.
             reb_proc.kill()
             reb_proc.wait(timeout=15)
-            gb_ok = subprocess.run(
-                [sys.executable, "-m", "cc_unichat", "handover", "--back", str(copy), str(live)],
+            cb_done = subprocess.run(
+                [sys.executable, str(launcher), "carry_back", str(copy), str(cb_final_out)],
                 env=sub_env(state_old),
                 capture_output=True,
                 text=True,
                 timeout=15,
             )
-            assert gb_ok.returncode == 0, gb_ok.stderr
-            assert gb_ok.stdout == f"{live} holds seq {final_seq + 1}\n"
-            with closing((ro := Log(live, readonly=True)).db):
+            assert cb_done.returncode == 0, cb_done.stderr
+            assert cb_done.stdout == f"{cb_final_out} holds seq {final_seq + 1}\n"
+            with closing((ro := Log(cb_final_out, readonly=True)).db):
                 assert [e.subject for e in ro.events(after=final_seq)] == ["C1/rebuilt"]
         finally:
             for proc in procs:
@@ -484,20 +352,13 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                     proc.wait(timeout=5)
 
 
-def test_give_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> None:
-    live, lock = tmp_path / "live.db", tmp_path / "log.lock"
-    first, sibling = tmp_path / "first.db", tmp_path / "sibling.db"
-    second, second_sibling = tmp_path / "second.db", tmp_path / "second-sibling.db"
-    with closing((db := Log(live)).db):
-        state, _ = db.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
-        state, _ = db.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
-        db.append(state, 3.0, "task", "ask-1", {"brief": "build"})
-    assert log.hand_over(live, first, lock_path=lock) == 3
-    assert log.hand_over(live, sibling, lock_path=lock) == 3
-    with closing((c1 := Log(first)).db):
-        st = c1.replay()
-        for idx in (4, 5):
-            st, _ = c1.append(st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
+def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> None:
+    store_path, out, lock = tmp_path / "drives.db", tmp_path / "returned.db", tmp_path / "log.lock"
+    with closing((store := log.DriveLog(store_path)).db):
+        st, _ = store.append("ask-1", State(), 1.0, "owner.said", "C1/1.0", {"text": "seed", "channel": "C1"})
+        st, _ = store.append("ask-1", st, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}, done="1.1")
+        for idx in (3, 4):
+            st, _ = store.append("ask-1", st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
 
     runner = tmp_path / "kill_return.py"
     runner.write_text(
@@ -507,83 +368,51 @@ def test_give_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> N
             from pathlib import Path
             from cc_unichat import log
 
-            mode, copy, live, lock = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
-            live_resolved = live.resolve()
+            store_path, out_path, lock_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
             real_connect = sqlite3.connect
 
             class BoundaryConn(sqlite3.Connection):
                 def backup(self, target, *args, **kw):
-                    if getattr(target, "_is_live", False):
-                        if mode == "during":
-                            def kill_mid(_status, remaining, _total):
-                                if remaining > 0:
-                                    os.kill(os.getpid(), signal.SIGKILL)
+                    if getattr(target, "_is_tmp", False):
+                        def kill_mid(_status, remaining, _total):
+                            if remaining > 0:
+                                os.kill(os.getpid(), signal.SIGKILL)
 
-                            return super().backup(target, pages=1, progress=kill_mid)
-                        super().backup(target, *args, **kw)
-                        os.kill(os.getpid(), signal.SIGKILL)
+                        return super().backup(target, pages=1, progress=kill_mid)
                     return super().backup(target, *args, **kw)
 
             def connect(database, *args, **kw):
                 conn = real_connect(database, *args, factory=BoundaryConn, **kw)
-                if not kw.get("uri") and isinstance(database, str | Path) and database:
-                    if Path(database).resolve() == live_resolved:
-                        conn._is_live = True
+                if not kw.get("uri") and isinstance(database, str | Path) and str(database).endswith(".tmp"):
+                    conn._is_tmp = True
                 return conn
 
             log.sqlite3.connect = connect
-            log.give_back(copy, live, lock_path=lock)
+            log.carry_back(store_path, out_path, lock_path=lock_path)
             """
         )
     )
     sub_env = {k: v for k, v in os.environ.items() if not k.startswith("CCU_")} | {"CCU_LOG_LOCK": str(lock)}
-
-    def run_killed(mode: str, copy_path: Path) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(runner), mode, str(copy_path), str(live), str(lock)],
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stderr)
-
-    # 1. SIGKILL mid-backup leaves live untouched (old seq, gen 0, no handover marker) so retry succeeds.
-    run_killed("during", first)
-    with closing(log.open_live_read(live)) as ro:
-        assert log.stamp(ro)["seq"] == 3 and log.stamp(ro)["gen"] == 0
-        assert ro.execute("select value from state where key = 'handover'").fetchone() is None
+    proc = subprocess.run(
+        [sys.executable, str(runner), str(store_path), str(out), str(lock)],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == -signal.SIGKILL, (proc.returncode, proc.stderr)
+    # 1. SIGKILL mid-backup leaves destination absent and lock released so retry succeeds atomically.
+    assert not out.exists()
     with log.WriterLock("after-during", path=lock):
         pass
-
-    # 2. SIGKILL immediately after backup commits leaves returned work, cleared handover marker, and gen 1 together.
-    run_killed("after", first)
-    with closing(log.open_live_read(live)) as ro:
-        assert log.stamp(ro)["seq"] == 5 and log.stamp(ro)["gen"] == 1
-        assert ro.execute("select value from state where key = 'handover'").fetchone() is None
-    with closing((reopened := Log(live)).db):
-        assert [e.subject for e in reopened.events(after=3)] == ["C1/ret-4", "C1/ret-5"]
-        assert reopened.replay().seq == 5
-    with log.WriterLock("after-commit", path=lock):
-        pass
-    with pytest.raises(StateError, match="moved from seq 3 to 5"):
-        log.give_back(first, live, lock_path=lock)
-    with pytest.raises(StateError, match="moved from seq 3 to 5"):
-        log.give_back(sibling, live, lock_path=lock)
-
-    # 3. Same boundary on a no-new-event return (outbox drop only) atomically advances gen and blocks siblings.
-    assert log.hand_over(live, second, lock_path=lock) == 5
-    assert log.hand_over(live, second_sibling, lock_path=lock) == 5
-    with closing((c2 := Log(second)).db):
-        c2.drop("3.0")
-    run_killed("after", second)
-    with closing(log.open_live_read(live)) as ro:
-        assert log.stamp(ro)["seq"] == 5 and log.stamp(ro)["gen"] == 2
-        assert ro.execute("select value from state where key = 'handover'").fetchone() is None
-    with closing((reopened := Log(live)).db):
-        assert "3.0" not in {id for id, _ in reopened.pending()}
-    with pytest.raises(StateError, match="gen"):
-        log.give_back(second_sibling, live, lock_path=lock)
+    assert log.carry_back(store_path, out, lock_path=lock) == 4
+    assert (out.stat().st_mode & 0o777) == 0o600
+    with closing((reopened := Log(out)).db):
+        assert [e.subject for e in reopened.events(after=2)] == ["C1/ret-3", "C1/ret-4"]
+        assert reopened.replay().seq == 4
+    # 2. Existing destination is never overwritten on repeat return.
+    with pytest.raises(StateError, match="already exists"):
+        log.carry_back(store_path, out, lock_path=lock)
 
 
 def test_a_failed_append_rolls_back_so_the_next_append_takes_its_place(
@@ -2329,15 +2158,20 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
             await asyncio.gather(*list(d.running), return_exceptions=True)
         d.log.db.close()
 
+    def copy_db(src_path: Path, dst_path: Path) -> Path:
+        with closing(log.open_live_read(src_path)) as s, closing(sqlite3.connect(dst_path, isolation_level=None)) as d:
+            s.backup(d)
+        return dst_path
+
     def add_trailing_tells(path: Path) -> None:
         with closing(sqlite3.connect(path, isolation_level=None)) as db:
-            seq0 = log.high_water(db)
+            seq0 = db.execute("select coalesce(max(seq), 0) from events").fetchone()[0]
             for n in (1, 2):
                 payload = json.dumps({"run": coord, "text": f"ping {n}", "operator": True})
                 db.execute("insert into events values(?,?,?,?,?)", (seq0 + n, 150.0 + n, "tell", coord, payload))
 
     # 1. Reopening without import performs no live startup mutation and keeps tell permissions intact.
-    log.hand_over(live, unimp := tmp_path / "unimp.db")
+    unimp = copy_db(live, tmp_path / "unimp.db")
     d_raw = Daemon(Log(unimp), execs, now=lambda: 200.0)
     try:
         assert (d_raw.state[ask_root].mail, d_raw.state[ask_root].operator) == (None, None)
@@ -2353,7 +2187,7 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
         await close_daemon(d_raw)
 
     # 2. Without import, folding two legacy tells produces a false repair that displaces legitimate work.
-    log.hand_over(live, unimp_replay := tmp_path / "unimp-replay.db")
+    unimp_replay = copy_db(live, tmp_path / "unimp-replay.db")
     add_trailing_tells(unimp_replay)
     upkeep_req = {"kind": "task", "subject": ask_meta, "data": {"brief": "legit upkeep", "role": "builder"}}
     d_bad = Daemon(Log(unimp_replay), execs, now=lambda: 200.0)
@@ -2369,7 +2203,7 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
         await close_daemon(d_bad)
 
     # 3. Explicit offline import on a destination copy populates only owning roots and preserves non-null identities.
-    log.hand_over(live, imp := tmp_path / "imp.db")
+    imp = copy_db(live, tmp_path / "imp.db")
     add_trailing_tells(imp)
     roots = {"lane-a": ask_root, "lane-b": ask_custom}
     want_map = {ask_root: (f"ccu-{ask_root}", "operator"), ask_custom: ("ccu-custom", "ops")}
@@ -2419,7 +2253,7 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
     ]
 
     # 5. Ambiguous or invalid mappings are rejected without mutating the copy; live DB stays untouched.
-    log.hand_over(live, bad := tmp_path / "bad.db")
+    bad = copy_db(live, tmp_path / "bad.db")
     for invalid in (
         [("lane-a", ask_root), ("lane-a", ask_newer)],
         {"lane-a": [ask_root, ask_newer]},
@@ -2436,7 +2270,7 @@ async def test_offline_mail_import_routes_to_owning_root_without_spurious_repair
     with pytest.raises(StateError):
         log.import_mail(imp, {"lane-a": ask_newer})
 
-    log.hand_over(live, col := tmp_path / "col.db")
+    col = copy_db(live, tmp_path / "col.db")
     with closing(sqlite3.connect(col, isolation_level=None)) as db:
         raw = json.loads(db.execute("select data from subjects where id = ?", (ask_custom,)).fetchone()[0])
         patched = json.dumps(raw | {"mail": f"ccu-{ask_unmapped}"})

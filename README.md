@@ -73,11 +73,11 @@ At start the daemon logs the layers in use, naming the repo, its clone and its c
 
 ccu reads the repo layer once, at start. After the target repo's `.claude/unichat/` changes, fetch its clone (`git -C <clone> fetch`), then restart the daemon.
 
-## Handover and writer lock
+## Writer lock
 
-`ccu daemon`, `ccu handover <live> <copy>`, and `ccu handover --back <copy> <live>` coordinate through the shared machine-level writer lock (`~/.local/state/cc-unichat/log.lock`, overridable via `CCU_LOG_LOCK`). Returning a copy stages the completed handover stamp (`handover` removed, `handover.gen` incremented) before publishing to the live log in a single atomic backup commit.
+`ccu daemon` and `cc_unichat.log.carry_back` coordinate through the shared machine-level writer lock (`~/.local/state/cc-unichat/log.lock`, overridable via `CCU_LOG_LOCK`). Reverse transfer stages into a fresh sibling file before publishing atomically.
 
-**Precondition before takeover:** stop any uncooperative old writers (pre-lock builds that do not acquire the writer lock) and disable their automatic relaunch before running `handover` or starting a replacement daemon, since only lock-aware builds exclude each other.
+**Precondition before takeover:** stop any uncooperative old writers (pre-lock builds that do not acquire the writer lock) and disable their automatic relaunch before transferring or starting a replacement daemon, since only lock-aware builds exclude each other.
 
 ## Get started
 
