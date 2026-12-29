@@ -206,3 +206,36 @@ jobs:
               sys.exit(1)
           print("\nACCEPTANCE PASSED: 0 misses over 100 ms across all cold and warm samples.")
           PY
+
+  cli-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: "3.14"
+          cache-dependency-glob: uv.lock
+
+      - name: Sync (dev)
+        run: uv sync --extra dev
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Run CLI, isolation, config, and return-preflight tests
+        run: |
+          uv run pytest tests/test_cli.py tests/test_isolation.py tests/test_config.py --durations=20
+          uv run pytest tests/test_log.py -k "preflight or handover"
+
+      - name: Build and smoke-test wheel in a fresh venv
+        run: |
+          uv build
+          rm -rf .wheel-smoke
+          uv venv --seed .wheel-smoke
+          uv pip install --python .wheel-smoke/bin/python dist/*.whl
+          .wheel-smoke/bin/ccu --help
+          .wheel-smoke/bin/ccu return-preflight --help
