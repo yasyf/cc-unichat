@@ -101,13 +101,17 @@ def prepare(
             if errs := hosts.valid_work(role, opts, local=local):
                 return errs[0]
     if kind == "decide":
+        if "replaces" in data:
+            return "full replacement of open cards is refused; use --correct DECISION --field POINTER"
         if isinstance(data := drive.decide_data(state, subject, data), str):
             return data
-        try:
-            doc.Doc.of(raw := data.get("doc"))
-            doc.check_options(raw, reasons=True)
-        except doc.DocError as error:
-            return str(error)
+        if "correct" not in data and "field" not in data:
+            try:
+                if not doc.Doc.of(raw := data.get("doc")).options:
+                    raise doc.DocError("a decision carries one options block: the buttons the owner taps")
+                doc.check_options(raw, reasons=True)
+            except doc.DocError as error:
+                return str(error)
     if kind == "change.reported":
         return data if (why := changes.report_refusal(state, *normalize_change(subject, data))) is None else why
     if kind in ("drive.started", "drive.revised"):
@@ -1025,12 +1029,17 @@ class Daemon:
                     return await rdr.wait_transcript_from_writer(self.drive or None, request.get("subject", ""), parsed[0], parsed[2])
                 return await self._wait_transcript(request.get("subject", ""), parsed[0], parsed[2])
         if self.ready and request["kind"] in ("say", "decide"):
+            if self._is_paused():
+                return {"refused": f"drive {self.drive} is paused"}
             subject, data = request["subject"], request.get("data") or {}
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             if isinstance(prepared := prepare(self.state, request["kind"], found, data, local=local), str):
                 return {"refused": prepared}
-            if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
+            raw = prepared.get("doc")
+            if raw is None and isinstance(cid := prepared.get("correct"), str):
+                raw = doc.patch_field(self.state[cid].doc, prepared["field"], prepared["value"])
+            if isinstance(raw, Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
         if self.ready and request["kind"] == "log":
             return await asyncio.to_thread(

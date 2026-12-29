@@ -57,6 +57,7 @@ class Idle(Subject):
     target: str
     lane: str
     reported: bool = False
+    notified: bool = False
 
     def edges(self) -> set[tuple[str, str]]:
         return {("idle", ""), ("lane_idle", self.lane)}
@@ -500,9 +501,9 @@ def configured(state: State, event: Event) -> Result:
 
 @on("decide")
 def decide(state: State, event: Event) -> Result:
-    dec_id = event.data.get("replaces") or f"dec-{event.seq}"
-    id, title = f"page-{dec_id}", event.data["doc"].get("title", "")
+    dec_id = event.data.get("correct") or event.data.get("replaces") or f"dec-{event.seq}"
     state, effects = core["decide"](state, event)
+    id, title = f"page-{dec_id}", state[dec_id].doc.get("title", "")
     if isinstance(old := state.subjects.get(id), Page):
         return state.put(replace(old, title=title)), effects
     return state.put(Page(id=id, wait=None, about=dec_id, lane=state[dec_id].lane, title=title, at=event.at)), effects
@@ -897,7 +898,8 @@ def ask_activity(state: State, ask: Ask) -> tuple[str, list[str], bool]:
                 active = True
             case Task() if s.wait.deadline is None and s.role != "parent":
                 a_up, q_up, bad, d_up = task_waits(state, s)
-                active, queued_w, work_live = active or a_up, queued_w or q_up, work_live or a_up or q_up
+                active, queued_w = active or a_up, queued_w or q_up
+                work_live |= (a_up or q_up) and s.role != "operator"
                 if bad:
                     failed.append(f"{s.id} ({', '.join(f'{k}: {v}' for k, v in blocked_by(state, s).items())})")
                 else:
@@ -1060,6 +1062,39 @@ def idle_scope(before: State, after: State, actual: Sequence[str]) -> tuple[set[
     return asks, idles
 
 
+def stranded_notices(
+    before: State, after: State, event: Event, by_id: Mapping[str, tuple[Ask, str, list[str], bool]], drops: set[str]
+) -> tuple[list[Idle], list[Effect]]:
+    was, now = before.subjects.get(event.subject), after.subjects.get(event.subject)
+    if not (
+        event.kind == "run.ended"
+        and isinstance(was, Run)
+        and was.open
+        and isinstance(now, Run)
+        and not now.open
+        and now.role == "owner"
+        and now.outcome == "ok"
+    ):
+        return [], []
+    idles, notices = [], []
+    for i, (a, st, failed, _) in by_id.items():
+        if st != "stranded" or i in drops or not isinstance(cur := after.subjects.get(i), Idle):
+            continue
+        if cur.open or not cur.reported or cur.notified or cur.lane != now.lane:
+            continue
+        if now.asks and cur.target not in now.asks:
+            continue
+        drive = reduce.drive_of(after.subjects, a.id)
+        if not (drive and drive.open and drive.mail and drive.operator and not reduce.lane_inactive(after, drive.lane)):
+            continue
+        goal = f", {g}" if (g := context.deliverable_of(a)) else ""
+        why = "; ".join(failed) or "no active, queued, or waited work"
+        text = f"Stranded drive {cur.lane} ({a.id}{goal}): coordinator finished without progress ({why})."
+        idles.append(replace(cur, notified=True))
+        notices.append(reduce.mail(drive, a.id, cur.lane, text))
+    return idles, notices
+
+
 def watch_idle(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was_s, now_s = before.subjects, after.subjects
     if was_s is now_s and event.kind != "daemon.started":
@@ -1093,9 +1128,11 @@ def watch_idle(before: State, after: State, event: Event, effects: list[Effect])
         if st == "stranded"
         and (i in drops or not (isinstance(cur := now_s.get(i), Idle) and (cur.open or cur.reported)))
     ]
+    notified, notices = stranded_notices(before, after, event, by_id, drops)
+    updates += notified
     drops -= {u.id for u in updates}
     after = after.drop(*drops) if drops else after
-    return (after.put(*updates) if updates else after), effects
+    return (after.put(*updates) if updates else after), ([*effects, *notices] if notices else effects)
 
 
 def wake_idle(state: State, event: Event, idle: Idle) -> Result:

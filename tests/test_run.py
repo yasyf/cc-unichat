@@ -2846,9 +2846,10 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     from cc_unichat import cli
 
     runner = CliRunner()
-    assert "--replace DECISION" in runner.invoke(cli.main, ["decide", "--help"]).output
-    bad_cli = runner.invoke(cli.main, ["decide", "ask-1", json.dumps(card_doc), "--replaces", unsent_dec])
-    assert bad_cli.exit_code != 0 and "No such option" in bad_cli.output and "--replaces" in bad_cli.output
+    help_out = runner.invoke(cli.main, ["decide", "--help"]).output
+    assert "--correct DECISION" in help_out and "--field POINTER" in help_out and "--replace" not in help_out
+    bad_cli = runner.invoke(cli.main, ["decide", "ask-1", json.dumps(card_doc), "--replace", unsent_dec])
+    assert bad_cli.exit_code != 0 and "No such option" in bad_cli.output and "--replace" in bad_cli.output
 
 
 def test_a_tell_sent_before_the_coordinator_starts_reaches_its_first_prompt_once(

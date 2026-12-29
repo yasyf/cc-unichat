@@ -419,12 +419,16 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
 
 @main.command()
 @click.argument("ask")
-@click.argument("doc", required=False, type=lambda v: check_doc("decide", v))
+@click.argument("doc", required=False)
 @click.option("--item", metavar="ITEM", help="Passed card-producing drive item whose JSON card to post.")
-@click.option("--replace", "replaces", metavar="DECISION", help="An open decision to correct and redraw in place.")
+@click.option("--correct", metavar="DECISION", help="An open decision to correct one field on in place.")
+@click.option("--field", "pointer", metavar="POINTER", help="JSON Pointer to one existing field (with --correct).")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bool, ledger: str | None) -> None:
+def decide(
+    ask: str, doc: str | None, item: str | None, correct: str | None, pointer: str | None, apart: bool,
+    ledger: str | None,
+) -> None:
     """Put a decision to the owner as DOC: the question as title, a short lede, any table or visual, one options block.
 
     The lede is a story block, {"kind": "story", "happened", "matters"}: a sentence on what changed and one on what
@@ -433,14 +437,27 @@ def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bo
     each option a short label and a line of cost, with detail only when the label needs it. Mark an option "quiet":
     true when its tap needs no follow-up from you, so it redraws the card without waking you. Its page,
     page-<decision>, draws this card with its buttons at the top on the dashboard: tell the story behind the pick under
-    it with `ccu page <lane> DOC --page page-<decision>`.
+    it with `ccu page <lane> DOC --page page-<decision>`. To fix one field on an open card in place without resending
+    it, pass JSON_VALUE with --correct DECISION --field POINTER (e.g. /blocks/1/text).
     """
+    extra = {"ledger": ledger} if ledger is not None else {}
+    if (correct is not None) != (pointer is not None):
+        raise click.UsageError("--correct and --field must be used together")
+    if correct is not None:
+        if doc is None or item is not None or apart:
+            raise click.UsageError("--correct takes JSON_VALUE and --field (not --item or --apart)")
+        try:
+            value = json.loads(doc)
+        except ValueError:
+            raise click.BadParameter("must be valid JSON", param_hint="JSON_VALUE") from None
+        said = rpc("decide", ask, correct=correct, field=pointer, value=value, **extra)
+        click.echo(json.dumps(said | {"decision": correct}, default=sorted))
+        return
     if (doc is None) == (item is None):
         raise click.UsageError("pass DOC, or --item ITEM (not both)")
-    placed = ({"apart": True} if apart else {}) | ({"ledger": ledger} if ledger is not None else {})
-    placed |= {"replaces": replaces} if replaces is not None else {"opens": True}
-    said = rpc("decide", ask, **({"item": item} if item is not None else {"doc": doc}), **placed)
-    click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
+    body = {"item": item} if item is not None else {"doc": check_doc("decide", doc)}
+    said = rpc("decide", ask, **body, **({"apart": True} if apart else {}), opens=True, **extra)
+    click.echo(json.dumps(said | {"decision": f"dec-{said['seq']}"}, default=sorted))
 
 
 @main.command(context_settings={"allow_interspersed_args": False})
