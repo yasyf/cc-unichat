@@ -37,7 +37,7 @@ jobs:
       - name: Fetch exact OLD return commit
         if: matrix.shard == 'rest'
         run: |
-          OLD_SHA=cf85f5d6440577e7816742e95c5f0cf4c7142f8f
+          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
           git fetch --no-tags --depth=1 origin "$OLD_SHA"
           git cat-file -e "${OLD_SHA}^{commit}"
 
@@ -72,7 +72,7 @@ jobs:
         if: matrix.shard == 'rest'
         timeout-minutes: 5
         run: |
-          OLD_SHA=cf85f5d6440577e7816742e95c5f0cf4c7142f8f
+          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
           REPORT="${{ runner.temp }}/old-proof.xml"
           uv run python -c "from cc_unichat import log; assert log.OLD_RETURN_SHA == '$OLD_SHA', log.OLD_RETURN_SHA"
           uv run pytest -s -vv --junitxml="$REPORT" tests/test_log.py -k "test_carry_back_"
@@ -134,7 +134,7 @@ jobs:
       - name: Fetch exact OLD return commit
         if: matrix.shard == 'rest'
         run: |
-          OLD_SHA=cf85f5d6440577e7816742e95c5f0cf4c7142f8f
+          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
           git fetch --no-tags --depth=1 origin "$OLD_SHA"
           git cat-file -e "${OLD_SHA}^{commit}"
 
@@ -155,7 +155,7 @@ jobs:
         if: matrix.shard == 'rest'
         timeout-minutes: 5
         run: |
-          OLD_SHA=cf85f5d6440577e7816742e95c5f0cf4c7142f8f
+          OLD_SHA=04ee5bd6342dedb1e74465ddd931fd7926bc3655
           REPORT="${{ runner.temp }}/old-proof.xml"
           uv run python -c "from cc_unichat import log; assert log.OLD_RETURN_SHA == '$OLD_SHA', log.OLD_RETURN_SHA"
           uv run pytest -s -vv --basetemp=/tmp/ccu --junitxml="$REPORT" tests/test_log.py -k "test_carry_back_"

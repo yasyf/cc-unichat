@@ -30,7 +30,7 @@ _LAZY_ATTRS: dict[str, tuple[str, ...]] = {
     "doc": ("Doc", "check_options"),
     "effects": ("EXECUTORS",),
     "judge": ("judge",),
-    "log": ("DriveLog", "StateError", "WriterLock", "carry_back_preflight"),
+    "log": ("DriveLog", "StateError", "WriterLock", "carry_back_preflight", "json_mail_source"),
     "model": ("Effect",),
     "run": ("WATCHER", "remember_secrets", "replay_remembering_sent"),
     "sim": ("Scenario", "play", "preview_executors", "scoped_store"),
@@ -311,14 +311,25 @@ def daemon(check: bool) -> None:
 @click.option("--handoff", type=click.Path(dir_okay=False, path_type=Path), default=None)
 @click.option("--config", "config_path", type=click.Path(dir_okay=False, path_type=Path), default=None)
 @click.option("--home", type=click.Path(file_okay=False, path_type=Path), default=None)
+@click.option("--mail-source", type=click.Path(dir_okay=False, path_type=Path), default=None)
+@click.option("--report", "report_path", type=click.Path(dir_okay=False, path_type=Path), default=None)
 @click.option("--json", "as_json", is_flag=True)
 def return_preflight(
-    source: Path, handoff: Path | None, config_path: Path | None, home: Path | None, as_json: bool
+    source: Path,
+    handoff: Path | None,
+    config_path: Path | None,
+    home: Path | None,
+    mail_source: Path | None,
+    report_path: Path | None,
+    as_json: bool,
 ) -> None:
     """Read-only preflight before stopping the daemon or returning a DriveLog to OLD_RETURN_SHA."""
     try:
-        rep = _lazy("carry_back_preflight")(source, handoff=handoff, config_path=config_path, home=home)
-    except _lazy("StateError") as error:
+        reader = _lazy("json_mail_source")(mail_source) if mail_source is not None else None
+        rep = _lazy("carry_back_preflight")(
+            source, handoff=handoff, config_path=config_path, home=home, mail_source=reader, report_path=report_path
+        )
+    except (OSError, ValueError, _lazy("StateError")) as error:
         raise click.ClickException(str(error)) from None
     click.echo(json.dumps(rep.to_dict(), indent=2, sort_keys=True) if as_json else rep.format(), nl=as_json)
     if not rep.ok:

@@ -23,7 +23,7 @@ from .log import DriveLog, DriveSlice, Log, Row
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT, PUT_WAIT, START_PREP, COORD_RUNS = 60.0, 25.0, 2, 50
+SLEPT, PUT_WAIT, START_PREP, COORD_RUNS = 60.0, 25.0, {"checkout": 2, "claim": 8}, 50
 STARTING = "daemon is starting up; try again shortly"
 DRIVE_OPS = frozenset({"operator.bound", "drive.paused", "drive.resumed"})
 TOOLS = frozenset(
@@ -690,7 +690,7 @@ class Daemon:
                 await self.slots.acquire(self.drive, effect.data["run"], self.state, effect.data)
                 slotted = True
             key = start_prep(self.state, effect.data) if effect.kind == "run.start" else None
-            async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP)) if key else nullcontext():
+            async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP[key])) if key else nullcontext():
                 outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:

@@ -139,7 +139,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
         launcher.write_text(
             textwrap.dedent(
                 """
-                import asyncio, contextlib, sys
+                import asyncio, contextlib, sys, time
                 from pathlib import Path
                 from cc_unichat import cli, log, web
 
@@ -198,7 +198,7 @@ def test_writer_lock_across_processes_and_release_on_stop() -> None:
                             store = log.DriveLog(copy_path)
                             try:
                                 state = store.load("ask-1")
-                                store.append("ask-1", state, 9.0, "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
+                                store.append("ask-1", state, time.time(), "owner.said", "C1/rebuilt", {"text": "rebuilt", "channel": "C1"})
                                 store.db.execute("delete from outbox where kind not in ('subscribe', 'cci.follow', 'hear', 'cci.reads')")
                                 print("READY", flush=True)
                                 sys.stdin.readline()
@@ -364,8 +364,11 @@ def test_carry_back_interrupted_at_backup_boundary_is_atomic(tmp_path: Path) -> 
         base_seq = st.seq
         for idx in (3, 4):
             st, _ = store.append("ask-1", st, float(idx), "owner.said", f"C1/ret-{idx}", {"text": "x" * 40000, "channel": "C1"})
-        for r in list(st.live(Run)):
-            st, _ = store.append("ask-1", st, 4.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
+            aid = f"ask-{st.seq}"
+            st, _ = store.append("ask-1", st, float(idx) + 0.1, "judge.answered", aid, {"question": "route", "lane": "lane-a"})
+            while live_r := list(st.live(Run)):
+                for r in live_r:
+                    st, _ = store.append("ask-1", st, float(idx) + 0.5, "run.ended", r.id, {"outcome": "ok", "dollars": 0.0, "result": "", "consumed": list(r.inbox)})
         store.db.execute("delete from outbox")
         final_seq = st.seq
 
@@ -3065,7 +3068,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     ]
     tasks = [
         Task(id="task-10.w", wait=None, ask="ask-10", lane="lane-a", brief="work a", needs={"node": "work"}),
-        Task(id="task-20.w", wait=OWNER, ask="ask-20", lane="lane-b", brief="paused work b", needs={"node": "work"}),
+        Task(id="task-20.w", wait=None, ask="ask-20", lane="lane-b", brief="paused work b", needs={"node": "work"}),
     ]
     runs = [
         Run(id="run-a1", wait=None, role="builder", about="task-10.w", lane="lane-a", dollars=80.0, finished=at),
@@ -3081,7 +3084,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         Ruling(id="ruling-2", wait=None, scope="lane-closed", words="old rule", source="Cx/1", at=at),
         Change(id="org/repo#1", wait=OWNER, ask="ask-10", lane="lane-a", repo="org/repo", number=1, head="abc123", active=at, heard=frozenset({"guid-0"})),
         Decision(id="dec-10", wait=OWNER, ask="ask-10", lane="lane-a", doc={"title": "Pick", "blocks": [{"kind": "text", "text": "choose"}]}),
-        Defect(id="defect-5.0", wait=None, signatures=("effect.failed:publish",), tasked=2, ask="mail-5.defect-5.0"),
+        Defect(id="defect-5.0", wait=None, signatures=("effect.failed:publish",), tasked=2, ask=None),
         Transport(id="transport", wait=None, attempt=2, up=at),
         Follower(id="cci:ccu", wait=None, attempt=3, up=at, cursor=4),
         Follower(id="cci:context", wait=None, attempt=2, up=at, cursor=0),
@@ -3150,14 +3153,17 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     store.db.execute("pragma wal_checkpoint(truncate)")
 
     # External stop alone leaves open runs, open Undo, non-listener outbox, paused ask-20, and skewed cci:ccu ->
-    # carry_back lists ALL blockers together before any mutation.
+    # carry_back blocks on hard stops (active runs) and preflight itemizes paused/manual handoff items.
     dest, lock = tmp_path / "returned.db", tmp_path / "log.lock"
     before_bytes = store_path.read_bytes()
+    pre_nonquiet = log.carry_back_preflight(store_path)
     with pytest.raises(StateError) as nonquiet:
         log.carry_back(store_path, dest, lock_path=lock)
-    msg = str(nonquiet.value)
-    assert "active run(s)" in msg and "pending post/undo" in msg and "pending outbox" in msg
-    assert f"ask-20" in msg and "Lane.paused" in msg and "durable manual handoff list" in msg
+    msg, man = str(nonquiet.value), "\n".join(pre_nonquiet.manual)
+    assert "active run(s)" in msg
+    assert "ask-20" in man and "Lane.paused" in man
+    assert "pending post/undo" in man and "pending outbox" in man and "carry unread shared mail by hand" in man
+    assert any(h["id"] == "hold:box" for h in pre_nonquiet.holds)
     assert not dest.exists() and store_path.read_bytes() == before_bytes
 
     # Manual clearing after external stops: end open runs, clear Undo, drain non-listener outbox, unpause ask-20,
@@ -3179,6 +3185,46 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     ev7_file.write_text("paused drive urgent note\n")
     indep_file = tmp_path / "indep-drain.txt"
     indep_file.write_text("cci head verified drained\n")
+    round_trip_cfg = tmp_path / "old-config.toml"
+    round_trip_cfg.write_text(
+        textwrap.dedent("""\
+            owner = "U1"
+            [budget]
+            meta = 0.25
+            meta_base = 65.0
+            zone = "America/Los_Angeles"
+            drive = 230.0
+            [budget.ceilings]
+            0 = 410.0
+            1 = 290.0
+            2 = 170.0
+            ask-10 = 420.0
+            ask-20 = 275.0
+        """)
+    )
+    round_trip_snaps = {
+        "ccu": {
+            "drive": "ccu", "since": 4, "high_water": 10,
+            "records": [
+                {"seq": 5, "to": ["lane-a@ccu"], "text": "seen a"},
+                {"seq": 6, "id": "rec-6", "to": ["lane-a@ccu"], "text": "ping a"},
+                {"seq": 7, "to": ["lane-b@ccu"], "refs": {"path": str(ev7_file)}},
+                {"seq": 8, "id": "rec-8", "to": ["lane-a@ccu", "lane-b@ccu"], "text": "both"},
+                {"seq": 9, "to": ["lane-new@ccu"], "text": "for new"},
+                {"seq": 10, "id": "rec-10", "to": ["lane-a@ccu"], "text": "done a"},
+            ],
+        },
+        "ccu-ask-10": {"drive": "ccu-ask-10", "since": 55, "high_water": 55, "records": []},
+        "ccu-ask-20": {
+            "drive": "ccu-ask-20", "since": 0, "high_water": 2,
+            "records": [
+                {"seq": 1, "to": ["other@ccu-ask-20"], "text": "ignored"},
+                {"seq": 2, "to": ["lane-b@ccu-ask-20"], "text": "unread indep beta"},
+            ],
+        },
+        f"ccu-{new_ask_id}": {"drive": f"ccu-{new_ask_id}", "since": 88, "high_water": 88, "records": []},
+    }
+    mail_src = lambda drive, _since: round_trip_snaps[drive]
     handoff_path = tmp_path / "manual-handoff.json"
     shared_only_doc = {
         "mailbox": "cci:ccu",
@@ -3186,7 +3232,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
         "cursors": {"ask-10": 10, "ask-20": 4, "ask-40": 10, "lane-new": 7},
         "since": 4,
         "through": 10,
-        "covered_seqs": [6, 7, 8, 9, 10],
+        "covered_seqs": [5, 6, 7, 8, 9, 10],
         "entries": [
             {"seq": 7, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "refs": {"path": str(ev7_file)}},
             {"seq": 8, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-a@ccu", "lane-b@ccu"], "text": "both"},
@@ -3196,24 +3242,22 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     handoff_path.write_text(json.dumps(shared_only_doc, indent=2) + "\n")
     os.chmod(handoff_path, 0o600)
 
-    # Without handoff, quiet store with skewed cci:ccu cursors AND independent mailboxes refuses without mutation.
-    with pytest.raises(StateError, match="durable manual handoff list"):
-        log.carry_back(store_path, dest, lock_path=lock)
-    assert not dest.exists()
-    # With shared cci:ccu handoff ONLY (missing independent cci:ccu-* evidence), carry_back refuses without mutation.
-    with pytest.raises(StateError, match="missing independent mailbox evidence"):
-        log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
-    assert not dest.exists()
+    # Without handoff or with shared-only handoff, preflight reports manual handoff items and unrepresentable mailboxes without hard-blocking.
+    pre_no_ho = log.carry_back_preflight(store_path, config_path=round_trip_cfg, mail_source=mail_src)
+    assert pre_no_ho.ok and any("carry unread shared mail by hand" in m for m in pre_no_ho.manual)
+    pre_shared_only = log.carry_back_preflight(store_path, handoff=handoff_path, config_path=round_trip_cfg, mail_source=mail_src)
+    assert pre_shared_only.ok and any("missing independent mailbox evidence" in m for m in pre_shared_only.manual)
+    assert any("independent mailbox followers dropped on OLD" in u for u in pre_shared_only.unrepresentable)
 
     handoff_doc = shared_only_doc | {
         "independent": {
             "cci:ccu-ask-10": {
                 "mailbox": "cci:ccu-ask-10", "drive": "ask-10", "cursor": 55, "since": 55, "through": 55,
-                "drained": True, "covered_seqs": [], "entries": [], "text": "cci head=55; drained",
+                "drained": True, "covered_seqs": [], "entries": [],
             },
             "cci:ccu-ask-20": {
                 "mailbox": "cci:ccu-ask-20", "drive": "ask-20", "cursor": 0, "since": 0, "through": 2,
-                "drained": False, "covered_seqs": [2],
+                "drained": False, "covered_seqs": [1, 2],
                 "entries": [{"seq": 2, "drive": "ask-20", "target": "lane-b", "mailbox": "cci:ccu-ask-20", "to": ["lane-b@ccu-ask-20"], "text": "unread indep beta"}],
             },
             f"cci:ccu-{new_ask_id}": {
@@ -3225,11 +3269,15 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     handoff_path.write_text(json.dumps(handoff_doc, indent=2) + "\n")
     os.chmod(handoff_path, 0o600)
 
-    # Rerun with verified manual handoff succeeds, writes fresh 0o600 dest, and durably fences source against any writer.
+    # Rerun with verified manual handoff, authoritative mail source, and explicit OLD config succeeds and writes durable private handoff.
     expected_sent = store.sent("ask-10") | store.sent("lane-new")
     assert set(expected_sent) == {"lane-a", "lane-new"}
-    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
+    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path, config_path=round_trip_cfg, mail_source=mail_src)
     assert dest.is_file() and (dest.stat().st_mode & 0o777) == 0o600
+    durable_ho = dest.with_name(f"{dest.name}.handoff.json")
+    assert durable_ho.is_file() and (durable_ho.stat().st_mode & 0o777) == 0o600
+    durable_data = json.loads(durable_ho.read_text())
+    assert durable_data["source_stamp"] and any(h["id"] == "hold:box" for h in durable_data["holds"])
 
     # Durable source fence blocks: new DriveLog(rw), already-open DriveLog writes & fill(), raw sqlite3 writes,
     # and repeat carry_back — while DriveLog(readonly=True) still reads cleanly!
@@ -3245,7 +3293,7 @@ async def test_carry_back_quiet_round_trip_manual_handoff_fence_and_old_reader(
     with closing((ro_src := log.DriveLog(store_path, readonly=True)).db):
         assert ro_src.fenced() and ro_src.load("ask-10")["cci:ccu"].cursor == 10
     with pytest.raises(StateError, match="already fenced"):
-        log.carry_back(store_path, tmp_path / "second.db", lock_path=lock, handoff=handoff_path)
+        log.carry_back(store_path, tmp_path / "second.db", lock_path=lock, handoff=handoff_path, config_path=round_trip_cfg, mail_source=mail_src)
     assert not (tmp_path / "second.db").exists()
     store.db.close()
 
@@ -3384,9 +3432,13 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
         st.db.close()
         return p
 
+    base_cfg = tmp_path / "base-config.toml"
+    base_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.25\nzone = "UTC"\ndrive = 150.0\n[budget.ceilings]\n0 = 400.0\n1 = 200.0\n2 = 100.0\n')
+
     def refuse(src: Path, pattern: str, **kw: Any) -> str:
         dest = tmp_path / f"out-{len(list(tmp_path.glob('out-*')))}.db"
         before = src.read_bytes() if src.is_file() else b""
+        kw.setdefault("config_path", base_cfg)
         with pytest.raises(StateError, match=pattern) as exc:
             log.carry_back(src, dest, lock_path=kw.pop("lock_path", tmp_path / "lock"), **kw)
         assert not dest.exists()
@@ -3394,10 +3446,7 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
             assert src.read_bytes() == before
         return str(exc.value)
 
-    # Single call collects ALL non-quiet blockers together before any mutation:
-    # open run, dangling lane.run, Release, context.Pending, open Defect + repair Ask, open Post + Undo,
-    # pending webhook delivery, unsent unclaimed, queued inbox, pending non-listener outbox, paused drive,
-    # skewed cci:ccu without handoff, and conflicting Budget.drive (NO automatic budget fixes).
+    # Single call collects ALL hard blockers together before any mutation, while preflight itemizes all manual handoff items.
     p_all = make_store("all-blockers", cursors=(10, 4), paused_b=True)
     st_all = log.DriveLog(p_all)
     s1 = st_all.load("ask-1").put(
@@ -3418,25 +3467,30 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
     st_all.db.execute("insert into outbox values('ask-1', '5.0', 'deliver_answer', '{}')")
     st_all.db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'owner.said', 'C/1', '{}')")
     st_all.db.close()
+    pre_all = log.carry_back_preflight(p_all, config_path=base_cfg)
     all_msg = refuse(p_all, "clear .* blocker")
     for expected in (
+        r"active run\(s\).*ask-1:run-live",
+        r"box release\(s\) in flight.*release-run-0",
+    ):
+        assert re.search(expected, all_msg), f"missing hard blocker {expected!r} in:\n{all_msg}"
+    man_all = "\n".join(pre_all.manual)
+    for expected in (
+        r"closed run pointer\(s\).*run-dangling",
+        r"paused drive\(s\).*ask-2",
         r"pending webhook deliveries",
         r"unsent unclaimed frames",
-        r"active run\(s\).*ask-1:run-live",
-        r"active lane/ask run reference\(s\).*run-dangling",
-        r"repair\(s\) in flight.*release-run-0",
         r"ctx-op-1",
         r"defect-1\.0",
         r"ask-rep",
-        r"pending post/undo.*post-1",
+        r"pending post/undo.*parked without deadline.*post-1",
         r"undo-1",
         r"pending outbox action\(s\).*deliver_answer",
         r"queued inbox row\(s\).*owner\.said",
-        r"paused drive\(s\).*ask-2",
-        r"durable manual handoff list",
-        r"budget has conflicting drive across drives",
+        r"carry unread shared mail by hand",
+        r"budget differs on drive across drives.*ask-1=150\.0.*ask-2=999\.0.*kept ask-1",
     ):
-        assert re.search(expected, all_msg), f"missing blocker {expected!r} in:\n{all_msg}"
+        assert re.search(expected, man_all), f"missing manual handoff item {expected!r} in:\n{man_all}"
 
     # Writer lock exclusion, path guards, non-DriveLog, and crash-safe fence failure (no dest or .tmp left behind).
     base = make_store("base")
@@ -3466,11 +3520,17 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
     assert not fence_dest.exists() and not list(tmp_path.glob(".no-publish.db.*.tmp"))
     ro_mem.db.close()
 
-    # Structural, archive, and budget conflicts.
+    # Hard structural & receipt conflicts still block; archive/state/budget differences report in manual and stay READY.
+    def report_manual(src: Path, pattern: str, **kw: Any) -> log.ReturnPreflight:
+        kw.setdefault("config_path", base_cfg)
+        rep = log.carry_back_preflight(src, **kw)
+        assert rep.ok and re.search(pattern, "\n".join(rep.manual)), f"expected manual {pattern!r}, got blockers={rep.blockers} manual={rep.manual}"
+        return rep
+
     p_arch_out = make_store("arch-out")
     with closing(log.DriveLog(p_arch_out).db) as db:
         db.execute("insert into outbox values('archive', '5.0', 'subscribe', '{}')")
-    refuse(p_arch_out, "pending outbox action.*archive:5.0")
+    report_manual(p_arch_out, "pending outbox action.*archive:5.0")
 
     p_split = make_store("split-lane")
     with closing(log.DriveLog(p_split).db) as db:
@@ -3481,12 +3541,13 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
     p_carried = make_store("split-carried")
     with closing(log.DriveLog(p_carried).db) as db:
         db.execute("insert into carried values('archive', 'lane-b', 'split across ask-1 ask-2', '{}')")
-    refuse(p_carried, "unsupported carried provenance")
+    report_manual(p_carried, "unsupported carried provenance")
 
     p_state = make_store("bad-state")
     with closing(log.DriveLog(p_state).db) as db:
         db.execute("insert into state values('ask-1', 'mystery', '1')")
-    refuse(p_state, "unsupported state keys")
+    rep_state = report_manual(p_state, "unsupported state keys")
+    assert any("unsupported state keys" in u for u in rep_state.unrepresentable)
 
     p_steer = make_store("dup-steer")
     with closing(log.DriveLog(p_steer).db) as db:
@@ -3499,16 +3560,17 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
     st_r = log.DriveLog(p_rank)
     st_r.persist("ask-2", st_r.load("ask-2"), st_r.load("ask-2").put(replace(st_r.load("ask-2")[BUDGET], ceilings={"0": 999.0, "1": 200.0, "2": 100.0})), {})
     st_r.db.close()
-    refuse(p_rank, "conflicting rank ceilings")
+    report_manual(p_rank, r"conflicting rank ceilings.*ask-1=.*ask-2=.*kept ask-1")
 
     p_meta = make_store("meta-leak")
     st_m = log.DriveLog(p_meta)
     st_m.persist("ask-2", st_m.load("ask-2"), st_m.load("ask-2").put(replace(st_m.load("ask-2")[BUDGET], meta=0.1)), {})
     st_m.db.close()
-    refuse(p_meta, "non-zero meta authority outside")
+    report_manual(p_meta, "non-zero meta authority outside")
 
-    # Manual handoff refusals: missing file, incomplete coverage, missing targeted known_full, payload mismatch,
-    # missing/empty file-backed evidence, independent mailbox mixing, duplicate (seq, drive), paused furthest cursor.
+    # Manual handoff diagnostics: missing file, incomplete coverage, missing targeted known_full, payload mismatch,
+    # missing/empty file-backed evidence, independent mailbox mixing, duplicate (seq, drive) are all itemized in manual;
+    # paused furthest cursor still hard-blocks because OLD lacks pause guards.
     p_skew = make_store("skew", cursors=(10, 4))
     with closing(log.DriveLog(p_skew).db) as db:
         db.execute("insert into events values(5, 'ask-1', 1.0, 'cci.record', 'cci:ccu', ?)", (json.dumps({"seq": 7, "to": ["lane-b@ccu"], "text": "real body"}),))
@@ -3519,31 +3581,51 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
         hp.write_text(json.dumps(doc))
         return hp
 
+    skew_src = lambda drive, _since: {
+        "drive": "ccu", "since": 4, "high_water": 10,
+        "records": [
+            {"seq": 5, "to": [f"{META}@ccu"], "text": "m5"},
+            {"seq": 6, "to": [f"{META}@ccu"], "text": "m6"},
+            {"seq": 7, "to": ["lane-b@ccu"], "text": "real body"},
+            {"seq": 8, "to": [f"{META}@ccu"], "text": "m8"},
+            {"seq": 9, "to": [f"{META}@ccu"], "text": "m9"},
+            {"seq": 10, "to": [f"{META}@ccu"], "text": "m10"},
+        ],
+    }
     base_ho = {
         "mailbox": "cci:ccu",
         "cursor": 10,
         "cursors": {"ask-1": 10, "ask-2": 4},
         "since": 4,
         "through": 10,
-        "covered_seqs": [7, 10],
+        "covered_seqs": [5, 6, 7, 8, 9, 10],
         "entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "text": "real body"}],
     }
-    refuse(p_skew, "missing cci:ccu handoff list", handoff=tmp_path / "nope.json")
-    refuse(p_skew, "missing seqs \\[7\\]", handoff=write_ho("ho-miss", base_ho | {"covered_seqs": [10], "entries": []}))
-    refuse(p_skew, "missing unread targeted record \\(7, ask-2\\)", handoff=write_ho("ho-notarget", base_ho | {"entries": []}))
-    refuse(p_skew, "payload mismatch", handoff=write_ho("ho-mismatch", base_ho | {"entries": [base_ho["entries"][0] | {"text": "wrong"}]}))
-    refuse(p_skew, "missing retrievable record evidence", handoff=write_ho("ho-noev", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "text": "  "}]}))
-    refuse(p_skew, "missing retrievable record evidence file", handoff=write_ho("ho-nofile", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "refs": {"path": str(tmp_path / "gone.txt")}}]}))
+    report_manual(p_skew, "missing cci:ccu handoff list", handoff=tmp_path / "nope.json", mail_source=skew_src)
+    report_manual(p_skew, "missing seqs \\[7\\]", handoff=write_ho("ho-miss", base_ho | {"covered_seqs": [5, 6, 8, 9, 10], "entries": []}), mail_source=skew_src)
+    report_manual(p_skew, "missing unread targeted record \\(7, ask-2\\)", handoff=write_ho("ho-notarget", base_ho | {"entries": []}), mail_source=skew_src)
+    report_manual(p_skew, "payload mismatch", handoff=write_ho("ho-mismatch", base_ho | {"entries": [base_ho["entries"][0] | {"text": "wrong"}]}), mail_source=skew_src)
+    report_manual(p_skew, "missing retrievable record evidence", handoff=write_ho("ho-noev", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "text": "  "}]}), mail_source=skew_src)
+    report_manual(p_skew, "missing retrievable record evidence file", handoff=write_ho("ho-nofile", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "refs": {"path": str(tmp_path / "gone.txt")}}]}), mail_source=skew_src)
     empty_f = tmp_path / "empty.txt"
     empty_f.write_text("  \n")
-    refuse(p_skew, "empty record evidence file", handoff=write_ho("ho-emptyfile", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "refs": {"path": str(empty_f)}}]}))
-    refuse(p_skew, "independent mailbox", handoff=write_ho("ho-indep", base_ho | {"entries": [base_ho["entries"][0] | {"mailbox": "cci:ccu-ask-2"}]}))
-    refuse(p_skew, "does not target lane-b on cci:ccu", handoff=write_ho("ho-indep-to", base_ho | {"entries": [base_ho["entries"][0] | {"to": ["lane-b@ccu-ask-2"]}]}))
-    refuse(p_skew, "duplicate handoff entry", handoff=write_ho("ho-dup", base_ho | {"entries": [base_ho["entries"][0], dict(base_ho["entries"][0])]}))
+    report_manual(p_skew, "empty record evidence file", handoff=write_ho("ho-emptyfile", base_ho | {"entries": [{"seq": 7, "drive": "ask-2", "lane": "lane-b", "refs": {"path": str(empty_f)}}]}), mail_source=skew_src)
+    report_manual(p_skew, "independent mailbox", handoff=write_ho("ho-indep", base_ho | {"entries": [base_ho["entries"][0] | {"mailbox": "cci:ccu-ask-2"}]}), mail_source=skew_src)
+    report_manual(p_skew, "does not target lane-b on cci:ccu", handoff=write_ho("ho-indep-to", base_ho | {"entries": [base_ho["entries"][0] | {"to": ["lane-b@ccu-ask-2"]}]}), mail_source=skew_src)
+    report_manual(p_skew, "duplicate handoff entry", handoff=write_ho("ho-dup", base_ho | {"entries": [base_ho["entries"][0], dict(base_ho["entries"][0])]}), mail_source=skew_src)
 
     # Paused drive holding the FURTHEST cci:ccu cursor (12 > 8): handoff requires max cursor 12,
     # and carry_back still refuses while ask-2 is paused.
     p_pf = make_store("paused-furthest", cursors=(8, 12), paused_b=True)
+    pf_src = lambda drive, _since: {
+        "drive": "ccu", "since": 8, "high_water": 12,
+        "records": [
+            {"seq": 9, "to": ["lane-b@ccu"], "text": "b9"},
+            {"seq": 10, "to": ["lane-b@ccu"], "text": "b10"},
+            {"seq": 11, "to": [f"{META}@ccu"], "text": "for meta"},
+            {"seq": 12, "to": ["lane-b@ccu"], "text": "b12"},
+        ],
+    }
     ho_pf = write_ho(
         "ho-pf",
         {
@@ -3552,14 +3634,14 @@ def test_carry_back_refuses_nonquiet_blockers_conflicts_handoff_and_fence_failur
             "cursors": {"ask-1": 8, "ask-2": 12},
             "since": 8,
             "through": 12,
-            "covered_seqs": [11, 12],
+            "covered_seqs": [9, 10, 11, 12],
             "entries": [{"seq": 11, "drive": "ask-1", "lane": META, "mailbox": "cci:ccu", "text": "for meta"}],
         },
     )
-    refuse(p_pf, f"ask-2.*{log.OLD_RETURN_SHA}", handoff=ho_pf)
+    report_manual(p_pf, f"paused drive\\(s\\) ask-2.*{log.OLD_RETURN_SHA[:12]}", handoff=ho_pf, mail_source=pf_src)
 
 
-EXPECTED_OLD_SHA = "cf85f5d6440577e7816742e95c5f0cf4c7142f8f"
+EXPECTED_OLD_SHA = "04ee5bd6342dedb1e74465ddd931fd7926bc3655"
 
 
 def _archive_old_package(dest_dir: Path) -> None:
@@ -3711,7 +3793,7 @@ async def test_carry_back_quiet_return_old_startup_proof(
     handoff_path = tmp_path / "quiet-handoff.json"
     handoff_path.write_text(json.dumps({
         "mailbox": "cci:ccu", "cursor": 10, "cursors": {"ask-10": 10, "ask-20": 4, "ask-40": 10, "lane-new": 7},
-        "since": 4, "through": 10, "covered_seqs": [7, 9, 10],
+        "since": 4, "through": 10, "covered_seqs": [5, 6, 7, 8, 9, 10],
         "entries": [
             {"seq": 7, "drive": "ask-20", "lane": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "text": "beta"},
             {"seq": 9, "drive": "lane-new", "lane": "lane-new", "mailbox": "cci:ccu", "to": ["lane-new@ccu"], "text": "new"},
@@ -3719,23 +3801,73 @@ async def test_carry_back_quiet_return_old_startup_proof(
         "independent": {
             "cci:ccu-ask-10": {
                 "mailbox": "cci:ccu-ask-10", "drive": "ask-10", "cursor": 55, "since": 55, "through": 55,
-                "drained": True, "covered_seqs": [], "entries": [], "text": "head=55 drained",
+                "drained": True, "covered_seqs": [], "entries": [],
             },
             "cci:ccu-ask-20": {
                 "mailbox": "cci:ccu-ask-20", "drive": "ask-20", "cursor": 0, "since": 0, "through": 0,
-                "drained": True, "covered_seqs": [], "entries": [], "text": "head=0 drained",
+                "drained": True, "covered_seqs": [], "entries": [],
             },
             f"cci:ccu-{new_ask_id}": {
                 "mailbox": f"cci:ccu-{new_ask_id}", "drive": "lane-new", "cursor": 88, "since": 88, "through": 88,
-                "drained": True, "covered_seqs": [], "entries": [], "text": "head=88 drained",
+                "drained": True, "covered_seqs": [], "entries": [],
             },
         },
     }) + "\n")
     os.chmod(handoff_path, 0o600)
     store.db.close()
 
+    quiet_snaps = {
+        "ccu": {
+            "drive": "ccu", "since": 4, "high_water": 10,
+            "records": [
+                {"seq": 5, "to": ["lane-a@ccu"], "text": "a5"},
+                {"seq": 6, "to": ["lane-a@ccu"], "text": "a6"},
+                {"seq": 7, "to": ["lane-b@ccu"], "text": "beta"},
+                {"seq": 8, "to": ["lane-a@ccu"], "text": "a8"},
+                {"seq": 9, "to": ["lane-new@ccu"], "text": "new"},
+                {"seq": 10, "to": ["lane-a@ccu"], "text": "a10"},
+            ],
+        },
+        "ccu-ask-10": {"drive": "ccu-ask-10", "since": 55, "high_water": 55, "records": []},
+        "ccu-ask-20": {"drive": "ccu-ask-20", "since": 0, "high_water": 0, "records": []},
+        f"ccu-{new_ask_id}": {"drive": f"ccu-{new_ask_id}", "since": 88, "high_water": 88, "records": []},
+    }
+    quiet_mail_src = lambda drive, _since: quiet_snaps[drive]
+
+    initial_cfg_head = textwrap.dedent("""\
+        owner = "U1"
+
+        [budget]
+        meta = 0.25
+        meta_base = 65.0
+        zone = "America/Los_Angeles"
+        drive = 230.0
+    """)
+    initial_cfg = initial_cfg_head + textwrap.dedent("""\
+
+        [budget.ceilings]
+        0 = 410.0
+        1 = 290.0
+        2 = 170.0
+    """)
+    init_cfg_path = tmp_path / "initial-old.toml"
+    init_cfg_path.write_text(initial_cfg)
+
+    # Preflight prints missing explicit drive ceilings (incl. below-default ask-20=150.0) and a COMPLETE [budget.ceilings] table
+    # (ranks 0/1/2 + drives) that never crashes OLD with KeyError '2', while letting return proceed without editing config.toml.
     dest, lock = tmp_path / "quiet-returned.db", tmp_path / "log.lock"
-    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path)
+    pre_init = log.carry_back_preflight(store_path, handoff=handoff_path, config_path=init_cfg_path, mail_source=quiet_mail_src)
+    assert pre_init.ok and any("ceilings.ask-10" in m for m in pre_init.manual) and any("ceilings.ask-20" in m for m in pre_init.manual)
+    assert tomllib.loads(pre_init.spend_ceilings["review_toml"]) == {
+        "budget": {"ceilings": {"0": 410.0, "1": 290.0, "2": 170.0, "ask-10": 420.0, "ask-20": 150.0}}
+    }
+    assert init_cfg_path.read_text() == initial_cfg
+
+    # Pasting the exact review_toml table into an explicit OLD config passes locked return AND preserves every rank+drive limit on OLD!
+    complete_cfg = initial_cfg_head + "\n" + pre_init.spend_ceilings["review_toml"] + "\n"
+    complete_cfg_path = tmp_path / "complete-old.toml"
+    complete_cfg_path.write_text(complete_cfg)
+    returned_seq = log.carry_back(store_path, dest, lock_path=lock, handoff=handoff_path, config_path=complete_cfg_path, mail_source=quiet_mail_src, expected_stamp=pre_init.source_stamp)
     with pytest.raises(StateError, match="fenced after carry_back"):
         log.DriveLog(store_path)
 
@@ -3749,20 +3881,6 @@ async def test_carry_back_quiet_return_old_startup_proof(
     # Exercise real OLD cli.serve() startup (started/budget.configured/resume/transport.start/cci.start)
     # on cf85f5d6440577e7816742e95c5f0cf4c7142f8f with inert effects, no pi-trial or pi packages override,
     # and no automatic config edits. Short /tmp dir keeps AF_UNIX ccu.sock under macOS's 104-byte limit.
-    initial_cfg = textwrap.dedent("""\
-        owner = "U1"
-
-        [budget]
-        meta = 0.25
-        meta_base = 65.0
-        zone = "America/Los_Angeles"
-        drive = 230.0
-
-        [budget.ceilings]
-        0 = 410.0
-        1 = 290.0
-        2 = 170.0
-    """)
 
     def run_old_startup(cfg_text: str) -> tuple[dict[str, Any], str]:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-") as td_str:
@@ -3951,10 +4069,10 @@ async def test_carry_back_quiet_return_old_startup_proof(
     parsed_snippet = tomllib.loads(rep["ceilings_toml"])
     assert "[budget.ceilings]" in out_neg and parsed_snippet == {"budget": {"ceilings": {"ask-10": 420.0, "ask-20": 150.0}}}
 
-    # Positive proof: applying proposed manual [budget.ceilings] in an isolated synthetic config preserves
-    # exact original limits through OLD startup (including ask-20 = 150.0 below default drive = 230.0).
-    manual_lines = "\n".join(f"{k} = {v}" for k, v in parsed_snippet["budget"]["ceilings"].items())
-    rep_pos, out_pos = run_old_startup(initial_cfg + manual_lines + "\n")
+    # Positive proof: pasting the exact review_toml [budget.ceilings] (with rank 0/1/2 + drive ceilings)
+    # preserves exact original limits through OLD startup (including ask-20 = 150.0 below default drive = 230.0)
+    # without KeyError '2'.
+    rep_pos, out_pos = run_old_startup(complete_cfg)
     assert rep_pos["socket_bound"] and rep_pos["config_unchanged"]
     assert {k: (v["spend_ceiling"], v["task_limits"]) for k, v in rep_pos["after_limits"].items()} == expected_before
     assert "[CHANGED]" not in out_pos and tomllib.loads(rep_pos["ceilings_toml"]) == {"budget": {"ceilings": {}}}
@@ -3993,41 +4111,59 @@ def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path:
         return p
 
     src = make_indep_store("indep-main")
-    cfg_path = tmp_path / "config.toml"
-    cfg_text = 'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 290.0\n2 = 170.0\n'
-    cfg_path.write_text(cfg_text)
+    cfg_partial = tmp_path / "config-partial.toml"
+    cfg_partial_text = 'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 290.0\n2 = 170.0\n'
+    cfg_partial.write_text(cfg_partial_text)
+    cfg_path = tmp_path / "config-complete.toml"
+    cfg_path.write_text(cfg_partial_text + "ask-1 = 420.0\nask-2 = 275.0\n")
 
-    # Read-only standalone preflight runs BEFORE daemon stop (even while WriterLock is held!) and mutates nothing.
+    # Read-only standalone preflight runs BEFORE daemon stop (even while WriterLock is held!), reports manual items, and mutates nothing.
     lock = tmp_path / "held.lock"
-    before_db, before_cfg = src.read_bytes(), cfg_path.read_text()
+    before_db, before_cfg = src.read_bytes(), cfg_partial.read_text()
     with log.WriterLock("live-daemon", path=lock):
-        pre = log.carry_back_preflight(src, config_path=cfg_path)
-    assert not pre.ok and src.read_bytes() == before_db and cfg_path.read_text() == before_cfg
-    assert any("independent mailbox(es)" in b and "cci:ccu-ask-1" in b and "cci:ccu-ask-2" in b for b in pre.blockers)
+        pre = log.carry_back_preflight(src, config_path=cfg_partial)
+    assert pre.ok and src.read_bytes() == before_db and cfg_partial.read_text() == before_cfg
+    assert any("independent mailbox(es)" in m and "cci:ccu-ask-1" in m and "cci:ccu-ask-2" in m for m in pre.manual)
+    assert any("ceilings.ask-1" in m for m in pre.manual) and any("ceilings.ask-2" in m for m in pre.manual)
     assert pre.spend_ceilings["drives"] == {"ask-1": 420.0, "ask-2": 275.0}
     assert {d["key"] for d in pre.spend_ceilings["config_diffs"]} == {"ceilings.ask-1", "ceilings.ask-2"}
-    assert tomllib.loads(pre.spend_ceilings["review_toml"]) == {"budget": {"ceilings": {"ask-1": 420.0, "ask-2": 275.0}}}
+    assert tomllib.loads(pre.spend_ceilings["review_toml"]) == {
+        "budget": {"ceilings": {"0": 410.0, "1": 290.0, "2": 170.0, "ask-1": 420.0, "ask-2": 275.0}}
+    }
     rendered = pre.format()
-    assert "BLOCKED" in rendered and "cci:ccu-ask-1" in rendered and "cci:ccu-ask-2" in rendered and "ask-1 = 420.0" in rendered
+    assert "READY" in rendered and "Manual handoff items" in rendered and "cci:ccu-ask-1" in rendered and "cci:ccu-ask-2" in rendered and "ask-1 = 420.0" in rendered
 
-    # CLI standalone preflight reports readable output / JSON and exits 1 when blocked, without editing config.toml.
+    # CLI standalone preflight writes durable private handoff report (--report) and exits 0 when only manual items remain, without editing config.toml.
     runner = CliRunner()
-    cli_blocked = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_path)])
-    assert cli_blocked.exit_code == 1 and "BLOCKED" in cli_blocked.output and "ask-1 = 420.0" in cli_blocked.output
-    cli_json = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_path), "--json"])
-    assert cli_json.exit_code == 1 and json.loads(cli_json.output)["ok"] is False
-    assert cfg_path.read_text() == before_cfg
+    cli_rep = tmp_path / "cli-handoff.json"
+    cli_manual = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_partial), "--report", str(cli_rep)])
+    assert cli_manual.exit_code == 0 and "Manual handoff items" in cli_manual.output and "ask-1 = 420.0" in cli_manual.output
+    assert cli_rep.is_file() and (cli_rep.stat().st_mode & 0o777) == 0o600
+    cli_json = runner.invoke(cli.main, ["return-preflight", str(src), "--config", str(cfg_partial), "--json"])
+    assert cli_json.exit_code == 0 and json.loads(cli_json.output)["ok"] is True and json.loads(cli_json.output)["manual"]
+    assert cfg_partial.read_text() == before_cfg
 
-    # Valid independent-only handoff (cci:ccu not skewed at 10): ask-1 drained (file evidence), ask-2 unread listed (lane + operator targets in own seq space).
-    drain_ev = tmp_path / "drain-1.txt"
-    drain_ev.write_text("cci drive=ccu-ask-1 head=55 unread=0\n")
+    # Authoritative fresh mail source + valid independent-only handoff (cci:ccu not skewed at 10).
     op_ev = tmp_path / "unread-op.txt"
     op_ev.write_text("operator alert on independent mailbox\n")
+    indep_snaps = {
+        "ccu-ask-1": {"drive": "ccu-ask-1", "since": 55, "high_water": 55, "records": []},
+        "ccu-ask-2": {
+            "drive": "ccu-ask-2", "since": 3, "high_water": 5,
+            "records": [
+                {"seq": 4, "to": ["lane-b@ccu-ask-2"], "text": "for lane-b"},
+                {"seq": 5, "to": ["op-b@ccu-ask-2"], "refs": {"path": str(op_ev)}},
+            ],
+        },
+    }
+    indep_src = lambda drive, _since: indep_snaps[drive]
+    mail_src_file = tmp_path / "mail-source.json"
+    mail_src_file.write_text(json.dumps(indep_snaps))
     valid_indep = {
         "independent": {
             "cci:ccu-ask-1": {
                 "mailbox": "cci:ccu-ask-1", "drive": "ask-1", "cursor": 55, "since": 55, "through": 55,
-                "drained": True, "covered_seqs": [], "entries": [], "refs": {"path": str(drain_ev)},
+                "drained": True, "covered_seqs": [], "entries": [],
             },
             "cci:ccu-ask-2": {
                 "mailbox": "cci:ccu-ask-2", "drive": "ask-2", "cursor": 3, "since": 3, "through": 5,
@@ -4041,59 +4177,84 @@ def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path:
     }
     ho_ok = tmp_path / "ho-indep-ok.json"
     ho_ok.write_text(json.dumps(valid_indep))
-    pre_ok = log.carry_back_preflight(src, handoff=ho_ok, config_path=cfg_path)
-    assert pre_ok.ok and pre_ok.independent_mailboxes["cci:ccu-ask-1"]["status"] == "drained"
+    pre_ok = log.carry_back_preflight(src, handoff=ho_ok, config_path=cfg_path, mail_source=indep_src)
+    assert pre_ok.ok and not pre_ok.manual and pre_ok.independent_mailboxes["cci:ccu-ask-1"]["status"] == "snapshot_only"
     assert pre_ok.independent_mailboxes["cci:ccu-ask-2"]["status"] == "unread_listed"
-    cli_ok = runner.invoke(cli.main, ["return-preflight", str(src), "--handoff", str(ho_ok), "--config", str(cfg_path)])
+    cli_ok = runner.invoke(
+        cli.main, ["return-preflight", str(src), "--handoff", str(ho_ok), "--config", str(cfg_path), "--mail-source", str(mail_src_file)]
+    )
     assert cli_ok.exit_code == 0 and "READY" in cli_ok.output
 
-    # Negative fail-closed independent mailbox regressions (all must fail BOTH preflight and carry_back with zero mutation).
-    def bad_ho(name: str, payload: Any, pattern: str, *, db_path: Path = src) -> None:
+    # Sparse global cci sequence numbers per mailbox (e.g. only seq 5 after cursor 3, no seq 4) never invent false gap errors!
+    sparse_src = lambda drive, _since: indep_snaps[drive] if drive != "ccu-ask-2" else {
+        "drive": "ccu-ask-2", "since": 3, "high_water": 5, "records": [indep_snaps["ccu-ask-2"]["records"][1]],
+    }
+    ho_sparse = tmp_path / "ho-sparse.json"
+    ho_sparse.write_text(json.dumps({
+        "independent": valid_indep["independent"] | {
+            "cci:ccu-ask-2": {
+                "mailbox": "cci:ccu-ask-2", "drive": "ask-2", "cursor": 3, "since": 3, "through": 5,
+                "drained": False, "covered_seqs": [5],
+                "entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][1]],
+            },
+        },
+    }))
+    pre_sparse = log.carry_back_preflight(src, handoff=ho_sparse, config_path=cfg_path, mail_source=sparse_src)
+    assert pre_sparse.ok and not pre_sparse.manual
+
+    # Independent mailbox diagnostics: all anomalies are itemized in preflight.manual (including malformed handoff!) without mutating source.
+    def check_ho_manual(name: str, payload: Any, pattern: str, *, db_path: Path = src, ms: Any = indep_src) -> None:
         hp = tmp_path / f"{name}.json"
         hp.write_text(json.dumps(payload))
         before = db_path.read_bytes()
-        rep = log.carry_back_preflight(db_path, handoff=hp)
-        assert not rep.ok and re.search(pattern, "\n".join(rep.blockers)), f"{name}: {rep.blockers}"
-        out = tmp_path / f"fail-{name}.db"
-        with pytest.raises(StateError, match=pattern):
-            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", handoff=hp)
-        assert not out.exists() and db_path.read_bytes() == before
+        rep = log.carry_back_preflight(db_path, handoff=hp, config_path=cfg_path, mail_source=ms)
+        assert rep.ok and re.search(pattern, "\n".join(rep.manual)), f"{name}: blockers={rep.blockers} manual={rep.manual}"
+        assert db_path.read_bytes() == before
 
-    bad_ho("missing-one", {"independent": {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"]}}, "missing independent mailbox evidence for cci:ccu-ask-2")
-    bad_ho("shared-in-indep", {"independent": valid_indep["independent"] | {"cci:ccu": {}}}, "must not contain shared cci:ccu")
-    bad_ho("wrong-cursor-shared", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"cursor": 10, "since": 10, "through": 10}}}, "cursor 10 does not match saved cursor 55")
-    bad_ho("drained-contradict", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"through": 56, "covered_seqs": [56]}}}, "drained=true conflicts")
-    bad_ho("drained-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": {k: v for k, v in valid_indep["independent"]["cci:ccu-ask-1"].items() if k != "refs"}}}, "missing retrievable record evidence")
-    bad_ho("unread-no-through-cov", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"covered_seqs": [4]}}}, "must exceed cursor=3 and be in covered_seqs")
-    bad_ho("unread-wrong-box-to", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"to": ["lane-b@ccu"]}]}}}, "does not target lane-b on cci:ccu-ask-2")
-    bad_ho("unread-wrong-mb", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"mailbox": "cci:ccu"}]}}}, "has wrong mailbox")
-    bad_ho("unread-dup", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0], dict(valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0])]}}}, "duplicate independent handoff entry")
-    bad_ho("unread-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "  "}]}}}, "missing retrievable record evidence")
-    bad_ho("unread-empty-entries-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": []}}}, "missing retrievable record evidence")
-    # Conflicting follower cursor vs Ask.mail_cursor fails closed.
+    check_ho_manual("free-text-no-source", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"text": "drained by hand"}}}, "missing authoritative independent mail source", ms=None)
+    check_ho_manual("malformed-indep-still-reports-tail", {"independent": {"cci:ccu-ask-2": "not-an-object"}}, r"(?s)independent follower cci:ccu-ask-2.*cursor=3.*missing unread independent mail cci:ccu-ask-2 seq=4")
+    check_ho_manual("missing-one", {"independent": {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"]}}, "missing independent mailbox evidence for cci:ccu-ask-2")
+    check_ho_manual("shared-in-indep", {"independent": valid_indep["independent"] | {"cci:ccu": {}}}, "must not contain shared cci:ccu")
+    check_ho_manual("wrong-cursor-shared", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"cursor": 10, "since": 10, "through": 10}}}, "cursor 10 does not match saved cursor 55")
+    check_ho_manual("drained-contradict", {"independent": valid_indep["independent"] | {"cci:ccu-ask-1": valid_indep["independent"]["cci:ccu-ask-1"] | {"through": 56, "covered_seqs": [56]}}}, "drained=true conflicts")
+    check_ho_manual("unread-no-through-cov", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"covered_seqs": [4]}}}, "must exceed cursor=3 and be in covered_seqs")
+    check_ho_manual("unread-wrong-box-to", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"to": ["lane-b@ccu"]}]}}}, "does not target lane-b on cci:ccu-ask-2")
+    check_ho_manual("unread-wrong-mb", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"mailbox": "cci:ccu"}]}}}, "has wrong mailbox")
+    check_ho_manual("unread-dup", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0], dict(valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0])]}}}, "duplicate independent handoff entry")
+    check_ho_manual("unread-no-ev", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "  "}]}}}, "missing retrievable record evidence")
+    check_ho_manual("unread-empty-entries", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": []}}}, "missing unread independent mail cci:ccu-ask-2 seq=4")
     p_cur_conflict = make_indep_store("cur-conflict", cur_a=55, ask_cur_a=50)
-    bad_ho("cur-conflict", valid_indep, "conflicting cursors \\[50, 55\\]", db_path=p_cur_conflict)
+    check_ho_manual("cur-conflict", valid_indep, "conflicting cursors \\[50, 55\\]", db_path=p_cur_conflict)
 
-    # DB known unread event on independent mailbox must be listed with matching payload.
     p_known = make_indep_store("indep-known")
     with closing(log.DriveLog(p_known).db) as db:
         db.execute("insert into events values(10, 'ask-2', 1.0, 'cci.record', 'cci:ccu-ask-2', ?)", (json.dumps({"seq": 4, "to": ["lane-b@ccu-ask-2"], "text": "for lane-b"}),))
-    bad_ho("known-miss", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][1]]}}}, "missing unread targeted record \\(4, lane-b\\)", db_path=p_known)
-    bad_ho("known-mismatch", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "tampered"}]}}}, "payload mismatch", db_path=p_known)
+    check_ho_manual("known-miss", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][1]]}}}, "missing unread targeted record \\(4, lane-b\\)", db_path=p_known)
+    check_ho_manual("known-mismatch", {"independent": valid_indep["independent"] | {"cci:ccu-ask-2": valid_indep["independent"]["cci:ccu-ask-2"] | {"entries": [valid_indep["independent"]["cci:ccu-ask-2"]["entries"][0] | {"text": "tampered"}]}}}, "payload mismatch", db_path=p_known)
 
-    # Authoritative recheck under WriterLock catches mutation arriving AFTER a clean preflight!
+    # Fresh mail arrival is itemized in manual; source DB write AFTER preflight/copy HARD-BLOCKS under WriterLock!
     p_race = make_indep_store("race")
-    assert log.carry_back_preflight(p_race, handoff=ho_ok).ok
+    live_snaps = json.loads(json.dumps(indep_snaps))
+    live_src = lambda drive, _since: live_snaps[drive]
+    pre_race = log.carry_back_preflight(p_race, handoff=ho_ok, config_path=cfg_path, mail_source=live_src)
+    assert pre_race.ok
+    live_snaps["ccu-ask-1"] = {
+        "drive": "ccu-ask-1", "since": 55, "high_water": 56,
+        "records": [{"seq": 56, "to": [f"{META}@ccu-ask-1"], "text": "late arrival"}],
+    }
+    pre_arr = log.carry_back_preflight(p_race, handoff=ho_ok, config_path=cfg_path, mail_source=live_src)
+    assert pre_arr.ok and any("new arrival(s) through seq 56" in m for m in pre_arr.manual) and any("missing unread independent mail cci:ccu-ask-1 seq=56" in m for m in pre_arr.manual)
+    live_snaps["ccu-ask-1"] = {"drive": "ccu-ask-1", "since": 55, "high_water": 55, "records": []}
     with closing(log.DriveLog(p_race).db) as db:
         db.execute("insert into inbox (drive, kind, subject, data) values ('ask-1', 'owner.said', 'Cm/9', '{}')")
     before_race = p_race.read_bytes()
-    with pytest.raises(StateError, match="queued inbox row"):
-        log.carry_back(p_race, tmp_path / "race-out.db", lock_path=tmp_path / "lk-race", handoff=ho_ok)
+    with pytest.raises(StateError, match="changed after copy/preflight"):
+        log.carry_back(p_race, tmp_path / "race-out.db", lock_path=tmp_path / "lk-race", handoff=ho_ok, config_path=cfg_path, mail_source=live_src, expected_stamp=pre_race.source_stamp)
     assert not (tmp_path / "race-out.db").exists() and p_race.read_bytes() == before_race
 
     # Clean carry_back succeeds: shared cci:ccu cursor stays 10 (NEVER advanced by independent 55 or 5), cci:ccu-* dropped.
     dest_ok = tmp_path / "indep-returned.db"
-    log.carry_back(src, dest_ok, lock_path=tmp_path / "lk-ok", handoff=ho_ok)
+    log.carry_back(src, dest_ok, lock_path=tmp_path / "lk-ok", handoff=ho_ok, config_path=cfg_path, mail_source=indep_src)
     with closing((ro := Log(dest_ok, readonly=True)).db):
         st_ret = ro.replay()
         assert st_ret["cci:ccu"].cursor == 10
@@ -4103,6 +4264,9 @@ def test_carry_back_preflight_independent_mailboxes_and_spend_ceilings(tmp_path:
 async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    live_cfg = tmp_path / "live-old-config.toml"
+    live_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.25\nzone = "UTC"\ndrive = 150.0\n[budget.ceilings]\n0 = 400.0\n1 = 200.0\n2 = 100.0\n')
+
     def spawn_dead_pid() -> int:
         p = subprocess.Popen([sys.executable, "-c", "pass"])
         p.wait(timeout=10)
@@ -4117,7 +4281,7 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
             sp.with_suffix(".step").write_text(json.dumps({"pid": "1", "offset": 0}) + "\n")
         return sp
 
-    def make_liveness_db(name: str, subs: Sequence[Subject]) -> Path:
+    def make_liveness_db(name: str, subs: Sequence[Subject], *, outbox: Sequence[tuple[str, str, str, Mapping[str, Any]]] = ()) -> Path:
         p = tmp_path / f"{name}.db"
         st = log.DriveLog(p)
         b = Budget(id=BUDGET, wait=None, ceilings={"0": 400.0, "1": 200.0, "2": 100.0}, meta=0.25, zone="UTC", drive=150.0, scoped=True)
@@ -4130,90 +4294,111 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
             *subs,
         )
         st.persist("ask-1", State(), base, {}, full=True)
+        for dr, oid, kind, data in outbox:
+            st.db.execute("insert into outbox values(?,?,?,?)", (dr, oid, kind, json.dumps(data)))
         st.db.close()
         return p
 
-    # Positive: demonstrably dead nonresident local coordinator + worker pass preflight & carry_back UNCHANGED.
+    # Proven-dead local runs on ACTIVE work pass liveness preflight (no false blocker) but carry_back feeds
+    # run.ended(outcome='lost') through disposable OLD 04ee5bd6, lists every resulting retry WOULD START, and refuses
+    # BEFORE fencing source, creating dest, or touching any stream file!
     dead_c, dead_w = spawn_dead_pid(), spawn_dead_pid()
     c_stream = write_stream("coord-dead", {"type": "ccu.start", "host": "local"}, dead_c)
     w_stream = write_stream("work-dead", {"type": "ccu.start", "host": "local"}, dead_w)
+    j_stream = write_stream("job-dead", {"type": "ccu.start", "host": "local"}, dead_w)
+    c_before, w_before, j_before = c_stream.read_bytes(), w_stream.read_bytes(), j_stream.read_bytes()
     orig_coord = Run(id="run-11", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c)
     orig_work = Run(id="run-12", wait=Wait(deadline=999.0), role="find", about="task-1.loc", lane="lane-a", host="local", stream=str(w_stream), pid=dead_w)
+    orig_job = Run(id="run-30", wait=Wait(deadline=999.0), role="job", about="task-1.job", lane="lane-a", host="local", stream=str(j_stream), pid=dead_w)
     p_dead = make_liveness_db(
         "dead-local",
         [
             Lane(id="lane-a", wait=until("run-11"), channel="Ca", run="run-11"),
             Task(id="task-1.loc", wait=until("run-12"), ask="ask-1", lane="lane-a", role="find", brief="local lookup", needs={"node": "work"}),
+            Task(id="task-1.job", wait=until("run-30"), ask="ask-1", lane="lane-a", role="job", brief="local job", needs={"node": "work", "command": "echo hi", "host": "local"}),
+            orig_coord,
+            orig_work,
+            orig_job,
+        ],
+        outbox=[
+            ("ask-1", "11.0", "run.follow", {"run": "run-11", "stream": str(c_stream), "offset": 0}),
+            ("ask-1", "12.0", "run.follow", {"run": "run-12", "stream": str(w_stream), "offset": 0}),
+        ],
+    )
+    pre_dead = log.carry_back_preflight(p_dead, config_path=live_cfg)
+    assert pre_dead.ok and {r["run"] for r in pre_dead.dead_local_runs} == {"run-11", "run-12", "run-30"}
+    assert "Dead local runs passing unchanged" in pre_dead.format()
+    dest_dead = tmp_path / "dead-returned.db"
+    with pytest.raises(StateError) as dead_err:
+        log.carry_back(p_dead, dest_dead, lock_path=tmp_path / "lk-dead", config_path=live_cfg)
+    dead_msg = str(dead_err.value)
+    assert re.search(r"WOULD START:.*role=owner lane=lane-a about=lane-a \[dead_retry\]", dead_msg)
+    assert re.search(r"WOULD START:.*role=find lane=lane-a about=task-1\.loc \[dead_retry\]", dead_msg)
+    assert re.search(r"WOULD START:.*role=job lane=lane-a about=task-1\.job \[dead_retry,job\]", dead_msg)
+    assert "host.lost:local" in dead_msg
+    assert not dest_dead.exists() and not log.DriveLog(p_dead, readonly=True).fenced()
+    assert c_stream.read_bytes() == c_before and w_stream.read_bytes() == w_before and j_stream.read_bytes() == j_before
+
+    # Proven-dead local runs on STOPPED/CLOSED lane/task produce zero unsafe starts in OLD and pass UNCHANGED!
+    p_dead_quiet = make_liveness_db(
+        "dead-local-quiet",
+        [
+            Lane(id="lane-a", wait=None, channel="Ca", run="run-11", stopped="done"),
+            Ask(id="ask-1", wait=None, words="w", source="Ca/1", lane="lane-a", stopped="done"),
+            Task(id="task-1.loc", wait=None, ask="ask-1", lane="lane-a", role="find", brief="stopped lookup", outcome="stopped", needs={"node": "work"}),
             orig_coord,
             orig_work,
         ],
     )
-    pre_dead = log.carry_back_preflight(p_dead)
-    assert pre_dead.ok and {r["run"] for r in pre_dead.dead_local_runs} == {"run-11", "run-12"}
-    assert "Dead local runs passing unchanged" in pre_dead.format()
-    dest_dead = tmp_path / "dead-returned.db"
-    log.carry_back(p_dead, dest_dead, lock_path=tmp_path / "lk-dead")
-    with closing((ro := Log(dest_dead, readonly=True)).db):
+    pre_dq = log.carry_back_preflight(p_dead_quiet, config_path=live_cfg)
+    assert pre_dq.ok and {r["run"] for r in pre_dq.dead_local_runs} == {"run-11", "run-12"}
+    dest_dq = tmp_path / "dead-quiet-returned.db"
+    log.carry_back(p_dead_quiet, dest_dq, lock_path=tmp_path / "lk-dq", config_path=live_cfg)
+    with closing((ro := Log(dest_dq, readonly=True)).db):
         st_d = ro.replay()
         assert st_d["run-11"] == orig_coord and st_d["run-12"] == orig_work
-        assert st_d["lane-a"].run == "run-11" and st_d["task-1.loc"].wait == until("run-12")
         assert not any(e.kind == "run.ended" for e in ro.events())
-
-    # Prove ACTUAL OLD cf85f5d6 startup + real OLD run.check ends and retries each dead local row ONCE!
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ccu-old-dead-") as td_str:
-        td = Path(td_str)
-        _archive_old_package(td)
-        old_db = td / "log.db"
-        shutil.copy2(dest_dead, old_db)
-        probe = textwrap.dedent(f"""
-            import asyncio, sys
-            from pathlib import Path
-            sys.path.insert(0, {str(td)!r})
-            import cc_unichat
-            assert Path(cc_unichat.__file__).resolve().is_relative_to(Path({str(td)!r}).resolve())
-            from cc_unichat import run as old_run
-            from cc_unichat.daemon import Daemon
-            from cc_unichat.log import Log
-
-            async def main() -> None:
-                async def stall(*_):
-                    await asyncio.Event().wait()
-                lg = Log(Path({str(old_db)!r}))
-                execs = dict.fromkeys(["cci.follow", "cci.reads", "hear", "publish", "run.follow", "run.start", "run.steer", "subscribe"], stall)
-                dm = Daemon(lg, execs, now=lambda: 1000.0)
-                dm.started()
-                checks = [(oid, eff) for oid, eff in lg.pending("run.check")]
-                assert {{eff.data["run"] for _, eff in checks}} == {{"run-11", "run-12"}}
-                for oid, eff in checks:
-                    kind, subj, data = await old_run.check(oid, eff, dm.state)
-                    assert kind == "run.ended" and data["outcome"] == "lost"
-                    dm.submit(kind, subj, data, done=oid)
-                assert not dm.state["run-11"].open and dm.state["run-11"].outcome == "lost"
-                assert not dm.state["run-12"].open and dm.state["run-12"].outcome == "lost"
-                starts = [eff.data for _, eff in lg.pending("run.start")]
-                assert [s["role"] for s in starts if s["about"] == "lane-a"] == ["owner"]
-                assert [s["role"] for s in starts if s["about"] == "task-1.loc"] == ["find"]
-                if dm.timer:
-                    dm.timer.cancel()
-                for t in list(dm.running):
-                    t.cancel()
-                await asyncio.gather(*dm.running, return_exceptions=True)
-
-            asyncio.run(main())
-        """)
-        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=_old_subprocess_env(td))
-        assert res.returncode == 0, res.stderr
+    assert c_stream.read_bytes() == c_before and w_stream.read_bytes() == w_before
 
     # Negative liveness regressions: live, reused PID, unknown, resident Pi (open run AND idle pi/*.json),
-    # working/unreleased remote boxes, unsupported roles/states — ALL blocked in BOTH preflight and carry_back!
+    # non-resident local Pi worker (not proven by 878586), mismatched run.follow, working/unreleased remote boxes,
+    # unsupported roles/states — ALL blocked in BOTH preflight and carry_back!
     def assert_blocked(name: str, db_path: Path, pattern: str, *, home: Path | None = None) -> None:
         before = db_path.read_bytes()
-        rep = log.carry_back_preflight(db_path, home=home)
+        rep = log.carry_back_preflight(db_path, config_path=live_cfg, home=home)
         assert not rep.ok and re.search(pattern, "\n".join(rep.blockers)), f"{name}: {rep.blockers}"
         out = tmp_path / f"blk-{name}.db"
         with pytest.raises(StateError, match=pattern):
-            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", home=home)
+            log.carry_back(db_path, out, lock_path=tmp_path / f"lk-{name}", config_path=live_cfg, home=home)
         assert not out.exists() and db_path.read_bytes() == before
+
+    # 0. Proven-dead local Pi worker on active task passes preflight listed, refused by OLD startup proof as dead_retry
+    pi_w_stream = write_stream("pi-work-dead", {"type": "ccu.start", "driver": "pi", "host": "local", "pgid": dead_w}, dead_w)
+    pi_w_before = pi_w_stream.read_bytes()
+    p_pi_work = make_liveness_db(
+        "pi-worker-dead",
+        [
+            Task(id="task-1.loc", wait=until("run-19"), ask="ask-1", lane="lane-a", role="find", brief="local pi", needs={"node": "work"}),
+            Run(id="run-19", wait=Wait(deadline=999.0), role="find", about="task-1.loc", lane="lane-a", host="local", driver="pi", stream=str(pi_w_stream), pid=dead_w),
+        ],
+        outbox=[("ask-1", "19.0", "run.follow", {"run": "run-19", "stream": str(pi_w_stream), "offset": 0})],
+    )
+    rep_pi_work = log.carry_back_preflight(p_pi_work, config_path=live_cfg)
+    assert rep_pi_work.ok and any("Pi worker" in m for m in rep_pi_work.manual)
+    with pytest.raises(StateError, match=r"WOULD START:.*role=find lane=lane-a about=task-1\.loc \[dead_retry\]"):
+        log.carry_back(p_pi_work, tmp_path / "pi-worker-out.db", lock_path=tmp_path / "lk-piw", config_path=live_cfg)
+    assert not (tmp_path / "pi-worker-out.db").exists() and not log.DriveLog(p_pi_work, readonly=True).fenced()
+    assert pi_w_stream.read_bytes() == pi_w_before
+    p_bad_follow = make_liveness_db(
+        "bad-follow",
+        [
+            Lane(id="lane-a", wait=until("run-11"), channel="Ca", run="run-11"),
+            orig_coord,
+        ],
+        outbox=[("ask-1", "11.0", "run.follow", {"run": "run-999", "stream": str(c_stream), "offset": 0})],
+    )
+    rep_bad_follow = log.carry_back_preflight(p_bad_follow, config_path=live_cfg)
+    assert rep_bad_follow.ok and any(re.search("pending outbox action.*ask-1:11.0\\(run.follow\\)", m) for m in rep_bad_follow.manual)
 
     # 1. Live local process
     live_stream = tmp_path / "live.jsonl"
@@ -4265,13 +4450,14 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     assert_blocked("perm", p_perm, "unknown: pid .* permission denied")
     monkeypatch.undo()
 
-    # 4. Resident Pi: open resident Pi Run (even with dead PID!) AND idle lane with live resident Pi in pi/*.json
+    # 4. Resident Pi: proven-dead Pi Run passes listed (probe first!), while LIVE resident Pi in pi/*.json hard-blocks!
     res_stream = write_stream("res-pi", {"type": "ccu.start", "driver": "pi", "host": "local", "resident": str(tmp_path / "res.jsonl")}, dead_c)
     p_res_run = make_liveness_db("res-run", [
         Lane(id="lane-a", wait=until("run-25"), channel="Ca", run="run-25", driver="pi"),
         Run(id="run-25", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", driver="pi", stream=str(res_stream), pid=dead_c),
     ])
-    assert_blocked("res-run", p_res_run, "resident Pi")
+    rep_res_dead = log.carry_back_preflight(p_res_run, config_path=live_cfg)
+    assert rep_res_dead.ok and any("resident Pi" in m for m in rep_res_dead.manual)
     pi_home = tmp_path / "pi-home"
     (pi_home / "pi").mkdir(parents=True)
     res_out = pi_home / "pi" / "res-live.jsonl"
@@ -4286,7 +4472,7 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
         res_proc.wait(timeout=10)
     # Stale dead resident Pi metadata does not false-block an idle store.
     (pi_home / "pi" / "lane.json").write_text(json.dumps({"pgid": dead_c, "pi_pid": dead_c, "out": str(res_out)}))
-    assert log.carry_back_preflight(p_idle, home=pi_home).ok
+    assert log.carry_back_preflight(p_idle, config_path=live_cfg, home=pi_home).ok
 
     # 5. Working & unreleased remote boxes + unsupported local roles (side/judge) + held run
     rem_stream = write_stream("rem", {"type": "ccu.start", "host": "box-1", "step": "ccu-1", "workspace": "ws-1"}, dead_c, step=True)
@@ -4300,32 +4486,41 @@ async def test_carry_back_liveness_dead_local_passthrough_and_old_startup(
     ])
     assert_blocked("rem-unrel", p_unrel, "unreleased remote box ws-2")
     side_stream = write_stream("side-dead", {"type": "ccu.start", "host": "local"}, dead_c)
+    side_before = side_stream.read_bytes()
     p_side = make_liveness_db("side-dead", [
         Run(id="run-28", wait=Wait(deadline=999.0), role="side", about="ask-1", lane="lane-a", host="local", stream=str(side_stream), pid=dead_c),
     ])
-    assert_blocked("side-dead", p_side, "unsupported role side")
+    rep_side = log.carry_back_preflight(p_side, config_path=live_cfg)
+    assert rep_side.ok and any("unsupported role side" in m for m in rep_side.manual)
+    with pytest.raises(StateError, match=r"WOULD START:.*role=owner lane=lane-a about=lane-a \[dead_retry\]"):
+        log.carry_back(p_side, tmp_path / "side-out.db", lock_path=tmp_path / "lk-side", config_path=live_cfg)
+    assert not (tmp_path / "side-out.db").exists() and not log.DriveLog(p_side, readonly=True).fenced()
+    assert side_stream.read_bytes() == side_before
     p_held = make_liveness_db("held-dead", [
         Lane(id="lane-a", wait=until("run-29"), channel="Ca", run="run-29"),
         Run(id="run-29", wait=Wait(deadline=999.0), role="owner", about="lane-a", lane="lane-a", host="local", stream=str(c_stream), pid=dead_c, held={"reason": "cap"}),
     ])
-    assert_blocked("held-dead", p_held, "run-29 \\(held\\)")
+    rep_held = log.carry_back_preflight(p_held, config_path=live_cfg)
+    assert rep_held.ok and any("ask-1:run-29 (held)" in m for m in rep_held.manual)
 
 
 def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsafe(tmp_path: Path) -> None:
     src_path = tmp_path / "receipts.db"
+    rec_cfg = tmp_path / "receipts-old.toml"
+    rec_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.0\nzone = "UTC"\ndrive = 50.0\n[budget.ceilings]\n0 = 100.0\n1 = 100.0\n2 = 100.0\n')
     st = log.DriveLog(src_path)
     sa = State().put(
         Lane(id="lane-a", wait=None, channel="Ca", asks=frozenset({"ask-1"})),
         Ask(id="ask-1", wait=OWNER, words="drive a", source="Ca/1", lane="lane-a"),
         Task(id="task-1.q", wait=None, ask="ask-1", lane="lane-a", brief="queued work", needs={"node": "work"}),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
-        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
+        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0, "1": 100.0, "2": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
     )
     sb = State().put(
         Lane(id="lane-b", wait=None, channel="Cb", asks=frozenset({"ask-2"})),
         Ask(id="ask-2", wait=OWNER, words="drive b", source="Cb/1", lane="lane-b"),
         Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
-        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
+        Budget(id=BUDGET, wait=None, ceilings={"0": 100.0, "1": 100.0, "2": 100.0}, meta=0.0, zone="UTC", drive=50.0, scoped=True),
     )
     st.persist("ask-1", State(), sa, {}, full=True)
     st.persist("ask-2", State(), sb, {}, full=True)
@@ -4347,7 +4542,7 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
         raw_q = dup.db.execute("select value from state where drive = 'ask-1' and key = 'question:q-1'").fetchone()[0]
         dup.db.execute(log.DRIVE_META, ("ask-2", "question:q-1", raw_q))
     with pytest.raises(StateError, match="question receipt question:q-1 exists in multiple drives"):
-        log.carry_back(dup_path, tmp_path / "dup-out.db", lock_path=tmp_path / "lk-dup")
+        log.carry_back(dup_path, tmp_path / "dup-out.db", lock_path=tmp_path / "lk-dup", config_path=rec_cfg)
     assert not (tmp_path / "dup-out.db").exists()
 
     # Invalid stop receipt is refused without mutation.
@@ -4356,15 +4551,336 @@ def test_carry_back_preserves_question_stop_and_steer_receipts_and_refuses_unsaf
     with closing((bad := log.DriveLog(bad_path)).db):
         bad.db.execute(log.DRIVE_META, ("ask-2", "stop:bad", json.dumps({"seq": "nope"})))
     with pytest.raises(StateError, match="invalid stop receipt stop:bad"):
-        log.carry_back(bad_path, tmp_path / "bad-out.db", lock_path=tmp_path / "lk-bad")
+        log.carry_back(bad_path, tmp_path / "bad-out.db", lock_path=tmp_path / "lk-bad", config_path=rec_cfg)
     assert not (tmp_path / "bad-out.db").exists()
 
     # Clean carry_back preserves question:, stop:, and steer: receipts across reopen.
     dest = tmp_path / "returned-receipts.db"
-    log.carry_back(src_path, dest, lock_path=tmp_path / "lk-ok")
+    log.carry_back(src_path, dest, lock_path=tmp_path / "lk-ok", config_path=rec_cfg)
     with closing((ro := Log(dest, readonly=True)).db):
         assert ro.receipt("question", "q-1")["text"] == "Why A?"
         assert ro.receipt("stop", "s-1")["task"] == "task-1.q" and ro.receipt("stop", "s-1")["expected_run"] is None
         assert ro.steer_receipt("r-1")["text"] == "ping"
+
+
+def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enforces_each_hard_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now_ts = time.time()
+    today_day = spend.today(now_ts, "UTC")
+    src = tmp_path / "simultaneous.db"
+    st = log.DriveLog(src)
+    b_a = Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0, "ask-1": 420.0}, meta=0.25, meta_base=65.0, zone="UTC", drive=230.0, scoped=True)
+    b_b = Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0, "ask-2": 150.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True)
+    s_a = State(seq=10, defects=MappingProxyType({"run.lost": 2})).put(
+        Lane(id=META, wait=None, channel="Cm", rank=1, run="run-closed-ptr"),
+        Ask(id="ask-1", wait=OWNER, words="drive a", source="Cm/1", lane=META, mail="ccu-ask-1", operator="op-a", mail_cursor=14),
+        Run(id="run-r1a", wait=None, role="builder", about="ask-1", lane=META, dollars=20.0, finished=now_ts - 60.0),
+        Run(id="run-old-day", wait=None, role="builder", about="ask-1", lane=META, dollars=777.0, finished=now_ts - 100_000.0),
+        Post(id="post-inflight", wait=Wait(deadline=now_ts + 30.0), about="ask-1", channel="Cm", doc={"blocks": [{"kind": "text", "text": "manual"}]}, at=now_ts - 5.0),
+        Undo(id="undo-inflight", wait=Wait(deadline=now_ts + 30.0), decision="dec-missing"),
+        Ruling(id="ruling-diff", wait=None, scope="ops", words="alpha rule", source="Cm/1", at=now_ts),
+        Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
+        Follower(id="cci:context", wait=None, attempt=1, cursor=4),
+        Follower(id="cci:ccu-ask-1", wait=None, attempt=1, cursor=14),
+        Defect(id="defect-9.0", wait=None, signatures=("run.lost",), tasked=2, ask="mail-9.defect-9.0"),
+        Hold(id="hold:box", wait=Wait(deadline=now_ts + 9999.0), why="Box start limit"),
+        spend.Raise(id="raise-today", wait=None, ask="ask-1", lane=META, key="1", day=today_day, amount=500.0, label="Raise", doc={"title": "Raise", "blocks": []}, answer="Raise"),
+        spend.Raise(id="raise-old-day", wait=None, ask="ask-1", lane=META, key="1", day="2020-01-01", amount=900.0, label="Raise", doc={"title": "Old Raise", "blocks": []}, answer="Raise"),
+        b_a,
+    )
+    s_b = State(seq=10).put(
+        Lane(id="lane-b", wait=None, channel="Cb", rank=1, paused="paused"),
+        Ask(id="ask-2", wait=OWNER, words="drive b", source="Cb/1", lane="lane-b", operator="op-b"),
+        Run(id="run-r1b", wait=None, role="builder", about="ask-2", lane="lane-b", dollars=30.0, finished=now_ts - 60.0),
+        Ruling(id="ruling-diff", wait=None, scope="ops", words="beta rule", source="Cb/1", at=now_ts),
+        Follower(id="cci:ccu", wait=None, attempt=1, cursor=5),
+        Follower(id="cci:context", wait=None, attempt=1, cursor=7),
+        b_b,
+    )
+    st.persist("ask-1", State(), s_a, {}, full=True)
+    st.persist("ask-2", State(), s_b, {}, full=True)
+    st.persist("archive", State(), State(seq=10), {}, full=True)
+    st.db.execute(log.DRIVE_META, ("archive", "inert", "true"))
+    st.db.execute("insert into carried values('archive', 'lane-b', 'split across ask-1 ask-2', '{}')")
+    for idx, seq_n in enumerate((6, 7, 8), start=11):
+        st.db.execute("insert into events values(?, 'ask-1', 1.0, 'cci.record', 'cci:ccu', ?)", (idx, json.dumps({"seq": seq_n})))
+    st.db.execute("insert into unclaimed values('fr-tu', 'transport.unread', 'transport', '{\"error\":\"bad\"}', 1.0, 0)")
+    st.db.execute("insert into unclaimed values('fr-other', 'owner.said', 'Cx/1', '{}', 2.0, 0)")
+    st.db.execute("insert into inbox (drive, kind, subject, data) values ('archive', 'ref.changed', 'task-1', '{\"moved\":true}')")
+    st.db.execute("insert into deliveries (repo, guid, data) values ('org/r', 'g-9', '{}')")
+    st.db.execute("insert into outbox values('ask-1', '9.0', 'host.release', '{}')")
+    st.db.execute(log.DRIVE_META, ("ask-1", "seq", "13"))
+    st.db.close()
+
+    ok_cfg = tmp_path / "ok-old.toml"
+    ok_cfg_text = 'owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 999.0\n2 = 170.0\n'
+    ok_cfg.write_text(ok_cfg_text)
+
+    bad_cfg = tmp_path / "bad-old.toml"
+    bad_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 999.0\n')
+
+    auth_src = lambda drive, _since: {
+        "ccu": {
+            "drive": "ccu", "since": 5, "high_water": 8,
+            "records": [
+                {"seq": 6, "to": ["lane-b@ccu"], "text": "note 6"},
+                {"seq": 7, "to": ["lane-b@ccu", "operator@ccu"], "text": "note 7"},
+                {"seq": 8, "to": ["op-b@ccu"], "text": "note 8"},
+            ],
+        },
+        "ccu-ask-1": {
+            "drive": "ccu-ask-1", "since": 14, "high_water": 15,
+            "records": [{"seq": 15, "to": ["op-a@ccu-ask-1"], "text": "indep note 15"}],
+        },
+    }[drive]
+    empty_ho = tmp_path / "empty-ho.json"
+    empty_ho.write_text(json.dumps({
+        "mailbox": "cci:ccu", "cursor": 8, "cursors": {"ask-1": 8, "ask-2": 5},
+        "since": 5, "through": 8, "covered_seqs": [6, 7, 8], "entries": [],
+    }))
+
+    # 1. All simultaneous manual differences (unread shared/indep mail, holds, paused drive without unsafe starts,
+    # closed lane.run pointer, parked Post/Undo, same-day rank pooling only, per-drive conflict values & kept copy,
+    # carried archive rows individually, mail-linked defect, ceiling diffs, pending queues) are itemized and PERMITTED!
+    src_copy = tmp_path / "sim-ok.db"
+    shutil.copy2(src, src_copy)
+    pre = log.carry_back_preflight(src_copy, handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert pre.ok and ok_cfg.read_text() == ok_cfg_text
+    dest, ho_report = tmp_path / "sim-out.db", tmp_path / "sim-handoff.json"
+    seq_ret = log.carry_back(
+        src_copy, dest, lock_path=tmp_path / "lk-sim", handoff=empty_ho, config_path=ok_cfg,
+        mail_source=auth_src, expected_stamp=pre.source_stamp, report_path=ho_report,
+    )
+    assert seq_ret == 13 and dest.is_file() and ok_cfg.read_text() == ok_cfg_text
+    assert ho_report.is_file() and (ho_report.stat().st_mode & 0o777) == 0o600
+    saved_ho = json.loads(ho_report.read_text())
+    for text in ("\n".join(pre.manual), pre.format(), "\n".join(saved_ho["manual"]), saved_ho["formatted"]):
+        for pat in (
+            r"missing unread shared mail cci:ccu seq=6 drive=ask-2 target=lane-b",
+            r"missing unread shared mail cci:ccu seq=7 drive=ask-2 target=lane-b",
+            r"missing unread shared mail cci:ccu seq=7 drive=operator target=operator",
+            r"missing unread shared mail cci:ccu seq=8 drive=ask-2 target=op-b",
+            r"missing unread independent mail cci:ccu-ask-1 seq=15 drive=ask-1 target=op-a",
+            r"open hold hold:box",
+            r"paused drive\(s\) ask-2",
+            r"closed run pointer\(s\).*run-closed-ptr",
+            r"pending post/undo delivery in flight \(parked without deadline for manual action\): ask-1:post-inflight, ask-1:undo-inflight",
+            r"OLD pools rank 1 spend and same-day rank Raises globally across drives \(ask-1=\$20\.00, ask-2=\$30\.00; raises=\['raise-today'\]\)",
+            r"ruling ruling-diff differs on words across drives \(ask-1='alpha rule', ask-2='beta rule'\); kept ask-1",
+            r"follower cci:context has skewed cursors across drives \(ask-1=4, ask-2=7\); kept 7",
+            r"unresolved mail-linked defect ask-1:defect-9\.0 \(ask=mail-9\.defect-9\.0",
+            r"OLD config bad rank ceiling ceilings\.1: config=999\.0 != saved=290\.0",
+            r"OLD config missing explicit drive ceiling ceilings\.ask-1 \(saved=420\.0",
+            r"OLD config missing explicit drive ceiling ceilings\.ask-2 \(saved=150\.0",
+            r"carried archive row: drive=archive row=lane-b why=split across ask-1 ask-2",
+            r"unsupported carried provenance: lane-b",
+            r"unsent unclaimed frames: fr-tu \(transport\.unread on transport\) \[undrainable without faults\.mailbox\]",
+            r"unsent unclaimed frames: fr-other \(owner\.said on Cx/1\)",
+            r"queued inbox row\(s\): archive:\d+\(ref\.changed task-1\) \[inert/undrainable\]",
+            r"pending webhook deliveries: \d+ \(org/r:g-9\)",
+            r"pending outbox action\(s\): ask-1:9\.0\(host\.release\)",
+        ):
+            assert re.search(pat, text), f"missing expected simultaneous manual item {pat!r} in:\n{text}"
+        assert "raise-old-day" not in text and "777.00" not in text
+    assert any("deliveries table" in u for u in saved_ho["unrepresentable"])
+    assert any("unclaimed table" in u for u in saved_ho["unrepresentable"])
+    assert any("independent mailbox followers dropped on OLD" in u for u in saved_ho["unrepresentable"])
+    with closing((ro := Log(dest, readonly=True)).db):
+        st_ret = ro.replay()
+        assert st_ret["cci:ccu"].cursor == 8 and "cci:ccu-ask-1" not in st_ret.subjects and "hold:box" in st_ret.subjects
+        # In-flight Post/Undo are parked on OWNER with NO deadline so OLD never auto-publishes them!
+        assert st_ret["post-inflight"].wait == OWNER and st_ret["undo-inflight"].wait == OWNER
+
+    # Seq-only record inside mail_source is explicitly reported as unavailable evidence in manual.
+    seq_only_src = lambda drive, _since: {"drive": "ccu", "since": 5, "high_water": 8, "records": [{"seq": 6}, {"seq": 7, "to": ["lane-b@ccu"], "text": "x"}, {"seq": 8, "to": ["op-b@ccu"], "text": "y"}]} if drive == "ccu" else auth_src(drive, _since)
+    pre_seq_only = log.carry_back_preflight(src, handoff=empty_ho, config_path=ok_cfg, mail_source=seq_only_src)
+    assert pre_seq_only.ok and any("incomplete authoritative source record for cci:ccu seq=6: missing recipients (to)" in m for m in pre_seq_only.manual)
+
+    # 2. Prove EACH hard stop blocks independently without fencing source or creating destination:
+    # (a) Write to source after copy (concurrent write between read and fence).
+    src_mut = tmp_path / "hard-write-after-copy.db"
+    shutil.copy2(src, src_mut)
+    real_prove = log._prove_old_startup
+
+    def mutate_mid_return(staged_tmp: Path, **kw: Any) -> None:
+        real_prove(staged_tmp, **kw)
+        with closing(sqlite3.connect(src_mut, isolation_level=None)) as wdb:
+            wdb.execute("insert into events values(99, 'ask-1', 99.0, 'problem', 'p', '{}')")
+
+    monkeypatch.setattr(log, "_prove_old_startup", mutate_mid_return)
+    out_mut = tmp_path / "hard-write-out.db"
+    with pytest.raises(StateError, match="changed after copy"):
+        log.carry_back(src_mut, out_mut, lock_path=tmp_path / "lk-mut", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_mut.exists()
+    with closing((ro_mut := log.DriveLog(src_mut, readonly=True)).db):
+        assert not ro_mut.fenced()
+    monkeypatch.undo()
+
+    # (b) Broken OLD [budget] config (missing ceilings.2) fails REAL OLD startup proof -> source writable, dest absent!
+    src_bad_cfg = tmp_path / "hard-bad-budget.db"
+    shutil.copy2(src, src_bad_cfg)
+    out_bad_cfg = tmp_path / "hard-bad-budget-out.db"
+    with pytest.raises(StateError, match="startup proof failed before activation"):
+        log.carry_back(src_bad_cfg, out_bad_cfg, lock_path=tmp_path / "lk-bad-cfg", handoff=empty_ho, config_path=bad_cfg, mail_source=auth_src)
+    assert not out_bad_cfg.exists()
+    with closing((rw_bc := log.DriveLog(src_bad_cfg)).db):
+        assert not rw_bc.fenced()
+
+    # (c) Unexpected OLD would-starts (held run, duplicate repairs, paused-drive start) list EVERY WOULD START and refuse before fence!
+    src_held = tmp_path / "hard-held-start.db"
+    shutil.copy2(src, src_held)
+    with closing((sh := log.DriveLog(src_held)).db):
+        sa_h = sh.load("ask-1").put(Run(id="run-held-1", wait=Wait(deadline=now_ts + 9999.0), role="builder", about="ask-1", lane=META, held={"run": "run-held-1", "role": "builder", "about": "ask-1", "lane": META}))
+        sh.persist("ask-1", sh.load("ask-1"), sa_h, {})
+    out_held = tmp_path / "hard-held-out.db"
+    with pytest.raises(StateError, match=r"WOULD START: run=run-held-1.*\[held\]"):
+        log.carry_back(src_held, out_held, lock_path=tmp_path / "lk-held", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_held.exists() and not log.DriveLog(src_held, readonly=True).fenced()
+
+    # Fault reported once in each of two drives (1+1=2): retain BOTH reports, mark only newly combined count handled
+    # on return before OLD proof and fencing, and list adjustment explicitly in printed return output (no joint repair).
+    src_joint_def = tmp_path / "joint-defect-return.db"
+    shutil.copy2(src, src_joint_def)
+    with closing((sj := log.DriveLog(src_joint_def)).db):
+        sa_j = replace(sj.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sb_j = replace(sj.load("ask-2"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-2.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sj.persist("ask-1", sj.load("ask-1"), sa_j, {})
+        sj.persist("ask-2", sj.load("ask-2"), sb_j, {})
+    out_joint, ho_joint = tmp_path / "joint-defect-out.db", tmp_path / "joint-defect-ho.json"
+    capsys.readouterr()
+    log.carry_back(src_joint_def, out_joint, lock_path=tmp_path / "lk-joint", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src, report_path=ho_joint)
+    printed_joint = capsys.readouterr().out
+    saved_joint = json.loads(ho_joint.read_text())["formatted"]
+    for out_txt in (printed_joint, saved_joint):
+        assert "combined defect count marked handled on return: ask-1:defect-1.0 (signatures=effect.failed:publish, own=1, combined=2, tasked=0->2)" in out_txt
+        assert "combined defect count marked handled on return: ask-2:defect-2.0 (signatures=effect.failed:publish, own=1, combined=2, tasked=0->2)" in out_txt
+    with closing((ro_j := Log(out_joint, readonly=True)).db):
+        st_j = ro_j.replay()
+        assert st_j.defects["effect.failed:publish"] == 2
+        assert st_j["defect-1.0"].tasked == 2 and st_j["defect-2.0"].tasked == 2
+    with closing((ro_jsrc := log.DriveLog(src_joint_def, readonly=True)).db):
+        assert ro_jsrc.load("ask-1")["defect-1.0"].tasked == 0 and ro_jsrc.load("ask-2")["defect-2.0"].tasked == 0
+
+    # Genuine pending repair from ONE drive (count=2 on ask-1 alone) is NOT suppressed and still refuses before fence!
+    src_rep = tmp_path / "hard-dup-repair.db"
+    shutil.copy2(src, src_rep)
+    with closing((sr := log.DriveLog(src_rep)).db):
+        sa_r = replace(sr.load("ask-1"), defects=MappingProxyType({"effect.failed:publish": 2})).put(Defect(id="defect-1.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sb_r = replace(sr.load("ask-2"), defects=MappingProxyType({"effect.failed:publish": 1})).put(Defect(id="defect-2.0", wait=None, signatures=("effect.failed:publish",), tasked=0, ask=None))
+        sr.persist("ask-1", sr.load("ask-1"), sa_r, {})
+        sr.persist("ask-2", sr.load("ask-2"), sb_r, {})
+    out_rep = tmp_path / "hard-dup-repair-out.db"
+    with pytest.raises(StateError, match=r"WOULD START:.*defect-1\.0.*\[repair\]"):
+        log.carry_back(src_rep, out_rep, lock_path=tmp_path / "lk-rep", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_rep.exists() and not log.DriveLog(src_rep, readonly=True).fenced()
+
+    src_paused_start = tmp_path / "hard-paused-start.db"
+    shutil.copy2(src, src_paused_start)
+    with closing((sp := log.DriveLog(src_paused_start)).db):
+        s_paused = State(seq=10).put(
+            Lane(id="lane-paused-work", wait=None, channel="Cs", paused="paused"),
+            Ask(id="ask-paused", wait=OWNER, words="Paused synthetic drive", source="Cs/1", lane="lane-paused-work"),
+            Task(id="task-paused-1", wait=OWNER, ask="ask-paused", lane="lane-paused-work", role="builder", brief="queued without open run", needs={"node": "work"}),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
+            Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True),
+        )
+        sp.persist("ask-paused", State(), s_paused, {}, full=True)
+    out_paused = tmp_path / "hard-paused-out.db"
+    with pytest.raises(StateError, match=r"WOULD START:.*role=builder lane=lane-paused-work about=task-paused-1 \[paused_drive,queued_schedule\]"):
+        log.carry_back(src_paused_start, out_paused, lock_path=tmp_path / "lk-paused", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_paused.exists() and not log.DriveLog(src_paused_start, readonly=True).fenced()
+
+    # Queued news on a stopped-work drive (NOT paused) and OLD automatic card edit each refuse before fencing!
+    src_stopped_news = tmp_path / "hard-stopped-news.db"
+    shutil.copy2(src, src_stopped_news)
+    with closing((sn := log.DriveLog(src_stopped_news)).db):
+        s_news = State(seq=10).put(
+            Lane(id="lane-stopped-news", wait=None, channel="Cn", pending=(42,)),
+            Ask(id="ask-stopped-news", wait=None, words="Stopped synthetic drive", source="Cn/1", lane="lane-stopped-news", stopped="done"),
+            Follower(id="cci:ccu", wait=None, attempt=1, cursor=8),
+            Budget(id=BUDGET, wait=None, ceilings={"0": 410.0, "1": 290.0, "2": 170.0}, meta=0.0, zone="UTC", drive=230.0, scoped=True),
+        )
+        sn.persist("ask-stopped-news", State(), s_news, {}, full=True)
+    out_news = tmp_path / "hard-stopped-news-out.db"
+    with pytest.raises(StateError, match=r"WOULD START:.*role=owner lane=lane-stopped-news about=lane-stopped-news \[queued_news\]"):
+        log.carry_back(src_stopped_news, out_news, lock_path=tmp_path / "lk-news", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_news.exists() and not log.DriveLog(src_stopped_news, readonly=True).fenced()
+
+    src_auto_card = tmp_path / "hard-auto-card.db"
+    shutil.copy2(src, src_auto_card)
+    with closing((sc := log.DriveLog(src_auto_card)).db):
+        sa_c = sc.load("ask-1").put(
+            Decision(id="dec-stale", wait=None, ask="ask-1", lane=META, doc={"title": "Stale", "blocks": []}, answer="Yes", answered_at=1.0),
+            Post(id="post-stale", wait=None, about="dec-stale", channel="Cm", doc={"title": "Stale", "blocks": []}, at=1.0, ref="Cm/99"),
+        )
+        sc.persist("ask-1", sc.load("ask-1"), sa_c, {})
+    out_card = tmp_path / "hard-auto-card-out.db"
+    with pytest.raises(StateError, match=r"WOULD PUBLISH: post=post-stale about=dec-stale \[auto_card_edit\]"):
+        log.carry_back(src_auto_card, out_card, lock_path=tmp_path / "lk-card", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_card.exists() and not log.DriveLog(src_auto_card, readonly=True).fenced()
+
+    # (d) Working remote box blocks independently without fencing source or creating destination.
+    src_box = tmp_path / "hard-box.db"
+    shutil.copy2(src, src_box)
+    with closing((sb := log.DriveLog(src_box)).db):
+        sa_b = sb.load("ask-1").put(Run(id="run-box-live", wait=Wait(deadline=999.0), role="builder", about="ask-1", lane=META, host="box-1", workspace="ws-live"))
+        sb.persist("ask-1", sb.load("ask-1"), sa_b, {})
+    out_box = tmp_path / "hard-box-out.db"
+    with pytest.raises(StateError, match="working remote box"):
+        log.carry_back(src_box, out_box, lock_path=tmp_path / "lk-box", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_box.exists()
+    with closing((ro_bx := log.DriveLog(src_box, readonly=True)).db):
+        assert not ro_bx.fenced()
+
+    # (e) Fence/publish interruption leaves source unfenced and recoverable (no stranded fence if os.replace fails).
+    src_pub = tmp_path / "hard-pub.db"
+    shutil.copy2(src, src_pub)
+    real_replace = os.replace
+
+    def fail_dest_replace(a: Any, b: Any) -> None:
+        if Path(b).name == "hard-pub-out.db":
+            raise OSError("simulated publish failure")
+        real_replace(a, b)
+
+    monkeypatch.setattr(os, "replace", fail_dest_replace)
+    out_pub = tmp_path / "hard-pub-out.db"
+    with pytest.raises(OSError, match="simulated publish failure"):
+        log.carry_back(src_pub, out_pub, lock_path=tmp_path / "lk-pub", handoff=empty_ho, config_path=ok_cfg, mail_source=auth_src)
+    assert not out_pub.exists()
+    with closing((ro_pub := log.DriveLog(src_pub, readonly=True)).db):
+        assert not ro_pub.fenced()
+    monkeypatch.undo()
+
+    # Clean store with exact shared skew handoff INCLUDING operator target has 0 manual items (and duplicate operator is reported).
+    clean = tmp_path / "clean-shared-op.db"
+    st_c = log.DriveLog(clean)
+    st_c.persist("ask-1", State(), State(seq=10).put(Lane(id=META, wait=None, channel="Cm"), Ask(id="ask-1", wait=OWNER, words="a", source="Cm/1", lane=META, operator="op-a"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=8), b_a), {}, full=True)
+    st_c.persist("ask-2", State(), State(seq=10).put(Lane(id="lane-b", wait=None, channel="Cb"), Ask(id="ask-2", wait=OWNER, words="b", source="Cb/1", lane="lane-b", operator="op-b"), Follower(id="cci:ccu", wait=None, attempt=1, cursor=5), b_b), {}, full=True)
+    st_c.db.close()
+    good_cfg = tmp_path / "good-old.toml"
+    good_cfg.write_text('owner = "U1"\n[budget]\nmeta = 0.25\nmeta_base = 65.0\nzone = "UTC"\ndrive = 230.0\n[budget.ceilings]\n0 = 410.0\n1 = 290.0\n2 = 170.0\nask-1 = 420.0\nask-2 = 150.0\n')
+    good_entries = [
+        {"seq": 6, "drive": "ask-2", "target": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu"], "text": "note 6"},
+        {"seq": 7, "drive": "ask-2", "target": "lane-b", "mailbox": "cci:ccu", "to": ["lane-b@ccu", "operator@ccu"], "text": "note 7"},
+        {"seq": 7, "drive": "operator", "target": "operator", "mailbox": "cci:ccu", "to": ["lane-b@ccu", "operator@ccu"], "text": "note 7"},
+        {"seq": 8, "drive": "ask-2", "target": "op-b", "mailbox": "cci:ccu", "to": ["op-b@ccu"], "text": "note 8"},
+    ]
+    good_ho = tmp_path / "good-ho.json"
+    good_ho.write_text(json.dumps({
+        "mailbox": "cci:ccu", "cursor": 8, "cursors": {"ask-1": 8, "ask-2": 5},
+        "since": 5, "through": 8, "covered_seqs": [6, 7, 8], "entries": good_entries,
+    }))
+    pre_clean = log.carry_back_preflight(clean, handoff=good_ho, config_path=good_cfg, mail_source=auth_src)
+    assert pre_clean.ok and not pre_clean.manual
+    dup_ho = tmp_path / "dup-op-ho.json"
+    dup_ho.write_text(json.dumps({
+        "mailbox": "cci:ccu", "cursor": 8, "cursors": {"ask-1": 8, "ask-2": 5},
+        "since": 5, "through": 8, "covered_seqs": [6, 7, 8], "entries": [*good_entries, good_entries[2]],
+    }))
+    assert any("duplicate handoff entry (7, operator, operator)" in m for m in log.carry_back_preflight(clean, handoff=dup_ho, config_path=good_cfg, mail_source=auth_src).manual)
+    out_clean = tmp_path / "clean-out.db"
+    log.carry_back(clean, out_clean, lock_path=tmp_path / "lk-clean", handoff=good_ho, config_path=good_cfg, mail_source=auth_src)
+    assert out_clean.is_file()
 
 

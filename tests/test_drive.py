@@ -11,7 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import changes, cli, drive, hosts, pages, pi, run, spend
-from cc_unichat.daemon import Daemon, logged
+from cc_unichat.daemon import START_PREP, Daemon, logged
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
@@ -8549,6 +8549,7 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
     )
     (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
     monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setitem(START_PREP, "claim", 2)
     monkeypatch.setattr(run, "REPOS", {})
     monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
 
