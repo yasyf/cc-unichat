@@ -3710,6 +3710,15 @@ def _inspect_carry_back(
             f"Alert subjects ({len(alerts)} across {len(by_d)} drive(s): {per_d}) "
             f"excluded from OLD {OLD_RETURN_SHA[:12]}; source retained for manual review (no resend)"
         )
+    for d in non_inert:
+        if (st := states.get(d)) is None:
+            continue
+        for a in sorted(st.of(Ask), key=lambda x: x.id):
+            if a.open and a.lane is None and a.about and isinstance(st.subjects.get(a.about), Ask):
+                manual.append(
+                    f"pending early thread reply {d}:{a.id} (parent={a.about}) awaiting placement: "
+                    f"OLD {OLD_RETURN_SHA[:12]} lacks early reply placement; manual follow-up (no auto-resend)"
+                )
     spend_info = _spend_review(subs.get("budget"), config_path, manual, {d: states[d] for d in non_inert if d in states})
     preflight = ReturnPreflight(
         source=str(src), target_sha=OLD_RETURN_SHA, source_stamp=source_stamp,

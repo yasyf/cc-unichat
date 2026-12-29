@@ -5002,3 +5002,70 @@ def test_carry_back_permits_simultaneous_manual_differences_with_handoff_and_enf
     log.carry_back(clean, out_clean, lock_path=tmp_path / "lk-clean", handoff=good_ho, config_path=good_cfg, mail_source=auth_src)
     assert out_clean.is_file()
 
+
+def test_carry_back_preflight_reports_pending_early_reply_ids_only_without_blocking(tmp_path: Path) -> None:
+    from cc_unichat import threads  # noqa: F401
+
+    db_path = tmp_path / "early-return.db"
+    cfg_path = tmp_path / "old-cfg.toml"
+    cfg_path.write_text(
+        'owner = "U1"\n[budget]\nmeta = 0.0\nzone = "UTC"\ndrive = 200.0\n[budget.ceilings]\n0 = 400.0\n1 = 200.0\n2 = 100.0\n'
+    )
+    b = Budget(
+        id=BUDGET,
+        wait=None,
+        ceilings={"0": 400.0, "1": 200.0, "2": 100.0},
+        meta=0.0,
+        zone="UTC",
+        drive=200.0,
+        scoped=True,
+    )
+    root_ts = "1700000000.000100"
+    root_link = "https://acme.slack.com/archives/C1/p1700000000000100"
+    reply_link = "https://acme.slack.com/archives/C1/p1700000000000200"
+    secret_words = "PRIVATE-EARLY-REPLY-BODY-DO-NOT-LEAK"
+
+    store = log.DriveLog(db_path)
+    st = State(seq=2).put(
+        Lane(id="lane-a", wait=None, channel="C1", asks=frozenset({"ask-1"})),
+        Ask(id="ask-1", wait=OWNER, words="existing drive", source="C1/1", lane="lane-a"),
+        b,
+    )
+    store.persist("ask-1", State(), st, {}, full=True)
+    st, _ = store.append("ask-1", st, 100.0, "owner.said", root_link, {"text": "new root", "channel": "C1"})
+    root_id = f"ask-{st.seq}"
+    st, _ = store.append(
+        "ask-1",
+        st,
+        101.0,
+        "owner.said",
+        reply_link,
+        {"text": secret_words, "channel": "C1", "thread": root_ts},
+    )
+    reply_id = f"ask-{st.seq}"
+    # Clear pending judge outbox so only the pending early reply manual item is under test.
+    if pend := [oid for oid, _ in store.pending("ask-1")]:
+        store.drop("ask-1", *pend)
+    assert st[reply_id].open and st[reply_id].lane is None and st[reply_id].about == root_id
+    store.db.close()
+
+    pre = log.carry_back_preflight(db_path, config_path=cfg_path)
+    assert pre.ok and pre.blockers == ()
+    early_notes = [m for m in pre.manual if "pending early thread reply" in m]
+    assert len(early_notes) == 1
+    note_line = early_notes[0]
+    assert f"ask-1:{reply_id}" in note_line and f"parent={root_id}" in note_line
+    assert "manual follow-up" in note_line and "no auto-resend" in note_line
+    assert secret_words not in note_line and secret_words not in pre.format()
+
+    out_db = tmp_path / "early-return-old.db"
+    log.carry_back(db_path, out_db, lock_path=tmp_path / "lk-early", config_path=cfg_path)
+    assert out_db.is_file()
+    with closing((legacy := Log(out_db, readonly=True)).db):
+        loaded, _, _, _ = log.load_state(legacy.db)
+        assert loaded is not None and reply_id in loaded.subjects
+        kept = loaded[reply_id]
+        assert kept.open and kept.lane is None and kept.about == root_id
+        assert not [oid for oid, _ in legacy.pending() if oid.startswith("resend")]
+
+
