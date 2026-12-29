@@ -3967,10 +3967,10 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             store.items["orbiter"]["running"] = [
                 {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
             ]
-            # Real 5d82fff6 server detail shape: open queued tasks appear in work as working with no run.
+            # Daemon guarantees status:"queued" for queued tasks; keep one older working-shaped entry too to prove no duplicates for either.
             store.items["orbiter"]["work"] = [
                 {"id": "task-w1", "title": "Build preview assets", "status": "working"},
-                {"id": "task-q1", "title": "Re-index archive shards", "status": "working"},
+                {"id": "task-q1", "title": "Re-index archive shards", "status": "queued"},
                 {"id": "task-q2", "title": "Verify warm cache", "status": "working"},
             ]
             store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
@@ -3982,6 +3982,12 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             store.items["harbor"]["state"] = "paused"
             store.items["harbor"]["active"] = False
             store.items["harbor"]["coordinator"] = None
+            store.items["harbor"]["running"] = []
+            store.items["harbor"]["stoppable"] = {}
+            store.items["harbor"]["queued_stoppable"] = []
+            store.items["harbor"]["work"] = [
+                {"id": "task-hq1", "title": "Await nightly snapshot", "status": "queued"},
+            ]
             store.items["harbor"]["questions"] = [
                 {"request_id": "q-harbor-1", "text": "Is the nightly backup encrypted?", "reply": "Yes, KMS key rotation is enabled."},
             ]
@@ -4153,7 +4159,7 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-success-{label}.png"), full_page=True)
 
-            # 5b. Paused drive disables question sends while preserving unsent drafts and existing replies.
+            # 5b. Paused drive disables question sends, preserves drafts/replies, and renders queued work once under Queued with no Stop.
             page.locator(".decision-questions[data-about='d-oldest'] [data-question-trigger='d-oldest']").click()
             paused_form = page.locator(".decision-questions[data-about='d-oldest'] .question-form")
             paused_form.wait_for(state="visible", timeout=5000)
@@ -4165,19 +4171,28 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
                 store.items["orbiter"]["coordinator"] = None
                 store.items["orbiter"]["stoppable"] = {}
                 store.items["orbiter"]["queued_stoppable"] = []
+                store.items["orbiter"]["work"] = [
+                    {"id": "task-w1", "title": "Build preview assets", "status": "working"},
+                    {"id": "task-pq1", "title": "Replay paused shard", "status": "queued"},
+                ]
             store.emit_stream("orbiter", {"state": "paused", "active": False})
             paused_form.locator(".question-submit:disabled").wait_for(state="visible", timeout=5000)
             assert "Drive paused" in paused_form.inner_text()
             assert paused_form.locator(".question-input").input_value() == "Keep draft while paused"
             assert paused_form.locator(".question-input").get_attribute("readonly") is not None
             assert "Yes, standby compute is in the current budget." in page.locator(".decision-questions[data-about='d-oldest']").inner_text()
+            assert page.locator(".queued-group .queued-item[data-task-id='task-pq1']").count() == 1
+            assert "Replay paused shard" in page.locator(".queued-group").inner_text()
+            assert "Replay paused shard" not in page.locator(".running-group").inner_text()
+            assert "Build preview assets" in page.locator(".running-group").inner_text()
+            assert page.locator(".stop-worker-control").count() == 0
             paused_form.locator(".question-input").press("Control+Enter")
             page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
             assert len(store.acts) == acts_before_pause, "Paused drive must not send questions"
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-questions-paused-{label}.png"), full_page=False)
 
-            # 6. Drive switch isolation: paused Harbor shows only Harbor's replies, keeps sends disabled, clears Orbiter state.
+            # 6. Drive switch isolation: paused Harbor shows queued task once without Stop, replies preserved, sends disabled.
             _switch_drive(page, "harbor")
             page.locator("#drive-name", has_text="Harbor").wait_for(timeout=5000)
             h_item = page.locator("#questions-card .question-item[data-request-id='q-harbor-1']")
@@ -4186,6 +4201,15 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert page.locator("#questions-card .question-preserved-refusal").count() == 0
             assert page.locator("#questions-card .question-item").count() == 1
             assert page.locator(".stop-status").count() == 0
+            assert page.locator(".running-group").count() == 0
+            h_queued = page.locator(".queued-group .queued-item[data-task-id='task-hq1']")
+            h_queued.wait_for(state="visible", timeout=5000)
+            assert h_queued.count() == 1 and "Await nightly snapshot" in h_queued.inner_text()
+            assert page.locator(".stop-worker-control").count() == 0
+            h_queued.scroll_into_view_if_needed()
+            _assert_in_viewport(page, ".queued-group .queued-item[data-task-id='task-hq1']")
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-paused-queue-{label}.png"), full_page=False)
             page.keyboard.press("/")
             assert page.locator("#questions-card .question-form").count() == 0
             page.locator("#questions-card [data-question-trigger='general']").click()

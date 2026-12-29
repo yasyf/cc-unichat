@@ -4,7 +4,7 @@ import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDr
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
 import { FinishedWorkers, RunSteps, useScopedPages, type PageResult } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
-import { createRequestId, fetchJson, formatUsd, isDriveActive, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
+import { createRequestId, fetchJson, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
 
 type OptStr = string | null | undefined;
 type Rec = Record<string, unknown>;
@@ -99,6 +99,7 @@ export const getBlockingCount = (decision: { blocking?: unknown; blockers?: unkn
 const runKeys = (r: Rec) => [r.id, r.about, r.run, r.task].map(nonEmptyText).filter(Boolean);
 const runTitle = (r: Rec) => ["title", "summary", "task_title", "advances", "id", "task"].map((k) => nonEmptyText(r[k])).find(Boolean) || "";
 const isActiveWork = (r: Rec) => r.live === true || r.running === true || ["running", "working", "in_progress"].includes(nonEmptyText(r.status).toLowerCase());
+const isQueuedWork = (r: Rec) => nonEmptyText(r.status).toLowerCase() === "queued" && r.live !== true && r.running !== true;
 
 function formatWho(primary: Rec | null, fallback: Rec | null): string {
   const srcs = [primary, fallback].filter(isRecord);
@@ -106,15 +107,22 @@ function formatWho(primary: Rec | null, fallback: Rec | null): string {
   return joinDistinct([pick(["who", "label", "worker", "role", "owner"]), pick(["model"]), pick(["lane"])]);
 }
 
-function normalizeQueuedStoppable(raw: unknown): { task: string; title: string }[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  return raw.filter(isRecord).flatMap((e) => {
-    const task = nonEmptyText(e.task);
-    if (!task || seen.has(task)) return [];
-    seen.add(task);
-    return [{ task, title: nonEmptyText(e.title) || task }];
-  });
+function normalizeQueued(drive: DriveContextData | null | undefined, canStop: boolean): { task: string; title: string; stoppable: boolean }[] {
+  const rawStop = Array.isArray(drive?.queued_stoppable) ? drive.queued_stoppable.filter(isRecord) : [];
+  const stoppableIds = new Set(canStop ? rawStop.map((e) => nonEmptyText(e.task)).filter(Boolean) : []);
+  const byTask = new Map<string, { task: string; title: string; stoppable: boolean }>();
+  for (const w of Array.isArray(drive?.work) ? drive.work.filter(isRecord) : []) {
+    if (!isQueuedWork(w)) continue;
+    const task = nonEmptyText(w.id) || nonEmptyText(w.task);
+    if (task && !byTask.has(task)) byTask.set(task, { task, title: runTitle(w) || task, stoppable: stoppableIds.has(task) });
+  }
+  if (canStop) {
+    for (const e of rawStop) {
+      const task = nonEmptyText(e.task);
+      if (task && !byTask.has(task)) byTask.set(task, { task, title: nonEmptyText(e.title) || task, stoppable: true });
+    }
+  }
+  return Array.from(byTask.values());
 }
 
 function normalizeRunning(drive: DriveContextData | null | undefined, queuedIds: ReadonlySet<string>) {
@@ -210,7 +218,8 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
   const stop = useDriveStop(driveId, onStop, onRefreshDrive, drive);
 
   const counts = isRecord(drive?.counts) ? Object.entries(drive.counts).filter(([k, v]) => k.trim().length > 0 && isPositiveInt(v)) : [];
-  const queued = onStop ? normalizeQueuedStoppable(drive?.queued_stoppable) : [];
+  const canStop = Boolean(onStop && !isDrivePaused(drive));
+  const queued = normalizeQueued(drive, canStop);
   const running = normalizeRunning(drive, new Set(queued.map((q) => q.task)));
   const past = normalizePastDecisions(drive?.past_decisions);
   const spend = normalizeSpend(drive?.spend), approvals = normalizeApprovals(drive?.approvals), progress = normalizeProgress(drive?.progress);
@@ -253,7 +262,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
             <ContextGroup className="running-group" label="Running now">
               <ul className={`running-list ${LIST_CLS} gap-1.5`}>
                 {running.map((item, i) => {
-                  const stopTask = onStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
+                  const stopTask = canStop && item.runId && stoppable ? nonEmptyText(stoppable[item.runId]) : "";
                   return (
                     <li key={item.id || `${item.title}-${i}`} className={`running-item ${WORKER_ROW_CLS}`} data-run-id={item.id || undefined} data-about={item.about || undefined}>
                       <span className="running-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
@@ -274,7 +283,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                   <li key={item.task} className={`queued-item ${WORKER_ROW_CLS}`} data-task-id={item.task}>
                     <span className="queued-title min-w-0 flex-1 [overflow-wrap:anywhere]">{item.title}</span>
                     <Badge variant="waiting" className="queued-badge">Queued</Badge>
-                    <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />
+                    {item.stoppable && <StopWorkerControl driveId={drive.id} taskId={item.task} runId={null} title={item.title} onSubmitStop={stop.submit} />}
                   </li>
                 ))}
               </ul>

@@ -59,7 +59,7 @@ test("DriveContext renders Ask coordinator and Stop controls only for eligible c
   expect(pausedHtml).not.toContain("stop-worker-trigger");
 });
 
-test("DriveContext filters real-shape queued work IDs out of Running now and renders queued stop controls once", () => {
+test("DriveContext renders queued work once under Queued with Stop only when active and permitted", () => {
   const html = renderToStaticMarkup(
     <DriveContext
       drive={{
@@ -71,8 +71,9 @@ test("DriveContext filters real-shape queued work IDs out of Running now and ren
         running: [{ id: "run-w1", title: "Build index", about: "task-w1", role: "implement" }],
         work: [
           { id: "task-w1", title: "Build index", status: "working" },
-          { id: "task-q1", title: "Verify warm cache", status: "working" },
-          { id: "task-q2", title: "Fallback queue title", status: "working" },
+          { id: "task-q1", title: "Verify warm cache", status: "queued" },
+          { id: "task-q-parent", title: "Parent queued task", status: "queued" },
+          { id: "task-q2", title: "Legacy working fallback", status: "working" },
           { id: "task-other", title: "Unrun active task", status: "working" },
         ],
         queued_stoppable: [
@@ -89,18 +90,52 @@ test("DriveContext filters real-shape queued work IDs out of Running now and ren
   expect(runningHtml).toContain('data-task-id="task-w1" data-run-id="run-w1"');
   expect(runningHtml).toContain("Unrun active task");
   expect(runningHtml).not.toContain("Verify warm cache");
-  expect(runningHtml).not.toContain("Fallback queue title");
+  expect(runningHtml).not.toContain("Parent queued task");
+  expect(runningHtml).not.toContain("Legacy working fallback");
   expect(queuedHtml).toContain('data-task-id="task-q1" data-queued="true"');
   expect(queuedHtml).toContain('aria-label="Stop Verify warm cache"');
+  expect(queuedHtml).toContain('data-task-id="task-q-parent"');
+  expect(queuedHtml).not.toContain('aria-label="Stop Parent queued task"');
   expect(queuedHtml).toContain('data-task-id="task-q2" data-queued="true"');
   expect(queuedHtml).not.toContain("Duplicate ignored");
 
-  const readOnlyHtml = renderToStaticMarkup(
+  const pausedHtml = renderToStaticMarkup(
     <DriveContext
-      drive={{ id: "orbiter", name: "Orbiter", queued_stoppable: [{ task: "task-q1", title: "Verify warm cache" }] }}
+      drive={{
+        id: "beacon",
+        name: "Beacon",
+        state: "paused",
+        active: false,
+        running: [{ id: "run-w1", title: "Paused worker", about: "task-w1", role: "implement" }],
+        stoppable: { "run-w1": "task-w1" },
+        work: [{ id: "task-pq1", title: "Paused queued audit", status: "queued" }],
+        queued_stoppable: [{ task: "task-pq1", title: "Paused queued audit" }],
+      }}
+      onStop={noopAction}
     />,
   );
-  expect(readOnlyHtml).not.toContain("queued-group");
+  const pausedRunHtml = pausedHtml.slice(pausedHtml.indexOf("running-group"), pausedHtml.indexOf("queued-group"));
+  const pausedQueuedHtml = pausedHtml.slice(pausedHtml.indexOf("queued-group"));
+  expect(pausedRunHtml).toContain("Paused worker");
+  expect(pausedRunHtml).not.toContain("Paused queued audit");
+  expect(pausedQueuedHtml).toContain('data-task-id="task-pq1"');
+  expect(pausedQueuedHtml).toContain("Paused queued audit");
+  expect(pausedHtml).not.toContain("stop-worker-control");
+
+  const readOnlyQueuedHtml = renderToStaticMarkup(
+    <DriveContext
+      drive={{
+        id: "orbiter",
+        name: "Orbiter",
+        work: [{ id: "task-ro-q", title: "Read-only queued", status: "queued" }],
+        queued_stoppable: [{ task: "task-ro-q", title: "Read-only queued" }],
+      }}
+    />,
+  );
+  expect(readOnlyQueuedHtml).toContain("queued-group");
+  expect(readOnlyQueuedHtml).toContain('data-task-id="task-ro-q"');
+  expect(readOnlyQueuedHtml).not.toContain("running-group");
+  expect(readOnlyQueuedHtml).not.toContain("stop-worker-control");
 });
 
 test("Scoped questions normalize cleanly, separate active item replies from drive card, and stay distinct from CoordinatorAsk", () => {
