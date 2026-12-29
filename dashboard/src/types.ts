@@ -158,12 +158,3 @@ export function pickDefaultDriveId(drives: readonly DriveSummaryItem[]): string 
   const { waiting, active, older } = partitionDrives(drives);
   return waiting[0]?.id ?? active[0]?.id ?? older[0]?.id ?? drives[0].id;
 }
-
-export function resolveHeaderState(
-  driveData: DriveData | null,
-  summary: DriveSummaryItem | null,
-): { text: string; active: boolean } | null {
-  const source = driveData ?? summary;
-  const text = nonEmptyText(source?.state);
-  return text ? { text, active: isDriveActive(source) } : null;
-}

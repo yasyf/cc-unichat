@@ -126,21 +126,25 @@ def _initial_drives() -> dict[str, dict]:
                 {
                     "id": "d-unknown",
                     "title": "Keep <script>alert(1)</script> literal?",
-                    "explanation": (
-                        "Plain text only: <img src=x onerror=alert(1)> must never run; "
-                        "unsupported {page-dec-abc|bad id}, {page-dec-99| }, {page-dec-99|}, and "
-                        "{https://external.example|nope} stay plain."
-                    ),
-                    "reason": "",
-                    "tables": [
+                    "card_blocks": [
                         {
+                            "kind": "text",
+                            "text": (
+                                "Plain text only: <img src=x onerror=alert(1)> must never run; "
+                                "unsupported {page-dec-abc|bad id}, {page-dec-99| }, {page-dec-99|}, and "
+                                "{javascript:alert(1)|nope} stay plain."
+                            ),
+                        },
+                        {
+                            "kind": "table",
                             "columns": ["Field", "Raw value"],
                             "rows": [
                                 ["Tag", "<b>bold</b>"],
                                 ["Link", "javascript:alert(1)"],
                             ],
-                        }
+                        },
                     ],
+                    "reason": "",
                     "consequences": {
                         "Keep literal": "Preserves <em>raw</em> characters verbatim.",
                     },
@@ -155,22 +159,27 @@ def _initial_drives() -> dict[str, dict]:
                 {
                     "id": "d-oldest",
                     "title": "Pick staging region for synthetic rollout",
-                    "explanation": (
-                        "Staging traffic needs a single primary region before synthetic load checks begin. "
-                        "Review {page-dec-42|staging brief} for the baseline probe schedule; unsupported "
-                        "{page-dec-bad|raw fallback} stays literal.\n\n"
-                        "Synthetic traffic replays three hourly batches across two isolated test runners so "
-                        "cold caches, artifact transfer overhead, and failover checks are measured separately "
-                        "without affecting any external systems.\n\n"
-                        "Choosing a region now locks only the synthetic staging target for this practice run "
-                        "and keeps the full comparison table available below the choices for quick reference."
-                    ),
-                    "reason": (
-                        "Matches synthetic artifact storage and keeps median probe latency lowest "
-                        "(see {page-dec-43|latency note})."
-                    ),
-                    "tables": [
+                    "card_blocks": [
                         {
+                            "kind": "text",
+                            "text": (
+                                "Staging traffic needs a single primary region before synthetic load checks begin. "
+                                "Review {page-dec-42|staging brief} for the baseline probe schedule; unsupported "
+                                "{page-dec-bad|raw fallback} stays literal."
+                            ),
+                        },
+                        {
+                            "kind": "text",
+                            "text": (
+                                "Synthetic traffic replays three hourly batches across two isolated test runners so "
+                                "cold caches, artifact transfer overhead, and failover checks are measured separately "
+                                "without affecting any external systems.\n\n"
+                                "Choosing a region now locks only the synthetic staging target for this practice run "
+                                "and keeps the full comparison table available below the choices for quick reference."
+                            ),
+                        },
+                        {
+                            "kind": "table",
                             "columns": [
                                 "Region",
                                 "Median latency",
@@ -201,8 +210,12 @@ def _initial_drives() -> dict[str, dict]:
                                     "Delays synthetic rollout until another staging practice window opens",
                                 ],
                             ],
-                        }
+                        },
                     ],
+                    "reason": (
+                        "Matches synthetic artifact storage and keeps median probe latency lowest "
+                        "(see {page-dec-43|latency note})."
+                    ),
                     "consequences": {
                         "US-West": (
                             "Starts synthetic rollout immediately using the local artifact mirror "
@@ -969,16 +982,18 @@ def _switch_drive(page, drive_id: str, *, via_older: bool = False) -> None:
 
 
 def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
-    exp = page.locator(".decision-explanation")
-    exp.wait_for(state="visible", timeout=5000)
-    assert "Staging traffic needs a single primary region" in exp.inner_text()
-    assert "{page-dec-bad|raw fallback}" in exp.inner_text()
+    lead = page.locator(".decision-lead")
+    lead.wait_for(state="visible", timeout=5000)
+    assert "Staging traffic needs a single primary region" in lead.inner_text()
+    assert "{page-dec-bad|raw fallback}" in lead.inner_text()
+    comp = page.locator(".decision-comparison")
+    comp.wait_for(state="visible", timeout=5000)
     title_box = page.locator(".decision-title").bounding_box()
     opt_box = page.locator(".options-section").bounding_box()
-    exp_box = exp.bounding_box()
-    assert title_box and opt_box and exp_box
-    assert title_box["y"] < opt_box["y"] < exp_box["y"], (
-        "One-tap choices must appear immediately under title before long details"
+    comp_box = comp.bounding_box()
+    assert title_box and opt_box and comp_box
+    assert title_box["y"] < opt_box["y"] < comp_box["y"], (
+        "One-tap choices must appear ahead of long comparison details"
     )
 
     if is_phone:
@@ -1042,7 +1057,7 @@ def _assert_orbiter_oldest_evidence(page, *, is_phone: bool) -> None:
     assert page.locator(".option-btn a").count() == 0, "Links must never nest inside answer buttons"
 
     for selector, href, label in (
-        (".decision-explanation a.inline-page-link", "/api/pages/page-dec-42", "staging brief"),
+        (".decision-lead a.inline-page-link", "/api/pages/page-dec-42", "staging brief"),
         (".recommendation-reason a.inline-page-link", "/api/pages/page-dec-43", "latency note"),
         (".evidence-table tbody td a.inline-page-link", "/api/pages/page-dec-44", "mirror spec"),
         (
@@ -1168,12 +1183,12 @@ def _run_phone_flow(browser, origin: str, store: SyntheticStore, shot_dir: Path 
     assert page.evaluate("document.activeElement === document.querySelector('.decision-title')"), (
         "Selecting from Waiting must focus the new decision title"
     )
-    unknown_exp = page.locator(".decision-explanation").inner_text()
+    unknown_exp = page.locator(".decision-lead").inner_text()
     assert "<img src=x onerror=alert(1)>" in unknown_exp
     assert "{page-dec-abc|bad id}" in unknown_exp
     assert "{page-dec-99| }" in unknown_exp
     assert "{page-dec-99|}" in unknown_exp
-    assert "{https://external.example|nope}" in unknown_exp
+    assert "{javascript:alert(1)|nope}" in unknown_exp
     assert page.locator("a.inline-page-link").count() == 0
     assert "<b>bold</b>" in page.locator(".evidence-table").inner_text()
     assert "<em>raw</em>" in page.locator(".option-item[data-choice='Keep literal'] .option-consequence").inner_text()
@@ -1769,7 +1784,7 @@ def _synthetic_blocks_decision() -> dict:
         "blocking": 1,
         "bundle": None,
         "revision": "rev-b1",
-        "blocks": [
+        "page_blocks": [
             {
                 "kind": "text",
                 "title": "Overview",
@@ -1782,6 +1797,7 @@ def _synthetic_blocks_decision() -> dict:
             {
                 "kind": "links",
                 "title": "References",
+                "fold": False,
                 "items": [
                     {"label": "Spec note", "target": "page-dec-89", "note": "Synthetic baseline"},
                     {"label": "External doc", "href": "https://docs.example/cache"},
@@ -1791,6 +1807,7 @@ def _synthetic_blocks_decision() -> dict:
             {
                 "kind": "table",
                 "title": "Synthetic metrics",
+                "fold": False,
                 "columns": ["Layout", "p99", "Memory", "Notes"],
                 "rows": [
                     ["Partitioned", {"text": "14 ms", "tone": "good"}, "240 MB", "See {page-dec-90|shard plan}"],
@@ -1816,6 +1833,7 @@ def _synthetic_blocks_decision() -> dict:
             {
                 "kind": "visual",
                 "visual": "compare",
+                "fold": False,
                 "source": json.dumps({
                     "options": [
                         {"name": "Partitioned", "recommended": True, "points": ["+ 3x lower p99", "- +80 MB RAM"]},
@@ -1879,6 +1897,7 @@ def _synthetic_blocks_decision() -> dict:
             {
                 "kind": "visual",
                 "visual": "code:python",
+                "fold": False,
                 "source": "def shard_for(key: str) -> int:\n    return hash(key) % 2\n",
             },
             {
@@ -2512,6 +2531,59 @@ def _run_native_blocks_flow(browser, origin: str, store: SyntheticStore, shot_di
         assert page.evaluate(
             "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
         ), f"Horizontal overflow on story/links {label}"
+
+        # Audit 876273 regression: distinct card Mermaid visual stays visible alongside page_blocks
+        with store.lock:
+            store.items["native"]["decisions"].append(
+                {
+                    "id": "n-mermaid",
+                    "title": "Keep synthetic ring buffer ahead of archive?",
+                    "story": "Bursts hit the archive writer when nightly exports overlap.",
+                    "links": {},
+                    "reason": "Ring buffer smooths bursts without blocking ingest.",
+                    "consequences": {
+                        "Keep buffer": "Absorbs burst traffic before writing to archive.",
+                        "Direct write": "Drops buffer memory but stalls ingest on burst.",
+                    },
+                    "page_url": None,
+                    "since": 1700004000,
+                    "options": [_opt("opt-keep-buf", "Keep buffer"), _opt("opt-direct", "Direct write")],
+                    "recommended": "Keep buffer",
+                    "blocking": None,
+                    "revision": "rev-n4",
+                    "card_blocks": [
+                        {
+                            "kind": "visual",
+                            "visual": "mermaid",
+                            "source": "flowchart LR\n  ing[Ingest] --> buf[Ring buffer] --> sink[Archive sink]",
+                            "caption": "Card pipeline flow",
+                        },
+                        {"kind": "options", "options": [{"label": "Keep buffer"}, {"label": "Direct write"}], "recommended": "Keep buffer"},
+                    ],
+                    "page_blocks": [
+                        {"kind": "text", "title": "Operational notes", "text": "Page adds context without replacing the card diagram."},
+                        {"kind": "compare", "options": [
+                            {"title": "Keep buffer", "recommended": True, "points": ["+ Smooths nightly burst"]},
+                            {"title": "Direct write", "points": ["- Stalls ingest under burst"]},
+                        ]},
+                    ],
+                }
+            )
+            store.items["native"]["waiting"] = len(store.items["native"]["decisions"])
+        store.emit_stream("native", {"decisions": {"n-mermaid": {"id": "n-mermaid"}}})
+        page.locator(".waiting-item[data-decision-id='n-mermaid']").wait_for(state="visible", timeout=5000)
+        page.locator(".waiting-item[data-decision-id='n-mermaid']").click()
+        page.locator(".decision-title", has_text="Keep synthetic ring buffer ahead of archive?").wait_for(timeout=5000)
+        mermaid_wrap = page.locator(".decision-blocks[data-source='page_blocks']")
+        mermaid_wrap.wait_for(state="visible", timeout=5000)
+        assert mermaid_wrap.locator("svg.pb-svg-diagram").count() == 1
+        assert mermaid_wrap.locator(".pb-graph-node[data-node-id='buf']").count() == 1
+        assert "Card pipeline flow" in mermaid_wrap.inner_text()
+        assert "Page adds context without replacing the card diagram." in mermaid_wrap.inner_text()
+        _assert_layout_and_banner(page)
+        if shot_dir:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(shot_dir / f"{label}-card-mermaid-with-page.png"), full_page=True)
 
         # The applet's external image may be attempted, but its CSP must refuse it before the network
         loaded = [r for r in bad_requests if r not in csp_blocked]
@@ -3423,9 +3495,9 @@ def _run_stream_flow(browser, origin: str, store: SyntheticStore) -> None:
     )
     _wait_until(lambda: store.active_stream_drives() == ["orbiter"], label="orbiter stream")
     assert store.stream_requests == [{"drive": "orbiter", "last_event_id": 0}], store.stream_requests
-    assert api_gets == ["/api/drives", "/api/drives/orbiter"], api_gets
+    assert api_gets[:2] == ["/api/drives", "/api/drives/orbiter"] and len(api_gets) == 3 and "/pages/" in api_gets[2], api_gets
     time.sleep(0.25)
-    assert api_gets == ["/api/drives", "/api/drives/orbiter"], f"Unexpected polling: {api_gets}"
+    assert len(api_gets) == 3, f"Unexpected polling: {api_gets}"
 
     # Interact with trial iframe, then emit a real change unrelated to the selected decision -> trial state stays intact
     frame = page.frame_locator(".decision-trial iframe.pb-custom-frame")
@@ -3575,7 +3647,7 @@ def _run_trial_contrast_flow(browser, origin: str, store: SyntheticStore) -> Non
                     "page_url": None, "since": 1700003000,
                     "options": [_opt("opt-steady", "Steady"), _opt("opt-burst", "Burst")],
                     "recommended": "Steady", "blocking": 1, "bundle": None,
-                    "revision": "rev-tc-1", "blocks": [custom],
+                    "revision": "rev-tc-1", "page_blocks": [custom],
                 }],
             }
         }
@@ -3659,7 +3731,7 @@ def _run_trial_dark_controls_flow(browser, origin: str, store: SyntheticStore) -
                     "page_url": None, "since": 1700003100,
                     "options": [_opt("opt-compact", "Compact"), _opt("opt-wide", "Wide")],
                     "recommended": "Compact", "blocking": 1, "bundle": None,
-                    "revision": "rev-tdc-1", "blocks": [custom],
+                    "revision": "rev-tdc-1", "page_blocks": [custom],
                 }],
             }
         }
@@ -4021,6 +4093,16 @@ def _run_scoped_questions_flow(browser, origin: str, store: SyntheticStore, scre
             assert page.locator(".queued-group .queued-item").count() == 2
             assert page.locator(".running-group .stop-worker-control[data-task-id='task-w1'][data-run-id='run-w1']").count() == 1
             assert page.locator(".queued-group .stop-worker-control[data-task-id='task-q1'][data-queued='true']").count() == 1
+            # Visual 877933: outlined Ask triggers on running & queued rows (beside Stop) meet >=24x24 target with visible border.
+            for sel in (".running-item .question-trigger", ".queued-item[data-task-id='task-q1'] .question-trigger"):
+                box = page.locator(sel).bounding_box()
+                assert box and box["width"] >= 24 and box["height"] >= 24, (sel, box)
+                bw = page.locator(sel).evaluate("(el) => parseFloat(getComputedStyle(el).borderTopWidth)")
+                assert bw >= 1, (sel, bw)
+            if screenshots_dir is not None:
+                page.locator("#context-card .running-group").scroll_into_view_if_needed()
+                page.screenshot(path=str(screenshots_dir / f"scoped-questions-rail-ask-{label}.png"), full_page=False)
+                page.evaluate("window.scrollTo(0, 0)")
 
             # 1. General question via Cmd/Ctrl+Enter + live SSE web reply (plain text XSS safe).
             page.locator("#questions-card [data-question-trigger='general']").click()

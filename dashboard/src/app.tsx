@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { ItemQuestionsSection, QuestionsCard, useScopedQuestions } from "./actions";
 import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
-import { DecisionPanel, renderCustomTrial, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
+import { DecisionPanel, renderCustomTrial, WaitingList } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { KeyboardShortcuts } from "./shortcuts";
 import { isDrivePaused, isPositiveInt, nonEmptyText } from "./types";
@@ -24,20 +24,6 @@ export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: Link
 
 export function DashboardApp(options: UseBoardOptions = {}) {
   const board = useBoard(options);
-  const retainedForPanel = React.useMemo(
-    () => (board.retainedAnswer ? { ...board.retainedAnswer, decision: board.activeDecision } : null),
-    [board.retainedAnswer, board.activeDecision],
-  );
-  const panelInFlight: PanelInFlight | null =
-    board.inFlight?.kind === "answer"
-      ? { kind: "answer", decisionId: board.inFlight.payload.id, optionId: board.inFlight.payload.option_id }
-      : board.inFlight?.kind === "undo"
-        ? { kind: "undo", decisionId: board.inFlight.id, answerSeq: board.inFlight.answer_seq }
-        : null;
-  const pendingRetry =
-    board.pendingRetry && board.pendingRetry.payload.drive === board.selectedDriveId
-      ? { decisionId: board.pendingRetry.payload.id, optionId: board.pendingRetry.payload.option_id }
-      : null;
   const hasOtherWaiting = board.drives.some((d) => d.id !== board.selectedDriveId && isPositiveInt(d.waiting));
   const hideWaiting = Boolean(board.drivesError || board.driveError || (!board.drivesLoading && board.drives.length === 0));
   const driveId = board.selectedDriveId ?? "";
@@ -105,10 +91,10 @@ export function DashboardApp(options: UseBoardOptions = {}) {
           <>
             <DecisionPanel
               decision={board.activeDecision}
-              retainedAnswer={retainedForPanel}
+              retainedAnswer={board.retainedAnswer}
               notice={board.notice}
-              pendingRetry={pendingRetry}
-              inFlight={panelInFlight}
+              pendingRetry={board.pendingRetry}
+              inFlight={board.inFlight}
               loading={board.drivesLoading || board.driveLoading}
               hasDrives={board.drives.length > 0}
               hasOtherWaitingDrives={hasOtherWaiting}
@@ -155,13 +141,7 @@ export function DashboardApp(options: UseBoardOptions = {}) {
   );
 }
 
-export function mountDashboard(container: HTMLElement, options: UseBoardOptions = {}): () => void {
-  const root = createRoot(container);
-  root.render(<DashboardApp {...options} />);
-  return () => root.unmount();
-}
-
 if (typeof document !== "undefined") {
   const mountNode = document.getElementById("root");
-  if (mountNode) mountDashboard(mountNode);
+  if (mountNode) createRoot(mountNode).render(<DashboardApp />);
 }

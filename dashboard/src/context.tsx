@@ -2,24 +2,22 @@ import * as React from "react";
 import { cn } from "cn";
 import { ActionStatusLine, CoordinatorAsk, StopWorkerControl, useDriveAsk, useDriveStop, type ActionResult, type AskPayload, type QuestionItem, type QuestionTarget, type StopPayload } from "./actions";
 import { Activity, hasActivity, type ActivityMomentInput } from "./activity";
-import { FinishedWorkers, RunSteps, useScopedPages, type PageResult } from "./run-steps";
+import { FinishedWorkers, RunSteps, useScopedPages } from "./run-steps";
 import { Badge, badgeVariants, Button, Card, CardContent, CardHeader, CardTitle, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./ui";
 import { createRequestId, fetchJson, formatUsd, isDriveActive, isDrivePaused, isPositiveInt, isPositiveSec, isRecord, joinDistinct, nonEmptyText, normalizePastDecisions, type DriveData, type PastDecision } from "./types";
 
 type OptStr = string | null | undefined;
 type Rec = Record<string, unknown>;
 interface WorkerMeta {
-  id?: OptStr; title?: OptStr; about?: OptStr; role?: OptStr; model?: OptStr;
-  run?: OptStr; task?: OptStr; label?: OptStr; worker?: OptStr; lane?: OptStr;
+  id?: OptStr; title?: OptStr; about?: OptStr; role?: OptStr; model?: OptStr; label?: OptStr; lane?: OptStr;
 }
-export interface SpendValue { usd?: number | null; window?: OptStr; zone?: OptStr; all_time_usd?: number | null; }
+export interface SpendValue { usd?: number | null; window?: OptStr; all_time_usd?: number | null; }
 export type NormalizedSpend = { usd: number; window: string; allTimeUsd: number | null };
-export type FetchDriveSpend = (driveId: string, signal?: AbortSignal) => Promise<SpendValue | null>;
 export interface DriveProgressInput { proven?: number | readonly string[] | null; remaining?: number | readonly string[] | null; }
 export interface ApprovalSummaryInput { id?: OptStr; title?: OptStr; head?: OptStr; checks?: OptStr; approval?: OptStr; lane?: OptStr; actions?: readonly string[] | null; }
 export interface BlockerInput { id?: OptStr; title?: OptStr; }
 export interface RunningInput extends WorkerMeta { started?: number | null; }
-export interface WorkInput extends WorkerMeta { status?: OptStr; live?: boolean | null; running?: boolean | null; }
+export interface WorkInput extends WorkerMeta { status?: OptStr; }
 export interface QueuedStoppableInput { task?: OptStr; title?: OptStr; }
 export interface DriveContextData extends DriveData {
   counts?: Record<string, number> | null;
@@ -40,15 +38,14 @@ export interface DriveContextData extends DriveData {
 export interface DriveContextProps {
   drive: DriveContextData | null | undefined;
   loading?: boolean; error?: string | boolean | null;
-  fetchSpend?: FetchDriveSpend;
   onAsk?: (payload: AskPayload) => Promise<ActionResult>;
   onStop?: (payload: StopPayload) => Promise<ActionResult>;
   onAskItem?: (target: QuestionTarget) => void;
   onRefreshDrive?: () => void;
 }
 export interface ApprovalDetail {
-  drive_id?: OptStr; drive_title?: OptStr; drive_name?: OptStr; lane_id?: OptStr; lane_title?: OptStr;
-  id: string; title: string; head: string; checks: string; approval?: OptStr; actions?: readonly string[] | null;
+  drive_id?: OptStr; lane_title?: OptStr;
+  id: string; title: string; head: string; checks: string; actions?: readonly string[] | null;
 }
 export interface ApproveRequest { action: "approve"; head: string; request_id: string; }
 export interface ApproveResult { status: number; data?: { approved?: boolean; action?: string; request_id?: string; head?: string } | null; }
@@ -61,7 +58,7 @@ export interface ApprovalViewProps {
 
 const STALE_NOTICE = "This pull request changed before your approval. Review the new head, then approve again.";
 const WORKER_ROW_CLS = "flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 rounded-sm bg-secondary px-2.5 py-1.5 text-sm leading-snug [overflow-wrap:anywhere]";
-const ROW_ASK_CLS = "question-trigger shrink-0 rounded-sm px-1 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline";
+const ROW_ASK_CLS = cn(badgeVariants({ variant: "outline" }), "question-trigger min-h-6 min-w-6 bg-card text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring");
 const BACK_CLS = "approval-back-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-primary underline underline-offset-4 hover:opacity-80 [overflow-wrap:anywhere]";
 const shortHead = (h: string): string => (/^[0-9a-fA-F]{12,40}$/.test(h) ? h.slice(0, 7) : h);
 const approvalRouteHref = (driveId: string, laneId: string, approvalId: string): string =>
@@ -71,8 +68,7 @@ export const driveSpendUrl = (driveId: string): string => `/api/drives/${encodeU
 export function normalizeSpend(raw: unknown): NormalizedSpend | null {
   if (!isRecord(raw) || typeof raw.usd !== "number" || !Number.isFinite(raw.usd) || raw.usd < 0) return null;
   const allTimeUsd = typeof raw.all_time_usd === "number" && Number.isFinite(raw.all_time_usd) && raw.all_time_usd >= 0 ? raw.all_time_usd : null;
-  const z = nonEmptyText(raw.zone);
-  return { usd: raw.usd, window: nonEmptyText(raw.window) || (z === "America/Los_Angeles" ? "today Pacific" : z ? `today ${z}` : "today"), allTimeUsd };
+  return { usd: raw.usd, window: nonEmptyText(raw.window) || "today", allTimeUsd };
 }
 export async function fetchDriveSpend(driveId: string, signal?: AbortSignal): Promise<SpendValue | null> {
   const res = await fetchJson<SpendValue>(driveSpendUrl(driveId), { signal });
@@ -98,22 +94,22 @@ const normalizeBlockers = (raw: unknown): { id: string; title: string }[] =>
 export const getBlockingCount = (decision: { blocking?: unknown; blockers?: unknown } | null | undefined): number =>
   isRecord(decision) ? Math.max(isPositiveInt(decision.blocking) ? decision.blocking : 0, normalizeBlockers(decision.blockers).length) : 0;
 
-const runKeys = (r: Rec) => [r.id, r.about, r.run, r.task].map(nonEmptyText).filter(Boolean);
-const runTitle = (r: Rec) => ["title", "summary", "task_title", "advances", "id", "task"].map((k) => nonEmptyText(r[k])).find(Boolean) || "";
-const isActiveWork = (r: Rec) => r.live === true || r.running === true || ["running", "working", "in_progress"].includes(nonEmptyText(r.status).toLowerCase());
+const runKeys = (r: Rec) => [r.id, r.about].map(nonEmptyText).filter(Boolean);
+const runTitle = (r: Rec) => nonEmptyText(r.title) || nonEmptyText(r.id);
+const isActiveWork = (r: Rec) => { const s = nonEmptyText(r.status).toLowerCase(); return s === "running" || s === "working"; };
 
 function formatWho(primary: Rec | null, fallback: Rec | null): string {
   const srcs = [primary, fallback].filter(isRecord);
   const pick = (keys: string[]) => { for (const s of srcs) for (const k of keys) { const t = nonEmptyText(s[k]); if (t) return t; } return ""; };
-  return joinDistinct([pick(["who", "label", "worker", "role", "owner"]), pick(["model"]), pick(["lane"])]);
+  return joinDistinct([pick(["label", "role"]), pick(["model"]), pick(["lane"])]);
 }
 
 function normalizeQueued(drive: DriveContextData | null | undefined, canStop: boolean) {
   const stopIds = new Set(canStop && Array.isArray(drive?.queued_stoppable) ? drive.queued_stoppable.filter(isRecord).map((e) => nonEmptyText(e.task)).filter(Boolean) : []);
   const seen = new Set<string>();
   return (Array.isArray(drive?.work) ? drive.work.filter(isRecord) : []).flatMap((w) => {
-    if (nonEmptyText(w.status).toLowerCase() !== "queued" || w.live === true || w.running === true) return [];
-    const task = nonEmptyText(w.id) || nonEmptyText(w.task);
+    if (nonEmptyText(w.status).toLowerCase() !== "queued") return [];
+    const task = nonEmptyText(w.id);
     if (!task || seen.has(task)) return [];
     seen.add(task);
     return [{ task, title: runTitle(w) || task, stoppable: stopIds.has(task) }];
@@ -132,8 +128,7 @@ function normalizeRunning(drive: DriveContextData | null | undefined) {
   const matched = new Set<Rec>(), seen = new Set<string>();
   const push = (src: Rec, fb: Rec | null, keys: string[], title: string, isRun: boolean) => {
     keys.forEach((k) => seen.add(k));
-    const runId = isRun ? (nonEmptyText(src.id) || nonEmptyText(src.run)) : nonEmptyText(src.run);
-    items.push({ id: nonEmptyText(src.id) || keys[0] || "", runId, about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPositiveSec(src.started) ? src.started : null });
+    items.push({ id: nonEmptyText(src.id) || keys[0] || "", runId: isRun ? nonEmptyText(src.id) : "", about: nonEmptyText(src.about), title, who: formatWho(src, fb), started: isPositiveSec(src.started) ? src.started : null });
   };
   for (const r of rawRun) {
     const title = runTitle(r), keys = runKeys(r);
@@ -159,36 +154,27 @@ function resolveApprovalOutcome(res: ApproveResult, payload: ApproveRequest): { 
   return { phase: "retry", message: "Approval not confirmed. Retry sends the same request, so it cannot approve twice." };
 }
 
-function formatSummaryStatus(drive: DriveContextData): { active: boolean; text: string } {
-  if (isDrivePaused(drive)) return { active: false, text: "Paused" };
-  const active = isDriveActive(drive), st = nonEmptyText(drive.state), base = active ? "Active" : "Finished";
-  return { active, text: st && st.toLowerCase() !== base.toLowerCase() ? `${base} · ${st}` : base };
-}
-
 function ContextGroup({ className = "", label, right, children }: { className?: string; label: string; right?: React.ReactNode; children: React.ReactNode }) {
   const heading = <p className="context-label m-0 text-xs font-semibold text-muted-foreground">{label}</p>;
   return <div className={`context-group flex flex-col gap-1.5 ${className}`.trim()}>{right ? <div className="approval-header flex items-center justify-between gap-2">{heading}{right}</div> : heading}{children}</div>;
 }
 
-function SpendDisclosure({ driveId, spend, fetchSpend = fetchDriveSpend }: {
-  driveId: string; spend: NormalizedSpend; fetchSpend?: FetchDriveSpend;
-}) {
-  const fetchPage = React.useCallback(async (_c: null, signal?: AbortSignal): Promise<PageResult<number, null>> => {
-    const norm = driveId ? normalizeSpend(await fetchSpend(driveId, signal)) : null;
-    return norm && norm.allTimeUsd !== null
-      ? { ok: true, items: [norm.allTimeUsd], cursor: null }
-      : { ok: false, error: "Could not load all-time cost." };
-  }, [driveId, fetchSpend]);
-  const replace = React.useCallback((_p: number[], next: number[]) => next, []);
-  const st = useScopedPages({ scopeKey: driveId, fetchPage, merge: replace, fallbackError: "Could not load all-time cost." });
+function SpendDisclosure({ driveId, spend }: { driveId: string; spend: NormalizedSpend }) {
+  const st = useScopedPages<number, null>({
+    scopeKey: driveId,
+    fallbackError: "Could not load all-time cost.",
+    merge: (_p, next) => next,
+    fetchPage: async (_c, signal) => {
+      const norm = driveId ? normalizeSpend(await fetchDriveSpend(driveId, signal)) : null;
+      return norm && norm.allTimeUsd !== null
+        ? { ok: true, items: [norm.allTimeUsd], cursor: null }
+        : { ok: false, error: "Could not load all-time cost." };
+    },
+  });
   const allTimeUsd = st.items[0] ?? null;
-  const onToggle = (next: boolean) => {
-    st.onOpenChange(next);
-    if (next) void st.load(null, false);
-  };
 
   return (
-    <Collapsible open={st.open} onOpenChange={onToggle} className="context-spend-disclosure inline-flex flex-col items-end">
+    <Collapsible open={st.open} onOpenChange={(next) => { st.onOpenChange(next); if (next) void st.load(null, false); }} className="context-spend-disclosure inline-flex flex-col items-end">
       <CollapsibleTrigger asChild>
         <Button type="button" variant="ghost" className="context-spend-toggle h-auto min-h-11 items-center gap-1.5 px-1.5 py-1 text-right hover:bg-secondary">
           <span className="context-spend-item inline-flex flex-col items-end gap-0.5" data-kind="today">
@@ -207,24 +193,16 @@ function SpendDisclosure({ driveId, spend, fetchSpend = fetchDriveSpend }: {
   );
 }
 
-function RowAskLink({ about, title, onAskItem, badge = false }: {
-  about: string; title: string; onAskItem?: (target: QuestionTarget) => void; badge?: boolean;
-}) {
+function RowAskLink({ about, title, onAskItem }: { about: string; title: string; onAskItem?: (target: QuestionTarget) => void }) {
   if (!onAskItem || !about) return null;
   return (
-    <a
-      href="#questions-card"
-      className={badge ? cn(badgeVariants({ variant: "outline" }), "question-trigger bg-card text-foreground hover:bg-accent") : ROW_ASK_CLS}
-      data-question-trigger={about}
-      aria-label={`Ask about ${title}`}
-      onClick={(ev) => { ev.preventDefault(); onAskItem({ about, title }); }}
-    >
+    <a href="#questions-card" className={ROW_ASK_CLS} data-question-trigger={about} aria-label={`Ask about ${title}`} onClick={(ev) => { ev.preventDefault(); onAskItem({ about, title }); }}>
       Ask
     </a>
   );
 }
 
-export function DriveContext({ drive, loading = false, error = null, fetchSpend, onAsk, onStop, onAskItem, onRefreshDrive }: DriveContextProps) {
+export function DriveContext({ drive, loading = false, error = null, onAsk, onStop, onAskItem, onRefreshDrive }: DriveContextProps) {
   const driveId = drive?.id ?? "";
   const coordinator = nonEmptyText(drive?.coordinator);
   const ask = useDriveAsk(driveId, coordinator, onAsk, onRefreshDrive, drive);
@@ -241,14 +219,18 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
   const stoppable = isRecord(drive?.stoppable) ? drive.stoppable : null;
   const show = Boolean(drive && !loading && !error && (progress || counts.length || running.length || queued.length || stop.status || past.length || spend || approvals.length || hasFinished || activity || ask.visible));
   const now = Date.now() / 1000;
-  const status = show && drive && (typeof drive.active === "boolean" || nonEmptyText(drive.state)) ? formatSummaryStatus(drive) : null;
+  const stText = nonEmptyText(drive?.state), isAct = Boolean(drive && isDriveActive(drive)), baseSt = isAct ? "Active" : "Finished";
+  const status = show && drive && (typeof drive.active === "boolean" || stText)
+    ? isDrivePaused(drive) ? { active: false, text: "Paused" }
+      : { active: isAct, text: stText && stText.toLowerCase() !== baseSt.toLowerCase() ? `${baseSt} · ${stText}` : baseSt }
+    : null;
 
   return (
     <Card id="context-card" role="region" aria-labelledby="context-heading" hidden={!show} className="rail-card gap-3 py-4 shadow-xs">
       <CardHeader className="rail-header flex flex-row flex-wrap items-start justify-between gap-2 px-4 py-0">
         <CardTitle className="m-0"><h2 id="context-heading" className="rail-title m-0 text-sm font-semibold tracking-tight">Drive summary</h2></CardTitle>
         <div id="context-spend" className="context-spend inline-flex flex-col items-end leading-tight" hidden={!show || !spend}>
-          {show && drive && spend && <SpendDisclosure driveId={drive.id} spend={spend} fetchSpend={fetchSpend} />}
+          {show && drive && spend && <SpendDisclosure driveId={drive.id} spend={spend} />}
         </div>
       </CardHeader>
       <CardContent id="context-body" className="context-body flex flex-col gap-3 px-4">
@@ -336,7 +318,7 @@ export function DriveContext({ drive, loading = false, error = null, fetchSpend,
                       {(pr.checks || href || onAskItem) && <div className="approval-badges flex flex-wrap gap-1.5">
                         {pr.checks && <Badge variant={statusVariant(pr.checks)} data-field="checks">Checks: {pr.checks}</Badge>}
                         {href && <a className={cn(badgeVariants({ variant: "secondary" }), "approval-open bg-card text-foreground hover:bg-accent")} href={href}>Open approval</a>}
-                        <RowAskLink about={pr.id} title={pr.title || pr.id} onAskItem={onAskItem} badge />
+                        <RowAskLink about={pr.id} title={pr.title || pr.id} onAskItem={onAskItem} />
                       </div>}
                     </li>
                   );
@@ -405,8 +387,7 @@ export function ApprovalView({ driveId, approval, loading = false, errorStatus =
   }, [approvalId, head]);
 
   const backDrive = nonEmptyText(approval?.drive_id) || driveId;
-  const backTitle = nonEmptyText(approval?.drive_title) || nonEmptyText(approval?.drive_name);
-  const backLink = <a className={BACK_CLS} href={`#/drives/${encodeURIComponent(backDrive)}`}>{backTitle ? `← Back to ${backTitle}` : "← Back to drive"}</a>;
+  const backLink = <a className={BACK_CLS} href={`#/drives/${encodeURIComponent(backDrive)}`}>← Back to drive</a>;
 
   if (!approval) return (
     <Card className="decision-card gap-3 p-5 shadow-xs">
