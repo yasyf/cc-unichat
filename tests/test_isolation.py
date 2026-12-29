@@ -25,7 +25,7 @@ from cc_unichat import cli, config, log, meta, pages, pi, reduce, spend, web
 from cc_unichat.changes import APPROVE, Approval, Change, PastQueue
 from cc_unichat.daemon import Daemon, Drives, PhysicalSlots
 from cc_unichat.log import Log, StateError
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Hold, Lane, Post, Run, State, Task, Wait, until
 from cc_unichat.spend import BUDGET, DEFAULT, Raise, scoped
 from tests.cases import QUESTION, YES_NO
 from tests.test_reduce import Story
@@ -761,6 +761,8 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
             recommended="Retry",
             reason="Lower tail latency",
         )
+        card_visual = {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B", "caption": "Card flow"}
+        doc_a1["blocks"].insert(2, card_visual)
         da.submit("decide", ask_a, {"doc": doc_a1})
         d1 = f"dec-{da.state.seq}"
         da.submit("decide", ask_sub, {"doc": _choice_doc("Sub choice?", [{"label": "Opt X"}, {"label": "Opt Y"}])})
@@ -768,8 +770,35 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
 
         trial_sentinel = "TRIAL_SECRET_APPLET_BYTES_991"
         logs_url = "https://logs.example.test/run-42"
+        page_visual = {"kind": "visual", "visual": "mermaid", "source": "flowchart TD\n  C --> D", "caption": "Retry flow"}
+        report_visual = {"kind": "visual", "visual": "chart", "source": '{"type":"bar","data":[1,2]}', "caption": "Throughput chart"}
         same_ref_dec = web.Decision(id="dec-900", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Baseline?", [{"label": "Keep"}]), answer="Keep", answered_at=99.0, answer_seq=1)
         same_ref_page = pages.Page(id="page-dec-900", wait=None, about="dec-900", lane="lane-a", title="Baseline spec", at=100.0, blocks=({"kind": "text", "text": "Baseline"},))
+        withdrawn_dec = web.Decision(id="dec-withdrawn", wait=None, ask=ask_a, lane="lane-a", doc=_choice_doc("Old?", [{"label": "A"}, {"label": "B"}]))
+        withdrawn_post = Post(id="post-withdrawn", wait=None, about="dec-withdrawn", channel="C1", doc={"title": "Old?"}, at=98.0, returned=("withdrawn",))
+        withdrawn_page = pages.Page(id="page-dec-withdrawn", wait=None, about="dec-withdrawn", lane="lane-a", title="Withdrawn spec", at=98.0, blocks=({"kind": "text", "text": "Withdrawn body"},))
+        rich_page = pages.Page(
+            id="page-report-1",
+            wait=None,
+            about=ask_a,
+            lane="lane-a",
+            post="post-report-1",
+            title="Rich benchmark report",
+            at=102.0,
+            edit=2,
+            head={
+                "summary": "Walkthrough with Authorization: Bearer topsecretvalue999 and {page-dec-900|Baseline}.",
+                "glance": {"tone": "info", "status": "Complete", "next": "Compare {page-report-2|Appendix}", "changed": "Added visual", "secret_key": "DROP_GLANCE"},
+                "internal": "DROP_HEAD",
+            },
+            blocks=(
+                {"kind": "text", "text": "See {page-report-2|Appendix}, {page-dec-withdrawn|Withdrawn}, and {page-dec-other|Foreign}."},
+                report_visual,
+                {"kind": "table", "title": "Metrics", "columns": ["Metric", "Value"], "rows": [["P95", "12 ms"]]},
+                {"kind": "links", "title": "Related", "items": [{"label": "Docs", "target": logs_url}, {"label": "Appendix", "target": "page-report-2"}, {"label": "Withdrawn", "target": "page-dec-withdrawn"}]},
+            ),
+        )
+        empty_page = pages.Page(id="page-report-2", wait=None, about=ask_a, lane="lane-a", title="Appendix", at=103.0)
         page_d1 = pages.Page(
             id=f"page-{d1}",
             wait=None,
@@ -777,11 +806,16 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
             lane="lane-a",
             title="Retry details",
             at=101.0,
-            head={"summary": "Detailed walkthrough with {https://logs.example.test/run-42|View logs}", "glance": {"status": "Ready", "next": "Pick region"}},
+            head={
+                "summary": "Detailed walkthrough with {https://logs.example.test/run-42|View logs}",
+                "glance": {"tone": "warn", "status": "Ready", "next": "Pick region", "changed": "Added latency chart", "extra": "DROP_GLANCE"},
+                "internal": "DROP_HEAD",
+            },
             blocks=(
                 {"kind": "custom", "html": f"<div>{trial_sentinel}</div>"},
-                {"kind": "text", "text": "See {page-dec-900|Baseline spec} and {page-dec-other|Foreign}."},
-                {"kind": "links", "title": "Refs", "items": [{"label": "Logs", "target": logs_url}, {"label": "Baseline", "target": "page-dec-900"}]},
+                page_visual,
+                {"kind": "text", "text": "See {page-dec-900|Baseline spec}, {page-report-1|Rich report}, {page-dec-withdrawn|Withdrawn}, and {page-dec-other|Foreign}."},
+                {"kind": "links", "title": "Refs", "items": [{"label": "Logs", "target": logs_url}, {"label": "Baseline", "target": "page-dec-900"}, {"label": "Report", "target": "page-report-1"}]},
             ),
         )
         t_work = Task(
@@ -814,7 +848,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         app_unrel = f"acme/other#9@{head_unrel[:7]}"
         ch_unrel = Change(id="acme/other#9", wait=OWNER, repo="acme/other", number=9, ask=None, lane="lane-a", head=head_unrel, active=100.0, read=head_unrel, title="Unrelated PR", approval=app_unrel)
         ap_unrel = Approval(id=app_unrel, wait=OWNER, ask=None, lane="lane-a", doc=_choice_doc("Approve", [{"label": "Merge"}]), change="acme/other#9")
-        _persist_subjects(store, "drive:a", replace(da.state["lane-a"], title="Alpha lane"), same_ref_dec, same_ref_page, page_d1, t_work, t_check, run_a, ch_a, ap_a, ch_unrel, ap_unrel)
+        _persist_subjects(store, "drive:a", replace(da.state["lane-a"], title="Alpha lane"), same_ref_dec, same_ref_page, withdrawn_dec, withdrawn_post, withdrawn_page, rich_page, empty_page, page_d1, t_work, t_check, run_a, ch_a, ap_a, ch_unrel, ap_unrel)
         da.state = store.load("drive:a")
 
         # Drive B: separate drive, no progress criteria (unknown -> None), cross-drive page.
@@ -898,6 +932,7 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert not ({"page_blocks", "story", "glance"} & set(dec1))
         assert dec1["card_blocks"][0] == {"kind": "text", "text": "Compare {https://card-note.example/1|Card brief} before picking."}
         assert dec1["card_blocks"][1]["title"] == "Latency table" and dec1["card_blocks"][1]["text"] == "Measured across two regions."
+        assert dec1["card_blocks"][2] == card_visual
         assert dec1["links"] == {"https://card-note.example/1": "https://card-note.example/1"}
         assert dec2["links"] == {} and dec2["page_content_url"] is None and dec2["page_url"] is None
         assert dec1["page_url"] == f"/api/pages/page-{d1}"
@@ -920,10 +955,14 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert hashlib.sha256(b_p).hexdigest() == old_sha
         p_json = json.loads(b_p)
         assert set(p_json) == {"page_blocks", "story", "glance", "links"}
+        assert p_json["glance"] == {"tone": "warn", "status": "Ready", "next": "Pick region", "changed": "Added latency chart"}
+        assert page_visual in p_json["page_blocks"]
         assert trial_sentinel in json.dumps(p_json["page_blocks"])
         assert p_json["links"] == {
             logs_url: logs_url,
             "page-dec-900": "/api/pages/page-dec-900",
+            "page-report-1": "/api/pages/page-report-1",
+            "page-dec-withdrawn": None,
             "page-dec-other": None,
         }
         assert "https://card-note.example/1" not in p_json["links"]
@@ -932,9 +971,46 @@ async def test_board_scoped_wal_reads_split_pages_links_progress_approvals_and_i
         assert c_x == 404 and h_x["cache-control"] == "no-store"
         c_bad, h_bad, _ = await http_get_full(port, f"/api/drives/drive%3Aa/pages/page-{d1}/{'0' * 64}")
         assert c_bad == 404 and h_bad["cache-control"] == "no-store"
-        # Existing page_url stays HTML with no-store.
-        c_ph, h_ph, b_ph = await http_get_full(port, dec1["page_url"])
+        # Existing page_url stays HTML with no-store even when Accept asks for JSON without explicit format=json.
+        c_ph, h_ph, b_ph = await http_get_full(port, dec1["page_url"], {"Accept": "application/json"})
         assert c_ph == 200 and "text/html" in h_ph["content-type"] and h_ph["cache-control"] == "no-store" and b"Retry details" in b_ph
+        c_rh, h_rh, b_rh = await http_get_full(port, "/api/pages/page-report-1?drive=drive%3Aa", {"Accept": "application/json"})
+        assert c_rh == 200 and "text/html" in h_rh["content-type"] and h_rh["cache-control"] == "no-store" and "content-security-policy" in h_rh and b"topsecretvalue999" not in b_rh
+
+        # 4b. Linked standalone rich page JSON: full blocks, glance fields, scoped links, redaction, no private fields, indexed & off-writer.
+        writer_calls: list[Any] = []
+        orig_on_writer = channel._on_writer
+        monkeypatch.setattr(channel, "_on_writer", lambda coro: (writer_calls.append(coro), orig_on_writer(coro))[1])
+        sql_log.clear()
+        opened_drives.clear()
+        c_sp, h_sp, b_sp = await http_get_full(port, "/api/pages/page-report-1?drive=drive%3Aa&format=json")
+        assert c_sp == 200 and h_sp["content-type"].startswith("application/json") and h_sp["cache-control"] == "no-store" and h_sp["x-content-type-options"] == "nosniff"
+        assert writer_calls == [] and set(opened_drives) == {"drive:a"} and not any("from events" in q.lower() for q in sql_log)
+        for q in (q for q in sql_log if q.lstrip().lower().startswith("select") and "from subjects" in q.lower()):
+            assert not any("SCAN " in r[3] for r in store.db.execute(f"explain query plan {q}")), q
+        for leak in (b"topsecretvalue999", b"DROP_GLANCE", b"DROP_HEAD", b"post-report-1"):
+            assert leak not in b_sp
+        rp = json.loads(b_sp)
+        assert set(rp) == {"id", "title", "story", "glance", "page_blocks", "links"}
+        assert rp["id"] == "page-report-1" and rp["title"] == "Rich benchmark report"
+        assert rp["story"] == "Walkthrough with Authorization: Bearer … and {page-dec-900|Baseline}."
+        assert rp["glance"] == {"tone": "info", "status": "Complete", "next": "Compare {page-report-2|Appendix}", "changed": "Added visual"}
+        assert rp["page_blocks"] == list(rich_page.blocks) and report_visual in rp["page_blocks"]
+        assert rp["links"] == {"page-dec-900": "/api/pages/page-dec-900", "page-report-2": "/api/pages/page-report-2", "page-dec-withdrawn": None, "page-dec-other": None, logs_url: logs_url}
+        c_ep, h_ep, b_ep = await http_get_full(port, "/api/pages/page%2Dreport%2D2?drive=drive%3Aa&format=json")
+        assert c_ep == 200 and h_ep["cache-control"] == "no-store" and json.loads(b_ep) == {"id": "page-report-2", "title": "Appendix", "story": None, "glance": None, "page_blocks": [], "links": {}}
+        for bad_pg, want in (
+            ("/api/pages/page-dec-withdrawn?drive=drive%3Aa&format=json", 404),
+            ("/api/pages/page-dec-withdrawn?drive=drive%3Aa", 404),
+            ("/api/pages/page-missing-404?drive=drive%3Aa&format=json", 404),
+            ("/api/pages/page-report-1?drive=drive-b&format=json", 404),
+            ("/api/pages/page-dec-other?drive=drive%3Aa&format=json", 404),
+            ("/api/pages/page-report-1?drive=unknown-drive&format=json", 404),
+            ("/api/pages/page-report-1?drive=&format=json", 400),
+            ("/api/pages/bad-id?drive=drive%3Aa&format=json", 404),
+        ):
+            c_bp, h_bp, _ = await http_get_full(port, bad_pg)
+            assert c_bp == want and h_bp["cache-control"] == "no-store", bad_pg
 
         # Mutate page bytes -> old hash MUST return 404 no-store, new hash returns 200 immutable.
         _persist_subjects(store, "drive:a", replace(page_d1, head={"summary": "Updated summary", "glance": {"status": "Updated", "next": "Ship"}}))
@@ -1071,6 +1147,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
             (page_url, None),
             (f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}", None),
             (f"/api/pages/page-{d1}", None),
+            (f"/api/pages/page-{d1}?drive=drive-a&format=json", None),
             ("/stream?drive=drive-a", None),
             ("/history?drive=drive-a", None),
             (f"/api/item/{d1}?drive=drive-a", tok),
@@ -1115,6 +1192,7 @@ async def test_tailnet_owner_only_reads_gate_all_board_endpoints_before_routing(
         c_pg, h_pg, b_pg = await http_get_full(tport, page_url)
         assert c_pg == 200 and h_pg["cache-control"] == "private, max-age=31536000, immutable" and b"secret-applet" in b_pg
         assert (await http_get(tport, f"/api/pages/page-{d1}"))[0] == 200
+        assert (await http_get(tport, f"/api/pages/page-{d1}?drive=drive-a&format=json"))[0] == 200
         assert (await http_get(tport, f"/api/drives/drive-a/lanes/lane-a/approval?id={quote(app_id, safe='')}"))[0] == 200
         assert (await http_get(tport, f"/api/item/{d1}?drive=drive-a", tok))[0] == 200
         assert (await http_get(tport, "/api/run/run-a/steps?drive=drive-a", tok))[0] == 200

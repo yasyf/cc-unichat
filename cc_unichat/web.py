@@ -1040,15 +1040,18 @@ def _load_ref_pages(ro: Log, subs: dict[str, Subject], payload: Any) -> None:
         _load_post_replies(ro, subs)
 
 
-def _page_content_bytes(state: State, pg: pages.Page, posts: Mapping[str, Sequence[Post]]) -> tuple[bytes, str] | None:
+def _page_content_bytes(
+    state: State, pg: pages.Page, posts: Mapping[str, Sequence[Post]], *, standalone: bool = False
+) -> tuple[bytes, str] | None:
     head = pg.head or {}
     story = s.strip() if isinstance(s := head.get("summary"), str) and s.strip() else None
     rg = head.get("glance") if isinstance(head.get("glance"), Mapping) else None
-    glance = {k: v.strip() for k in ("status", "next") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
+    glance = {k: v.strip() for k in ("tone", "status", "next", "changed") if rg and isinstance(v := rg.get(k), str) and v.strip()} or None
     page_blks = list(pg.blocks)
-    if not (page_blks or story or glance):
+    if not standalone and not (page_blks or story or glance):
         return None
-    payload = {"page_blocks": page_blks, "story": story, "glance": glance, "links": _scoped_links(state, posts, [page_blks, story, glance])}
+    body = {"page_blocks": page_blks, "story": story, "glance": glance, "links": _scoped_links(state, posts, [page_blks, story, glance])}
+    payload = ({"id": pg.id, "title": pg.title or pg.id} | body) if standalone else body
     raw = SECRET.sub(r"\1…", json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=sorted)).encode("utf-8")
     return raw, hashlib.sha256(raw).hexdigest()
 
@@ -1434,7 +1437,9 @@ def _load_drive_spend(ro: Log, at: float) -> dict[str, Any]:
         return _spend_today(ro.state(subs, seq_n), at) | {"all_time_usd": ro.spend_total()}
 
 
-def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
+def _load_scoped_page(
+    ro: Log, page_id: str, *, with_refs: bool = True
+) -> tuple[State, pages.Page, Mapping[str, Sequence[Post]]] | None:
     with ro.snapshot() as seq_n:
         subs = ro.by_ids((page_id,))
         pg = subs.get(page_id)
@@ -1445,10 +1450,16 @@ def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
             subs.update(ro.by_ids(targets))
         subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
         _load_post_replies(ro, subs)
-        _load_ref_pages(ro, subs, [pg.blocks, pg.head])
+        if with_refs:
+            _load_ref_pages(ro, subs, [pg.blocks, pg.head])
         st = ro.state(subs, seq_n)
         posts = pages.posts_by(st)
-        return None if pages.withdrawn(st, pg, posts) else _page_content_bytes(st, pg, posts)
+        return None if pages.withdrawn(st, pg, posts) else (st, pg, posts)
+
+
+def _load_page_content(ro: Log, page_id: str) -> tuple[bytes, str] | None:
+    loaded = _load_scoped_page(ro, page_id)
+    return None if loaded is None else _page_content_bytes(*loaded)
 
 
 def _load_lane_approval(
@@ -2128,7 +2139,7 @@ class Web:
         body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode()
         return response(200, body, accept=accept, cache="no-store", headers=NOSNIFF)
 
-    def page_html_api(self, path: str, qdrive: str | None, accept: str = "") -> bytes:
+    def page_html_api(self, path: str, qdrive: str | None, accept: str = "", *, as_json: bool = False) -> bytes:
         assert isinstance(self.daemon, Drives)
         no_store = lambda code, obj: response(code, json.dumps(obj).encode(), cache="no-store", headers=NOSNIFF)
         page_id = unquote(path[11:])
@@ -2149,21 +2160,13 @@ class Web:
                 drive_id = rows[0][0]
                 if (dm := self.daemon.daemons.get(drive_id)) is not None and not dm.ready:
                     return no_store(503, {"error": STARTING})
-            ro = ro_store.of(drive_id)
-            with ro.snapshot() as seq_n:
-                subs = ro.by_ids((page_id,))
-                pg = subs.get(page_id)
-                if not isinstance(pg, pages.Page):
-                    return no_store(404, {"error": "not_found"})
-                targets = [p for p in (pg.id.removeprefix("page-"), pg.about) if p and p not in subs]
-                if targets:
-                    subs.update(ro.by_ids(targets))
-                subs.update(ro.by_field("about", [p for p in (pg.id, pg.id.removeprefix("page-"), pg.about) if p], ("Post",)))
-                _load_post_replies(ro, subs)
-                st = ro.state(subs, seq_n)
-                if pages.withdrawn(st, pg, pages.posts_by(st)):
-                    return no_store(404, {"error": "not_found"})
-                body = _render_page_html(pg)
+            scoped = _load_scoped_page(ro_store.of(drive_id), page_id, with_refs=as_json)
+            if scoped is None:
+                return no_store(404, {"error": "not_found"})
+            if as_json:
+                loaded = _page_content_bytes(*scoped, standalone=True)
+                return response(200, loaded[0], "application/json", accept, cache="no-store", headers=NOSNIFF) if loaded else no_store(404, {"error": "not_found"})
+            body = _render_page_html(scoped[1])
         return response(200, body, "text/html; charset=utf-8", accept, cache="no-store", headers=PAGE_HTML_HDRS)
 
     def _resolve_remote_worker(
@@ -2292,7 +2295,7 @@ class Web:
             elif method == "GET" and self.multi and (path == "/api/drives" or path.startswith("/api/drives/")):
                 reply = self.drives_api(path, qs, headers.get("accept-encoding", ""))
             elif method == "GET" and self.multi and path.startswith("/api/pages/"):
-                reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""))
+                reply = self.page_html_api(path, qdrive, headers.get("accept-encoding", ""), as_json=qs.get("format") == ["json"])
             elif method == "GET" and path == "/stream":
                 return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query)
             elif method == "GET" and path == "/history":
