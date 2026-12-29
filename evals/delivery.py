@@ -141,7 +141,7 @@ def ensure_isolated(argv: Sequence[str]) -> None:
 
 def fixture(path: Path, scale: float) -> None:
     perf_py = Path(__file__).with_name("perf.py")
-    rc = subprocess.run([sys.executable, str(perf_py), "fixture", str(path), "--scale", str(scale)]).returncode
+    rc = subprocess.run([sys.executable, str(perf_py), "fixture", str(path), "--scale", str(scale), "--legacy"]).returncode
     if rc != 0:
         sys.exit(rc)
     from cc_unichat.log import Log
