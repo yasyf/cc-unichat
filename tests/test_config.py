@@ -138,6 +138,50 @@ def test_this_machines_layer_wins_over_the_repo_and_names_which_repo_is_the_targ
     assert config.raw("voice/gold.md") == "# This machine's gold\n"
 
 
+def test_ro_profiles_matches_daemon_repo_and_machine_layers(tmp_path: Path, layers: tuple[Path, Path]) -> None:
+    from ccu import ro
+    from cc_unichat.log import Log
+    from cc_unichat.model import OWNER, Ask, Lane, Run, State, Wait
+
+    state, machine = layers
+    clone = published(
+        tmp_path,
+        "app",
+        {
+            "config.toml": '[budget]\nzone = "America/New_York"\n\n[secrets]\nREPO_KEY = ["echo", "no"]\n\n'
+            '[role.lint]\nmodel = "sonnet"\neffort = "medium"\nhost = "remote"\nhelp = "lint"\n',
+        },
+    )
+    state.write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert ro.profiles()["role"]["lint"]["host"] == config.settings()["role"]["lint"]["host"] == "remote"
+    assert ro.profiles()["budget"]["zone"] == config.settings()["budget"]["zone"] == "America/New_York"
+    assert ro.profiles()["secrets"] == {}
+
+    db_path, at = tmp_path / "log.db", 1_700_010_000.0
+    lg = Log(db_path)
+    try:
+        st = State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="Repo role check", source="ask-1", lane="lane-a"),
+            Run(id="run-lint-open", wait=Wait(deadline=at + 60.0), role="lint", about="ask-1", lane="lane-a", started=at - 10.0),
+            Run(id="run-lint-done", wait=None, role="lint", about="ask-1", lane="lane-a", started=at - 20.0, finished=at - 5.0, stream="/tmp/lint.log", outcome="ok"),
+        )
+        with lg.db:
+            lg.persist(State(), st, {}, full=True)
+    finally:
+        lg.db.close()
+    assert "remote run" in ro.read_request(db_path, "show", "ask-1", {"run": "run-lint-open"}, now=at)["refused"]
+    assert ro.read_request(db_path, "show", "", {"json": True}, now=at)["released"] == 1
+    assert ro.read_request(db_path, "spend", "", {}, now=at)["day"] == "2023-11-14"
+
+    # Machine layer overrides repo layer, and invalid machine TOML falls back cleanly without crashing.
+    (machine / "config.toml").write_text('[role.lint]\nhost = "local"\n')
+    assert ro.profiles()["role"]["lint"]["host"] == "local"
+    assert ro.read_request(db_path, "show", "ask-1", {"run": "run-lint-open"}, now=at)["id"] == "ask-1"
+    (machine / "config.toml").write_text("[broken\n")
+    assert "lint" not in ro.profiles()["role"]
+
+
 @pytest.mark.parametrize(
     ("machine_toml", "state_toml", "want"),
     [

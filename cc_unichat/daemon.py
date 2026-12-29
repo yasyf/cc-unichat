@@ -13,9 +13,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from ccu.ro import read_db, read_request, short_change
+from ccu.ro import read_db, read_request, role_host, short_change
 
-from . import changes, clock, context, curate, doc, drive, hosts, picture, reduce, spend
+from . import changes, clock, config, context, curate, doc, drive, hosts, picture, reduce, spend
 from . import run as runner
 from .changes import Change
 from .effects import Executor, Refused
@@ -1053,6 +1053,7 @@ class Daemon:
                 now=self.now(),
                 local=local,
                 drive=self.drive or None,
+                prof=config.settings(),
             )
         reply = self.answer(request, local=local)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
@@ -1222,8 +1223,6 @@ class Drives:
     def _fault_mailbox(self) -> str:
         raw = self.store.fault_mailbox
         if raw is None:
-            from . import config
-
             raw = (config.settings().get("faults") or {}).get("mailbox", "")
         return raw.strip() if isinstance(raw, str) else ""
 
@@ -1367,8 +1366,7 @@ class Drives:
         owned_drive, raw = rows[0]
         if raw.get("wait") is None:
             return None, f"run {rid} is closed; drive id is required"
-        role = raw.get("role", "")
-        if local and role != hosts.JOB and hosts.PROFILES["role"].get(role, {}).get("host") == "remote":
+        if local and role_host(raw.get("role", ""), raw.get("host"), config.settings()["role"]) == "remote":
             return None, f"{rid} is a remote run and must call the daemon over the tailnet"
         return owned_drive, None
 
@@ -1486,6 +1484,7 @@ class Drives:
                 now=self.now(),
                 local=local,
                 drive=dr,
+                prof=config.settings(),
             )
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}
@@ -1510,6 +1509,7 @@ class Drives:
                 now=self.now(),
                 local=local,
                 drive=dr,
+                prof=config.settings(),
             )
         if dr not in self.daemons:
             return {"refused": f"drive {dr} is inert" if self.store.inert(dr) else f"unknown drive {dr}"}

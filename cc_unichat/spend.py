@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, time, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+
+from ccu import ro
+from ccu.ro import BUDGET, RAISED, RANKS, bounds, section, today
+from ccu.ro import age as age
 
 from . import hosts as host
 from . import model, reduce
@@ -16,9 +17,7 @@ from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
 
-BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
-RAISED = re.compile(rf"{RAISE} \$([\d,]+) today")
-RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
+DEFAULT, RAISE, KEEP = PROFILES["budget"], "Raise", "Keep the stop"
 KINDS = {"cache_creation_input": "cache_write", "cache_read_input": "cache_read"}
 Book = tuple[Collection[str] | None, dict[str, float], Mapping[str, float], list[Run]]
 
@@ -49,23 +48,11 @@ class Raise(Decision):
 
 
 def budget(state: State) -> Budget:
-    ceilings = {str(r): float(d) for r, d in DEFAULT["ceilings"].items()}
-    floats = {k: float(v) for k in ("drive", "meta_base") if (v := DEFAULT.get(k)) is not None}
-    default = Budget(id=BUDGET, wait=None, ceilings=ceilings, meta=DEFAULT["meta"], zone=DEFAULT["zone"], **floats)
-    return state.subjects.get(BUDGET) or default
-
-
-def bounds(at: float, zone: str) -> tuple[float, float]:
-    day = datetime.fromtimestamp(at, tz := ZoneInfo(zone)).date()
-    return datetime.combine(day, time(), tz).timestamp(), datetime.combine(day + timedelta(1), time(), tz).timestamp()
-
-
-def today(at: float, zone: str) -> str:
-    return datetime.fromtimestamp(at, ZoneInfo(zone)).date().isoformat()
+    return state.subjects.get(BUDGET) or Budget(wait=None, **ro.default_budget(DEFAULT))
 
 
 def clock(state: State, ts: float, fmt: str = "%a %-I:%M %p %Z") -> str:
-    return datetime.fromtimestamp(ts, ZoneInfo(budget(state).zone)).strftime(fmt)
+    return ro.clock_in(budget(state).zone, ts, fmt)
 
 
 def lane_of(state: State, id: str) -> str | None:
@@ -468,11 +455,7 @@ WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at,
 
 
 def model_of(run: Run) -> str | None:
-    by: Counter[str] = Counter()
-    for k, n in () if run.model else run.tokens.items():
-        if m := k.partition("/")[0] if "/" in k else "":
-            by[m] += n
-    return run.model or (max(by, key=by.__getitem__) if by else None)
+    return ro.pick_model(run.model, run.tokens)
 
 
 def summary(state: State, at: float, runs: list[Run] | None = None) -> dict[str, Any]:
@@ -499,11 +482,12 @@ def summary(state: State, at: float, runs: list[Run] | None = None) -> dict[str,
     out = {"day": today(at, plan.zone), "dollars": total, "by": {k: dict(v) for k, v in by.items()}}
     out |= {"tokens": dict(kinds), "ceilings": caps, "per_merged_change": product / len(merged) if merged else None}
     out |= {"per_answered_ask": product / len(answered) if answered else None}
-    return out | {"meta_share": meta / total if total else 0.0, **hosts(state, at)}
+    return out | {"meta_share": meta / total if total else 0.0, **hosts(state, at, runs)}
 
 
-def hosts(state: State, at: float) -> dict[str, Any]:
-    (start, end), runs = bounds(at, zone := budget(state).zone), spent(state, at, zone)
+def hosts(state: State, at: float, runs: list[Run] | None = None) -> dict[str, Any]:
+    start, end = bounds(at, zone := budget(state).zone)
+    runs = spent(state, at, zone) if runs is None else runs
     loc = [
         {"run": r.id, "role": r.role, "about": r.about, "started": r.started, "finished": r.finished}
         for r in state.of(Run)
@@ -513,16 +497,8 @@ def hosts(state: State, at: float) -> dict[str, Any]:
     return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
 
 
-def age(started: float | None, at: float) -> str:
-    if started is None:
-        return "starting"
-    s = max(0, int(at - started))
-    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{(s % 3600) // 60}m"
-
-
 def why_held(r: Run) -> str:
-    ids = r.wait.until if r.wait else ()
-    return "spend" if BUDGET in ids else "quota" if host.HOLD_BOX in ids else "slot"
+    return ro.held_reason(r.wait.until if r.wait else ())
 
 
 def card_row(state: State, d: Decision) -> str:
@@ -534,13 +510,6 @@ def card_row(state: State, d: Decision) -> str:
 
 def hold_row(state: State, h: model.Hold) -> str:
     return f"  {h.id}  {h.why}" + (f", frees {clock(state, h.wait.deadline)}" if h.wait.deadline is not None else "")
-
-
-def section(name: str, rows: list[str], total: int | None = None, top: int | None = None) -> str:
-    if not rows:
-        return f"{name}: none"
-    more = [f"  +{len(rows) - top} more"] if top is not None and len(rows) > top else []
-    return "\n".join([f"{name} ({len(rows) if total is None else total}):", *rows[:top], *more])
 
 
 def live(state: State, at: float) -> str:
@@ -556,11 +525,10 @@ def live(state: State, at: float) -> str:
         on = list(dict.fromkeys([*on, *kids, *(("owner",) if owner else ())]))
         if on:
             lanes.append(f"  {ln.id}  waiting: {', '.join(on[:5])}" + (f" (+{len(on) - 5})" if len(on) > 5 else ""))
-    runs = []
-    for r in sorted((r for r in state.live(Run) if r.held is None), key=lambda r: (r.started or at, r.id)):
-        box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
-        tail = f"  {box}" if box else ""
-        runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
+    runs = [
+        ro.format_run(r.id, r.role, r.lane or lane_of(state, r.id), r.started, at, r.host, r.workspace)
+        for r in sorted((r for r in state.live(Run) if r.held is None), key=lambda r: (r.started or at, r.id))
+    ]
     held = [r for r in state.live(Run) if r.held is not None]
     gens = host.generations(state, [t for r in held if isinstance(t := state.subjects.get(r.about), Task)])
     queue = [

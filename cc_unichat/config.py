@@ -15,6 +15,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import available_timezones
 
+from ccu.ro import merged, user_dir
+
 SLOT, GRAMMAR = re.compile(r"\{\{(\w+)\}\}"), re.compile(r"grammars/[\w-]+\.js")
 MAILBOX = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 LAYERS = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml")
@@ -24,15 +26,6 @@ SETTINGS: dict[str, Any] = {}
 
 
 class ConfigError(Exception): ...
-
-
-def user_dir() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "unichat"
-
-
-def merged(base: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
-    deeper = {k: merged(base[k], v) for k, v in over.items() if isinstance(v, dict) and isinstance(base.get(k), dict)}
-    return dict(base) | dict(over) | deeper
 
 
 def parsed(path: Path | str, text: str | None = None) -> dict[str, Any]:

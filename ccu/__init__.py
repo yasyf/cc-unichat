@@ -83,30 +83,23 @@ def reply(line: str) -> tuple[dict[str, Any] | None, str | None]:
     return data, None
 
 
+def build_request(
+    kind: str, subject: str, data: Mapping[str, Any], *, run: str | None = None, drive: str | None = None
+) -> dict[str, Any]:
+    body = {k: v for k, v in data.items() if k != "drive" or (v is not None and v != "")}
+    req: dict[str, Any] = {"kind": kind, "subject": subject, "data": {"run": run, **({"drive": drive} if drive else {}), **body}}
+    return req | ({"drive": drive} if drive else {})
+
+
 def local_read(request: Mapping[str, Any], home: Path = HOME) -> tuple[dict[str, Any] | None, str | None]:
-    if not (db_path := home / "log.db").is_file():
-        return None, f"no saved log at {db_path}"
-    import sqlite3
+    from .ro import read_request
 
-    from .ro import read_db
-
-    escaped = os.path.realpath(db_path).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
-    uri = f"file://{escaped}?mode=ro" if escaped.startswith("/") else f"file:{escaped}?mode=ro"
-    try:
-        db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)
-        try:
-            got = read_db(db, request["kind"], request["subject"], request.get("data") or {}, drive=request.get("drive"))
-        finally:
-            db.close()
-    except sqlite3.Error as error:
-        return None, f"cannot read {db_path}: {error}"
+    got = read_request(home / "log.db", request["kind"], request["subject"], request.get("data") or {}, drive=request.get("drive"))
     return (None, str(why)) if (why := got.get("refused") or got.get("failed")) else (got, None)
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    drive = {"drive": d} if (d := os.environ.get("CCU_DRIVE")) else {}
-    body = {k: v for k, v in data.items() if k != "drive" or v}
-    req = {"kind": kind, "subject": subject, "data": {"run": current_run(), **drive, **body}}
+    req = build_request(kind, subject, data, run=current_run(), drive=os.environ.get("CCU_DRIVE"))
     url = os.environ.get("CCU_URL")
     got, why = local_read(req, HOME) if kind in LOCAL_READS and not url else reply(wire(req, HOME, url))
     return got if why is None else sys.exit(f"Error: {why}")
