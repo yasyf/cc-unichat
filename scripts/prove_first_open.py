@@ -339,9 +339,14 @@ def run_measure(out_dir: Path) -> None:
                                         return e ? { start: Math.round(e.startTime * 10) / 10, dur: Math.round(e.duration * 10) / 10, end: Math.round(e.responseEnd * 10) / 10 } : null;
                                     };
                                     const nav = performance.getEntriesByType('navigation')[0];
+                                    const perf = window.__ccuPerf || {};
                                     return {
                                         doc_end_ms: nav ? Math.round(nav.responseEnd * 10) / 10 : null,
+                                        styles_css: pick(/^\\/styles\\.css$/),
                                         app_js: pick(/^\\/app\\.js$/),
+                                        app_start_ms: typeof perf.appStartMs === 'number' ? Math.round(perf.appStartMs * 10) / 10 : null,
+                                        boot_ms: typeof perf.bootMs === 'number' ? Math.round(perf.bootMs * 10) / 10 : null,
+                                        mount_end_ms: typeof perf.mountEndMs === 'number' ? Math.round(perf.mountEndMs * 10) / 10 : null,
                                         drives_api: pick(/^\\/api\\/drives$/),
                                         drive_detail: pick(/^\\/api\\/drives\\/[^/]+$/),
                                         page_fetch: pick(/^\\/api\\/drives\\/[^/]+\\/pages\\//),
@@ -354,6 +359,8 @@ def run_measure(out_dir: Path) -> None:
                                 assert len(h.stats["detail"]) == 1, (label, idx, h.stats["detail"])
                                 assert h.stats["history"] == 0, (label, idx, h.stats["history"])
                                 assert set(h.stats["pages"]) == {f"page-{h.dec_ids[0]}"}, (label, idx, h.stats["pages"])
+                                assert h.stats["detail"][0]["ms"] <= 100.0, (label, idx, h.stats["detail"])
+                                assert decision_ms < 500.0, (label, idx, decision_ms)
                                 samples.append({
                                     "load": label,
                                     "sample": idx + 1,
@@ -511,7 +518,7 @@ def run_proof(out_dir: Path) -> None:
                         assert h.stats["stream_connects"] > connects_app
                         captures.append(_capture(page, out_dir, f"approval-receipt-reconnect-delivered-{label}.png", label, "approval-reconnect"))
 
-                        # 7. Deferred Activity on demand + drive switch single build.
+                        # 7. Deferred Activity on demand + drive switch single build + direct hash boot & 120ms timeout fallback.
                         page.locator("a.approval-back-link").click()
                         page.locator(".activity-toggle").wait_for(state="visible", timeout=10000)
                         page.locator(".activity-toggle").click()
@@ -523,6 +530,28 @@ def run_proof(out_dir: Path) -> None:
                         page.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
                         page.locator(".decision-blocks", has_text="Second drive page body").wait_for(state="visible", timeout=10000)
                         assert [d["drive"] for d in h.stats["detail"]] == ["drive-2"]
+
+                        # Fresh context with direct #/drives/drive-2 hash + >120ms /api/drives delay exercises 120ms boot fallback & hash routing.
+                        h.reset_stats()
+                        slow_ctx = browser.new_context(viewport=vp)
+                        try:
+                            slow_page = slow_ctx.new_page()
+                            slow_errors: list[str] = []
+                            slow_page.on("pageerror", lambda e: slow_errors.append(str(e)))
+
+                            def delay_drives(route: Any) -> None:
+                                time.sleep(0.18)
+                                route.continue_()
+
+                            slow_page.route("**/api/drives", delay_drives)
+                            slow_page.goto(f"{h.origin}/#/drives/drive-2", wait_until="load")
+                            slow_page.locator(".decision-title", has_text="Second drive choice?").wait_for(state="visible", timeout=10000)
+                            slow_page.locator(".decision-blocks", has_text="Second drive page body").wait_for(state="visible", timeout=10000)
+                            assert not slow_errors, slow_errors
+                            assert [d["drive"] for d in h.stats["detail"]] == ["drive-2"], h.stats["detail"]
+                            slow_page.close()
+                        finally:
+                            slow_ctx.close()
 
                         assert not errors and not bad_resps, (errors, bad_resps)
                         ctx.close()
