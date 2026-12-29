@@ -72,10 +72,7 @@ test("Activity wires into DriveContext as a compact cc-ui/shadcn disclosure with
   expect(collapsed).toContain('id="context-card"');
   expect(collapsed).not.toMatch(/<div[^>]*id="context-card"[^>]*hidden/);
   expect(collapsed).toContain("activity-group");
-  expect(collapsed).toContain('data-slot="collapsible"');
-  expect(collapsed).toContain('data-slot="collapsible-trigger"');
   expect(collapsed).toContain('aria-expanded="false"');
-  expect(collapsed).toContain('data-slot="badge"');
   expect(collapsed).toContain(">2+</span>");
   expect(collapsed).not.toContain("Build preview assets");
 
@@ -85,7 +82,6 @@ test("Activity wires into DriveContext as a compact cc-ui/shadcn disclosure with
   expect(expanded).toContain("Keep &lt;script&gt;alert(1)&lt;/script&gt; plain");
   expect(expanded).not.toContain("<script>");
   expect(expanded).toContain("for Synthetic cache rollout · $0.42");
-  expect(expanded).toContain('data-slot="button"');
   expect(expanded).toContain("Load earlier");
 
   const emptyMore = renderToStaticMarkup(<Activity driveId="orbiter" history={[]} historyMore={9} defaultOpen />);

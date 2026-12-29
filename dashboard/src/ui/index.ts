@@ -13,4 +13,4 @@ export {
   CollapsibleTrigger,
 } from "cc-ui/shadcn";
 
-export { Badge, badgeVariants, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./badge";
+export { Badge, badgeVariants, ChevronIcon, ITEM_CLS, LIST_CLS, ROW_CLS, statusVariant, TimeNote } from "./badge";

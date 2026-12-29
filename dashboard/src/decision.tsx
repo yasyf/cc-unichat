@@ -1,7 +1,8 @@
 import * as React from "react";
 import { Badge, Button, Card } from "./ui";
-import type { LinkMap, PageBlock } from "./blocks";
+import { Blocks, normalizeTable, RichText, TableView, type LinkMap, type PageBlock } from "./blocks";
 import { DecisionBlockers, getBlockingCount, type BlockerInput } from "./context";
+import { TrialFrame, type TrialBlock } from "./trial";
 import { formatTimestampSec, isPositiveInt, isPositiveSec, isRecord, nonEmptyText } from "./types";
 
 export interface DecisionOption { id: string; label: string }
@@ -26,12 +27,6 @@ export interface PendingRetry { decisionId: string; optionId?: string | null }
 export type InFlightAction =
   | { kind: "answer"; decisionId: string; optionId: string }
   | { kind: "undo"; decisionId: string; answerSeq: number };
-export interface RenderBlocksOptions {
-  links?: LinkMap | null;
-  section?: "lead" | "glance" | "trial" | "comparison" | "details";
-}
-export type RenderBlocksFn = (blocks: readonly PageBlock[], options?: RenderBlocksOptions) => React.ReactNode;
-export type RenderRichTextFn = (text: string, links?: LinkMap | null) => React.ReactNode;
 
 export interface DecisionPanelProps {
   decision: DecisionItem | null;
@@ -46,9 +41,6 @@ export interface DecisionPanelProps {
   driveError?: string | null;
   focusToken?: number;
   receiptScrollToken?: number;
-  nowSec?: number;
-  renderBlocks: RenderBlocksFn;
-  renderRichText: RenderRichTextFn;
   onAnswer: (decisionId: string, optionId: string, option: DecisionOption) => void;
   onUndo: (decisionId: string, answerSeq: number) => void;
   onRetry: () => void;
@@ -78,7 +70,6 @@ const CLS = {
   title: "decision-title m-0 scroll-mt-4 text-[1.125rem] leading-[1.2] font-semibold tracking-tight break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:text-[clamp(1.15rem,1.05rem+0.65vw,1.45rem)] sm:leading-[1.22]",
   optBtn: "option-btn h-auto! min-h-11 w-full justify-between gap-3 rounded-lg px-3! py-2! text-left text-[0.9375rem] leading-snug font-medium whitespace-normal! break-words sm:min-h-[3.125rem] sm:px-4! sm:py-3! sm:text-base",
   waitBtn: "waiting-item h-auto! min-h-11 w-full flex-col items-start justify-start gap-1 rounded-lg border border-transparent px-3! py-2! text-left whitespace-normal! aria-[current=true]:border-input aria-[current=true]:bg-secondary",
-  tblWrap: "evidence-table-wrap relative w-full max-w-full overflow-x-visible focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:overflow-x-auto sm:rounded-lg sm:border sm:border-border sm:bg-card",
   pageLink: "decision-page-link inline-flex min-h-11 items-center gap-1.5 text-[0.9375rem] font-semibold text-blue-700 underline underline-offset-4 break-words hover:opacity-85 dark:text-blue-400",
 };
 const BANNER_CLS: Record<DecisionNoticeKind, string> = {
@@ -99,10 +90,8 @@ const isRedundant = (v: unknown, seen: ReadonlySet<string>) => {
   for (const s of seen) if (s === n || (n.length >= 24 && s.includes(n))) return true;
   return false;
 };
-const hasContent = (node: React.ReactNode): boolean =>
-  node !== null && node !== undefined && typeof node !== "boolean" && (!Array.isArray(node) || node.some(hasContent));
-export const canUndoRetained = (r: { answer_seq?: number | null; undo_until?: number | null } | null | undefined, nowSec?: number) =>
-  Boolean(r && isPositiveInt(r.answer_seq)) && (r!.undo_until === undefined || (isPositiveSec(r!.undo_until) && (nowSec ?? Date.now() / 1000) < r!.undo_until));
+export const canUndoRetained = (r: { answer_seq?: number | null; undo_until?: number | null } | null | undefined) =>
+  Boolean(r && isPositiveInt(r.answer_seq)) && (r!.undo_until === undefined || (isPositiveSec(r!.undo_until) && Date.now() / 1000 < r!.undo_until));
 export const normalizeOptions = (raw: unknown): DecisionOption[] =>
   Array.isArray(raw) ? raw.filter((o): o is DecisionOption => isRecord(o) && typeof o.id === "string" && Boolean(o.id) && typeof o.label === "string" && Boolean(o.label)).map((o) => ({ id: o.id, label: o.label })) : [];
 const blockKey = (b: PageBlock) => JSON.stringify([b.kind, nonEmptyText(b.text), nonEmptyText(b.happened), nonEmptyText(b.matters), b.beats]);
@@ -266,64 +255,12 @@ function getOptionNote(decision: DecisionItem, option: DecisionOption, optionsBl
   return map && typeof map === "object" && Object.prototype.hasOwnProperty.call(map, option.label) ? nonEmptyText(map[option.label]) : "";
 }
 
-interface NormalizedTable { cols: string[]; hasCols: boolean; rows: string[][]; colCount: number }
-
-function normalizeTables(tables: DecisionItem["tables"]): NormalizedTable[] {
-  if (!Array.isArray(tables)) return [];
-  return tables.flatMap((tbl): NormalizedTable[] => {
-    if (!tbl || typeof tbl !== "object") return [];
-    const cols: string[] = Array.isArray(tbl.columns) ? tbl.columns.map((c: unknown) => (typeof c === "string" ? c : "")) : [];
-    const rows: string[][] = Array.isArray(tbl.rows)
-      ? tbl.rows.filter((r: unknown): r is unknown[] => Array.isArray(r)).map((r: unknown[]) => r.map((c: unknown) => (typeof c === "string" ? c : ""))).filter((r: string[]) => r.some((c: string) => c.trim()))
-      : [];
-    const colCount = rows.length ? Math.max(cols.length, ...rows.map((r: string[]) => r.length), 0) : 0;
-    return colCount > 0 ? [{ cols, hasCols: cols.some((c: string) => c.trim()), rows, colCount }] : [];
-  });
-}
-
-function LegacyTables({ tables, links, renderRichText }: { tables: readonly NormalizedTable[]; links: LinkMap | null; renderRichText: RenderRichTextFn }) {
-  return (
-    <div className="evidence-tables flex min-w-0 flex-col gap-3">
-      {tables.map((tbl, tIdx) => (
-        <div key={tIdx} tabIndex={0} role="region" aria-label="Decision evidence table" className={CLS.tblWrap}>
-          <table className="evidence-table block w-full border-collapse text-left text-sm leading-snug tabular-nums sm:table">
-            {tbl.hasCols && (
-              <thead className="sr-only sm:not-sr-only sm:table-header-group">
-                <tr>
-                  {Array.from({ length: tbl.colCount }, (_, i) => (
-                    <th key={i} scope="col" className="border-b border-border bg-secondary px-3 py-2 align-bottom font-semibold text-foreground">
-                      {tbl.cols[i] || ""}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-            )}
-            <tbody className="flex w-full flex-col gap-2.5 sm:table-row-group">
-              {tbl.rows.map((row, rIdx) => (
-                <tr key={rIdx} className="flex flex-col gap-1.5 rounded-lg border border-border bg-secondary p-3 sm:table-row sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0">
-                  {Array.from({ length: tbl.colCount }, (_, i) => {
-                    const colLabel = tbl.hasCols ? nonEmptyText(tbl.cols[i]) : "";
-                    return (
-                      <td key={i} className={`flex min-w-0 flex-col gap-0.5 border-t border-border pt-1.5 break-words first:border-t-0 first:pt-0 sm:table-cell sm:border-t-0 sm:px-3 sm:py-2 sm:align-top ${rIdx < tbl.rows.length - 1 ? "sm:border-b" : ""}`}>
-                        {colLabel && <span className="evidence-cell-label block text-xs font-semibold text-muted-foreground break-words sm:hidden">{colLabel}</span>}
-                        <span className="evidence-cell-value block text-foreground break-words">{renderRichText(row[i] || "", links)}</span>
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ))}
-    </div>
-  );
-}
+const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
 
 export function DecisionPanel({
   decision, retainedAnswer = null, notice = null, pendingRetry = null, inFlight = null, loading = false,
   hasDrives = true, hasOtherWaitingDrives = false, drivesError = null, driveError = null,
-  focusToken = 0, receiptScrollToken = 0, nowSec, renderBlocks, renderRichText,
+  focusToken = 0, receiptScrollToken = 0,
   onAnswer, onUndo, onRetry, onRefreshDrive, onRetryLoad,
 }: DecisionPanelProps) {
   const titleRef = React.useRef<HTMLHeadingElement>(null);
@@ -361,15 +298,12 @@ export function DecisionPanel({
   const view = React.useMemo(() => (activeDecision ? deriveDecisionView(activeDecision) : null), [activeDecision]);
   const slots = React.useMemo(() => {
     if (!view) return null;
-    const run = (blocks: readonly PageBlock[], section: RenderBlocksOptions["section"]) => {
-      if (!blocks.length) return null;
-      const node = renderBlocks(blocks, { links: view.links, section });
-      return hasContent(node) ? node : null;
-    };
-    const lead = run(view.leadBlocks, "lead"), glance = view.glanceBlock ? run([view.glanceBlock], "glance") : null;
-    const trial = run(view.trialBlocks, "trial"), comparison = run(view.comparisonBlocks, "comparison"), details = run(view.detailBlocks, "details");
+    const run = (blocks: readonly PageBlock[]) =>
+      blocks.length ? <Blocks blocks={blocks} links={view.links} renderCustom={renderCustomTrial} /> : null;
+    const lead = run(view.leadBlocks), glance = view.glanceBlock ? run([view.glanceBlock]) : null;
+    const trial = run(view.trialBlocks), comparison = run(view.comparisonBlocks), details = run(view.detailBlocks);
     return { lead, glance, trial, comparison, details, native: Boolean(lead || glance || trial || comparison || details) };
-  }, [renderBlocks, view]);
+  }, [view]);
 
   const stateCard = (kind: "error-state" | "empty-state", title: string, text: string, retry?: () => void) => (
     <div className={`${kind} flex flex-col items-start gap-2`}>
@@ -396,10 +330,12 @@ export function DecisionPanel({
     const since = formatTimestampSec(activeDecision.since);
     const options = normalizeOptions(activeDecision.options);
     const lockedForRetry = Boolean(pendingRetry && pendingRetry.decisionId === activeDecision.id);
-    const canUndo = canUndoRetained(retainedAnswer, nowSec);
+    const canUndo = canUndoRetained(retainedAnswer);
     const undoingThis = Boolean(retainedAnswer && inFlight?.kind === "undo" && inFlight.decisionId === retainedAnswer.id);
     const explanation = slots.native ? "" : nonEmptyText(activeDecision.explanation);
-    const legacyTables = slots.native ? [] : normalizeTables(activeDecision.tables);
+    const legacyTables = slots.native || !Array.isArray(activeDecision.tables)
+      ? []
+      : activeDecision.tables.filter((t) => isRecord(t) && normalizeTable(t.columns, t.rows) !== null);
 
     cardBody = (
       <React.Fragment key={activeDecision.id}>
@@ -461,7 +397,7 @@ export function DecisionPanel({
                     {view.recommended && <span className="recommendation-choice text-sm font-semibold text-foreground">{view.recommended}</span>}
                   </div>
                   <p className="recommendation-reason m-0 text-[0.84375rem] leading-[1.35] whitespace-pre-line break-words text-foreground sm:text-[0.9rem] sm:leading-[1.42]">
-                    {renderRichText(view.reason, view.links)}
+                    <RichText text={view.reason} links={view.links} />
                   </p>
                 </div>
               )}
@@ -497,7 +433,7 @@ export function DecisionPanel({
                           </Button>
                           {consequence && (
                             <p id={cId} className={`option-consequence m-0 rounded-r-md border-l-[3px] py-1.5 pr-3 pl-3.5 text-sm leading-snug whitespace-pre-line break-words text-foreground ${isRec ? "border-l-blue-300 bg-blue-50/70 dark:border-l-blue-700 dark:bg-blue-950/35" : "border-l-border bg-secondary"}`}>
-                              {renderRichText(consequence, view.links)}
+                              <RichText text={consequence} links={view.links} />
                             </p>
                           )}
                         </div>
@@ -519,14 +455,20 @@ export function DecisionPanel({
             {slots.comparison}
           </section>
         )}
-        {explanation && <p className="decision-explanation m-0 text-[0.9375rem] leading-relaxed whitespace-pre-line break-words text-foreground">{renderRichText(explanation, view.links)}</p>}
+        {explanation && <p className="decision-explanation m-0 text-[0.9375rem] leading-relaxed whitespace-pre-line break-words text-foreground"><RichText text={explanation} links={view.links} /></p>}
         {slots.details && (
           <div className="decision-blocks flex min-w-0 flex-col gap-3" data-source={view.detailsSource}>
             {slots.comparison && view.detailsSource === "page_blocks" && <span className={`${CLS.eyebrow} decision-details-eyebrow`}>Page details</span>}
             {slots.details}
           </div>
         )}
-        {legacyTables.length > 0 && <LegacyTables tables={legacyTables} links={view.links} renderRichText={renderRichText} />}
+        {legacyTables.length > 0 && (
+          <div className="evidence-tables flex min-w-0 flex-col gap-3">
+            {legacyTables.map((tbl, i) => (
+              <TableView key={i} columns={tbl.columns} rows={tbl.rows} label="Decision evidence table" links={view.links} />
+            ))}
+          </div>
+        )}
         {isValidPageUrl(activeDecision.page_url) && (
           <div className="decision-links flex flex-wrap items-center border-t border-border pt-1">
             <a className={CLS.pageLink} href={activeDecision.page_url} target="_blank" rel="noopener noreferrer">Open read-only decision page</a>

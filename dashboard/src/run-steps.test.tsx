@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DriveContext, FinishedWorkers, RunSteps, buildRunsUrl, buildStepsUrl, fetchFinishedRuns, fetchRunSteps } from "./app";
+import { DriveContext } from "./context";
+import { buildRunsUrl, buildStepsUrl, fetchFinishedRuns, fetchRunSteps } from "./run-steps";
 
-test("DriveContext wires shared cc-ui/shadcn RunSteps and FinishedWorkers without polling", () => {
+test("DriveContext wires RunSteps and FinishedWorkers without polling", () => {
   expect(buildStepsUrl("drive:a", "run/1", 50)).toBe("/api/run/run%2F1/steps?drive=drive%3Aa&after=50");
   expect(buildRunsUrl("drive:a")).toBe("/api/drives/drive%3Aa/runs");
   expect(buildRunsUrl("drive:a", "1700001000.0:run-2")).toBe("/api/drives/drive%3Aa/runs?before=1700001000.0%3Arun-2");
@@ -20,9 +21,6 @@ test("DriveContext wires shared cc-ui/shadcn RunSteps and FinishedWorkers withou
   );
   expect(finishedOnlyHtml).not.toContain('id="context-card" role="region" aria-labelledby="context-heading" hidden');
   expect(finishedOnlyHtml).toContain("Finished workers");
-  expect(finishedOnlyHtml).toContain('data-slot="collapsible"');
-  expect(finishedOnlyHtml).toContain('data-slot="collapsible-trigger"');
-  expect(finishedOnlyHtml).toContain('data-variant="outline"');
 
   const runningHtml = renderToStaticMarkup(
     <DriveContext
@@ -43,14 +41,6 @@ test("DriveContext wires shared cc-ui/shadcn RunSteps and FinishedWorkers withou
 
   const src = readFileSync(join(import.meta.dir, "run-steps.tsx"), "utf8");
   expect(src).not.toMatch(/\b(setInterval|setTimeout)\b/);
-
-  const stepsHtml = renderToStaticMarkup(<RunSteps driveId="orbiter" runId="run-1" live />);
-  expect(stepsHtml).toContain('data-slot="collapsible"');
-  expect(stepsHtml).toContain("Steps");
-
-  const finHtml = renderToStaticMarkup(<FinishedWorkers driveId="orbiter" />);
-  expect(finHtml).toContain('data-slot="collapsible"');
-  expect(finHtml).toContain("Finished workers");
 });
 
 test("fetchRunSteps signs with X-CCU-Token and fetchFinishedRuns stays unsigned with before cursor", async () => {

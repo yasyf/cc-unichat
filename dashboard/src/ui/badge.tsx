@@ -40,6 +40,14 @@ export function TimeNote({ sec, prefix, className }: { sec: number | null | unde
   return fmt ? <time className={className} dateTime={fmt.iso}>{prefix ? `${prefix} ${fmt.label}` : fmt.label}</time> : null;
 }
 
+export function ChevronIcon({ expanded, className = "size-4 text-muted-foreground" }: { expanded: boolean; className?: string }) {
+  return (
+    <svg className={cn("shrink-0 transition-transform", className, expanded && "rotate-180")} aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 6l4 4 4-4" />
+    </svg>
+  );
+}
+
 export function Badge({
   className,
   variant = "default",

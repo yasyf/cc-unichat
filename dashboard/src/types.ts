@@ -6,6 +6,14 @@ export interface DriveSummaryItem {
   waiting?: number | null;
 }
 
+export interface PastDecision {
+  id: string;
+  title: string;
+  answer: string;
+  answer_seq: number | null;
+  undo_until: number | null;
+}
+
 export interface DriveData extends DriveSummaryItem {
   decisions?: readonly { id: string }[] | null;
 }
@@ -83,6 +91,22 @@ export function createRequestId(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
     : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function normalizePastDecisions(raw: unknown): PastDecision[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isRecord).flatMap((e) => {
+    const id = nonEmptyText(e.id), title = nonEmptyText(e.title), answer = nonEmptyText(e.answer);
+    if (!title && !id) return [];
+    const seq = e.answer_seq;
+    return [{
+      id,
+      title: title || id,
+      answer,
+      answer_seq: typeof seq === "number" && Number.isInteger(seq) && seq >= 0 ? seq : null,
+      undo_until: isPositiveSec(e.undo_until) ? e.undo_until : null,
+    }];
+  });
 }
 
 export function isDriveActive(drv: DriveSummaryItem | null | undefined): boolean {

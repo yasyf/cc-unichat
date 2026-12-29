@@ -1,38 +1,15 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { Blocks, RichText, type LinkMap, type PageBlock } from "./blocks";
+import { Blocks, type LinkMap, type PageBlock } from "./blocks";
 import { ApprovalView, DriveContext } from "./context";
-import {
-  DecisionPanel,
-  WaitingList,
-  type InFlightAction as PanelInFlight,
-  type RenderBlocksOptions,
-} from "./decision";
+import { DecisionPanel, WaitingList, type InFlightAction as PanelInFlight } from "./decision";
 import { DriveHeader } from "./drive-header";
 import { TrialFrame, type TrialBlock } from "./trial";
 import { isPositiveInt } from "./types";
 import { useBoard, type UseBoardOptions } from "./use-board";
 
-export { CoordinatorAsk, StopWorkerControl, type ActionResult, type AskPayload, type StopPayload } from "./actions";
-export { Activity, fetchHistoryPage, hasActivity, historyUrl, mergeActivity, nextHistoryCursor, normalizeActivity, type ActivityItem, type ActivityMomentInput, type ActivityProps } from "./activity";
-export { Blocks, RichText, hasLinkMap, mergeLinkMaps, resolveLinkTarget, resolveSafeHref } from "./blocks";
-export { ApprovalView, DecisionBlockers, DriveContext, driveSpendUrl, fetchDriveSpend, normalizeSpend } from "./context";
-export { FinishedWorkers, RunSteps, buildRunsUrl, buildStepsUrl, fetchFinishedRuns, fetchRunSteps } from "./run-steps";
-export { DecisionPanel, WaitingList } from "./decision";
-export { DriveHeader, DriveSwitcherMenu, type DriveSwitcherMenuProps } from "./drive-header";
-export { CUSTOM_CSP, TrialFrame, trialDocument, type TrialAssets, type TrialBlock, type TrialFrameProps } from "./trial";
-export * from "./types";
-export * from "./ui";
-export * from "./use-board";
-
 const renderCustomTrial = (block: PageBlock): React.ReactNode => <TrialFrame block={block as TrialBlock} />;
-const renderBlocksNode = (blocks: readonly PageBlock[], opts?: RenderBlocksOptions): React.ReactNode => (
-  <Blocks blocks={blocks} links={opts?.links ?? null} renderCustom={renderCustomTrial} />
-);
-const renderRichTextNode = (text: string, links?: LinkMap | null): React.ReactNode => (
-  <RichText text={text} links={links ?? null} />
-);
 
 export function renderBlocks(blocks: readonly PageBlock[], opts?: { links?: LinkMap | null }): DocumentFragment {
   const host = document.createElement("div");
@@ -113,8 +90,6 @@ export function DashboardApp(options: UseBoardOptions = {}) {
               driveError={board.driveError}
               focusToken={board.focusTitleSeq}
               receiptScrollToken={board.scrollReceiptSeq}
-              renderBlocks={renderBlocksNode}
-              renderRichText={renderRichTextNode}
               onAnswer={(_id, _optId, opt) => { if (board.activeDecision) void board.submitAnswer(board.activeDecision, opt); }}
               onUndo={() => { void board.undoAnswer(); }}
               onRetry={() => { void board.retryAnswer(); }}
@@ -150,6 +125,6 @@ export function mountDashboard(container: HTMLElement, options: UseBoardOptions 
 }
 
 if (typeof document !== "undefined") {
-  const mountNode = document.getElementById("root") ?? document.getElementById("drive-header-root");
+  const mountNode = document.getElementById("root");
   if (mountNode) mountDashboard(mountNode);
 }

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Badge, Button, Card, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
+import { Badge, Button, Card, ChevronIcon, Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui";
 import {
   isDriveActive,
   isPositiveInt,
@@ -9,23 +9,6 @@ import {
   type DriveHeaderProps,
   type DriveSummaryItem,
 } from "./types";
-
-function ChevronIcon({ expanded }: { expanded: boolean }) {
-  return (
-    <svg
-      className={`switcher-chevron size-4 shrink-0 text-muted-foreground transition-transform ${expanded ? "rotate-180" : ""}`}
-      aria-hidden="true"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M4 6l4 4 4-4" />
-    </svg>
-  );
-}
 
 function SwitcherOption({
   drive,
@@ -119,7 +102,7 @@ export function DriveSwitcherMenu({
                   onClick={(ev) => ev.stopPropagation()}
                 >
                   <span>Older ({olderBtnCount})</span>
-                  <ChevronIcon expanded={showOlder} />
+                  <ChevronIcon expanded={showOlder} className="switcher-chevron size-4 text-muted-foreground" />
                 </Button>
               </CollapsibleTrigger>
               <CollapsibleContent id="switcher-older-list" className="switcher-older-list flex flex-col gap-1 pt-0.5">
@@ -152,18 +135,16 @@ export function DriveHeader({
   const triggerRef = React.useRef<HTMLButtonElement>(null);
   const canOpen = drives.length > 0 && !busy;
   const menuOpen = switcherOpen && canOpen;
-
-  React.useEffect(() => {
+  const closeSwitcher = React.useCallback(() => {
     setSwitcherOpen(false);
     setShowOlder(false);
-  }, [selectedDriveId]);
+  }, []);
+
+  React.useEffect(closeSwitcher, [selectedDriveId, closeSwitcher]);
 
   React.useEffect(() => {
-    if (!canOpen && (switcherOpen || showOlder)) {
-      setSwitcherOpen(false);
-      setShowOlder(false);
-    }
-  }, [canOpen, switcherOpen, showOlder]);
+    if (!canOpen && (switcherOpen || showOlder)) closeSwitcher();
+  }, [canOpen, switcherOpen, showOlder, closeSwitcher]);
 
   React.useEffect(() => {
     if (!menuOpen) return;
@@ -171,14 +152,12 @@ export function DriveHeader({
       const field = fieldRef.current;
       const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
       if (!field || (!path.includes(field) && !(ev.target instanceof Node && field.contains(ev.target)))) {
-        setSwitcherOpen(false);
-        setShowOlder(false);
+        closeSwitcher();
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
-        setSwitcherOpen(false);
-        setShowOlder(false);
+        closeSwitcher();
         triggerRef.current?.focus();
       }
     };
@@ -188,7 +167,7 @@ export function DriveHeader({
       document.removeEventListener("click", onDocClick);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [menuOpen]);
+  }, [menuOpen, closeSwitcher]);
 
   const activeSummary = drives.find((d) => d.id === selectedDriveId) ?? null;
   const driveName =
@@ -215,8 +194,7 @@ export function DriveHeader({
       })();
 
   const handlePick = (driveId: string) => {
-    setSwitcherOpen(false);
-    setShowOlder(false);
+    closeSwitcher();
     if (driveId !== selectedDriveId) onSelectDrive(driveId);
     triggerRef.current?.focus();
   };
@@ -276,7 +254,7 @@ export function DriveHeader({
                 <span id="drive-switcher-text" className="switcher-trigger-text min-w-0 truncate">
                   {switcherText}
                 </span>
-                <ChevronIcon expanded={menuOpen} />
+                <ChevronIcon expanded={menuOpen} className="switcher-chevron size-4 text-muted-foreground" />
               </Button>
               <DriveSwitcherMenu
                 drives={drives}
@@ -298,8 +276,7 @@ export function DriveHeader({
             disabled={busy || drivesLoading}
             onClick={() => {
               if (busy) return;
-              setSwitcherOpen(false);
-              setShowOlder(false);
+              closeSwitcher();
               onRefresh();
             }}
           >

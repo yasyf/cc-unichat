@@ -3670,7 +3670,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             store.items["orbiter"]["coordinator"] = "lane-orbiter"
             store.items["orbiter"]["spend"] = {"usd": 2.75, "window": "today Pacific", "zone": "America/Los_Angeles"}
             store.items["orbiter"]["running"] = [
-                {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner", "has_steps": False},
+                {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner"},
                 {"id": "run-w1", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
             ]
             store.items["orbiter"]["stoppable"] = {"run-w1": "task-w1"}
@@ -3684,7 +3684,9 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             store.items["harbor"]["has_finished_runs"] = False
             store.items["harbor"]["history"] = []
             store.items["harbor"]["history_more"] = None
+            store.items["harbor"]["spend"] = {"usd": 0.0, "window": "today Pacific", "zone": "America/Los_Angeles"}
             store.spend_totals["orbiter"] = {"usd": 2.75, "window": "today Pacific", "zone": "America/Los_Angeles", "all_time_usd": 14.5}
+            store.spend_totals["harbor"] = {"usd": 0.0, "window": "today Pacific", "zone": "America/Los_Angeles", "all_time_usd": 0.0}
             store.finished_runs["orbiter"] = [
                 {"id": "run-f2", "title": "Verify shard layout", "about": "task-f2", "role": "review", "model": "sonnet", "outcome": "ok", "finished": 1700001000, "has_steps": True},
                 {"id": "run-f1", "title": "Seed synthetic cache", "about": "task-f1", "role": "builder", "model": "sonnet", "outcome": "ok", "finished": 1700000500, "has_steps": False},
@@ -3731,7 +3733,7 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             page.locator(".context-spend-item[data-kind='all-time']").wait_for(state="visible", timeout=5000)
             assert "$14.50" in page.locator("#context-spend").inner_text()
             # 2. Live worker steps: token-signed /api/run/run-w1/steps on demand.
-            assert page.locator(".run-steps-trigger").count() == 1
+            assert page.locator(".running-item[data-run-id='run-w1'] .run-steps-trigger").count() == 1
             with page.expect_response(lambda r: urlsplit(r.url).path == "/api/run/run-w1/steps" and r.status == 200):
                 page.locator(".running-item[data-run-id='run-w1'] .run-steps-trigger").click()
             page.locator(".running-item[data-run-id='run-w1'] .run-step-title").wait_for(state="visible", timeout=5000)
@@ -3751,41 +3753,98 @@ def _run_scoped_controls_flow(browser, origin: str, store: SyntheticStore, scree
             with page.expect_response(lambda r: urlsplit(r.url).path == "/history" and r.status == 200):
                 page.locator(".activity-more-btn").click()
             page.locator(".activity-item[data-seq='5']").wait_for(state="visible", timeout=5000)
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
             if screenshots_dir is not None:
                 page.screenshot(path=str(screenshots_dir / f"scoped-board-{label}.png"), full_page=True)
-            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
-            # 5. Ask coordinator sends coordinator-scoped POST /act and resets input.
+            # 5. Ask coordinator: coordinator change 409 preserves draft + explanation after refresh without auto-retargeting.
+            with store.lock:
+                store.items["orbiter"]["coordinator"] = "lane-orbiter-2"
+            acts_before_ask = len(store.acts)
             page.locator("#ask-input").fill("Prioritize staging probe")
-            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
-                page.locator("#ask-submit").click()
-            page.locator(".ask-status[data-kind='ok']").wait_for(state="visible", timeout=5000)
-            assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "ask"
-            assert store.acts[-1]["lane"] == "lane-orbiter" and store.acts[-1]["value"] == "Prioritize staging probe"
-            # 6. Stop worker: only eligible worker gets Stop; stale expected_run 409 refreshes, valid 200 removes worker.
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+                    page.locator("#ask-submit").click()
+            page.locator("#ask-form[data-coordinator='lane-orbiter-2']").wait_for(state="visible", timeout=5000)
+            page.locator(".ask-status[data-kind='conflict']").wait_for(state="visible", timeout=5000)
+            assert page.locator("#ask-input").input_value() == "Prioritize staging probe"
+            assert "wrong coordinator for selected drive" in page.locator(".ask-status").inner_text()
+            assert page.locator("#ask-submit").inner_text() == "Ask"
+            assert len(store.acts) == acts_before_ask + 1
+            stale_ask_req_id = store.acts[-1]["request_id"]
+            assert store.acts[-1]["lane"] == "lane-orbiter"
+            # 6. Stop worker: changed-run 409 preserves reason + refusal outside replaced row without auto-retargeting.
             assert page.locator(".stop-worker-trigger").count() == 1
             assert page.locator(".stop-worker-control[data-task-id='task-w1'][data-run-id='run-w1']").count() == 1
             with store.lock:
                 store.items["orbiter"]["running"] = [
-                    {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter", "role": "owner", "has_steps": False},
+                    {"id": "run-coord", "title": "Coordinator turn", "about": "lane-orbiter-2", "role": "owner"},
                     {"id": "run-w2", "title": "Build preview assets", "about": "task-w1", "role": "implement", "model": "sonnet"},
                 ]
                 store.items["orbiter"]["stoppable"] = {"run-w2": "task-w1"}
+            acts_before_stop = len(store.acts)
             page.locator(".stop-worker-trigger").click()
             page.locator(".stop-reason-input").fill("stale attempt")
-            with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
-                page.locator(".stop-confirm-btn").click()
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 409):
+                    page.locator(".stop-confirm-btn").click()
+            assert len(store.acts) == acts_before_stop + 1
+            stale_stop_req_id = store.acts[-1]["request_id"]
             assert store.acts[-1]["action"] == "stop:task-w1" and store.acts[-1]["expected_run"] == "run-w1"
             page.locator(".stop-worker-control[data-run-id='run-w2']").wait_for(state="visible", timeout=5000)
+            stop_conflict = page.locator(".stop-status[data-kind='conflict']")
+            stop_conflict.wait_for(state="visible", timeout=5000)
+            conflict_text = stop_conflict.inner_text()
+            assert "task-w1 is not on run-w1" in conflict_text and "stale attempt" in conflict_text, conflict_text
+            assert page.locator(".stop-confirm-form").count() == 0
+            assert page.locator("#ask-input").input_value() == "Prioritize staging probe"
+            assert page.locator(".ask-status[data-kind='conflict']").is_visible()
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            if screenshots_dir is not None:
+                page.evaluate("window.scrollTo(0, 0)")
+                _assert_layout_and_banner(page)
+                page.screenshot(path=str(screenshots_dir / f"scoped-board-conflicts-{label}.png"), full_page=True)
+            # Fresh Ask intent succeeds against replacement coordinator with a fresh request_id and resets draft.
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/drives/orbiter" and r.status == 200):
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
+                    page.locator("#ask-submit").click()
+            page.locator(".ask-status[data-kind='ok']").wait_for(state="visible", timeout=5000)
+            assert page.locator("#ask-input").input_value() == ""
+            assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "ask"
+            assert store.acts[-1]["lane"] == "lane-orbiter-2" and store.acts[-1]["value"] == "Prioritize staging probe"
+            assert store.acts[-1]["request_id"] != stale_ask_req_id
+            # Fresh Stop intent on replacement run-w2 starts empty and keeps Stop success visible after row unmounts.
             page.locator(".stop-worker-trigger").click()
+            assert page.locator(".stop-reason-input").input_value() == ""
             page.locator(".stop-reason-input").fill("no longer needed")
             with page.expect_response(lambda r: urlsplit(r.url).path == "/act" and r.status == 200):
                 page.locator(".stop-confirm-btn").click()
             assert store.acts[-1]["drive"] == "orbiter" and store.acts[-1]["action"] == "stop:task-w1"
             assert store.acts[-1]["expected_run"] == "run-w2" and store.acts[-1]["value"] == "no longer needed"
+            assert store.acts[-1]["request_id"] != stale_stop_req_id
             page.locator(".stop-worker-control").wait_for(state="hidden", timeout=5000)
-            # Switching to Harbor (no controls) hides context card cleanly.
+            stop_ok = page.locator(".stop-status[data-kind='ok']")
+            stop_ok.wait_for(state="visible", timeout=5000)
+            assert "Stopped Build preview assets" in stop_ok.inner_text()
+            assert page.locator(".ask-status[data-kind='ok']").is_visible()
+            assert not page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+            page.evaluate("window.scrollTo(0, 0)")
+            _assert_layout_and_banner(page)
+            if screenshots_dir is not None:
+                page.screenshot(path=str(screenshots_dir / f"scoped-board-results-{label}.png"), full_page=True)
+            # Switching to idle Harbor clears Orbiter Ask/Stop feedback and shows real $0.00 today Pacific.
             _switch_drive(page, "harbor")
-            page.locator("#context-card").wait_for(state="hidden", timeout=5000)
+            page.locator("#drive-name", has_text="Harbor").wait_for(timeout=5000)
+            page.locator("#context-spend").wait_for(state="visible", timeout=5000)
+            assert "$0.00" in page.locator("#context-spend").inner_text()
+            assert "today Pacific" in page.locator("#context-spend").inner_text()
+            assert page.locator(".stop-status").count() == 0
+            assert page.locator(".ask-status").count() == 0
+            assert page.locator("#ask-form").count() == 0
+            assert page.locator(".stop-worker-control").count() == 0
+            assert page.locator(".finished-workers-group").count() == 0
+            assert page.locator(".activity-group").count() == 0
             assert not bad_requests and not page_errors, (bad_requests, page_errors)
         finally:
             ctx.close()
